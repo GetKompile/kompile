@@ -301,6 +301,9 @@ public class NumpyEntryPoint {
 
     }
 
+    public static void main(String...args) {}
+
+
     @AutomaticFeature
     static class NativeOpsSingletonFeature implements Feature {
         @Override
