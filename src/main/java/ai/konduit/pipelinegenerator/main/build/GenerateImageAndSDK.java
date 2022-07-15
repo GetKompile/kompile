@@ -17,6 +17,16 @@
 package ai.konduit.pipelinegenerator.main.build;
 
 import ai.konduit.pipelinegenerator.main.Info;
+import ai.konduit.serving.data.image.step.ndarray.ImageToNDArrayStep;
+import ai.konduit.serving.models.deeplearning4j.step.DL4JStep;
+import ai.konduit.serving.models.onnx.step.ONNXStep;
+import ai.konduit.serving.models.samediff.step.SameDiffStep;
+import ai.konduit.serving.models.tensorflow.step.TensorFlowStep;
+import ai.konduit.serving.models.tvm.step.TVMStep;
+import ai.konduit.serving.pipeline.impl.pipeline.SequencePipeline;
+import ai.konduit.serving.python.PythonStep;
+import ai.konduit.serving.vertx.config.InferenceConfiguration;
+import ai.konduit.serving.vertx.config.ServerProtocol;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.nd4j.common.io.ClassPathResource;
@@ -24,11 +34,10 @@ import org.zeroturnaround.exec.ProcessExecutor;
 import picocli.CommandLine;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.nio.charset.Charset;
+import java.util.*;
 import java.util.concurrent.Callable;
 
 @CommandLine.Command(name = "generate-image-and-sdk",
@@ -42,11 +51,10 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
     @CommandLine.Option(names = {"--imageName"},description = "Name of image output file",required = false)
     private String imageName = "kompile-image";
     @CommandLine.Option(names = {"--kompilePythonPath"},description = "Path to kompile python sdk",required = false)
-    private String kompilePythonPath = "../kompile-python";
+    private String kompilePythonPath;
     @CommandLine.Option(names = {"--kompileCPath"},description = "Path to kompile c library",required = false)
-    private String kompileCPath = "../kompile-c-library";
-    @CommandLine.Option(names = {"--protocol"},description = "Protocol to use for serving, http or grpc are valid",required = false)
-    private String protocol;
+    private String kompileCPath;
+
     @CommandLine.Option(names = {"--pomGenerateOutputPath"},description = "Output path of the generated pom.xml for compiling native image",required = false)
     private String pomGenerateOutputPath = "pom2.xml";
     @CommandLine.Option(names = {"--libOutputPath"},description = "Location of where to put c library after compilation",required = false)
@@ -65,6 +73,16 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
     private String nd4jBackend = "nd4j-native";
     @CommandLine.Option(names = {"--nd4jClassifier"},description = "The nd4j classifier to use",required = false)
     private String nd4jClassifier = "linux-x86_64";
+
+    @CommandLine.Option(names = {"--nd4jOperations"},description = "The operations to build with libnd4j. If left empty, just builds with all ops. Otherwise builds with all ops. Op list is separated with a ;. These operations are parsed as cmake lists.")
+    private String nd4jOperations = "";
+    @CommandLine.Option(names = {"--nd4jDataTypes"},description = "The data types to build with libnd4j. If left empty, just builds with all data types. Otherwise builds with all data types. Data type list is separated with a ;. These operations are parsed as cmake lists.")
+    private String nd4jDataTypes = "";
+
+
+    @CommandLine.Option(names = {"--nd4jHelper"},description = "The nd4j classifier to use",required = false)
+    private String nd4jHelper;
+
 
     @CommandLine.Option(names = {"--enableJetsonNano"},description = "Whether to use jetson nano dependencies or not",required = false)
     private boolean enableJetsonNano = false;
@@ -87,7 +105,71 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
     @CommandLine.Option(names = "--pythonExecutable",description = "The executable to use with python. Defaults to the python found on the path. Otherwise will use the built in python installed with ./kompile install python")
     private String pythonExecutable = "python";
 
+
+    @CommandLine.Option(names = {"--python"},description = "Whether to use python or not")
+    private boolean python = false;
+    @CommandLine.Option(names = {"--onnx"},description = "Whether to use onnx or not")
+    private boolean onnx = false;
+    @CommandLine.Option(names = {"--tvm"},description = "Whether to use tvm or not")
+    private boolean tvm = false;
+    @CommandLine.Option(names = {"--dl4j"},description = "Whether to use dl4j or not")
+    private boolean dl4j = false;
+    @CommandLine.Option(names = "--samediff",description = "Whether to use samediff or not")
+    private boolean samediff = false;
+    @CommandLine.Option(names = "--nd4j",description = "Whether to use nd4j or not")
+    private boolean nd4j = false;
+    @CommandLine.Option(names = "--server",description = "Whether to the expected file is a server configuration or not. Defaults to false.")
+    private boolean server = false;
+
+    @CommandLine.Option(names = "--tensorflow",description = "Whether to use tensorflow or not")
+    private boolean tensorflow = false;
+    @CommandLine.Option(names = "--nd4j-tensorflow",description = "Whether to use nd4j-tensorflow or not")
+    private boolean nd4jTensorflow = false;
+    @CommandLine.Option(names = "--image",description = "Whether to use image pre processing or not or not")
+    private boolean image = false;
+
+
     public GenerateImageAndSDK() {
+    }
+
+    private boolean anySpecifiedPipelines() {
+        return tensorflow ||
+                tvm ||
+                nd4j ||
+                nd4jTensorflow ||
+                python ||
+                dl4j ||
+                onnx ||
+                samediff ||
+                image;
+    }
+
+    private File generatePipelineBasedOnSpec() throws IOException {
+        File newPipeline = new File(System.getProperty("java.io.tmpdir"),"temp-pipeline-" + UUID.randomUUID().toString());
+        newPipeline.deleteOnExit();
+        SequencePipeline.Builder pipeline = SequencePipeline.builder();
+        if(tvm)
+            pipeline.add(new TVMStep());
+        if(dl4j)
+            pipeline.add(new DL4JStep());
+        if(tensorflow)
+            pipeline.add(new TensorFlowStep());
+        if(python)
+            pipeline.add(new PythonStep());
+        if(samediff)
+            pipeline.add(new SameDiffStep());
+        if(onnx)
+            pipeline.add(new ONNXStep());
+        if(image)
+            pipeline.add(new ImageToNDArrayStep());
+
+
+        SequencePipeline build = pipeline.build();
+
+
+
+        FileUtils.write(newPipeline,build.toJson(), Charset.defaultCharset());
+        return newPipeline;
     }
 
     private void checkExists(File dir,String module) {
@@ -102,6 +184,8 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
         checkExists(Info.graalvmDirectory(),"graalvm");
         checkExists(Info.mavenDirectory(),"maven");
         checkExists(Info.pythonDirectory(),"python");
+
+
 
         //unpack resources needed for inclusion and linking of files for the generate images script
         File kompileResources = new File(kompilePrefix,"src/main/resources");
@@ -123,7 +207,7 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
         ClassPathResource classPathResource = new ClassPathResource("generate-image-and-sdk.sh");
         try(InputStream is = classPathResource.getInputStream()) {
             String scriptContent = IOUtils.toString(is);
-            File tempFile = new File("generate-image-and-sdk.sh");
+            File tempFile = new File(kompilePrefix,"generate-image-and-sdk.sh");
             tempFile.createNewFile();
             tempFile.deleteOnExit();
             FileUtils.write(tempFile,scriptContent,false);
@@ -138,15 +222,63 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
 
             List<String> command = new ArrayList<>();
             command.add(tempFile.getAbsolutePath());
+            if(anySpecifiedPipelines() && pipelineFile != null) {
+                System.err.println("Please only specify a pipeline file or a set of target components.");
+                System.exit(1);
+            } else if(!anySpecifiedPipelines() && pipelineFile == null) {
+                tvm = true;
+                tensorflow = true;
+                nd4jTensorflow = true;
+                dl4j = true;
+                samediff = true;
+                nd4j = true;
+                python = true;
+                onnx = true;
+                System.out.println("No pipeline file or specific components specified. Building all.");
+            }
+
+            if(anySpecifiedPipelines()) {
+                File newPipeline = generatePipelineBasedOnSpec();
+                pipelineFile = newPipeline.getAbsolutePath();
+            }
+
+            if(nd4jHelper != null && !nd4jHelper.isEmpty()) {
+                command.add("--nd4j-helper");
+                command.add(nd4jHelper);
+            }
+
+
+
+            if(nd4jDataTypes != null && !nd4jDataTypes.isEmpty()) {
+                command.add("--nd4j-datatypes");
+                command.add(nd4jDataTypes);
+            }
+
+            if(nd4jOperations != null && !nd4jOperations.isEmpty()) {
+                command.add("--nd4j-operations");
+                command.add(nd4jOperations);
+            }
+
             if(pipelineFile != null && !pipelineFile.isEmpty()) {
                 command.add("--pipeline-file");
-                command.add(String.valueOf(pipelineFile));
+                command.add(pipelineFile);
             }
 
             if(kompilePythonPath != null && !kompilePythonPath.isEmpty()) {
                 command.add("--python-sdk");
                 command.add(kompilePythonPath);
             }
+
+            //set default after kompile prefix has been initialized and the c path/python sdk have not been defined.
+
+            if(kompileCPath == null) {
+                kompileCPath = kompilePrefix + "/kompile-c-library";
+            }
+
+            if(kompilePythonPath == null) {
+                kompilePythonPath = kompilePrefix + "/kompile-python";
+            }
+
 
             if(kompileCPath != null && !kompileCPath.isEmpty()) {
                 command.add("--c-library");
@@ -163,10 +295,7 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
                 command.add(nativeImageFilesPath);
             }
 
-            if(protocol != null && !protocol.isEmpty()) {
-                command.add("--protocol");
-                command.add(protocol);
-            }
+
 
             if(pythonExecutable != null && !pythonExecutable.isEmpty()) {
                 command.add("--python-exec");
@@ -221,6 +350,7 @@ public class GenerateImageAndSDK implements Callable<Integer>  {
             command.add("--no-garbage-collection");
             command.add(String.valueOf(noGc));
             System.out.println("Running generate image command: " + command);
+
 
             return new ProcessExecutor().environment(env)
                     .command(command)
