@@ -16,11 +16,8 @@
 
 package ai.konduit.pipelinegenerator.main.install;
 
-import ai.konduit.pipelinegenerator.main.Info;
-import org.apache.commons.io.FileUtils;
 import picocli.CommandLine;
 
-import java.io.File;
 import java.util.concurrent.Callable;
 
 @CommandLine.Command(name = "all",mixinStandardHelpOptions = false)
