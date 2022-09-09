@@ -16,6 +16,7 @@
 
 package ai.konduit.pipelinegenerator.main.install;
 
+import ai.konduit.pipelinegenerator.main.build.InstallPreRequisites;
 import org.junit.jupiter.api.Test;
 import picocli.CommandLine;
 
@@ -23,8 +24,8 @@ public class PropertyBasedInstallerTest {
 
     @Test
     public void testInstall() {
-        CommandLine commandLine = new CommandLine(new PropertyBasedInstaller());
-        commandLine.execute("--programName=gcc-7");
+        CommandLine commandLine = new CommandLine(new InstallPreRequisites());
+        commandLine.execute("--nd4jBackend=nd4j-native","--os=android","--architecture=arm64");
     }
 
 }
