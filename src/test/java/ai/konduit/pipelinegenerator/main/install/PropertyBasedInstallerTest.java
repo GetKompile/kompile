@@ -17,15 +17,19 @@
 package ai.konduit.pipelinegenerator.main.install;
 
 import ai.konduit.pipelinegenerator.main.build.InstallPreRequisites;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import picocli.CommandLine;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 public class PropertyBasedInstallerTest {
 
     @Test
+    @Disabled("Installation only works in AOT mode")
     public void testInstall() {
         CommandLine commandLine = new CommandLine(new InstallPreRequisites());
-        commandLine.execute("--nd4jBackend=nd4j-native","--os=android","--architecture=arm64");
+        assertEquals(0,commandLine.execute("--nd4jBackend=nd4j-native","--os=android","--architecture=arm64"));
     }
 
 }
