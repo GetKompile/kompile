@@ -31,6 +31,7 @@ public class InstallAll implements Callable<Integer> {
         int exit = new InstallGraalvm().call();
         exit = new InstallMaven().call();
         exit = new InstallPython().call();
+        exit = new InstallHeaders().call();
         return exit;
     }
 }
