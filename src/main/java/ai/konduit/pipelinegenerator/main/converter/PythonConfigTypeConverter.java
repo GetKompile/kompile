@@ -26,6 +26,7 @@ import org.nd4j.common.base.Preconditions;
 import picocli.CommandLine;
 
 import java.io.File;
+import java.nio.charset.Charset;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -37,7 +38,7 @@ public class PythonConfigTypeConverter implements CommandLine.ITypeConverter<Pyt
         if(!input.exists()) {
             throw new IllegalStateException("Path to python configuration " + input.getAbsolutePath() + " did not exist! Please specify a path to a json file containing the configuration.");
         }
-        String jsonContent = FileUtils.readFileToString(input);
+        String jsonContent = FileUtils.readFileToString(input, Charset.defaultCharset());
         return  ObjectMappers.fromJson(jsonContent,PythonConfig.class);
     }
 }
