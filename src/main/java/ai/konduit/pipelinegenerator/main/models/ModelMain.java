@@ -16,20 +16,18 @@
 
 package ai.konduit.pipelinegenerator.main.models;
 
+import ai.konduit.pipelinegenerator.main.models.samediff.*;
 import picocli.CommandLine;
 
 import java.util.concurrent.Callable;
 @CommandLine.Command(name = "model",mixinStandardHelpOptions = false,
         subcommands = {
-                SameDiffSummary.class,
                 DL4jSummary.class,
                 Convert.class,
                 OnnxPrint.class,
                 TensorflowPrint.class,
                 RequiredOpsDataTypes.class,
-                AddLoss.class,
-                AddVariable.class,
-                AddTrainingConfig.class
+                SameDiffMain.class
         },
         description = "Utilities related to models including execution and debugging.")
 public class ModelMain implements Callable<Integer> {
