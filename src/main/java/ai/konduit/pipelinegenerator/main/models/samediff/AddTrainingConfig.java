@@ -25,7 +25,7 @@ import java.io.File;
 import java.nio.charset.Charset;
 import java.util.concurrent.Callable;
 
-@CommandLine.Command(name = "samediff-add-training-config",description = "Add variable to an existing samediff model.")
+@CommandLine.Command(name = "add-training-config",description = "Add variable to an existing samediff model.")
 public class AddTrainingConfig implements Callable<Integer> {
 
     @CommandLine.Option(names = {"--modelInputPath"},description = "Input path to model.",required = true)
