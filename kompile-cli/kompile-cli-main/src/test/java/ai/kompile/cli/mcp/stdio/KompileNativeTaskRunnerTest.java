@@ -4,6 +4,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.agent.DirectSubagentRunner;
+import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
@@ -378,7 +379,8 @@ class KompileNativeTaskRunnerTest {
             } finally {
                 System.setOut(stdout);
             }
-            assertEquals(2, requests.size());
+            // Tool turn and answer, then the exit gate's reminders: this fake never posts a report.
+            assertEquals(2 + SubagentReportGate.MAX_REMINDERS, requests.size());
             assertTrue(requests.get(1).path("messages").toString().contains("native tool evidence"),
                     requests.get(1).toString());
         } finally {
@@ -532,7 +534,8 @@ class KompileNativeTaskRunnerTest {
                     "Read-only inspection", new AtomicBoolean());
             assertTrue(result.contains("write was blocked"), result);
             assertFalse(Files.exists(workDir.resolve("not-allowed.txt")));
-            assertEquals(2, requests.size());
+            // Denied write and answer, then the exit gate's reminders: this fake never posts a report.
+            assertEquals(2 + SubagentReportGate.MAX_REMINDERS, requests.size());
             assertTrue(requests.get(1).path("messages").toString().contains("reader"), requests.get(1).toString());
         } finally {
             server.stop(0);

@@ -4,7 +4,11 @@
  */
 package ai.kompile.cli.main.chat.exec;
 
+import ai.kompile.cli.main.chat.BoundedLoopManager;
 import ai.kompile.cli.main.chat.ChatCommandCatalog;
+import ai.kompile.cli.main.chat.PolicyEnforceManager;
+import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.main.chat.ScheduledLoopManager;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
@@ -22,6 +26,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -549,10 +554,41 @@ class WebCommandResolverRoleFastTest {
 
     @Test
     void reminderAndLoopCommandsAreWebSupportedInCatalog() {
-        for (String name : new String[] {"reminder", "reminder-global", "loop", "loop-global"}) {
+        for (String name : new String[] {"reminder", "reminder-global", "loop", "loop-global",
+                "loop-bounded", "policy-enforce", "policy-enforce-global"}) {
             assertEquals(ChatCommandCatalog.WebSupport.SUPPORTED,
                     ChatCommandCatalog.webSupport(name), name);
         }
+    }
+
+    @Test
+    void sessionLoopEditsLandInTheWebSessionsOwnConversation() {
+        assertEquals(WebCommandResolver.Status.INTERACTION_REQUIRED, resolve("/loop 6h run tests").status());
+        assertTrue(Files.exists(ScheduledLoopManager.stateFileForSession("web-session-1")));
+
+        WebCommandResolver.Resolution bounded = resolve("/loop-bounded add 5m 3 check the build");
+        assertNotEquals(WebCommandResolver.Status.UNKNOWN_COMMAND, bounded.status(), bounded.text());
+        assertTrue(Files.exists(BoundedLoopManager.stateFileForSession("web-session-1")),
+                bounded.status() + " " + bounded.text() + " " + BoundedLoopManager.stateFileForSession("web-session-1"));
+        assertEquals(1, resolve("/loop-bounded").data().path("boundedLoops").size());
+    }
+
+    @Test
+    void policyEnforceEditsTheFilesTheLiveChatReadsAndRunNeedsALiveChat() {
+        assertEquals(WebCommandResolver.Status.COMPLETED,
+                resolve("/policy-enforce Plan before editing").status());
+        WebCommandResolver.Resolution trigger = resolve("/policy-enforce-global every 30m");
+        assertEquals(WebCommandResolver.Status.COMPLETED, trigger.status());
+        assertTrue(trigger.text().contains("every 30m"), trigger.text());
+
+        String status = PolicyEnforceManager.builder(MAPPER, "web-session-1", project)
+                .build().handleCommand(ReminderManager.Scope.SESSION, "status");
+        assertTrue(status.contains("#1 [session] Plan before editing"), status);
+        assertTrue(status.contains("Trigger: every 30m"), status);
+
+        WebCommandResolver.Resolution run = resolve("/policy-enforce run");
+        assertEquals(WebCommandResolver.Status.LIVE_SESSION_REQUIRED, run.status());
+        assertTrue(run.text().contains("nothing was started"), run.text());
     }
 
     // ── /queue family ─────────────────────────────────────────

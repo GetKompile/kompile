@@ -8,11 +8,19 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
 DIST_HOME="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CLI_JAR="${DIST_HOME}/lib/kompile-cli.jar"
 
+# Full distributions carry the main CLI uber JAR; remote-only distributions
+# (cli-remote variant) carry the model-free request CLI instead. bin/kompile
+# stays the canonical entry point in both and dispatches to whichever shipped.
+CLI_JAR="${DIST_HOME}/lib/kompile-cli.jar"
 if [ ! -f "${CLI_JAR}" ]; then
-    echo "error: Kompile CLI uber JAR not found: ${CLI_JAR}" >&2
-    exit 1
+    REMOTE_JAR="${DIST_HOME}/lib/kompile-remote.jar"
+    if [ -f "${REMOTE_JAR}" ]; then
+        CLI_JAR="${REMOTE_JAR}"
+    else
+        echo "error: Kompile CLI uber JAR not found: ${DIST_HOME}/lib/kompile-cli.jar" >&2
+        exit 1
+    fi
 fi
 
 # Delegated JVM CLI components use this root to find sibling JARs in lib/.
@@ -41,12 +49,27 @@ export KOMPILE_JAVA="${KOMPILE_JAVA:-${JAVA_BIN}}"
 
 # CLI sessions are frequently left idle in parallel. Avoid the machine-sized
 # initial heap and let G1 return temporary graph/tool allocations when idle.
-# Keep the maximum ergonomic unless the user explicitly supplies a workload cap.
+# Cap the heap at min(8 GiB, 25% of RAM) so parallel sessions cannot each grow
+# toward a quarter of the machine. KOMPILE_CLI_MAX_HEAP overrides the cap
+# ("off" keeps the JVM's ergonomic maximum).
 # The same defaults apply to direct JVM CLI children in CliProcessLauncher.
+default_max_heap() {
+    local total_mb=0
+    if [ -r /proc/meminfo ]; then
+        total_mb=$(awk '/^MemTotal:/ {print int($2 / 1024); exit}' /proc/meminfo)
+    elif command -v sysctl >/dev/null 2>&1; then
+        total_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))
+    fi
+    if [ "${total_mb:-0}" -gt 0 ]; then
+        local quarter_mb=$(( total_mb / 4 ))
+        if [ "$quarter_mb" -lt 8192 ]; then echo "${quarter_mb}m"; else echo "8192m"; fi
+    fi
+}
 JAVA_MEMORY_ARGS=("-Xms${KOMPILE_CLI_INITIAL_HEAP:-64m}"
     "-XX:G1PeriodicGCInterval=${KOMPILE_CLI_IDLE_GC_MS:-60000}")
-if [ -n "${KOMPILE_CLI_MAX_HEAP:-}" ]; then
-    JAVA_MEMORY_ARGS+=("-Xmx${KOMPILE_CLI_MAX_HEAP}")
+MAX_HEAP="${KOMPILE_CLI_MAX_HEAP:-$(default_max_heap)}"
+if [ -n "$MAX_HEAP" ] && [ "$MAX_HEAP" != "off" ]; then
+    JAVA_MEMORY_ARGS+=("-Xmx${MAX_HEAP}")
 fi
 
 # A transcript-scoped MCP child must leave its HotSpot fatal-error report beside the
@@ -78,6 +101,48 @@ if [ -z "${TRANSCRIPT_ID}" ] && [ "${CLI_ARGS[0]:-}" = "mcp-stdio" ]; then
     CLI_ARGS+=("--transcript-id" "${TRANSCRIPT_ID}")
 fi
 
+# Class-data sharing. Every CLI JVM, including the MCP server each delegated
+# subagent starts, otherwise spends ~0.5 s loading and verifying the same classes
+# from this large JAR. A dynamic AppCDS archive maps them instead. It is keyed to
+# this JAR and this JVM: an mcp-stdio launch without one records it when it exits
+# (exec keeps this PID, so the recording names the JVM writing it), and the next
+# launch adopts it. A torn or foreign archive is rejected by the JVM, which then
+# runs without it. KOMPILE_CLI_CDS=0 turns this off.
+JAVA_CDS_ARGS=()
+if [ "${KOMPILE_CLI_CDS:-1}" != "0" ]; then
+    CDS_DIR="${HOME}/.kompile/cache/cds"
+    read -r CDS_KEY _ < <({ stat -Lc '%s %Y' "${CLI_JAR}" "${JAVA_BIN}" 2>/dev/null || true
+        readlink -f "${JAVA_BIN}" 2>/dev/null || true; } | cksum) || CDS_KEY=0
+    CDS_ARCHIVE="${CDS_DIR}/kompile-cli-${CDS_KEY}.jsa"
+    CDS_RECORDING="${CDS_ARCHIVE}.recording"
+    if [ -d "${CDS_RECORDING}" ]; then
+        CDS_PID=""
+        read -r CDS_PID < "${CDS_RECORDING}/pid" 2>/dev/null || true
+        if [ -z "${CDS_PID}" ] || ! kill -0 "${CDS_PID}" 2>/dev/null; then
+            if [ -s "${CDS_RECORDING}/archive.jsa" ]; then
+                mv -f "${CDS_RECORDING}/archive.jsa" "${CDS_ARCHIVE}" 2>/dev/null || true
+            fi
+            rm -rf "${CDS_RECORDING}" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "${CDS_ARCHIVE}" ]; then
+        JAVA_CDS_ARGS=("-XX:SharedArchiveFile=${CDS_ARCHIVE}")
+    elif [ "${CLI_ARGS[0]:-}" = "mcp-stdio" ] && mkdir -p "${CDS_DIR}" 2>/dev/null \
+            && mkdir "${CDS_RECORDING}" 2>/dev/null; then
+        echo "$$" > "${CDS_RECORDING}/pid" || true
+        # Archives recorded for a JAR this one replaced.
+        for CDS_OLD in "${CDS_DIR}"/kompile-cli-*.jsa; do
+            if [ -f "${CDS_OLD}" ] && [ "${CDS_OLD}" -ot "${CLI_JAR}" ]; then
+                rm -f "${CDS_OLD}" || true
+            fi
+        done
+        JAVA_CDS_ARGS=("-XX:ArchiveClassesAtExit=${CDS_RECORDING}/archive.jsa")
+    fi
+fi
+# JVM warnings (an archive this JVM rejects, for one) default to stdout, which is
+# the MCP JSON-RPC channel. Send them to stderr.
+JAVA_CDS_ARGS+=("-Xlog:disable" "-Xlog:all=warning:stderr")
+
 JAVA_ERROR_ARGS=()
 if [ -n "${TRANSCRIPT_ID}" ]; then
     if [[ "${TRANSCRIPT_ID}" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
@@ -103,6 +168,7 @@ if [ -n "${TRANSCRIPT_ID}" ]; then
     exec "${JAVA_BIN}" \
         "${JAVA_ERROR_ARGS[@]}" \
         "${JAVA_MEMORY_ARGS[@]}" \
+        "${JAVA_CDS_ARGS[@]}" \
         -Dfile.encoding=UTF-8 \
         -Dkompile.dist.home="${DIST_HOME}" \
         -jar "${CLI_JAR}" \
@@ -113,6 +179,7 @@ fi
 exec "${JAVA_BIN}" \
     "${JAVA_ERROR_ARGS[@]}" \
     "${JAVA_MEMORY_ARGS[@]}" \
+    "${JAVA_CDS_ARGS[@]}" \
     -Dfile.encoding=UTF-8 \
     -Dkompile.dist.home="${DIST_HOME}" \
     -jar "${CLI_JAR}" \

@@ -23,8 +23,11 @@ import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.common.util.JsonUtils;
 import java.nio.file.Files;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
+import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.config.KompileToolGuidance;
+import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.main.chat.tools.ProgressTool;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.roles.RoleAgentDefaults;
@@ -34,6 +37,7 @@ import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
@@ -41,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -204,7 +209,9 @@ class DirectSubagentRunnerStdioTest {
         assertTrue(fake.injectMcpTools, "top-level delegated agents should receive MCP tool injection");
         assertTrue(fake.injectMcpToolsCalled, "MCP tool injection should be performed by the managed runner");
         assertTrue(fake.cleanupCalled, "managed runner cleanup should restore injected tools/skills");
-        assertEquals(KompileToolGuidance.PROMPT + "\n\ninspect managed tools", fake.message);
+        assertEquals(KompileToolGuidance.PROMPT + "\n\n" + SubagentReportGate.GUIDANCE
+                + "\n\ninspect managed tools", fake.message);
+        assertEquals(1, fake.messages.size(), "a child that posted its report is not re-prompted");
         assertEquals("1", fake.extraEnvironment.get("KOMPILE_SUBAGENT_DEPTH"));
         assertEquals("codex", fake.extraEnvironment.get("KOMPILE_AGENT_NAME"));
         assertEquals("forked-value", fake.extraEnvironment.get("KOMPILE_TEST_FORK_ENV"));
@@ -460,6 +467,100 @@ class DirectSubagentRunnerStdioTest {
         }
     }
 
+    @Test
+    void outputThatMentionsRateLimitsCompletesAndIsRecordedUnderItsParent() throws Exception {
+        Files.createDirectories(tempDir.resolve(".kompile"));
+        try (var processes = new BackgroundProcessManager("mcp-owner", tempDir)) {
+            ManagedTestRunner runner = new ManagedTestRunner(tempDir) {
+                @Override
+                SubprocessAgentRunner createManagedRunner(String agentName, boolean injectMcpTools) {
+                    SubprocessAgentRunner created = super.createManagedRunner(agentName, injectMcpTools);
+                    // A child that read code about rate limiting, not a provider that limited it.
+                    fake.output = "StdioTaskTool.java:293: return ToolResult.error(displayName + \" is rate limited.\");";
+                    return created;
+                }
+            };
+            runner.setProcessTracking(processes, null);
+            String result = SessionEnvironment.call(
+                    Map.of(TaskLineage.PARENT_TASK_KEY, "bg-task-9-1"),
+                    () -> runner.runSubagent(AgentConfig.builder("claude").build(), "read the task tool"));
+            assertTrue(result.contains("completed"), result);
+
+            TaskRecord child = TaskLineage.registry(tempDir).listChildren("bg-task-9-1").get(0);
+            assertEquals(TaskRecord.Status.COMPLETED, child.getStatus());
+            assertEquals(TaskLineage.SUBAGENT_TYPE, child.getTaskType());
+            assertEquals("claude", child.getAgentName());
+            assertTrue(child.getTaskId().startsWith("subagent-claude-"), child.getTaskId());
+            assertEquals(processes.listAll().get(0).getOutputFile().toString(), child.getOutputPath());
+            assertTrue(child.getTranscriptPath().endsWith(child.getTaskId() + ".txt"), child.getTranscriptPath());
+            // What the child delegates in turn records the child as its parent.
+            assertEquals(child.getTaskId(), runner.fake.extraEnvironment.get(TaskLineage.PARENT_TASK_KEY));
+        }
+    }
+
+    @Test
+    void aStreamedResponseIsNotRepeatedInTheLog() throws Exception {
+        try (var processes = new BackgroundProcessManager("mcp-owner", tempDir)) {
+            ManagedTestRunner runner = new ManagedTestRunner(tempDir) {
+                @Override
+                SubprocessAgentRunner createManagedRunner(String agentName, boolean injectMcpTools) {
+                    SubprocessAgentRunner created = super.createManagedRunner(agentName, injectMcpTools);
+                    // The stream shows rendered markdown; the turn returns the raw text.
+                    fake.output = "  FINAL ANSWER";
+                    fake.response = "## Final answer";
+                    fake.streamedResponse = true;
+                    return created;
+                }
+            };
+            runner.setProcessTracking(processes, null);
+            String result = runner.runSubagent(AgentConfig.builder("claude").build(), "answer");
+
+            String log = processes.readOutput(processes.listAll().get(0).getId(), 100);
+            assertTrue(log.contains("FINAL ANSWER"), log);
+            assertFalse(log.contains("## Final answer"), log);
+            // The parent still gets the raw response.
+            assertTrue(result.contains("## Final answer"), result);
+        }
+    }
+
+    @Test
+    void anUnstreamedResponseStillReachesTheLog() throws Exception {
+        try (var processes = new BackgroundProcessManager("mcp-owner", tempDir)) {
+            ManagedTestRunner runner = new ManagedTestRunner(tempDir) {
+                @Override
+                SubprocessAgentRunner createManagedRunner(String agentName, boolean injectMcpTools) {
+                    SubprocessAgentRunner created = super.createManagedRunner(agentName, injectMcpTools);
+                    fake.output = "  tool call";
+                    fake.response = "## Final answer";
+                    return created;
+                }
+            };
+            runner.setProcessTracking(processes, null);
+            runner.runSubagent(AgentConfig.builder("claude").build(), "answer");
+
+            String log = processes.readOutput(processes.listAll().get(0).getId(), 100);
+            assertTrue(log.contains("## Final answer"), log);
+        }
+    }
+
+    @Test
+    void aClassifiedRateLimitNoticeStillFailsAsARateLimit() throws Exception {
+        Files.createDirectories(tempDir.resolve(".kompile"));
+        ManagedTestRunner runner = new ManagedTestRunner(tempDir) {
+            @Override
+            SubprocessAgentRunner createManagedRunner(String agentName, boolean injectMcpTools) {
+                SubprocessAgentRunner created = super.createManagedRunner(agentName, injectMcpTools);
+                fake.blockingNotice = "Claude usage limit reached; rate limit resets at 5pm";
+                return created;
+            }
+        };
+        assertThrows(RateLimitException.class,
+                () -> runner.runSubagent(AgentConfig.builder("claude").build(), "anything"));
+        TaskRecord record = TaskLineage.registry(tempDir).listAll().get(0);
+        assertEquals(TaskRecord.Status.FAILED, record.getStatus());
+        assertTrue(record.getResultSummary().contains("RateLimitException"), record.getResultSummary());
+    }
+
     private static CompletableFuture<String> runAsync(ManagedTestRunner runner) {
         return CompletableFuture.supplyAsync(() -> {
             try {
@@ -470,12 +571,39 @@ class DirectSubagentRunnerStdioTest {
         });
     }
 
-    static final class ManagedTestRunner extends DirectSubagentRunnerStdio {
+    @Test
+    void managedChildWithoutReportIsResumedBoundedTimesThenReleased() throws Exception {
+        ManagedTestRunner runner = new ManagedTestRunner(tempDir);
+        runner.fakePostOnTurn = 0;
+
+        String result = runner.runSubagent(AgentConfig.builder("codex").build(), "inspect managed tools");
+
+        List<String> messages = runner.fake.messages;
+        assertEquals(1 + SubagentReportGate.MAX_REMINDERS, messages.size(), messages.toString());
+        assertTrue(messages.get(1).startsWith("[Exit gate]"), messages.get(1));
+        assertTrue(result.contains("Subagent 'codex' completed"), result);
+    }
+
+    @Test
+    void managedChildPostingOnReminderIsReleasedWithItsRunIdTag() throws Exception {
+        ManagedTestRunner runner = new ManagedTestRunner(tempDir);
+        runner.fakePostOnTurn = 2;
+
+        runner.runSubagent(AgentConfig.builder("codex").build(), "inspect managed tools");
+
+        assertEquals(2, runner.fake.messages.size());
+        String runId = runner.fake.extraEnvironment.get("KOMPILE_PARENT_TASK_ID");
+        assertTrue(ProgressTool.hasRunReport(ProgressTool.reportSessionFor(null), runId), runId);
+    }
+
+    static class ManagedTestRunner extends DirectSubagentRunnerStdio {
         private final Path testWorkDir;
         private final RoleManager testRoleManager;
         final CountDownLatch runnerCreated = new CountDownLatch(1);
         volatile FakeManagedRunner fake;
         volatile boolean blockRunMessage;
+        /** The turn on which the fake child posts its progress report (0 = never). */
+        volatile int fakePostOnTurn = 1;
 
         ManagedTestRunner(Path workDir) {
             this(workDir, new TestRoleManager(workDir, Map.of(), null));
@@ -497,6 +625,7 @@ class DirectSubagentRunnerStdioTest {
         @Override
         SubprocessAgentRunner createManagedRunner(String agentName, boolean injectMcpTools) {
             fake = new FakeManagedRunner(agentName, testWorkDir, injectMcpTools, () -> blockRunMessage);
+            fake.postOnTurn = fakePostOnTurn;
             runnerCreated.countDown();
             return fake;
         }
@@ -537,11 +666,19 @@ class DirectSubagentRunnerStdioTest {
         volatile boolean cleanupCalled;
         volatile boolean cancelCalled;
         volatile String message;
+        final List<String> messages = new CopyOnWriteArrayList<>();
+        /** Like a compliant child, posts its progress report on this turn (0 = never). */
+        volatile int postOnTurn = 1;
         volatile String modelOverride;
         volatile String thinkingOverride;
         volatile Map<String, String> extraEnvironment = Map.of();
         volatile Consumer<String> outputConsumer;
         volatile RuntimeException failure;
+        volatile String output = "managed-output";
+        /** The raw text the turn returns; {@link #output} when unset. */
+        volatile String response;
+        volatile boolean streamedResponse;
+        volatile String blockingNotice;
 
         FakeManagedRunner(String agentName, Path workDir, boolean injectMcpTools,
                           java.util.function.BooleanSupplier blockRunMessage) {
@@ -582,7 +719,16 @@ class DirectSubagentRunnerStdioTest {
         @Override
         public String runMessage(String message, ChatHistory history, ChatSessionMetrics metrics) {
             this.message = message;
-            if (outputConsumer != null) outputConsumer.accept("managed-output");
+            messages.add(message);
+            if (outputConsumer != null) outputConsumer.accept(output);
+            if (injectMcpTools && messages.size() == postOnTurn) {
+                try {
+                    ProgressTool.post(ProgressTool.reportSessionFor(null), agentName, "", "fake report",
+                            ProgressTool.SOURCE_SUBAGENT, extraEnvironment.get("KOMPILE_PARENT_TASK_ID"));
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
             runStarted.countDown();
             if (blockRunMessage.getAsBoolean()) {
                 try {
@@ -592,7 +738,17 @@ class DirectSubagentRunnerStdioTest {
                 }
             }
             if (failure != null) throw failure;
-            return "managed-output";
+            return response != null ? response : output;
+        }
+
+        @Override
+        public String getBlockingNotice() {
+            return blockingNotice;
+        }
+
+        @Override
+        public boolean hasStreamedResponse() {
+            return streamedResponse;
         }
 
         @Override

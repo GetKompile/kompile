@@ -58,7 +58,7 @@ public final class WorkflowController {
     private static final int MAX_IDENTICAL_TOOL_FAILURES = 2;
     private static final Set<String> NON_MUTATING_SESSION_TOOLS = Set.of(
             "activate_tools", "edit_coordinator", "exit_plan_mode", "side_panel",
-            "sessions", "todoread", "todowrite", "todo_apply_batch");
+            "sessions", "todoread", "todowrite", "todo_apply_batch", "progress");
     private static final Set<String> READ_ONLY_SKILL_ACTIONS = Set.of(
             "list_skills", "get_skill", "generate_markdown", "expand_template",
             "scan_provider_skills");
@@ -97,7 +97,7 @@ public final class WorkflowController {
     private static final Set<String> NON_ARTIFACT_MUTATION_TOOLS = Set.of(
             "activate_tools", "browser", "channel", "edit_coordinator", "exit_plan_mode", "process",
             "role_manager", "sessions", "side_panel", "skill_manager", "task",
-            "todoread", "todowrite", "todo_apply_batch", "incident");
+            "todoread", "todowrite", "todo_apply_batch", "progress", "incident");
     private static final Pattern TODO_ID = Pattern.compile("Added task #([^:]+):");
     private static final Pattern CHECKPOINT_BEFORE_FIRST = Pattern.compile(
             "\\b(list|design|research|investigate|analy[sz]e|review|plan)\\b.{0,40}\\bfirst\\b");
@@ -700,9 +700,12 @@ public final class WorkflowController {
             case "incident" -> Set.of("get", "list", "search").contains(action);
             case "memory" -> Set.of("read", "list", "search", "recall", "types",
                     "scan_providers", "scan_provider", "read_claude", "read_claude_memory",
-                    "read_graph", "search_nodes", "open_nodes").contains(action);
+                    "read_graph", "search_nodes", "open_nodes").contains(action)
+                    || ("compact".equals(action)
+                        && (arguments == null || !arguments.path("apply").asBoolean(false)));
             case "semantic_memory" -> Set.of("search", "stats").contains(action);
-            case "enforcer_config", "project_config" -> READ_ONLY_CONFIG_ACTIONS.contains(action);
+            case "enforcer_config", "project_config", "policy_enforce" -> READ_ONLY_CONFIG_ACTIONS.contains(action)
+                    || ("policy_enforce".equals(normalized) && "list".equals(action));
             case "browser" -> READ_ONLY_BROWSER_ACTIONS.contains(action);
             case "task" -> READ_ONLY_SUBAGENT_TYPES.contains(arguments == null
                     ? "explore-quick"

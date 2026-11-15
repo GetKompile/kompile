@@ -112,6 +112,10 @@ public class TaskRecord {
     @JsonProperty("outputPath")
     private String outputPath;
 
+    /** The child's conversation transcript, when it keeps one apart from its live output. */
+    @JsonProperty("transcriptPath")
+    private String transcriptPath;
+
     @JsonProperty("resultSummary")
     private String resultSummary;
 

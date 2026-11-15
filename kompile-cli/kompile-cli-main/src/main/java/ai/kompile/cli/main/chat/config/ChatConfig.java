@@ -407,14 +407,21 @@ public class ChatConfig {
     /** Resolve and, when necessary, refresh the provider's request credential. */
     @JsonIgnore
     public OAuthProviderFlow.RequestAuth resolveRequestAuth() {
-        if ("none".equalsIgnoreCase(authenticationMethod)
+        // OpenCode's API-key route sends no HTTP request of its own: its key rides
+        // the turn transport as per-launch provider options. Resolve the stored
+        // key the same way a header provider would, so a saved credential is
+        // reused across new sessions instead of re-running the native sign-in.
+        boolean openCodeApiKeyRoute = isOpenCodeNative()
+                && "api-key".equalsIgnoreCase(authenticationMethod);
+        if (!openCodeApiKeyRoute
+                && ("none".equalsIgnoreCase(authenticationMethod)
                 || "native".equalsIgnoreCase(authenticationMethod)
                 // The claude CLI route sends no HTTP request: its selected setup
                 // token is resolved by resolveClaudeCodeToken() for the claude process.
                 || isClaudeCliNative()
                 // The agy CLI route sends no HTTP request either; agy's own Code
                 // Assist login owns the subscription, exactly like Claude Code.
-                || isAgyCliNative()) {
+                || isAgyCliNative())) {
             return null;
         }
         try {
@@ -422,13 +429,14 @@ public class ChatConfig {
         } catch (IOException e) {
             throw new AuthenticationException(provider, e);
         }
-        boolean oauthOnly = "oauth".equalsIgnoreCase(authenticationMethod);
+        boolean oauthOnly = "oauth".equalsIgnoreCase(authenticationMethod) && !openCodeApiKeyRoute;
         // Anthropic outside the Claude Code route (returned above) is its API-key
         // route. Anthropic OAuth belongs to Claude Code, so a Kompile-stored
         // Anthropic OAuth token is never sent. With no key this returns null like
         // any keyless provider; DirectLlmClient refuses to send the request.
         boolean anthropicApiKeyRoute = isClaudeCliNativeProvider(provider);
-        boolean apiKeyOnly = anthropicApiKeyRoute || "api-key".equalsIgnoreCase(authenticationMethod);
+        boolean apiKeyOnly = anthropicApiKeyRoute || openCodeApiKeyRoute
+                || "api-key".equalsIgnoreCase(authenticationMethod);
         if (!oauthOnly && apiKey != null && !apiKey.isBlank()) {
             return OAuthProviderFlow.RequestAuth.apiKey(apiKey);
         }
@@ -910,7 +918,12 @@ public class ChatConfig {
         if (isAgyCliNative()) return true;
         if (model == null || model.isBlank()) return false;
         // First-party Kompile serving and native OpenCode do not require an API key.
-        if ("kompile-local".equals(provider) || isOpenCodeNative()) return true;
+        if ("kompile-local".equals(provider) || isOpenCodeNative()) {
+            // OpenCode's API-key route still needs a resolvable key: stored, in
+            // memory or in the environment. Its native route needs none.
+            if ("api-key".equalsIgnoreCase(authenticationMethod)) return hasUsableCredential();
+            return true;
+        }
         if ("custom".equals(provider)) {
             if (baseUrl == null || baseUrl.isBlank()) return false;
             if ("oauth".equalsIgnoreCase(authenticationMethod)

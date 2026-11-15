@@ -192,4 +192,42 @@ class KompileTranscriptFormatTest {
         assertEquals(resumedProject.toAbsolutePath().normalize(),
                 KompileTranscriptFormat.resolveWorkingDirectory(transcript).orElseThrow());
     }
+
+    @Test
+    void readHeaderAndHarvestedCollectsMarkersInOnePassWithoutDisturbingTheHeader() throws Exception {
+        Path transcript = tempDir.resolve("markers.txt");
+        Files.writeString(transcript, """
+                ──── Conversation: markers ────
+                Started: 2026-11-14 10:00:00
+                Agent:   kompile
+                CWD:     /tmp/project
+
+                ──────────────────────────────────
+
+                > fix the thing
+
+                [harvested:native-a]
+
+                answer
+
+                [harvested:native-b]
+                [harvested-not-a-marker]
+                """, StandardCharsets.UTF_8);
+
+        var merged = KompileTranscriptFormat.readHeaderAndHarvested(transcript);
+
+        assertEquals("fix the thing", merged.header().title());
+        assertEquals("kompile", merged.header().agent());
+        assertEquals("/tmp/project", merged.header().workingDirectory());
+        assertEquals(List.of("native-a", "native-b"), merged.harvested());
+        // readHeader stays consistent with the merged pass.
+        assertEquals(merged.header().title(), KompileTranscriptFormat.readHeader(transcript).title());
+    }
+
+    @Test
+    void readHeaderAndHarvestedOnMissingFileReturnsUntitledAndEmptyMarkers() throws Exception {
+        var merged = KompileTranscriptFormat.readHeaderAndHarvested(null);
+        assertEquals("(untitled)", merged.header().title());
+        assertEquals(List.of(), merged.harvested());
+    }
 }

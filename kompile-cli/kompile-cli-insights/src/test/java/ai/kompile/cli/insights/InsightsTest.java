@@ -304,7 +304,9 @@ class InsightsTest {
         assertEquals(List.of("Judge: no verdicts yet", "Tools: no calls yet", "Tests: no milestones recorded"),
                 panel.lines());
         assertFalse(panel.live());
+        // The tools row also reads token totals from the shared usage journal, so it watches that too.
         assertEquals(List.of(new Panel.Watch(root, "s1"), new Panel.Watch(root, "s1.jsonl"),
+                new Panel.Watch(root, "tool-usage.jsonl"),
                 new Panel.Watch(root, TestMilestoneReader.MILESTONES_DIR)), panel.watches());
     }
 }

@@ -231,7 +231,7 @@ public class ToolRegistry {
                         CliTool delegate = effectiveDelegate();
                         return content.execute(id, params, executionScopedToolContext, delegate);
                     }
-                    return tool.execute(params, context);
+                    return withTmpRedirectNotes(context, tool.execute(params, context));
                 } finally {
                     if (product) {
                         // A synchronous probe can time out before its native HTTP/auth worker
@@ -270,9 +270,22 @@ public class ToolRegistry {
         CliTool tool = get(id);
         if (tool == null) return ToolResult.error("Unknown or unavailable tool: " + id);
         // Product personas deliberately have no generic shell execution authority.
-        if (productGuards) return tool.execute(params, context);
-        return ai.kompile.cli.main.chat.hooks.HookExecutor.execute(id, params, context,
-                input -> tool.execute(input, context));
+        if (productGuards) return withTmpRedirectNotes(context, tool.execute(params, context));
+        return withTmpRedirectNotes(context, ai.kompile.cli.main.chat.hooks.HookExecutor.execute(id, params, context,
+                input -> tool.execute(input, context)));
+    }
+
+    /**
+     * Appends any pending {@code /tmp} write-ban redirect notes from the context to the
+     * result output, so the agent always learns where a redirected file actually landed.
+     */
+    private static ToolResult withTmpRedirectNotes(ToolContext context, ToolResult result) {
+        if (context == null || result == null) return result;
+        String notes = context.drainTmpRedirectNotes();
+        if (notes == null || notes.isBlank()) return result;
+        String output = result.getOutput() == null || result.getOutput().isEmpty()
+                ? notes : result.getOutput() + "\n" + notes;
+        return new ToolResult(result.getTitle(), output, result.getMetadata(), result.isError());
     }
 
     public Collection<CliTool> all() {

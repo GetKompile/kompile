@@ -10,6 +10,7 @@
 #
 # Variants:
 #   cli-only      — CLI plus optional backend-bearing local serving JARs
+#   cli-remote    — model-free remote request CLI + JVM wrapper; no chat, no backend
 #   local         — CLI + native local execution workers; no staging/web/batch server
 #   full          — CLI native + all service exec JARs + bundled Java runtime
 #   hosted        — CLI + app-main + staging (for API-key/hosted LLM users)
@@ -136,7 +137,7 @@ fi
 if [ -z "${VARIANT}" ]; then
     echo "Usage: $0 <variant> [options]"
     echo ""
-    echo "Variants: cli-only, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+    echo "Variants: cli-only, cli-remote, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
     exit 1
 fi
 
@@ -214,6 +215,17 @@ case "${VARIANT}" in
         # carries the chat exec JAR. Server personas (app-main, crawl-manager),
         # the chat native image, and the bundled runtime stay excluded.
         CHAT_JAR=true
+        ;;
+    cli-remote)
+        # Model-free remote request CLI only. No chat handoff, no backend, no
+        # local serving: the executable talks to remote Chat Completions over
+        # HTTPS and runs nothing locally.
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
         ;;
     local)
         # Native folder-local execution only. Local crawl is a hidden mode of the
@@ -473,6 +485,12 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             fi
             JAVA_BUILD_ALSO_MAKE=true
             ;;
+        cli-remote)
+            # Remote request CLI reactor boundary. Maven's also-make closure
+            # supplies the dependency-free chat-contract and transport modules.
+            JAVA_BUILD_MODULES=":kompile-cli-remote"
+            JAVA_BUILD_ALSO_MAKE=true
+            ;;
         local)
             # Keep the Java reactor at the local execution boundary. app-main is
             # included only because it currently owns the dedicated VLM entrypoint;
@@ -706,6 +724,24 @@ if [ "${SKIP_NATIVE}" = false ]; then
                 cd kompile-cli/kompile-model-cli
                 "${MVN}" package "${NATIVE_BUILD_FLAG}" -DskipTests "${MAVEN_BUILD_ARGS[@]}" \
                     2>&1 | tee /tmp/kompile-model-native.log
+            ) &
+            PIDS+=($!)
+            throttle_native_build
+        fi
+    fi
+
+    # Standalone model-free remote request CLI native. Same sibling-image contract:
+    # the exec jar is the jar-fallback form; native dists prefer bin/kompile-remote.
+    if [ "${CLI_NATIVE}" = true ]; then
+        REMOTE_CLI_TARGET="kompile-cli/kompile-cli-remote/target/kompile-remote${EXE_SUFFIX}"
+        if [ -f "${REMOTE_CLI_TARGET}" ] && [ "${SKIP_JAVA_BUILD}" = true ]; then
+            echo "  kompile-remote: using existing binary"
+        else
+            echo "  kompile-remote: building native image..."
+            (
+                cd kompile-cli/kompile-cli-remote
+                "${MVN}" package "${NATIVE_BUILD_FLAG}" -DskipTests "${MAVEN_BUILD_ARGS[@]}" \
+                    2>&1 | tee /tmp/kompile-remote-native.log
             ) &
             PIDS+=($!)
             throttle_native_build
@@ -990,9 +1026,20 @@ if [ "${CLI_NATIVE}" = true ] && [ ! -x "${DIST_DIR}/bin/kompile-model${EXE_SUFF
     exit 1
 fi
 
+# The remote request CLI is the same sibling-image contract: native preferred,
+# exec jar fallback (lib/kompile-remote.jar is copied below with the other jars).
+REMOTE_CLI_BIN="kompile-cli/kompile-cli-remote/target/kompile-remote${EXE_SUFFIX}"
+if [ "${CLI_NATIVE}" = true ] && [ -f "${REMOTE_CLI_BIN}" ]; then
+    cp "${REMOTE_CLI_BIN}" "${DIST_DIR}/bin/kompile-remote${EXE_SUFFIX}"
+    chmod +x "${DIST_DIR}/bin/kompile-remote${EXE_SUFFIX}"
+    normalize_elf_portability "${DIST_DIR}/bin/kompile-remote${EXE_SUFFIX}"
+    echo "  bin/kompile-remote${EXE_SUFFIX} ($(du -h "${REMOTE_CLI_BIN}" | cut -f1))"
+fi
+
 # Copy the shaded CLI uber JAR into lib/ for the JVM/JBang tier (and for the
-# existing native distributions that expose a JVM fallback).
-if [ "${INCLUDE_CLI_JAR}" = true ]; then
+# existing native distributions that expose a JVM fallback). The cli-remote
+# variant is remote-only and must not carry the backend-bearing main CLI.
+if [ "${INCLUDE_CLI_JAR}" = true ] && [ "${VARIANT}" != "cli-remote" ]; then
     CLI_SHADED_JAR="kompile-cli/kompile-cli-main/target/kompile-cli-main-${VERSION}-shaded.jar"
     if [ -f "${CLI_SHADED_JAR}" ]; then
         cp "${CLI_SHADED_JAR}" "${DIST_DIR}/lib/kompile-cli.jar"
@@ -1008,7 +1055,7 @@ if [ "${INCLUDE_CLI_JAR}" = true ]; then
         fi
     fi
 fi
-if [ "${CLI_NATIVE}" = false ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
+if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
     echo "  ERROR: JVM distribution requires lib/kompile-cli.jar" >&2
     exit 1
 fi
@@ -1017,8 +1064,36 @@ if [ "${VARIANT}" = full ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
     exit 1
 fi
 
+# Model-free remote request CLI. Optional everywhere except the cli-remote
+# variant, where it is the product: absence is a packaging error.
+REMOTE_JAR_PATH="kompile-cli/kompile-cli-remote/target/kompile-cli-remote-${VERSION}-exec.jar"
+if [ ! -f "${REMOTE_JAR_PATH}" ]; then
+    REMOTE_JAR_PATH=$(find kompile-cli/kompile-cli-remote/target -maxdepth 1 \
+        -type f -name '*-exec.jar' -print -quit 2>/dev/null || true)
+fi
+if [ -n "${REMOTE_JAR_PATH}" ] && [ -f "${REMOTE_JAR_PATH}" ]; then
+    cp "${REMOTE_JAR_PATH}" "${DIST_DIR}/lib/kompile-remote.jar"
+    echo "  lib/kompile-remote.jar ($(du -h "${REMOTE_JAR_PATH}" | cut -f1))"
+elif [ "${VARIANT}" = "cli-remote" ]; then
+    echo "  ERROR: cli-remote distribution requires lib/kompile-remote.jar" >&2
+    exit 1
+else
+    echo "  NOTE: kompile-cli-remote exec jar not built — lib/kompile-remote.jar absent (optional component)"
+fi
+if [ "${VARIANT}" = "cli-remote" ]; then
+    REMOTE_WRAPPER_SRC="kompile-dist/src/main/scripts/kompile-remote.sh"
+    if [ ! -f "${REMOTE_WRAPPER_SRC}" ]; then
+        echo "  ERROR: missing remote CLI wrapper: ${REMOTE_WRAPPER_SRC}" >&2
+        exit 1
+    fi
+    cp "${REMOTE_WRAPPER_SRC}" "${DIST_DIR}/bin/kompile-remote.sh"
+    chmod +x "${DIST_DIR}/bin/kompile-remote.sh"
+    echo "  bin/kompile-remote.sh (JVM wrapper)"
+fi
+
 # The JBang wrapper is also installed as bin/kompile so a jars-only archive
-# keeps the canonical command name without shadowing native bin/kompile.
+# keeps the canonical command name without shadowing native bin/kompile. In a
+# cli-remote archive it resolves lib/kompile-remote.jar (see kompile.sh).
 if [ "${JARS_ONLY}" = true ]; then
     CLI_WRAPPER_SRC="kompile-dist/src/main/scripts/kompile.sh"
     if [ ! -f "${CLI_WRAPPER_SRC}" ]; then
@@ -1280,6 +1355,7 @@ require_native_component() {
 
 if [ "${CLI_NATIVE}" = true ]; then
     require_native_component "model CLI" "kompile-model${EXE_SUFFIX}"
+    require_native_component "remote CLI" "kompile-remote${EXE_SUFFIX}"
 fi
 if [ "${APP_NATIVE}" = true ]; then
     require_component_forms "server" "kompile-server" "kompile-server.jar"
@@ -1465,7 +1541,9 @@ fi
 
 # A jars-only CLI carries the standalone delegated command JARs beside the
 # main CLI uber JAR. MainCommand resolves these exact names through lib/.
-if [ "${JARS_ONLY}" = true ]; then
+# The cli-remote variant ships only the remote request CLI — no delegated
+# children, no Lite app, no backend-bearing artifacts.
+if [ "${JARS_ONLY}" = true ] && [ "${VARIANT}" != "cli-remote" ]; then
     for CLI_CHILD in \
         "kompile-cli/kompile-agent-cli/target:kompile-agent.jar" \
         "kompile-cli/kompile-app-cli/target:kompile-app-cli.jar" \
@@ -1659,6 +1737,7 @@ cat > "${DIST_DIR}/.dist-info.json" << EOF
   "buildDate": "$(date -Iseconds)",
   "components": {
     "cli": $(component_forms kompile kompile-cli.jar),
+    "remote-cli": $(component_forms kompile-remote kompile-remote.jar),
     "agent-cli": $(component_forms kompile-agent kompile-agent.jar),
     "model-cli": $(component_forms kompile-model kompile-model.jar),
     "server": $(component_forms kompile-server kompile-server.jar),

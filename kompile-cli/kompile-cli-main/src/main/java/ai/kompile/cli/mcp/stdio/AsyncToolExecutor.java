@@ -84,8 +84,11 @@ public class AsyncToolExecutor {
                 + "-" + taskCounter.incrementAndGet();
         BackgroundTask task = new BackgroundTask(taskId, toolName);
         tasks.put(taskId, task);
-        // The pool outlives the call; the work still belongs to the caller's session.
-        Callable<ToolResult> work = SessionEnvironment.wrap(callable);
+        // The pool outlives the call; the work still belongs to the caller's session. It also
+        // runs as this background task, so the lineage it records is found by the returned id.
+        Map<String, String> overlay = new LinkedHashMap<>(SessionEnvironment.current());
+        overlay.put(TaskLineage.BACKGROUND_TASK_KEY, taskId);
+        Callable<ToolResult> work = () -> SessionEnvironment.call(overlay, callable);
         if (onStarted != null) {
             try {
                 onStarted.accept(task.toStatus());

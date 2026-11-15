@@ -124,41 +124,85 @@ final class ConversationLedgerJournal {
 
     /** expectedVersion concerns conversation state; revision also orders native bindings. */
     void append(long expectedVersion, long newVersion, String kind, Object payload) throws IOException {
-        locked(() -> {
-            installPending();
-            requireCurrent(expectedVersion);
-            validateCommit(expectedVersion, newVersion, kind, payload);
-            byte[] record = encode(revision + 1, newVersion, kind, mapper.valueToTree(payload));
-            long start = offset;
-            try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
-                channel.position(start);
-                try {
-                    writeFully(channel, record);
-                    commitHook.beforeForce();
-                    channel.force(true); // Nothing is acknowledged before this succeeds.
-                    rememberFingerprint();
-                } catch (IOException failure) {
+        // An interrupted writing thread makes every FileChannel operation fail with a
+        // message-less ClosedByInterruptException (turn cancellation leaves the flag set).
+        // Refuse before touching the journal: no bytes are written, the state is never
+        // poisoned, and the interruption signal stays available to the caller.
+        if (Thread.currentThread().isInterrupted())
+            throw new IOException("Conversation journal append skipped: the writing thread is interrupted");
+        try {
+            locked(() -> {
+                installPending();
+                requireCurrent(expectedVersion);
+                validateCommit(expectedVersion, newVersion, kind, payload);
+                byte[] record = encode(revision + 1, newVersion, kind, mapper.valueToTree(payload));
+                long start = offset;
+                try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+                    channel.position(start);
                     try {
-                        channel.truncate(start);
-                        channel.force(true);
+                        writeFully(channel, record);
+                        commitHook.beforeForce();
+                        channel.force(true); // Nothing is acknowledged before this succeeds.
                         rememberFingerprint();
-                    } catch (IOException rollback) {
-                        poisoned = true;
-                        failure.addSuppressed(rollback);
+                    } catch (IOException failure) {
+                        try {
+                            channel.truncate(start);
+                            channel.force(true);
+                            rememberFingerprint();
+                        } catch (IOException rollback) {
+                            if (!rollbackRecovery(start, failure, rollback)) {
+                                poisoned = true;
+                                failure.addSuppressed(rollback);
+                            }
+                        }
+                        throw failure;
                     }
-                    throw failure;
                 }
-            }
-            lastStart = start;
-            lastRecord = record;
-            offset += record.length;
-            revision++;
-            version = newVersion;
-            if (payload instanceof ConversationLedger.Event event) lastSequence = event.sequence();
-            if (payload instanceof ConversationLedger.CompactionCheckpoint checkpoint)
-                coveredThrough = checkpoint.coveredThroughSequence();
-            return null;
-        });
+                lastStart = start;
+                lastRecord = record;
+                offset += record.length;
+                revision++;
+                version = newVersion;
+                if (payload instanceof ConversationLedger.Event event) lastSequence = event.sequence();
+                if (payload instanceof ConversationLedger.CompactionCheckpoint checkpoint)
+                    coveredThrough = checkpoint.coveredThroughSequence();
+                return null;
+            });
+        } catch (IOException failure) {
+            if (failure.getMessage() != null) throw failure;
+            // Interrupted and async-closed channels carry no message; the surfaced
+            // warning must still name what failed instead of printing "null".
+            throw new IOException("Conversation journal append failed: "
+                    + failure.getClass().getSimpleName(), failure);
+        }
+    }
+
+    /**
+     * Redo a failed rollback on a fresh channel. An interrupt closes the writing
+     * channel — the journal itself is not damaged, so the truncation is retried and
+     * a later append may proceed instead of permanently poisoning this instance.
+     * The failing exception decides, not the thread's flag: throwing the interrupt
+     * ({@code AbstractInterruptibleChannel.end()}) consumes the flag.
+     */
+    private boolean rollbackRecovery(long start, IOException failure, IOException rollback) {
+        boolean channelClosedByInterrupt = failure instanceof java.nio.channels.ClosedByInterruptException
+                || failure instanceof java.nio.channels.ClosedChannelException
+                || rollback instanceof java.nio.channels.ClosedByInterruptException
+                || rollback instanceof java.nio.channels.ClosedChannelException;
+        if (!channelClosedByInterrupt && !Thread.currentThread().isInterrupted()) return false;
+        // Recovery I/O must not be interrupted: truncate and force are interruptible
+        // blocking operations on every channel. The signal is restored afterwards.
+        boolean interrupted = Thread.interrupted();
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            channel.truncate(start);
+            channel.force(true);
+            rememberFingerprint();
+            return true;
+        } catch (IOException e) {
+            return false;
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
     }
 
     private void validateCommit(long expected, long next, String kind, Object payload) throws IOException {

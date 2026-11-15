@@ -56,6 +56,11 @@
             <outputDirectory>bin</outputDirectory>
             <fileMode>0755</fileMode>
         </file>
+        <file>
+            <source>${project.build.directory}/portable-bin/kompile-remote</source>
+            <outputDirectory>bin</outputDirectory>
+            <fileMode>0755</fileMode>
+        </file>
 
         <!-- ============ kompile-app-main: unified server binary ============
              The `kompile-server` binary handles both the main RAG server and all
@@ -123,6 +128,15 @@
             <source>${project.parent.basedir}/kompile-cli/kompile-cli-main/target/kompile-cli-main-${project.version}-shaded.jar</source>
             <outputDirectory>lib</outputDirectory>
             <destName>kompile-cli.jar</destName>
+        </file>
+
+        <!-- ============ kompile-remote shaded exec JAR (jar fallback) ============
+            Model-free remote request CLI; bin/kompile-remote is preferred when
+            present, this exec jar is the JVM fallback. -->
+        <file>
+            <source>${project.parent.basedir}/kompile-cli/kompile-cli-remote/target/kompile-cli-remote-${project.version}-exec.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <destName>kompile-remote.jar</destName>
         </file>
 
         <!-- ============ JBang catalog and quick-start guide (at archive root) ============

@@ -22,15 +22,15 @@ import java.util.Map;
  * which Google account to authorize — signing in again with another account
  * simply stores that account's credential.
  *
- * <p>Kompile ships no client registration. {@code kompile auth login gemini} asks
- * for a Google "Desktop app" OAuth client once and keeps it in
- * {@code ~/.kompile/config/oauth-clients.json}; {@code KOMPILE_GEMINI_CLIENT_ID} /
- * {@code KOMPILE_GEMINI_CLIENT_SECRET} supply one instead.</p>
+ * <p>Kompile ships no client registration. The registration resolves at run time —
+ * environment pins, the {@code oauth-clients.json} store, then gemini-cli's own
+ * published client (see {@link GeminiClientIdResolver}) — and the user's own
+ * Google "Desktop app" OAuth client is the fallback the login prompt stores.</p>
  */
 public final class GeminiCodeAssistOAuthFlow implements OAuthProviderFlow {
-    static final String PROVIDER_ID = "gemini";
-    static final String CLIENT_ID_ENV = "KOMPILE_GEMINI_CLIENT_ID";
-    static final String CLIENT_SECRET_ENV = "KOMPILE_GEMINI_CLIENT_SECRET";
+    public static final String PROVIDER_ID = "gemini";
+    public static final String CLIENT_ID_ENV = "KOMPILE_GEMINI_CLIENT_ID";
+    public static final String CLIENT_SECRET_ENV = "KOMPILE_GEMINI_CLIENT_SECRET";
 
     private static final String AUTHORIZATION_ENDPOINT =
             "https://accounts.google.com/o/oauth2/v2/auth";
@@ -84,8 +84,14 @@ public final class GeminiCodeAssistOAuthFlow implements OAuthProviderFlow {
         if (!"browser".equals(method)) {
             throw new IOException("Unsupported Google Gemini login method: " + method);
         }
-        String clientId = clientId();
-        String clientSecret = clientSecret();
+        // The registration resolves at run time (environment, the oauth-clients
+        // store, gemini-cli's published client, then a prompt the login stores);
+        // see {@link GeminiClientIdResolver} for why it is no longer shipped.
+        GeminiClientIdResolver.Resolved registration = new GeminiClientIdResolver(http)
+                .resolve(CLIENT_ID_ENV, CLIENT_SECRET_ENV, PROVIDER_ID, displayName(),
+                        interaction);
+        String clientId = registration.clientId();
+        String clientSecret = registration.clientSecret();
 
         OAuthSupport.Pkce pkce = OAuthSupport.generatePkce();
         String state = OAuthSupport.randomState();
@@ -160,15 +166,15 @@ public final class GeminiCodeAssistOAuthFlow implements OAuthProviderFlow {
     @Override
     public ManagedCredential refresh(ManagedCredential credential)
             throws IOException, InterruptedException {
-        String clientId = credential.getMetadata("clientId");
-        if (clientId == null || clientId.isBlank()) {
-            clientId = clientId();
-        }
-        String clientSecret = clientSecret();
-        return requestToken(clientId, clientSecret, Map.of(
+        // A refresh token is bound to the client it was consented under; the resolver
+        // pins that id and only re-resolves the secret when the credential carries one.
+        GeminiClientIdResolver.Resolved registration = new GeminiClientIdResolver(http)
+                .resolveRefresh(credential.getMetadata("clientId"), CLIENT_ID_ENV,
+                        CLIENT_SECRET_ENV, PROVIDER_ID, displayName());
+        return requestToken(registration.clientId(), registration.clientSecret(), Map.of(
                 "grant_type", "refresh_token",
-                "client_id", clientId,
-                "client_secret", clientSecret,
+                "client_id", registration.clientId(),
+                "client_secret", registration.clientSecret(),
                 "refresh_token", credential.getRefresh()), credential);
     }
 
@@ -253,50 +259,6 @@ public final class GeminiCodeAssistOAuthFlow implements OAuthProviderFlow {
                 Thread.currentThread().interrupt();
             }
             return null;
-        }
-    }
-
-    private static String clientId() throws IOException {
-        String stored = storedClientField(true);
-        if (stored != null) {
-            return stored;
-        }
-        String configured = System.getenv(CLIENT_ID_ENV);
-        if (configured == null || configured.isBlank()) {
-            throw new IOException("Google Gemini login needs an OAuth client registration. "
-                    + "Run `kompile auth login gemini` and follow the prompt, or set "
-                    + CLIENT_ID_ENV + " and " + CLIENT_SECRET_ENV
-                    + " (Google Cloud console > Credentials > OAuth client ID > Desktop app).");
-        }
-        return configured.trim();
-    }
-
-    private static String clientSecret() throws IOException {
-        String stored = storedClientField(false);
-        if (stored != null) {
-            return stored;
-        }
-        String configured = System.getenv(CLIENT_SECRET_ENV);
-        if (configured == null || configured.isBlank()) {
-            throw new IOException("Google Gemini login needs the OAuth client secret. "
-                    + "Run `kompile auth login gemini` and follow the prompt, or set "
-                    + CLIENT_SECRET_ENV + ".");
-        }
-        return configured.trim();
-    }
-
-    /** The client id or secret from the local oauth-clients store; absent store yields null. */
-    private static String storedClientField(boolean clientId) {
-        try {
-            OAuthClientSettings.ClientCredentials credentials =
-                    OAuthClientSettings.create().read(PROVIDER_ID);
-            if (credentials == null) {
-                return null;
-            }
-            String value = clientId ? credentials.clientId() : credentials.clientSecret();
-            return value == null || value.isBlank() ? null : value.trim();
-        } catch (IOException unreadable) {
-            return null; // fall back to the environment without masking the real error
         }
     }
 }

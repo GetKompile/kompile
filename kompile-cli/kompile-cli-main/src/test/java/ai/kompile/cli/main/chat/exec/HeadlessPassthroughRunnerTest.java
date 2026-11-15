@@ -598,4 +598,27 @@ class HeadlessPassthroughRunnerTest {
         var direct = config("claude"); direct.setPassthroughManaged(false);
         assertNotEquals(0, runner.run(options(UUID.randomUUID().toString(), false, direct, new ArrayList<>())).exitCode());
     }
+
+    /** A fresh web turn on a vendor route titles the session: the first prompt now, like the standard runner. */
+    @Test void aFreshWebTurnTitlesTheSessionFromItsFirstPrompt() throws Exception {
+        var stubs = new ArrayList<Stub>();
+        var runner = new HeadlessPassthroughRunner(directory.resolve("native"), (framework, cwd, cfg, skip) -> {
+            Stub stub = new Stub(framework, cwd); stubs.add(stub); return stub;
+        }, new ChatWorkspaceStore(directory.resolve("workspace.json")), routed -> null, (f, t, c) -> "native-id");
+        String session = UUID.randomUUID().toString();
+        var events = new ArrayList<HeadlessRunEvent>();
+        assertEquals(0, runner.run(options(session, false, config("qwen"), events)
+                .withWebInput(command(session, "Fix authentication fast"))).exitCode());
+        var titles = events.stream().filter(event -> event.type() == HeadlessRunEvent.Type.SESSION_TITLE).toList();
+        assertEquals(1, titles.size());
+        assertEquals("Fix authentication fast", titles.get(0).text());
+        assertEquals("Fix authentication fast", new ChatHistory(session).readSessionTitle());
+        // The stored title survives later turns; no second generation on an existing title.
+        var resumed = new ArrayList<HeadlessRunEvent>();
+        assertEquals(0, runner.run(options("again", session, true, config("qwen"), resumed)
+                .withWebInput(command(session, "again"))).exitCode());
+        var resumedTitles = resumed.stream().filter(event -> event.type() == HeadlessRunEvent.Type.SESSION_TITLE).toList();
+        assertEquals(1, resumedTitles.size());
+        assertEquals("Fix authentication fast", resumedTitles.get(0).text());
+    }
 }

@@ -900,6 +900,17 @@ public final class McpBundleToolLoader implements AutoCloseable {
         List<RemoteTool> listTools() throws Exception;
         RemoteCallResult callTool(String name, JsonNode params) throws Exception;
 
+        /**
+         * Cancellation-aware call. The supplier is polled while the exchange is in
+         * flight; when it fires, the server is told to cancel and the wait ends
+         * with a McpCancelledException. Endpoints that cannot cooperate fall back
+         * to the plain call (the caller's interrupt still breaks most waits).
+         */
+        default RemoteCallResult callTool(String name, JsonNode params,
+                                          java.util.function.BooleanSupplier cancelled) throws Exception {
+            return callTool(name, params);
+        }
+
         /** Only capability-advertised catalogs are acquired; absence remains explicit metadata. */
         default boolean advertisesCatalog(String kind) { return false; }
         default List<JsonNode> listCatalog(String kind) throws Exception {
@@ -946,6 +957,10 @@ public final class McpBundleToolLoader implements AutoCloseable {
         @Override public RemoteCallResult callTool(String name, JsonNode params) throws Exception {
             return renderResult(client.callTool(name, params));
         }
+        @Override public RemoteCallResult callTool(String name, JsonNode params,
+                                                   java.util.function.BooleanSupplier cancelled) throws Exception {
+            return renderResult(client.callTool(name, params, cancelled));
+        }
         @Override public java.util.Optional<String> describePromptResourceCatalog(String query) {
             try {
                 JsonNode catalog = client.promptResourceCatalog();
@@ -976,6 +991,10 @@ public final class McpBundleToolLoader implements AutoCloseable {
         @Override public List<RemoteTool> listTools() throws Exception { return client.listTools(); }
         @Override public RemoteCallResult callTool(String name, JsonNode params) throws Exception {
             return renderResult(client.callTool(name, params));
+        }
+        @Override public RemoteCallResult callTool(String name, JsonNode params,
+                                                   java.util.function.BooleanSupplier cancelled) throws Exception {
+            return renderResult(client.callTool(name, params, cancelled));
         }
         @Override public void close() { client.close(); }
     }
@@ -1047,8 +1066,12 @@ public final class McpBundleToolLoader implements AutoCloseable {
             if (mandate != null) return ToolResult.error(mandate.getCorrectionPrompt());
             // Permission/validation rejection is known not to have invoked the remote tool.
             context.checkPermission(permissionKey(), "Call MCP " + serverId + "/" + info.name());
+            if (context.isAborted()) {
+                // A cancel that lands before the call is also known outcome: nothing was invoked.
+                throw new ToolExecutionException("Cancelled by user");
+            }
             try {
-                RemoteCallResult result = client.callTool(info.name(), params);
+                RemoteCallResult result = client.callTool(info.name(), params, context::isAborted);
                 if (result.error()) {
                     return ToolResult.error(result.content());
                 }
@@ -1063,6 +1086,12 @@ public final class McpBundleToolLoader implements AutoCloseable {
                         : ToolResult.success("MCP " + serverId + "/" + info.name(),
                                 result.content(), result.extraContent());
             } catch (Exception e) {
+                if (e instanceof McpCancelledException) {
+                    // The server was told to cancel (notifications/cancelled): the remote
+                    // side stops its work, so this is a deliberate known outcome — not a
+                    // lost request that leaves the server possibly mutating.
+                    throw new ToolExecutionException("Cancelled by user", e);
+                }
                 // isError above is a completed business result. A failed transport wait is
                 // different: the server may still be mutating, even after this call returns.
                 ToolRegistry owner = context.getToolRegistry();

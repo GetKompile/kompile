@@ -177,7 +177,7 @@ class SessionInsightsPanelTest {
 
     @Test
     void withoutAnInsightsToolReadsTheProjectsOwnData() {
-        List<String> topics = List.of("judge", "tools", "tests", "crawl", "graph");
+        List<String> topics = List.of("judge", "tools", "tests", "disk", "messages", "crawl", "graph");
 
         assertEquals(topics, List.copyOf(SessionInsightsPanel.sessionInsights(
                 new ToolContext("chat-1", null, null, tempDir, new ToolRegistry(mapper)), tempDir, null).topics()));

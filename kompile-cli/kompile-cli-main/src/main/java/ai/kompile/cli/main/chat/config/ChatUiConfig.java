@@ -118,9 +118,11 @@ public final class ChatUiConfig {
         bindings.put("focus", "ctrl-x r");
         ObjectNode content = root.putObject("content");
         for (String kind : List.of("assistant", "thinking")) putPolicy(content, kind, "full", "off");
-        for (String kind : List.of("tool", "process", "subagent", "todos", "sources", "custom")) {
+        for (String kind : List.of("tool", "process", "subagent", "sources", "custom")) {
             putPolicy(content, kind, "focused".equals(preset) ? "none" : "full", "classic".equals(preset) ? "off" : "collapsed");
         }
+        // The task plan is conversation state, not tool output: focused keeps it inline.
+        putPolicy(content, "todos", "full", "classic".equals(preset) ? "off" : "collapsed");
         putPolicy(content, "reminders", "summary", "collapsed");
         putPolicy(content, "notification", "summary", "collapsed");
         putPolicy(content, "error", "classic".equals(preset) ? "full" : "summary", "classic".equals(preset) ? "off" : "expanded");

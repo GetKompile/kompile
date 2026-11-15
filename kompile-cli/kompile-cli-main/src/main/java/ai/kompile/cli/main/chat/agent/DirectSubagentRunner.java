@@ -32,7 +32,9 @@ import ai.kompile.cli.main.chat.config.TokenCountResult;
 import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
-import ai.kompile.cli.main.chat.config.DirectLlmClient;
+import ai.kompile.cli.main.chat.enforcer.CoordinationMessageMandate;
+import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
 
 import ai.kompile.cli.main.chat.harness.LoopDetector;
 import ai.kompile.cli.main.chat.permission.PermissionService;
@@ -44,6 +46,8 @@ import ai.kompile.cli.main.chat.workflow.WorkflowLaunch;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeam;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeamEnforcement;
+import ai.kompile.cli.mcp.stdio.TaskLineage;
+import ai.kompile.cli.mcp.stdio.TaskRecord;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -126,6 +130,10 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         private final LoopDetector loopDetector = new LoopDetector();
         private final AtomicInteger overflowRecoveryCount = new AtomicInteger();
         private final ConcurrentLinkedQueue<String> followUps = new ConcurrentLinkedQueue<>();
+        /** Exit gate: whether this run posted a progress report, and how often it was asked to. */
+        private volatile boolean reportPosted;
+        private int reportReminders;
+        private boolean reportToolOffered;
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final AtomicBoolean cancelled;
         private final AtomicBoolean terminalClaimed = new AtomicBoolean(false);
@@ -218,6 +226,9 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
     @Override
     public String runSubagent(AgentConfig agent, String prompt, ToolContext parentContext,
                               SubagentRunOptions options) throws Exception {
+        // Startup is interruptable: a cancel key before the child does any work
+        // must not wait for the first model stream to notice it.
+        if (parentContext.isAborted()) throw new InterruptedException("Subagent cancelled before launch");
         boolean resumable = options != null && options.effectiveResumable();
         if (resumable && agent.getWorkflowParticipant() != null
                 && !agent.getWorkflowParticipant().isBlank()) {
@@ -291,6 +302,12 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             systemPrompt = systemPrompt.isBlank()
                     ? projectPrompt : systemPrompt.strip() + "\n\n" + projectPrompt;
         }
+        // The parent's memory rides the system prompt, which compaction never summarizes.
+        String memoryBrief = MemoryTool.subagentMemoryBrief(parentContext.getWorkingDirectory());
+        if (!memoryBrief.isBlank()) {
+            systemPrompt = systemPrompt.isBlank()
+                    ? memoryBrief : systemPrompt.strip() + "\n\n" + memoryBrief;
+        }
         if (workflow != null) {
             systemPrompt = systemPrompt.isBlank()
                     ? workflow.participantBrief() : systemPrompt.strip() + "\n\n" + workflow.participantBrief();
@@ -343,7 +360,10 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         trimSessions();
         session.running.set(true);
         session.ownerThread = Thread.currentThread();
+        joinCoordination(session, prompt);
+        TaskLineage.Handle lineage = startLineage(subagentId, agent, label, prompt, parentContext);
         try {
+            if (parentContext.isAborted()) throw new InterruptedException("Subagent cancelled during startup");
             // Startup callbacks are inside the cleanup boundary too: a failed
             // observer must not strand the active ledger's writer lock.
             if (lifecycleListener != null) {
@@ -359,8 +379,11 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                         renderer.renderReminderSection(reminderContent), parentContext);
             }
             notifyStatus(subagentId, "starting");
-            return runConversation(session, prompt, startTime);
+            String result = TaskLineage.callAs(subagentId, () -> runConversation(session, prompt, startTime));
+            lineage.completed(result);
+            return result;
         } catch (Exception e) {
+            endLineage(lineage, e, subagentCancelled);
             notifyStatus(subagentId, "failed · " + e.getClass().getSimpleName());
             emitActivity(subagentId, "failed · " + e.getClass().getSimpleName(),
                     renderer.renderSubagentError(label, e.getMessage()), parentContext);
@@ -369,6 +392,26 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             finishRun(session);
         }
         }
+    }
+
+    /** Record the run so {@code task_transcript} finds it, and its delegations, by its id. */
+    private static TaskLineage.Handle startLineage(String id, AgentConfig agent, String label, String prompt,
+                                                   ToolContext parentContext) {
+        return TaskLineage.start(parentContext.getWorkingDirectory(), TaskRecord.builder()
+                .taskId(id)
+                .taskType(TaskLineage.SUBAGENT_TYPE)
+                .agentName(agent.getName())
+                .roleName(agent.getRoleName())
+                .description(label)
+                .promptSummary(prompt)
+                .sessionId(id)
+                .build());
+    }
+
+    private static void endLineage(TaskLineage.Handle lineage, Exception failure, AtomicBoolean cancelled) {
+        String detail = failure.getClass().getSimpleName() + ": " + failure.getMessage();
+        if (failure instanceof InterruptedException || cancelled.get()) lineage.cancelled(detail);
+        else lineage.failed(detail);
     }
 
     /**
@@ -476,6 +519,12 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             systemPrompt = systemPrompt.isBlank()
                     ? projectPrompt : systemPrompt.strip() + "\n\n" + projectPrompt;
         }
+        // The parent's memory rides the system prompt, which compaction never summarizes.
+        String memoryBrief = MemoryTool.subagentMemoryBrief(parentContext.getWorkingDirectory());
+        if (!memoryBrief.isBlank()) {
+            systemPrompt = systemPrompt.isBlank()
+                    ? memoryBrief : systemPrompt.strip() + "\n\n" + memoryBrief;
+        }
         DirectSubagentSupervision.Contract contract = parentContext.getSubagentSupervision();
         if (contract == null) {
             var localWorkflow = new ai.kompile.cli.main.chat.workflow.WorkflowController(
@@ -532,6 +581,8 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         trimSessions();
         session.running.set(true);
         session.ownerThread = Thread.currentThread();
+        joinCoordination(session, "resumed: " + prompt);
+        TaskLineage.Handle lineage = startLineage(sessionId, agent, label, "resumed: " + prompt, parentContext);
         try {
             if (lifecycleListener != null) {
                 lifecycleListener.onSubagentStart(sessionId, label,
@@ -543,8 +594,11 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                             StringUtils.truncate(prompt, 80)),
                     parentContext);
             notifyStatus(sessionId, "starting");
-            return runConversation(session, prompt, startTime);
+            String result = TaskLineage.callAs(sessionId, () -> runConversation(session, prompt, startTime));
+            lineage.completed(result);
+            return result;
         } catch (Exception e) {
+            endLineage(lineage, e, subagentCancelled);
             notifyStatus(sessionId, "failed · " + e.getClass().getSimpleName());
             emitActivity(sessionId, "failed · " + e.getClass().getSimpleName(),
                     renderer.renderSubagentError(label, e.getMessage()), parentContext);
@@ -653,6 +707,9 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
 
     private String runConversation(DirectSession session, String prompt, long startTime) throws Exception {
         session.loopDetector.reset();
+        // Each run (including a resume) owes its own report.
+        session.reportPosted = false;
+        session.reportReminders = 0;
         session.transcript.message("user", prompt);
         var previousCancellationCheck = session.client.getCancellationCheck();
         session.client.setCancellationCheck(() -> session.loopDetector.isTerminated()
@@ -717,6 +774,10 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 if (!session.supervision.permitsTool(toolDefinitions.get(i).path("name").asText()))
                     toolDefinitions.remove(i);
             }
+            session.reportToolOffered = false;
+            for (JsonNode definition : toolDefinitions) {
+                if ("progress".equals(definition.path("name").asText())) session.reportToolOffered = true;
+            }
             // Model-aware auto-compaction, mirroring main chat: when the next request
             // would cross the trigger, Tier 1 shrinks old tool/assistant bodies in
             // place first — it is legal mid-exchange and keeps call/result ids intact.
@@ -765,7 +826,9 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             session.compactor.appendUser(outboundMessage);
             session.telemetry.beginRequest();
             DirectLlmClient.StreamResult result = session.client.streamChat(
-                    outboundMessage, session.systemPrompt + "\n\n" + session.supervision.systemPrompt(), toolDefinitions,
+                    outboundMessage, session.systemPrompt + "\n\n" + session.supervision.systemPrompt()
+                            + (session.reportToolOffered ? "\n\n" + SubagentReportGate.GUIDANCE : ""),
+                    toolDefinitions,
                     pendingToolResults, session.modelOverride);
             session.compactor.recordReportedTokens(result.contextInputTokens());
             if (loopDetector.isTerminated() && !session.cancelled.get()
@@ -863,6 +926,17 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 if (loopDetector.afterAssistantText(result.text).shouldStopTurn()) {
                     throw stopLoop(session, loopDetector);
                 }
+                // Exit gate: hold the exit until the child posts its progress report. The
+                // answer so far is kept; the reminder turn only adds the report.
+                if (session.reportToolOffered && !session.reportPosted && session.followUps.isEmpty()
+                        && session.reportReminders < SubagentReportGate.MAX_REMINDERS) {
+                    session.reportReminders++;
+                    emitActivity(session.id, "exit gate", renderer.renderSubagentStatus(session.label,
+                            "no progress report yet; asking for one"), session.parentContext);
+                    currentMessage = SubagentReportGate.reminder(null);
+                    pendingToolResults = null;
+                    continue;
+                }
                 String correction = session.supervision.beforeCompletion(fullResponse.toString());
                 if (correction != null) {
                     fullResponse.setLength(0);
@@ -911,6 +985,16 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 String callSummary = TerminalRenderer.summarizeToolCall(tc.name, rawInput, 88);
                 emitActivity(session.id, callSummary + " …",
                         renderer.renderToolCallStart(tc.name, rawInput), session.parentContext);
+                String mailRefusal = mailboxMandate(session.id, tc.name, rawInput);
+                if (mailRefusal != null) {
+                    session.compactor.appendToolResult(tc.name, tc.id, mailRefusal);
+                    session.transcript.toolComplete(tc.id, mailRefusal, true);
+                    toolResults.add(new ToolCallResultInput(tc.id, tc.name, mailRefusal, true));
+                    emitActivity(session.id, callSummary + " ✗ mailbox has pending messages",
+                            renderer.renderSubagentToolCall(tc.name, rawInput, ToolResult.error(mailRefusal)),
+                            session.parentContext);
+                    continue;
+                }
                 ToolContext subContext = new ToolContext(
                         session.id,
                         session.agent,
@@ -924,6 +1008,8 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 // scopes edit-lock ownership so they arbitrate against each other.
                 subContext.setCoordinationAgent(session.id);
                 subContext.bindCoordinator(session.parentContext.getCoordinator());
+                // Reports go to the orchestrator's log, tagged with this run.
+                subContext.bindProgressReport(ProgressTool.reportSessionFor(session.parentContext), session.id);
                 subContext.linkAbortCheck(
                         () -> session.cancelled.get() || session.parentContext.isAborted());
                 subContext.setOutputConsumer(session.parentContext.getOutputConsumer());
@@ -939,6 +1025,9 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                             });
                     loopDetector.afterToolResult(tc.name, executedArguments.get(),
                             toolResult.getOutput(), toolResult.isError());
+                    if (!toolResult.isError() && SubagentReportGate.isReportPost(tc.name, executedArguments.get())) {
+                        session.reportPosted = true;
+                    }
                     String outcome = TerminalRenderer.summarizeToolResult(toolResult, 72);
                     emitActivity(session.id,
                             callSummary + (toolResult.isError() ? " ✗ " : " ✓ ") + outcome,
@@ -1142,6 +1231,9 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         // under its coordination identity now, before anyone is told it ended. A later
         // follow-up run re-registers what it needs.
         EditCoordinatorTool.releaseAgentLocks(toolRegistry, session.id);
+        // Off the bus until a follow-up or resume; mail sent meanwhile waits in its mailbox.
+        CoordinationStateManager coordinator = EditCoordinatorTool.coordinatorOf(toolRegistry);
+        if (coordinator != null) coordinator.deregisterHostedAgent(session.id);
         try {
             finishStream(session);
             session.transcript.finish();
@@ -1159,6 +1251,29 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         }
     }
 
+    /**
+     * Put the run on the coordination bus under the subagent's own id, so mail addressed to
+     * it lands in a mailbox it reads (see {@link #mailboxMandate}) instead of nowhere.
+     */
+    private void joinCoordination(DirectSession session, String task) {
+        CoordinationStateManager coordinator = EditCoordinatorTool.coordinatorOf(toolRegistry);
+        if (coordinator == null) return;
+        coordinator.registerHostedAgent(session.id, StringUtils.truncate(task, 200),
+                session.agent.getName(), 1);
+    }
+
+    /**
+     * The refusal for a child tool call while the subagent's OWN mailbox holds unhandled mail,
+     * or null. Same rule as the main chat loop, against the subagent's mailbox — never its
+     * parent's, which only the parent may read and answer.
+     */
+    String mailboxMandate(String subagentId, String toolName, String rawInput) {
+        EnforcerToolCallDecision mandate = CoordinationMessageMandate.evaluate(
+                toolName, rawInput, EditCoordinatorTool.coordinatorOf(toolRegistry), subagentId);
+        return mandate == null ? null
+                : "Not executed: " + mandate.blockMessage() + "\n" + mandate.getCorrectionPrompt();
+    }
+
     private void startQueuedRun(DirectSession session) {
         if (session.cancelled.get() || session.followUps.isEmpty()
                 || !session.running.compareAndSet(false, true)) return;
@@ -1166,6 +1281,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         String first = session.followUps.poll();
         Thread worker = new Thread(sessionContext.wrap(() -> {
             session.ownerThread = Thread.currentThread();
+            joinCoordination(session, first);
             try {
                 String result;
                 try (SubagentAdmission.Lease admission = SubagentAdmission.acquire(session.provider, session.modelOverride)) {

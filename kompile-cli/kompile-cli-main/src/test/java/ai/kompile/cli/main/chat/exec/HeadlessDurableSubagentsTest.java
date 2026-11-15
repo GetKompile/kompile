@@ -2,6 +2,7 @@ package ai.kompile.cli.main.chat.exec;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.chat.agent.AgentRunController;
+import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.agent.SubagentResumeMetadata;
 import ai.kompile.cli.main.chat.agent.SubagentResumeService;
 import ai.kompile.cli.main.chat.config.ChatConfig;
@@ -76,11 +77,21 @@ class HeadlessDurableSubagentsTest {
             assertEquals(0, result.exitCode(), result.text());
             assertTrue(result.text().contains("child continued"), result.text());
             assertTrue(completedAfterProvider.get());
-            assertEquals(1, requests.size(), "only the resumed child's request, never parent/title requests");
-            assertTrue(requests.get(0).contains("old child prompt"));
+            // The real host registry offers `progress`, so the resumed child owes its own report
+            // (SubagentReportGate: "each run, including a resume"). This fixture never posts one, so
+            // after its turn the child itself is asked for it MAX_REMINDERS times. All of those are the
+            // child's requests; a parent turn or a title request would change the count or the content.
+            assertEquals(1 + SubagentReportGate.MAX_REMINDERS, requests.size(),
+                    "the resumed child's turn plus its own exit-gate reminders, never parent/title requests");
             assertTrue(requests.get(0).contains("follow up from browser"));
-            assertFalse(requests.get(0).contains("PARENT-CONTENT"));
-            assertFalse(requests.get(0).contains("must never reach a model"));
+            assertFalse(requests.get(0).contains("[Exit gate]"), "the child's own turn is not a reminder");
+            for (int i = 0; i < requests.size(); i++) {
+                String request = requests.get(i);
+                assertTrue(request.contains("old child prompt"), "request " + i + " must be the child's own conversation");
+                assertFalse(request.contains("PARENT-CONTENT"), "request " + i + " must not carry the parent transcript");
+                assertFalse(request.contains("must never reach a model"), "request " + i + " must not carry the browser display text");
+                if (i > 0) assertTrue(request.contains("[Exit gate]"), "request " + i + " must be the child's exit-gate reminder");
+            }
             assertEquals(original, Files.readString(parentTranscript));
             var service = new SubagentResumeService(mapper);
             assertEquals(parent, service.metadataFor(id).parentSession());

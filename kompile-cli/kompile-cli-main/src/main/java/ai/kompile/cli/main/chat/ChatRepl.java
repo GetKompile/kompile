@@ -52,6 +52,7 @@ import ai.kompile.cli.main.chat.exec.ChatAttachmentLoader;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
 import ai.kompile.cli.main.chat.config.ModelCatalogSelection;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
+import ai.kompile.cli.main.chat.config.ModelRouteCatalog;
 import ai.kompile.cli.main.chat.config.SetupWizard;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerDiagnostics;
@@ -61,6 +62,7 @@ import ai.kompile.cli.main.chat.enforcer.EnforcerPolicy;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
 import ai.kompile.cli.main.chat.enforcer.KeywordEnforcerEvaluator;
 import ai.kompile.cli.main.chat.enforcer.JudgeControl;
+import ai.kompile.cli.main.chat.enforcer.JudgementLog;
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
 import ai.kompile.cli.main.chat.harness.JudgeBackend;
 import ai.kompile.cli.main.chat.harness.JudgeBackendFactory;
@@ -75,6 +77,7 @@ import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeam;
+import ai.kompile.cli.main.coordination.CoordinationMessage;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
 import ai.kompile.cli.main.chat.skill.SkillConfig;
@@ -83,7 +86,9 @@ import ai.kompile.cli.main.chat.tools.*;
 import ai.kompile.cli.main.chat.tui.KompileTui;
 import ai.kompile.cli.main.chat.tui.StatusBar;
 import ai.kompile.utils.AnsiConstants;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.jline.reader.Binding;
 import org.jline.reader.History;
 import org.jline.reader.LineReader;
@@ -113,6 +118,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -205,6 +211,8 @@ public class ChatRepl implements AutoCloseable {
     private final AtomicBoolean auxiliarySupervisionActive = new AtomicBoolean(false);
     final BackgroundProcessManager processManager;
     private final CoordinationStateManager coordinationManager;
+    /** Sends and receives agent broadcasts over the edit-coordinator message bus. */
+    private final AgentBroadcastManager broadcastManager;
     private final SharedProcessMirror sharedProcessMirror;
     private final ProjectActivityController projectActivityController;
     private final ConversationActivityService conversationActivityService;
@@ -358,6 +366,8 @@ public class ChatRepl implements AutoCloseable {
     private final AtomicBoolean acceptingProcessWakeups = new AtomicBoolean(false);
     private final BackgroundProcessManager.MonitorCallback processExitWakeListener =
             (entry, monitor) -> sessionContext.wrap(() -> handleProcessExitWakeup(entry, monitor)).run();
+    /** Watchdog kills of processes this session does not own (orphans, other sessions' commands). */
+    private final Consumer<String> watchdogNoticeListener = this::showWatchdogNotice;
     /** Alerts the agent about running subagents that stopped reporting; interactive sessions only. */
     private volatile SubagentIdleWatchdog subagentIdleWatchdog;
     private final TerminalRenderer renderer;
@@ -366,6 +376,8 @@ public class ChatRepl implements AutoCloseable {
     private volatile ScheduledLoopManager scheduledLoopManager;
     private volatile ScheduledLoopManager globalScheduledLoopManager;
     private volatile BoundedLoopManager boundedLoopManager;
+    private volatile ScheduledLoopManager broadcastLoopManager;
+    private volatile PolicyEnforceManager policyEnforceManager;
     /** Stable instance so the static listener registry can remove exactly what was added. */
     private final UsageLimitAutoContinue.UsageWindowListener usageWindowListener =
             this::pauseLoopsForUsageLimitWindow;
@@ -378,6 +390,21 @@ public class ChatRepl implements AutoCloseable {
     private final MessageQueue messageQueue;
     /** Queue item currently leased into the JLine input buffer for editing. */
     private volatile String editingQueuedMessageId;
+
+    /**
+     * Questions a tool host raised through the wake bridge and this chat must
+     * answer. The user's next submitted line becomes the oldest pending
+     * question's answer (written into the host's answer file), exactly how a
+     * local question is answered through {@link QuestionTool#submitAnswer}.
+     */
+    private final Deque<PendingHostQuestion> pendingHostQuestions = new ConcurrentLinkedDeque<>();
+
+    /** Set at final disposal: further host questions are cancel-acknowledged, never queued. */
+    private volatile boolean hostQuestionsClosed;
+
+    private record PendingHostQuestion(String questionId, Path answerPath, String header,
+                                       String question, List<PassthroughStreamParser.QuestionOption> options,
+                                       boolean multiple) {}
 
     // Flag to track if LLM is currently processing a response
     private volatile boolean llmBusy = false;
@@ -554,12 +581,20 @@ public class ChatRepl implements AutoCloseable {
         // Create background process manager for this session
         this.processManager = new BackgroundProcessManager(sessionId, workDir);
         this.coordinationManager = new CoordinationStateManager(workDir, sessionId, objectMapper);
+        this.broadcastManager = new AgentBroadcastManager(coordinationManager, sessionId);
         // Mirror processes owned by other sessions (the MCP process tool runs in its
         // own JVM) into processManager so the activity panel shows the real trail.
         this.sharedProcessMirror = new SharedProcessMirror(processManager, coordinationManager, sessionId);
         // A monitored process the MCP server launched for this chat's agent wakes the
         // chat when it ends, as a local monitor does.
-        this.sharedProcessMirror.setMonitorListener(processExitWakeListener);
+        // A wake this chat cannot take (it is starting or stopping) is refused, so the mirror
+        // keeps it awaited and offers it again, to this chat or to the next one on the session.
+        this.sharedProcessMirror.setMonitorListener((entry, monitor) -> {
+            AtomicBoolean taken = new AtomicBoolean();
+            sessionContext.wrap(() -> taken.set(handleProcessExitWakeup(entry, monitor))).run();
+            if (!taken.get()) throw new IllegalStateException("Chat is not taking process wakeups");
+        });
+        this.sharedProcessMirror.keepAwaitedWakes();
 
         this.toolRegistry = ToolRegistryFactory.create(
                 objectMapper, baseUrl != null ? baseUrl : "", agentRegistry,
@@ -775,6 +810,7 @@ public class ChatRepl implements AutoCloseable {
                 sessionContext.wrapConsumer(this::handleBackgroundTaskCompletion);
         backgroundTaskManager.addCompletionListener(completionListener::accept);
         processManager.addMonitorListener(processExitWakeListener);
+        processManager.addWatchdogNoticeListener(watchdogNoticeListener);
         if (directClient != null) {
             // Claude Code's tasks are rows of the process panel, and a turn it
             // starts by itself once a task finishes is shown as a chat turn.
@@ -908,6 +944,8 @@ public class ChatRepl implements AutoCloseable {
     public CrawlRunStore getCrawlRunStore() { return crawlRunStore; }
     public boolean isForceAgentic() { return forceAgentic; }
     ReminderManager getReminderManager() { return reminderManager; }
+    /** {@code /policy-enforce}; null until the interactive chat has started. */
+    PolicyEnforceManager getPolicyEnforceManager() { return policyEnforceManager; }
     ContinueManager getContinueManager() { return continueManager; }
 
     /** Presentation is optional; a failed/unsupported preview never rejects an attachment. */
@@ -1779,6 +1817,7 @@ public class ChatRepl implements AutoCloseable {
             }
         } finally {
             closeSubagentIdleWatchdog();
+            broadcastManager.close();
             coordinationManager.shutdown();
             closeDashboardReports();
             closeProcessTimelineBinding();
@@ -2181,6 +2220,30 @@ public class ChatRepl implements AutoCloseable {
         // The mirror mutates shared rows in place; its change listener makes the
         // panel, status bar, and an opened log view follow MCP-tool launches live.
         sharedProcessMirror.start();
+        // Broadcasts from other agents arrive as queued user messages and show up
+        // in the queue display; one pass now catches anything sent while closed.
+        // A wake a tool host raised for this chat (another session's watched process ended,
+        // resources freed, an edit lock was released) enters the running turn like a local
+        // completion event. The handler is read per call: initializeInteractive rebuilds it.
+        broadcastManager.setWakeSink(message -> {
+            // A tool host's interactive question must reach the user, not the model
+            // turn: present it above the input and hold the user's next line as the
+            // answer. Returned true so the bridge acknowledges the wake.
+            if (acceptHostQuestionWake(message)) return true;
+            if (forceAgentic || !acceptingProcessWakeups.get()) return false;
+            // The bridge acknowledges what this returns true for, so true has to mean the
+            // handler recorded the event for delivery, not merely that it was offered.
+            AtomicBoolean taken = new AtomicBoolean();
+            sessionContext.<String>wrapConsumer(event ->
+                    taken.set(messageHandler.handleExternalMessage(event))).accept(message);
+            return taken.get();
+        });
+        broadcastManager.startQueueBridge(messageQueue,
+                sessionContext.wrapConsumer(this::showBroadcastArrival),
+                this::dispatchQueuedMessageAfterTurnRelease);
+        // Tool hosts launched for this chat route their wakes and mail here from now on.
+        coordinationManager.advertiseWakeBridge(true);
+        broadcastManager.drainNow(messageQueue);
         tui.addResizeListener(activityRedraw);
         projectActivityController.start(activityRedraw);
         testMilestoneDisplay = new TestMilestoneDisplay(conversationActivityService.storage(),
@@ -2307,7 +2370,9 @@ public class ChatRepl implements AutoCloseable {
         // crawl runs use runHeadless(), never reach this initialization, and stay one-shot.
         getScheduledLoopManager();
         getGlobalScheduledLoopManager();
+        startPolicyEnforcement();
         processManager.addMonitorListener(processExitWakeListener);
+        processManager.addWatchdogNoticeListener(watchdogNoticeListener);
         messageHandler.startAcceptingExternalMessages();
         acceptingProcessWakeups.set(true);
         installResourceWakeups();
@@ -2332,7 +2397,130 @@ public class ChatRepl implements AutoCloseable {
 
     /** Queue edits retain priority over host slash commands. */
     boolean ownsInteractiveInput() {
-        return editingQueuedMessageId != null || permissionService.hasPendingPrompt();
+        return editingQueuedMessageId != null || permissionService.hasPendingPrompt()
+                || QuestionTool.hasPendingQuestion() || !pendingHostQuestions.isEmpty();
+    }
+
+    /**
+     * Intercept a {@code wake.question} payload from a tool host: parse it,
+     * present the question above the live input editor, and hold the user's next
+     * line as its answer. False leaves the wake to the ordinary queue path.
+     */
+    private boolean acceptHostQuestionWake(String message) {
+        if (message == null || message.isBlank() || !message.strip().startsWith("{")) {
+            return false;
+        }
+        JsonNode payload;
+        try {
+            payload = objectMapper.readTree(message);
+        } catch (IOException parseFailure) {
+            return false;
+        }
+        String questionId = payload.path("questionId").asText("");
+        String answerPath = payload.path("answerPath").asText("");
+        String question = payload.path("question").asText("");
+        if (questionId.isBlank() || answerPath.isBlank() || question.isBlank()) {
+            return false;
+        }
+        Path answer = Path.of(answerPath).toAbsolutePath().normalize();
+        Path questionsDir = coordinationManager.getProjectRoot()
+                .resolve(".kompile").resolve("coordination").resolve("questions");
+        if (!answer.startsWith(questionsDir.toAbsolutePath().normalize())) {
+            // Not a path this chat's tool hosts write: leave the wake to the
+            // ordinary queue path instead of writing user text there.
+            return false;
+        }
+        List<PassthroughStreamParser.QuestionOption> options = new ArrayList<>();
+        for (JsonNode option : payload.path("options")) {
+            String label = option.path("label").asText("").trim();
+            if (!label.isBlank()) {
+                options.add(new PassthroughStreamParser.QuestionOption(label,
+                        option.path("description").asText("").trim()));
+            }
+        }
+        boolean multiple = payload.path("multiple").asBoolean(false);
+        PendingHostQuestion pending = new PendingHostQuestion(questionId,
+                answer, payload.path("header").asText(""), question, options, multiple);
+        if (hostQuestionsClosed) {
+            // Final disposal already ran: the waiting host must not hang on the
+            // full deadline for a question nobody can answer any more.
+            answerHostQuestionSilently(pending, null);
+            return true;
+        }
+        pendingHostQuestions.add(pending);
+        presentHostQuestion(pending);
+        return true;
+    }
+
+    /** Render one host question above the live input editor (mirror of a permission prompt). */
+    private void presentHostQuestion(PendingHostQuestion pending) {
+        StringBuilder body = new StringBuilder();
+        if (!pending.header().isBlank()) {
+            body.append(pending.header()).append("\n\n");
+        }
+        body.append(pending.question());
+        for (int i = 0; i < pending.options().size(); i++) {
+            PassthroughStreamParser.QuestionOption option = pending.options().get(i);
+            body.append("\n  ").append(i + 1).append(". ").append(option.label());
+            if (!option.description().isEmpty()) {
+                body.append(" — ").append(option.description());
+            }
+        }
+        if (!pending.options().isEmpty()) {
+            body.append("\n\n  Reply with ").append(pending.multiple()
+                    ? "number(s) or label(s) separated by commas" : "a number or label")
+                    .append(", or your own answer.");
+        }
+        try {
+            ChatCompleter.printAbove("");
+            ChatCompleter.printAbove(ascii.panel("Agent Question", body.toString()));
+            ChatCompleter.printAbove(renderer.dim("  Your next line answers this question."));
+        } catch (RuntimeException ignored) {
+            // A disposed view must never break the wake drain.
+        }
+    }
+
+    /** Route one submitted line to the oldest pending host question. False when none is pending. */
+    private boolean submitHostQuestionAnswer(String line) {
+        PendingHostQuestion pending = pendingHostQuestions.pollFirst();
+        if (pending == null) {
+            return false;
+        }
+        return answerHostQuestionSilently(pending, line);
+    }
+
+    /** Deliver one answer, keeping the question pending for a retry when the write fails. */
+    private boolean answerHostQuestionSilently(PendingHostQuestion pending, String line) {
+        try {
+            QuestionHostBridge.writeAnswer(pending.answerPath(), line == null ? "" : line.strip());
+            if (line != null) {
+                ChatCompleter.printAbove(renderer.dim("  → Sent: " + line.strip()));
+            }
+        } catch (IOException writeFailure) {
+            if (hostQuestionsClosed) {
+                return true; // the waiting host was already cancelled; drop silently
+            }
+            ChatCompleter.printAbove(renderer.yellow("  ! Could not deliver the answer to the agent ("
+                    + writeFailure.getMessage() + "); try again."));
+            pendingHostQuestions.addFirst(pending);
+        }
+        return true;
+    }
+
+    /** Cancel every pending host question on shutdown: the host stops waiting immediately. */
+    private void cancelHostQuestions() {
+        hostQuestionsClosed = true;
+        // The bridge stops advertising this chat, so a host asking later fails
+        // fast instead of waiting for an answer this REPL can no longer give.
+        coordinationManager.advertiseWakeBridge(false);
+        PendingHostQuestion pending;
+        while ((pending = pendingHostQuestions.pollFirst()) != null) {
+            try {
+                QuestionHostBridge.writeAnswer(pending.answerPath(), null);
+            } catch (IOException ignored) {
+                // The host then times out instead, which is the pre-bridge behaviour.
+            }
+        }
     }
 
     boolean submitInteractiveLine(String line) throws Exception {
@@ -2343,6 +2531,8 @@ public class ChatRepl implements AutoCloseable {
             return true;
         }
         if (permissionService.submitPromptResponse(line)) return true;
+        if (QuestionTool.submitAnswer(line)) return true;
+        if (submitHostQuestionAnswer(line)) return true;
         if (line == null || line.isBlank()) return true;
 
         String trimmed = line.trim();
@@ -2426,6 +2616,8 @@ public class ChatRepl implements AutoCloseable {
                 editingQueuedMessageId = null;
             }
             permissionService.cancelPendingPrompts();
+            QuestionTool.cancelPendingQuestions();
+            cancelHostQuestions();
             try {
                 if (reader != null) reader.getHistory().save();
             } catch (IOException historyFailure) {
@@ -2734,11 +2926,87 @@ public class ChatRepl implements AutoCloseable {
                 + renderer.dim(" (fired " + loop.getFireCount() + "x total)"));
     }
 
+    /**
+     * {@code /policy-enforce}: arms this session's policy audits. Each audit is a {@code task}
+     * subagent run; violations reach the agent through the judge's interrupting feedback path.
+     */
+    private void startPolicyEnforcement() {
+        if (policyEnforceManager != null) return;
+        PolicyEnforceManager manager = PolicyEnforceManager.builder(objectMapper, sessionId, workingDirectory)
+                .runner(this::runPolicyAudit)
+                .enforcer(message -> messageHandler.handleUserFeedback(message, true))
+                .notices(sessionContext.wrapConsumer(ChatCompleter::showNotice))
+                .transcript(chatHistory::getTranscriptFile)
+                .judgements(JudgementLog.forSession(sessionId)::record)
+                .auditExecutor(audit -> {
+                    Thread thread = new Thread(sessionContext.wrap(audit), "policy-audit");
+                    thread.setDaemon(true);
+                    thread.start();
+                })
+                .renderer(renderer)
+                .build();
+        manager.start();
+        policyEnforceManager = manager;
+    }
+
+    /**
+     * One policy audit through the chat's own {@code task} tool: the same launch path, subagent
+     * panel row, permissions and model policy as a task the agent delegates.
+     */
+    private String runPolicyAudit(PolicyEnforceManager.Auditor auditor, String prompt) throws Exception {
+        ObjectNode params = objectMapper.createObjectNode();
+        params.put("description", "policy audit");
+        params.put("prompt", prompt);
+        auditor.taskArguments().forEach(params::put);
+        params.put("background", false);
+        AgentConfig agent = agenticLoop != null ? agenticLoop.getCurrentAgentConfig() : null;
+        if (agent == null) agent = agentRegistry.get(localAgentName);
+        if (agent == null) agent = agentRegistry.getDefault();
+        ToolContext context = new ToolContext(sessionId, agent, permissionService, workingDirectory, toolRegistry);
+        ToolResult result = toolRegistry.execute("task", params, context);
+        if (result.isError()) throw new IllegalStateException(result.getOutput());
+        return result.getOutput();
+    }
+
+    /**
+     * Bare {@code /policy-enforce}: the editor for items, trigger and every auditor {@code task}
+     * argument. Models are listed by the same route discovery as {@code resolve_model}.
+     */
+    void openPolicyEnforceWizard(ReminderManager.Scope scope) {
+        PolicyEnforceManager policy = policyEnforceManager;
+        if (policy == null) return;
+        LineReader reader = activeReader;
+        if (reader == null) {
+            ChatCompleter.printAbove(policy.handleCommand(scope, "status"));
+            return;
+        }
+        PickerHistoryState history = beginPickerHistory(reader);
+        ChatCompleter.setTemporaryWindowActive(true);
+        try {
+            String result = PolicyEnforceWizard.run(reader, policy,
+                    new ModelRouteCatalog(() -> chatConfig),
+                    agentRegistry.getSubagents().stream().map(AgentConfig::getName).toList(),
+                    roleManager.getAllRoles().stream().map(role -> role.getName()).sorted().toList(),
+                    scope, tui::updateTemporaryWindow, tui::closeTemporaryWindow);
+            if (result != null) ChatCompleter.printAbove(result);
+        } catch (IOException | RuntimeException e) {
+            ChatCompleter.showNotice("Policy enforcement wizard failed: " + e.getMessage());
+        } finally {
+            endPickerHistory(reader, history);
+            ChatCompleter.setTemporaryWindowActive(false);
+            tui.closeTemporaryWindow();
+        }
+    }
+
     private void shutdownScheduledLoops() {
+        PolicyEnforceManager policy = policyEnforceManager;
+        if (policy != null) policy.close();
         ScheduledLoopManager sessionLoops = scheduledLoopManager;
         if (sessionLoops != null) sessionLoops.shutdown();
         ScheduledLoopManager globalLoops = globalScheduledLoopManager;
         if (globalLoops != null && !hostManaged) globalLoops.shutdown();
+        ScheduledLoopManager broadcastLoops = broadcastLoopManager;
+        if (broadcastLoops != null) broadcastLoops.shutdown();
         BoundedLoopManager bounded = boundedLoopManager;
         if (usageWindowListenerRegistered) {
             usageWindowListenerRegistered = false;
@@ -2787,35 +3055,114 @@ public class ChatRepl implements AutoCloseable {
         }));
     }
 
+    /** Broadcast arrival: the message is already queued; surface it and repaint the queue display. */
+    private void showBroadcastArrival(String notice) {
+        ChatCompleter.showNotice(renderer.cyan(notice));
+        statusBar.requestRedraw();
+    }
+
+    /**
+     * Send a message to every other active agent through the edit-coordinator
+     * message bus. Each recipient's bridge queues it as if the user had typed it.
+     */
+    List<CoordinationMessage> broadcastToAgents(String message) {
+        return broadcastManager.broadcast(message == null ? "" : message.strip());
+    }
+
+    /**
+     * Broadcast loops: like {@link #getScheduledLoopManager()} but each fire sends
+     * the loop's message to every other active agent instead of prompting this chat.
+     */
+    ScheduledLoopManager getBroadcastLoopManager() {
+        ScheduledLoopManager existing = broadcastLoopManager;
+        if (existing != null) return existing;
+        synchronized (this) {
+            if (broadcastLoopManager == null) {
+                broadcastLoopManager = new ScheduledLoopManager(
+                        sessionContext.wrapConsumer(this::dispatchBroadcastLoop),
+                        broadcastLoopStateFile(sessionId));
+            }
+            return broadcastLoopManager;
+        }
+    }
+
+    /** Broadcast-loop state lives beside the session's ordinary loops, under its own name. */
+    private static Path broadcastLoopStateFile(String sessionId) {
+        String safeId = sessionId == null || sessionId.isBlank()
+                ? "unknown-session"
+                : sessionId.replaceAll("[^A-Za-z0-9._-]", "_");
+        return KompileHome.homeDirectory().toPath()
+                .resolve("conversations")
+                .resolve(safeId + ".broadcast-loops.json")
+                .toAbsolutePath().normalize();
+    }
+
+    void dispatchBroadcastLoop(String message) {
+        if (message == null || message.isBlank()) return;
+        String normalizedMessage = message.strip();
+        ChatCompleter.showNotice(renderer.cyan("  📡 Broadcast loop fired")
+                + renderer.dim(" → " + StringUtils.truncate(normalizedMessage, 60)));
+        try {
+            List<CoordinationMessage> delivered = broadcastManager.broadcast(normalizedMessage);
+            if (delivered.isEmpty()) {
+                ChatCompleter.showNotice(renderer.yellow(
+                        "  📡 No other active agents to receive the broadcast"));
+            } else {
+                ChatCompleter.showNotice(renderer.cyan("  📡 Queued for "
+                        + delivered.size() + " agent"
+                        + (delivered.size() == 1 ? "" : "s") + ": "
+                        + delivered.stream().map(CoordinationMessage::getTargetSessionId)
+                        .collect(Collectors.joining(", "))));
+            }
+        } catch (RuntimeException failure) {
+            ChatCompleter.showNotice(renderer.yellow(
+                    "  📡 Broadcast failed: " + failure.getMessage()));
+        }
+    }
+
     void installResourceWakeups() {
         if (!forceAgentic) {
             coordinationManager.activityWaits().setWakeHandler(sessionId, sessionContext.wrapConsumer(message -> {
-                if (!acceptingProcessWakeups.get()) {
+                // The registry retries a wake whose handler throws.
+                if (!acceptingProcessWakeups.get() || !messageHandler.handleExternalMessage(message)) {
                     throw new IllegalStateException("Chat is not accepting resource wakeups");
                 }
-                messageHandler.handleExternalMessage(message);
             }));
             // A watched edit lock was released: wake the agent so it can retry the blocked edit.
             coordinationManager.editLockMonitors().setWakeHandler(sessionId, sessionContext.wrapConsumer(message -> {
-                if (!acceptingProcessWakeups.get()) {
+                if (!acceptingProcessWakeups.get() || !messageHandler.handleExternalMessage(message)) {
                     throw new IllegalStateException("Chat is not accepting edit-lock wakeups");
                 }
-                messageHandler.handleExternalMessage(message);
             }));
         }
     }
 
-    private void handleProcessExitWakeup(BackgroundProcessManager.ProcessEntry entry,
-                                         BackgroundProcessManager.ProcessMonitor monitor) {
-        if (!acceptingProcessWakeups.get() || forceAgentic || entry == null
-                || monitor == null) {
-            return;
+    /**
+     * @return false when this chat could not take the wake right now, so a caller that can
+     *         keep it should; true when it was taken or there was nothing to deliver
+     */
+    private boolean handleProcessExitWakeup(BackgroundProcessManager.ProcessEntry entry,
+                                            BackgroundProcessManager.ProcessMonitor monitor) {
+        if (forceAgentic || entry == null || monitor == null) return true;
+        if (!acceptingProcessWakeups.get()
+                || !messageHandler.handleExternalMessage(processCompletionNotice(entry, monitor))) {
+            return false;
         }
         // The owner's id, which the agent's tools know; a mirror row has its own local id.
         String processId = monitor.processId();
-        ChatCompleter.showNotice(renderer.cyan("  ↻ Monitored process " + processId
-                + " exited; waking agent"));
-        messageHandler.handleExternalMessage(processCompletionNotice(entry, monitor));
+        String reason = entry.getTerminationReason();
+        if (reason != null) {
+            ChatCompleter.showNotice(renderer.yellow("  ! Process watchdog killed " + processId + ": "
+                    + reason + "; waking agent"));
+        } else {
+            ChatCompleter.showNotice(renderer.cyan("  ↻ Monitored process " + processId
+                    + " exited; waking agent"));
+        }
+        return true;
+    }
+
+    private void showWatchdogNotice(String notice) {
+        ChatCompleter.showNotice(renderer.yellow("  ! " + notice));
     }
 
     private void handleSubagentIdleAlert(String subagentId, String notice) {
@@ -2834,13 +3181,20 @@ public class ChatRepl implements AutoCloseable {
     /** The agent's notice for a monitored process that ended, with the time it ended. */
     static String processCompletionNotice(BackgroundProcessManager.ProcessEntry entry,
                                           BackgroundProcessManager.ProcessMonitor monitor) {
-        int exitCode = entry.getExitCode() == null ? -1 : entry.getExitCode();
+        // No exit code means the owning session never reported one (coordination marked the
+        // process lost). That is not a failure: say so instead of inventing -1.
+        boolean unreported = entry.getExitCode() == null && entry.getTerminationReason() == null;
         String description = entry.getDescription() == null
                 ? entry.getCommand() : entry.getDescription();
         return "[System process completion]\n"
                 + "Process " + monitor.processId() + " finished with state "
                 + entry.getState().name().toLowerCase(Locale.ROOT)
-                + " and exit code " + exitCode + ".\n"
+                + (unreported ? " and no reported exit code.\n"
+                + "The owning session did not report an exit; the process may have finished normally. "
+                + "Check the output log before re-running anything.\n"
+                : " and exit code " + (entry.getExitCode() == null ? -1 : entry.getExitCode()) + ".\n")
+                + (entry.getTerminationReason() == null ? ""
+                : "Killed by the kompile process watchdog: " + entry.getTerminationReason() + "\n")
                 + "Description: " + description + "\n"
                 + "Duration: " + ProcessManagementTool.formatDuration(entry.getDuration()) + "\n"
                 + (entry.getEndTime() == null ? ""

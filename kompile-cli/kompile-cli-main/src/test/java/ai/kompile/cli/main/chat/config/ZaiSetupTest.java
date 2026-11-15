@@ -79,9 +79,15 @@ class ZaiSetupTest {
         ChatConfig credits = new ChatConfig("zai", null, "glm-5", ZaiChatProvider.CREDITS_BASE_URL + "/");
         assertEquals(SetupWizard.AuthMethod.API_KEY_CREDITS,
                 SetupWizard.authMethodForProvider("zai", credits));
-        assertEquals(SetupWizard.AuthMethod.API_KEY, SetupWizard.authMethodForProvider("gemini", credits));
+        // The credits URL is Z.ai's alone: another provider resolves exactly as it does without it
+        // (Gemini's own default is its OAuth route, see GeminiAgyOAuthRouteTest).
+        assertEquals(SetupWizard.authMethodForProvider("gemini"),
+                SetupWizard.authMethodForProvider("gemini", credits));
+        assertNotEquals(SetupWizard.AuthMethod.API_KEY_CREDITS,
+                SetupWizard.authMethodForProvider("gemini", credits));
         assertNull(SetupWizard.baseUrlForAuth("gemini", SetupWizard.AuthMethod.API_KEY));
-        assertEquals(List.of("API key"), SetupWizard.authOptions("gemini"));
+        assertFalse(SetupWizard.authOptions("gemini").contains("API key (credits)"),
+                "the credits billing route is never offered outside Z.ai");
     }
 
     private static LineReader reader(String... answers) {

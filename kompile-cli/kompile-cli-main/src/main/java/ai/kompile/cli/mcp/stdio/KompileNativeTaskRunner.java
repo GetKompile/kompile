@@ -218,6 +218,11 @@ class KompileNativeTaskRunner {
                 if (log != null && runner.transcriptOf(id) != null) {
                     processes.setVirtualTranscript(log.getId(), runner.transcriptOf(id));
                 }
+                // The child's record is the one its caller finds; point it at this live log.
+                if (log != null) {
+                    Path snapshot = log.getOutputFile().resolveSibling(log.getOutputFile().getFileName() + ".transcript.json");
+                    TaskLineage.attachOutput(workDir, id, log.getOutputFile().toString(), snapshot.toString());
+                }
                 queuePublication();
             }
             public synchronized void onSubagentEnd(String id) {

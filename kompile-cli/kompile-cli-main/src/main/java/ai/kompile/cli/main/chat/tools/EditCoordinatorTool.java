@@ -27,6 +27,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -34,7 +35,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Agent message-passing and coordination framework. The historical tool id remains
@@ -44,6 +47,7 @@ import java.util.Map;
      * <p>Actions: register_edit, release_edit, query_edits, query_processes,
      * register_agent, query_agents, send_message, broadcast_message, read_messages,
      * ack_message, preflight_activity, query_activities, release_activity,
+     * acquire_lock, release_lock, query_locks,
      * publish_process, unpublish_process, awareness, status.
  */
 public class EditCoordinatorTool implements CliTool {
@@ -110,10 +114,21 @@ public class EditCoordinatorTool implements CliTool {
                 + "or after 24 hours, and never launch work or reserve capacity.\n\n"
                 + "Edit-lock monitors follow the same rule: native chat wakes automatically; external "
                 + "MCP agents hold a bounded wait on the monitor instead of ending their turn.\n\n"
+                + "Named locks serialize work that spans several calls (a build lane, a device, a deploy): "
+                + "acquire_lock lock_name=<name> takes the lock or queues this session in arrival order; "
+                + "release_lock hands it to the first waiter, who is woken with a coordinator notice; the "
+                + "holder is told when someone starts waiting. query_locks lists holders and queues. A "
+                + "script takes the same lock with `kompile edit-coordinator lock-hold --name <name>` "
+                + "(held until the script exits) and a script you start while holding the lock runs "
+                + "under it. Never build a lock from flock, lock files or waiter scripts.\n\n"
                 + "Other actions: awareness (one-call cross-agent/resource snapshot with risks and next steps), "
                 + "query_processes (see running background processes), query_agents (see all active agents), "
-                + "send_message/broadcast_message/read_messages/ack_message (durable project-local bus; cooperative "
-                + "delivery does not wake an externally owned model turn), "
+                + "send_message/broadcast_message/read_messages/ack_message (durable project-local bus; "
+                + "pending mail refuses your other tool calls until read and acknowledged, and a message "
+                + "marked 'reply expected' until you answer it with send_message reply_to=<id>; "
+                + "send_message is retried 3 times and its sender woken when unacknowledged or unanswered), "
+                + "message_status (whether a message you sent is still pending, was taken by its "
+                + "recipient, or expired — an expiry.notice is mailed to you when it expires), "
                 + "query_activities/release_activity (system-wide high-memory reservations), "
                 + "publish_process/unpublish_process (track background work), status (combined dashboard).";
     }
@@ -130,21 +145,25 @@ public class EditCoordinatorTool implements CliTool {
         action.put("description",
                 "Action to perform: register_edit, release_edit, register_edits, release_edits, "
                         + "query_edits, query_processes, "
-                        + "register_agent, query_agents, send_message, broadcast_message, read_messages, ack_message, "
+                        + "register_agent, query_agents, send_message, broadcast_message, "
+                        + "read_messages, ack_message, ack_all, message_status, "
                         + "monitor_edit, unmonitor_edit, query_edit_monitors, "
                         + "preflight_activity, watch_activity, wait_for_activity, query_activity_waits, cancel_activity_wait, "
                         + "query_activities, release_activity, "
+                        + "acquire_lock, release_lock, query_locks, "
                         + "publish_process, unpublish_process, awareness, status");
         action.putArray("enum")
                 .add("register_edit").add("release_edit")
                 .add("register_edits").add("release_edits")
                 .add("query_edits").add("query_processes")
                 .add("register_agent").add("query_agents")
-                .add("send_message").add("broadcast_message").add("read_messages").add("ack_message")
+                .add("send_message").add("broadcast_message")
+                .add("read_messages").add("ack_message").add("ack_all").add("message_status")
                 .add("monitor_edit").add("unmonitor_edit").add("query_edit_monitors")
                 .add("preflight_activity").add("query_activities").add("release_activity")
                 .add("watch_activity").add("wait_for_activity")
                 .add("query_activity_waits").add("cancel_activity_wait")
+                .add("acquire_lock").add("release_lock").add("query_locks")
                 .add("publish_process").add("unpublish_process")
                 .add("awareness").add("status");
 
@@ -235,11 +254,18 @@ public class EditCoordinatorTool implements CliTool {
 
         ObjectNode replyTo = props.putObject("reply_to");
         replyTo.put("type", "string");
-        replyTo.put("description", "Optional message ID this delivery replies to");
+        replyTo.put("description", "Message ID this delivery replies to; answering a message that "
+                + "expects a reply requires it");
+
+        ObjectNode expectReply = props.putObject("expect_reply");
+        expectReply.put("type", "boolean");
+        expectReply.put("description", "send_message: whether the recipient must answer (default true; "
+                + "false for an FYI, and for a reply unless you set it)");
 
         ObjectNode messageId = props.putObject("message_id");
         messageId.put("type", "string");
-        messageId.put("description", "Message ID to remove from this session's mailbox with ack_message");
+        messageId.put("description", "Message ID to remove from this session's mailbox with ack_message, "
+                + "or a message you sent to look up with message_status");
 
         ObjectNode maxResults = props.putObject("max_results");
         maxResults.put("type", "integer");
@@ -262,6 +288,19 @@ public class EditCoordinatorTool implements CliTool {
         props.putObject("timeout_seconds").put("type", "integer").put("default", 25)
                 .put("minimum", 1).put("maximum", 300)
                 .put("description", "Held wait timeout; repeat wait_for_activity on WAITING without relaunching work");
+
+        props.putObject("lock_name").put("type", "string")
+                .put("description", "Named lock for acquire_lock/release_lock: 1-64 letters, digits, '.', '_' or '-'. "
+                        + "Sessions that guard the same work must use the same name");
+        props.putObject("purpose").put("type", "string")
+                .put("description", "acquire_lock: what the lock is wanted for (shown to the holder and to waiters). "
+                        + "release_lock with force=true: the reason, sent to the holder it is taken from");
+        props.putObject("wait_seconds").put("type", "integer").put("default", 0)
+                .put("description", "acquire_lock: keep the call open up to this long (max 600) for the lock to be "
+                        + "handed over. 0 returns at once; the place in the queue is kept either way");
+        props.putObject("force").put("type", "boolean")
+                .put("description", "release_lock: take the lock from another session. Only on the user's "
+                        + "instruction; requires purpose, and the holder is told");
 
         ObjectNode processId = props.putObject("process_id");
         processId.put("type", "string");
@@ -337,13 +376,17 @@ public class EditCoordinatorTool implements CliTool {
             case "query_agents":
                 return executeQueryAgents(params);
             case "send_message":
-                return executeSendMessage(params);
+                return executeSendMessage(params, context);
             case "broadcast_message":
-                return executeBroadcastMessage(params);
+                return executeBroadcastMessage(params, context);
             case "read_messages":
-                return executeReadMessages(params);
+                return executeReadMessages(params, context);
             case "ack_message":
-                return executeAckMessage(params);
+                return executeAckMessage(params, context);
+            case "ack_all":
+                return executeAckAll(context);
+            case "message_status":
+                return executeMessageStatus(params);
             case "preflight_activity":
                 return executePreflightActivity(params, context);
             case "watch_activity":
@@ -355,12 +398,18 @@ public class EditCoordinatorTool implements CliTool {
                 return executeQueryActivities();
             case "release_activity":
                 return executeReleaseActivity(params);
+            case "acquire_lock":
+                return executeAcquireLock(params, context);
+            case "release_lock":
+                return executeReleaseLock(params, context);
+            case "query_locks":
+                return executeQueryLocks();
             case "publish_process":
                 return executePublishProcess(params);
             case "unpublish_process":
                 return executeUnpublishProcess(params);
             case "awareness":
-                return executeAwareness();
+                return executeAwareness(context);
             case "status":
                 return executeStatus();
             default:
@@ -368,9 +417,11 @@ public class EditCoordinatorTool implements CliTool {
                         + ". Valid: register_edit, release_edit, register_edits, release_edits, "
                         + "query_edits, query_processes, "
                         + "monitor_edit, unmonitor_edit, query_edit_monitors, "
-                        + "register_agent, query_agents, send_message, broadcast_message, read_messages, ack_message, "
+                        + "register_agent, query_agents, send_message, broadcast_message, "
+                        + "read_messages, ack_message, ack_all, message_status, "
                         + "preflight_activity, watch_activity, wait_for_activity, query_activity_waits, cancel_activity_wait, "
                         + "query_activities, release_activity, "
+                        + "acquire_lock, release_lock, query_locks, "
                         + "publish_process, unpublish_process, awareness, status");
         }
     }
@@ -672,8 +723,8 @@ public class EditCoordinatorTool implements CliTool {
      */
     public static int releaseAgentLocks(ToolRegistry registry, String agentName) {
         if (registry == null || agentName == null || agentName.isBlank()) return 0;
-        return registry.get("edit_coordinator") instanceof EditCoordinatorTool tool
-                && tool.coordinator != null ? tool.coordinator.releaseAgentLocks(agentName) : 0;
+        CoordinationStateManager coordinator = coordinatorOf(registry);
+        return coordinator != null ? coordinator.releaseAgentLocks(agentName) : 0;
     }
 
     /** Display label: the explicit agent_name when given, else the owner identity. */
@@ -870,7 +921,34 @@ public class EditCoordinatorTool implements CliTool {
                 Map.of("count", agents.size()));
     }
 
-    private ToolResult executeSendMessage(JsonNode params) {
+    /**
+     * The mailbox identity of this call: an in-process subagent's own id (its runner binds it
+     * as the coordination agent), else this session. A subagent shares its host's coordinator
+     * but never its mailbox, so it can neither read nor acknowledge mail meant for its parent,
+     * and what it sends carries its own id so replies come back to it.
+     */
+    public static String mailboxOf(CoordinationStateManager coordinator, ToolContext context) {
+        String agent = context == null ? null : context.getCoordinationAgent();
+        return agent != null && !agent.isBlank() ? agent : coordinator.getSessionId();
+    }
+
+    /**
+     * The id mail sent by this call is signed with: a subagent's own id, else the session's
+     * mail identity — the bridged chat a tool host serves, so the reply reaches the chat
+     * instead of this host's per-launch mailbox.
+     */
+    static String senderOf(CoordinationStateManager coordinator, ToolContext context) {
+        String mailbox = mailboxOf(coordinator, context);
+        return mailbox.equals(coordinator.getSessionId()) ? coordinator.mailIdentity() : mailbox;
+    }
+
+    /** The coordinator behind {@code registry}'s edit_coordinator tool, or null. */
+    public static CoordinationStateManager coordinatorOf(ToolRegistry registry) {
+        return registry != null && registry.get("edit_coordinator") instanceof EditCoordinatorTool tool
+                ? tool.coordinator : null;
+    }
+
+    private ToolResult executeSendMessage(JsonNode params, ToolContext context) {
         String targetSessionId = params.path("target_session_id").asText("");
         String message = params.path("message").asText("");
         if (targetSessionId.isBlank() || message.isBlank()) {
@@ -878,28 +956,96 @@ public class EditCoordinatorTool implements CliTool {
         }
         String kind = params.path("message_kind").asText("message");
         String replyTo = params.path("reply_to").asText(null);
+        // A reply answers; it does not open another obligation unless the sender asks for one.
+        boolean expectReply = params.path("expect_reply").asBoolean(replyTo == null || replyTo.isBlank());
         try {
-            CoordinationMessage delivered = coordinator.sendMessage(
-                    targetSessionId, kind, message, replyTo);
+            // Listings print truncated ids, and a tool host cannot interrupt its own model: the
+            // coordinator resolves the id to the one active session it names, then to the mailbox
+            // that session is read from, and keeps retrying until it is acknowledged.
+            CoordinationMessage delivered = coordinator.sendTrackedMessageAs(
+                    senderOf(coordinator, context), targetSessionId, kind, message, replyTo, expectReply);
+            String mailbox = delivered.getTargetSessionId();
+            boolean targetActive = coordinator.queryAgents().stream()
+                    .anyMatch(agent -> mailbox.equals(agent.getSessionId()));
             return ToolResult.success("message queued",
-                    "Message " + delivered.getMessageId() + " queued for " + targetSessionId
-                            + ". Delivery is durable; the recipient reads it with read_messages or awareness.",
+                    "Message " + delivered.getMessageId() + " queued for " + mailbox
+                            + (mailbox.equals(targetSessionId.trim()) ? ""
+                            : " (resolved from " + targetSessionId.trim() + ")")
+                            + ". Delivery is durable; a running chat bridge hands it to the"
+                            + " recipient's model, and a recipient's tool calls are refused until it"
+                            + " reads and acknowledges it. Unacknowledged, it is retried "
+                            + "3 times and you are woken if it never arrives."
+                            + (delivered.requiresReply()
+                              ? " The recipient must answer it (reply_to=" + delivered.getMessageId()
+                                + "); you are woken if no reply comes within 10 minutes."
+                              : " No reply was requested.")
+                            + " Check it with action='message_status', message_id='"
+                            + delivered.getMessageId() + "'."
+                            + (targetActive ? "" : " WARNING: no active session is registered as "
+                              + mailbox + " right now — it may have closed or never"
+                              + " registered; consider broadcast_message instead."),
                     Map.of("messageId", delivered.getMessageId(),
                             "targetSessionId", delivered.getTargetSessionId(),
-                            "kind", delivered.getKind()));
+                            "kind", delivered.getKind(),
+                            "expectReply", delivered.requiresReply(),
+                            "targetActive", targetActive));
         } catch (Exception e) {
             return ToolResult.error("Could not queue coordination message: " + e.getMessage());
         }
     }
 
-    private ToolResult executeBroadcastMessage(JsonNode params) {
+    private ToolResult executeMessageStatus(JsonNode params) {
+        String requested = params.path("message_id").asText("").trim();
+        if (requested.isEmpty()) {
+            return ToolResult.error("message_id is required for message_status");
+        }
+        CoordinationStateManager.MessageReceipt receipt;
+        try {
+            receipt = coordinator.messageStatus(requested);
+        } catch (IllegalArgumentException e) {
+            return ToolResult.error("Invalid message_id: " + e.getMessage());
+        }
+        // A shortened id resolves to the full one; name that in the reply.
+        String messageId = receipt.messageId();
+        String detail = switch (receipt.state()) {
+            case PENDING -> "Message " + messageId + " is still in " + receipt.targetSessionId()
+                    + "'s mailbox (sent " + receipt.sentAt() + "); its host has not taken it yet.";
+            case ACKNOWLEDGED -> "Message " + messageId + " was taken by " + receipt.targetSessionId()
+                    + " at " + receipt.ackedAt()
+                    + (receipt.latencyMs() == null ? "" : " (" + receipt.latencyMs() + " ms after it was sent)")
+                    + ". A chat's host holds it for the model, so this does not show the model has acted on it.";
+            case EXPIRED -> "Message " + messageId + " expired unread in " + receipt.targetSessionId()
+                    + "'s mailbox (sent " + receipt.sentAt() + "); nobody took it within 24 hours.";
+            case UNKNOWN -> "No record of message " + messageId + ": it was settled before last month"
+                    + " or was never sent in this project.";
+        };
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("messageId", messageId);
+        metadata.put("state", receipt.state().name());
+        if (receipt.targetSessionId() != null) metadata.put("targetSessionId", receipt.targetSessionId());
+        if (receipt.ackedAt() != null) metadata.put("ackedAt", receipt.ackedAt().toString());
+        if (receipt.latencyMs() != null) metadata.put("latencyMs", receipt.latencyMs());
+        return ToolResult.success("message " + receipt.state().name().toLowerCase(Locale.ROOT), detail, metadata);
+    }
+
+    private ToolResult executeAckAll(ToolContext context) {
+        int acknowledged = coordinator.acknowledgeAllMessages(mailboxOf(coordinator, context));
+        return ToolResult.success("mailbox acknowledged",
+                acknowledged == 0
+                        ? "Mailbox already empty"
+                        : "Acknowledged " + acknowledged + " pending message(s)",
+                Map.of("count", acknowledged));
+    }
+
+    private ToolResult executeBroadcastMessage(JsonNode params, ToolContext context) {
         String message = params.path("message").asText("");
         if (message.isBlank()) {
             return ToolResult.error("message is required for broadcast_message");
         }
         String kind = params.path("message_kind").asText("notice");
         String replyTo = params.path("reply_to").asText(null);
-        List<CoordinationMessage> delivered = coordinator.broadcastMessage(kind, message, replyTo);
+        List<CoordinationMessage> delivered = coordinator.broadcastMessageAs(
+                senderOf(coordinator, context), kind, message, replyTo);
         return ToolResult.success("message broadcast",
                 "Broadcast queued for " + delivered.size() + " active peer(s). "
                         + "Delivery is durable but does not interrupt externally owned turns.",
@@ -908,36 +1054,52 @@ public class EditCoordinatorTool implements CliTool {
                                 .map(CoordinationMessage::getMessageId).toList()));
     }
 
-    private ToolResult executeReadMessages(JsonNode params) {
+    private ToolResult executeReadMessages(JsonNode params, ToolContext context) {
         int maxResults = params.path("max_results").asInt(20);
-        List<CoordinationMessage> messages = coordinator.readMessages(maxResults);
-        if (messages.isEmpty()) {
+        String mailbox = mailboxOf(coordinator, context);
+        List<CoordinationMessage> messages = coordinator.readMessages(mailbox, maxResults);
+        List<OwedReply> owed = coordinator.owedReplies(mailbox);
+        if (messages.isEmpty() && owed.isEmpty()) {
             return ToolResult.success("No pending coordination messages");
         }
         StringBuilder sb = new StringBuilder();
-        sb.append("Pending coordination messages (acknowledge after processing):\n\n");
+        if (!messages.isEmpty()) {
+            sb.append("Pending coordination messages (acknowledge after processing; answer each one marked")
+                    .append(" REPLY EXPECTED with send_message target_session_id=<from> reply_to=<id>):\n\n");
+        }
         for (CoordinationMessage message : messages) {
             sb.append("  ").append(message.getMessageId())
                     .append("  from=").append(message.getSenderSessionId())
                     .append("  kind=").append(message.getKind())
-                    .append("  sent=").append(message.getSentAt()).append("\n");
+                    .append("  sent=").append(message.getSentAt())
+                    .append(message.requiresReply() ? "  REPLY EXPECTED" : "").append("\n");
             if (message.getReplyTo() != null) {
                 sb.append("    reply_to: ").append(message.getReplyTo()).append("\n");
             }
             sb.append("    ").append(message.getMessage().replace("\n", "\n    ")).append("\n\n");
         }
+        if (!owed.isEmpty()) {
+            sb.append("Acknowledged but not answered yet (your tool calls stay refused until you reply):\n\n");
+            for (OwedReply reply : owed) {
+                sb.append("  ").append(reply.messageId())
+                        .append("  from=").append(reply.senderSessionId())
+                        .append("  kind=").append(reply.kind()).append("\n")
+                        .append("    ").append(reply.excerpt() == null ? "" : reply.excerpt().replace("\n", "\n    "))
+                        .append("\n\n");
+            }
+        }
         return ToolResult.success("coordination messages", sb.toString().stripTrailing(),
-                Map.of("count", messages.size()));
+                Map.of("count", messages.size(), "owedReplies", owed.size()));
     }
 
-    private ToolResult executeAckMessage(JsonNode params) {
+    private ToolResult executeAckMessage(JsonNode params, ToolContext context) {
         String messageId = params.path("message_id").asText("");
         if (messageId.isBlank()) {
             return ToolResult.error("message_id is required for ack_message");
         }
         boolean acknowledged;
         try {
-            acknowledged = coordinator.acknowledgeMessage(messageId);
+            acknowledged = coordinator.acknowledgeMessage(mailboxOf(coordinator, context), messageId);
         } catch (IllegalArgumentException e) {
             return ToolResult.error("Invalid message_id: " + e.getMessage());
         }
@@ -1021,10 +1183,12 @@ public class EditCoordinatorTool implements CliTool {
 
     private ToolResult executeQueryActivities() {
         List<CoordinationActivity> activities = coordinator.queryHighMemoryActivities();
-        if (activities.isEmpty()) {
+        List<SystemActivityCoordinator.Waiter> waiters = coordinator.queryHighMemoryWaiters();
+        if (activities.isEmpty() && waiters.isEmpty()) {
             return ToolResult.success("No active high-memory activities");
         }
         StringBuilder output = new StringBuilder("System-wide high-memory activities:\n");
+        if (activities.isEmpty()) output.append("  (lane is free)\n");
         for (CoordinationActivity activity : activities) {
             output.append("  - ").append(activity.getActivityId())
                     .append(" ").append(activity.getKind())
@@ -1032,8 +1196,118 @@ public class EditCoordinatorTool implements CliTool {
                     .append(" via ").append(activity.getToolName())
                     .append(" — ").append(activity.getDescription()).append('\n');
         }
+        if (!waiters.isEmpty()) output.append("Waiting for the lane, in order:\n");
+        for (int position = 0; position < waiters.size(); position++) {
+            SystemActivityCoordinator.Waiter waiter = waiters.get(position);
+            output.append("  ").append(position + 1).append(". ").append(waiter.sessionId())
+                    .append(" ").append(waiter.kind())
+                    .append(" in ").append(waiter.projectRoot())
+                    .append(" since ").append(waiter.queuedAt())
+                    .append(" — ").append(waiter.description()).append('\n');
+        }
         return ToolResult.success("high-memory activities", output.toString().stripTrailing(),
-                Map.of("count", activities.size()));
+                Map.of("count", activities.size(), "waiting", waiters.size()));
+    }
+
+    // ── Named locks ───────────────────────────────────────────────────────
+
+    private ToolResult executeAcquireLock(JsonNode params, ToolContext context) {
+        String name = params.path("lock_name").asText("");
+        String owner = coordinator.lockOwnerSession();
+        String label = lockOwner(params, context);
+        String purpose = params.path("purpose").asText("");
+        int waitSeconds = Math.max(0, Math.min(600, params.path("wait_seconds").asInt(0)));
+        try {
+            CoordinationLockManager locks = coordinator.namedLocks();
+            CoordinationLockManager.Acquire result = locks.acquire(name, owner, label, purpose);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(waitSeconds);
+            boolean waited = false;
+            while (!result.held() && System.nanoTime() < deadline
+                    && (context == null || !context.isAborted())) {
+                waited = true;
+                Thread.sleep(500);
+                if (locks.holds(name, owner)) result = locks.acquire(name, owner, label, purpose);
+            }
+            // The queue moved while the call was held open: report the place as it is now.
+            if (waited && !result.held()) result = locks.acquire(name, owner, label, purpose);
+            return describeAcquire(name, result);
+        } catch (IllegalArgumentException | IllegalStateException refused) {
+            return ToolResult.error(refused.getMessage());
+        } catch (IOException busy) {
+            return ToolResult.error("Coordinator busy: " + busy.getMessage()
+                    + ". Call acquire_lock again; a place already taken in the queue is kept.");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return ToolResult.error("acquire_lock was interrupted; a place already taken in the queue is kept");
+        }
+    }
+
+    private static ToolResult describeAcquire(String name, CoordinationLockManager.Acquire result) {
+        CoordinationLockManager.LockState lock = result.lock();
+        CoordinationLockManager.Party holder = lock.getHolder();
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("lock", name);
+        metadata.put("outcome", result.outcome().name());
+        metadata.put("held", result.held());
+        metadata.put("position", result.position());
+        metadata.put("waiting", lock.getWaiters().size());
+        metadata.put("holder", holder.getOwner());
+        String waiting = lock.getWaiters().isEmpty() ? ""
+                : " " + lock.getWaiters().size() + " session(s) are waiting for it.";
+        String output = switch (result.outcome()) {
+            case ACQUIRED -> "Lock `" + name + "` acquired. It is yours until release_lock lock_name=" + name
+                    + " or the end of this session; release it as soon as the work it guards is finished.";
+            case ALREADY_HELD -> "You hold lock `" + name + "` (since " + holder.getSince() + ")." + waiting
+                    + " Release it with release_lock lock_name=" + name + " when the work it guards is finished.";
+            // Only a process asks this way (lock-hold, lock-run); a session takes the lock itself.
+            case COVERED -> "Lock `" + name + "` is held by " + holder.display()
+                    + ", which started this work; it runs under that lock.";
+            case QUEUED -> "Lock `" + name + "` is held by " + holder.display() + " since " + holder.getSince()
+                    + (holder.getPurpose() == null ? "" : " for: " + holder.getPurpose())
+                    + ".\nYou are number " + result.position() + " of " + lock.getWaiters().size()
+                    + " in the queue. Do not start the work the lock guards."
+                    + "\nThe holder has been told you are waiting. When the lock is handed to you this session"
+                    + " is woken with a coordinator notice, so you may end the turn. A client that cannot be"
+                    + " woken finds the notice with read_messages, or holds a call open with"
+                    + " acquire_lock wait_seconds=<n>."
+                    + "\nTo give up the place: release_lock lock_name=" + name + ".";
+        };
+        return ToolResult.success("lock " + result.outcome().name().toLowerCase(Locale.ROOT), output, metadata);
+    }
+
+    private ToolResult executeReleaseLock(JsonNode params, ToolContext context) {
+        String name = params.path("lock_name").asText("");
+        String owner = coordinator.lockOwnerSession();
+        boolean force = params.path("force").asBoolean(false);
+        try {
+            String label = lockOwner(params, context);
+            CoordinationLockManager.Release result = force
+                    ? coordinator.namedLocks().forceRelease(name,
+                            label == null ? owner : label + " (" + owner + ")", params.path("purpose").asText(""))
+                    : coordinator.namedLocks().release(name, owner);
+            String output = "Lock `" + name + "`: " + result.detail() + ".";
+            if (result.changed()) {
+                return ToolResult.success("lock released", output, Map.of("lock", name, "released", true));
+            }
+            return ToolResult.error(output + " Nothing was released. Only its holder releases a lock;"
+                    + " force=true with a purpose takes it from another session, and only on the user's instruction.");
+        } catch (IllegalArgumentException | IllegalStateException refused) {
+            return ToolResult.error(refused.getMessage());
+        } catch (IOException busy) {
+            return ToolResult.error("Coordinator busy: " + busy.getMessage() + ". Nothing was released; retry.");
+        }
+    }
+
+    private ToolResult executeQueryLocks() {
+        try {
+            // Settle first: a script that has exited no longer holds anything.
+            coordinator.namedLocks().maintain(coordinator.lockOwnerSession());
+            List<CoordinationLockManager.LockState> locks = coordinator.namedLocks().query();
+            return ToolResult.success("coordinator locks", CoordinationLockManager.describe(locks),
+                    Map.of("count", locks.size()));
+        } catch (IOException busy) {
+            return ToolResult.error("Coordinator busy: " + busy.getMessage() + "; retry.");
+        }
     }
 
     private ToolResult executeReleaseActivity(JsonNode params) {
@@ -1087,11 +1361,11 @@ public class EditCoordinatorTool implements CliTool {
         }
     }
 
-    private ToolResult executeAwareness() {
+    private ToolResult executeAwareness(ToolContext context) {
         List<AgentEntry> agents = coordinator.queryAgents();
         List<EditLockEntry> edits = coordinator.queryEdits();
         List<ProcessCoordEntry> processes = coordinator.queryProcesses();
-        List<CoordinationMessage> messages = coordinator.readMessages(100);
+        List<CoordinationMessage> messages = coordinator.readMessages(mailboxOf(coordinator, context), 100);
         List<CoordinationActivity> activities = coordinator.queryHighMemoryActivities();
         Map<String, Object> capacity;
         try {

@@ -16,12 +16,14 @@
 
 package ai.kompile.cli.main.coordination;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.time.Instant;
+import java.util.Set;
 
 /**
  * Immutable message exchanged through the project-local coordination mailbox.
@@ -33,6 +35,16 @@ import java.time.Instant;
 public class CoordinationMessage {
 
     public static final int CURRENT_SCHEMA_VERSION = 1;
+
+    /** Kind of the notice a session delivers to a sender whose message expired unread. */
+    public static final String EXPIRY_NOTICE_KIND = "expiry.notice";
+
+    /** Kinds that only report peer activity; they never ask the recipient to stop and act. */
+    public static final Set<String> INFORMATIONAL_KINDS =
+            Set.of("activity.intent", "activity.complete", "activity.blocked", EXPIRY_NOTICE_KIND);
+
+    /** Kind prefix of host-raised wakes: a watched process ended, resources freed, a lock was released. */
+    public static final String WAKE_KIND_PREFIX = "wake.";
 
     @JsonProperty("schemaVersion")
     private int schemaVersion;
@@ -61,6 +73,22 @@ public class CoordinationMessage {
     @JsonProperty("expiresAt")
     private Instant expiresAt;
 
+    /**
+     * This sender's count of messages to this target, starting at 1. A recipient that sees a
+     * number skipped knows an earlier message never reached it. Null on messages written by a
+     * version that did not number them.
+     */
+    @JsonProperty("sequence")
+    private Long sequence;
+
+    /**
+     * The sender expects an answer: once the recipient acknowledges this message it owes a
+     * {@code send_message} with {@code reply_to} set to this id, and its tool calls stay
+     * blocked until it sends one. Null (older writers) means no reply is expected.
+     */
+    @JsonProperty("expectReply")
+    private Boolean expectReply;
+
     public CoordinationMessage(String messageId, String senderSessionId,
                                String targetSessionId, String kind, String message,
                                String replyTo, Instant sentAt, Instant expiresAt) {
@@ -77,5 +105,21 @@ public class CoordinationMessage {
 
     public boolean isExpired() {
         return expiresAt != null && Instant.now().isAfter(expiresAt);
+    }
+
+    @JsonIgnore
+    public boolean isInformational() {
+        return kind != null && INFORMATIONAL_KINDS.contains(kind);
+    }
+
+    @JsonIgnore
+    public boolean isWake() {
+        return kind != null && kind.startsWith(WAKE_KIND_PREFIX);
+    }
+
+    /** Whether acknowledging this message leaves its recipient owing the sender a reply. */
+    @JsonIgnore
+    public boolean requiresReply() {
+        return Boolean.TRUE.equals(expectReply) && !isInformational() && !isWake();
     }
 }

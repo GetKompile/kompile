@@ -2597,10 +2597,14 @@ class ClaudeCliClientTest {
 
     @Test
     void injectedKompileServerRemovesNativeShellsAndMergesTheSubagentGuardIntoOneFlag() {
-        // A chat launch with Kompile's MCP server loses Bash/PowerShell from the
-        // model's context; without the server they stay.
-        assertEquals(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.nativeShellGuard(true),
-                ClaudeCliClient.Mode.CHAT.guardedTools(null, true));
+        // A chat launch with Kompile's MCP server loses Bash/PowerShell (routed
+        // through mcp__kompile__process) and SendMessage (routed through
+        // mcp__kompile__edit_coordinator) from the model's context; without the
+        // server they stay.
+        List<String> expected = new java.util.ArrayList<>(
+                ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.nativeShellGuard(true));
+        expected.addAll(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.CLAUDE_MESSAGE_TOOLS);
+        assertEquals(expected, ClaudeCliClient.Mode.CHAT.guardedTools(null, true));
         assertTrue(ClaudeCliClient.Mode.CHAT.guardedTools(null, false).isEmpty());
         // The subagent guard and the shell guard share ONE --disallowedTools flag.
         List<String> both = ClaudeCliClient.Mode.CHAT.subagentGuardArguments("1", true);
@@ -2610,6 +2614,8 @@ class ClaudeCliClientTest {
                 ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.CLAUDE_DISALLOWED), merged.toString());
         assertTrue(merged.containsAll(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard
                 .CLAUDE_NATIVE_SHELL_TOOLS), merged.toString());
+        assertTrue(merged.containsAll(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard
+                .CLAUDE_MESSAGE_TOOLS), merged.toString());
         // A tool-free judge has no tools at all, so nothing to guard.
         ClaudeCliClient.Mode judge = new ClaudeCliClient.Mode(true, true, "");
         assertTrue(judge.guardedTools("2", true).isEmpty(),

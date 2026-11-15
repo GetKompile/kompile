@@ -311,10 +311,41 @@ class HighMemoryToolCallGuardTest {
         assertTrue(notifications.get(0).contains("retry the blocked tool through normal admission"));
         assertEquals(0, executions.get(), "notification must not execute the blocked request");
         assertTrue(mine.queryHighMemoryActivities().isEmpty(), "readiness never retains a lane");
-        // Capacity may be lost again before the agent retries; admission remains authoritative.
-        peer.reserveHighMemoryActivity("peer", "BUILD", "process", "next build");
-        assertTrue(guarded.execute(params, context(mine)).isError());
-        assertEquals(0, executions.get());
+        // The waiter that was told the lane is free is next: a peer cannot take it first.
+        assertFalse(peer.reserveHighMemoryActivity("peer", "BUILD", "process", "next build").admitted());
+        assertFalse(guarded.execute(params, context(mine)).isError());
+        assertEquals(1, executions.get());
+        assertTrue(mine.queryHighMemoryWaiters().isEmpty(), "an admitted launch leaves the line");
+    }
+
+    @Test
+    void blockedLaunchesAreWokenOneAtATimeInTheOrderTheyWereBlocked() throws Exception {
+        CoordinationStateManager holder = manager("holder", tempDir.resolve("holder-project"));
+        CoordinationStateManager early = manager("early", tempDir.resolve("early-project"));
+        CoordinationStateManager late = manager("late", tempDir.resolve("late-project"));
+        String activity = holder.reserveHighMemoryActivity("holder", "BUILD", "process", "build").activity().getActivityId();
+        List<String> woken = new ArrayList<>();
+        early.activityWaits().setWakeHandler("early", ignored -> woken.add("early"));
+        late.activityWaits().setWakeHandler("late", ignored -> woken.add("late"));
+        ObjectNode params = mapper.createObjectNode().put("command", "mvn test");
+        CliTool earlyBuild = guard(early, admittedCapacity()).wrap(tool("bash", ignored -> ToolResult.success("ran")));
+        CliTool lateBuild = guard(late, admittedCapacity()).wrap(tool("bash", ignored -> ToolResult.success("ran")));
+        assertTrue(earlyBuild.execute(params, context(early)).isError());
+        ToolResult lateBlocked = lateBuild.execute(params, context(late));
+        assertTrue(lateBlocked.isError());
+
+        holder.releaseHighMemoryActivity(activity);
+        late.activityWaits().checkNow();
+        early.activityWaits().checkNow();
+        assertEquals(List.of("early"), woken, "only the first blocked session is woken for a free lane");
+        ToolResult stillQueued = lateBuild.execute(params, context(late));
+        assertTrue(stillQueued.isError());
+        assertTrue(stillQueued.getOutput().contains("queued ahead"), stillQueued.getOutput());
+
+        assertFalse(earlyBuild.execute(params, context(early)).isError());
+        late.activityWaits().checkNow();
+        assertEquals(List.of("early", "late"), woken);
+        assertFalse(lateBuild.execute(params, context(late)).isError());
     }
 
     @Test

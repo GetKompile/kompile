@@ -280,6 +280,30 @@ public class KompileProjectStore {
         return manifest;
     }
 
+    /**
+     * Removes a model from the manifest and its entry from {@code data/models/registry.json}. The registry
+     * sync keeps entries the manifest no longer projects, so saving alone would leave the model staged.
+     */
+    public KompileProjectManifest removeModel(Path root, String modelRef) {
+        Path normalizedRoot = normalizeRoot(root);
+        KompileProjectManifest manifest = withManifestLock(normalizedRoot, () -> {
+            KompileProjectManifest current = load(normalizedRoot);
+            KompileProjectModel model = findModel(current, modelRef)
+                    .orElseThrow(() -> new IllegalArgumentException("No project model '" + modelRef + "'."));
+            current.getModels().remove(model);
+            saveManifestLocked(normalizedRoot, current);
+            String registryKey = stagingRegistryKey(model);
+            boolean stillProjected = current.getModels().stream()
+                    .anyMatch(other -> Objects.equals(stagingRegistryKey(other), registryKey));
+            if (registryKey != null && !stillProjected) {
+                removeStagingRegistryEntry(normalizedRoot.resolve("data/models/registry.json"), registryKey);
+            }
+            return current;
+        });
+        autoCommitIfEnabled(normalizedRoot, manifest);
+        return manifest;
+    }
+
     private void saveManifestLocked(Path normalizedRoot, KompileProjectManifest manifest) {
         Path manifestPath = manifestPath(normalizedRoot);
         try {
@@ -2466,6 +2490,42 @@ public class KompileProjectStore {
                 Files.deleteIfExists(temp);
             }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void removeStagingRegistryEntry(Path registryPath, String registryKey) {
+        if (!Files.isRegularFile(registryPath)) {
+            return;
+        }
+        Path lockPath = registryPath.getParent().resolve(".registry.lock");
+        try (FileChannel channel = FileChannel.open(
+                lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            Map<String, Object> current = mapper.readValue(
+                    registryPath.toFile(), new TypeReference<Map<String, Object>>() { });
+            if (!(current.get("models") instanceof Map<?, ?> models) || !models.containsKey(registryKey)) {
+                return;
+            }
+            ((Map<String, Object>) models).remove(registryKey);
+            Path temp = Files.createTempFile(registryPath.getParent(), "registry-project-", ".tmp");
+            try {
+                mapper.writeValue(temp.toFile(), current);
+                try {
+                    Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to update " + registryPath + ": " + e.getMessage(), e);
+        }
+    }
+
+    private String stagingRegistryKey(KompileProjectModel model) {
+        return firstNonBlank(model.getRegistryModelId(), model.getModelId(), model.getId());
     }
 
     private Map<String, Object> stagingRegistrySnapshot(Path root, KompileProjectManifest manifest) {

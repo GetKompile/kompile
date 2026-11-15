@@ -92,7 +92,7 @@ public final class DirectSubagentSupervision {
     }
 
     private static final Set<String> CONTROL_TOOLS = Set.of(
-            "judge_control", "enforcer_config", "project_config", "config_archive", "role_manager", "skill_manager",
+            "judge_control", "enforcer_config", "policy_enforce", "project_config", "config_archive", "role_manager", "skill_manager",
             "server_mode", "resume", "pipeline", "subprocess_watchdog");
     private static final Set<String> INSPECTION_ACTIONS = Set.of(
             "get", "view", "status", "list", "preview", "list_roles", "get_role", "get_agent_role",

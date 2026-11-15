@@ -2052,8 +2052,12 @@ public class AgenticChatLoop {
                 System.getProperty("kompile.chat.compactionReload", "true"))) {
             return summary;
         }
+        // A tail without a user message means the running turn's own prompt — and the
+        // reminders and memory it carried — is being summarized away mid-turn.
+        boolean promptCovered = tail.stream()
+                .noneMatch(e -> e != null && e.type == CompactionService.EntryType.USER);
         String reload = CompactionWorkingSet.reloadFor(
-                covered, workingDirectory, COMPACTION_RELOAD_MAX_CHARS, objectMapper);
+                covered, workingDirectory, COMPACTION_RELOAD_MAX_CHARS, objectMapper, promptCovered);
         if (reload == null) return summary;
         String reloaded = summary + "\n\n" + reload;
         return estimateCompactedTokens(reloaded, tail) < tokensBefore ? reloaded : summary;
@@ -4180,6 +4184,15 @@ public class AgenticChatLoop {
         if (mandate != null) {
             return new ToolInterception(arguments, "shell mandate", mandate.blockMessage(),
                     mandate.getCorrectionPrompt(), true);
+        }
+        // Coordination-message mandate: while this session's edit-coordinator mailbox holds
+        // undelivered messages, refuse everything but the mailbox drain calls so the agent
+        // stops, reads the messages, and acknowledges them before continuing.
+        EnforcerToolCallDecision messageMandate = ai.kompile.cli.main.chat.enforcer.CoordinationMessageMandate
+                .evaluate(toolName, toolInput, coordinationManager);
+        if (messageMandate != null) {
+            return new ToolInterception(arguments, "coordination message mandate",
+                    messageMandate.blockMessage(), messageMandate.getCorrectionPrompt(), true);
         }
         if (!activeJudgeSnapshot.enabled()) {
             return new ToolInterception(arguments, "", "", "", false);

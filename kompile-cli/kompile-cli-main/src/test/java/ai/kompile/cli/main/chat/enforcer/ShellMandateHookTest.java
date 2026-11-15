@@ -1,6 +1,11 @@
 package ai.kompile.cli.main.chat.enforcer;
 
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.coordination.CoordinationMessage;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -18,6 +23,17 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ShellMandateHookTest {
     private final ObjectMapper mapper = new ObjectMapper();
+
+    /** This suite tests hook mechanics; the build enforcer layer is covered separately. */
+    @BeforeEach
+    void disableBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = false;
+    }
+
+    @AfterEach
+    void restoreBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = null;
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"cd project && sed -n 1p input.txt", "cat input.txt", "printf MATCH | cat",
@@ -151,7 +167,72 @@ class ShellMandateHookTest {
         assertEquals(2, run(event, new ByteArrayOutputStream()));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"SendMessage", "sendmessage", "SENDMESSAGE"})
+    void nativeSendMessageIsDeniedWithEditCoordinatorRouting(String tool) {
+        var event = mapper.createObjectNode().put("tool_name", tool);
+        event.putObject("tool_input").put("recipient", "6429604c").put("message", "status?");
+        var error = new ByteArrayOutputStream();
+        assertEquals(2, run(event.toString(), error));
+        String message = error.toString(StandardCharsets.UTF_8);
+        assertTrue(message.contains("edit_coordinator"), message);
+        assertTrue(message.contains("send_message"), message);
+        assertTrue(message.contains("target_session_id"), message);
+    }
+
+    @Test
+    void editCoordinatorMessageBusRemainsAllowed() {
+        var event = mapper.createObjectNode().put("tool_name", "mcp__kompile__edit_coordinator");
+        event.putObject("tool_input").put("action", "send_message")
+                .put("target_session_id", "6429604c").put("message", "status?");
+        assertEquals(0, run(event.toString(), new ByteArrayOutputStream()));
+    }
+
+    @Test
+    void nativeToolIsDeniedWhileTheChatOwesAReply(@TempDir Path project) throws Exception {
+        Files.writeString(project.resolve("kompile.project.json"), "{}");
+        CoordinationStateManager chat = new CoordinationStateManager(project, "hook-chat",
+                JsonUtils.standardMapper(), project.resolve("system-coordination"));
+        CoordinationStateManager peer = new CoordinationStateManager(project, "hook-peer",
+                JsonUtils.standardMapper(), project.resolve("system-coordination"));
+        try {
+            CoordinationMessage asked = peer.sendTrackedMessageAs("hook-peer", "hook-chat", "request",
+                    "Which test class are you running?", null, true);
+            assertTrue(chat.acknowledgeMessage(asked.getMessageId()));
+
+            var read = mapper.createObjectNode().put("tool_name", "Read").put("cwd", project.toString());
+            read.putObject("tool_input").put("file_path", project.resolve("kompile.project.json").toString());
+            var error = new ByteArrayOutputStream();
+            assertEquals(2, run(read.toString(), error, "hook-chat"),
+                    "native tools never reach the tool host, so the hook enforces the reply");
+            String message = error.toString(StandardCharsets.UTF_8);
+            assertTrue(message.contains("reply_to=" + asked.getMessageId()), message);
+            assertEquals(0, run(read.toString(), new ByteArrayOutputStream(), "another-chat"),
+                    "only the chat that owes the reply is held");
+
+            var reply = mapper.createObjectNode().put("tool_name", "mcp__kompile__edit_coordinator")
+                    .put("cwd", project.toString());
+            reply.putObject("tool_input").put("action", "send_message")
+                    .put("target_session_id", "hook-peer").put("reply_to", asked.getMessageId())
+                    .put("message", "MessageDeliveryTrackerTest");
+            assertEquals(0, run(reply.toString(), new ByteArrayOutputStream(), "hook-chat"),
+                    "the reply itself stays allowed");
+
+            chat.sendMessage("hook-peer", "response", "MessageDeliveryTrackerTest", asked.getMessageId());
+            assertEquals(0, run(read.toString(), new ByteArrayOutputStream(), "hook-chat"));
+        } finally {
+            chat.shutdown();
+            peer.shutdown();
+        }
+    }
+
     private int run(String event, ByteArrayOutputStream error) {
-        return ShellMandateHook.run(new ByteArrayInputStream(event.getBytes(StandardCharsets.UTF_8)), new PrintStream(error));
+        // No chat session: the owed-reply gate reads the environment in production only.
+        return run(event, error, null);
+    }
+
+    private int run(String event, ByteArrayOutputStream error, String chatSessionId) {
+        return ShellMandateHook.run(new ByteArrayInputStream(event.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(error), chatSessionId);
     }
 }

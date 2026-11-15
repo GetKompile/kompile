@@ -22,7 +22,7 @@ class SystemPressureMonitorTest {
         final AtomicReference<SystemPressureConfig.Settings> settings = new AtomicReference<>(config(3, 10));
         final List<String> kills = new ArrayList<>();
         final AtomicReference<List<String>> targets = new AtomicReference<>(List.of("newest", "older"));
-        final SystemPressureMonitor monitor = new SystemPressureMonitor(settings::get, readings::get, targets::get,
+        final SystemPressureMonitor monitor = new SystemPressureMonitor(settings::get, readings::get, ignored -> targets.get(),
                 (id, reason) -> { kills.add(id + ":" + reason); return true; }, time::get);
         void sample(double percent) {
             readings.set(Map.of("ram", new SystemPressureMonitor.Reading("ram", percent)));
@@ -107,7 +107,7 @@ class SystemPressureMonitorTest {
         List<String> attempts = new ArrayList<>();
         try (var monitor = new SystemPressureMonitor(() -> config(1, 0),
                 () -> Map.of("ram", new SystemPressureMonitor.Reading("ram", 95)),
-                () -> List.of("newest", "older"), (id, reason) -> {
+                ignored -> List.of("newest", "older"), (id, reason) -> {
                     attempts.add(id);
                     throw new IllegalStateException("cleanup failed after signalling process");
                 }, time::get)) {
@@ -221,7 +221,7 @@ class SystemPressureMonitorTest {
             if (fail.get()) throw new IllegalArgumentException("invalid configuration");
             return config(2, 0);
         }, () -> Map.of("ram", new SystemPressureMonitor.Reading("ram", 95)),
-                () -> List.of("owned"), (id, reason) -> { killed.add(id); return true; }, time::get)) {
+                ignored -> List.of("owned"), (id, reason) -> { killed.add(id); return true; }, time::get)) {
             monitor.check(); time.addAndGet(2000);
             fail.set(true); monitor.check();
             assertEquals("monitor error (no kill)", monitor.status().get("state"));
@@ -239,7 +239,7 @@ class SystemPressureMonitorTest {
         try (var monitor = new SystemPressureMonitor(() -> config(2, 0), () -> {
             if (fail.get()) throw new IllegalStateException("probe failed");
             return Map.of("ram", new SystemPressureMonitor.Reading("ram", 95));
-        }, () -> List.of("owned"), (id, reason) -> { killed.add(id); return true; }, time::get)) {
+        }, ignored -> List.of("owned"), (id, reason) -> { killed.add(id); return true; }, time::get)) {
             monitor.check(); time.addAndGet(2000); fail.set(true); monitor.check();
             assertEquals("monitor error (no kill)", monitor.status().get("state"));
             time.addAndGet(2000); fail.set(false); monitor.check();
@@ -251,23 +251,35 @@ class SystemPressureMonitorTest {
     void managerRejectsSharedAndVirtualTargetsAndPublishesPressureReason(@TempDir Path dir) throws Exception {
         Files.createDirectories(dir.resolve(".kompile"));
         Files.writeString(dir.resolve(".kompile/resource-monitor.json"), "{\"enabled\":false}");
-        try (var manager = new BackgroundProcessManager("pressure-test", dir)) {
+        // A sleep's tree is ~1 MB: let any size qualify.
+        SystemPressureConfig.Settings anySize = new SystemPressureConfig.Settings(true, 2000, 1, 30000, 0, 1, 0.5,
+                Map.of("ram", 90.0), 60, 0);
+        Path leaseDir = dir.resolve("leases");
+        try (var manager = new BackgroundProcessManager("pressure-test", dir,
+                new ProcessLeaseRegistry(leaseDir, leaseDir.resolve("events.log")))) {
             var virtual = manager.registerVirtual(BackgroundProcessManager.ProcessKind.COMMAND, "virtual", "virtual", Map.of());
             var shared = manager.registerVirtual(BackgroundProcessManager.ProcessKind.SHARED, "shared", "shared", Map.of());
-            assertTrue(manager.pressureTargets().isEmpty());
+            assertTrue(manager.pressureTargets(anySize).isEmpty());
             assertFalse(manager.killForPressure(virtual.getId(), "test"));
             assertFalse(manager.killForPressure(shared.getId(), "test"));
             var owned = manager.launch("exec sleep 30", "owned test process", dir);
-            assertEquals(List.of(owned.getId()), manager.pressureTargets());
-            try (var monitor = new SystemPressureMonitor(() -> config(1, 0),
+            // Right after spawn the child is still exec'ing (sub-MB RSS); wait until it is a real tree.
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while (manager.pressureTargets(anySize).isEmpty() && System.nanoTime() < deadline) Thread.sleep(20);
+            assertEquals(1, manager.pressureTargets(anySize).size());
+            try (var monitor = new SystemPressureMonitor(() -> anySize,
                     () -> Map.of("ram", new SystemPressureMonitor.Reading("ram", 95)),
                     manager::pressureTargets, manager::killForPressure, () -> 1000L)) {
                 monitor.check();
                 assertEquals(1L, monitor.status().get("kills"));
             }
             assertEquals(BackgroundProcessManager.ProcessState.KILLED, owned.getState());
-            assertTrue(owned.getMetadata().get("resourceMonitorReason").startsWith("System resource pressure: ram"));
-            assertTrue(manager.pressureTargets().isEmpty());
+            assertTrue(owned.getTerminationReason().startsWith("System resource pressure: ram"), owned.getTerminationReason());
+            assertTrue(manager.pressureTargets(anySize).isEmpty());
+            // Big enough to matter, or not a candidate at all.
+            var small = manager.launch("exec sleep 30", "small test process", dir);
+            assertTrue(manager.pressureTargets(config(1, 0)).isEmpty(), "a ~1 MB tree is below the 256 MB default");
+            manager.kill(small.getId());
             var tool = new ProcessManagementTool(manager);
             assertFalse(tool.execute(ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode()
                     .put("action", "resource_status"), null).isError());

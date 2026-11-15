@@ -92,14 +92,16 @@ class WebInsightsQueryTest {
         assertEquals("Session insights", data.path("title").asText());
         assertFalse(data.path("live").asBoolean(), "no crawl is running");
         List<String> lines = strings(data.path("lines"));
-        assertEquals(6, lines.size(), lines.toString());
+        assertEquals(8, lines.size(), lines.toString());
         assertTrue(lines.get(0).startsWith("Judge: 1 flagged of 1 verdict · last flag "), lines.get(0));
         assertTrue(lines.get(0).endsWith(": bash (high)"), lines.get(0));
         assertEquals("↳ deleted files outside the project", lines.get(1), "this session's flag, not another's");
         assertTrue(lines.get(2).startsWith("Tools: 2 calls, 1 error · p50 "), lines.get(2));
         assertTrue(lines.get(3).startsWith("↳ last error ") && lines.get(3).contains(": bash"), lines.get(3));
         assertTrue(lines.get(4).startsWith("Tests: core "), lines.get(4));
-        assertEquals("Crawl: no recent crawl jobs", lines.get(5));
+        assertTrue(lines.get(5).startsWith("Disk: "), lines.get(5));
+        assertEquals("Messages: 0 pending", lines.get(6));
+        assertEquals("Crawl: no recent crawl jobs", lines.get(7));
         assertEquals(String.join("\n", lines), command.path("text").asText(), "the text is the same rows");
         assertEquals(0, modelRequests.get(), "an insights read never reaches the model");
     }

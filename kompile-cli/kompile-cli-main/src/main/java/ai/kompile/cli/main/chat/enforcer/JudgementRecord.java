@@ -41,6 +41,9 @@ import java.util.List;
  *   <li>{@code JUDGE_CHAT} — a /judge chat exchange with the judge (verdict fields are
  *       neutral; the raw response holds the judge's conversational reply).</li>
  *   <li>{@code JUDGE_DIRECTION} — a direction-judge check of whether the agent is on track.</li>
+ *   <li>{@code POLICY_AUDIT} — a {@code /policy-enforce} audit of the user's policy items by a
+ *       {@code task} subagent; {@link #status} is the outcome ({@code 7/7 OK}, {@code 2 violations},
+ *       {@code inconclusive}, {@code failed}) and {@link #attempt} the audit number.</li>
  *   <li>{@code ATTEMPT} — a non-LLM (keyword) per-attempt decision.</li>
  *   <li>{@code RESULT} — the final enforcement outcome for a turn ({@link #status}).</li>
  *   <li>{@code SWAP} — the resilient judge backend swapped judge models after a failure.</li>
@@ -70,7 +73,7 @@ public class JudgementRecord {
     /** Owning session id (e.g. {@code enforcer-1a2b3c4d}). */
     private String sessionId;
 
-    /** JUDGE_TURN | JUDGE_PARTIAL | JUDGE_TOOL | JUDGE_CHAT | JUDGE_DIRECTION | ATTEMPT | RESULT | SWAP | CONTROL | OVERRIDE. */
+    /** JUDGE_TURN | JUDGE_PARTIAL | JUDGE_TOOL | JUDGE_CHAT | JUDGE_DIRECTION | POLICY_AUDIT | ATTEMPT | RESULT | SWAP | CONTROL | OVERRIDE. */
     private String phase;
 
     /** 1-based correction attempt, or 0 when not applicable. */

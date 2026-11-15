@@ -16,15 +16,18 @@ public final class ChatCommandCatalog {
     private static final Set<String> NAMES = Set.of(
             "quit", "exit", "resources", "resource-monitor", "help", "auth", "setup", "provider", "tools", "subagents", "subagent-config",
             "btw", "local-tools", "tool", "local-tool", "status", "dashboard", "title", "history", "diffs", "clear", "redraw",
-            "dashboard-summary", "dashboard-tools", "dashboard-judge", "dashboard-tests", "dashboard-crawl",
+            "dashboard-summary", "dashboard-tools", "dashboard-judge", "dashboard-tests", "dashboard-disk",
+            "dashboard-messages", "dashboard-crawl",
             "dashboard-graph", "dashboard-tokens", "dashboard-tasks", "dashboard-processes", "dashboard-timeline", "timeline",
             "restart", "reset", "reset-all", "compact", "auto-compact", "rag", "agents", "local-agents",
             "agent", "local-agent", "config", "sessions", "ask", "agent-chat", "crawl", "conversations",
-            "transcript", "copy", "memory", "recall", "reminder", "reminder-global", "continue",
+            "transcript", "copy", "memory", "recall", "reminder", "reminder-global", "gc",
+            "policy-enforce", "policy-enforce-global", "continue",
             "continue-trigger", "hooks",
-            "permissions", "todos", "todos-ongoing", "todos-completed", "todos-canceled", "test-milestones",
+            "permissions", "todos", "todos-ongoing", "todos-completed", "todos-canceled", "progress-reports", "progress-reports-subagents", "test-milestones",
             "plan", "queue", "queues", "queue-send", "queue-send-all", "queue-remove", "queue-edit",
-            "queue-move", "queue-clear", "queue-status", "loop", "loop-global", "jobs", "jobs-remove",
+            "queue-move", "queue-clear", "queue-status", "loop", "loop-global", "loop-bounded",
+            "loop-broadcast", "message-broadcast", "jobs", "jobs-remove",
             "jobs-clear", "activity", "processes", "process-kill", "process-output", "process-status",
             "process-monitors", "statusbar", "auto-dequeue", "stats", "usage", "passthrough", "resume", "resume-all", "mode", "menu",
             "skills", "roles", "role", "model", "thinking", "fast", "ultracode", "mcp", "enforce", "enforcer", "judge", "judge-global",
@@ -32,7 +35,7 @@ public final class ChatCommandCatalog {
     private static final Set<String> TERMINAL = Set.of("quit", "exit", "auth", "setup", "menu", "copy", "statusbar", "resource-monitor", "redraw", "btw");
     private static final Set<String> LIVE = Arrays.stream((
             "clear restart reset reset-all compact auto-compact rag agent local-agent role fast ultracode mcp title "
-            + "memory permissions plan queue queues queue-send queue-send-all queue-remove queue-edit queue-move "
+            + "memory gc permissions plan queue queues queue-send queue-send-all queue-remove queue-edit queue-move "
             + "queue-clear queue-status loop loop-global jobs jobs-remove jobs-clear auto-dequeue passthrough "
             + "resume resume-all mode enforce enforcer judge judge-global direction deflection forward image file attach attachments "
             + "activity processes process-kill process-output process-status process-monitors")
@@ -56,6 +59,8 @@ public final class ChatCommandCatalog {
         if ("hooks".equals(name) || "permissions".equals(name) || "test-milestones".equals(name) || "subagents".equals(name) || "subagent-config".equals(name) || "help".equals(name) || "usage".equals(name) || "skills".equals(name) || "model".equals(name)
                 || "role".equals(name) || "thinking".equals(name) || "fast".equals(name) || "ultracode".equals(name)
                 || "reminder".equals(name) || "reminder-global".equals(name)
+                || "policy-enforce".equals(name) || "policy-enforce-global".equals(name)
+                || "loop-bounded".equals(name)
                 || "continue".equals(name) || "continue-trigger".equals(name)
                 || "judge".equals(name) || "judge-global".equals(name)
                 || "loop".equals(name) || "loop-global".equals(name)
@@ -93,6 +98,9 @@ public final class ChatCommandCatalog {
                 + "web input (list/add/clear/pause/resume/remove persist through the same managers "
                 + "as the interactive CLI); loop run-now requires a live chat process and reports "
                 + "that honestly instead of pretending to fire."
+                + "\n/policy-enforce and /policy-enforce-global edit the same item lists, trigger "
+                + "and auditor files as the interactive CLI; audits themselves (including run) fire "
+                + "inside a live chat process, so run reports that instead of pretending to audit."
                 + "\n/continue is fully supported over web input: the auto-reply configuration is "
                 + "project-global file-backed state, so on/off/keywords/reply edits persist for the "
                 + "interactive CLI too; the firing itself stays a live-session behavior."

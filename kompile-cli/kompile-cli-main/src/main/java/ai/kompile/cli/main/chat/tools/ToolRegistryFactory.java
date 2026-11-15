@@ -180,6 +180,14 @@ public class ToolRegistryFactory {
 
         // Execution tools
         registerGuarded(registry, highMemoryGuard, new BashTool());
+        // Registered script components: script_manager authors them, script runs them —
+        // the sanctioned path the script enforcer points one-off interpreter work at.
+        registry.register(new ScriptManagerTool());
+        registry.register(new ScriptTool());
+        // build runs whitelisted build-tool commands and records provenance; build_provenance
+        // browses/records the ledger — the sanctioned path the build enforcer points builds at.
+        registry.register(new BuildTool());
+        registry.register(new BuildProvenanceTool());
 
         // Network tools
         registry.register(new WebFetchTool());
@@ -191,11 +199,14 @@ public class ToolRegistryFactory {
         registry.register(new TodoWriteTool());
         registry.register(new TodoApplyBatchTool());
         registry.register(new TodoReadTool());
+        registry.register(new ProgressTool());
+        registry.register(new QuestionTool());
         registry.register(new SidePanelTool(new SidePanelManager()));
         registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
         registry.register(new ConfigArchiveTool());
         registry.register(new ProjectConfigTool());
         registry.register(new EnforcerConfigTool());
+        registry.register(new PolicyEnforceTool(objectMapper));
         registry.register(new JudgeControlTool());
         registry.register(new HooksTool());
         registry.register(new PeerTool(coordinationManager));
@@ -204,8 +215,11 @@ public class ToolRegistryFactory {
 
         // Process management tools
         if (processManager != null) {
+            ProcessNotificationHub notifyHub = new ProcessNotificationHub(processManager, coordinationManager);
             registerGuarded(registry, highMemoryGuard,
-                    new ProcessManagementTool(processManager, coordinationManager));
+                    new ProcessManagementTool(processManager, coordinationManager, notifyHub));
+            registry.register(new ProcessLogTool(processManager, coordinationManager));
+            registry.register(new ProcessNotifyTool(notifyHub));
         }
         if (coordinationManager != null) {
             registry.register(new EditCoordinatorTool(coordinationManager));
@@ -244,6 +258,7 @@ public class ToolRegistryFactory {
                 "subprocess_watchdog", "process_mining", "ask_graph_claim", "graph_reasoning_query",
                 "graph_bayes", "graph_embeddings", "graph_simulate");
         registry.register(new MemoryTool());
+        registry.register(new GcTool(objectMapper));
 
         // Provider-neutral lifecycle tools that do not own background workers.
         registry.register(new SkillManagerTool(objectMapper, resolvedWorkingDirectory));
@@ -287,6 +302,7 @@ public class ToolRegistryFactory {
             ((com.fasterxml.jackson.databind.node.ObjectNode) cliParams).put("background", false);
             return cliResume.execute(cliParams, context);
         }));
+        registry.register(new TaskTranscriptTool(objectMapper));
         registry.register(new ai.kompile.cli.mcp.stdio.ResolveModelTool(objectMapper, resolvedWorkingDirectory,
                 () -> chatConfig != null ? chatConfig : ChatConfig.loadOrFromEnv(resolvedWorkingDirectory)));
         registry.setSubagentRunner(subagentRunner);

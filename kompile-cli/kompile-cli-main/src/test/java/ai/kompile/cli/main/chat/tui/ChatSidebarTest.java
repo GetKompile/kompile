@@ -158,6 +158,19 @@ class ChatSidebarTest {
         assertTrue(sidebar.inline(block, config).contains("+new"));
         assertFalse(sidebar.inline(block, config).contains("secret output"));
     }
+
+    @Test void focusedPresetKeepsTodoListOnMainWithoutOverrides() {
+        var renderer = new ai.kompile.cli.main.chat.render.TerminalRenderer(false);
+        var result = ai.kompile.cli.main.chat.tools.ToolResult.success("Added task #1", "Added task #1: Plan",
+                java.util.Map.of("todos", List.of(java.util.Map.of("id", "1", "subject", "Plan", "status", "pending"))));
+        ChatDisplayBlock block = new ChatDisplayBlock("tasks", "todos", "mcp__kompile__todowrite",
+                renderer.renderToolCallSummary("mcp__kompile__todowrite", "{}", result),
+                renderer.renderToolCallComplete("mcp__kompile__todowrite", "{}", result),
+                renderer.renderToolDisplaySections("mcp__kompile__todowrite", "{}", result, "", 128_000), false, false);
+        ChatUiConfig config = focused(); config.set("content.tool.inline", "summary");
+        String inline = new ChatSidebar(renderer).inline(block, config);
+        assertTrue(inline.contains("#1 Plan"), inline);
+    }
     @Test void updatesKeepCollapseSelectionAndRetainFullInspectorOutput() {
         ChatSidebar sidebar = new ChatSidebar(); ChatUiConfig config = focused();
         sidebar.upsert(tool("one", "x".repeat(10_000), false), config);

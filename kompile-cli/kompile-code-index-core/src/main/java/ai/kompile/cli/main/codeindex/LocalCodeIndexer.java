@@ -21,7 +21,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.PrintStream;
-import ai.kompile.cli.main.chat.tools.SearchExclusions;
 
 import java.nio.charset.CharacterCodingException;
 import java.nio.file.*;
@@ -51,14 +50,6 @@ import java.util.stream.Collectors;
 public class LocalCodeIndexer {
 
     private static final int RELATION_EXTRACTION_VERSION = 2;
-
-    private static final Set<String> IGNORED_DIRS = Set.of(
-            ".git", ".svn", ".hg", "node_modules", "__pycache__", ".gradle",
-            "target", "build", "dist", "out", ".idea", ".vscode", ".settings",
-            ".kompile", ".claude", ".codex", ".gemini", ".opencode", ".cursor",
-            "vendor", "venv", ".venv", ".tox", ".mypy_cache", ".pytest_cache", ".angular",
-            ".next", ".nuxt", "coverage", ".cache", "bin", "obj"
-    );
 
     private static final Map<String, String> EXTENSION_TO_LANG = new LinkedHashMap<>();
 
@@ -1811,6 +1802,11 @@ public class LocalCodeIndexer {
     }
 
     private String detectLanguage(Path filePath) {
+        return languageOf(filePath);
+    }
+
+    /** The language the index parses a file with this name as, or null when it skips it. */
+    static String languageOf(Path filePath) {
         String fileName = filePath.getFileName().toString();
         int dot = fileName.lastIndexOf('.');
         if (dot >= 0) {
@@ -1831,26 +1827,14 @@ public class LocalCodeIndexer {
     private List<SourceFile> collectSourceFiles(Path root, PathPatterns includes,
                                                 PathPatterns excludes) throws IOException {
         List<SourceFile> files = new ArrayList<>();
-        SearchExclusions.GitignoreDirFilter gitFilter = SearchExclusions.loadGitignoreDirFilter(root);
+        SourceTreeFilter tree = new SourceTreeFilter(root);
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 // The root is the directory asked for: its own name never prunes it.
                 if (dir.equals(root)) return FileVisitResult.CONTINUE;
-                String dirName = dir.getFileName().toString();
-                if (IGNORED_DIRS.contains(dirName)) return FileVisitResult.SKIP_SUBTREE;
+                if (tree.skipsDirectory(dir)) return FileVisitResult.SKIP_SUBTREE;
                 String relative = normalizeRelativePath(root.relativize(dir));
-                if (relative.equals("data/crawls") || relative.startsWith("data/crawls/")
-                        || relative.equals("data/code-projects") || relative.startsWith("data/code-projects/")
-                        || relative.equals("data/graph") || relative.startsWith("data/graph/")
-                        || relative.equals("data/markdown") || relative.startsWith("data/markdown/")) {
-                    return FileVisitResult.SKIP_SUBTREE;
-                }
-                // Project-specific git-ignored data directories (no hard-coded names). A
-                // .gitignore rule is relative to its own directory, which may be above the root.
-                if (gitFilter.isIgnoredDir(gitFilter.relativePath(dir, root), dirName)) {
-                    return FileVisitResult.SKIP_SUBTREE;
-                }
                 if (excludes.matchesDirectory(relative)) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }

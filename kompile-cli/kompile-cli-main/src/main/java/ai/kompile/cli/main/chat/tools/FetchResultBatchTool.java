@@ -112,7 +112,7 @@ public class FetchResultBatchTool implements CliTool {
                     + ") — split into several fetch_result_batch calls");
         }
 
-        try (var reservation = cache.reserveFetch(context.getSessionId())) {
+        try (var reservation = cache.reserveBatchFetch(context.getSessionId(), requests.size())) {
         // A slice needs at least 256 characters, plus its heading/continuation framing.
         // Defer an explicit suffix rather than letting many minimum-sized slices bypass the cap.
         int served = Math.min(requests.size(), Math.max(1, (reservation.limit() - 512) / 448));

@@ -2,6 +2,169 @@
 
 Kompile supports first-party local model chat, external/direct model chat, an installed chat subprocess, server-connected RAG, and agent passthrough.
 
+## Garbage collection (`/gc`, `gc` tool)
+
+`/gc` and the `gc` tool clean the stores the Kompile home accumulates:
+conversation archives, trash, tool-call journals, logs, temp files, the
+conversation search index and duplicate memory files. Models, components,
+native libs, the code index, distribution jars, backups and the DSP plan cache
+are **report-only** — gc sizes them and never deletes from them.
+
+```
+/gc                          sizes every store; reports what a run would reclaim (dry run)
+/gc run [targets] [--yes]    clean reversible targets (chats, trash, journals, logs, temp)
+/gc chats [--older-than N] [--yes]   archive and gzip-pack old sessions (default 30 days idle)
+/gc purge [--grace N] [--yes]        IRREVERSIBLE: delete packed archives retired more than N days ago
+                                     (minimum 1 day, default 7), compact journals, drop retired index rows
+/gc memory [apply]           report (or apply) the memory dedupe plan, project + global scope
+/gc pin|unpin|restore <id>   protect a session from retention / let it age again / bring it back
+```
+
+The `gc` tool takes the same decisions as parameters:
+`{"action":"report|run|purge|restore|pin|unpin", "targets":[...], "apply":true,
+"older_than_days":30, "grace_days":7, "session_id":"..."}`. `action:"report"`
+is always a dry run; `run` and `purge` do nothing unless `apply` is true.
+`purge` and archive retirement are protected by a file lock, writer leases and
+live-session PID checks, and the search index is rebuilt from sources after a
+purge so retired sessions disappear from results. The tool is denied to
+subagents; cleanup decisions belong to the interactive session.
+
+Defaults live in `~/.kompile/config/gc-config.json` (`chatMaxAgeDays` 30,
+`chatMaxTotalMb` 0 = off, `chatMaxPerSource` 0 = off, `trashGraceDays` 7).
+Archives are packed into one `files.tar.gz` per session with a SHA-256 in the
+manifest; `restore` unpacks it. `/gc` runs only when you ask — nothing cleans
+automatically at startup.
+
+## Search and page process/task lists
+
+The CLI and MCP `process` tool (`action:"list"`) and `todoread` return compact
+pages of **20 rows** by default, with `limit:1..100` and a zero-based `offset`.
+Filters combine with AND and are applied **before sorting and pagination**.
+Responses include `total` (before filtering), `matched`, `returned`, `offset`,
+`limit`, `hasMore`, and `nextOffset` when another page exists. Keep filters and
+sorting unchanged when requesting the next offset; these are live lists, not
+frozen cursor snapshots. Status summary counts describe the full source list.
+
+Both accept `query` (case-insensitive literal substring, not regex), `status`,
+`sort_by`, `sort_dir:"asc"|"desc"`, and `include_details` (default false).
+Task search covers ID, subject, description, status, and priority; process search
+covers IDs, command, description, and owner/session identifiers, **not log contents**.
+
+- `todoread`: `status` is `all|pending|in_progress|completed|cancelled`; extra
+  filters are `priority:all|high|medium|low` and exact `task_id`. Sort by
+  `position` (default, persisted order), `id` (numeric IDs numerically, then custom
+  IDs), `subject`, `status` (pending, in_progress, completed, cancelled), `priority`
+  (high to low), `created_at`, or `updated_at`. Default direction is ascending;
+  legacy missing timestamps precede dated tasks in ascending order. `session_id`
+  retains its current/historical-session meaning. Only the selected page is
+  returned in the task snapshot. Use `include_details:true` for descriptions and
+  timestamps. **Do not pass a partial page to `todowrite action:"set"`**; use
+  add/update/delete or `todo_apply_batch` for targeted changes.
+- `process action:"list"`: `status` is `all|running|completed|failed|killed`
+  (`running` also matches shared STARTING/ACTIVE states). Extra filters are
+  `scope:all|local|shared` and `kind:all|command|judge|enforcer|shared|mcp`.
+  Mirrored foreign processes count as shared, and duplicates are removed before
+  filtering. Sort by `start_time` (default, descending/newest first), `id`,
+  `state`, `kind`, `description`, `duration`, or `owner`. Shared coordination rows
+  expose owner-qualified IDs to distinguish colliding process IDs. Default rows
+  do not read logs; `include_details:true` adds commands, descriptions, metadata,
+  and short log previews. Use existing `status`/`output` actions for one process.
+
+Example `todoread` arguments:
+```json
+{"query":"crawl","status":"in_progress","sort_by":"updated_at","sort_dir":"desc","limit":10}
+```
+
+Example `process` arguments:
+```json
+{"action":"list","status":"running","scope":"local","query":"maven","sort_by":"start_time","sort_dir":"desc","limit":10}
+```
+
+## Progress reports
+
+The `progress` tool is a throwaway report log scoped to the current transcript, so agent
+summaries are not lost to compaction or to a subagent whose final message never surfaces.
+Agents (and subagents, which share their launcher's transcript) post a report with
+`action=post` before their final message; `action=read n=<k>` returns the newest k.
+
+```json
+{"action":"post","agent":"explore-deep","title":"Auth flow audit","summary":"Findings: ... Changed: ... Open: ..."}
+```
+
+In chat, `/progress-reports [n]` prints the newest n reports, newest first (default 1 = the
+latest). Only the newest 50 reports are kept, in
+`~/.kompile/conversations/<base64url session id>.progress.jsonl`; nothing is indexed or carried into another
+session. Use `memory` for facts that must outlive the session.
+
+### Subagent exit gate
+
+Every subagent launched by `task`, `multi_task` or `quorum_task` must post a report before its
+exit is accepted. The subagent is told so up front; if it still finishes without one, the harness
+sends it a reminder and continues it, at most twice, then accepts the exit as-is:
+
+- native (`agent=kompile`) subagents continue in the same in-process conversation;
+- managed CLI subagents (claude, codex, gemini, opencode) are resumed in their own CLI session;
+- server-backed chat subagents get a follow-up request that carries their final answer.
+
+The harness detects the report from the subagent's `progress` call. Reports posted by a subagent
+land in the orchestrator's log tagged as subagent reports with the subagent's run id.
+`/progress-reports-subagents [n]` lists only those; an orchestrating agent reads them with
+`{"action":"read","source":"subagent","n":5}`, or one run's with `"run_id":"<task id>"`.
+
+## See what a task's subagents are doing
+
+`task_transcript` is available in CLI chat and the stdio/daemon MCP servers (in
+the `delegation` tool group). Every `task`, `multi_task`, `quorum_task` and
+`subagent_resume` resume call, and every subagent it launches, is recorded in
+the project's task registry (`.kompile/task-registry/`) with its parent, its live
+process log and its transcript. Pass `id` the Task ID a background launch
+returned (`bg-task-…`), a subagent session id (`subagent-…`), a saved subagent
+name, or a process id (`proc-NNN`). It returns the task's status and the live
+output tail of each subagent under it: every multi_task subtask (labelled with
+its subtask name) and every quorum voter. That works while they run and after
+they end, from any session in the project:
+
+```json
+{"id":"bg-task-1794092396210-5","tail":60}
+{"status":"active"}
+```
+
+Without `id`, it lists recent tasks as a parent/child tree. The tool is
+read-only. A delegation the caller waited on gets a `task-<tool>-…` id, shown in
+the list. A child's own delegations nest under it.
+
+## Resume a subagent with any agent
+
+`subagent_resume` is available in CLI chat and the stdio/daemon MCP servers
+(in the `delegation` tool group). It lists and continues durable **child**
+conversations, separate from the main-chat `resume` tool:
+
+```json
+{"action":"list"}
+{"action":"show","session_id":"saved-run"}
+{"action":"resume","session_id":"saved-run","prompt":"Continue the investigation","agent":"claude","background":false}
+```
+
+`session_id` accepts the saved id, exact name, or unique name prefix. Native
+chat tasks opt in with `resumable:true` or `name`; completed MCP tasks also
+persist resume history. Historical transcript-only tasks without a resume
+marker are not listed. In chat, `/tool subagent_resume <json>` invokes it directly.
+
+The target need not be the original agent: `agent` can select `kompile` (alias
+`general`), `codex`, `claude`, `opencode`, `gemini`, `qwen`, or `pi`. Native chat
+can instead select `agent_type` or `role`. `provider`, `model`, `thinking`, and
+`authentication_method` are request-scoped target overrides. The selected CLI
+uses its own login; another CLI never needs the original vendor session token.
+Native resume restores typed history; cross-CLI handoff supplies portable history
+as context and appends the result to the same durable conversation. In chat, CLI
+handoff requires an unrestricted caller and permission for execution and edits;
+a restricted caller must use native resume so its tool limits remain enforceable.
+
+Resume retains the durable id, adopts the current parent, and holds a one-writer
+lease throughout execution. Current permissions still apply. Recursive delegation
+and turn-scoped workflow-team continuations are refused. Resume backgrounds where
+supported by default; `background:false` waits for the result.
+
 ## Context windows and token usage
 
 Standard CLI chat reads the selected vendor's model metadata at session startup
@@ -192,7 +355,9 @@ The direct-provider path lists each vendor once. After selecting a vendor, the w
 
 For Z.AI, choose **API key (subscription)** for `https://api.z.ai/api/coding/paas/v4`, or **API key (credits)** for `https://api.z.ai/api/paas/v4`. Both choices reuse the same Z.AI API key. The selected endpoint is saved with the chat configuration and used for model discovery and chat requests. Use `/auth` to switch back to subscription usage when desired. Existing configurations without an explicit endpoint continue using the subscription endpoint. See [Z.AI's API endpoint documentation](https://docs.z.ai/api-reference/introduction).
 
-Inside an active external/direct standard-chat session, run `/auth` (or its alias `/provider`) to switch vendor and authentication. The picker walks the whole flow in order: the vendor, its authentication route when it has more than one, which stored credential to use or **Sign in / add another credential**, a base URL for a custom endpoint, then the model. Enter accepts the default, marked `*` on the vendor, route and model pages and `[default]` on a credential page, where it is the credential already in use. `back` returns to the previous page; on a credential page `q` or Esc does the same, and elsewhere Esc closes the picker. The session changes only when a model is chosen, although a credential added along the way stays saved for reuse. In session scope the chosen credential is pinned to this session; in global scope (`/auth global`) choosing a stored credential makes it the vendor's global default at once. Anthropic's Claude Code route uses your Claude Code login, so it has no credential page; a vendor whose own CLI owns the login, such as OpenCode, offers that CLI's existing login or a new sign-in through it. `/model` keeps the current vendor and credential; type `credentials` or `provider` there to change them. Use `/thinking` for thinking effort, or `/setup` to reconfigure the runtime. The switch applies to subsequent messages without changing the session ID or transcript; provider-specific wire envelopes are rebuilt from the same canonical text conversation so the new provider retains context. Selecting the first-party local subprocess or a Kompile instance is saved for the next session because either changes the underlying runtime.
+Google Gemini offers the same two-route split as Anthropic. **OAuth / subscription sign-in** runs Kompile's own Google Code Assist browser flow (the gemini-cli client): it prints a Google sign-in URL, finishes through a local callback, and stores the credential like Claude Code's setup tokens — `kompile auth login agy` and `kompile auth login gemini --oauth` are the same flow. Google's consent screen shows the account chooser every time, so a second account is one more sign-in (named credentials pin them per session). Turns run as headless `agy -p <message> --output-format stream-json` processes that stream text, tool use and usage into the chat; later turns resume with `agy --conversation <id>`, so agy keeps the session context, its own tool loop, and its own compaction — the same ownership split the Claude Code route has with `claude -p`. The **API key** route is the classic direct `GOOGLE_API_KEY` OpenAI-compatible endpoint. Model discovery on the OAuth route runs `agy models`; the model picker accepts every listed (and unlisted) Gemini model id.
+
+Inside an active external/direct standard-chat session, run `/auth` (or its alias `/provider`) to switch vendor and authentication. The picker walks the whole flow in order: the vendor, its authentication route when it has more than one, which stored credential to use or **Sign in / add another credential**, a base URL for a custom endpoint, then the model. Enter accepts the default, marked `*` on the vendor, route and model pages and `[default]` on a credential page, where it is the credential already in use. `back` returns to the previous page; on a credential page `q` or Esc does the same, and elsewhere Esc closes the picker. The session changes only when a model is chosen, although a credential added along the way stays saved for reuse. In session scope the chosen credential is pinned to this session; in global scope (`/auth global`) choosing a stored credential makes it the vendor's global default at once. Anthropic's Claude Code route (Anthropic → OAuth) uses the same credential page. Its credentials are named long-lived setup tokens. **Sign in / add another credential** then asks how to sign in: Kompile can run `claude setup-token`, where you approve in the browser and the printed token is captured without being shown (wrapped lines included), or you can paste a token. The page has one extra row, **Use Claude Code's own login**, which keeps Claude Code's own `claude auth login` login and is the default while no token is stored. The token you pick is pinned to the session, or becomes the global default in global scope, like any vendor's credential. It is set as `CLAUDE_CODE_OAUTH_TOKEN` only on that chat's own `claude` process. If you pick a different token mid-session, the next turn starts a process on the new token that resumes the same conversation. A pinned token that has been deleted or has expired stops the turn instead of silently using another login. `/auth session <name>`, `/auth global claude-code <name>`, `/auth list` and `--credential` work for these tokens as they do for other vendors. Setup tokens last a year, cannot be refreshed, and are inference-only (no Remote Control); revoke them at claude.ai → Settings → Claude Code. `kompile auth login anthropic --oauth` stores a token the same way. A vendor whose own CLI owns the login, such as OpenCode, offers that CLI's existing login or a new sign-in through it. `/model` keeps the current vendor and credential; type `credentials` or `provider` there to change them. Use `/thinking` for thinking effort, or `/setup` to reconfigure the runtime. The switch applies to subsequent messages without changing the session ID or transcript; provider-specific wire envelopes are rebuilt from the same canonical text conversation so the new provider retains context. Selecting the first-party local subprocess or a Kompile instance is saved for the next session because either changes the underlying runtime.
 
 For direct providers and models that expose reasoning effort, the wizard also offers a Thinking Effort choice after model selection. Choose the provider/model default or an explicit value from `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; the choice is saved with the standard-chat configuration and sent on direct model requests. Not every reasoning model supports every explicit value.
 
@@ -224,9 +389,15 @@ At the standard chat prompt, Ctrl-C exits through the normal session cleanup pat
 
 Subagents show only a compact launch notice in the main transcript, with their id/type and a pointer to the process browser below. This applies to Classic, Focused and Verbose presentation, including Claude Code's native agents. Live status, steps, tool output and streamed answers stay in the browser: press Down to select the subagent, then Enter to browse its full transcript; select **Main chat** and press Enter (or `/activity close`) to return. Ctrl+B still backgrounds eligible invocations, and Delete stops selected running work.
 
-With Claude Code in standard `kompile chat`, Ctrl+B also backgrounds its native `Agent` (legacy `Task`) and `Bash` calls. Kompile sends Claude's native background control, keeping the agent and session alive while the parent resumes and queued or fresh messages proceed. These tasks retain their process-panel rows; they are not detached copies of the parent conversation. If Claude rejects the request (for example, background tasks are disabled or the installed CLI does not support the control), chat shows the error and leaves the work running.
+With Claude Code in standard `kompile chat`, Ctrl+B also backgrounds its native `Agent` (legacy `Task`) and `Bash` calls, plus the same task family and `bash` routed through Kompile's own MCP tools (`mcp__kompile__task` / `multi_task` / `quorum_task` / `bash`) — the shell guard makes those the normal path for blocking work. Kompile sends Claude's native background control, keeping the agent and session alive while the parent resumes and queued or fresh messages proceed. These tasks retain their process-panel rows; they are not detached copies of the parent conversation. A native agent's row follows Claude Code's own transcript of that agent (the `subagents/agent-<id>.jsonl` its task log links to), so its messages and tool calls keep arriving after it is backgrounded, when Claude Code no longer forwards them to the parent's stream. If Claude rejects the request (for example, background tasks are disabled or the installed CLI does not support the control), chat shows the error and leaves the work running.
 
-The agent can background its own work without waiting for Ctrl+B: a `task` or `bash` call with `background: true` requests the same transfer while the invocation is starting. The parent turn continues immediately with a placeholder result, and each detached item delivers its final result as a `[System background task completion]` message at the next boundary — so several independent delegations and commands can run concurrently and are collected as they finish. For long-lived processes the `process` tool remains the better fit (monitoring and output capture); for server-side crawls and pipelines the native async job APIs (`_background: true` on the MCP stdio surface) already detach. If the running harness cannot background (headless runs, subagent child contexts), the request is silently ignored and the call runs synchronously; the tool result metadata reports `backgrounded` either way.
+A subagent watchdog covers every running subagent. A child that reports no status, activity, output or metadata for `subagentIdleAlertSeconds` (in `chat-config.json`, default `300`; `0` disables it) sends the main agent one `[System subagent watchdog]` event, the same way a monitored process exit does. The event names the child and gives its last status and last activity. The agent can keep waiting, or stop the child itself with `subagent_resume` `action=cancel` and the child's live id as `session_id`. Any new event from the child re-arms the alert, and a child that has ended is never reported. While the agent is blocked in a foreground tool call (a synchronous `task` or `bash`), due alerts wait until it is free, so a child it was waiting on never produces a stale alert. The web chat harness runs the same watchdog: an idle child wakes the run as a system turn, just as a finished child does. Over MCP, `subagent_resume` offers no `cancel`; clients stop a running task by cancelling its tool call.
+
+`task` delegations background by default without waiting for Ctrl+B; set `background: false` to wait synchronously for a task's result. A `bash` call remains synchronous by default and can request the same transfer with `background: true` while the invocation is starting. The parent turn continues immediately with a placeholder result, and each detached item delivers its final result as a `[System background task completion]` message at the next boundary — so several independent delegations and commands can run concurrently and are collected as they finish. For long-lived processes the `process` tool remains the better fit (monitoring and output capture); for server-side crawls and pipelines the native async job APIs (`_background: true` on the MCP stdio surface) already detach. If the running harness cannot background (headless runs, subagent child contexts), the request is silently ignored and the call runs synchronously; the tool result metadata reports `backgrounded` either way.
+
+Waiting is owned by the harness, not an agent polling loop. `process action=stream` now installs/reuses a one-shot completion monitor instead of following logs into chat; inspect live output in the activity browser and use `output` for a diagnostic snapshot. MCP background tools also publish a monitored activity row and send a terminal `task_completed` notification (including failures); the shared-process monitor wakes a Kompile parent even if its MCP client ignores logging notifications. If a result is needed before continuing, use `poll action=monitor task_id=…` for a held wait. Running-task status polls are rejected. Completed results remain retrievable. Cancelled direct-child follow-ups notify the parent too, and cancelling an unrelated foreground turn does not discard a background completion.
+
+A `process` tool call's row follows the process it names: a launch, or a status, output, stream or kill call on a `process_id`. The row shows the process id and its current state. A launch row stays in the pane while its process runs, and opening the row tails the live log rather than the snapshot the call returned. The same applies to `mcp__kompile__process` calls made by Claude Code: the process is found through its shared mirror, using the `ID:` the launch result names. Claude Code returns an MCP call's output only in the final result. So while a Kompile MCP `bash` call is printing, the MCP server that the chat started publishes the call's output as a short-lived log. The call's row then tails that log until its result arrives. The log has no row of its own, never becomes a transcript card, and is not shown in other chats. Claude's built-in foreground `Bash` reports only elapsed time while it runs. Its row's duration keeps advancing, and its output appears with the result.
 
 Direct task subagents apply the same context compaction as the main chat loop. Each child session sizes its budget from its own model (context overrides in the chat config apply to children too) and shares the auto-compact policy: when the next child request approaches the trigger, old tool bodies are pruned first, and if that is not enough the older half of the child conversation is summarized at a complete-exchange boundary. A retained child keeps accepting follow-ups across compaction. If the provider still rejects a child request as too long, the child history is summarized once and the same request is retried; a child whose context cannot shrink below the provider limit fails its task with an explicit error instead of looping.
 
@@ -701,6 +872,19 @@ Project-global reminders apply to every chat session started in the same project
 By default the reminder block is injected on every user prompt. Configure the interval to inject it only every n-th prompt instead: `/reminder interval 5` (session), `/reminder-global interval 5` (project), `/reminder interval off` to disable injection, or `/reminder interval reset` to fall back to the enclosing scope. `KOMPILE_CHAT_REMINDER_INTERVAL` is not used; the `kompile.chat.reminder.interval` system property is the last-resort fallback. The user turn is written to the transcript exactly as it was sent to the model, reminder block included; the session title is still derived from the raw prompt text.
 
 When an LLM-backed project judge policy is active, the same non-disabled project and session reminders are supplied to full-response, streaming, and pre-execution tool review as explicit **enforceable constraints**, not merely prompt suggestions. An interval greater than one only reduces how often the reminder block is repeated to the main model; the active judge continues checking the reminders on every reviewed turn. `interval off`, `/judge off`, and `/judge global off` remain explicit opt-outs. Explicit enforcer rules take precedence if they conflict with a reminder. Keyword-only mode continues to enforce literal keyword/tool rules and does not pretend to semantically interpret free-form reminder text.
+
+### Policy enforcement
+
+For long chats where repeated compaction can make the agent drift from requirements set early on, `/policy-enforce` keeps a checklist of policy items (session scope; `/policy-enforce-global` for the project) and has a `task` subagent audit the conversation against it every n turns or on a `/loop`-style interval. A violation is reported and handed to the agent as an interrupting message naming what to fix; a pass is one status line. With no policy items configured nothing is audited, whatever the trigger says. Bare `/policy-enforce` opens a wizard for items, trigger and the auditor's `task` arguments; its model picker uses the same discovery as `resolve_model`. Agents can set it up with the `policy_enforce` tool. Standard chat only. See [policy-enforce.md](policy-enforce.md).
+
+```text
+/policy-enforce
+/policy-enforce Plan before editing.
+/policy-enforce-global Never run git reset.
+/policy-enforce every 10
+/policy-enforce-global every 30m
+/policy-enforce run
+```
 
 ### Scheduled loops
 

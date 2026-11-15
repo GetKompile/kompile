@@ -2267,7 +2267,8 @@ class ChatMessageHandlerQueueTest {
                 first.agenticLoop.setPerformanceHarness(null);
                 firstHandler.handleChatMessage("persist-first");
                 assertTrue(provider.firstRequest.await(5, TimeUnit.SECONDS));
-                firstHandler.handleExternalMessage("[System process completion] persist-event");
+                assertTrue(firstHandler.handleExternalMessage("[System process completion] persist-event"),
+                        "an event the chat holds for delivery is reported as taken");
             } finally {
                 // The chat ends while its turn still runs, before the event's turn.
                 firstHandler.shutdown();
@@ -2275,6 +2276,9 @@ class ChatMessageHandlerQueueTest {
             }
             assertTrue(Files.readString(pending).contains("persist-event"),
                     "the undelivered event outlives the chat that received it");
+            // Whoever offers an event to a stopped chat is told it was not taken, and keeps it.
+            assertFalse(firstHandler.handleExternalMessage("[System process completion] after-stop"));
+            assertFalse(Files.readString(pending).contains("after-stop"));
 
             ChatRepl next = new ChatRepl(null, null, sessionId, false, "default", false, config);
             ChatMessageHandler nextHandler = next.messageHandler;
@@ -2289,6 +2293,38 @@ class ChatMessageHandlerQueueTest {
                 nextHandler.shutdown();
                 next.processManager.close();
                 ChatCompleter.setActivity(null);
+            }
+        }
+    }
+
+    @Test
+    void anEventThatCannotBeSavedIsStillHeldAndTheFailureIsOnRecord() throws Exception {
+        try (RecordingProvider provider = new RecordingProvider()) {
+            ChatRepl repl = new ChatRepl(
+                    null, null, "event-unsaved-" + System.nanoTime(), false, "default", false,
+                    new ChatConfig("custom", null, "event-unsaved-test", provider.url()));
+            ChatMessageHandler handler = repl.messageHandler;
+            Path pending = handler.pendingEventsFile();
+            Path blocker = pending.resolve("in-the-way");
+            try {
+                repl.agenticLoop.setPerformanceHarness(null);
+                // A directory sits where the file belongs, so the events cannot be written.
+                Files.createDirectories(pending);
+                Files.writeString(blocker, "");
+                assertTrue(handler.pendingEventsSaveFailure().isEmpty());
+                handler.handleChatMessage("unsaved-first");
+                assertTrue(provider.firstRequest.await(5, TimeUnit.SECONDS));
+
+                assertTrue(handler.handleExternalMessage("[System process completion] unsaved-event"),
+                        "the chat still holds the event and delivers it from memory");
+                assertFalse(handler.pendingEventsSaveFailure().isEmpty(),
+                        "a save that failed is on record, not swallowed");
+            } finally {
+                handler.shutdown();
+                repl.processManager.close();
+                ChatCompleter.setActivity(null);
+                Files.deleteIfExists(blocker);
+                Files.deleteIfExists(pending);
             }
         }
     }

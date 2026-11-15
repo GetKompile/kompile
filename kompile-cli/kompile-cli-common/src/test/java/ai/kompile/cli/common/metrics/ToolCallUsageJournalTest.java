@@ -252,4 +252,114 @@ class ToolCallUsageJournalTest {
         assertEquals(1, snap.byInvocationId().size(), "legacy line not counted as usage");
         assertEquals("inv-mixed", snap.usages().get(0).invocationId());
     }
+
+    @Test
+    @DisplayName("incremental checkpoint sees another writer's appends: cross-process dedup still holds")
+    void externalAppendIsSeenByIncrementalCheckpoint() throws Exception {
+        Path journal = dir("tool-usage.jsonl");
+        ToolCallUsageJournal j = new ToolCallUsageJournal(journal, M);
+        assertEquals(ToolCallUsageJournal.WriteResult.Written.class,
+                j.record(usage("inv-1", "s"), 1).getClass());
+
+        // Simulate another process appending under the same OS lock: a raw line for
+        // a foreign invocation with revision 5, written directly to the file.
+        ObjectNode foreign = usage("inv-2", "s").toJsonNode(M);
+        foreign.put("recordType", ToolCallUsageJournal.RECORD_TYPE);
+        foreign.put("schemaVersion", ToolCallUsageJournal.SCHEMA_VERSION);
+        foreign.put("revision", 5);
+        foreign.put("writtenEpochMs", Instant.now().toEpochMilli());
+        Files.writeString(journal, M.writeValueAsString(foreign) + "\n",
+                StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
+
+        // Same revision as the foreign line: dedup must detect it (Skipped), which
+        // proves the incremental region scan absorbed the external append.
+        assertInstanceOf(ToolCallUsageJournal.WriteResult.Skipped.class,
+                j.record(usage("inv-2", "s"), 5));
+        // Higher revision supersedes; re-finalization of the new revision dedups.
+        assertEquals(ToolCallUsageJournal.WriteResult.Written.class,
+                j.record(usage("inv-2", "s"), 6).getClass());
+        assertInstanceOf(ToolCallUsageJournal.WriteResult.Skipped.class,
+                j.record(usage("inv-2", "s"), 6));
+
+        ToolCallUsageJournal.FoldedSnapshot snap = j.snapshot();
+        assertEquals(2, snap.byInvocationId().size());
+        assertEquals(6L, snap.byInvocationId().get("inv-2").revision());
+    }
+
+    @Test
+    @DisplayName("auto-prune fires at the size trigger, drops only aged records, and dedup survives the shrink")
+    void autoPruneAtSizeTrigger() throws Exception {
+        String bytesKey = "kompile.toolusage.autoprune.bytes";
+        String daysKey = "kompile.toolusage.autoprune.days";
+        String bytesBefore = System.getProperty(bytesKey);
+        String daysBefore = System.getProperty(daysKey);
+        System.setProperty(bytesKey, "1");      // trigger on the very first append
+        System.setProperty(daysKey, "30");
+        try {
+            Path journal = dir("tool-usage.jsonl");
+            ToolCallUsageJournal j = new ToolCallUsageJournal(journal, M);
+            j.record(usage("inv-live-1", "s"), 1);
+            j.record(usage("inv-live-2", "s"), 1);
+
+            // An aged record appended directly (as another process would).
+            ObjectNode aged = usage("inv-aged", "s").toJsonNode(M);
+            aged.put("recordType", ToolCallUsageJournal.RECORD_TYPE);
+            aged.put("schemaVersion", ToolCallUsageJournal.SCHEMA_VERSION);
+            aged.put("revision", 1);
+            aged.put("writtenEpochMs", Instant.now().minus(java.time.Duration.ofDays(60)).toEpochMilli());
+            Files.writeString(journal, M.writeValueAsString(aged) + "\n",
+                    StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
+
+            // The next record triggers a prune of the aged line, then appends normally.
+            assertEquals(ToolCallUsageJournal.WriteResult.Written.class,
+                    j.record(usage("inv-live-3", "s"), 1).getClass());
+
+            ToolCallUsageJournal.FoldedSnapshot snap = j.snapshot();
+            assertEquals(3, snap.byInvocationId().size(), "aged record pruned, live records kept");
+            assertFalse(snap.byInvocationId().containsKey("inv-aged"));
+            // Dedup works against the rehydrated (post-shrink) cache.
+            assertInstanceOf(ToolCallUsageJournal.WriteResult.Skipped.class,
+                    j.record(usage("inv-live-3", "s"), 1));
+        } finally {
+            restore(bytesKey, bytesBefore);
+            restore(daysKey, daysBefore);
+        }
+    }
+
+    @Test
+    @DisplayName("autoprune disabled by days=0 keeps every record even past the size trigger")
+    void autoPruneDisabled() throws Exception {
+        String bytesKey = "kompile.toolusage.autoprune.bytes";
+        String daysKey = "kompile.toolusage.autoprune.days";
+        String bytesBefore = System.getProperty(bytesKey);
+        String daysBefore = System.getProperty(daysKey);
+        System.setProperty(bytesKey, "1");
+        System.setProperty(daysKey, "0");
+        try {
+            Path journal = dir("tool-usage.jsonl");
+            ToolCallUsageJournal j = new ToolCallUsageJournal(journal, M);
+            ObjectNode aged = usage("inv-aged", "s").toJsonNode(M);
+            aged.put("recordType", ToolCallUsageJournal.RECORD_TYPE);
+            aged.put("schemaVersion", ToolCallUsageJournal.SCHEMA_VERSION);
+            aged.put("revision", 1);
+            aged.put("writtenEpochMs", Instant.now().minus(java.time.Duration.ofDays(60)).toEpochMilli());
+            Files.writeString(journal, M.writeValueAsString(aged) + "\n",
+                    StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            j.record(usage("inv-live", "s"), 1);
+            ToolCallUsageJournal.FoldedSnapshot snap = j.snapshot();
+            assertEquals(2, snap.byInvocationId().size(), "no prune when the age is disabled");
+        } finally {
+            restore(bytesKey, bytesBefore);
+            restore(daysKey, daysBefore);
+        }
+    }
+
+    private static void restore(String key, String value) {
+        if (value == null) {
+            System.clearProperty(key);
+        } else {
+            System.setProperty(key, value);
+        }
+    }
 }

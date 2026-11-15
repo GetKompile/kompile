@@ -102,7 +102,8 @@ public final class MilestoneInsights implements InsightSource {
 
     /** One recorded result: a run of a module, or the latest result of one test class. */
     record Result(String id, boolean run, String module, Instant at, boolean passing, long total, long passed,
-                  String commit, String branch, String message, String tags, String notes, String outcome) {
+                  long durationMs, String commit, String branch, String message, String tags, String notes,
+                  String outcome) {
 
         boolean conclusive() { return "passed".equals(outcome) || "failed".equals(outcome); }
 
@@ -121,6 +122,11 @@ public final class MilestoneInsights implements InsightSource {
                 return "-";
             }
             return (passed < 0 ? "?" : Format.count(passed)) + "/" + Format.count(total);
+        }
+
+        /** "2m05s", or "-" when no duration was recorded. */
+        String took() {
+            return durationMs < 0 ? "-" : Format.duration(durationMs);
         }
     }
 
@@ -225,6 +231,7 @@ public final class MilestoneInsights implements InsightSource {
                     .append("failing  ").append(Sparkline.of(failingPer))
                     .append("  peak ").append(Format.count(Values.max(failingPer))).append('\n');
             appendModules(text, modules.values(), zone);
+            appendRunTimings(text, runs);
 
             Map<String, double[]> series = new LinkedHashMap<>();
             series.put("passing", Charts.toDoubles(passingPer));
@@ -269,12 +276,12 @@ public final class MilestoneInsights implements InsightSource {
             text.append('\n').append("pass rate  ").append(trend(runs)).append("  last ")
                     .append(Format.count(trendRuns, "run")).append(", oldest first\n");
 
-            TextTable latest = new TextTable("when", "result", "tests", "commit", "notes")
-                    .left(1, 3, 4).maxCell(MAX_NOTE);
+            TextTable latest = new TextTable("when", "result", "tests", "took", "commit", "notes")
+                    .left(1, 4, 5).maxCell(MAX_NOTE);
             int shown = Math.min(runs.size(), config.getMaxRows());
             for (int i = runs.size() - 1; i >= runs.size() - shown; i--) {
                 Result run = runs.get(i);
-                latest.row(Format.dateTime(run.at(), zone), run.result(), run.tests(),
+                latest.row(Format.dateTime(run.at(), zone), run.result(), run.tests(), run.took(),
                         Format.clamp(run.commit(), MAX_COMMIT), run.notes());
             }
             text.append("\nLatest runs:\n").append(latest.render());
@@ -567,7 +574,7 @@ public final class MilestoneInsights implements InsightSource {
         String commit = Values.text(milestone.get("commit"));
         return new Result(id, TestMilestoneReader.isRunId(id), module == null || module.isBlank() ? NO_MODULE : module,
                 at, passing(milestone.get("passing")), count(milestone.get("totalTests")),
-                count(milestone.get("passed")),
+                count(milestone.get("passed")), count(milestone.get("durationMs")),
                 commit != null ? TestMilestoneReader.shortCommit(commit) : Values.text(milestone.get("commitShort")),
                 Values.text(milestone.get("branch")), Values.text(milestone.get("commitMessage")),
                 Values.text(milestone.get("tags")), Values.text(milestone.get("notes")), TestMilestoneReader.outcome(milestone));
@@ -610,6 +617,19 @@ public final class MilestoneInsights implements InsightSource {
             module.green += run.passing() ? 1 : 0;
         }
         return modules;
+    }
+
+    /** How long the runs took, when the recorder wrote durations: avg, median and max. */
+    private static void appendRunTimings(StringBuilder text, List<Result> runs) {
+        List<Long> timed = runs.stream().map(Result::durationMs).filter(ms -> ms >= 0).sorted().toList();
+        if (timed.isEmpty()) {
+            return;
+        }
+        long average = timed.stream().mapToLong(Long::longValue).sum() / timed.size();
+        text.append("duration  avg ").append(Format.duration(average))
+                .append(", median ").append(Format.duration(timed.get(timed.size() / 2)))
+                .append(", max ").append(Format.duration(timed.get(timed.size() - 1)))
+                .append("  (").append(Format.count(timed.size(), "run", "runs")).append(" timed)\n");
     }
 
     private static List<Result> oldestFirst(Collection<Result> results) {

@@ -1,5 +1,56 @@
 # CLI transcript storage
 
+## Edit-history retrieval (CLI chat and stdio/socket MCP)
+
+`diff_index` is transcript-derived history, not Git history or a filesystem undo log.
+It covers untracked files when edits were recorded; an invocation alone is not proof
+that the filesystem change completed. Confirmed error results are excluded where
+extractors can correlate them. Deleted/unavailable provider transcripts cannot be recovered.
+
+- `action=search` and `action=session`: zero-based `offset`, `limit` 1–100.
+  This is a **page size**, not a total-history cap. Follow `metadata.next_offset` while
+  `has_more=true`, keeping filters/sort unchanged. `action=get,id=...` or
+  `include_content=true` returns full old/new/patch text.
+- `session_id` filters a parent session or worker `transcriptId`. Claude durable
+  `<session>/subagents/*.jsonl` and legacy outputs under
+  `<java.io.tmpdir>/claude-<uid>/<encoded-project>/<session>/tasks/*.output` are scanned.
+  Results retain worker provenance; duplicate Claude tool IDs/copies are not counted twice.
+  There is no global `/tmp` scan or hardcoded user/session path.
+- Claude, Codex and Kompile structured journals preserve invocation timestamps/IDs.
+  Legacy extractors without call times fall back to session modification time, **not**
+  reindex time; exact within-session chronology is unavailable for those sources.
+- Reindexing re-reads growing sessions and deduplicates individual edits, including
+  `edit_batch`, `edit_patch`, and pathless multi-file patches. Matching legacy entries
+  are upgraded in place, retaining IDs. Distinct repeated invocations remain distinct.
+- Local refresh is background/throttled (30 seconds after each scan); `action=refresh`
+  explicitly requests another scan. Check `action=stats` until its `indexing` field is false before paging.
+  Search warns during indexing. Remote refresh uses `POST /api/diff-index/reindex`.
+- `scope=project` remains the default; cross-project lookup requires `scope=global`.
+  Time filters accept explicit ISO offsets, e.g. `2026-10-25T16:30:00+09:00`.
+  Offset pages are not snapshots: finish refreshing first and use fixed time bounds
+  when investigating an active session to reduce page movement.
+
+Example: `diff_index(action="search", file_path="JitGraphBackendCommon.cu",
+ since="2026-10-25T16:30:00+09:00", until="2026-10-25T18:30:00+09:00",
+ sort_dir="asc", limit=100, offset=0)`, then continue with the returned `next_offset`.
+No session-specific Python script or Git tracking is needed.
+
+Related tools have independent query pagination:
+
+- `transcript_search(action="search")`: zero-based **match** `offset`, page size
+  `max_results`, `metadata.nextOffset`. This preserves regex/literal/invert and
+  `files_with_matches`. `read` keeps **one-based line** offsets; `fulltext` keeps
+  zero-based hit offsets.
+- `tool_call_catalog(action="search"|"list")`: zero-based row `offset`, `limit` 1–500,
+  `metadata.has_more` / `next_offset`. Grouped lists have a per-group cap; filter a
+  group and omit `group_by` to page its rows. Groups use the actual requested
+  dimension and retain all filters.
+
+Large result handles are separate: `fetch_result` retrieves an already-computed
+payload, not rows excluded by a query's page. The catalog's provider
+`action=index,reindex=true` remains an explicit re-import, not incremental per-call
+synchronization; live native tool journals remain its authoritative recorded source.
+
 ## Boundaries
 
 Durable history, model context, disposable search indexes and large tool-result
@@ -43,8 +94,13 @@ Safety:
   interrupted restore can be continued with the same restore operation.
 - Dry runs create no archives, locks or tombstones. They report hot bytes, planned
   archive bytes and protection. **Archive moves reclaim zero filesystem bytes.**
-  Only an explicit purge after the grace period reclaims archived payload bytes.
-  This is not a filesystem-block or secure-erasure guarantee.
+  Packing an archive reclaims space while keeping restore possible: a complete
+  archive is tarred+gzipped into `files.tar.gz` beside the manifest (SHA-256 and
+  original byte count recorded), and the unpacked `files/` tree is removed.
+  Restore unpacks first. An interrupted pack is completed or rolled back by the
+  next cleanup, like an interrupted archive. Only an explicit purge after the
+  grace period reclaims packed bytes. This is not a filesystem-block or
+  secure-erasure guarantee.
 
 ```text
 kompile-agent chat-import cleanup --dry-run
@@ -58,6 +114,14 @@ kompile-agent chat-import cleanup --purge-trash --grace-days 7
 Pin/unpin/restore/purge are local-only and mutually exclusive. Purge requires at
 least a one-day grace period and skips incomplete/restoring/pinned archives.
 Failures are reported instead of being presented as successful cleanup.
+
+The `/gc` command and `gc` tool drive the same retention code from chat
+(`chats`, `trash`, `pin`, `unpin`, `restore` map one-to-one onto the operations
+above), with dry run as the default and `apply`/`--yes` required for any
+destructive action. `search-index` drops retired sessions' rows via a projection
+rebuild; `memory` delegates to the memory compactor's plan/apply with its own
+backup. Models, components, native libs, the code index, distribution jars,
+backups and the DSP plan cache are report-only and never deleted by gc.
 
 Global catalog/usage compaction is a separate explicit operation (below). Legacy
 truncated-output files, diagnostic logs, backups and provider originals retain

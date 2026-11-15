@@ -64,6 +64,16 @@ import java.util.regex.Pattern;
  *   <li><b>File discovery</b> — {@code find}/fd/locate. Must use the {@code glob} tool.</li>
  *   <li><b>Shell loops</b> — {@code for}, {@code while}, {@code until}, and {@code select},
  *       including nested shell scripts. Use host-monitored processes or dedicated job-status tools.</li>
+ *   <li><b>Programming-language execution</b> — python/node/java/perl/... one-liners and direct
+ *       script execution, per the {@link ScriptEnforcerPolicy} (default on, user-toggleable).
+ *       Reusable work must be registered via the {@code script_manager} tool and run with the
+ *       {@code script} tool.</li>
+ *   <li><b>Build tools</b> — mvn/gradle/make/npm/cargo/... invoked through shell tools, per
+ *       the {@link BuildEnforcerPolicy} (default on, user-toggleable). Builds run via the
+ *       {@code build} tool, which validates the command and records build provenance.</li>
+ *   <li><b>Hand-rolled locks and queues</b> — {@code flock} and its siblings in a tool call,
+ *       and private scripts that take such a lock, per the {@link LaneEnforcerPolicy} (default
+ *       on, user-toggleable). Waiting for shared capacity goes through the harness lane.</li>
  * </ul>
  *
  * <p>Filesystem administration (rm/rmdir, moves, copies, links, directory creation, and
@@ -214,6 +224,15 @@ public final class ShellMandatePolicy {
      * @return a BLOCK decision, or {@code null} when the call is compliant / out of scope.
      */
     public static EnforcerToolCallDecision evaluateCommand(String toolName, String commandText) {
+        return evaluateCommand(toolName, commandText, null);
+    }
+
+    /**
+     * As {@link #evaluateCommand(String, String)}, resolving script paths the command names
+     * against {@code workingDirectory} ({@code null} = this process's directory).
+     */
+    public static EnforcerToolCallDecision evaluateCommand(
+            String toolName, String commandText, Path workingDirectory) {
         if (!isShellTool(toolName)) {
             return null;
         }
@@ -229,11 +248,11 @@ public final class ShellMandatePolicy {
             return buildDecision(violations);
         }
         for (Segment segment : splitPipeline(commandText)) {
-            analyzeSegment(segment, violations);
+            analyzeSegment(segment, violations, workingDirectory);
         }
         for (String substitution : collectSubstitutions(commandText)) {
             for (Segment segment : splitPipeline(substitution)) {
-                analyzeSegment(segment, violations);
+                analyzeSegment(segment, violations, workingDirectory);
             }
         }
 
@@ -273,7 +292,7 @@ public final class ShellMandatePolicy {
         if (!isShellTool(toolName)) {
             return null;
         }
-        return evaluateCommand(toolName, extractCommandFromJson(toolInput));
+        return evaluateCommand(toolName, extractCommandFromJson(toolInput), workingDirectory);
     }
 
     private static EnforcerToolCallDecision memoryMutationDecision(String reason) {
@@ -389,7 +408,7 @@ public final class ShellMandatePolicy {
 
     // ── Analysis ─────────────────────────────────────────────────────────
 
-    private static void analyzeSegment(Segment segment, Set<String> violations) {
+    private static void analyzeSegment(Segment segment, Set<String> violations, Path workingDirectory) {
         String text = segment.text.trim();
         // Subshell / brace-group decorations do not change the head command.
         while (text.startsWith("(") || text.startsWith("{")) {
@@ -426,6 +445,33 @@ public final class ShellMandatePolicy {
         }
 
         String head = headCommand(tokens);
+
+        // Script enforcer: blanket interpreter ban (default on, see ScriptEnforcerPolicy).
+        String scriptBan = ScriptEnforcerPolicy.headViolation(head);
+        if (scriptBan != null) {
+            violations.add(scriptBan + (text.length() > 120 ? "" : ": `" + text + "`"));
+            return;
+        }
+
+        // Build enforcer: build tools go through the tracked `build` tool (default on,
+        // see BuildEnforcerPolicy).
+        String buildBan = BuildEnforcerPolicy.headViolation(head);
+        if (buildBan != null) {
+            violations.add(buildBan + (text.length() > 120 ? "" : ": `" + text + "`"));
+            return;
+        }
+
+        // Lane enforcer: locks and queues belong to the harness lane (default on, see
+        // LaneEnforcerPolicy) — a lock command here, or a private script that takes one.
+        String laneBan = LaneEnforcerPolicy.headViolation(head);
+        if (laneBan == null) {
+            laneBan = lockingScriptViolation(tokens, workingDirectory);
+        }
+        if (laneBan != null) {
+            violations.add(laneBan + (text.length() > 120 ? "" : ": `" + text + "`"));
+            return;
+        }
+
         // Dedicated-tool commands are banned before any pipe/stdin exceptions.
         if ("cat".equals(head)) {
             violations.add("Shell `cat` is banned, including pipelines and stdin — use the kompile"
@@ -455,7 +501,7 @@ public final class ShellMandatePolicy {
         if (head != null && NESTED_SHELL_HEADS.contains(head)) {
             for (String embedded : collectNestedShellBodies(tokens)) {
                 for (Segment nested : splitPipeline(embedded)) {
-                    analyzeSegment(nested, violations);
+                    analyzeSegment(nested, violations, workingDirectory);
                 }
             }
         }
@@ -484,6 +530,104 @@ public final class ShellMandatePolicy {
         violations.add("Shell `" + head + "` reads files/directories directly — use the kompile `"
                 + FILE_READERS.get(head) + "` tool instead of bash " + head
                 + (text.length() > 120 ? "" : ": `" + text + "`"));
+    }
+
+    /** Heads that read a script file into the current shell. */
+    private static final Set<String> SOURCE_HEADS = Set.of("source", ".");
+
+    /** Shell options whose next word is the option's value, not the script file. */
+    private static final Set<String> SHELL_VALUE_OPTIONS =
+            Set.of("-o", "+o", "-O", "+O", "--rcfile", "--init-file");
+
+    /** Words that may precede the command on a script line without being it. */
+    private static final Set<String> SCRIPT_LINE_LEADERS = Set.of("{", "while", "until");
+
+    /** {@code name() } opening a function body; the tokenizer drops the parentheses. */
+    private static final Pattern FUNCTION_HEAD =
+            Pattern.compile("^(?:function\\s+)?[A-Za-z_][A-Za-z0-9_:.-]*\\s*\\(\\s*\\)\\s*");
+
+    /**
+     * Lane-enforcer message when the segment runs a script file of the session's own that
+     * takes a lock ({@code bash FILE}, {@code source FILE}, or a path-qualified shell
+     * script); {@code null} otherwise. Which files count is {@link LaneEnforcerPolicy}'s call.
+     */
+    private static String lockingScriptViolation(List<Token> tokens, Path workingDirectory) {
+        if (!LaneEnforcerPolicy.isEnabled()) {
+            return null;
+        }
+        String rawHead = stripPrefixes(tokens);
+        if (rawHead == null) {
+            return null;
+        }
+        String head = basename(rawHead);
+        boolean shell = NESTED_SHELL_HEADS.contains(head);
+        boolean interpreted = shell || SOURCE_HEADS.contains(head);
+        String script = interpreted ? scriptArgument(tokens, rawHead, shell)
+                : rawHead.indexOf('/') >= 0 ? rawHead : null;
+        List<String> lines = LaneEnforcerPolicy.privateScriptLines(script, workingDirectory, !interpreted);
+        for (int i = 0; i < lines.size(); i++) {
+            String lockCommand = lockCommandOnLine(lines.get(i));
+            if (lockCommand != null) {
+                return LaneEnforcerPolicy.scriptViolation(script, i + 1, lockCommand);
+            }
+        }
+        return null;
+    }
+
+    /** The file operand of {@code bash [options] FILE} / {@code source FILE}; null for {@code -c}. */
+    private static String scriptArgument(List<Token> tokens, String rawHead, boolean shell) {
+        boolean seenHead = false;
+        for (int i = 0; i < tokens.size(); i++) {
+            String word = tokens.get(i).text;
+            if (!seenHead) {
+                seenHead = word.equals(rawHead);
+                continue;
+            }
+            if (shell && (word.startsWith("-") || word.startsWith("+"))) {
+                if (word.startsWith("-") && !word.startsWith("--") && word.contains("c")) {
+                    return null; // inline body: analyzed as a nested shell
+                }
+                // `-o pipefail`, and clusters ending in it (`-euo pipefail`), take a value.
+                if (SHELL_VALUE_OPTIONS.contains(word)
+                        || (!word.startsWith("--") && (word.endsWith("o") || word.endsWith("O")))) {
+                    i++;
+                }
+                continue;
+            }
+            return word;
+        }
+        return null;
+    }
+
+    /** The lock utility one script line runs in command position, or null. */
+    private static String lockCommandOnLine(String line) {
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+            return null;
+        }
+        for (Segment segment : splitPipeline(trimmed)) {
+            String text = FUNCTION_HEAD.matcher(segment.text.trim()).replaceFirst("");
+            while (text.startsWith("(") || text.startsWith("{")) {
+                text = text.substring(1).trim();
+            }
+            List<Token> tokens = tokenize(text);
+            int start = 0;
+            while (start < tokens.size() && !tokens.get(start).quotedStart) {
+                String word = tokens.get(start).text;
+                if ("function".equals(word)) {
+                    start = Math.min(start + 2, tokens.size()); // `function name {`
+                } else if (SCRIPT_LINE_LEADERS.contains(word)) {
+                    start++;
+                } else {
+                    break;
+                }
+            }
+            String head = headCommand(tokens.subList(start, tokens.size()));
+            if (head != null && LaneEnforcerPolicy.LOCK_COMMAND_HEADS.contains(head)) {
+                return head;
+            }
+        }
+        return null;
     }
 
     /** True when the segment invokes sed/perl/awk with an in-place (file-overwriting) flag. */
@@ -1026,7 +1170,13 @@ public final class ShellMandatePolicy {
         correction.append("- Creating/replacing files → `write`/`patch` (never shell redirects, `tee`, `cp`, `mv`, etc.)\n");
         correction.append("- Persistent memory → `memory` tool (`todowrite` for task state); never generic file tools\n");
         correction.append("- Listing directories → `list` tool; finding files by pattern → `glob` tool\n");
-        correction.append("`bash`/`process` remain available for builds/tests/git/system commands.\n");
+        correction.append("- Waiting for a shared build/test lane → `process action=launch` admission (the harness queues"
+                + " and wakes); never `flock`, lock files or private waiter scripts\n");
+        correction.append("`bash`/`process` remain available for git and other system commands.\n");
+        correction.append("Build-tool commands (`mvn`, `gradle`, `make`, `cmake`, `npm`, `cargo`, …), including their test runs,\n");
+        correction.append("are banned through bash/process by the build enforcer — run them with the `build` tool:\n");
+        correction.append("`build {\"command\": \"mvn …\", \"description\": \"what and why\"}` — it validates the command and\n");
+        correction.append("records build provenance. Plain shell wrappers (`bash build.sh`, `sh -c …`) stay allowed.\n");
         correction.append("Capture command output with `process`, then use the `grep` tool on the output file;"
                 + " never retry shell search/filter commands after `cd`, in a chain, or behind a wrapper.\n");
 

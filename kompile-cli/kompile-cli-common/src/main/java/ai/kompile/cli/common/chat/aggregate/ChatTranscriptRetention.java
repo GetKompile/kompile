@@ -18,19 +18,35 @@ package ai.kompile.cli.common.chat.aggregate;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
@@ -42,11 +58,17 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
  * writer leases, live registry PIDs and {@code <id>.pinned} markers protect sessions.
  * Shared catalogs and provider-owned originals are not deleted. Trash is purged only
  * by an explicit operation after a grace period; retirement alone reclaims no disk.
+ * {@link #packTrash} compresses a complete archive into one verified {@code files.tar.gz},
+ * which is what reclaims space before a purge; restore unpacks it again.
  * The legacy deleted-count accessors describe retired sessions for compatibility.</p>
  */
 public class ChatTranscriptRetention {
 
     private static final Logger log = LoggerFactory.getLogger(ChatTranscriptRetention.class);
+
+    private static final String PACK_NAME = "files.tar.gz";
+    private static final String PACK_TEMPORARY = PACK_NAME + ".tmp";
+    private static final String UNPACK_TEMPORARY = "files.unpack.tmp";
 
     private final Policy policy;
 
@@ -373,6 +395,22 @@ public class ChatTranscriptRetention {
             List<String> names = new ArrayList<>();
             manifest.path("paths").forEach(n -> names.add(n.asText()));
             names.sort(Comparator.comparing(name -> name.equals(id + ".txt"))); // publish listing last on restore
+            Path pack = directory.resolve(PACK_NAME); safe(pack);
+            if (manifest.path("packed").asBoolean(false)) {
+                // Refuse cheaply before decompressing: a packed archive is never mid-restore.
+                for (String name : names) {
+                    if (!ownedPath(id, name)) throw new IOException("Invalid restore path");
+                    Path original = root.resolve(name); safe(original);
+                    if (Files.exists(original, NOFOLLOW_LINKS)) throw new IOException("Restore would overwrite: " + name);
+                }
+                unpack(directory, manifest);
+                ObjectNode unpacked = (ObjectNode) manifest;
+                unpacked.put("packed", false);
+                unpacked.remove(List.of("packSha256", "packedBytes", "packEntries"));
+                writeManifest(manifestPath, unpacked);
+            }
+            // Either just unpacked, or a stale leftover from an interrupted pack: files/ is authoritative now.
+            Files.deleteIfExists(pack);
             for (String name : names) {
                 if (!ownedPath(id, name)) throw new IOException("Invalid restore path");
                 Path original = root.resolve(name); safe(original);
@@ -402,9 +440,292 @@ public class ChatTranscriptRetention {
         } catch (OverlappingFileLockException busy) { throw new IOException("Session or retention is active", busy); }
     }
 
+    /**
+     * Compress complete archives in place. Each archive's {@code files/} tree becomes one verified
+     * {@code files.tar.gz}; the tree is removed only after the manifest durably records the pack.
+     * Pinned, incomplete, restoring and restored archives are left alone. A dry run takes no lock,
+     * writes nothing and reports the bytes that would be packed.
+     */
+    public static PackResult packTrash(File conversationsDir, boolean dryRun) throws IOException {
+        if (conversationsDir == null) return PackResult.empty(dryRun);
+        Path root = conversationsDir.toPath().toAbsolutePath().normalize();
+        Path trash = root.resolve(".trash"); safe(trash);
+        if (!Files.isDirectory(trash, NOFOLLOW_LINKS)) return PackResult.empty(dryRun);
+        if (dryRun) return packUnlocked(root, trash, true);
+        Path lockPath = root.resolve(".retention.lock"); safe(lockPath);
+        try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock lock = channel.tryLock()) {
+            if (lock == null) throw new IOException("Another retention operation is running");
+            return packUnlocked(root, trash, false);
+        } catch (OverlappingFileLockException busy) { throw new IOException("Retention is running", busy); }
+    }
+
+    private static PackResult packUnlocked(Path root, Path trash, boolean dryRun) throws IOException {
+        int packed = 0, skipped = 0;
+        long originalBytes = 0, packedBytes = 0;
+        List<String> failures = new ArrayList<>();
+        List<Path> manifests;
+        try (Stream<Path> paths = Files.walk(trash, 3)) {
+            manifests = paths.filter(p -> p.getFileName().toString().equals("manifest.json")
+                    && Files.isRegularFile(p, NOFOLLOW_LINKS)).toList();
+        }
+        for (Path manifestPath : manifests) {
+            Path directory = manifestPath.getParent();
+            Path files = directory.resolve("files"), pack = directory.resolve(PACK_NAME);
+            Path temporary = directory.resolve(PACK_TEMPORARY);
+            try {
+                JsonNode manifest = JsonUtils.standardMapper().readTree(manifestPath.toFile());
+                if (manifest == null || !manifest.isObject() || !manifest.path("complete").asBoolean(false)
+                        || manifest.path("restoring").asBoolean(false) || manifest.path("restored").asBoolean(false))
+                    continue;
+                String id = manifest.path("sessionId").asText();
+                if (!safeId(id) || !directory.getParent().equals(trash.resolve(id)))
+                    throw new IOException("Archive session identity does not match its directory");
+                if (Files.exists(root.resolve(id + ".pinned"), NOFOLLOW_LINKS)) { skipped++; continue; }
+                safe(files); safe(pack); safe(temporary);
+                if (manifest.path("packed").asBoolean(false)) {
+                    // Interrupted after the manifest commit: the verified pack is authoritative, so
+                    // finish removing the payload tree it replaced.
+                    if (!dryRun && Files.isRegularFile(pack, NOFOLLOW_LINKS) && Files.exists(files, NOFOLLOW_LINKS))
+                        deleteTree(files);
+                    continue;
+                }
+                if (!Files.isDirectory(files, NOFOLLOW_LINKS)) continue;
+                if (dryRun) { packed++; originalBytes += size(files); continue; }
+                // Interrupted before the manifest commit: the payload tree is still authoritative.
+                Files.deleteIfExists(temporary);
+                Files.deleteIfExists(pack);
+                PackStats written = writePack(files, temporary);
+                PackStats verified = readPack(temporary, null);
+                if (written.entries() != verified.entries() || !written.contentDigest().equals(verified.contentDigest()))
+                    throw new IOException("Pack verification failed");
+                try { Files.move(temporary, pack, StandardCopyOption.ATOMIC_MOVE); }
+                catch (AtomicMoveNotSupportedException unsupported) { Files.move(temporary, pack); }
+                long compressed = Files.size(pack);
+                ObjectNode updated = (ObjectNode) manifest;
+                updated.put("packed", true).put("packSha256", sha256(pack)).put("packedBytes", compressed)
+                        .put("originalBytes", written.bytes()).put("packEntries", written.entries());
+                writeManifest(manifestPath, updated);
+                // Only now is the payload tree redundant.
+                deleteTree(files);
+                packed++; originalBytes += written.bytes(); packedBytes += compressed;
+            } catch (IOException failure) {
+                log.warn("Could not pack archive {}: {}", directory, failure.getMessage());
+                failures.add(root.relativize(directory) + ": " + failure.getMessage());
+                if (!dryRun) {
+                    try { Files.deleteIfExists(temporary); }
+                    catch (IOException cleanup) { failures.add(root.relativize(temporary) + ": " + cleanup.getMessage()); }
+                }
+            }
+        }
+        return new PackResult(dryRun, packed, skipped, originalBytes, packedBytes, List.copyOf(failures));
+    }
+
+    private record PackStats(long entries, long bytes, String contentDigest) {}
+
+    /** Streams the payload tree into a gzip tar. Links are stored as links and never followed. */
+    private static PackStats writePack(Path files, Path target) throws IOException {
+        MessageDigest digest = newSha256();
+        long[] counters = new long[2]; // entries, regular-file bytes
+        byte[] buffer = new byte[1 << 16];
+        try (OutputStream raw = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+             TarArchiveOutputStream tar = new TarArchiveOutputStream(
+                     new GZIPOutputStream(new BufferedOutputStream(raw, 1 << 16)))) {
+            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
+            tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX);
+            Files.walkFileTree(files, new SimpleFileVisitor<>() {
+                @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attributes) throws IOException {
+                    if (dir.equals(files)) return FileVisitResult.CONTINUE;
+                    String name = entryName(files, dir);
+                    TarArchiveEntry entry = new TarArchiveEntry(name + "/");
+                    entry.setModTime(attributes.lastModifiedTime().toMillis());
+                    tar.putArchiveEntry(entry);
+                    tar.closeArchiveEntry();
+                    absorb(digest, 'd', name);
+                    counters[0]++;
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                    String name = entryName(files, file);
+                    if (attributes.isSymbolicLink()) {
+                        String link = Files.readSymbolicLink(file).toString();
+                        TarArchiveEntry entry = new TarArchiveEntry(name, TarConstants.LF_SYMLINK);
+                        entry.setLinkName(link);
+                        entry.setModTime(attributes.lastModifiedTime().toMillis());
+                        tar.putArchiveEntry(entry);
+                        tar.closeArchiveEntry();
+                        absorb(digest, 'l', name);
+                        digest.update(link.getBytes(StandardCharsets.UTF_8));
+                    } else if (attributes.isRegularFile()) {
+                        TarArchiveEntry entry = new TarArchiveEntry(name);
+                        entry.setSize(attributes.size());
+                        entry.setModTime(attributes.lastModifiedTime().toMillis());
+                        tar.putArchiveEntry(entry);
+                        absorb(digest, 'f', name);
+                        long copied = 0;
+                        try (InputStream in = Files.newInputStream(file, NOFOLLOW_LINKS)) {
+                            for (int n; (n = in.read(buffer)) >= 0; copied += n) {
+                                tar.write(buffer, 0, n);
+                                digest.update(buffer, 0, n);
+                            }
+                        }
+                        if (copied != attributes.size()) throw new IOException("Archived file changed while packing: " + name);
+                        tar.closeArchiveEntry();
+                        counters[1] += copied;
+                    } else {
+                        throw new IOException("Unsupported archive entry: " + name);
+                    }
+                    counters[0]++;
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            tar.finish();
+        }
+        try (FileChannel channel = FileChannel.open(target, StandardOpenOption.WRITE)) { channel.force(true); }
+        return new PackStats(counters[0], counters[1], HexFormat.of().formatHex(digest.digest()));
+    }
+
+    /**
+     * Reads a pack end to end, including the gzip trailer. With a destination the entries are
+     * extracted beneath it; without one this only validates names and recomputes the digest.
+     */
+    private static PackStats readPack(Path pack, Path destination) throws IOException {
+        MessageDigest digest = newSha256();
+        long entries = 0, bytes = 0;
+        byte[] buffer = new byte[1 << 16];
+        List<Map.Entry<Path, FileTime>> directories = new ArrayList<>();
+        try (GZIPInputStream gzip = new GZIPInputStream(
+                new BufferedInputStream(Files.newInputStream(pack, NOFOLLOW_LINKS), 1 << 16));
+             TarArchiveInputStream tar = new TarArchiveInputStream(gzip)) {
+            for (TarArchiveEntry entry; (entry = tar.getNextEntry()) != null; entries++) {
+                String name = entry.getName();
+                if (entry.isDirectory() && name.endsWith("/")) name = name.substring(0, name.length() - 1);
+                requireSafeEntryName(name);
+                Path target = destination == null ? null : entryTarget(destination, name);
+                FileTime modified = FileTime.fromMillis(entry.getModTime().getTime());
+                if (entry.isDirectory()) {
+                    absorb(digest, 'd', name);
+                    if (target != null) {
+                        Files.createDirectories(target);
+                        directories.add(Map.entry(target, modified));
+                    }
+                } else if (entry.isSymbolicLink()) {
+                    absorb(digest, 'l', name);
+                    digest.update(entry.getLinkName().getBytes(StandardCharsets.UTF_8));
+                    if (target != null) {
+                        Files.createDirectories(target.getParent());
+                        Files.createSymbolicLink(target, Path.of(entry.getLinkName()));
+                    }
+                } else if (entry.getLinkFlag() == TarConstants.LF_NORMAL || entry.getLinkFlag() == TarConstants.LF_OLDNORM) {
+                    absorb(digest, 'f', name);
+                    if (target != null) Files.createDirectories(target.getParent());
+                    try (OutputStream out = target == null ? OutputStream.nullOutputStream()
+                            : Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                        for (int n; (n = tar.read(buffer)) >= 0; bytes += n) {
+                            out.write(buffer, 0, n);
+                            digest.update(buffer, 0, n);
+                        }
+                    }
+                    if (target != null) Files.setLastModifiedTime(target, modified);
+                } else {
+                    throw new IOException("Unsupported packed entry: " + name);
+                }
+            }
+            // The tar reader stops at its end marker; drain so the gzip CRC trailer is checked too.
+            while (gzip.read(buffer) >= 0) { /* drain */ }
+        }
+        for (int i = directories.size() - 1; i >= 0; i--)
+            Files.setLastModifiedTime(directories.get(i).getKey(), directories.get(i).getValue());
+        return new PackStats(entries, bytes, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    /** Restores the payload tree of a packed archive. The pack and manifest stay untouched on failure. */
+    private static void unpack(Path directory, JsonNode manifest) throws IOException {
+        Path pack = directory.resolve(PACK_NAME), files = directory.resolve("files");
+        Path temporary = directory.resolve(UNPACK_TEMPORARY);
+        safe(pack); safe(files); safe(temporary);
+        if (!Files.isRegularFile(pack, NOFOLLOW_LINKS)) throw new IOException("Packed archive payload is missing");
+        if (!manifest.path("packSha256").asText("").equals(sha256(pack)))
+            throw new IOException("Packed archive failed its integrity check");
+        if (Files.exists(temporary, NOFOLLOW_LINKS)) deleteTree(temporary);
+        try {
+            Files.createDirectories(temporary);
+            PackStats extracted = readPack(pack, temporary);
+            if (manifest.has("packEntries") && manifest.path("packEntries").asLong() != extracted.entries())
+                throw new IOException("Packed archive entry count does not match its manifest");
+            // A payload tree beside a verified pack is a partial leftover of an interrupted pack.
+            if (Files.exists(files, NOFOLLOW_LINKS)) deleteTree(files);
+            try { Files.move(temporary, files, StandardCopyOption.ATOMIC_MOVE); }
+            catch (AtomicMoveNotSupportedException unsupported) { Files.move(temporary, files); }
+        } catch (IOException failure) {
+            try { if (Files.exists(temporary, NOFOLLOW_LINKS)) deleteTree(temporary); }
+            catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+    }
+
+    private static String entryName(Path files, Path path) {
+        return files.relativize(path).toString().replace(File.separatorChar, '/');
+    }
+
+    private static void requireSafeEntryName(String name) throws IOException {
+        if (name.isEmpty() || name.startsWith("/") || name.indexOf('\0') >= 0)
+            throw new IOException("Unsafe packed entry: " + name);
+        for (String segment : name.split("/", -1))
+            if (segment.isEmpty() || segment.equals(".") || segment.equals(".."))
+                throw new IOException("Unsafe packed entry: " + name);
+    }
+
+    private static Path entryTarget(Path destination, String name) throws IOException {
+        Path target = destination.resolve(name).normalize();
+        if (!target.startsWith(destination) || target.equals(destination))
+            throw new IOException("Unsafe packed entry: " + name);
+        for (Path p = target.getParent(); p != null && !p.equals(destination); p = p.getParent())
+            if (Files.isSymbolicLink(p)) throw new IOException("Packed entry traverses a link: " + name);
+        return target;
+    }
+
+    private static void absorb(MessageDigest digest, char type, String name) {
+        digest.update((byte) type);
+        digest.update(name.getBytes(StandardCharsets.UTF_8));
+        digest.update((byte) 0);
+    }
+
+    private static MessageDigest newSha256() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (NoSuchAlgorithmException missing) { throw new IllegalStateException("SHA-256 is unavailable", missing); }
+    }
+
+    private static String sha256(Path file) throws IOException {
+        MessageDigest digest = newSha256();
+        byte[] buffer = new byte[1 << 16];
+        try (InputStream in = Files.newInputStream(file, NOFOLLOW_LINKS)) {
+            for (int n; (n = in.read(buffer)) >= 0; ) digest.update(buffer, 0, n);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Removes a tree without following links; a link is deleted, never its target. */
+    private static void deleteTree(Path tree) throws IOException {
+        Files.walkFileTree(tree, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult postVisitDirectory(Path dir, IOException failure) throws IOException {
+                if (failure != null) throw failure;
+                Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
     public static void setPinned(File conversationsDir, String id, boolean pinned) throws IOException {
         if (!safeId(id)) throw new IllegalArgumentException("Invalid session ID");
         Path root = conversationsDir.toPath().toAbsolutePath().normalize();
+
         Path marker = root.resolve(id + ".pinned"); safe(marker);
         Files.createDirectories(root);
         Path lockPath = root.resolve(".retention.lock"); safe(lockPath);
@@ -414,6 +735,18 @@ public class ChatTranscriptRetention {
             if (pinned) Files.writeString(marker, "Protected from transcript retention\n", StandardOpenOption.CREATE);
             else Files.deleteIfExists(marker);
         } catch (OverlappingFileLockException busy) { throw new IOException("Retention is running", busy); }
+    }
+
+    /**
+     * True when a conversation must not be touched by auxiliary cleanup (pinned, published by
+     * a live process, or in the active-session registry). Invalid ids are always protected.
+     */
+    public static boolean protectedFromCleanup(File conversationsDir, String id) throws IOException {
+        if (!safeId(id)) return true;
+        Path root = conversationsDir.toPath().toAbsolutePath().normalize();
+        if (Files.exists(root.resolve(id + ".pinned"), NOFOLLOW_LINKS)) return true;
+        if (publisherAlive(root, id)) return true;
+        return activeSessions(root).contains(id);
     }
 
     private static boolean publisherAlive(Path root, String id) throws IOException {
@@ -506,6 +839,16 @@ public class ChatTranscriptRetention {
             return new Policy(
                     maxAgeDays > 0 ? Duration.ofDays(maxAgeDays) : Duration.ZERO,
                     Math.multiplyExact(maxTotalMb, 1024L * 1024L), maxFilesPerSource);
+        }
+    }
+
+    /** Outcome of {@link #packTrash}. A dry run counts what would be packed and reclaims nothing. */
+    public record PackResult(boolean dryRun, int packed, int skipped, long originalBytes, long packedBytes,
+                             List<String> failures) {
+        public long reclaimedBytes() { return dryRun ? 0 : Math.max(0, originalBytes - packedBytes); }
+
+        public static PackResult empty(boolean dryRun) {
+            return new PackResult(dryRun, 0, 0, 0, 0, List.of());
         }
     }
 

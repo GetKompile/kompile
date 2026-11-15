@@ -36,6 +36,24 @@ overhead, and `inputBudgetTokens` for prompt + history.
   checkpoint (portable summary plus an optional provider-native payload) without
   deleting the raw audit events. Resume and provider switching project from this
   checkpoint instead of replaying the full pre-compaction transcript.
+- **Resume/restart is not a compaction trigger.** Provider-owned sessions such as
+  OpenCode wait for provider-reported usage (or an actual overflow) before Kompile
+  auto-compacts; the full portable ledger does not measure their bounded restored
+  seed or native context. Client-owned API histories still use their projected request
+  and supported count APIs. Claude Code continues to own its native auto-compaction.
+- Claude native-session receipts are saved after accepted turns even when the answer
+  fails or is cancelled, including partial output. A restart resumes that session
+  without replaying the earlier conversation. Unaccepted turns still invalidate the
+  strict ledger-version guard. Connectivity retries retain the native session identity;
+  only an explicit missing-session diagnostic permits automatic replacement and reseeding,
+  not a generic startup, model, authentication, or network error.
+  The receipt also preserves the last measured main-request input (including cache),
+  its history-growth baseline, and Claude-reported context/output limits. Startup
+  restores these before the first prompt only for the same model and current native
+  receipt; it does not add them to billing totals. No-usage turns retain a valid
+  same-session measurement; native compaction invalidates it without losing the window.
+  Explicit user limits still win. Legacy receipts lacking measurements remain unknown
+  until a measured turn records them.
 - Compaction boundaries are complete user exchanges. A tool call is never separated
   from its successful, denied, failed, missing-tool, or cancelled result.
 - `CompactionService` budgets are **model-aware and proportional**: the loop refreshes
@@ -123,6 +141,46 @@ overhead, and `inputBudgetTokens` for prompt + history.
   persisted nor reconstructed from summaries. Changed snapshots and all per-turn
   reminders, incidents and retrieval evidence still travel with the user message;
   the shared conservative parser leaves malformed/literal envelopes untouched.
+- **Claude Code's own compaction** summarizes away what Kompile delivered in messages
+  and tool results. `ClaudeNativeContextReloadPolicy` registers two SDK hooks at
+  `initialize` (wherever Kompile's tools are injected; off with
+  `-Dkompile.chat.claude.compactionReload=false`): `PostToolUse` on
+  `mcp__kompile__(memory|skill_manager)` records the memory files read/saved/recalled
+  and the skills expanded (never altering the result), and `SessionStart` with source
+  `compact` returns `additionalContext` holding the last reminder block, the last
+  delivered persistent memory, those memory files re-read from disk, and the skill
+  bodies (12K chars; the rest are named with how to re-read them). This covers an
+  auto-compaction in the middle of a turn, which the next-message memory re-send cannot.
+- **OpenCode and agy (Gemini's native route) compaction** has no post-compaction hook, so
+  `NativeCompactionReload` keeps the same working set from what each turn sends and each
+  settled Kompile memory/skill tool call returns (`kompile_memory` on OpenCode; agy's
+  tool steps, unwrapping a generic `call_mcp_tool` whose arguments name the `kompile`
+  server). When the client sees the provider compact (OpenCode's `session.compacted`
+  event or a Kompile-requested `/summarize`; agy's DONE `checkpoint`/`compaction` step),
+  the next prompt carries the `<kompile_compaction_reload>` section ahead of the
+  message, without the reminders or persistent memory that message delivers itself.
+  OpenCode also gets it mid-turn: the guard plugin's `experimental.session.compacting`
+  hook pushes the reload (mirrored to `KOMPILE_COMPACTION_RELOAD_FILE`, beside the launch
+  config so the launch sweep claims it) into the summarizer's context. The summarizer may
+  still paraphrase it, which is why the next prompt re-delivers it. agy's step name is read
+  from its step-type enum (`CORTEX_STEP_TYPE_CHECKPOINT`, matching the stream's
+  lower-cased `user_input`), not yet seen in a live agy compaction. Off with
+  `-Dkompile.chat.compactionReload=false`.
+- **Kompile's own portable checkpoints** (`/compact` and auto summary, the deterministic
+  digest, overflow recovery) append the same `<kompile_compaction_reload>` section,
+  derived by `CompactionWorkingSet.reloadFor` from the history being summarized: the
+  memory files its tool calls read/saved/recalled (re-read from disk) and the skills its
+  messages expanded, plus whatever an earlier checkpoint's reload carried. Reminders and
+  the MEMORY.md index are left out because every turn re-delivers them. It is capped at
+  4K chars and kept only while the checkpoint still reduces the context, so it can never
+  make a compaction fail. Provider-native checkpoints are untouched: the provider's own
+  compacted block is what the model sees there. Off with `-Dkompile.chat.compactionReload=false`.
+- MEMORY.md indexes larger than their budget are **selected, not head-cut**: standing
+  rules (a standing/mandate/guidance section, or `[feedback]`/`[user]` entries) first,
+  then the newest entries. Saves append at the bottom, so the old head cut hid every
+  new memory. A changed index reloads on the next turn. The envelope stays 6000 chars:
+  incidents (1800) and the selected indexes (4000) fit inside it, so its cut only trims
+  retrieval, which is skipped when less than 500 chars of room remain.
 - `/status context` provides a read-only local text inventory without provider calls:
   active portable history by entry type, last-assembled prefix size and schema text
   size. Character-based token estimates are explicitly labeled, unobserved values
@@ -137,10 +195,13 @@ overhead, and `inputBudgetTokens` for prompt + history.
   failure returns full output with an explicit cache failure, never a fictitious
   handle or a false success. This bounds output text, not the entire serialized
   payload: domain metadata retains its existing structured contract.
-- MCP delivery now uses configurable soft text-ingress pressure. Defaults: 8,000
-  output characters inline, 6,000 per fetch response, a 64,000-character allowance
-  over a 300-second fixed time window, and a 2,048-character floor after that
-  allowance is consumed. This is **not** a hard cumulative cap, provider-context
+- MCP delivery now uses configurable soft text-ingress pressure. Defaults: 12,000
+  output characters inline, 12,000 per fetch response, a 256,000-character allowance
+  over a 300-second fixed time window, and a 4,096-character floor after that
+  allowance is consumed. A `fetch_result_batch` of N requests may draw up to
+  `min(N, 4)` fetch allowances from the remaining window, so one batch replaces
+  several sequential fetches; under pressure it receives the single floor, never a
+  multiple of it. This is **not** a hard cumulative cap, provider-context
   measurement, or compaction reset: evidence remains accessible even under pressure.
   It reduces bulk ingestion; it cannot prevent arbitrary repeated paging.
   Reservations account for concurrent calls, settle against actual output text,

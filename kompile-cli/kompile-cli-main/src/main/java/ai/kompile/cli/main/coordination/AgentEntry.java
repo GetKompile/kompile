@@ -74,6 +74,13 @@ public class AgentEntry {
     @JsonProperty("ttlSeconds")
     private int ttlSeconds;
 
+    /**
+     * True while this session drains its mailbox into its model's turn. Tool hosts launched
+     * for it route wakes and mail here, because they cannot interrupt the model themselves.
+     */
+    @JsonProperty("wakeBridge")
+    private boolean wakeBridge;
+
     public AgentEntry(String sessionId, String agentName, String agentType,
                       String parentSessionId, int depth, String task,
                       String workDir, long pid, Instant startedAt, int ttlSeconds) {

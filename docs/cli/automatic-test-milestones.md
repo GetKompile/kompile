@@ -51,8 +51,8 @@ Exclusions win; empty includes allow all eligible commands. Malformed settings
 fail closed with a warning, without preventing the command. `reportPaths` accepts
 files/directories, not globs. Custom summaries require named `total`, `passed`,
 `failed` groups; `skipped` and `errors` are optional. Counts must be consistent.
-Regexes and their inputs are bounded; backreferences and repeated quantified or
-alternating groups are rejected.
+Custom regex definitions are validated; backreferences and repeated quantified or
+alternating groups are rejected. Long commands and test names are not discarded.
 
 `fallbackEnabled=false` disables the generic count-summary regex, not known
 framework output from a script. Default fallback examples:
@@ -90,6 +90,9 @@ last-known-good calculations. Unknown counts remain missing; expectation counts
 (e.g. testthat) are separate observations, not fabricated test-case counts.
 A passing summary with an unsuccessful process retains evidence but is not green.
 A failed summary remains failed even when a pipe masks the runner's exit code.
+Milestones observed by delegated subagents (`task`, `multi_task`, `quorum_task`,
+and managed CLI agent calls) carry `origin=subagent`; a parent chat's own commands
+have no `origin` field.
 
 Evidence: fresh JUnit/Surefire XML, TRX, NUnit/Pester XML, Jest-compatible or
 Playwright JSON, Go/Dart events, framework summaries and complete TAP streams.
@@ -109,9 +112,20 @@ use a test script rather than replaying logs alongside it.
 Overlapping invocations sharing a report directory in one CLI JVM ignore report
 imports and use their own output. Independent processes should use separate report
 destinations: freshness alone cannot prove cross-process ownership. XML DTDs and
-external entities are disabled. Limits: 128 reports, 8 MiB/file, 32 MiB/report set,
-bounded directory discovery and output parsing. Warnings go to stderr or the
-interactive channel, never MCP protocol stdout.
+external entities are disabled. There are no fixed milestone, pending-command,
+suite, test-case, report-file, module-count, or report-byte ceilings. Report
+fingerprints are streamed, and reports are parsed one at a time. Completed provider
+call IDs remain tracked for the stream's lifetime so replayed events cannot create
+duplicate milestones. Warnings go to stderr or the interactive channel, never MCP
+protocol stdout.
+
+Live chat cards cover only milestones recorded after the chat opens. A resumed
+conversation's earlier milestones are not re-announced at startup; they remain in
+its transcript and `/test-milestones`.
+
+History display defaults to a recent-results window, not a retention limit. Both
+terminal and web `/test-milestones` accept an explicit positive row count without
+the former 100-row ceiling; older records remain available on disk.
 
 Research: [Maven](https://maven.apache.org/surefire/maven-surefire-plugin/),
 [Gradle](https://docs.gradle.org/current/userguide/java_testing.html),

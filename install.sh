@@ -321,6 +321,20 @@ if [ "${DEV_MODE}" = "1" ]; then
         info "Installed first-party skills into ${INSTALL_DIR}/lib/skills"
     fi
 
+    # A JVM-tier install's bin/kompile is the dist launcher script, which carries the
+    # CLI's JVM flags (heap policy, class-data sharing). Copying only the jars left it
+    # stale. A native install's bin/kompile is the native binary and is left alone.
+    LAUNCHER_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kompile-dist/src/main/scripts/kompile.sh"
+    LAUNCHER_DEST="${INSTALL_DIR}/bin/kompile"
+    if [ -f "${LAUNCHER_SRC}" ] && [ -f "${LAUNCHER_DEST}" ] \
+            && [ "$(head -c 2 "${LAUNCHER_DEST}")" = "#!" ] \
+            && ! cmp -s "${LAUNCHER_SRC}" "${LAUNCHER_DEST}"; then
+        # Same-dir temp + rename: a running launcher keeps reading its old inode.
+        install -m 755 "${LAUNCHER_SRC}" "${INSTALL_DIR}/bin/.kompile.tmp.$$"
+        mv -f "${INSTALL_DIR}/bin/.kompile.tmp.$$" "${LAUNCHER_DEST}"
+        info "Refreshed launcher script ${LAUNCHER_DEST}"
+    fi
+
     # Swapped exec jars invalidate any previously extracted subprocess classpath.
     if [ -d "${INSTALL_DIR}/lib/.boot-inf-extracted" ]; then
         rm -rf "${INSTALL_DIR}/lib/.boot-inf-extracted"

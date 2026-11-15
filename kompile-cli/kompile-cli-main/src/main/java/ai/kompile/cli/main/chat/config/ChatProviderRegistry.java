@@ -46,7 +46,8 @@ public final class ChatProviderRegistry {
                 continue;
             }
             ChatProvider nativeProvider = new NativeChatProvider(
-                    agent.getCommand(), agent.getDisplayName(), agent.getDescription());
+                    agent.getCommand(), agent.getDisplayName(), agent.getDescription(),
+                    "opencode".equalsIgnoreCase(agent.getCommand()));
             providers.putIfAbsent(normalize(nativeProvider.id()), nativeProvider);
         }
         return List.copyOf(providers.values());
@@ -123,7 +124,14 @@ public final class ChatProviderRegistry {
         return String.join(" ", words);
     }
 
-    private record NativeChatProvider(String id, String displayName, String description)
+    /**
+     * A registry agent's provider (claude, opencode, agy, …). {@code apiKey} marks
+     * an agent whose turn transport can carry a Kompile-managed API key as
+     * per-launch provider options; agents that only ever use their own CLI login
+     * keep {@code apiKey=false}.
+     */
+    private record NativeChatProvider(String id, String displayName, String description,
+                                      boolean apiKey)
             implements ChatProvider {
         @Override
         public String displayName() {
@@ -132,7 +140,7 @@ public final class ChatProviderRegistry {
 
         @Override
         public boolean supportsApiKey() {
-            return false;
+            return apiKey;
         }
     }
 }

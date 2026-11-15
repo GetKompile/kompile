@@ -449,20 +449,14 @@ public class ChatHistory {
             File file = transcript.file();
             String fileName = file.getName();
             String sid = fileName.substring(0, fileName.length() - ".txt".length());
-            List<String> harvested = new ArrayList<>();
-            try (BufferedReader reader = new BufferedReader(
-                    new FileReader(file, StandardCharsets.UTF_8))) {
-                String line;
-                var header = KompileTranscriptFormat.readHeader(file.toPath());
+            try {
+                // One pass parses the header AND collects [harvested:] markers.
+                var parsed = KompileTranscriptFormat.readHeaderAndHarvested(file.toPath());
+                var header = parsed.header();
                 String title = header.title();
                 String started = header.started() == null ? "" : header.started();
                 String agent = header.agent();
                 String recordedDirectory = header.workingDirectory();
-                while ((line = reader.readLine()) != null) {
-                    if (line.startsWith("[harvested:") && line.endsWith("]")) {
-                        harvested.add(line.substring(11, line.length() - 1));
-                    }
-                }
 
                 if (workingDirectory != null
                         && !workingDirectoryMatches(recordedDirectory, workingDirectory)) {
@@ -478,7 +472,7 @@ public class ChatHistory {
                         started,
                         agent,
                         transcript.lastModified(),
-                        harvested,
+                        parsed.harvested(),
                         recordedDirectory
                 ));
             } catch (IOException e) {

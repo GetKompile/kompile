@@ -81,6 +81,7 @@ public class PermissionService {
         d.put("list", PermissionLevel.ALLOW);
         d.put("todoread", PermissionLevel.ALLOW);
         d.put("todowrite", PermissionLevel.ALLOW);
+        d.put("progress", PermissionLevel.ALLOW);
         d.put("webfetch", PermissionLevel.ALLOW);
         d.put("websearch", PermissionLevel.ALLOW);
         d.put("crawl_discover", PermissionLevel.ALLOW);
@@ -112,6 +113,8 @@ public class PermissionService {
 
         // Subagent spawning is allowed
         d.put("task", PermissionLevel.ALLOW);
+        // Asking the user a question is read-only and must not double-prompt on permissions.
+        d.put("question", PermissionLevel.ALLOW);
 
         return d;
     }

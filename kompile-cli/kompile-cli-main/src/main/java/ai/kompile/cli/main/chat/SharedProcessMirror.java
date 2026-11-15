@@ -16,18 +16,26 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.coordination.ProcessCoordEntry;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -83,6 +91,23 @@ public final class SharedProcessMirror implements AutoCloseable {
     /** Processes launched for this session, monitored or not, that were running at the last pass. */
     private volatile List<SessionProcess> runningForSession = List.of();
 
+    /** Passes in a row an awaited process may be missing before its owner is taken to be gone. */
+    private static final int LOST_PASSES = 3;
+    private static final Duration STALE_AWAITED_AGE = Duration.ofDays(7);
+    private static final ObjectMapper JSON = JsonUtils.standardMapper();
+
+    /** A process this session is waiting on, with what its wake needs if its record vanishes. */
+    private record Awaited(String processId, String description, String outputFile,
+                           String monitorMessage, Instant startedAt) {
+    }
+
+    /** Where the awaited processes are kept for the next chat on this session; null when not kept. */
+    private volatile Path awaitedStore;
+    /** Monitored processes whose wake this session still owes its agent; only a poll touches it. */
+    private Map<String, Awaited> awaited = new LinkedHashMap<>();
+    private boolean awaitedLoaded;
+    private final Map<String, Integer> awaitedMisses = new HashMap<>();
+
     /**
      * @param processes       the session-local manager that backs the activity panel
      * @param coordinator     coordination state shared with other CLI/MCP sessions
@@ -109,6 +134,31 @@ public final class SharedProcessMirror implements AutoCloseable {
             t.setDaemon(true);
             return t;
         });
+    }
+
+    /**
+     * Keep on disk which monitored processes this session is waiting on, so the wake survives
+     * the session's own process: a chat that restarts is woken for a process that ended while
+     * it was down, and for one whose owner is gone. A listener that throws has not taken the
+     * wake; it stays awaited and is offered again. Call before {@link #start()}.
+     */
+    public void keepAwaitedWakes() {
+        if (coordinator == null || localSessionId == null || localSessionId.isBlank()) return;
+        Path store = coordinator.getProjectRoot().resolve(".kompile").resolve("coordination")
+                .resolve("awaited").resolve(localSessionId.replaceAll("[^A-Za-z0-9._-]", "_") + ".json");
+        Instant cutoff = Instant.now().minus(STALE_AWAITED_AGE);
+        if (Files.isDirectory(store.getParent())) {
+            try (DirectoryStream<Path> stores = Files.newDirectoryStream(store.getParent(), "*.json")) {
+                for (Path other : stores) {
+                    if (!other.equals(store) && Files.getLastModifiedTime(other).toInstant().isBefore(cutoff)) {
+                        Files.deleteIfExists(other);
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Housekeeping only.
+            }
+        }
+        awaitedStore = store;
     }
 
     /** Start periodic mirroring. Safe to call once; repeated calls are ignored. */
@@ -166,6 +216,12 @@ public final class SharedProcessMirror implements AutoCloseable {
             pollFailure = "coordination snapshot unavailable";
             return;
         }
+        Path store = awaitedStore;
+        if (store != null && !awaitedLoaded) {
+            awaited = loadAwaited(store);
+            awaitedLoaded = true;
+        }
+        Map<String, Awaited> stillAwaited = new LinkedHashMap<>();
         Map<String, String> kept = new HashMap<>();
         List<Wake> due = new ArrayList<>();
         List<SessionProcess> running = new ArrayList<>();
@@ -181,6 +237,10 @@ public final class SharedProcessMirror implements AutoCloseable {
             }
             String key = mirrorKey(entry);
             kept.put(key, entry.getProcessId());
+            if (awaited.containsKey(key)) {
+                // This session saw it running, in this chat or in the one before it.
+                wakes.computeIfAbsent(key, ignored -> new WakeState(true)).eligible = true;
+            }
             BackgroundProcessManager.ProcessEntry mirrored = processes.upsertShared(
                     key,
                     entry.getCommand(),
@@ -192,29 +252,97 @@ public final class SharedProcessMirror implements AutoCloseable {
                     entry.getEndedAt(),
                     ownerOutputFile(entry),
                     metadata(entry));
-            if (mirrored != null && dueForWake(key, entry)) {
-                due.add(new Wake(mirrored, new BackgroundProcessManager.ProcessMonitor(
-                        entry.getProcessId(), entry.getMonitorMessage(), Instant.now())));
-            } else if (mirrored != null && awaitsWake(key, entry)) {
-                owed++;
+            if (mirrored != null) {
+                // An explicit monitor this session's agent took on the shared process
+                // beats the owner's publication: one wake per exit, carrying the
+                // agent's own instructions under the owner's id its tools know.
+                BackgroundProcessManager.ProcessMonitor held = null;
+                if (!mirrored.isRunning()) {
+                    held = processes.getMonitor(key);
+                    if (held != null) processes.removeMonitor(key);
+                }
+                if (held != null) {
+                    due.add(new Wake(mirrored, new BackgroundProcessManager.ProcessMonitor(
+                            firstNonBlank(entry.getProcessId(), held.processId()),
+                            held.message(), held.createdAt()), null, null));
+                    wakes.computeIfAbsent(key, ignored -> new WakeState(seeded)).woken = true;
+                } else if (dueForWake(key, entry)) {
+                    due.add(new Wake(mirrored, new BackgroundProcessManager.ProcessMonitor(
+                            entry.getProcessId(), entry.getMonitorMessage(), Instant.now()),
+                            key, describeAwaited(entry)));
+                }
+                if (store != null && awaitsWake(key, entry)) {
+                    stillAwaited.put(key, describeAwaited(entry));
+                }
+                if (mirrored.isRunning()
+                        && (processes.getMonitor(key) != null || awaitsWake(key, entry))) {
+                    owed++;
+                }
             }
             if (entry.isRunningState() && localSessionId != null
                     && localSessionId.equals(entry.getParentSessionId())) {
                 running.add(new SessionProcess(entry.getProcessId(), entry.getPid(), label(entry)));
             }
         }
+        // An owner session that died takes its coordination entry with it. A mirror
+        // held under a completion monitor must still end with a wake, or the agent
+        // waits forever on a process that can never report a terminal state.
+        for (BackgroundProcessManager.ProcessMonitor held : processes.listMonitors()) {
+            String key = held.processId();
+            if (!key.startsWith("shared-") || kept.containsKey(key)) continue;
+            BackgroundProcessManager.ProcessEntry lost = processes.markSharedLost(key);
+            if (lost == null) continue;
+            processes.removeMonitor(key);
+            due.add(new Wake(lost, new BackgroundProcessManager.ProcessMonitor(
+                    firstNonBlank(lost.getMetadata().get("sharedProcessId"), key),
+                    held.message(), held.createdAt()), null, null));
+            wakes.computeIfAbsent(key, ignored -> new WakeState(seeded)).woken = true;
+        }
+        // An awaited process whose owner no longer reports it can never show a terminal state:
+        // the owner went away, taking its entries with it. The agent is told instead of left
+        // waiting. A few passes of grace cover an entry that is only briefly unreadable.
+        for (Map.Entry<String, Awaited> waiting : awaited.entrySet()) {
+            String key = waiting.getKey();
+            if (kept.containsKey(key)) {
+                awaitedMisses.remove(key);
+                continue;
+            }
+            WakeState state = wakes.get(key);
+            if (state != null && state.woken) continue;
+            if (awaitedMisses.merge(key, 1, Integer::sum) < LOST_PASSES) {
+                stillAwaited.put(key, waiting.getValue());
+                continue;
+            }
+            awaitedMisses.remove(key);
+            Wake lost = lostWake(key, waiting.getValue());
+            if (lost == null) stillAwaited.put(key, waiting.getValue());
+            else due.add(lost);
+        }
         processes.pruneShared(kept.keySet());
         wakes.keySet().retainAll(kept.keySet());
         seeded = true;
         BackgroundProcessManager.MonitorCallback listener = monitorListener;
-        if (listener != null) {
-            for (Wake wake : due) {
+        for (Wake wake : due) {
+            boolean taken = false;
+            if (listener != null) {
                 try {
                     listener.onMonitoredProcessExit(wake.entry(), wake.monitor());
+                    taken = true;
                 } catch (RuntimeException ignored) {
                     // As for local monitors: a failed wake-up must not stop mirroring.
                 }
             }
+            if (!taken && store != null && wake.key() != null) {
+                // Nobody took it: it stays awaited, here and on disk, and is offered again.
+                stillAwaited.put(wake.key(), wake.awaited());
+                WakeState state = wakes.get(wake.key());
+                if (state != null) state.woken = false;
+            }
+        }
+        if (store != null) {
+            boolean changed = !stillAwaited.equals(awaited);
+            awaited = stillAwaited;
+            if (changed) saveAwaited(store);
         }
         // Updated only after the wake-ups went out, so a host that sees nothing owed
         // has already been handed every wake-up this pass found.
@@ -245,6 +373,22 @@ public final class SharedProcessMirror implements AutoCloseable {
 
     /** A process launched on this session's behalf: its owner's id for it, its pid and its label. */
     public record SessionProcess(String processId, long pid, String label) {
+    }
+
+    /**
+     * Project a coordination entry into the local process manager as a mirror row
+     * before the next poll sees it, so a completion monitor can attach at once.
+     * The next pass refreshes or keeps the row under the same key.
+     *
+     * @return the projected mirror row
+     */
+    public static BackgroundProcessManager.ProcessEntry projectShared(
+            BackgroundProcessManager processes, ProcessCoordEntry entry) {
+        String key = mirrorKey(entry);
+        return processes.upsertShared(key, entry.getCommand(), describe(entry),
+                entry.getPid(), entry.getStartedAt(), mirrorState(entry),
+                entry.getExitCode(), entry.getEndedAt(),
+                ownerOutputFile(entry), metadata(entry));
     }
 
     /**
@@ -279,8 +423,82 @@ public final class SharedProcessMirror implements AutoCloseable {
         }
     }
 
+    /** {@code key} and {@code awaited} are set for a wake that can be offered again if nobody takes it. */
     private record Wake(BackgroundProcessManager.ProcessEntry entry,
-                        BackgroundProcessManager.ProcessMonitor monitor) {
+                        BackgroundProcessManager.ProcessMonitor monitor,
+                        String key, Awaited awaited) {
+    }
+
+    private static Awaited describeAwaited(ProcessCoordEntry entry) {
+        Path output = ownerOutputFile(entry);
+        return new Awaited(entry.getProcessId(), label(entry), output == null ? null : output.toString(),
+                entry.getMonitorMessage() == null ? "" : entry.getMonitorMessage(), entry.getStartedAt());
+    }
+
+    /** The wake for an awaited process whose owner stopped reporting it; null when it cannot be built yet. */
+    private Wake lostWake(String key, Awaited waited) {
+        Path output = null;
+        try {
+            if (waited.outputFile() != null) output = Paths.get(waited.outputFile());
+        } catch (RuntimeException invalid) {
+            // The wake still goes out, without a log to point at.
+        }
+        BackgroundProcessManager.ProcessEntry row = processes.upsertShared(key, waited.description(),
+                waited.description() + " (its owner no longer reports it)", -1L,
+                waited.startedAt() == null ? Instant.now() : waited.startedAt(),
+                BackgroundProcessManager.ProcessState.KILLED, null, Instant.now(), output,
+                Map.of("sharedProcessId", waited.processId()));
+        if (row == null) return null;
+        return new Wake(row, new BackgroundProcessManager.ProcessMonitor(
+                waited.processId(), waited.monitorMessage(), Instant.now()), key, waited);
+    }
+
+    private static Map<String, Awaited> loadAwaited(Path store) {
+        Map<String, Awaited> loaded = new LinkedHashMap<>();
+        try {
+            if (!Files.isRegularFile(store)) return loaded;
+            for (JsonNode row : JSON.readTree(store.toFile()).path("awaited")) {
+                String key = row.path("key").asText("");
+                String processId = row.path("processId").asText("");
+                if (key.isBlank() || processId.isBlank()) continue;
+                Instant started = null;
+                try {
+                    if (row.hasNonNull("startedAt")) started = Instant.parse(row.path("startedAt").asText());
+                } catch (RuntimeException malformed) {
+                    // The wake does not need it.
+                }
+                loaded.put(key, new Awaited(processId, row.path("description").asText("shared process"),
+                        row.hasNonNull("outputFile") ? row.path("outputFile").asText() : null,
+                        row.path("monitorMessage").asText(""), started));
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            // Nothing is carried over; processes seen running from now on are tracked afresh.
+        }
+        return loaded;
+    }
+
+    private void saveAwaited(Path store) {
+        try {
+            if (awaited.isEmpty()) {
+                Files.deleteIfExists(store);
+                return;
+            }
+            ObjectNode root = JSON.createObjectNode().put("version", 1);
+            ArrayNode rows = root.putArray("awaited");
+            awaited.forEach((key, waited) -> {
+                ObjectNode row = rows.addObject().put("key", key).put("processId", waited.processId())
+                        .put("description", waited.description())
+                        .put("monitorMessage", waited.monitorMessage());
+                if (waited.outputFile() != null) row.put("outputFile", waited.outputFile());
+                if (waited.startedAt() != null) row.put("startedAt", waited.startedAt().toString());
+            });
+            Files.createDirectories(store.getParent());
+            Path temp = store.resolveSibling(store.getFileName() + ".tmp");
+            JSON.writeValue(temp.toFile(), root);
+            Files.move(temp, store, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException ignored) {
+            // This chat still wakes from memory; only a later chat would miss it.
+        }
     }
 
     /** Stable per-owner mirror id: coordination ids can collide across sessions. */
@@ -290,7 +508,7 @@ public final class SharedProcessMirror implements AutoCloseable {
         return "shared-" + owner + "-" + entry.getProcessId();
     }
 
-    private String describe(ProcessCoordEntry entry) {
+    private static String describe(ProcessCoordEntry entry) {
         String label = label(entry);
         String owner = entry.getAgentName() != null && !entry.getAgentName().isBlank()
                 ? entry.getAgentName() : entry.getSessionId();
@@ -331,7 +549,8 @@ public final class SharedProcessMirror implements AutoCloseable {
         if (entry.getMetadata() != null) {
             for (String key : List.of("model", "vendor", "authentication", "thinking", "input_tokens",
                     "output_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens",
-                    "stream_output_tokens", "tool_uses", "context_tokens", "transcript_file", "transcript_revision")) {
+                    "stream_output_tokens", "tool_uses", "context_tokens", "transcript_file", "transcript_revision",
+                    BackgroundProcessManager.TERMINATION_REASON)) {
                 String value = entry.getMetadata().get(key);
                 if (value != null) metadata.put(key, value);
             }
@@ -359,6 +578,10 @@ public final class SharedProcessMirror implements AutoCloseable {
 
     private static String safe(String value) {
         return value == null ? "" : value;
+    }
+
+    private static String firstNonBlank(String first, String second) {
+        return first != null && !first.isBlank() ? first : second == null ? "" : second;
     }
 
     /** Resolve the owner's durable log path; missing/unreadable paths are skipped. */

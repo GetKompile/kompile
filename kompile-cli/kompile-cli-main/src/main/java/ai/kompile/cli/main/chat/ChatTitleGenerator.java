@@ -17,6 +17,7 @@ import ai.kompile.cli.main.chat.config.ProviderConnectivityPolicy;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +59,27 @@ public final class ChatTitleGenerator implements AutoCloseable {
         snapshot.setFastMode(false);
         snapshot.setUltracode(false);
         return new ChatTitleGenerator(snapshot, prompt, onTitle, factory);
+    }
+
+    /**
+     * The standard route a vendor passthrough chat's title request rides: the vendor's own
+     * CLI transport, which owns its login. Null when {@code framework} has no Kompile-side
+     * one-shot route, so the prompt-derived title stands. A passthrough config names an
+     * external agent, not a wire provider, so it cannot route a request on its own.
+     */
+    public static ChatConfig vendorRoute(ChatConfig passthrough, String framework) {
+        if (passthrough == null) return null;
+        ChatConfig route = passthrough.copy();
+        route.setChatMode("standard");
+        route.setPassthroughManaged(false);
+        switch (framework == null ? "" : framework.toLowerCase(Locale.ROOT)) {
+            case "claude" -> { route.setProvider("anthropic"); route.setAuthenticationMethod("native"); }
+            case "opencode" -> route.setProvider("opencode");
+            case "gemini", "agy", "antigravity" -> { route.setProvider("gemini"); route.setAuthenticationMethod("native"); }
+            case "codex" -> route.setProvider("openai-codex");
+            default -> { return null; }
+        }
+        return route;
     }
 
     private ChatTitleGenerator(ChatConfig config, String prompt, Consumer<String> onTitle,

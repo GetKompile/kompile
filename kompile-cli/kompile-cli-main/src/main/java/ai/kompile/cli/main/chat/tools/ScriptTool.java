@@ -1,0 +1,165 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.kompile.cli.main.chat.tools;
+
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.render.ProcessManager;
+import ai.kompile.cli.main.chat.scripts.ScriptConfig;
+import ai.kompile.cli.main.chat.scripts.ScriptRegistry;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+
+/**
+ * Run a registered script component by name. The declared interpreter executes the
+ * registered source with caller arguments — the sanctioned execution path the script
+ * enforcer points at instead of ad-hoc {@code python3 -c …} / {@code node -e …} shell work.
+ *
+ * <p>Execution goes through {@link ProcessManager} (live output, abort, timeout, bounded
+ * capture) in the project working directory. Arguments are shell-quoted; the script itself
+ * is registry-controlled, so neither side can inject shell syntax.</p>
+ */
+public final class ScriptTool implements CliTool {
+
+    private static final ObjectMapper OM = JsonUtils.standardMapper();
+    private static final int MAX_TIMEOUT_SECONDS = 3600;
+
+    @Override
+    public String id() { return "script"; }
+
+    @Override
+    public String description() {
+        return "Run a registered script component by name (see script_manager). "
+                + "Executes the script's declared interpreter against its stored source with your args, "
+                + "in the project working directory. Args is a JSON array of strings. "
+                + "This is the sanctioned path for reusable programming-language work — "
+                + "one-off interpreter execution via bash is banned by the script enforcer.";
+    }
+
+    @Override
+    public String compactHint() {
+        return "script: run a registered script — {\"name\": \"<script>\", \"args\": [..], \"timeout_seconds\": N}; "
+                + "list registered scripts with script_manager action=list_scripts.";
+    }
+
+    @Override
+    public JsonNode parameterSchema() {
+        ObjectNode schema = OM.createObjectNode();
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("name").put("type", "string")
+                .put("description", "Registered script name (script_manager list_scripts)");
+        ObjectNode args = props.putObject("args");
+        args.put("type", "array");
+        args.put("description", "Positional arguments passed to the script");
+        args.putObject("items").put("type", "string");
+        props.putObject("timeout_seconds").put("type", "integer")
+                .put("description", "Override the manifest timeout for this run (seconds, max 3600)");
+        props.putObject("description").put("type", "string")
+                .put("description", "Brief description of what this run does");
+        schema.putArray("required").add("name");
+        return schema;
+    }
+
+    @Override
+    public String permissionKey() { return "script"; }
+
+    @Override
+    public McpToolAnnotations mcpAnnotations() { return McpToolAnnotations.DESTRUCTIVE; }
+
+    @Override
+    public boolean isBackgroundable() { return true; }
+
+    @Override
+    public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
+        String name = params.path("name").asText("").trim();
+        if (name.isEmpty()) {
+            return ToolResult.error("name is required");
+        }
+        context.checkPermission(permissionKey(), "Run registered script: " + name);
+
+        ScriptRegistry registry = new ScriptRegistry(context.getWorkingDirectory());
+        ScriptRegistry.ScriptRef ref = registry.resolve(name).orElse(null);
+        if (ref == null) {
+            return ToolResult.error("No registered script named '" + name
+                    + "'. Register one with script_manager create_script (list_scripts shows what exists).");
+        }
+        ScriptConfig config = ref.config();
+
+        List<String> args = new java.util.ArrayList<>();
+        JsonNode argsNode = params.path("args");
+        if (argsNode.isArray()) {
+            argsNode.forEach(arg -> args.add(arg.isTextual() ? arg.asText() : arg.toString()));
+        }
+
+        int timeout = config.effectiveTimeoutSeconds();
+        if (params.has("timeout_seconds") && params.path("timeout_seconds").isInt()) {
+            timeout = Math.min(params.path("timeout_seconds").asInt(), MAX_TIMEOUT_SECONDS);
+        }
+        timeout = Math.max(1, timeout);
+
+        String command = buildCommand(config.interpreter(), ref.scriptFile().toString(), args);
+        Path workDir = context.getWorkingDirectory();
+        Consumer<String> liveOutput = context.getOutputConsumer();
+
+        String desc = params.path("description").asText("");
+        String title = desc.isEmpty() ? "script: " + name : desc;
+
+        ProcessManager.ProcessResult result = ProcessManager.executeInterruptibly(
+                command, workDir, timeout * 1000, context::isAborted, liveOutput);
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("exitCode", result.getExitCode());
+        meta.put("durationMs", result.getDurationMs());
+        meta.put("truncated", result.isOutputTruncated());
+        meta.put("script", name);
+        meta.put("interpreter", config.interpreter());
+
+        String output = result.getOutput();
+        if (result.isAborted()) {
+            return ToolResult.success(title, "[Aborted]\n" + output, meta);
+        }
+        if (result.isTimedOut()) {
+            return new ToolResult(title, "timed out after " + timeout + "s\n" + output, meta, true);
+        }
+        if (result.getExitCode() != 0) {
+            return new ToolResult(title, "exited with code " + result.getExitCode() + "\n" + output, meta, true);
+        }
+        return ToolResult.success(title, output, meta);
+    }
+
+    /** Single-quote every argv element so the ProcessManager bash -c wrapper sees literal words. */
+    static String buildCommand(String interpreter, String scriptFile, List<String> args) {
+        StringBuilder sb = new StringBuilder(shellQuote(interpreter))
+                .append(' ')
+                .append(shellQuote(scriptFile));
+        for (String arg : args) {
+            sb.append(' ').append(shellQuote(arg));
+        }
+        return sb.toString();
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+}

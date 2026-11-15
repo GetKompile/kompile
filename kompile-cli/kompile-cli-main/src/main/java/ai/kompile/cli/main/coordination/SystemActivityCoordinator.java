@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.coordination;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -56,6 +57,10 @@ import java.util.function.Predicate;
  * belong to the machine, so activity reservations are stored under the user's global Kompile
  * directory and guarded by one OS file lock. Reservation failure is fail-closed: a high-memory
  * launch must not proceed when peer state cannot be checked atomically.</p>
+ *
+ * <p>Sessions that find the lane busy wait in arrival order ({@link #awaitTurn}). A free lane
+ * goes to the first waiter: a later arrival, or a session that never waited, is refused while
+ * an earlier one is still in line.</p>
  */
 public final class SystemActivityCoordinator implements AutoCloseable {
 
@@ -63,6 +68,11 @@ public final class SystemActivityCoordinator implements AutoCloseable {
     public static final String SYSTEM_ROOT_ENV = "KOMPILE_COORDINATION_SYSTEM_ROOT";
 
     private static final int DEFAULT_TTL_SECONDS = 180;
+    /**
+     * How long a place in line lasts without a readiness check. A waiter told the lane is free
+     * stops checking, so this is also how long it has to retry before the next waiter is served.
+     */
+    private static final int WAITER_TTL_SECONDS = 120;
     private static final int LOCK_ATTEMPTS = 40;
     private static final long LOCK_RETRY_MILLIS = 25L;
     private static final Set<PosixFilePermission> OWNER_DIRECTORY_PERMISSIONS =
@@ -79,6 +89,10 @@ public final class SystemActivityCoordinator implements AutoCloseable {
         }
     }
 
+    /** One session's place in line for the lane. */
+    public record Waiter(String sessionId, String projectRoot, String kind, String description,
+                         long ownerPid, Instant queuedAt, Instant lastSeen) { }
+
     @FunctionalInterface
     private interface LockedAction<T> {
         T run() throws Exception;
@@ -88,11 +102,14 @@ public final class SystemActivityCoordinator implements AutoCloseable {
     private final String sessionId;
     private final long ownerPid;
     private final Path activitiesDir;
+    private final Path waitersDir;
     private final Path lockFile;
     private final ObjectMapper mapper;
     private final Consumer<String> warningSink;
     private final Set<String> ownedActivityIds = ConcurrentHashMap.newKeySet();
     private volatile boolean closed = false;
+    /** Whether this session may hold a place in line, so idle sessions never touch the queue. */
+    private volatile boolean queued = false;
 
     public SystemActivityCoordinator(Path stateRoot, Path projectRoot, String sessionId,
                                      ObjectMapper mapper, Consumer<String> warningSink) {
@@ -102,6 +119,7 @@ public final class SystemActivityCoordinator implements AutoCloseable {
         this.sessionId = safeComponent(sessionId, "sessionId");
         this.ownerPid = ProcessHandle.current().pid();
         this.activitiesDir = root.resolve("activities");
+        this.waitersDir = root.resolve("waiters");
         this.lockFile = root.resolve(".activities.lock");
         this.mapper = Objects.requireNonNull(mapper, "mapper").copy();
         this.mapper.registerModule(new JavaTimeModule());
@@ -134,6 +152,14 @@ public final class SystemActivityCoordinator implements AutoCloseable {
                     return new ReservationResult(false, null, active,
                             "another high-memory activity already owns the system lane");
                 }
+                List<Waiter> ahead = aheadOfThisSession(readWaitersLocked());
+                if (!ahead.isEmpty()) {
+                    Waiter next = ahead.get(0);
+                    return new ReservationResult(false, null, List.of(),
+                            ahead.size() + " session(s) are queued ahead for the high-memory lane; next is "
+                                    + next.sessionId() + " (" + next.kind() + " in " + next.projectRoot()
+                                    + ", waiting since " + next.queuedAt() + ")");
+                }
                 Instant now = Instant.now();
                 CoordinationActivity activity = new CoordinationActivity(
                         UUID.randomUUID().toString(), sessionId,
@@ -157,6 +183,59 @@ public final class SystemActivityCoordinator implements AutoCloseable {
             return withLock(this::readActiveLocked);
         } catch (Exception e) {
             warn("Could not query system activities: " + safeMessage(e));
+            return List.of();
+        }
+    }
+
+    /**
+     * Take or keep this session's place in line, and report whether the lane is free and the
+     * place is first. Nothing is reserved: a watcher that probed by reserving became a blocker
+     * for every other waiter and for real launches. A place lapses when its owner exits or stops
+     * calling this for {@value #WAITER_TTL_SECONDS} seconds. Unreadable state is "not yet".
+     */
+    public boolean awaitTurn(String kind, String description) {
+        // A readiness check still in flight at shutdown must not put the session back in line.
+        if (closed) return false;
+        try {
+            return withLock(() -> {
+                boolean clear = readActiveLocked().isEmpty();
+                List<Waiter> waiters = readWaitersLocked();
+                Instant now = Instant.now();
+                Instant queuedAt = waiters.stream()
+                        .filter(waiter -> sessionId.equals(waiter.sessionId()))
+                        .map(Waiter::queuedAt).findFirst().orElse(now);
+                writeWaiter(new Waiter(sessionId, projectRoot.toString(),
+                        bounded(kind, "OTHER", 80).toUpperCase(Locale.ROOT),
+                        bounded(description, "high-memory work", 200), ownerPid, queuedAt, now));
+                queued = true;
+                return clear && aheadOfThisSession(waiters).isEmpty();
+            });
+        } catch (Exception e) {
+            warn("Could not join the system activity queue: " + safeMessage(e));
+            return false;
+        }
+    }
+
+    /** Give up this session's place in line; its work was admitted or abandoned. */
+    public void leaveQueue() {
+        if (!queued || closed) return;
+        try {
+            withLock(() -> {
+                Files.deleteIfExists(waiterFile());
+                queued = false;
+                return null;
+            });
+        } catch (Exception e) {
+            warn("Could not leave the system activity queue: " + safeMessage(e));
+        }
+    }
+
+    /** Sessions waiting for the lane across every project of this OS user, first in line first. */
+    public List<Waiter> queryWaiters() {
+        try {
+            return withLock(this::readWaitersLocked);
+        } catch (Exception e) {
+            warn("Could not query the system activity queue: " + safeMessage(e));
             return List.of();
         }
     }
@@ -245,8 +324,12 @@ public final class SystemActivityCoordinator implements AutoCloseable {
     @Override
     public void close() {
         try {
-            if (ownedActivityIds.isEmpty()) return;
+            if (ownedActivityIds.isEmpty() && !queued) return;
             withLock(() -> {
+                if (queued) {
+                    Files.deleteIfExists(waiterFile());
+                    queued = false;
+                }
                 if (Files.isDirectory(activitiesDir)) {
                     try (DirectoryStream<Path> stream = Files.newDirectoryStream(
                             activitiesDir, "*.activity.json")) {
@@ -335,6 +418,71 @@ public final class SystemActivityCoordinator implements AutoCloseable {
         active.sort(Comparator.comparing(CoordinationActivity::getStartedAt,
                 Comparator.nullsLast(Comparator.naturalOrder())));
         return List.copyOf(active);
+    }
+
+    /** Waiters that joined before this session did; all of them when it has not joined. */
+    private List<Waiter> aheadOfThisSession(List<Waiter> waiters) {
+        for (int index = 0; index < waiters.size(); index++) {
+            if (sessionId.equals(waiters.get(index).sessionId())) return waiters.subList(0, index);
+        }
+        return waiters;
+    }
+
+    private List<Waiter> readWaitersLocked() throws IOException {
+        if (!Files.isDirectory(waitersDir, LinkOption.NOFOLLOW_LINKS)) return List.of();
+        List<Waiter> waiters = new ArrayList<>();
+        Instant now = Instant.now();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(waitersDir, "*.waiter.json")) {
+            for (Path file : stream) {
+                Waiter waiter = readWaiter(file);
+                // Unlike a reservation, a place nobody can claim is dropped, never honoured: an
+                // unreadable or abandoned one would otherwise hold a free lane shut.
+                if (waiter == null || now.isAfter(waiter.lastSeen().plusSeconds(WAITER_TTL_SECONDS))
+                        || ProcessHandle.of(waiter.ownerPid()).map(handle -> !handle.isAlive()).orElse(true)) {
+                    Files.deleteIfExists(file);
+                } else {
+                    waiters.add(waiter);
+                }
+            }
+        }
+        waiters.sort(Comparator.comparing(Waiter::queuedAt).thenComparing(Waiter::sessionId));
+        return List.copyOf(waiters);
+    }
+
+    private Waiter readWaiter(Path file) {
+        try {
+            JsonNode node = mapper.readTree(file.toFile());
+            String session = safeComponent(node.path("sessionId").asText(""), "sessionId");
+            long pid = node.path("ownerPid").asLong(0);
+            if (pid <= 0 || !file.getFileName().toString().equals(session + ".waiter.json")) return null;
+            return new Waiter(session, node.path("projectRoot").asText(""),
+                    node.path("kind").asText("OTHER"), node.path("description").asText(""), pid,
+                    Instant.parse(node.path("queuedAt").asText("")),
+                    Instant.parse(node.path("lastSeen").asText("")));
+        } catch (IOException | RuntimeException malformed) {
+            return null;
+        }
+    }
+
+    private void writeWaiter(Waiter waiter) throws IOException {
+        Files.createDirectories(waitersDir);
+        if (!Files.isDirectory(waitersDir, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("waiter state path is not a real directory: " + waitersDir);
+        }
+        harden(waitersDir, OWNER_DIRECTORY_PERMISSIONS);
+        // A tree, not a bound class: nothing to register for reflection in the native CLI.
+        writeAtomically(waiterFile(), mapper.createObjectNode()
+                .put("sessionId", waiter.sessionId())
+                .put("projectRoot", waiter.projectRoot())
+                .put("kind", waiter.kind())
+                .put("description", waiter.description())
+                .put("ownerPid", waiter.ownerPid())
+                .put("queuedAt", waiter.queuedAt().toString())
+                .put("lastSeen", waiter.lastSeen().toString()));
+    }
+
+    private Path waiterFile() {
+        return waitersDir.resolve(sessionId + ".waiter.json");
     }
 
     private static void validate(CoordinationActivity activity, Path file) throws IOException {
@@ -436,10 +584,10 @@ public final class SystemActivityCoordinator implements AutoCloseable {
         harden(activitiesDir, OWNER_DIRECTORY_PERMISSIONS);
     }
 
-    private void writeAtomically(Path target, CoordinationActivity activity) throws IOException {
+    private void writeAtomically(Path target, Object record) throws IOException {
         Path temp = target.resolveSibling(target.getFileName() + ".tmp-" + UUID.randomUUID());
         try {
-            mapper.writeValue(temp.toFile(), activity);
+            mapper.writeValue(temp.toFile(), record);
             harden(temp, OWNER_FILE_PERMISSIONS);
             try {
                 Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE,

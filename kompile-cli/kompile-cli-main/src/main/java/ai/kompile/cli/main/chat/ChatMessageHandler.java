@@ -60,6 +60,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -178,6 +179,8 @@ public class ChatMessageHandler {
     private final Map<String, Instant> undeliveredExternal = new LinkedHashMap<>();
     /** Off once this handler stops, so its late writes cannot clobber a successor's file. */
     private boolean pendingEventsWritable = true;
+    /** Why the undelivered events are not on disk right now; empty when they are. */
+    private volatile String pendingEventsSaveFailure = "";
     /**
      * Writes a delivery (id, text) into the provider turn that is running; false
      * when no turn there can take it. Null for providers that cannot.
@@ -331,41 +334,48 @@ public class ChatMessageHandler {
         }
     }
 
-    /** Deliver a system event even when ordinary queue auto-dequeue is disabled. */
-    public void handleExternalMessage(String message) {
+    /**
+     * Deliver a system event even when ordinary queue auto-dequeue is disabled.
+     *
+     * @return whether this handler took the event. Taken events are held (and mirrored to the
+     *         pending-events file) until a turn delivers them; a caller that is told false still
+     *         owns the event, because a chat that is stopping or in agentic mode did not keep it.
+     */
+    public boolean handleExternalMessage(String message) {
         if (message == null || message.isBlank() || repl.isForceAgentic()
-                || !acceptingExternalMessages.get()) return;
+                || !acceptingExternalMessages.get()) return false;
         String normalized = message.strip();
         boolean followUp = DirectLlmClient.isProviderFollowUp(normalized);
         Injection injection;
         synchronized (turnDispatchLock) {
-            if (!acceptingExternalMessages.get()) return;
+            if (!acceptingExternalMessages.get()) return false;
             if (!followUp && undeliveredExternal.putIfAbsent(normalized, Instant.now()) == null) {
                 savePendingEvents();
             }
             if (repl.isLlmBusy()) {
-                if (mandatoryExternalMessages.contains(normalized) || isInjected(normalized)) return;
+                if (mandatoryExternalMessages.contains(normalized) || isInjected(normalized)) return true;
                 mandatoryExternalMessages.add(normalized);
                 injection = followUp ? null : claimForInjection();
                 if (injection == null) {
                     waitForRunningTurn();
-                    return;
+                    return true;
                 }
             } else if (followUp) {
                 dispatchTurn(normalized,
                         () -> handleAcceptedExternalMessage(normalized, List.of()),
                         "standard-chat-process-wakeup");
-                return;
+                return true;
             } else {
                 // Events a stopped turn held go out with this one.
                 List<String> events = pollQueuedEvents();
                 events.remove(normalized);
                 events.add(normalized);
                 dispatchExternalEvents(events);
-                return;
+                return true;
             }
         }
         injectIntoRunningTurn(injection);
+        return true;
     }
 
     /** The event waits for the running turn's next boundary, or for its end. */
@@ -524,6 +534,11 @@ public class ChatMessageHandler {
                 || synchronousTurnOwner.get() != null;
     }
 
+    /** Who a mandatory feedback message came from, for its delivery notices. */
+    private static String feedbackSource(String message) {
+        return message.startsWith(PolicyEnforceManager.OPEN_TAG) ? "Policy enforcement" : "Judge feedback";
+    }
+
     /**
      * Deliver judge feedback as an explicit user-authored turn. When another
      * turn owns the session, enqueue first and publish cancellation under the
@@ -541,7 +556,7 @@ public class ChatMessageHandler {
                 if (mandatoryUserFeedback.contains(normalized)) return true;
                 mandatoryUserFeedback.add(normalized);
                 ChatCompleter.showNotice(renderer.cyan(
-                        "  ↻ Judge feedback queued as an interrupting user message"));
+                        "  ↻ " + feedbackSource(normalized) + " queued as an interrupting user message"));
                 repl.requestStatusRedraw();
                 // The feedback replaces the turn: a hand-off, not a stop.
                 if (interrupt) cancel(false);
@@ -712,6 +727,8 @@ public class ChatMessageHandler {
                     repl.getTimelineLifecycle().turnFinished(timelineTurnId);
                     quotaTurn.remove();
                     releaseTurnOwnershipAndHandOff();
+                    PolicyEnforceManager policy = repl.getPolicyEnforceManager();
+                    if (policy != null) policy.onTurnCompleted();
                 }
             }), threadName);
             dispatchThread.setDaemon(true);
@@ -1200,6 +1217,7 @@ public class ChatMessageHandler {
         try {
             if (undeliveredExternal.isEmpty()) {
                 Files.deleteIfExists(file);
+                pendingEventsSaveFailure = "";
                 return;
             }
             ObjectNode root = objectMapper.createObjectNode();
@@ -1221,9 +1239,23 @@ public class ChatMessageHandler {
             } finally {
                 Files.deleteIfExists(temp);
             }
+            pendingEventsSaveFailure = "";
         } catch (IOException e) {
             // This chat still delivers them from memory; only a later chat would miss them.
+            // Said once per outage, so that is known before the chat ends rather than after.
+            boolean first = pendingEventsSaveFailure.isEmpty();
+            pendingEventsSaveFailure = e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : ": " + e.getMessage());
+            if (first) {
+                ChatCompleter.showNotice(renderer.yellow("  ! Events waiting for a turn could not be saved ("
+                        + pendingEventsSaveFailure + "); they would be lost if this chat ended first"));
+            }
         }
+    }
+
+    /** Why the undelivered events are not on disk right now; empty when they are. */
+    String pendingEventsSaveFailure() {
+        return pendingEventsSaveFailure;
     }
 
     /** Reads the pending-events file; returns the events this handler did not know yet. */
@@ -1367,7 +1399,8 @@ public class ChatMessageHandler {
                         chatHistory.logUserMessage(reminderManager == null
                                 ? feedback : reminderManager.previewUserTurn(feedback));
                         ChatCompleter.showNotice(renderer.cyan(
-                                "  ↻ Applying judge feedback as user guidance"));
+                                "  ↻ Applying " + feedbackSource(feedback).toLowerCase(Locale.ROOT)
+                                        + " as user guidance"));
                         repl.requestStatusRedraw();
                         return true;
                     }

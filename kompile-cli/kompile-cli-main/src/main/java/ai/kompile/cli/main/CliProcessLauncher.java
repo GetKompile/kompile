@@ -17,8 +17,10 @@ package ai.kompile.cli.main;
 
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.utils.NativeImageInfo;
+import com.sun.management.OperatingSystemMXBean;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -124,14 +126,31 @@ public final class CliProcessLauncher {
         return new Launcher(JavaRuntimeLocator.javaExecutable(), args);
     }
 
+    /** The default heap cap: min(8 GiB, 25% of RAM), as in kompile.sh. */
+    private static final long DEFAULT_MAX_HEAP_MB = 8192;
+
     /** Keep in sync with kompile-dist/src/main/scripts/kompile.sh; native children are untouched. */
     static List<String> jvmMemoryArguments(Map<String, String> environment) {
+        return jvmMemoryArguments(environment, totalRamMb());
+    }
+
+    static List<String> jvmMemoryArguments(Map<String, String> environment, long totalRamMb) {
         List<String> args = new ArrayList<>();
         args.add("-Xms" + firstNonBlank(environment.get("KOMPILE_CLI_INITIAL_HEAP"), "64m"));
         args.add("-XX:G1PeriodicGCInterval=" + firstNonBlank(environment.get("KOMPILE_CLI_IDLE_GC_MS"), "60000"));
         String maxHeap = firstNonBlank(environment.get("KOMPILE_CLI_MAX_HEAP"));
-        if (maxHeap != null) args.add("-Xmx" + maxHeap);
+        if (maxHeap == null && totalRamMb > 0) maxHeap = Math.min(DEFAULT_MAX_HEAP_MB, totalRamMb / 4) + "m";
+        if (maxHeap != null && !maxHeap.equals("off")) args.add("-Xmx" + maxHeap);
         return List.copyOf(args);
+    }
+
+    private static long totalRamMb() {
+        try {
+            return ((OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean())
+                    .getTotalMemorySize() / (1024 * 1024);
+        } catch (RuntimeException | LinkageError e) {
+            return 0L;
+        }
     }
 
     /** Build a complete child command or fail with an actionable artifact requirement. */

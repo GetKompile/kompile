@@ -18,6 +18,7 @@ package ai.kompile.cli.main.coordination;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
+import ai.kompile.cli.main.chat.enforcer.CoordinationMessageMandate;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.tools.EditCoordinatorTool;
 import ai.kompile.cli.main.chat.tools.SessionListTool;
@@ -169,6 +170,76 @@ class CoordinationMailboxTest {
     }
 
     @Test
+    void aChatAndItsToolHostReceiveOneBroadcastThroughTheChat() throws Exception {
+        long pid = ProcessHandle.current().pid();
+        CoordinationStateManager sender = manager(tempDir, "peer-chat");
+        CoordinationStateManager chat = manager(tempDir, "chat-x");
+        CoordinationStateManager host = manager(tempDir, "mcp-stdio-x");
+        sender.registerAgent("peer", null, "codex", 0, pid);
+        chat.registerAgent("chat", null, "claude", 0, pid);
+        chat.advertiseWakeBridge(true);
+        host.registerAgent("tool host", "chat-x", "claude", 0, pid, "chat-x", null);
+
+        List<CoordinationMessage> delivered = sender.broadcastMessage("notice", "rebuild finished", null);
+
+        assertEquals(1, delivered.size(), "a chat and its tool host are one recipient");
+        assertEquals("chat-x", delivered.get(0).getTargetSessionId());
+        assertTrue(host.readMessages(20).isEmpty(),
+                "mail in the tool host's mailbox blocks its tools and wakes nobody");
+        assertEquals(1, chat.readMessages(20).size());
+
+        // Neither half of the pair broadcasts to the other.
+        assertEquals(List.of("peer-chat"), host.broadcastMessage("notice", "from the host", null)
+                .stream().map(CoordinationMessage::getTargetSessionId).toList());
+        assertEquals(List.of("peer-chat"), chat.broadcastMessage("notice", "from the chat", null)
+                .stream().map(CoordinationMessage::getTargetSessionId).toList());
+        assertEquals(1, chat.readMessages(20).size());
+        assertTrue(host.readMessages(20).isEmpty());
+    }
+
+    @Test
+    void aToolHostWakesItsChatOnlyWhileTheChatRunsABridge() throws Exception {
+        long pid = ProcessHandle.current().pid();
+        CoordinationStateManager chat = manager(tempDir, "chat-y");
+        CoordinationStateManager host = manager(tempDir, "mcp-stdio-y");
+        CoordinationStateManager external = manager(tempDir, "mcp-stdio-external");
+        chat.registerAgent("chat", null, "claude", 0, pid);
+        host.registerAgent("tool host", "chat-y", "claude", 0, pid, "chat-y", null);
+        external.registerAgent("external client", null, "claude", 0, pid);
+
+        assertNull(host.wakeBridgeSessionId(), "a chat that drains no mailbox cannot be woken");
+        assertFalse(host.sendWake("process", "proc-001 finished"));
+        assertFalse(external.sendWake("process", "proc-001 finished"));
+        assertTrue(chat.readMessages(20).isEmpty());
+
+        chat.advertiseWakeBridge(true);
+
+        assertEquals("chat-y", host.wakeBridgeSessionId());
+        assertTrue(host.sendWake("process", "proc-001 finished"));
+        CoordinationMessage wake = chat.readMessages(20).get(0);
+        assertEquals("wake.process", wake.getKind());
+        assertTrue(wake.isWake());
+        assertEquals("proc-001 finished", wake.getMessage());
+        assertEquals("chat-y", host.resolveMailTarget("mcp-stdio-y"),
+                "mail for a tool host goes to the chat that can deliver it");
+        assertEquals("mcp-stdio-external", host.resolveMailTarget("mcp-stdio-external"));
+    }
+
+    @Test
+    void aTruncatedTargetResolvesToTheOneActiveSessionItNames() throws Exception {
+        long pid = ProcessHandle.current().pid();
+        CoordinationStateManager sender = manager(tempDir, "resolver");
+        manager(tempDir, "mcp-stdio-aaaa1111").registerAgent("a", null, "claude", 0, pid);
+        manager(tempDir, "mcp-stdio-aaaa2222").registerAgent("b", null, "claude", 0, pid);
+
+        assertEquals("mcp-stdio-aaaa1111", sender.resolveAgentSessionId("mcp-stdio-aaaa1..."));
+        assertEquals("closed-session", sender.resolveAgentSessionId("closed-session"),
+                "a closed session still collects its mail when it resumes");
+        assertThrows(IllegalArgumentException.class,
+                () -> sender.resolveAgentSessionId("mcp-stdio-aaaa"));
+    }
+
+    @Test
     void editCoordinatorExposesSendReadAndAcknowledgeActions() throws Exception {
         CoordinationStateManager sender = manager(tempDir, "tool-sender");
         CoordinationStateManager recipient = manager(tempDir, "tool-recipient");
@@ -203,6 +274,231 @@ class CoordinationMailboxTest {
         ToolResult acked = recipientTool.execute(acknowledge, recipientContext);
         assertFalse(acked.isError(), acked::getOutput);
         assertTrue(recipient.readMessages(20).isEmpty());
+    }
+
+    @Test
+    void ackAllClearsTheMailboxInOneCall() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "ackall-sender");
+        CoordinationStateManager recipient = manager(tempDir, "ackall-recipient");
+        EditCoordinatorTool recipientTool = new EditCoordinatorTool(recipient);
+        PermissionService permissions = new PermissionService();
+        permissions.setAutoApproveAll(true);
+        ToolContext context = new ToolContext(
+                "ackall-recipient", null, permissions, tempDir, new ToolRegistry(mapper));
+
+        sender.sendMessage("ackall-recipient", "request", "first", null);
+        sender.sendMessage("ackall-recipient", "notice", "second", null);
+        assertEquals(2, recipient.readMessages(20).size());
+
+        ObjectNode ackAll = mapper.createObjectNode();
+        ackAll.put("action", "ack_all");
+        ToolResult result = recipientTool.execute(ackAll, context);
+        assertFalse(result.isError(), result::getOutput);
+        assertTrue(recipient.readMessages(20).isEmpty(), "ack_all clears the mailbox");
+        assertEquals(2, result.getMetadata().get("count"));
+
+        ToolResult again = recipientTool.execute(ackAll, context);
+        assertFalse(again.isError(), again::getOutput);
+        assertTrue(String.valueOf(again.getOutput()).contains("already empty"));
+    }
+
+    @Test
+    void sendToAnUnregisteredSessionWarnsAboutMissingLiveness() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "liveness-sender");
+        EditCoordinatorTool senderTool = new EditCoordinatorTool(sender);
+        PermissionService permissions = new PermissionService();
+        permissions.setAutoApproveAll(true);
+        ToolContext context = new ToolContext(
+                "liveness-sender", null, permissions, tempDir, new ToolRegistry(mapper));
+
+        ObjectNode send = mapper.createObjectNode();
+        send.put("action", "send_message");
+        send.put("target_session_id", "gone-or-never-registered");
+        send.put("message", "is anyone there?");
+        ToolResult sent = senderTool.execute(send, context);
+        assertFalse(sent.isError(), sent::getOutput);
+        assertTrue(String.valueOf(sent.getOutput()).contains("WARNING"),
+                "an inactive target must be disclosed to the sender");
+        assertEquals(Boolean.FALSE, sent.getMetadata().get("targetActive"));
+    }
+
+    @Test
+    void messagesAreNumberedPerRecipientAndASkippedNumberIsReported() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "seq-sender");
+        CoordinationStateManager recipient = manager(tempDir, "seq-recipient");
+        List<String> warnings = new ArrayList<>();
+        recipient.installWarningSink(warnings::add);
+
+        CoordinationMessage first = sender.sendMessage("seq-recipient", "request", "one", null);
+        CoordinationMessage second = sender.sendMessage("seq-recipient", "request", "two", null);
+        CoordinationMessage third = sender.sendMessage("seq-recipient", "request", "three", null);
+        assertEquals(List.of(1L, 2L, 3L),
+                List.of(first.getSequence(), second.getSequence(), third.getSequence()));
+        assertEquals(Long.valueOf(1),
+                sender.sendMessage("seq-elsewhere", "request", "other mailbox", null).getSequence(),
+                "each recipient is counted on its own");
+
+        assertTrue(recipient.acknowledgeMessage(first.getMessageId()));
+        // The second message goes unread, as one that expired would.
+        Files.delete(tempDir.resolve(".kompile/coordination/messages/seq-recipient/"
+                + second.getMessageId() + ".message.json"));
+        assertTrue(warnings.isEmpty(), warnings::toString);
+        assertTrue(recipient.acknowledgeMessage(third.getMessageId()));
+        assertEquals(1, warnings.size(), warnings::toString);
+        assertTrue(warnings.get(0).contains("1 earlier message from seq-sender never reached"), warnings.get(0));
+
+        // Taking messages out of order is not a gap: the earlier one is still in the mailbox.
+        CoordinationMessage fourth = sender.sendMessage("seq-recipient", "request", "four", null);
+        CoordinationMessage fifth = sender.sendMessage("seq-recipient", "request", "five", null);
+        assertTrue(recipient.acknowledgeMessage(fifth.getMessageId()));
+        assertTrue(recipient.acknowledgeMessage(fourth.getMessageId()));
+        assertEquals(1, warnings.size(), warnings::toString);
+
+        // The count belongs to the session, not to the process that happens to run it.
+        sender.shutdown();
+        CoordinationStateManager restarted = manager(tempDir, "seq-sender");
+        assertEquals(Long.valueOf(6),
+                restarted.sendMessage("seq-recipient", "request", "six", null).getSequence());
+    }
+
+    @Test
+    void aMessageNobodyTookSaysSoInItsReceipt() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "expiry-sender");
+        CoordinationStateManager recipient = manager(tempDir, "expiry-recipient");
+        CoordinationMessage sent = sender.sendMessage("expiry-recipient", "request", "too late", null);
+        Path file = tempDir.resolve(".kompile/coordination/messages/expiry-recipient/"
+                + sent.getMessageId() + ".message.json");
+        // Age the message past its 24 hours where it lies.
+        Files.writeString(file, Files.readString(file)
+                .replaceAll("\"expiresAt\":\"[^\"]+\"", "\"expiresAt\":\"2000-01-01T00:00:00Z\""));
+
+        assertEquals(CoordinationStateManager.ReceiptState.EXPIRED,
+                sender.messageStatus(sent.getMessageId()).state(), "expired, though nothing has swept it yet");
+
+        assertTrue(recipient.readMessages(20).isEmpty(), "an expired message is never delivered");
+        assertFalse(Files.exists(file));
+        CoordinationStateManager.MessageReceipt receipt = sender.messageStatus(sent.getMessageId());
+        assertEquals(CoordinationStateManager.ReceiptState.EXPIRED, receipt.state(),
+                "the sweep leaves a record, so the sender is not told the message never existed");
+        assertEquals("expiry-recipient", receipt.targetSessionId());
+        assertNull(receipt.ackedAt());
+
+        // The sender is notified by mail, not only on demand.
+        List<CoordinationMessage> notices = sender.readMessages(20);
+        assertEquals(1, notices.size(), "the sender's mailbox holds the expiry notice");
+        assertEquals(CoordinationMessage.EXPIRY_NOTICE_KIND, notices.get(0).getKind());
+        assertEquals("expiry-recipient", notices.get(0).getSenderSessionId());
+        assertTrue(notices.get(0).isInformational(),
+                "an expiry notice never stops the sender's next tool call");
+        assertTrue(notices.get(0).getMessage().contains(sent.getMessageId()));
+        assertTrue(notices.get(0).getMessage().contains("expiry-recipient"));
+
+        PermissionService permissions = new PermissionService();
+        permissions.setAutoApproveAll(true);
+        ObjectNode status = mapper.createObjectNode();
+        status.put("action", "message_status");
+        status.put("message_id", sent.getMessageId());
+        ToolResult reported = new EditCoordinatorTool(sender).execute(status, new ToolContext(
+                "expiry-sender", null, permissions, tempDir, new ToolRegistry(mapper)));
+        assertFalse(reported.isError(), reported::getOutput);
+        assertEquals("EXPIRED", reported.getMetadata().get("state"));
+        assertTrue(reported.getOutput().contains("expired unread"), reported.getOutput());
+    }
+
+    @Test
+    void anExpiringExpiryNoticeDoesNotCascadeIntoAnotherNotice() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "cascade-sender");
+        CoordinationStateManager recipient = manager(tempDir, "cascade-recipient");
+        CoordinationMessage sent = sender.sendMessage("cascade-recipient", "request", "never read", null);
+        Path file = tempDir.resolve(".kompile/coordination/messages/cascade-recipient/"
+                + sent.getMessageId() + ".message.json");
+        Files.writeString(file, Files.readString(file)
+                .replaceAll("\"expiresAt\":\"[^\"]+\"", "\"expiresAt\":\"2000-01-01T00:00:00Z\""));
+
+        assertTrue(recipient.readMessages(20).isEmpty());
+        List<CoordinationMessage> notices = sender.readMessages(20);
+        assertEquals(1, notices.size());
+        Path noticeFile = tempDir.resolve(".kompile/coordination/messages/cascade-sender/"
+                + notices.get(0).getMessageId() + ".message.json");
+        Files.writeString(noticeFile, Files.readString(noticeFile)
+                .replaceAll("\"expiresAt\":\"[^\"]+\"", "\"expiresAt\":\"2000-01-01T00:00:00Z\""));
+
+        assertTrue(sender.readMessages(20).isEmpty(), "the expired notice is swept like any mail");
+        assertTrue(sender.readMessages(20).isEmpty(),
+                "no second notice is generated for a notice nobody took");
+        assertTrue(recipient.readMessages(20).isEmpty(),
+                "no second notice lands in the original recipient's mailbox either");
+        try (var files = Files.list(tempDir.resolve(".kompile/coordination/message-acks"))) {
+            Path journal = files.filter(p -> p.getFileName().toString().endsWith(".jsonl")).findFirst().orElseThrow();
+            long expiredLines = Files.readAllLines(journal).stream()
+                    .filter(line -> line.contains("\"expired\":true")).count();
+            assertEquals(2, expiredLines, "both expiries are journaled, and nothing more");
+        }
+    }
+
+    @Test
+    void aSenderCanAskWhatBecameOfItsMessage() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "receipt-sender");
+        CoordinationStateManager recipient = manager(tempDir, "receipt-recipient");
+        EditCoordinatorTool senderTool = new EditCoordinatorTool(sender);
+        PermissionService permissions = new PermissionService();
+        permissions.setAutoApproveAll(true);
+        ToolContext context = new ToolContext(
+                "receipt-sender", null, permissions, tempDir, new ToolRegistry(mapper));
+
+        CoordinationMessage delivered = sender.sendMessage(
+                "receipt-recipient", "request", "Rebase before you build", null);
+        CoordinationStateManager.MessageReceipt pending = sender.messageStatus(delivered.getMessageId());
+        assertEquals(CoordinationStateManager.ReceiptState.PENDING, pending.state());
+        assertEquals("receipt-recipient", pending.targetSessionId());
+        assertNull(pending.ackedAt());
+
+        assertTrue(recipient.acknowledgeMessage(delivered.getMessageId()));
+        CoordinationStateManager.MessageReceipt taken = sender.messageStatus(delivered.getMessageId());
+        assertEquals(CoordinationStateManager.ReceiptState.ACKNOWLEDGED, taken.state());
+        assertEquals("receipt-recipient", taken.targetSessionId());
+        assertNotNull(taken.ackedAt());
+        assertNotNull(taken.latencyMs());
+
+        ObjectNode status = mapper.createObjectNode();
+        status.put("action", "message_status");
+        status.put("message_id", delivered.getMessageId());
+        ToolResult reported = senderTool.execute(status, context);
+        assertFalse(reported.isError(), reported::getOutput);
+        assertEquals("ACKNOWLEDGED", reported.getMetadata().get("state"));
+        assertTrue(reported.getOutput().contains("receipt-recipient"), reported.getOutput());
+
+        assertEquals(CoordinationStateManager.ReceiptState.UNKNOWN,
+                sender.messageStatus("never-sent").state());
+        ObjectNode missingId = mapper.createObjectNode();
+        missingId.put("action", "message_status");
+        assertTrue(senderTool.execute(missingId, context).isError());
+    }
+
+    @Test
+    void acknowledgingAMessageRecordsAnAckJournalLine() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "journal-sender");
+        CoordinationStateManager recipient = manager(tempDir, "journal-recipient");
+
+        CoordinationMessage delivered = sender.sendMessage(
+                "journal-recipient", "request", "Check the ack journal", null);
+        assertFalse(recipient.acknowledgeMessage("no-such-message"));
+
+        assertTrue(recipient.acknowledgeMessage(delivered.getMessageId()));
+        assertTrue(recipient.readMessages(20).isEmpty(), "the ack still empties the mailbox");
+        Path acksDir = tempDir.resolve(".kompile/coordination/message-acks");
+        assertTrue(Files.isDirectory(acksDir), "the ack is journaled");
+        try (var files = Files.list(acksDir)) {
+            Path journal = files.filter(p -> p.getFileName().toString().endsWith(".jsonl")).findFirst().orElseThrow();
+            com.fasterxml.jackson.databind.JsonNode ack = mapper.readTree(Files.readString(journal).trim());
+            assertEquals(delivered.getMessageId(), ack.path("messageId").asText());
+            assertEquals("journal-sender", ack.path("senderSessionId").asText());
+            assertEquals("journal-recipient", ack.path("targetSessionId").asText());
+            assertEquals("request", ack.path("kind").asText());
+            assertEquals(delivered.getSentAt().toString(), ack.path("sentAt").asText());
+            assertFalse(ack.path("ackedAt").asText().isEmpty());
+            assertTrue(ack.path("latencyMs").asLong() >= 0, "send→ack latency is recorded");
+        }
     }
 
     @Test
@@ -249,6 +545,141 @@ class CoordinationMailboxTest {
         assertTrue(result.getOutput().contains("PROJECT AGENT SESSIONS"));
         assertTrue(result.getOutput().contains("stdio-session"));
         assertTrue(result.getOutput().contains("stdio task"));
+    }
+
+    /** A context like the one the subagent runners build for an in-process child's tool call. */
+    private ToolContext subagentContext(String hostSession, String subagentId) {
+        PermissionService permissions = new PermissionService();
+        permissions.setAutoApproveAll(true);
+        ToolContext context = new ToolContext(
+                hostSession, null, permissions, tempDir, new ToolRegistry(mapper));
+        context.markSupervisedChild();
+        context.setCoordinationAgent(subagentId);
+        return context;
+    }
+
+    @Test
+    void hostedSubagentReadsAndAcknowledgesOnlyItsOwnMailbox() throws Exception {
+        CoordinationStateManager host = manager(tempDir, "host-session");
+        CoordinationStateManager peer = manager(tempDir, "peer-session");
+        host.registerAgent("host", null, "claude", 0, ProcessHandle.current().pid());
+        String subagent = "subagent-general-4820c328";
+        host.registerHostedAgent(subagent, "fix the table", "general", 1);
+        EditCoordinatorTool tool = new EditCoordinatorTool(host);
+        ToolContext child = subagentContext("host-session", subagent);
+
+        CoordinationMessage forParent = peer.sendMessage("host-session", "request", "for the parent", null);
+        peer.sendMessage(subagent, "request", "for the subagent", null);
+
+        ObjectNode read = mapper.createObjectNode();
+        read.put("action", "read_messages");
+        ToolResult childRead = tool.execute(read, child);
+        assertTrue(childRead.getOutput().contains("for the subagent"), childRead.getOutput());
+        assertFalse(childRead.getOutput().contains("for the parent"), childRead.getOutput());
+
+        ObjectNode ackParent = mapper.createObjectNode();
+        ackParent.put("action", "ack_message");
+        ackParent.put("message_id", forParent.getMessageId());
+        assertTrue(tool.execute(ackParent, child).isError(),
+                "a subagent must not acknowledge its parent's mail");
+
+        ObjectNode ackAll = mapper.createObjectNode();
+        ackAll.put("action", "ack_all");
+        assertEquals(1, tool.execute(ackAll, child).getMetadata().get("count"));
+        assertTrue(host.readMessages(subagent, 20).isEmpty());
+        assertEquals(List.of(forParent.getMessageId()),
+                host.readMessages(20).stream().map(CoordinationMessage::getMessageId).toList(),
+                "the parent's mail stays for the parent");
+    }
+
+    @Test
+    void hostedSubagentIsAddressableWhileItRunsAndKeepsMailAfterwards() throws Exception {
+        CoordinationStateManager host = manager(tempDir, "host-run");
+        CoordinationStateManager peer = manager(tempDir, "peer-run");
+        String subagent = "subagent-general-abcd1234";
+        host.registerHostedAgent(subagent, "task", "general", 1);
+
+        assertTrue(peer.queryAgents().stream().anyMatch(a -> subagent.equals(a.getSessionId())));
+        assertEquals(subagent, peer.resolveAgentSessionId("subagent-general-abcd"));
+        assertEquals(subagent, peer.resolveMailTarget(subagent),
+                "a hosted subagent's mail is not redirected to its host");
+
+        host.deregisterHostedAgent(subagent);
+        assertTrue(peer.queryAgents().stream().noneMatch(a -> subagent.equals(a.getSessionId())));
+        peer.sendMessage(subagent, "request", "read this when you resume", null);
+        assertEquals(1, host.readMessages(subagent, 20).size(),
+                "mail sent between runs waits for the next run");
+    }
+
+    @Test
+    void subagentSendsAndBroadcastsUnderItsOwnIdentity() throws Exception {
+        CoordinationStateManager host = manager(tempDir, "host-send");
+        CoordinationStateManager peer = manager(tempDir, "peer-send");
+        host.registerAgent("host", null, "claude", 0, ProcessHandle.current().pid());
+        peer.registerAgent("peer", null, "codex", 0, ProcessHandle.current().pid());
+        String subagent = "subagent-general-5e5e5e5e";
+        host.registerHostedAgent(subagent, "task", "general", 1);
+        EditCoordinatorTool tool = new EditCoordinatorTool(host);
+        ToolContext child = subagentContext("host-send", subagent);
+
+        ObjectNode send = mapper.createObjectNode();
+        send.put("action", "send_message");
+        send.put("target_session_id", "peer-send");
+        send.put("message", "done with R1");
+        assertFalse(tool.execute(send, child).isError());
+        CoordinationMessage received = peer.readMessages(20).get(0);
+        assertEquals(subagent, received.getSenderSessionId(), "a reply must reach the subagent");
+        assertEquals(1L, received.getSequence());
+        assertEquals(1L, host.sendMessage("peer-send", "notice", "host's own", null).getSequence(),
+                "the host and its subagent count their sends separately");
+
+        ObjectNode broadcast = mapper.createObjectNode();
+        broadcast.put("action", "broadcast_message");
+        broadcast.put("message", "heads up");
+        assertFalse(tool.execute(broadcast, child).isError());
+        assertTrue(host.readMessages(20).stream().anyMatch(m -> "heads up".equals(m.getMessage())),
+                "the host is one of the subagent's peers");
+        assertTrue(peer.readMessages(20).stream().anyMatch(m -> "heads up".equals(m.getMessage())));
+        assertTrue(host.readMessages(subagent, 20).isEmpty(), "a broadcast never comes back to its sender");
+    }
+
+    @Test
+    void messageStatusResolvesTheShortIdListingsPrint() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "short-sender");
+        CoordinationStateManager recipient = manager(tempDir, "short-recipient");
+        CoordinationMessage delivered = sender.sendMessage("short-recipient", "request", "rebase", null);
+        String shortId = delivered.getMessageId().substring(0, 8);
+
+        CoordinationStateManager.MessageReceipt pending = sender.messageStatus(shortId);
+        assertEquals(CoordinationStateManager.ReceiptState.PENDING, pending.state());
+        assertEquals(delivered.getMessageId(), pending.messageId());
+
+        assertTrue(recipient.acknowledgeMessage(delivered.getMessageId()));
+        CoordinationStateManager.MessageReceipt taken = sender.messageStatus(shortId);
+        assertEquals(CoordinationStateManager.ReceiptState.ACKNOWLEDGED, taken.state(),
+                "a short id must also find the message in the ack journal");
+        assertEquals(delivered.getMessageId(), taken.messageId());
+
+        assertEquals(CoordinationStateManager.ReceiptState.UNKNOWN,
+                sender.messageStatus("ffffffff").state());
+    }
+
+    @Test
+    void mailboxMandateGatesASubagentOnItsOwnMailOnly() throws Exception {
+        CoordinationStateManager host = manager(tempDir, "host-mandate");
+        CoordinationStateManager peer = manager(tempDir, "peer-mandate");
+        String subagent = "subagent-general-77777777";
+
+        peer.sendMessage("host-mandate", "request", "for the parent", null);
+        assertNull(CoordinationMessageMandate.evaluate("read", "{}", host, subagent),
+                "the parent's pending mail must not stop its subagent");
+        assertNotNull(CoordinationMessageMandate.evaluate("read", "{}", host),
+                "the parent itself is still stopped by its own mail");
+
+        peer.sendMessage(subagent, "request", "for the subagent", null);
+        assertNotNull(CoordinationMessageMandate.evaluate("read", "{}", host, subagent));
+        assertNull(CoordinationMessageMandate.evaluate("edit_coordinator",
+                "{\"action\":\"read_messages\"}", host, subagent), "draining stays allowed");
     }
 
     private CoordinationStateManager manager(Path workDir, String sessionId) {

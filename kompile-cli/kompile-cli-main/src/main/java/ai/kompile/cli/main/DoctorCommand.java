@@ -29,6 +29,7 @@ import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
+import ai.kompile.modelmanager.ManagedModelArtifactCatalog;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -623,7 +624,7 @@ public class DoctorCommand implements Callable<Integer> {
                 } else if (!hasArtifact) {
                     out.add(CheckResult.warn("Model: " + modelId,
                             "no local artifact found",
-                            "Download with: kompile-model download --model-id " + modelId));
+                            missingArtifactFix(modelId, modelIdField, registryModelId, modelId)));
                 } else {
                     out.add(CheckResult.ok("Model: " + modelId, "artifact present"));
                 }
@@ -632,6 +633,20 @@ public class DoctorCommand implements Callable<Integer> {
             out.add(CheckResult.warn("Project models", "could not parse manifest: " + e.getMessage(), null));
         }
         return out;
+    }
+
+    /**
+     * Only a model in the managed catalog can be downloaded; a locally staged or converted one
+     * has to be staged again, or its entry dropped when the project no longer uses it.
+     */
+    static String missingArtifactFix(String projectModelId, String... catalogIds) {
+        for (String id : catalogIds) {
+            if (ManagedModelArtifactCatalog.find(id).isPresent()) {
+                return "Download with: kompile-model download --model-id " + id;
+            }
+        }
+        return "Not in the download catalog: stage it again, or if the project no longer uses it: "
+                + "kompile project model model-remove " + projectModelId;
     }
 
     /** Artifact suffixes produced/consumed by model-staging and the model manager. */

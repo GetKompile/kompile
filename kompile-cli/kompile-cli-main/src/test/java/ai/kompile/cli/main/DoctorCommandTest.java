@@ -441,6 +441,11 @@ class DoctorCommandTest {
         assertEquals(DoctorCommand.Status.WARN, missing.status(),
                 "a model with no artifact anywhere must warn (guards against false positives from the real ~/.kompile)");
         assertTrue(missing.detail().contains("no local artifact"));
+        // Nothing can download a model that is not in the managed catalog.
+        assertTrue(missing.fix().contains("Not in the download catalog"), missing.fix());
+        assertTrue(missing.fix().endsWith("kompile project model model-remove " + unique), missing.fix());
+        assertEquals("Download with: kompile-model download --model-id multilingual-e5-small",
+                DoctorCommand.missingArtifactFix("e5", null, "multilingual-e5-small"));
         DoctorCommand.CheckResult download = modelResult(results, "dl");
         assertEquals(DoctorCommand.Status.OK, download.status(), download.detail());
         assertTrue(download.detail().contains("download on first serve"));

@@ -21,8 +21,10 @@ import ai.kompile.cli.main.chat.harness.HarnessConfig;
 import ai.kompile.project.KompileProjectStore;
 import ai.kompile.utils.FormatUtils;
 import ai.kompile.utils.StringUtils;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 import java.io.IOException;
@@ -36,6 +38,8 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.YearMonth;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -64,7 +68,19 @@ public class CoordinationStateManager {
     private static final int DEFAULT_AGENT_TTL_SECONDS = 120;
     private static final int DEFAULT_PROCESS_TTL_SECONDS = 120;
     private static final int DEFAULT_TERMINAL_PROCESS_TTL_SECONDS = 900;
-    private static final Duration PROCESS_EXIT_RECONCILIATION_GRACE = Duration.ofSeconds(2);
+    /**
+     * How long a dead PID may stay RUNNING while its owner session is alive but has not yet
+     * published the exit. The owner copies the job's output before it records the exit, and
+     * that has trailed the job by 40-110 s under swap or filesystem pressure; promoting
+     * sooner announced finished builds as lost.
+     */
+    private static final Duration PROCESS_EXIT_RECONCILIATION_GRACE = Duration.ofSeconds(120);
+    /**
+     * How old a heartbeat may get before a session whose PID is still alive counts as ended.
+     * A stalled JVM misses heartbeats without having gone anywhere; a reused PID must not
+     * keep a dead session forever.
+     */
+    private static final Duration STALLED_AGENT_LIMIT = Duration.ofMinutes(10);
     private static final long PROCESS_LIFECYCLE_LOCK_WAIT_MS = 500L;
     private static final int DEFAULT_MESSAGE_TTL_SECONDS = 86_400;
     private static final int MAX_MESSAGE_BYTES = 65_536;
@@ -101,6 +117,33 @@ public class CoordinationStateManager {
     private final Path agentsDir;
     private final Path processesDir;
     private final Path messagesDir;
+    /**
+     * Ack journal root ({@code YYYY-MM.jsonl} per month). The mailbox deletes a message on
+     * acknowledgment, so this is the only record that it was acked and how long that took; see
+     * {@link #acknowledgeMessage(String)}.
+     */
+    private final Path messageAcksDir;
+    /** Serializes this JVM's journal appends; cross-JVM appends rely on O_APPEND atomicity. */
+    private final Object ackJournalLock = new Object();
+    /**
+     * Per-session sequence counters: {@code <session>.sent.json} (target -> last sequence this
+     * session sent it) and {@code <session>.received.json} (sender -> highest sequence this
+     * session acknowledged). A receiver uses them to tell that an earlier message never arrived.
+     */
+    private final Path messageSequenceDir;
+    private static final String SENT_SEQUENCES = ".sent.json";
+    private static final String RECEIVED_SEQUENCES = ".received.json";
+    private static final int MAX_SEQUENCE_PEERS = 512;
+    private final Object sequenceLock = new Object();
+    /** Per sending identity (this session or a subagent it hosts): target → last sequence. */
+    private final Map<String, Map<String, Long>> sentSequences = new HashMap<>();
+    /** Per receiving mailbox (this session or a subagent it hosts): sender → last sequence. */
+    private final Map<String, Map<String, Long>> receivedSequences = new HashMap<>();
+    /**
+     * In-process subagents this session hosts on the bus while they run. Each has its own
+     * agent file and mailbox; the heartbeat keeps their presence alive with this session's.
+     */
+    private final Set<String> hostedAgents = ConcurrentHashMap.newKeySet();
     private final Path corruptDir;
     private final Path lockFile;
     private final String sessionId;
@@ -108,6 +151,12 @@ public class CoordinationStateManager {
     private final SystemActivityCoordinator systemActivityCoordinator;
     private final ActivityWaitRegistry activityWaits = new ActivityWaitRegistry();
     private final EditLockMonitorRegistry editLockMonitors;
+    private final HostWakeOutbox wakeOutbox = new HostWakeOutbox(this);
+    /** Retries, sender wakes and owed replies for agent mail; see {@link MessageDeliveryTracker}. */
+    private final MessageDeliveryTracker deliveryTracker;
+    /** How often this session follows up the mail it sent. */
+    private static final int DELIVERY_SWEEP_SECONDS = 10;
+    private final CoordinationLockManager namedLocks;
     private final ScheduledExecutorService heartbeatExecutor;
     private final Object agentEntryLock = new Object();
     private final Set<String> ownedLockIds = ConcurrentHashMap.newKeySet();
@@ -116,6 +165,8 @@ public class CoordinationStateManager {
     private final Thread shutdownHook;
     /** Parent session of the registered agent, stamped on every process it publishes. */
     private volatile String registeredParentSessionId;
+    private volatile String registeredToolSessionId;
+    private volatile boolean wakeBridgeAdvertised;
     /** Lease of an agent-owned edit lock (from {@link HarnessConfig#getEditLockLeaseSeconds()}). */
     private final Duration agentLease;
     /**
@@ -201,6 +252,8 @@ public class CoordinationStateManager {
         this.agentsDir = coordinationDir.resolve("agents");
         this.processesDir = coordinationDir.resolve("processes");
         this.messagesDir = coordinationDir.resolve("messages");
+        this.messageAcksDir = coordinationDir.resolve("message-acks");
+        this.messageSequenceDir = coordinationDir.resolve("message-seq");
         this.corruptDir = coordinationDir.resolve("corrupt");
         this.lockFile = coordinationDir.resolve(".coordinator.lock");
         this.sessionId = requireSafeComponent(sessionId, "sessionId");
@@ -215,6 +268,9 @@ public class CoordinationStateManager {
         // Lock monitors read the ACTIVE lock ledger (path -> lockId); an unreadable read
         // returns null so a monitor fails closed instead of reporting a phantom release.
         this.editLockMonitors = new EditLockMonitorRegistry(this::readActiveLockLedger);
+        this.namedLocks = new CoordinationLockManager(
+                coordinationDir.resolve("locks"), this.mapper, this::sendLockNotice);
+        this.deliveryTracker = new MessageDeliveryTracker(this, this.mapper, coordinationDir);
 
         // Ensure directories exist
         try {
@@ -243,6 +299,12 @@ public class CoordinationStateManager {
                 this::heartbeat,
                 HEARTBEAT_INTERVAL_SECONDS,
                 HEARTBEAT_INTERVAL_SECONDS,
+                TimeUnit.SECONDS
+        );
+        this.heartbeatExecutor.scheduleWithFixedDelay(
+                this::sweepDeliveries,
+                DELIVERY_SWEEP_SECONDS,
+                DELIVERY_SWEEP_SECONDS,
                 TimeUnit.SECONDS
         );
         // SIGTERM/System.exit do not unwind the REPL's finally blocks.
@@ -1256,8 +1318,19 @@ public class CoordinationStateManager {
     }
 
     private boolean agentHasEnded(AgentEntry agent) {
-        return agent.isStale() || (!sessionId.equals(agent.getSessionId())
-                && agent.getPid() > 0 && !isProcessAlive(agent.getPid()));
+        boolean other = !sessionId.equals(agent.getSessionId());
+        if (other && agent.getPid() > 0 && !isProcessAlive(agent.getPid())) return true;
+        if (!agent.isStale()) return false;
+        // A missed heartbeat is not an exit: under swap or filesystem pressure a JVM stalls for
+        // minutes while it and its builds keep running. A live PID keeps the session, and its
+        // locks and processes, until the stall has outlasted anything a healthy JVM recovers from.
+        return !(other && agent.getPid() > 0 && !heartbeatOlderThan(agent, STALLED_AGENT_LIMIT));
+    }
+
+    private static boolean heartbeatOlderThan(AgentEntry agent, Duration limit) {
+        Instant heartbeat = agent.getLastHeartbeat() != null
+                ? agent.getLastHeartbeat() : agent.getStartedAt();
+        return heartbeat == null || Instant.now().isAfter(heartbeat.plus(limit));
     }
 
     /**
@@ -1349,6 +1422,8 @@ public class CoordinationStateManager {
                         pid, Instant.now(), DEFAULT_AGENT_TTL_SECONDS
                 );
                 entry.setToolSessionId(resolvedToolSessionId);
+                registeredToolSessionId = resolvedToolSessionId;
+                entry.setWakeBridge(wakeBridgeAdvertised);
                 entry.setRoleName(roleName == null || roleName.isBlank() ? null : roleName.trim());
                 writeJsonAtomically(agentsDir.resolve(sessionId + ".agent.json"), entry);
             }
@@ -1358,23 +1433,37 @@ public class CoordinationStateManager {
     }
 
     /**
-     * Register a child agent session (used by StdioTaskTool when spawning subagents).
+     * Put an in-process subagent this session runs on the bus for the length of its run: its
+     * own agent entry (parent = this session, same PID) and so its own mailbox, which peers can
+     * address and the subagent drains through edit_coordinator. This session's heartbeat keeps
+     * the entry alive until {@link #deregisterHostedAgent} or shutdown.
      */
-    public void registerChildAgent(String childSessionId, String task, String agentName,
-                                   int depth, long pid) {
-        String safeChildSessionId = requireSafeComponent(childSessionId, "childSessionId");
+    public void registerHostedAgent(String childSessionId, String task, String agentName, int depth) {
         try {
-            AgentEntry entry = new AgentEntry(
-                    safeChildSessionId, agentName != null ? agentName : "unknown",
-                    "subagent", sessionId, depth, task,
-                    projectRoot.toString(),
-                    pid, Instant.now(), DEFAULT_AGENT_TTL_SECONDS
-            );
-            entry.setToolSessionId(safeChildSessionId);
-            writeJsonAtomically(agentsDir.resolve(safeChildSessionId + ".agent.json"), entry);
+            // Never throws: a subagent that cannot join the bus still runs, as before.
+            String safeChildSessionId = requireSafeComponent(childSessionId, "childSessionId");
+            synchronized (agentEntryLock) {
+                if (shutdown) return;
+                AgentEntry entry = new AgentEntry(
+                        safeChildSessionId, agentName != null ? agentName : "unknown",
+                        "subagent", sessionId, depth, task,
+                        projectRoot.toString(),
+                        ProcessHandle.current().pid(), Instant.now(), DEFAULT_AGENT_TTL_SECONDS
+                );
+                entry.setToolSessionId(safeChildSessionId);
+                writeJsonAtomically(agentsDir.resolve(safeChildSessionId + ".agent.json"), entry);
+                hostedAgents.add(safeChildSessionId);
+            }
         } catch (Exception e) {
-            notifyWarning("[Coordination] Warning: Could not register child agent: " + e.getMessage());
+            notifyWarning("[Coordination] Warning: Could not register subagent " + childSessionId
+                    + ": " + e.getMessage());
         }
+    }
+
+    /** Take a hosted subagent off the bus when its run ends; its mailbox stays for a resume. */
+    public void deregisterHostedAgent(String childSessionId) {
+        if (childSessionId == null || !hostedAgents.remove(childSessionId)) return;
+        deregisterAgent(childSessionId);
     }
 
     /**
@@ -1463,6 +1552,42 @@ public class CoordinationStateManager {
      */
     public CoordinationMessage sendMessage(String targetSessionId, String kind,
                                            String message, String replyTo) throws IOException {
+        return sendMessageAs(sessionId, targetSessionId, kind, message, replyTo);
+    }
+
+    /**
+     * {@link #sendMessage} under another sending identity this session speaks for: an
+     * in-process subagent it hosts, so replies reach that subagent's mailbox, not the host's.
+     */
+    public CoordinationMessage sendMessageAs(String senderSessionId, String targetSessionId, String kind,
+                                             String message, String replyTo) throws IOException {
+        return deliver(senderSessionId, targetSessionId, kind, message, replyTo, null);
+    }
+
+    /**
+     * Agent mail with delivery follow-up: {@code requestedTarget} is resolved to the mailbox it
+     * is read from, and the message is retried while unacknowledged and its sender woken when
+     * it never arrives — or, with {@code expectReply}, when no reply comes (see
+     * {@link MessageDeliveryTracker}). The returned message names the mailbox it went to.
+     *
+     * @throws IllegalArgumentException when the target names several active sessions, or the
+     *                                  message is blank or too large
+     */
+    public CoordinationMessage sendTrackedMessageAs(String senderSessionId, String requestedTarget,
+                                                    String kind, String message, String replyTo,
+                                                    boolean expectReply) throws IOException {
+        String mailbox = resolveMailTarget(resolveAgentSessionId(requestedTarget));
+        CoordinationMessage delivered = deliver(senderSessionId, mailbox, kind, message, replyTo,
+                expectReply ? Boolean.TRUE : null);
+        deliveryTracker.track(delivered, requestedTarget, Instant.now());
+        return delivered;
+    }
+
+    private CoordinationMessage deliver(String senderSessionId, String targetSessionId, String kind,
+                                        String message, String replyTo, Boolean expectReply)
+            throws IOException {
+        String sender = senderSessionId == null || senderSessionId.isBlank()
+                ? sessionId : requireSafeComponent(senderSessionId.trim(), "senderSessionId");
         String target = requireSafeComponent(targetSessionId, "targetSessionId");
         String normalizedKind = kind == null || kind.isBlank() ? "message" : kind.trim();
         requireSafeComponent(normalizedKind, "kind");
@@ -1478,23 +1603,113 @@ public class CoordinationStateManager {
 
         Instant now = Instant.now();
         CoordinationMessage delivered = new CoordinationMessage(
-                UUID.randomUUID().toString(), sessionId, target, normalizedKind,
+                UUID.randomUUID().toString(), sender, target, normalizedKind,
                 message, normalizedReplyTo, now,
                 now.plusSeconds(DEFAULT_MESSAGE_TTL_SECONDS));
+        delivered.setExpectReply(expectReply);
         Path inbox = messagesDir.resolve(target);
         Files.createDirectories(inbox);
         if (Files.isSymbolicLink(inbox) || !Files.isDirectory(inbox, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("mailbox path is not a real directory: " + inbox);
         }
         hardenPermissions(inbox, OWNER_DIRECTORY_PERMISSIONS);
-        writeJsonAtomically(inbox.resolve(delivered.getMessageId() + ".message.json"), delivered);
+        synchronized (sequenceLock) {
+            Map<String, Long> sent = sentSequences.computeIfAbsent(sender,
+                    owner -> loadSequences(owner, SENT_SEQUENCES));
+            long next = sent.getOrDefault(target, 0L) + 1;
+            delivered.setSequence(next);
+            // The number is spent only once the message is in the mailbox: a failed send must
+            // not look to the recipient like a message that went missing.
+            writeJsonAtomically(inbox.resolve(delivered.getMessageId() + ".message.json"), delivered);
+            rememberSequence(sent, target, next);
+            saveSequences(sender, SENT_SEQUENCES, sent);
+        }
+        // A reply settles what its recipient was waiting for and what its sender owed.
+        if (normalizedReplyTo != null) deliveryTracker.replied(normalizedReplyTo);
         return delivered;
+    }
+
+    private Map<String, Long> loadSequences(String owner, String suffix) {
+        Map<String, Long> loaded = new LinkedHashMap<>();
+        Path file = messageSequenceDir.resolve(owner + suffix);
+        try {
+            if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                mapper.readTree(file.toFile()).fields().forEachRemaining(entry -> {
+                    if (entry.getValue().canConvertToLong()) loaded.put(entry.getKey(), entry.getValue().asLong());
+                });
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            // Counting starts again; a lower number is never reported as a gap.
+        }
+        return loaded;
+    }
+
+    private void saveSequences(String owner, String suffix, Map<String, Long> sequences) {
+        try {
+            Files.createDirectories(messageSequenceDir);
+            writeJsonAtomically(messageSequenceDir.resolve(owner + suffix), sequences);
+        } catch (IOException | RuntimeException e) {
+            // The counters continue in memory for this session.
+        }
+    }
+
+    /** Most recently used last, so the oldest peer is the one dropped at the cap. */
+    private static void rememberSequence(Map<String, Long> sequences, String peer, long sequence) {
+        sequences.remove(peer);
+        sequences.put(peer, sequence);
+        if (sequences.size() > MAX_SEQUENCE_PEERS) {
+            sequences.remove(sequences.keySet().iterator().next());
+        }
+    }
+
+    /**
+     * Note the sequence of a message this session is acknowledging. When it skips past numbers
+     * that are neither acknowledged nor still waiting in the mailbox, those messages expired or
+     * were removed unread, and the session is told how many.
+     */
+    private void noteReceived(String mailbox, CoordinationMessage message) {
+        Long sequence = message.getSequence();
+        String sender = message.getSenderSessionId();
+        if (sequence == null || sender == null || sender.isBlank()) return;
+        long missing = 0;
+        synchronized (sequenceLock) {
+            Map<String, Long> received = receivedSequences.computeIfAbsent(mailbox,
+                    owner -> loadSequences(owner, RECEIVED_SEQUENCES));
+            Long last = received.get(sender);
+            if (last != null && sequence <= last) return;
+            if (last != null && sequence > last + 1) {
+                long waiting = readMessages(mailbox, MAX_MESSAGE_RESULTS).stream()
+                        .filter(pending -> sender.equals(pending.getSenderSessionId())
+                                && pending.getSequence() != null
+                                && pending.getSequence() > last && pending.getSequence() < sequence)
+                        .count();
+                missing = sequence - last - 1 - waiting;
+            }
+            rememberSequence(received, sender, sequence);
+            saveSequences(mailbox, RECEIVED_SEQUENCES, received);
+        }
+        if (missing > 0) {
+            notifyWarning("[Coordination] Warning: " + missing + " earlier message"
+                    + (missing == 1 ? "" : "s") + " from " + sender + " never reached "
+                    + (mailbox.equals(sessionId) ? "this session" : mailbox)
+                    + " (before sequence " + sequence + "); they expired or were removed unread.");
+        }
     }
 
     /** Return pending messages for this session without acknowledging them. */
     public List<CoordinationMessage> readMessages(int maxResults) {
+        return readMessages(sessionId, maxResults);
+    }
+
+    /**
+     * Return pending messages of {@code mailbox} without acknowledging them: this session's
+     * own, or that of an in-process subagent it hosts, which has a mailbox of its own.
+     */
+    public List<CoordinationMessage> readMessages(String mailbox, int maxResults) {
+        String owner = mailbox == null || mailbox.isBlank()
+                ? sessionId : requireSafeComponent(mailbox.trim(), "mailbox");
         int limit = Math.max(1, Math.min(MAX_MESSAGE_RESULTS, maxResults));
-        Path inbox = messagesDir.resolve(sessionId);
+        Path inbox = messagesDir.resolve(owner);
         if (!Files.isDirectory(inbox)) return List.of();
 
         List<CoordinationMessage> pending = new ArrayList<>();
@@ -1503,8 +1718,8 @@ public class CoordinationStateManager {
                 try {
                     CoordinationMessage message = mapper.readValue(file.toFile(), CoordinationMessage.class);
                     if (message.isExpired()) {
-                        Files.deleteIfExists(file);
-                    } else if (sessionId.equals(message.getTargetSessionId())) {
+                        if (Files.deleteIfExists(file)) recordExpiry(message);
+                    } else if (owner.equals(message.getTargetSessionId())) {
                         pending.add(message);
                     }
                 } catch (IOException e) {
@@ -1525,25 +1740,532 @@ public class CoordinationStateManager {
 
     /** Acknowledge and remove one message from this session's mailbox. */
     public boolean acknowledgeMessage(String messageId) {
+        return acknowledgeMessage(sessionId, messageId);
+    }
+
+    /** Acknowledge and remove one message from {@code mailbox} (see {@link #readMessages(String, int)}). */
+    public boolean acknowledgeMessage(String mailbox, String messageId) {
+        String owner = mailbox == null || mailbox.isBlank()
+                ? sessionId : requireSafeComponent(mailbox.trim(), "mailbox");
         String safeMessageId = requireSafeComponent(messageId, "messageId");
+        Path file = messagesDir.resolve(owner).resolve(safeMessageId + ".message.json");
         try {
-            return Files.deleteIfExists(messagesDir.resolve(sessionId)
-                    .resolve(safeMessageId + ".message.json"));
+            if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+                return false;
+            }
+            Instant ackedAt = Instant.now();
+            CoordinationMessage acked = recordAck(owner, file, ackedAt);
+            boolean removed = Files.deleteIfExists(file);
+            if (removed && acked != null) deliveryTracker.owe(owner, acked, ackedAt);
+            return removed;
         } catch (IOException e) {
             notifyWarning("[Coordination] Warning: Could not acknowledge message: " + e.getMessage());
             return false;
         }
     }
 
-    /** Deliver the same durable message to every other active project agent. */
-    public List<CoordinationMessage> broadcastMessage(String kind, String message,
-                                                      String replyTo) {
-        List<CoordinationMessage> delivered = new ArrayList<>();
+    /** Acknowledge and remove every pending message from this session's mailbox. */
+    public int acknowledgeAllMessages() {
+        return acknowledgeAllMessages(sessionId);
+    }
+
+    /** Acknowledge and remove every pending message from {@code mailbox}. */
+    public int acknowledgeAllMessages(String mailbox) {
+        int acknowledged = 0;
+        List<CoordinationMessage> pending = readMessages(mailbox, MAX_MESSAGE_RESULTS);
+        while (!pending.isEmpty()) {
+            int before = acknowledged;
+            for (CoordinationMessage message : pending) {
+                if (acknowledgeMessage(mailbox, message.getMessageId())) acknowledged++;
+            }
+            // A file this session cannot delete would otherwise be re-read forever.
+            if (acknowledged == before) break;
+            pending = readMessages(mailbox, MAX_MESSAGE_RESULTS);
+        }
+        return acknowledged;
+    }
+
+    /** What became of a message its sender asks about. */
+    public enum ReceiptState { PENDING, ACKNOWLEDGED, EXPIRED, UNKNOWN }
+
+    /** A sender's view of one message: where it is, and when its recipient took it. */
+    public record MessageReceipt(String messageId, ReceiptState state, String targetSessionId,
+                                 Instant sentAt, Instant ackedAt, Long latencyMs) { }
+
+    /**
+     * Report what became of a message, for the session that sent it. PENDING: it is still in a
+     * mailbox. ACKNOWLEDGED: the recipient took it out of its mailbox; for a chat that is its
+     * host, which holds the message for the model, so this is not proof the model acted on it.
+     * EXPIRED: nobody took it within its 24 hours. UNKNOWN: no trace, because it was settled
+     * before last month or was never sent in this project.
+     */
+    public MessageReceipt messageStatus(String messageId) {
+        String id = resolveMessageId(requireSafeComponent(messageId, "messageId"));
+        try (DirectoryStream<Path> inboxes = Files.newDirectoryStream(messagesDir)) {
+            for (Path inbox : inboxes) {
+                Path file = inbox.resolve(id + ".message.json");
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                CoordinationMessage pending = mapper.readValue(file.toFile(), CoordinationMessage.class);
+                return new MessageReceipt(id,
+                        pending.isExpired() ? ReceiptState.EXPIRED : ReceiptState.PENDING,
+                        pending.getTargetSessionId(), pending.getSentAt(), null, null);
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            // An unreadable mailbox says nothing about this message; the journal may still know.
+        }
+        YearMonth month = YearMonth.now(ZoneId.systemDefault());
+        for (YearMonth journalMonth : List.of(month, month.minusMonths(1))) {
+            Path journal = messageAcksDir.resolve(journalMonth + ".jsonl");
+            if (!Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) continue;
+            try {
+                for (String line : Files.readAllLines(journal, StandardCharsets.UTF_8)) {
+                    if (!line.contains(id)) continue;
+                    JsonNode ack = mapper.readTree(line);
+                    if (!id.equals(ack.path("messageId").asText())) continue;
+                    if (ack.path("expired").asBoolean(false)) {
+                        return new MessageReceipt(id, ReceiptState.EXPIRED,
+                                ack.path("targetSessionId").asText(null),
+                                journalInstant(ack.path("sentAt")), null, null);
+                    }
+                    return new MessageReceipt(id, ReceiptState.ACKNOWLEDGED,
+                            ack.path("targetSessionId").asText(null),
+                            journalInstant(ack.path("sentAt")), journalInstant(ack.path("ackedAt")),
+                            ack.has("latencyMs") ? ack.path("latencyMs").asLong() : null);
+                }
+            } catch (IOException | RuntimeException unreadable) {
+                notifyWarning("[Coordination] Warning: Could not read the ack journal " + journal
+                        + ": " + unreadable.getMessage());
+            }
+        }
+        return new MessageReceipt(id, ReceiptState.UNKNOWN, null, null, null, null);
+    }
+
+    /**
+     * The full id a shortened message id names. Listings and replies print the first 8
+     * characters; a receipt asked for by that prefix must find the message rather than say it
+     * was never sent. A full UUID, or a prefix nothing matches, is returned as given.
+     *
+     * @throws IllegalArgumentException when the prefix names several messages
+     */
+    private String resolveMessageId(String id) {
+        if (id.length() >= 36) return id;
+        Set<String> matches = new TreeSet<>();
+        try (DirectoryStream<Path> inboxes = Files.newDirectoryStream(messagesDir)) {
+            for (Path inbox : inboxes) {
+                if (!Files.isDirectory(inbox, LinkOption.NOFOLLOW_LINKS)) continue;
+                try (DirectoryStream<Path> files = Files.newDirectoryStream(inbox, id + "*.message.json")) {
+                    for (Path file : files) {
+                        String name = file.getFileName().toString();
+                        matches.add(name.substring(0, name.length() - ".message.json".length()));
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            // The journal below may still know it.
+        }
+        YearMonth month = YearMonth.now(ZoneId.systemDefault());
+        for (YearMonth journalMonth : List.of(month, month.minusMonths(1))) {
+            Path journal = messageAcksDir.resolve(journalMonth + ".jsonl");
+            if (!Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) continue;
+            try {
+                for (String line : Files.readAllLines(journal, StandardCharsets.UTF_8)) {
+                    if (!line.contains(id)) continue;
+                    String full = mapper.readTree(line).path("messageId").asText("");
+                    if (full.startsWith(id)) matches.add(full);
+                }
+            } catch (IOException | RuntimeException unreadable) {
+                // messageStatus reports an unreadable journal itself.
+            }
+        }
+        if (matches.size() > 1) {
+            throw new IllegalArgumentException("message id '" + id + "' matches several messages: "
+                    + String.join(", ", matches) + "; give the full id");
+        }
+        return matches.isEmpty() ? id : matches.iterator().next();
+    }
+
+    private static Instant journalInstant(JsonNode value) {
+        try {
+            return value.isTextual() ? Instant.parse(value.asText()) : null;
+        } catch (RuntimeException malformed) {
+            return null;
+        }
+    }
+
+    /**
+     * Append one journal line for an acknowledged message before its file is deleted: message id,
+     * sender, target, kind, sent time, ack time and the send→ack latency. A journal failure never
+     * blocks the ack itself — the message still leaves the mailbox — but it is disclosed.
+     *
+     * @return the acknowledged message, or null when it could not be read
+     */
+    private CoordinationMessage recordAck(String mailbox, Path messageFile, Instant ackedAt) {
+        CoordinationMessage message = null;
+        try {
+            message = mapper.readValue(messageFile.toFile(), CoordinationMessage.class);
+            ObjectNode line = mapper.createObjectNode();
+            line.put("messageId", message.getMessageId());
+            line.put("senderSessionId", message.getSenderSessionId());
+            line.put("targetSessionId", mailbox);
+            line.put("kind", message.getKind());
+            if (message.getSentAt() != null) {
+                line.put("sentAt", message.getSentAt().toString());
+                line.put("latencyMs", Math.max(0, Duration.between(message.getSentAt(), ackedAt).toMillis()));
+            }
+            line.put("ackedAt", ackedAt.toString());
+            if (message.getSequence() != null) line.put("sequence", message.getSequence());
+            appendAckJournal(line, ackedAt);
+            noteReceived(mailbox, message);
+        } catch (IOException | RuntimeException e) {
+            notifyWarning("[Coordination] Warning: Could not record message ack: " + e.getMessage());
+        }
+        return message;
+    }
+
+    /** Journal a message nobody took before it expired, so its sender's receipt says so. */
+    private void recordExpiry(CoordinationMessage message) {
+        try {
+            Instant now = Instant.now();
+            ObjectNode line = mapper.createObjectNode();
+            line.put("messageId", message.getMessageId());
+            line.put("senderSessionId", message.getSenderSessionId());
+            line.put("targetSessionId", message.getTargetSessionId());
+            line.put("kind", message.getKind());
+            if (message.getSentAt() != null) line.put("sentAt", message.getSentAt().toString());
+            if (message.getSequence() != null) line.put("sequence", message.getSequence());
+            line.put("expired", true);
+            line.put("expiredAt", now.toString());
+            appendAckJournal(line, now);
+        } catch (IOException | RuntimeException e) {
+            notifyWarning("[Coordination] Warning: Could not record message expiry: " + e.getMessage());
+        }
+        notifySenderOfExpiry(message);
+    }
+
+    /**
+     * Tell a message's sender, by mail in their own mailbox, that nobody took the message
+     * before it expired. The notice is informational — it appears when the sender reads mail
+     * but never stops their next tool call — and is never sent for a notice itself, so expiry
+     * cannot cascade. A sender whose session is gone still finds the notice when it resumes.
+     * A failed notice is disclosed but never blocks the purge or the journal.
+     */
+    private void notifySenderOfExpiry(CoordinationMessage message) {
+        String sender = message.getSenderSessionId();
+        if (sender == null || sender.isBlank()
+                || CoordinationMessage.EXPIRY_NOTICE_KIND.equals(message.getKind())
+                || sender.equals(sessionId)) {
+            return;
+        }
+        String target = message.getTargetSessionId() == null || message.getTargetSessionId().isBlank()
+                ? "its recipient" : message.getTargetSessionId();
+        String text = "Your message " + message.getMessageId()
+                + " (kind=" + message.getKind()
+                + (message.getSentAt() == null ? "" : ", sent " + message.getSentAt())
+                + ") to " + target + " expired unread and was removed from their mailbox.";
+        try {
+            sendMessage(resolveMailTarget(sender), CoordinationMessage.EXPIRY_NOTICE_KIND, text, null);
+        } catch (IOException | IllegalArgumentException e) {
+            notifyWarning("[Coordination] Warning: Could not notify " + sender + " that message "
+                    + message.getMessageId() + " expired: " + e.getMessage());
+        }
+    }
+
+    private void appendAckJournal(ObjectNode line, Instant at) throws IOException {
+        synchronized (ackJournalLock) {
+            Files.createDirectories(messageAcksDir);
+            hardenPermissions(messageAcksDir, OWNER_DIRECTORY_PERMISSIONS);
+            Path journal = messageAcksDir.resolve(
+                    YearMonth.from(at.atZone(ZoneId.systemDefault())) + ".jsonl");
+            Files.writeString(journal, mapper.writeValueAsString(line) + "\n",
+                    StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        }
+    }
+
+    // ── Wake bridge and mail routing ──────────────────────────────────────
+
+    /**
+     * Record that this session drains its mailbox into its model's turn (the interactive
+     * chat's queue bridge). Tool hosts launched for this session then send wakes and mail
+     * here instead of to a mailbox nothing reads while the model is idle.
+     */
+    public void advertiseWakeBridge(boolean available) {
+        wakeBridgeAdvertised = available;
+        Path agentFile = agentsDir.resolve(sessionId + ".agent.json");
+        try {
+            synchronized (agentEntryLock) {
+                if (shutdown || !Files.isRegularFile(agentFile, LinkOption.NOFOLLOW_LINKS)) return;
+                AgentEntry entry = mapper.readValue(agentFile.toFile(), AgentEntry.class);
+                if (entry.isWakeBridge() == available) return;
+                entry.setWakeBridge(available);
+                writeJsonAtomically(agentFile, entry);
+            }
+        } catch (IOException e) {
+            notifyWarning("[Coordination] Warning: Could not advertise the wake bridge: " + e.getMessage());
+        }
+    }
+
+    /**
+     * The session whose mailbox bridge can hand a message to the model this tool host serves:
+     * the registered parent, when it is alive and advertises a bridge. Null for a host with
+     * no parent chat (an external MCP client, a subagent's tool host).
+     */
+    public String wakeBridgeSessionId() {
+        String parent = registeredParentSessionId;
+        AgentEntry chat = readAgentEntry(parent);
+        return chat != null && chat.isWakeBridge() && !agentHasEnded(chat) ? parent : null;
+    }
+
+    /**
+     * Whether this session is the tool host of a chat, so a wake it raises belongs in that
+     * chat's turn even when the chat's bridge is not up right now.
+     */
+    public boolean servesChat() {
+        String parent = registeredParentSessionId;
+        return parent != null && parent.equals(registeredToolSessionId);
+    }
+
+    /** The chat this session is the tool host of, or null when it serves none. */
+    public String servedChatSessionId() {
+        return servesChat() ? registeredParentSessionId : null;
+    }
+
+    /** The wakes this host owes its chat, and the waits that would end with this host. */
+    public HostWakeOutbox wakeOutbox() {
+        return wakeOutbox;
+    }
+
+    /**
+     * Hand a host-raised wake to the parent chat, which injects it into the model's turn.
+     *
+     * @return false when no chat bridge can take it; the caller keeps the wake pending
+     */
+    public boolean sendWake(String kind, String message) {
+        String target = wakeBridgeSessionId();
+        if (target == null) return false;
+        try {
+            sendMessage(target, CoordinationMessage.WAKE_KIND_PREFIX + kind, message, null);
+            return true;
+        } catch (IOException | IllegalArgumentException e) {
+            notifyWarning("[Coordination] Warning: Could not deliver wake to " + target
+                    + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Resolve a session id as an agent typed it, possibly the truncated form listings print,
+     * to the one active session it names. An id that matches nothing active is returned
+     * unchanged: a closed session still collects its mail when it resumes.
+     *
+     * @throws IllegalArgumentException when the id is blank or names several active sessions
+     */
+    public String resolveAgentSessionId(String requested) {
+        String wanted = requested == null ? "" : requested.trim();
+        while (wanted.endsWith(".") || wanted.endsWith("…")) {
+            wanted = wanted.substring(0, wanted.length() - 1);
+        }
+        if (wanted.isEmpty()) throw new IllegalArgumentException("target session id is blank");
+        List<String> matches = new ArrayList<>();
+        for (AgentEntry agent : queryAgents()) {
+            String id = agent.getSessionId();
+            if (id == null) continue;
+            if (id.equals(wanted)) return id;
+            if (id.startsWith(wanted)) matches.add(id);
+        }
+        if (matches.size() > 1) {
+            throw new IllegalArgumentException("target session id '" + wanted
+                    + "' matches several active sessions: " + String.join(", ", matches));
+        }
+        return matches.isEmpty() ? wanted : matches.get(0);
+    }
+
+    /**
+     * The mailbox mail for {@code target} belongs in. A tool host that serves a bridged chat
+     * cannot interrupt its own model, so its mail goes to that chat.
+     */
+    public String resolveMailTarget(String target) {
+        AgentEntry agent = readAgentEntry(target);
+        String chat = agent == null ? null : bridgedChatOf(agent);
+        return chat != null ? chat : target;
+    }
+
+    /** The bridged chat {@code agent} is the tool host of, or null. */
+    private String bridgedChatOf(AgentEntry agent) {
+        String parent = agent.getParentSessionId();
+        if (parent == null || parent.isBlank() || !parent.equals(agent.getToolSessionId())) return null;
+        AgentEntry chat = readAgentEntry(parent);
+        return chat != null && chat.isWakeBridge() && !agentHasEnded(chat) ? parent : null;
+    }
+
+    /** Whether {@code sessionId} is a live chat whose mailbox bridge hands mail to its model. */
+    public boolean isBridgedChat(String sessionId) {
+        AgentEntry chat = readAgentEntry(sessionId);
+        return chat != null && chat.isWakeBridge() && !agentHasEnded(chat);
+    }
+
+    /**
+     * The id this session's own mail is signed with, so replies come back where they are read.
+     * A tool host of a bridged chat signs as that chat: its own {@code mcp-stdio-*} id changes
+     * with every launch, and a reply sent there was never read once the host had exited.
+     */
+    public String mailIdentity() {
+        String chat = servedChatSessionId();
+        return chat != null && isBridgedChat(chat) ? chat : sessionId;
+    }
+
+    /**
+     * Replies {@code mailbox} owes: messages it acknowledged that expect an answer it has not
+     * sent. Null or blank means this session — together with the chat it is the tool host of,
+     * whose mail the chat's bridge acknowledges but whose model makes its calls here.
+     */
+    public List<OwedReply> owedReplies(String mailbox) {
+        Set<String> owners = new HashSet<>();
+        if (mailbox == null || mailbox.isBlank() || mailbox.trim().equals(sessionId)) {
+            owners.add(sessionId);
+            String chat = servedChatSessionId();
+            if (chat != null) owners.add(chat);
+        } else {
+            owners.add(mailbox.trim());
+        }
+        return deliveryTracker.owedReplies(owners, Instant.now());
+    }
+
+    /**
+     * Replies {@code mailbox} owes in the project around {@code workDir}, read without a manager
+     * (no heartbeat, no registration): for the provider's pre-tool hook, a fresh JVM per call.
+     * Fails open — an unreadable record or directory reports nothing owed.
+     */
+    public static List<OwedReply> owedRepliesIn(Path workDir, String mailbox) {
+        if (workDir == null || mailbox == null || mailbox.isBlank()) return List.of();
+        try {
+            Path normalized = workDir.toAbsolutePath().normalize();
+            Path root = new KompileProjectStore().findProjectRoot(normalized).orElse(normalized);
+            ObjectMapper reader = JsonUtils.standardMapper().copy();
+            reader.registerModule(new JavaTimeModule());
+            return MessageDeliveryTracker.readOwedReplies(
+                    MessageDeliveryTracker.owedDirectory(root.resolve(".kompile").resolve("coordination")),
+                    reader, Set.of(mailbox.trim()), Instant.now(), false);
+        } catch (IOException | RuntimeException unreadable) {
+            return List.of();
+        }
+    }
+
+    /** Follow up the mail this session and the subagents it hosts have sent. */
+    private void sweepDeliveries() {
+        if (shutdown) return;
+        try {
+            sweepDeliveries(Instant.now());
+        } catch (RuntimeException e) {
+            notifyWarning("[Coordination] Warning: Could not follow up sent messages: " + e.getMessage());
+        }
+    }
+
+    /** {@link #sweepDeliveries()} as of {@code now}; tests drive the clock through it. */
+    void sweepDeliveries(Instant now) {
+        Set<String> senders = new HashSet<>(hostedAgents);
+        senders.add(sessionId);
+        deliveryTracker.sweep(senders, now);
+    }
+
+    /**
+     * Move a pending message to the mailbox its recipient is read from now. The copy lands
+     * before the original goes, so the message is never missing from both.
+     *
+     * @return false when the message is no longer in {@code fromMailbox} or could not be moved
+     */
+    boolean moveMessage(String messageId, String fromMailbox, String toMailbox) {
+        try {
+            String id = requireSafeComponent(messageId, "messageId");
+            Path source = messagesDir.resolve(requireSafeComponent(fromMailbox, "mailbox"))
+                    .resolve(id + ".message.json");
+            if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) return false;
+            CoordinationMessage message = mapper.readValue(source.toFile(), CoordinationMessage.class);
+            String target = requireSafeComponent(toMailbox, "mailbox");
+            message.setTargetSessionId(target);
+            Path inbox = messagesDir.resolve(target);
+            ensurePrivateDirectory(inbox);
+            writeJsonAtomically(inbox.resolve(id + ".message.json"), message);
+            Files.deleteIfExists(source);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            notifyWarning("[Coordination] Warning: Could not redeliver message " + messageId
+                    + " to " + toMailbox + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** Create {@code directory} (a real one, never a link) readable by this user only. */
+    void ensurePrivateDirectory(Path directory) throws IOException {
+        Files.createDirectories(directory);
+        if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("not a real directory: " + directory);
+        }
+        hardenPermissions(directory, OWNER_DIRECTORY_PERMISSIONS);
+    }
+
+    /** Report a coordination problem where this session shows its diagnostics. */
+    void warn(String message) {
+        notifyWarning(message);
+    }
+
+    private AgentEntry readAgentEntry(String agentSessionId) {
+        if (agentSessionId == null || agentSessionId.isBlank()) return null;
+        try {
+            Path agentFile = agentsDir.resolve(
+                    requireSafeComponent(agentSessionId, "sessionId") + ".agent.json");
+            if (!Files.isRegularFile(agentFile, LinkOption.NOFOLLOW_LINKS)) return null;
+            return mapper.readValue(agentFile.toFile(), AgentEntry.class);
+        } catch (IOException | RuntimeException unreadable) {
+            return null;
+        }
+    }
+
+    /**
+     * One mailbox per recipient. A chat and the tool host it launched are the same agent:
+     * mail for both goes to the chat when its bridge can deliver it, and a session never
+     * broadcasts to its own chat or its own tool host.
+     */
+    private Set<String> broadcastTargets() {
+        String ownChat = registeredParentSessionId != null
+                && registeredParentSessionId.equals(registeredToolSessionId)
+                ? registeredParentSessionId : null;
+        Set<String> targets = new LinkedHashSet<>();
         for (AgentEntry agent : queryAgents()) {
             String target = agent.getSessionId();
             if (target == null || target.equals(sessionId)) continue;
+            if (sessionId.equals(agent.getParentSessionId())
+                    && sessionId.equals(agent.getToolSessionId())) continue;
+            String chat = bridgedChatOf(agent);
+            targets.add(chat != null ? chat : target);
+        }
+        targets.remove(sessionId);
+        if (ownChat != null) targets.remove(ownChat);
+        return targets;
+    }
+
+    /** Deliver the same durable message to every other active project agent. */
+    public List<CoordinationMessage> broadcastMessage(String kind, String message,
+                                                      String replyTo) {
+        return broadcastMessageAs(sessionId, kind, message, replyTo);
+    }
+
+    /**
+     * {@link #broadcastMessage} sent by an in-process subagent this session hosts: it reaches
+     * every other active agent, this session (its host) included, and never the subagent itself.
+     */
+    public List<CoordinationMessage> broadcastMessageAs(String senderSessionId, String kind,
+                                                        String message, String replyTo) {
+        String sender = senderSessionId == null || senderSessionId.isBlank()
+                ? sessionId : senderSessionId.trim();
+        Set<String> targets = broadcastTargets();
+        if (!sender.equals(sessionId)) {
+            targets.add(resolveMailTarget(sessionId));
+            targets.remove(sender);
+        }
+        List<CoordinationMessage> delivered = new ArrayList<>();
+        for (String target : targets) {
             try {
-                delivered.add(sendMessage(target, kind, message, replyTo));
+                delivered.add(sendMessageAs(sender, target, kind, message, replyTo));
             } catch (IOException | IllegalArgumentException e) {
                 notifyWarning("[Coordination] Warning: Could not broadcast to " + target
                         + ": " + e.getMessage());
@@ -1563,6 +2285,30 @@ public class CoordinationStateManager {
         return editLockMonitors;
     }
 
+    // ── Named Locks ───────────────────────────────────────────────────────
+
+    /** Named locks held across tool calls and handed over in arrival order. */
+    public CoordinationLockManager namedLocks() {
+        return namedLocks;
+    }
+
+    /**
+     * The identity this session holds named locks under: the chat it is the tool host of, so
+     * a lock outlives a host restart and its notifications reach the model, else itself.
+     */
+    public String lockOwnerSession() {
+        String chat = servedChatSessionId();
+        return chat != null ? chat : sessionId;
+    }
+
+    /** Lock notifications are wake mail: durable, acknowledged, and injected into the turn. */
+    private void sendLockNotice(String owner, String text) throws IOException {
+        // A script or command holding a lock has nobody reading mail.
+        if (owner.startsWith(CoordinationLockManager.PROCESS_OWNER_PREFIX)) return;
+        sendMessage(resolveMailTarget(owner),
+                CoordinationMessage.WAKE_KIND_PREFIX + CoordinationLockManager.WAKE_KIND, text, null);
+    }
+
     public SystemActivityCoordinator.ReservationResult reserveHighMemoryActivity(
             String agentName, String kind, String toolName, String description) {
         return systemActivityCoordinator.reserve(
@@ -1571,6 +2317,24 @@ public class CoordinationStateManager {
 
     public List<CoordinationActivity> queryHighMemoryActivities() {
         return systemActivityCoordinator.queryActive();
+    }
+
+    /**
+     * Take or keep this session's place in line for the high-memory lane and report whether the
+     * lane is free and the place is first. An unreadable lane reads as "not yet".
+     */
+    public boolean awaitHighMemoryTurn(String kind, String description) {
+        return systemActivityCoordinator.awaitTurn(kind, description);
+    }
+
+    /** Give up the place in line once this session's work has been admitted. */
+    public void leaveHighMemoryQueue() {
+        systemActivityCoordinator.leaveQueue();
+    }
+
+    /** Sessions waiting for the high-memory lane, first in line first. */
+    public List<SystemActivityCoordinator.Waiter> queryHighMemoryWaiters() {
+        return systemActivityCoordinator.queryWaiters();
     }
 
     public boolean attachHighMemoryActivity(String activityId, String processId,
@@ -1840,6 +2604,25 @@ public class CoordinationStateManager {
         return count;
     }
 
+    /**
+     * Remove an empty inbox whose session is gone once it has sat untouched for a full message
+     * lifetime. Mail to a mistyped or long-closed session otherwise leaves its directory forever.
+     */
+    private void pruneAbandonedInbox(Path inbox) {
+        try {
+            String owner = inbox.getFileName().toString();
+            if (owner.equals(sessionId) || Files.exists(agentsDir.resolve(owner + ".agent.json"))) return;
+            Instant modified = Files.getLastModifiedTime(inbox, LinkOption.NOFOLLOW_LINKS).toInstant();
+            if (modified.plusSeconds(DEFAULT_MESSAGE_TTL_SECONDS).isAfter(Instant.now())) return;
+            try (DirectoryStream<Path> remaining = Files.newDirectoryStream(inbox)) {
+                if (remaining.iterator().hasNext()) return;
+            }
+            Files.deleteIfExists(inbox);
+        } catch (IOException | RuntimeException kept) {
+            // A delivery that raced the check keeps the directory; the next pass looks again.
+        }
+    }
+
     private int evictExpiredMessages() {
         if (!Files.isDirectory(messagesDir)) return 0;
         int evicted = 0;
@@ -1850,13 +2633,17 @@ public class CoordinationStateManager {
                     for (Path file : files) {
                         try {
                             CoordinationMessage message = mapper.readValue(file.toFile(), CoordinationMessage.class);
-                            if (message.isExpired() && Files.deleteIfExists(file)) evicted++;
+                            if (message.isExpired() && Files.deleteIfExists(file)) {
+                                evicted++;
+                                recordExpiry(message);
+                            }
                         } catch (IOException e) {
                             notifyWarning("[Coordination] Warning: Could not inspect message "
                                     + file + ": " + e.getMessage());
                         }
                     }
                 }
+                pruneAbandonedInbox(inbox);
             }
         } catch (IOException e) {
             notifyWarning("[Coordination] Warning: Could not evict expired messages: " + e.getMessage());
@@ -1875,11 +2662,15 @@ public class CoordinationStateManager {
         removeShutdownHook();
 
         heartbeatExecutor.shutdownNow();
+        // Before the registries: closing them cancels every wait, and the outbox's record of
+        // the waits still open is what tells the next host they were lost.
+        wakeOutbox.close();
         activityWaits.close();
         editLockMonitors.close();
         systemActivityCoordinator.close();
 
         // Release persisted locks as well as locally tracked ones, then remove presence.
+        for (String hosted : List.copyOf(hostedAgents)) deregisterHostedAgent(hosted);
         deregisterAgent(sessionId);
 
         // Remove this session's process entries. Locked so a concurrent
@@ -2003,9 +2794,13 @@ public class CoordinationStateManager {
     private void heartbeat() {
         if (shutdown) return;
         try {
-            // Update agent file heartbeat
-            Path agentFile = agentsDir.resolve(sessionId + ".agent.json");
-            if (Files.exists(agentFile)) {
+            // Update agent file heartbeats: this session's and those of the subagents it hosts.
+            List<String> present = new ArrayList<>();
+            present.add(sessionId);
+            present.addAll(hostedAgents);
+            for (String agentSession : present) {
+                Path agentFile = agentsDir.resolve(agentSession + ".agent.json");
+                if (!Files.exists(agentFile)) continue;
                 synchronized (agentEntryLock) {
                     if (!shutdown && Files.exists(agentFile)) {
                         try {
@@ -2074,6 +2869,11 @@ public class CoordinationStateManager {
             notifyWarning("[Coordination] Heartbeat error: " + e.getMessage());
         }
         systemActivityCoordinator.heartbeat();
+        try {
+            namedLocks.maintain(lockOwnerSession());
+        } catch (IOException | RuntimeException e) {
+            notifyWarning("[Coordination] Named-lock upkeep failed: " + e.getMessage());
+        }
     }
 
     private static boolean isRunningProcessState(String state) {
@@ -2099,7 +2899,7 @@ public class CoordinationStateManager {
     }
 
     /** Replace state without ever exposing a truncated JSON document to another process. */
-    private void writeJsonAtomically(Path target, Object value) throws IOException {
+    void writeJsonAtomically(Path target, Object value) throws IOException {
         Files.createDirectories(target.getParent());
         Path temp = Files.createTempFile(
                 target.getParent(), "." + target.getFileName() + ".", ".tmp");
@@ -2263,7 +3063,7 @@ public class CoordinationStateManager {
         if (!Files.isRegularFile(agentFile, LinkOption.NOFOLLOW_LINKS)) return false;
         try {
             AgentEntry owner = mapper.readValue(agentFile.toFile(), AgentEntry.class);
-            return !owner.isStale() && isProcessAlive(owner.getPid());
+            return isProcessAlive(owner.getPid()) && !agentHasEnded(owner);
         } catch (IOException | RuntimeException ignored) {
             return false;
         }

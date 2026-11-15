@@ -61,6 +61,18 @@ public final class EditLockMonitorRegistry implements AutoCloseable {
                     + "Continue the parent task and re-run query_edits before editing: capacity "
                     + "is not reserved and another waiter may have taken the file already.";
         }
+
+        /** What the agent is told when the host holding this monitor went away before it fired. */
+        public String lostNotification() {
+            return "[System edit lock release]\n"
+                    + "Edit-lock monitor " + monitorId + " was lost: the tool host that held it restarted.\n"
+                    + "Watched: " + (filePath == null ? "lock " + lockId : filePath)
+                    + (lockId != null && filePath != null ? " (lock " + lockId + ")" : "") + "\n"
+                    + (message == null || message.isBlank() ? ""
+                    : "Wake-up instructions: " + message + "\n")
+                    + "Nothing is watching the lock now. Re-run query_edits; if the file is still "
+                    + "held, register the monitor again.";
+        }
     }
 
     private static final class Monitor {
@@ -86,8 +98,17 @@ public final class EditLockMonitorRegistry implements AutoCloseable {
     private final Supplier<Instant> clock;
     private final Supplier<Map<String, String>> activeLocks;
     private final AtomicBoolean checking = new AtomicBoolean();
+    private volatile Runnable changeListener = () -> { };
     private boolean closed;
     private boolean started;
+
+    /**
+     * Called after a monitor is added or leaves WAITING. It runs under this registry's monitor,
+     * so it must only schedule work.
+     */
+    public void setChangeListener(Runnable listener) {
+        changeListener = listener == null ? () -> { } : listener;
+    }
 
     public EditLockMonitorRegistry(Supplier<Map<String, String>> activeLocks) {
         this(activeLocks, Instant::now);
@@ -154,6 +175,7 @@ public final class EditLockMonitorRegistry implements AutoCloseable {
             started = true;
             executor.scheduleWithFixedDelay(this::checkNow, 5, 5, TimeUnit.SECONDS);
         }
+        changeListener.run();
         return snapshot(monitor);
     }
 
@@ -172,6 +194,7 @@ public final class EditLockMonitorRegistry implements AutoCloseable {
             monitor.state = State.CANCELLED;
             monitor.reason = "Monitor cancelled; no wake-up will be delivered";
             monitor.delivered = true;
+            changeListener.run();
         }
         return snapshot(monitor);
     }
@@ -254,6 +277,7 @@ public final class EditLockMonitorRegistry implements AutoCloseable {
 
     private void fire(Monitor monitor) {
         notifyAll();
+        changeListener.run();
         Consumer<String> handler = wakeHandlers.get(monitor.session);
         if (handler != null) {
             try {

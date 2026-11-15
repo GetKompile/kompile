@@ -1,6 +1,8 @@
 package ai.kompile.cli.main.chat.enforcer;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -10,6 +12,17 @@ import static org.junit.jupiter.api.Assertions.*;
 class KeywordEnforcerEvaluatorTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    /** This suite uses `mvn test` as its compliant baseline; the build enforcer is covered separately. */
+    @BeforeEach
+    void disableBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = false;
+    }
+
+    @AfterEach
+    void restoreBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = null;
+    }
 
     @Test
     void passesWhenNoBannedKeywordsFound() {

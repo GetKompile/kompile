@@ -93,6 +93,10 @@ public class ToolResultReferenceCache {
         return outputBudget.reserve(owner, true);
     }
 
+    ToolOutputBudget.Reservation reserveBatchFetch(String owner, int requests) {
+        return outputBudget.reserve(owner, true, requests);
+    }
+
     /** Compatibility/test constructor: ephemeral only, never writes to the real Kompile home. */
     public ToolResultReferenceCache(int thresholdChars, long ttlMs) {
         this(thresholdChars, ttlMs, DEFAULT_MEMORY_BYTE_CAP, null, System::currentTimeMillis);
@@ -248,7 +252,9 @@ public class ToolResultReferenceCache {
                         : "Normal, not an error: large outputs are held out of context so they don't flood it.]\n");
         summary.append("[Fetch only needed evidence with fetch_result(result_id=\"").append(handle)
                 .append("\", offset=<1-based line>, limit=<lines>) — or pattern=<regex> to return only the ")
-                .append("matching lines (like grep over the result) so you pull just what you need. Do NOT ")
+                .append("matching lines (like grep over the result) so you pull just what you need. Need several ")
+                .append("windows or patterns, or several handles? Use ONE fetch_result_batch(requests=[{result_id, ")
+                .append("offset?, limit?, pattern?}, ...]) instead of sequential fetch_result calls. Do NOT ")
                 .append("re-run the tool or fall back to bash to avoid this — the result already exists; ")
                 .append("re-run only for a genuinely narrower query. ")
                 .append(durable ? "Durable until the owning conversation is removed.]\n\n"

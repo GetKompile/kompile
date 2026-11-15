@@ -63,6 +63,22 @@ class MilestoneInsightsTest {
     }
 
     @Test
+    void runDurationsAreReportedAsAvgMedianMaxAndATookColumn() throws IOException {
+        Path files = projectStore().resolve(TestMilestoneReader.MILESTONES_DIR);
+        write(files.resolve("22345678.json"), "{'id':'22345678','module':'core','passing':true,'totalTests':10,'passed':10,'durationMs':60000,'timestamp':'2026-10-01T10:00:00Z'}");
+        write(files.resolve("22345679.json"), "{'id':'22345679','module':'core','passing':true,'totalTests':10,'passed':10,'durationMs':120000,'timestamp':'2026-10-02T10:00:00Z'}");
+        write(files.resolve("22345680.json"), "{'id':'22345680','module':'core','passing':true,'totalTests':10,'passed':10,'timestamp':'2026-10-03T10:00:00Z'}");
+        var source = new MilestoneInsights(projectStore(), null, CONFIG);
+
+        InsightReport report = ask(source, "tests");
+
+        assertTrue(report.getText().contains("duration  avg 1m30s, median 2m00s, max 2m00s  (2 runs timed)"),
+                report.getText());
+        assertTrue(ask(source, "pass rate trend for core").getText().contains("took"),
+                "the module view's Latest runs table has a took column");
+    }
+
+    @Test
     void neutralObservedRunsDoNotPollutePassFailTrendsButRemainVisibleInPanel() throws IOException {
         Path files = projectStore().resolve(TestMilestoneReader.MILESTONES_DIR);
         write(files.resolve("12345678.json"), "{'id':'12345678','module':'core','passing':true,'timestamp':'2026-10-01T10:00:00Z'}");
@@ -178,10 +194,10 @@ class MilestoneInsightsTest {
         assertLines(report,
                 "pass rate ██ last 2 runs, oldest first",
                 "Latest runs:",
-                "when result tests commit notes",
+                "when result tests took commit notes",
                 // A label is cut to the column, not to the seven characters the tool recorded beside it.
-                "10-02 10:00 FAIL 118/120 uncommitted… two failures",
-                "10-01 10:00 pass 120/120 0123456 first run",
+                "10-02 10:00 FAIL 118/120 - uncommitted… two failures",
+                "10-01 10:00 pass 120/120 - 0123456 first run",
                 "Known regressions (1):",
                 "FooIT kompile-cli-main 0a1b2c3 09-30",
                 "Failing classes, newest first:",

@@ -68,6 +68,22 @@ class CompactionWorkingSetTest {
     }
 
     @Test
+    void checkpointCoveringTheRunningTurnsPromptRestoresTheMemoryIndex() throws Exception {
+        Files.writeString(memory.resolve("MEMORY.md"), "- [never guess](never_guess.md) — [feedback] ask first\n");
+        List<ConversationEntry> covered = List.of(
+                ConversationEntry.user("fix the build"),
+                ConversationEntry.toolCall("read", "c1", "{\"file_path\":\"/x\"}"),
+                ConversationEntry.toolResult("read", "c1", "x"));
+
+        String midTurn = CompactionWorkingSet.reloadFor(covered, project, 4_000, mapper, true);
+        assertTrue(midTurn.contains("[Persistent memory]"), midTurn);
+        assertTrue(midTurn.contains("- [never guess](never_guess.md) — [feedback] ask first"), midTurn);
+
+        assertNull(CompactionWorkingSet.reloadFor(covered, project, 4_000, mapper, false),
+                "a checkpoint that keeps the prompt leaves its memory to the next turn");
+    }
+
+    @Test
     void aSecondCompactionCarriesTheFirstCheckpointsReloadForward() throws Exception {
         Files.writeString(memory.resolve("kept_rule.md"), "kept body, edited since\n");
         String earlier = ConversationLedger.SUMMARY_MARKER + "older summary\n\n"

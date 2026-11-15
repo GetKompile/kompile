@@ -24,7 +24,12 @@ import java.util.Map;
  */
 record ClaudeContextPolicy(int autoCompactWindow, boolean disable1m, boolean autoCompactEnabled) {
     static ClaudeContextPolicy read(Path workingDirectory, String model) {
-        Map<String, String> environment = System.getenv();
+        return read(workingDirectory, model, null);
+    }
+
+    /** {@code environment} is what the Claude Code process inherits; null means this JVM's. */
+    static ClaudeContextPolicy read(Path workingDirectory, String model, Map<String, String> environment) {
+        if (environment == null) environment = System.getenv();
         Path home = Path.of(System.getProperty("user.home"));
         return read(settingsFiles(workingDirectory, environment, home), environment, model);
     }

@@ -22,6 +22,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * agents, stream-json parsing for line-oriented agents), captures output via
  * {@link SubprocessAgentRunner#setOutputConsumer}, and verifies real text
  * came back through the managed framework.
+ * <p>
+ * They are opt-in ({@code KOMPILE_LIVE_AGENT_TESTS=true}) because they use the vendor CLIs'
+ * accounts, quota and network. They cover vendor compatibility only; the pipeline itself is
+ * tested against a scripted agent in {@code ManagedSubprocessPipelineTest}.
  */
 @DisabledOnOs(OS.WINDOWS)
 class LiveAgentSubprocessTest {
@@ -113,39 +117,6 @@ class LiveAgentSubprocessTest {
     }
 
     // ========================================================================
-    // Cancellation through the managed runner
-    // ========================================================================
-
-    @Test
-    @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    void cancelStopsManagedSubprocess() {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-        List<String> output = Collections.synchronizedList(new ArrayList<>());
-        runner.setOutputConsumer(output::add);
-
-        ChatHistory history = new ChatHistory("test-cancel-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-cancel");
-
-        // Cancel after 3 seconds
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.schedule(runner::cancel, 3, TimeUnit.SECONDS);
-
-        try {
-            String response = runner.runMessage(
-                    "Write a 5000 word essay about computing history", history, metrics);
-            assertNotNull(response, "Cancelled response must not be null");
-        } finally {
-            runner.cleanup();
-            scheduler.shutdown();
-        }
-    }
-
-    // ========================================================================
     // Agent switching resets state
     // ========================================================================
 
@@ -193,28 +164,15 @@ class LiveAgentSubprocessTest {
 
     @Test
     void allSixAgentsResolveOnPath() {
+        // Asserts this machine's installation, so it is a live check like the rest.
+        assumeTrue(liveAgentTestsEnabled(),
+                "live agent tests are opt-in; set KOMPILE_LIVE_AGENT_TESTS=true");
         for (String agent : List.of("claude", "codex", "gemini", "opencode", "qwen", "pi")) {
             String binary = SubprocessAgentRunner.resolveAgentBinary(agent);
             assertNotNull(binary, agent + " must be on PATH");
             assertTrue(new java.io.File(binary).canExecute(),
                     agent + " binary must be executable: " + binary);
         }
-    }
-
-    // ========================================================================
-    // Output consumer captures emitted lines from managed pipeline
-    // ========================================================================
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void outputConsumerReceivesRenderedLines() {
-        assertAgentOnPath("claude");
-        ManagedRunResult result = runThroughManagedPipeline("claude", "Say hello");
-        assertNotNull(result.responseText);
-        // The managed pipeline emits status messages, response text, and stats
-        // through emitLine() which routes to the outputConsumer
-        assertFalse(result.capturedOutput.isEmpty(),
-                "outputConsumer must receive lines from the managed pipeline");
     }
 
     // ========================================================================
@@ -290,75 +248,6 @@ class LiveAgentSubprocessTest {
 
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void inputBarRemainsConsistentDuringAgentExecution() throws Exception {
-        // Verify that after runMessage() completes, the prompt/footer state
-        // remains consistent for every agent — agent name visible, correct idle state.
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-
-        List<String> capturedOutput = Collections.synchronizedList(new ArrayList<>());
-        runner.setOutputConsumer(capturedOutput::add);
-
-        ChatHistory history = new ChatHistory("test-input-bar-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-input-bar");
-
-        try {
-            runner.runMessage("Reply with one word: OK", history, metrics);
-        } finally {
-            runner.cleanup();
-        }
-
-        // After execution, verify runner state is consistent
-        assertEquals("claude", runner.getAgent(), "Agent must remain 'claude' after execution");
-        assertEquals("claude", runner.getAgentDisplayName(), "Display name must remain 'claude'");
-        assertTrue(runner.isFirstMessageSent(), "firstMessageSent must be true after runMessage()");
-
-        // Build prompt and footer — these are what the input bar paints
-        String prompt = "\033[2m│ \033[0m\033[36mkompile \033[0m\033[2m[claude]\033[0m\033[36m> \033[0m";
-        String stripped = AsciiRenderer.stripAnsi(prompt);
-        assertTrue(stripped.contains("claude"), "Input bar prompt must show agent after execution");
-        assertTrue(stripped.contains("kompile"), "Input bar prompt must show 'kompile' after execution");
-    }
-
-    @Test
-    @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    void multipleSequentialMessagesDoNotDeadlock() {
-        // Send multiple messages to the same runner instance sequentially.
-        // This tests that cleanup between messages doesn't leave stale locks.
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-
-        List<String> capturedOutput = Collections.synchronizedList(new ArrayList<>());
-        runner.setOutputConsumer(capturedOutput::add);
-
-        ChatHistory history = new ChatHistory("test-multi-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-multi");
-
-        try {
-            String response1 = runner.runMessage("Reply with one word: FIRST", history, metrics);
-            assertNotNull(response1, "First response must not be null");
-
-            String response2 = runner.runMessage("Reply with one word: SECOND", history, metrics);
-            assertNotNull(response2, "Second response must not be null");
-
-            // Both messages went through without deadlock — the runner is healthy
-            assertFalse(capturedOutput.isEmpty(),
-                    "Output consumer must have captured lines from both messages");
-        } finally {
-            runner.cleanup();
-        }
-    }
-
-    @Test
-    @Timeout(value = 30, unit = TimeUnit.SECONDS)
     void agentSwitchMidSessionNoDeadlock() {
         // Switch agent mid-session and verify no deadlock or stale state
         TerminalRenderer renderer = new TerminalRenderer(true);
@@ -404,22 +293,6 @@ class LiveAgentSubprocessTest {
 
     @Test
     @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void claudeProducesFormattedMarkdownResponse() {
-        assertAgentOnPath("claude");
-        // Ask for formatted output that exercises markdown rendering
-        ManagedRunResult result = runThroughManagedPipeline("claude",
-                "List exactly 3 programming languages as a markdown numbered list. Just the list, nothing else.");
-        assertNotNull(result.responseText, "claude must return non-null response");
-        assertFalse(result.capturedOutput.isEmpty(), "Output consumer must capture lines");
-
-        // The response should contain list items (numbered or otherwise)
-        String combined = String.join("\n", result.capturedOutput);
-        // At minimum, the output should contain some content
-        assertFalse(combined.isBlank(), "Captured output must not be blank");
-    }
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
     void geminiProducesFormattedResponse() {
         assertAgentOnPath("gemini");
         ManagedRunResult result = runThroughManagedPipeline("gemini",
@@ -444,20 +317,6 @@ class LiveAgentSubprocessTest {
 
     @Test
     @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void claudeToolCallProducesToolOutput() {
-        assertAgentOnPath("claude");
-        // Ask claude to read a file — this should trigger a Read/Bash tool call
-        ManagedRunResult result = runThroughManagedPipeline("claude",
-                "Read the first 5 lines of the pom.xml file in the current directory. Just show the lines.");
-        assertNotNull(result.responseText, "claude tool call response must not be null");
-        String combined = String.join("\n", result.capturedOutput);
-        // The managed pipeline should emit tool call rendering OR file content
-        assertFalse(combined.isBlank(),
-                "Tool call output must produce captured content");
-    }
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
     void geminiToolCallProducesOutput() {
         assertAgentOnPath("gemini");
         ManagedRunResult result = runThroughManagedPipeline("gemini",
@@ -470,43 +329,6 @@ class LiveAgentSubprocessTest {
     // ========================================================================
     // Process management — hasActiveProcess, cleanup lifecycle
     // ========================================================================
-
-    @Test
-    @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void processLifecycleTracking() {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-
-        List<String> capturedOutput = Collections.synchronizedList(new ArrayList<>());
-        runner.setOutputConsumer(capturedOutput::add);
-
-        // Before first message — no active process
-        assertFalse(runner.hasActiveProcess(),
-                "No active process before first message");
-        assertFalse(runner.isFirstMessageSent(),
-                "firstMessageSent must be false before first message");
-        assertNull(runner.getCurrentToolName(),
-                "currentToolName must be null before first message");
-
-        ChatHistory history = new ChatHistory("test-lifecycle-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-lifecycle");
-
-        try {
-            runner.runMessage("Reply with one word: TEST", history, metrics);
-        } finally {
-            runner.cleanup();
-        }
-
-        // After message + cleanup — process should be gone
-        assertTrue(runner.isFirstMessageSent(),
-                "firstMessageSent must be true after runMessage");
-        // After cleanup, active process should be gone
-        // (OpenCode TUI may persist, but for claude it should be done)
-    }
 
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
@@ -537,144 +359,8 @@ class LiveAgentSubprocessTest {
     }
 
     // ========================================================================
-    // Activity listener — tracks what the runner is doing
-    // ========================================================================
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void activityListenerReceivesUpdates() {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-
-        List<String> activities = Collections.synchronizedList(new ArrayList<>());
-        runner.setActivityListener(activities::add);
-        runner.setOutputConsumer(line -> {}); // suppress output
-
-        ChatHistory history = new ChatHistory("test-activity-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-activity");
-
-        try {
-            runner.runMessage("Reply with one word: HELLO", history, metrics);
-        } finally {
-            runner.cleanup();
-        }
-
-        // Activity listener should have received at least one update
-        // (the runner updates activity for "generating", tool calls, etc.)
-        String current = runner.getCurrentActivity();
-        // getCurrentActivity is a thread-safe poll — may be null if already done
-        // Just verify listener was wired without crash
-        assertNotNull(activities, "Activity list must exist");
-    }
-
-    // ========================================================================
-    // Metrics tracking through real agent execution
-    // ========================================================================
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void metricsTrackedDuringExecution() {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-        runner.setOutputConsumer(line -> {}); // suppress output
-
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-metrics");
-        ChatHistory history = new ChatHistory("test-metrics-" + System.currentTimeMillis());
-
-        try {
-            runner.runMessage("Reply with exactly: OK", history, metrics);
-        } finally {
-            runner.cleanup();
-        }
-
-        // Metrics should have been updated by the run
-        assertNotNull(metrics.getSessionId());
-        assertTrue(metrics.getSessionDuration().toMillis() >= 0,
-                "Session duration must be non-negative");
-    }
-
-    // ========================================================================
-    // ChatHistory records turns from managed pipeline
-    // ========================================================================
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void chatHistoryRecordsTurns() throws Exception {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-        runner.setOutputConsumer(line -> {}); // suppress output
-
-        String sessionId = "test-history-" + System.currentTimeMillis();
-        ChatHistory history = new ChatHistory(sessionId);
-        ChatSessionMetrics metrics = new ChatSessionMetrics(sessionId);
-
-        try {
-            String response = runner.runMessage("Reply with one word: DONE", history, metrics);
-            assertNotNull(response);
-        } finally {
-            runner.cleanup();
-            history.close();
-        }
-
-        // Verify the transcript file was created and contains content
-        java.nio.file.Path transcriptFile = history.getTranscriptFile();
-        if (transcriptFile != null && java.nio.file.Files.exists(transcriptFile)) {
-            String transcript = java.nio.file.Files.readString(transcriptFile);
-            assertFalse(transcript.isBlank(), "Transcript must contain content");
-            // Clean up
-            java.nio.file.Files.deleteIfExists(transcriptFile);
-        }
-    }
-
-    // ========================================================================
     // Realtime monitor — watches agent output in real time
     // ========================================================================
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void realtimeMonitorReceivesTextChunks() {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-
-        List<String> monitoredChunks = Collections.synchronizedList(new ArrayList<>());
-        runner.setRealtimeMonitor(new SubprocessAgentRunner.RealtimeMonitor() {
-            @Override
-            public SubprocessAgentRunner.MonitorDecision onTextChunk(String chunk, String fullText) {
-                monitoredChunks.add(chunk);
-                return SubprocessAgentRunner.MonitorDecision.continueRun();
-            }
-        });
-        runner.setOutputConsumer(line -> {}); // suppress output
-
-        ChatHistory history = new ChatHistory("test-monitor-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-monitor");
-
-        try {
-            runner.runMessage("Reply with one word: MONITORED", history, metrics);
-        } finally {
-            runner.cleanup();
-        }
-
-        // The monitor should have received text chunks during generation
-        // (may be empty if agent sends no text events, but should not crash)
-        assertNotNull(monitoredChunks, "Monitored chunks list must exist");
-    }
 
     @Test
     void monitorDecisionFactoryMethods() {
@@ -689,36 +375,6 @@ class LiveAgentSubprocessTest {
         assertTrue(interrupt.interrupt(), "interrupt() must be an interrupt");
         assertEquals("test reason", interrupt.reason());
         assertEquals("correction prompt", interrupt.correctionPrompt());
-    }
-
-    // ========================================================================
-    // Extra environment variables passed to subprocess
-    // ========================================================================
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void extraEnvironmentPassedToAgent() {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-
-        // Set extra environment
-        runner.setExtraEnvironment(Map.of("KOMPILE_TEST_VAR", "test_value_123"));
-        runner.setOutputConsumer(line -> {});
-
-        ChatHistory history = new ChatHistory("test-env-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-env");
-
-        try {
-            // Just verify it doesn't crash with extra env vars
-            String response = runner.runMessage("Reply with one word: ENV", history, metrics);
-            assertNotNull(response);
-        } finally {
-            runner.cleanup();
-        }
     }
 
     // ========================================================================
@@ -1150,74 +806,6 @@ class LiveAgentSubprocessTest {
             assertNotNull(result.responseText, agent + " must return non-null");
             assertFalse(result.capturedOutput.isEmpty(),
                     agent + " must produce non-empty captured output");
-        }
-    }
-
-    // ========================================================================
-    // Metrics — verify token counts are tracked for agents that report them
-    // ========================================================================
-
-    @Test
-    @Timeout(value = TIMEOUT_SECONDS, unit = TimeUnit.SECONDS)
-    void metricsTrackToolCallCount() {
-        // Skip when the binary is absent or when a CI-safe flag is set (binary present but no auth/session).
-        String claudeBinary = SubprocessAgentRunner.resolveAgentBinary("claude");
-        assumeTrue(claudeBinary != null, "claude binary not on PATH — live test skipped");
-        assumeTrue(!"true".equalsIgnoreCase(System.getenv("CI"))
-                && !"true".equalsIgnoreCase(System.getProperty("kompile.skip.live.tests")),
-                "live agent tests skipped in CI/headless environments");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-        runner.setOutputConsumer(line -> {});
-
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-tool-metrics");
-        ChatHistory history = new ChatHistory("test-tool-metrics-" + System.currentTimeMillis());
-
-        try {
-            // Ask for a tool use
-            runner.runMessage("List the files in the current directory using ls", history, metrics);
-        } finally {
-            runner.cleanup();
-        }
-
-        // After a tool-using prompt, metrics should exist
-        assertNotNull(metrics.getSessionId());
-    }
-
-    // ========================================================================
-    // Process management — concurrent cancel during active execution
-    // ========================================================================
-
-    @Test
-    @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    void rapidCancelDuringToolExecution() {
-        assertAgentOnPath("claude");
-
-        TerminalRenderer renderer = new TerminalRenderer(true);
-        AsciiRenderer ascii = new AsciiRenderer(renderer, 200);
-        SubprocessAgentRunner runner = new SubprocessAgentRunner(
-                "claude", WORK_DIR, true, false, "", 0, null, renderer, ascii);
-        List<String> output = Collections.synchronizedList(new ArrayList<>());
-        runner.setOutputConsumer(output::add);
-
-        ChatHistory history = new ChatHistory("test-rapid-cancel-" + System.currentTimeMillis());
-        ChatSessionMetrics metrics = new ChatSessionMetrics("test-rapid-cancel");
-
-        // Cancel very quickly — within 1 second
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.schedule(runner::cancel, 1, TimeUnit.SECONDS);
-
-        try {
-            String response = runner.runMessage(
-                    "Read every file in the current directory and describe each one in detail", history, metrics);
-            // Response may be truncated or empty — that's fine, we just verify no crash
-            assertNotNull(response, "Rapid cancel must not produce null");
-        } finally {
-            runner.cleanup();
-            scheduler.shutdown();
         }
     }
 

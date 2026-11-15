@@ -61,7 +61,9 @@ public class BashTool implements CliTool {
 
     // --- Command classification patterns ---
 
-    /** Commands that are always safe (read-only). */
+    /** Commands that are always safe (read-only). Interpreters are NOT here: the script
+     * enforcer (ShellMandatePolicy / ScriptEnforcerPolicy) bans programming-language
+     * execution outright, and npm-family verbs are risk-classified as writes. */
     private static final Set<String> READONLY_COMMANDS = Set.of(
             "ls", "ll", "dir", "cat", "head", "tail", "less", "more",
             "find", "locate", "which", "whereis", "whatis", "type",
@@ -71,7 +73,7 @@ public class BashTool implements CliTool {
             "ps", "top", "htop", "free", "lscpu", "lsblk",
             "id", "groups", "who", "w",
             "tree", "rg", "grep", "egrep", "fgrep", "ag", "ack",
-            "jq", "xmllint", "python3", "python", "node", "java"
+            "jq", "xmllint"
     );
 
     /** Git subcommands whose built-in operation is unconditionally read-only. */
@@ -165,7 +167,9 @@ public class BashTool implements CliTool {
                 "Commands are classified by risk level and checked against the permission policy. " +
                 "Shell file reads, writes, redirects, and mutation commands are rejected when a " +
                 "dedicated tool exists. Filesystem administration (rm, mv, mkdir, chmod) is subject to " +
-                "risk permissions and judge policy, not categorically banned. Use memory for persistent memory mutations.";
+                "risk permissions and judge policy, not categorically banned. Use memory for persistent memory mutations. " +
+                "Programming-language interpreters (python/node/java/...) are banned by the script enforcer: " +
+                "register reusable work with script_manager and run it with the script tool.";
     }
 
     @Override
@@ -219,9 +223,25 @@ public class BashTool implements CliTool {
             return ToolResult.error("command is required");
         }
 
-        EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateCommand(id(), command);
+        // The mandate runs before anything needs a context: a call without one is still checked.
+        EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateCommand(
+                id(), command, context == null ? null : context.getWorkingDirectory());
         if (mandate != null) {
             return ToolResult.error(mandate.getCorrectionPrompt());
+        }
+
+        // /tmp write ban: rewrite OS-temp path tokens into the session scratch dir, reads
+        // and writes alike, so write-then-read shell scripts keep working after the ban.
+        String rewrittenCommand = ai.kompile.cli.common.gc.SessionTmpPaths.rewriteCommand(
+                context.getSessionId(), command, context.getWorkingDirectory());
+        if (!rewrittenCommand.equals(command)) {
+            // cp/mv-class commands do not create parents; give every redirected destination
+            // its session scratch parent before the command runs.
+            ai.kompile.cli.common.gc.SessionTmpPaths.ensureRedirectParents(
+                    context.getSessionId(), command, context.getWorkingDirectory());
+            context.noteTmpRedirect("/tmp redirected in shell command:\n  was: " + command
+                    + "\n  now: " + rewrittenCommand);
+            command = rewrittenCommand;
         }
 
         // Edit-coordination enforcement: a shell file-write (redirect, tee, in-place edit,

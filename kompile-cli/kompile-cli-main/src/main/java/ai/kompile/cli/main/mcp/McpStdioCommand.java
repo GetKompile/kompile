@@ -51,11 +51,13 @@ import ai.kompile.cli.main.chat.tools.EditBatchTool;
 import ai.kompile.cli.main.chat.tools.EditPatchTool;
 import ai.kompile.cli.main.chat.tools.EditTool;
 import ai.kompile.cli.main.chat.tools.EnforcerConfigTool;
+import ai.kompile.cli.main.chat.tools.PolicyEnforceTool;
 import ai.kompile.cli.main.chat.tools.JudgeControlTool;
 import ai.kompile.cli.main.chat.tools.ExploreTool;
 import ai.kompile.cli.main.chat.tools.FetchResultBatchTool;
 import ai.kompile.cli.main.chat.tools.FetchResultTool;
 import ai.kompile.cli.main.chat.tools.FileActivityTool;
+import ai.kompile.cli.main.chat.tools.TaskTranscriptTool;
 import ai.kompile.cli.main.chat.tools.FileContextTool;
 import ai.kompile.cli.main.chat.tools.FileNoteTool;
 import ai.kompile.cli.main.chat.tools.GlobTool;
@@ -65,16 +67,24 @@ import ai.kompile.cli.main.chat.tools.HighMemoryToolCallGuard;
 import ai.kompile.cli.main.chat.tools.InsightsTool;
 import ai.kompile.cli.main.chat.tools.ListTool;
 import ai.kompile.cli.main.chat.tools.LspTool;
+import ai.kompile.cli.main.chat.tools.GcTool;
 import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.tools.McpToolResultSerializer;
 import ai.kompile.cli.main.chat.tools.PatchTool;
+import ai.kompile.cli.main.chat.tools.ProcessLogTool;
 import ai.kompile.cli.main.chat.tools.ProcessManagementTool;
+import ai.kompile.cli.main.chat.tools.ProcessNotificationHub;
+import ai.kompile.cli.main.chat.tools.ProcessNotifyTool;
 import ai.kompile.cli.main.chat.tools.ProjectConfigTool;
 import ai.kompile.cli.main.chat.tools.ReadBatchTool;
 import ai.kompile.cli.main.chat.tools.ReadTool;
 import ai.kompile.cli.main.chat.tools.ResumeTool;
 import ai.kompile.cli.main.chat.tools.RoleManagerTool;
+import ai.kompile.cli.main.chat.tools.BuildProvenanceTool;
+import ai.kompile.cli.main.chat.tools.BuildTool;
+import ai.kompile.cli.main.chat.tools.ScriptManagerTool;
+import ai.kompile.cli.main.chat.tools.ScriptTool;
 import ai.kompile.cli.main.chat.tools.SemanticMemoryEngine;
 import ai.kompile.cli.main.chat.tools.SemanticMemoryTool;
 import ai.kompile.cli.main.chat.tools.ServerModeTool;
@@ -85,6 +95,8 @@ import ai.kompile.cli.main.chat.tools.TestMilestoneTool;
 import ai.kompile.cli.main.chat.tools.IncidentTool;
 import ai.kompile.cli.main.chat.tools.TodoApplyBatchTool;
 import ai.kompile.cli.main.chat.tools.TodoReadTool;
+import ai.kompile.cli.main.chat.tools.ProgressTool;
+import ai.kompile.cli.main.chat.tools.QuestionHostBridge;
 import ai.kompile.cli.main.chat.tools.TodoWriteTool;
 import ai.kompile.cli.main.chat.tools.ToolCallCatalogTool;
 import ai.kompile.cli.main.chat.tools.ToolContext;
@@ -104,6 +116,7 @@ import ai.kompile.cli.main.chat.tui.SidePanelManager;
 import ai.kompile.cli.main.codeindex.CodeIndexSessionBrief;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.coordination.FileWatcherService;
+import ai.kompile.cli.main.coordination.HostWakeOutbox;
 import ai.kompile.cli.main.serve.DaemonClient;
 import ai.kompile.cli.main.serve.SharedResourcePool;
 import ai.kompile.cli.mcp.stdio.AsyncToolExecutor;
@@ -115,7 +128,9 @@ import ai.kompile.cli.mcp.stdio.McpToolProgressLogger;
 import ai.kompile.cli.mcp.stdio.ResolveModelTool;
 import ai.kompile.cli.mcp.stdio.StdioHarnessTool;
 import ai.kompile.cli.mcp.stdio.StdioMultiTaskTool;
+import ai.kompile.cli.mcp.stdio.DelegationMemberListener;
 import ai.kompile.cli.mcp.stdio.StdioQuorumTaskTool;
+import ai.kompile.cli.mcp.stdio.TaskLineage;
 import ai.kompile.cli.mcp.stdio.StdioInvocationAccounting;
 import ai.kompile.cli.mcp.stdio.StdioTaskTool;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -240,7 +255,7 @@ public class McpStdioCommand implements Callable<Integer> {
                 "read", "read_batch", "file_context", "file_note", "write", "edit", "edit_batch",
                 "grep", "grep_batch", "glob", "list", "bash",
                 "explore", "fetch_result", "fetch_result_batch", "patch", "edit_patch",
-                "todowrite", "todoread", "todo_apply_batch", "memory", "incident",
+                "todowrite", "todoread", "todo_apply_batch", "progress", "memory", "incident",
                 "webfetch", "websearch", "mcp_tool_search", "mcp_tool_call"
         )));
 
@@ -405,6 +420,46 @@ public class McpStdioCommand implements Callable<Integer> {
         }
         manager.registerAgent(task, parentSessionId, detectOwningAgent(), depth,
                 ProcessHandle.current().pid(), toolSessionId, roleName);
+    }
+
+    /**
+     * Route resource-ready and edit-lock-released wakes to the chat this tool host serves.
+     * An MCP client's model cannot be woken from here, but the parent chat's mailbox bridge
+     * can hand it a message. With no bridged parent nothing is installed, and a wait keeps
+     * reporting that this host cannot wake its agent.
+     *
+     * <p>The waits live in this JVM. They are recorded in the host's wake outbox, so the next
+     * host of the same chat tells the chat which ones ended with this one.
+     */
+    static void installParentWakeups(CoordinationStateManager manager, String toolSessionId) {
+        // What an earlier host of this chat could not hand over is this host's to deliver,
+        // whether or not the chat's bridge is up at this instant.
+        if (manager.servesChat()) manager.wakeOutbox().adopt();
+        if (manager.wakeBridgeSessionId() == null) return;
+        List<String> sessions = new ArrayList<>(List.of(manager.getSessionId()));
+        if (toolSessionId != null && !toolSessionId.equals(manager.getSessionId())) {
+            sessions.add(toolSessionId);
+        }
+        for (String session : sessions) routeWakesToParent(manager, session);
+        HostWakeOutbox outbox = manager.wakeOutbox();
+        outbox.trackOpen(() -> HostWakeOutbox.openWaits(manager, sessions));
+        manager.activityWaits().setChangeListener(outbox::refreshSoon);
+        manager.editLockMonitors().setChangeListener(outbox::refreshSoon);
+    }
+
+    private static void routeWakesToParent(CoordinationStateManager manager, String session) {
+        manager.activityWaits().setWakeHandler(session,
+                message -> requireParentWake(manager, "resource", message));
+        manager.editLockMonitors().setWakeHandler(session,
+                message -> requireParentWake(manager, "edit-lock", message));
+    }
+
+    private static void requireParentWake(CoordinationStateManager manager, String kind, String message) {
+        // Sent now, or kept by the outbox for a chat that is briefly away. Only a host that
+        // serves no chat is refused, and both registries retry a wake whose handler throws.
+        if (!manager.wakeOutbox().deliver(kind, message)) {
+            throw new IllegalStateException("the parent chat is not accepting wakes");
+        }
     }
 
     private static String detectOwningAgent() {
@@ -1150,7 +1205,7 @@ public class McpStdioCommand implements Callable<Integer> {
                         // Enforcer gate: check the final tool call against policy BEFORE execution.
                         {
                             var guardDecision = EnforcerToolCallGuard.evaluateSession(
-                                    enforcerGuard, toolName, effectiveArgMap, mcpJudgeControl(), om);
+                                    enforcerGuard, coordinator, toolName, effectiveArgMap, mcpJudgeControl(), om);
                             if (!guardDecision.isAllowed()) {
                                 ObjectNode callResult = om.createObjectNode();
                                 String blockMsg = "BLOCKED by enforcer: " + guardDecision.blockMessage();
@@ -1269,6 +1324,9 @@ public class McpStdioCommand implements Callable<Integer> {
                                     + "**Task ID**: `" + taskId + "`\n"
                                     + "**Monitor**: Completion notification installed automatically. Do not poll status or logs.\n"
                                     + "If this result is needed, call `poll` with `action=\"monitor\", task_id=\"" + taskId + "\"`.\n"
+                                    + (TaskLineage.isDelegation(toolName, finalArgs)
+                                            ? "**Subagents**: `task_transcript` with `id=\"" + taskId + "\"` shows what they are doing, when you need to check.\n"
+                                            : "")
                                     + "**Log**: " + (progressLogger != null ? progressLogger.getLogFile() : LogPaths.logsDirectory().toPath().resolve("mcp-activity.log")));
                             callResult.put("isError", false);
                             result.set("result", callResult);
@@ -1821,8 +1879,15 @@ public class McpStdioCommand implements Callable<Integer> {
         // ── Coordination state manager ────────────────────────────────────
         String coordSessionId = "mcp-stdio-" + UUID.randomUUID();
         coordinator = new CoordinationStateManager(wd, coordSessionId, om);
+        if (enforcerGuard != null) {
+            enforcerGuard.setCoordinationManager(coordinator);
+        }
         highMemoryToolCallGuard = new HighMemoryToolCallGuard(coordinator);
         registerStdioCoordinationSession(coordinator, transcriptId);
+        installParentWakeups(coordinator, toolContextSessionId(transcriptId));
+        // A bridged chat presents this host's question-tool asks and routes the
+        // user's typed answer back; without one, question fails fast as before.
+        QuestionHostBridge.install(coordinator);
         subagentRunner.setProcessTracking(processManager, coordinator);
         subagentRunner.setBaseEnvironment(Map.of(
                 "KOMPILE_PARENT_SESSION_ID", coordinator.getSessionId(),
@@ -1863,6 +1928,13 @@ public class McpStdioCommand implements Callable<Integer> {
 
         // ── Execution tools ────────────────────────────────────────────────
         registerCliTool(tools, new BashTool(), om, wd);
+        // Registered script components (script_manager authors, script runs).
+        registerCliTool(tools, new ScriptManagerTool(), om, wd);
+        registerCliTool(tools, new ScriptTool(), om, wd);
+        // build runs whitelisted build-tool commands and records provenance; build_provenance
+        // browses the ledger — the sanctioned path the build enforcer points builds at.
+        registerCliTool(tools, new BuildTool(), om, wd);
+        registerCliTool(tools, new BuildProvenanceTool(), om, wd);
 
         // ── Network tools ──────────────────────────────────────────────────
         registerCliTool(tools, new WebFetchTool(), om, wd);
@@ -1874,18 +1946,21 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new TodoWriteTool(), om, wd);
         registerCliTool(tools, new TodoApplyBatchTool(), om, wd);
         registerCliTool(tools, new TodoReadTool(), om, wd);
+        registerCliTool(tools, new ProgressTool(), om, wd);
 
         // ── Knowledge & memory tools ───────────────────────────────────────
         registerCliTool(tools, new TranscriptSearchTool(), om, wd);
         registerCliTool(tools, new ConversationImportTool(), om, wd);
         registerSharedTools(tools, sharedTools, om, wd, "knowledge_search", "knowledge_status");
         registerCliTool(tools, new MemoryTool(), om, wd);
+        registerCliTool(tools, new GcTool(om), om, wd);
         registerCliTool(tools, new IncidentTool(), om, wd);
 
         // ── Config tools ──────────────────────────────────────────────────
         registerCliTool(tools, new ConfigArchiveTool(), om, wd);
         registerCliTool(tools, new ProjectConfigTool(), om, wd);
         registerCliTool(tools, new EnforcerConfigTool(), om, wd);
+        registerCliTool(tools, new PolicyEnforceTool(om), om, wd);
         registerCliTool(tools, new JudgeControlTool(), om, wd);
         registerCliTool(tools, new ai.kompile.cli.main.chat.tools.HooksTool(), om, wd);
 
@@ -1925,8 +2000,16 @@ public class McpStdioCommand implements Callable<Integer> {
                 "graph_reasoning_query", "graph_bayes", "graph_embeddings", "graph_simulate", "process_mining");
 
         // ── Process management ─────────────────────────────────────────────
-        var procTool = new ProcessManagementTool(processManager, coordinator);
-        registerCliTool(tools, procTool, om, wd);
+        var processNotifyHub = new ProcessNotificationHub(processManager, coordinator);
+        processNotifyHub.setNotifier(this::notifyProcessCompletion);
+        // After the notifier and the coordination registration above: a subscription whose
+        // process ended while the previous host was down is delivered as it is restored.
+        if (transcriptId != null && !transcriptId.isBlank()) {
+            processNotifyHub.persistSharedFor(toolContextSessionId(transcriptId));
+        }
+        registerCliTool(tools, new ProcessManagementTool(processManager, coordinator, processNotifyHub), om, wd);
+        registerCliTool(tools, new ProcessLogTool(processManager, coordinator), om, wd);
+        registerCliTool(tools, new ProcessNotifyTool(processNotifyHub), om, wd);
 
         // ── Edit coordination ─────────────────────────────────────────────
         registerCliTool(tools, new EditCoordinatorTool(coordinator), om, wd);
@@ -1969,14 +2052,18 @@ public class McpStdioCommand implements Callable<Integer> {
         // ── Delegation tools ───────────────────────────────────────────────
         var taskTool = new StdioTaskTool(agentRegistry, subagentRunner, om, roleManager, wd);
         var quorumTool = new StdioQuorumTaskTool(agentRegistry, subagentRunner, om, wd);
+        var memberMonitor = new BackgroundMemberMonitor();
+        quorumTool.setMemberListener(memberMonitor);
         tools.put(quorumTool.id(), new ToolDef(quorumTool.id(), quorumTool.description(), quorumTool.parameterSchema(),
             McpToolAnnotations.DELEGATION,
             args -> { try { return quorumTool.execute(args); } catch (Exception e) { return ToolResult.error(e.getMessage()); } }, quorumTool.compactHint()));
 
         var multiTool = new StdioMultiTaskTool(agentRegistry, subagentRunner, om, wd, roleManager, coordinator);
+        multiTool.setMemberListener(memberMonitor);
         registerTaskTools(tools, taskTool, multiTool, new ResolveModelTool(om, wd), () -> ctx(wd));
         registerCliTool(tools, new ai.kompile.cli.mcp.stdio.StdioSubagentResumeTool(taskTool, om,
                 new ai.kompile.cli.main.chat.agent.SubagentResumeService(om)), om, wd);
+        registerCliTool(tools, new TaskTranscriptTool(om), om, wd);
 
         var rmTool = new RoleManagerTool(roleManager, om);
         tools.put(rmTool.id(), new ToolDef(rmTool.id(), rmTool.description(), rmTool.parameterSchema(),
@@ -2026,7 +2113,8 @@ public class McpStdioCommand implements Callable<Integer> {
                     "Monitor background tool completion or retrieve a finished result. " +
                     "Every background launch installs a one-shot completion notification. " +
                     "Use action=monitor with task_id when a result is needed; running status polling is blocked. " +
-                    "Live transcripts belong in the activity monitor, not inline chat.",
+                    "Live transcripts belong in the activity monitor, not inline chat; task_transcript shows " +
+                    "what a delegated task's subagents are doing.",
                     pollSchema,
                     McpToolAnnotations.READ_ONLY,
                     args -> {
@@ -2065,6 +2153,7 @@ public class McpStdioCommand implements Callable<Integer> {
         // Wrap the final map, including special delegation/custom tools. Invocation still
         // happens only after the transport's existing gateway and enforcer checks.
         tools.replaceAll((name, definition) -> withHooks(definition, () -> ctx(wd)));
+        tools.replaceAll((name, definition) -> withTaskLineage(definition, wd));
         System.err.println("[MCP] buildToolMap total: " + (System.currentTimeMillis() - t0) + "ms (" + tools.size() + " tools)");
         return tools;
     }
@@ -2078,7 +2167,8 @@ public class McpStdioCommand implements Callable<Integer> {
             case "log" -> {
                 if (asyncExecutor != null && !asyncExecutor.getActiveTasks().isEmpty()) {
                     return ToolResult.error("Live background transcripts belong in the activity monitor. "
-                            + "Use poll action=monitor task_id=<id> for completion; do not poll logs.");
+                            + "Use poll action=monitor task_id=<id> for completion; do not poll logs. "
+                            + "To see what a delegated task's subagents are doing, use task_transcript id=<id>.");
                 }
                 // Return recent lines from the activity log
                 int lines = 30;
@@ -2138,7 +2228,8 @@ public class McpStdioCommand implements Callable<Integer> {
                         if (!"monitor".equals(action)) {
                             return ToolResult.error("Background task " + taskId + " is monitored. "
                                     + "Do not poll status or transcripts; use poll action=monitor task_id=" + taskId
-                                    + " for a held completion wait, or continue other work.");
+                                    + " for a held completion wait, or continue other work. To see what its "
+                                    + "subagents are doing, use task_transcript id=" + taskId + ".");
                         }
                         long seconds = args.get("timeout_seconds") == null ? 300
                                 : Long.parseLong(String.valueOf(args.get("timeout_seconds")));
@@ -2155,13 +2246,19 @@ public class McpStdioCommand implements Callable<Integer> {
                         // Task completed — return the full result
                         var tr = status.result();
                         String title = tr.getTitle() != null ? tr.getTitle() : "";
+                        // Keep the task's own metadata (e.g. the child's sessionId) so its
+                        // subagent can still be found and resumed from this answer.
+                        Map<String, Object> metadata = new LinkedHashMap<>();
+                        if (tr.getMetadata() != null) metadata.putAll(tr.getMetadata());
+                        metadata.put("taskId", taskId);
+                        metadata.put("status", status.status());
+                        metadata.put("elapsedMs", status.elapsedMs());
                         return new ToolResult(
                                 "poll: " + taskId + " [" + status.status() + "]",
                                 "Task completed in " + status.elapsedMs() + "ms\n\n" +
                                 (title.isEmpty() ? "" : title + "\n") +
                                 (tr.getOutput() != null ? tr.getOutput() : ""),
-                                Map.of("taskId", taskId, "status", status.status(),
-                                        "elapsedMs", status.elapsedMs()), tr.isError());
+                                metadata, tr.isError());
                     }
                     return new ToolResult(
                             "poll: " + taskId + " [" + status.status() + "]",
@@ -2280,6 +2377,106 @@ public class McpStdioCommand implements Callable<Integer> {
         sendNotification("notifications/message", params);
     }
 
+    /** Push a subscribed process's terminal state to the connected agent (process_notify). */
+    private void notifyProcessCompletion(ProcessNotificationHub.ProcessNotification notice) {
+        if (outbound == null || om == null) return;
+        ObjectNode params = om.createObjectNode();
+        params.put("level", "info");
+        params.put("logger", "kompile.process");
+        ObjectNode data = params.putObject("data");
+        data.put("event", "process_completed");
+        data.put("process_id", notice.processId());
+        data.put("requested_id", notice.requestedId());
+        data.put("state", notice.state());
+        if (notice.exitCode() != null) data.put("exit_code", notice.exitCode().intValue());
+        data.put("description", notice.description() == null || notice.description().isBlank()
+                ? java.util.Objects.toString(notice.command(), "") : notice.description());
+        if (notice.duration() != null && !notice.duration().isBlank()) data.put("duration", notice.duration());
+        if (notice.endedAt() != null) data.put("ended_at", notice.endedAt().toString());
+        if (notice.outputFile() != null && !notice.outputFile().isBlank()) data.put("output_file", notice.outputFile());
+        if (notice.terminationReason() != null && !notice.terminationReason().isBlank()) {
+            data.put("termination_reason", notice.terminationReason());
+        }
+        data.put("message", notice.summary());
+        // Completion is mandatory even when diagnostic logging is filtered.
+        sendNotification("notifications/message", params);
+    }
+
+    /** The monitored row of one batch member: the batch id plus the member's sanitized label. */
+    static String backgroundMemberProcessId(String batchTaskId, String member) {
+        String id = batchTaskId + "." + member.replaceAll("[^A-Za-z0-9._-]", "_");
+        return id.length() <= 160 ? id : id.substring(0, 160);
+    }
+
+    /**
+     * Gives every member of a backgrounded multi_task/quorum_task its own monitored row, so a
+     * Kompile parent chat wakes as each one ends instead of only when the slowest one does.
+     * The batch keeps its own row and its own final completion notice with the combined result.
+     */
+    final class BackgroundMemberMonitor implements DelegationMemberListener {
+
+        @Override
+        public void memberStarted(String batchTaskId, String tool, String member) {
+            if (coordinator == null) return;
+            String processId = backgroundMemberProcessId(batchTaskId, member);
+            try {
+                coordinator.publishProcess(processId, tool, tool + " member '" + member + "' of " + batchTaskId,
+                        -1L, "RUNNING", backgroundTaskOutputFile(processId).toString(), detectOwningAgent(), null,
+                        "background-task", java.time.Instant.now(), null, null);
+            } catch (IOException failure) {
+                System.err.println("MCP task member monitor publication failed: " + failure.getMessage());
+                return;
+            }
+            coordinator.updateProcessMonitor(processId, true, "This is one member of " + tool + " " + batchTaskId
+                    + "; its full output is the output log. Others may still be running; the combined result "
+                    + "arrives with the batch's own completion (poll action=monitor task_id=" + batchTaskId + ").");
+        }
+
+        @Override
+        public void memberFinished(String batchTaskId, String tool, String member, boolean success, String output) {
+            String processId = backgroundMemberProcessId(batchTaskId, member);
+            String outputFile = null;
+            try {
+                Path file = backgroundTaskOutputFile(processId);
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, output == null ? "" : output, StandardCharsets.UTF_8);
+                outputFile = file.toString();
+            } catch (IOException failure) {
+                System.err.println("MCP task member result log failed: " + failure.getMessage());
+            }
+            if (coordinator != null) {
+                // Publish completion only after the member's log is available to the activity view.
+                coordinator.updateProcessState(processId, success ? "COMPLETED" : "FAILED",
+                        java.time.Instant.now(), success ? 0 : 1);
+            }
+            if (outbound == null || om == null) return;
+            ObjectNode params = om.createObjectNode();
+            params.put("level", "info");
+            params.put("logger", "kompile.tasks");
+            ObjectNode data = params.putObject("data");
+            data.put("event", "task_member_completed");
+            data.put("task_id", batchTaskId);
+            data.put("tool", tool);
+            data.put("member", member);
+            data.put("status", success ? "completed" : "failed");
+            if (outputFile != null) data.put("output_file", outputFile);
+            data.put("message", tool + " " + batchTaskId + ": '" + member + "' finished ("
+                    + (success ? "completed" : "failed") + ")"
+                    + (outputFile == null ? "" : "; read its output at " + outputFile)
+                    + ". The batch result arrives with poll action=monitor task_id=" + batchTaskId);
+            sendNotification("notifications/message", params);
+        }
+
+        @Override
+        public void memberCancelled(String batchTaskId, String tool, String member) {
+            if (coordinator == null) return;
+            // The batch's own completion reports the cancellation; its members close quietly.
+            String processId = backgroundMemberProcessId(batchTaskId, member);
+            coordinator.updateProcessMonitor(processId, false, null);
+            coordinator.updateProcessState(processId, "FAILED", java.time.Instant.now(), 1);
+        }
+    }
+
     /** Build a standard MCP call result from a ToolResult. */
     ObjectNode buildCallResult(ToolResult tr) {
         ObjectMapper mapper = om != null ? om : JsonUtils.standardMapper();
@@ -2359,6 +2556,26 @@ public class McpStdioCommand implements Callable<Integer> {
             },
             executable.compactHint()
         ));
+    }
+
+    /**
+     * Record each delegation call in the task registry under the id its caller holds, so the
+     * subagents it launches are found from that id while they run ({@code task_transcript}).
+     */
+    static ToolDef withTaskLineage(ToolDef definition, Path workDir) {
+        if (!TaskLineage.mayDelegate(definition.name())) return definition;
+        return new ToolDef(definition.name(), definition.description(), definition.schema(),
+                definition.annotations(), args -> {
+                    try {
+                        return TaskLineage.track(workDir, definition.name(), args,
+                                () -> definition.executor().apply(args));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return ToolResult.error(definition.name() + " was cancelled");
+                    } catch (Exception e) {
+                        return ToolResult.error(e.getMessage());
+                    }
+                }, definition.compactHint());
     }
 
     static ToolDef withHooks(ToolDef definition, java.util.function.Supplier<ToolContext> context) {

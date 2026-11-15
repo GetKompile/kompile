@@ -67,6 +67,31 @@ class CoordinationProcessStateTest {
     }
 
     @Test
+    void deadPidUnderALiveOwnerWaitsForTheOwnersExitReport(@TempDir Path tempDir) throws Exception {
+        CoordinationStateManager manager = manager(tempDir, "owner-slow");
+        manager.registerAgent("build", null, "codex", 0, ProcessHandle.current().pid());
+        Process exited = new ProcessBuilder("sh", "-c", "exit 0").start();
+        assertTrue(exited.waitFor(5, TimeUnit.SECONDS));
+        try {
+            manager.publishProcess("proc-005", "finished command", "exit not yet published",
+                    exited.pid(), "RUNNING", tempDir.resolve("slow.log").toString(), "codex");
+
+            assertEquals("RUNNING", only(manager.queryProcesses()).getState());
+            // The owner's exit report has trailed the job by over a minute under load; a few
+            // seconds without it must not announce a finished job as lost.
+            Thread.sleep(2_500);
+            assertEquals("RUNNING", only(manager.queryProcesses()).getState());
+
+            manager.updateProcessState("proc-005", "COMPLETED", Instant.now(), 0);
+            ProcessCoordEntry reported = only(manager.queryProcesses());
+            assertEquals("COMPLETED", reported.getState());
+            assertEquals(0, reported.getExitCode());
+        } finally {
+            manager.shutdown();
+        }
+    }
+
+    @Test
     void heartbeatDoesNotKeepTerminalProcessFreshForever(@TempDir Path tempDir) throws Exception {
         CoordinationStateManager manager = manager(tempDir, "owner-terminal");
         try {

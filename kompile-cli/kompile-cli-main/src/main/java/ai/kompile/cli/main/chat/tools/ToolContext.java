@@ -28,8 +28,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -74,6 +76,29 @@ public class ToolContext implements ToolInvocationContext {
      * in schema-only or legacy constructions; every production host sets it.
      */
     private volatile ai.kompile.cli.main.coordination.CoordinationStateManager coordinator;
+
+    /**
+     * Notes for writes the {@code /tmp} write ban redirected into the session's scratch
+     * directory, drained by the registry into the tool result so the agent learns where
+     * the file actually landed.
+     */
+    private final List<String> tmpRedirectNotes = new ArrayList<>();
+
+    /** Records one redirected write for the next result the registry renders. */
+    void noteTmpRedirect(String note) {
+        if (note != null && !note.isBlank()) tmpRedirectNotes.add(note);
+    }
+
+    /**
+     * Drains and joins all recorded redirect notes ("path … redirected to path"), or
+     * {@code null} when no write was redirected since the last drain.
+     */
+    public String drainTmpRedirectNotes() {
+        if (tmpRedirectNotes.isEmpty()) return null;
+        String joined = String.join("\n", tmpRedirectNotes);
+        tmpRedirectNotes.clear();
+        return joined;
+    }
 
     /** The session's coordination manager, or null when the host did not provide one. */
     public ai.kompile.cli.main.coordination.CoordinationStateManager getCoordinator() {
@@ -125,6 +150,23 @@ public class ToolContext implements ToolInvocationContext {
         this.coordinationAgent = coordinationAgent == null || coordinationAgent.isBlank()
                 ? null : coordinationAgent.trim();
     }
+
+    private String progressSessionId;
+    private String progressRunId;
+
+    /**
+     * Where an in-process subagent's {@code progress} reports go: the orchestrating
+     * session's log, tagged with this child's run id. Null when this context is not a
+     * subagent run (managed CLI children carry the same identity in their environment).
+     */
+    public void bindProgressReport(String sessionId, String runId) {
+        this.progressSessionId = sessionId;
+        this.progressRunId = runId;
+    }
+
+    public String getProgressSessionId() { return progressSessionId; }
+
+    public String getProgressRunId() { return progressRunId; }
     public ai.kompile.cli.main.chat.enforcer.JudgeControl getJudgeControl() { return judgeControl; }
     public boolean isJudgeToolCallScoped() { return judgeToolCallScoped; }
     public void bindJudgeControl(ai.kompile.cli.main.chat.enforcer.JudgeControl control, boolean toolCallScoped) {
@@ -375,6 +417,22 @@ public class ToolContext implements ToolInvocationContext {
                             + ". Use the `memory` MCP tool instead"
                             + " (`todowrite` for transcript-session task state).",
                     true);
+        }
+        // Writes to OS temp are banned; scratch files belong to the session under the
+        // Kompile home, where transcript retention and the session-tmp gc target own them.
+        // Paths inside the working directory are project files wherever the project lives
+        // (a project may itself sit under an OS temp root, as in tests) — never redirected.
+        if (!normalized.startsWith(workingDirectory.toAbsolutePath().normalize())
+                && ai.kompile.cli.common.gc.SessionTmpPaths.osTmpRootOf(normalized) != null) {
+            Path redirected = ai.kompile.cli.common.gc.SessionTmpPaths.redirect(sessionId, normalized);
+            if (redirected == null) {
+                throw new ToolExecutionException(
+                        "Writes to " + normalized + " are banned and this session has no scratch"
+                                + " directory to redirect into. Write inside the project instead.",
+                        true);
+            }
+            noteTmpRedirect(ai.kompile.cli.common.gc.SessionTmpPaths.redirectNote(normalized, redirected));
+            return redirected;
         }
         return resolvePath(path);
     }

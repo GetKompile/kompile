@@ -153,12 +153,12 @@ class AgenticChatLoopDeflectionReceiptTest {
                 ToolCallOutput call = new ToolCallOutput();
                 call.id = "diagnostic";
                 call.name = "bash";
-                call.arguments = MAPPER.createObjectNode().put("command", "mvn test -Dtest=FailureTest");
+                call.arguments = MAPPER.createObjectNode().put("command", "git status --porcelain");
                 result.toolCalls.add(call);
             } else if (calls == 1) {
                 var activity = getProviderActivityListener();
                 assertNotNull(activity);
-                activity.onToolStart("native-diagnostic", "bash", "{\"command\":\"mvn test\"}");
+                activity.onToolStart("native-diagnostic", "bash", "{\"command\":\"git status\"}");
                 activity.onToolComplete("native-diagnostic", "bash", "a test failed", 1, true);
             }
             if (mode == Mode.DETACHED && calls == 4) {

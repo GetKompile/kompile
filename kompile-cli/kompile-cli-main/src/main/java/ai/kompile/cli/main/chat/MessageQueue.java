@@ -27,6 +27,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -116,6 +117,7 @@ public class MessageQueue {
     private final Path queueFile;
     private final ObjectMapper objectMapper;
     private volatile Runnable changeListener;
+    private volatile String saveFailure = "";
 
     /**
      * Installs the owning view's invalidation callback. It must only schedule a
@@ -383,15 +385,46 @@ public class MessageQueue {
      */
     private void saveQueue() {
         try {
-            String json = objectMapper.writeValueAsString(queue);
-            Files.writeString(queueFile, json);
-        } catch (IOException e) {
-            // Silently fail - queue is in-memory primary
-            System.err.println("Warning: Failed to save message queue: " + e.getMessage());
+            writeQueue();
         } finally {
             // The live queue changed even if persistence failed. In particular,
             // dequeue/takeForSend must not wait for later output to invalidate its preview.
             notifyChange();
+        }
+    }
+
+    /** Why the queue is not on disk right now; empty when it is. */
+    public String saveFailure() {
+        return saveFailure;
+    }
+
+    /**
+     * Write the queue again if the last write failed.
+     *
+     * @return whether the queue as it stands is on disk, so a chat that ends now loses nothing
+     */
+    public synchronized boolean ensureSaved() {
+        if (!saveFailure.isEmpty()) writeQueue();
+        return saveFailure.isEmpty();
+    }
+
+    /** Written beside the file and moved over it, so a crash mid-write cannot truncate the queue. */
+    private void writeQueue() {
+        try {
+            String json = objectMapper.writeValueAsString(queue);
+            Path target = queueFile.toAbsolutePath();
+            Path temp = Files.createTempFile(target.getParent(), "." + target.getFileName(), ".tmp");
+            try {
+                Files.writeString(temp, json);
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+            saveFailure = "";
+        } catch (IOException e) {
+            // The queue still works from memory; whoever needs it durable asks ensureSaved().
+            saveFailure = e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
+            System.err.println("Warning: Failed to save message queue: " + e.getMessage());
         }
     }
 
