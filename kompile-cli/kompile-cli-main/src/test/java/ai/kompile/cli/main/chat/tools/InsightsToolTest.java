@@ -67,7 +67,7 @@ class InsightsToolTest {
         List<String> topics = new ArrayList<>();
         tool.parameterSchema().path("properties").path("topic").path("enum").forEach(t -> topics.add(t.asText()));
 
-        assertEquals(List.of("judge", "tools", "tests", "crawl", "graph", "overview"), topics);
+        assertEquals(List.of("judge", "tools", "tests", "disk", "messages", "crawl", "graph", "overview"), topics);
         assertSame(McpToolAnnotations.READ_ONLY, tool.mcpAnnotations());
         assertEquals("read", tool.permissionKey());
         assertTrue(tool.compactHint().length() <= 180, tool.compactHint());
@@ -200,7 +200,7 @@ class InsightsToolTest {
         ToolResult result = new InsightsTool(null).execute(params("weather", "rain tomorrow"), context("any-session"));
 
         assertTrue(result.isError());
-        assertEquals("Unknown insights topic 'weather'. Topics: judge, tools, tests, crawl, graph, overview",
+        assertEquals("Unknown insights topic 'weather'. Topics: judge, tools, tests, disk, messages, crawl, graph, overview",
                 result.getOutput());
     }
 

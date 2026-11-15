@@ -738,6 +738,11 @@ public class ScheduledLoopManager {
 
     // ── Interval parsing ──────────────────────────────────────────────
 
+    /** True for the /loop interval grammar: digits + s/m/h, optionally repeated ("2h30m"). */
+    static boolean isInterval(String text) {
+        return text != null && INTERVAL_PATTERN.matcher(text.strip()).matches();
+    }
+
     static long parseIntervalMs(String interval) {
         long totalMs = 0;
         Matcher m = INTERVAL_PART.matcher(interval.toLowerCase());

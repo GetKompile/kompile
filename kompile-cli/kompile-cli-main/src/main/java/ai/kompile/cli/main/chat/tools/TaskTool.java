@@ -357,6 +357,10 @@ public class TaskTool implements CliTool {
             }
             return ToolResult.success("subagent:" + agentType, result, metadata);
         } catch (Exception e) {
+            if (e instanceof InterruptedException || context.isAborted()) {
+                // Startup cancellation is a deliberate cancel, not a failed delegation.
+                throw new ToolExecutionException("Cancelled by user", e);
+            }
             return ToolResult.error("Subagent execution failed: " + e.getMessage());
         }
     }

@@ -84,6 +84,8 @@ stage_binary "kompile-cli/kompile-agent-cli/target/kompile-agent" "kompile-agent
 stage_binary "kompile-cli/kompile-app-cli/target/kompile-app-cli" "kompile-app-cli" true
 stage_binary "kompile-cli/kompile-model-cli/target/kompile-model" "kompile-model" true
 stage_binary "kompile-cli/kompile-component-cli/target/kompile-component" "kompile-component" true
+# Model-free remote request CLI: required alongside its sibling CLIs.
+stage_binary "kompile-cli/kompile-cli-remote/target/kompile-remote" "kompile-remote" true
 stage_binary "kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app" "kompile-server" true
 
 # Local MCP runtime artifacts are native-only. Fail assembly early rather than

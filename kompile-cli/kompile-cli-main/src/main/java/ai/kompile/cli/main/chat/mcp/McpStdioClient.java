@@ -32,6 +32,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /** Minimal JSON-lines MCP client for bundle-declared stdio servers. */
 final class McpStdioClient implements AutoCloseable {
@@ -315,12 +316,26 @@ final class McpStdioClient implements AutoCloseable {
     }
 
     JsonNode callTool(String name, JsonNode arguments) throws IOException {
+        return callTool(name, arguments, null);
+    }
+
+    /**
+     * Cooperative cancellation: the supplier is polled while waiting for the
+     * response. When it fires, the server receives {@code notifications/cancelled}
+     * so it can stop any work the call started, and the wait ends with a
+     * {@link McpCancelledException} instead of a transport failure.
+     */
+    JsonNode callTool(String name, JsonNode arguments, BooleanSupplier cancelled) throws IOException {
         ObjectNode params = mapper.createObjectNode().put("name", name);
         params.set("arguments", arguments == null ? mapper.createObjectNode() : arguments);
-        return request("tools/call", params);
+        return request("tools/call", params, cancelled);
     }
 
     private JsonNode request(String method, JsonNode params) throws IOException {
+        return request(method, params, null);
+    }
+
+    private JsonNode request(String method, JsonNode params, BooleanSupplier cancelled) throws IOException {
         long id = nextId.getAndIncrement();
         ObjectNode request = mapper.createObjectNode()
                 .put("jsonrpc", "2.0")
@@ -336,7 +351,7 @@ final class McpStdioClient implements AutoCloseable {
                 output.write(mapper.writeValueAsString(request));
                 output.write('\n');
                 output.flush();
-                return readResponse(id);
+                return readResponse(id, cancelled);
             } catch (IOException failure) {
                 poisonIfRetainingChild(failure);
                 throw failure;
@@ -360,6 +375,22 @@ final class McpStdioClient implements AutoCloseable {
         }
     }
 
+    /**
+     * Tell the server to stop the in-flight request (MCP notifications/cancelled).
+     * Best effort: a failing write never masks the cancellation itself, and the
+     * cancel is a deliberate outcome, not new transport uncertainty.
+     */
+    private void sendCancellation(long id) {
+        try {
+            ObjectNode params = mapper.createObjectNode()
+                    .put("requestId", id)
+                    .put("reason", "user interrupt");
+            notify("notifications/cancelled", params);
+        } catch (IOException | RuntimeException ignored) {
+            // The caller still fails fast with a McpCancelledException.
+        }
+    }
+
     private void requireUsable() throws IOException {
         if (closed.get()) throw new IOException("MCP stdio client is closed");
         if (poisonFailure != null) {
@@ -373,9 +404,19 @@ final class McpStdioClient implements AutoCloseable {
     }
 
     private JsonNode readResponse(long id) throws IOException {
+        return readResponse(id, null);
+    }
+
+    private JsonNode readResponse(long id, BooleanSupplier cancelled) throws IOException {
         long deadlineNanos = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(responseTimeoutMillis);
         while (true) {
+            // Cancel is checked before consuming queued events, so an already-arrived
+            // response is never discarded in favor of a late user cancel.
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                sendCancellation(id);
+                throw new McpCancelledException("MCP request id=" + id + " cancelled by user");
+            }
             long remainingNanos = deadlineNanos - System.nanoTime();
             if (remainingNanos <= 0) {
                 if (!retainChildOnTimeout) terminateTimedOutProcess();
@@ -386,6 +427,11 @@ final class McpStdioClient implements AutoCloseable {
             try {
                 event = readerEvents.poll(remainingNanos, TimeUnit.NANOSECONDS);
             } catch (InterruptedException e) {
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    sendCancellation(id);
+                    throw new McpCancelledException(
+                            "MCP request id=" + id + " cancelled by user", e);
+                }
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while waiting for MCP response id=" + id, e);
             }

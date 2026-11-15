@@ -2,6 +2,7 @@ package ai.kompile.cli.main.chat.config;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -13,6 +14,7 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -1403,5 +1405,236 @@ class OpenCodeServeClientTest {
                 "OpenCode transport must pin HTTP/1.1 to avoid the Bun h2c "
                         + "upgrade hang");
         client.close();
+    }
+
+    @Test
+    void bookkeepingFramesWhileSilentWarnAboutMissingOutput() throws Exception {
+        // The stall watchdog must key on visible output, not on raw frame
+        // arrival: session.status-style bookkeeping keeps the connection
+        // "alive" while the model streams nothing, so the old idle check never
+        // fired and output just sat silent until the turn deadline.
+        ExecutorService turnThread = Executors.newSingleThreadExecutor();
+        try (StallOpenCodeServer server = new StallOpenCodeServer("session-stall",
+                "{\"type\":\"session.updated\",\"properties\":{\"sessionID\":\"session-stall\"}}", 100);
+             OpenCodeServeClient client = server.client(objectMapper, shortIdlePolicy())) {
+            List<String> notices = new CopyOnWriteArrayList<>();
+            CountDownLatch warned = new CountDownLatch(1);
+            AtomicBoolean cancelled = new AtomicBoolean();
+            client.setCancellationCheck(cancelled::get);
+            Future<String> turn = turnThread.submit(() -> client.send(
+                    "opencode-go/deepseek-v4-pro", null, null, "hello", ignored -> { },
+                    new OpenCodeServeClient.ActivityListener() {
+                        @Override
+                        public void onToolStart(String callId, String name, String input) { }
+
+                        @Override
+                        public void onToolComplete(String callId, String name, String output,
+                                                   int exitCode, boolean error) { }
+
+                        @Override
+                        public void onTokenUsage(long input, long output,
+                                                 long cacheRead, long cacheCreation) { }
+
+                        @Override
+                        public void onNotice(String notice) {
+                            notices.add(notice);
+                            warned.countDown();
+                        }
+                    }));
+            assertTrue(server.turnStarted.await(10, TimeUnit.SECONDS),
+                    "the turn never reached the server");
+
+            assertTrue(warned.await(10, TimeUnit.SECONDS),
+                    "a silent turn behind busy bookkeeping frames must warn: " + notices);
+            assertTrue(notices.get(0).contains("no visible output"), notices.toString());
+
+            cancelled.set(true);
+            assertThrows(ExecutionException.class, () -> turn.get(10, TimeUnit.SECONDS));
+        } finally {
+            turnThread.shutdownNow();
+        }
+    }
+
+    @Test
+    void lostEventStreamNotifiesMidTurn() throws Exception {
+        // The /event lane dying mid-turn is why live output silently stops:
+        // degraded mode disabled the idle watchdog entirely, so nothing was
+        // reported until the 30-minute turn deadline. Report it immediately.
+        ExecutorService turnThread = Executors.newSingleThreadExecutor();
+        try (StallOpenCodeServer server = new StallOpenCodeServer("session-degraded", null, 0);
+             OpenCodeServeClient client = server.client(objectMapper, shortIdlePolicy())) {
+            List<String> notices = new CopyOnWriteArrayList<>();
+            CountDownLatch degraded = new CountDownLatch(1);
+            AtomicBoolean cancelled = new AtomicBoolean();
+            client.setCancellationCheck(cancelled::get);
+            Future<String> turn = turnThread.submit(() -> client.send(
+                    "opencode-go/deepseek-v4-pro", null, null, "hello", ignored -> { },
+                    new OpenCodeServeClient.ActivityListener() {
+                        @Override
+                        public void onToolStart(String callId, String name, String input) { }
+
+                        @Override
+                        public void onToolComplete(String callId, String name, String output,
+                                                   int exitCode, boolean error) { }
+
+                        @Override
+                        public void onTokenUsage(long input, long output,
+                                                 long cacheRead, long cacheCreation) { }
+
+                        @Override
+                        public void onNotice(String notice) {
+                            notices.add(notice);
+                            degraded.countDown();
+                        }
+                    }));
+            assertTrue(server.turnStarted.await(10, TimeUnit.SECONDS),
+                    "the turn never reached the server");
+
+            assertTrue(degraded.await(10, TimeUnit.SECONDS),
+                    "a lost event stream must be reported mid-turn: " + notices);
+            assertTrue(notices.get(0).contains("live output stream is gone"),
+                    notices.toString());
+
+            cancelled.set(true);
+            assertThrows(ExecutionException.class, () -> turn.get(10, TimeUnit.SECONDS));
+        } finally {
+            turnThread.shutdownNow();
+        }
+    }
+
+    @Test
+    void flowingOutputDoesNotTriggerTheStallWarning() throws Exception {
+        // Deltas feed the output clock: a turn that streams normally never
+        // warns, even well past the idle timeout.
+        ExecutorService turnThread = Executors.newSingleThreadExecutor();
+        try (StallOpenCodeServer server = new StallOpenCodeServer("session-flowing",
+                "{\"type\":\"message.part.delta\",\"properties\":{\"sessionID\":\"session-flowing\"," +
+                        "\"partID\":\"p1\",\"field\":\"text\",\"delta\":\"x\"}}", 100);
+             OpenCodeServeClient client = server.client(objectMapper, shortIdlePolicy())) {
+            List<String> notices = new CopyOnWriteArrayList<>();
+            StringBuilder streamed = new StringBuilder();
+            AtomicBoolean cancelled = new AtomicBoolean();
+            client.setCancellationCheck(cancelled::get);
+            Future<String> turn = turnThread.submit(() -> client.send(
+                    "opencode-go/deepseek-v4-pro", null, null, "hello", streamed::append,
+                    new OpenCodeServeClient.ActivityListener() {
+                        @Override
+                        public void onToolStart(String callId, String name, String input) { }
+
+                        @Override
+                        public void onToolComplete(String callId, String name, String output,
+                                                   int exitCode, boolean error) { }
+
+                        @Override
+                        public void onTokenUsage(long input, long output,
+                                                 long cacheRead, long cacheCreation) { }
+
+                        @Override
+                        public void onNotice(String notice) {
+                            notices.add(notice);
+                        }
+                    }));
+            assertTrue(server.turnStarted.await(10, TimeUnit.SECONDS),
+                    "the turn never reached the server");
+
+            Thread.sleep(2500); // 2.5x the policy's 1-second idle timeout
+
+            assertTrue(notices.isEmpty(), "streaming output must not warn: " + notices);
+            assertFalse(streamed.isEmpty(), "the deltas must stream");
+
+            cancelled.set(true);
+            assertThrows(ExecutionException.class, () -> turn.get(10, TimeUnit.SECONDS));
+        } finally {
+            turnThread.shutdownNow();
+        }
+    }
+
+    private static ProviderConnectivityPolicy shortIdlePolicy() {
+        return new ProviderConnectivityPolicy(
+                Duration.ofSeconds(1), Duration.ofSeconds(3),
+                Duration.ofMillis(100), Duration.ofSeconds(1),
+                3, Duration.ofMillis(5), Duration.ofMillis(20));
+    }
+
+    /**
+     * Stand-in for {@code opencode serve} whose turn hangs while its event bus
+     * emits a fixed frame on an interval — or whose event bus fails outright,
+     * to exercise the degraded-lane notice.
+     */
+    private static final class StallOpenCodeServer implements AutoCloseable {
+
+        final CountDownLatch turnStarted = new CountDownLatch(1);
+        final CountDownLatch aborted = new CountDownLatch(1);
+        final AtomicInteger abortCalls = new AtomicInteger();
+
+        private final String sessionId;
+        private final String frame;
+        private final long frameEveryMillis;
+        private final ExecutorService handlers = Executors.newCachedThreadPool();
+        private final HttpServer server;
+
+        StallOpenCodeServer(String sessionId, String frame, long frameEveryMillis)
+                throws IOException {
+            this.sessionId = sessionId;
+            this.frame = frame;
+            this.frameEveryMillis = frameEveryMillis;
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            // The turn and event handlers block, so each exchange needs its own thread.
+            server.setExecutor(handlers);
+            server.createContext("/event", exchange -> {
+                if (frame == null) {
+                    exchange.sendResponseHeaders(503, -1);
+                    exchange.close();
+                    return;
+                }
+                exchange.sendResponseHeaders(200, 0);
+                OutputStream out = exchange.getResponseBody();
+                try {
+                    while (!aborted.await(frameEveryMillis, TimeUnit.MILLISECONDS)) {
+                        out.write(("data: " + frame + "\n\n").getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    exchange.close();
+                }
+            });
+            server.createContext("/session/" + sessionId + "/message", exchange -> {
+                exchange.getRequestBody().readAllBytes();
+                turnStarted.countDown();
+                try {
+                    aborted.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                respond(exchange, "{\"info\":{\"role\":\"assistant\","
+                        + "\"error\":{\"name\":\"MessageAbortedError\"}},\"parts\":[]}");
+            });
+            server.createContext("/session/" + sessionId + "/abort", exchange -> {
+                abortCalls.incrementAndGet();
+                aborted.countDown();
+                respond(exchange, "true");
+            });
+            server.start();
+        }
+
+        OpenCodeServeClient client(ObjectMapper objectMapper, ProviderConnectivityPolicy policy) {
+            return new OpenCodeServeClient(objectMapper, Path.of("."), HttpClient.newHttpClient(),
+                    "http://127.0.0.1:" + server.getAddress().getPort(), sessionId, policy);
+        }
+
+        private static void respond(HttpExchange exchange, String body) throws IOException {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+            handlers.shutdownNow();
+        }
     }
 }

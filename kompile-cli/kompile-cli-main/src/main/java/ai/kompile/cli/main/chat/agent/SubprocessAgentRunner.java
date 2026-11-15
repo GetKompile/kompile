@@ -102,6 +102,9 @@ public class SubprocessAgentRunner {
         this.reminderManager = reminderManager;
     }
 
+    /** Longest unfinished response line held back for its newline before it streams anyway. */
+    static final int MAX_PENDING_PARTIAL_LINE = 2000;
+
     private final TerminalRenderer renderer;
     private final AsciiRenderer ascii;
     private final PassthroughStreamParser parser = new PassthroughStreamParser();
@@ -153,6 +156,8 @@ public class SubprocessAgentRunner {
     private volatile String blockingNotice;
     /** Why this turn's child was refused or stopped by {@link SubagentContainment}; null otherwise. */
     private volatile String containmentNotice;
+    /** Whether this turn's response text reached the output consumer as it streamed. */
+    private volatile boolean responseStreamed;
 
     // Injected settings file path (for cleanup)
     volatile Path injectedSettingsFile;
@@ -276,7 +281,10 @@ public class SubprocessAgentRunner {
 
     public record NativeResult(int exitCode, String error, String nativeSessionId) { }
 
-    protected String resolveHeadlessBinary() { return resolveAgentBinary(agent); }
+    protected String resolveHeadlessBinary() { return resolveManagedBinary(); }
+
+    /** The binary a managed turn launches. Test seam for a scripted agent; production resolves PATH. */
+    protected String resolveManagedBinary() { return resolveAgentBinary(agent); }
 
     /** Test seam for a fake native adapter. Production always launches the managed command. */
     protected Process startHeadlessProcess(ProcessBuilder builder) throws IOException {
@@ -471,6 +479,11 @@ public class SubprocessAgentRunner {
     /** Returns the last detected fatal agent availability notice for the current turn. */
     public String getBlockingNotice() {
         return blockingNotice;
+    }
+
+    /** Whether the last turn's response already streamed to the output consumer. */
+    public boolean hasStreamedResponse() {
+        return responseStreamed;
     }
 
     /**
@@ -816,7 +829,7 @@ public class SubprocessAgentRunner {
         if (closed.get()) return "";
         // opencode now uses structured JSON output (opencode run --format json)
         // and is handled by the standard subprocess pipeline below.
-        String agentBinary = resolveAgentBinary(agent);
+        String agentBinary = resolveManagedBinary();
         if (agentBinary == null) {
             blockingNotice = "agent '" + agent + "' is not installed or disabled";
             emitLine(renderer.red("  Agent '" + agent + "' unavailable: " + blockingNotice));
@@ -828,6 +841,7 @@ public class SubprocessAgentRunner {
         cancelSignal.set(false);
         blockingNotice = null;
         containmentNotice = null;
+        responseStreamed = false;
         if (refuseUncontainedChild()) return "";
         monitorSoftInterrupt = false;
         monitorInterruptReason = null;
@@ -1042,7 +1056,7 @@ public class SubprocessAgentRunner {
      * the streamed response from stdout via the PTY.
      */
     private String runTuiMessage(String message, ChatHistory history, ChatSessionMetrics metrics) {
-        String agentBinary = resolveAgentBinary(agent);
+        String agentBinary = resolveManagedBinary();
         if (agentBinary == null) {
             emitLine(renderer.red("  Agent '" + agent + "' not found on PATH."));
             emitLine(renderer.dim("  Supported agents: " + String.join(", ",
@@ -1051,6 +1065,7 @@ public class SubprocessAgentRunner {
         }
 
         cancelSignal.set(false);
+        responseStreamed = false;
         monitorSoftInterrupt = false;
         monitorInterruptReason = null;
         currentToolName = null;
@@ -1254,6 +1269,7 @@ public class SubprocessAgentRunner {
             emitLine("");
         }
         emitLine("  " + stripped);
+        responseStreamed = true;
         ft.append(stripped).append("\n");
     }
 
@@ -1313,6 +1329,7 @@ public class SubprocessAgentRunner {
                         emitLine("");
                     }
                     emitLine("  " + cleaned);
+                    responseStreamed = true;
                     fullText.append(cleaned).append("\n");
                 }
             }
@@ -1324,7 +1341,8 @@ public class SubprocessAgentRunner {
         }
     }
 
-    private void processEvent(PassthroughStreamParser.PassthroughEvent event,
+    /** Package-private so tests can stream parsed events through the renderer. */
+    void processEvent(PassthroughStreamParser.PassthroughEvent event,
                               StringBuilder fullText, List<String> toolCalls,
                               ChatSessionMetrics metrics, ChatHistory history,
                               TerminalRenderer.SpinnerHandle spinner,
@@ -1370,8 +1388,9 @@ public class SubprocessAgentRunner {
                 interruptForMonitor(decision);
                 return;
             }
-            // Flush immediately so output streams in real time
-            flushPendingText(pendingText, spinner, spinnerStopped);
+            // Stream each line as it completes. A chunk is a token or two, and every emitted
+            // line ends a line, so flushing partial text gave consumers one token per line.
+            flushCompleteLines(pendingText, spinner, spinnerStopped);
             if (currentToolName == null) {
                 updateActivity(getAgentDisplayName() + ": generating...");
             }
@@ -1548,21 +1567,45 @@ public class SubprocessAgentRunner {
         return count;
     }
 
-    private void flushPendingText(StringBuilder pendingText,
+    /** Emit all buffered response text, including an unfinished last line. Package-private for tests. */
+    void flushPendingText(StringBuilder pendingText,
                                    TerminalRenderer.SpinnerHandle spinner,
                                    AtomicBoolean spinnerStopped) {
         if (pendingText.length() == 0) return;
+        emitResponseText(pendingText.toString(), spinner, spinnerStopped);
+        pendingText.setLength(0);
+    }
 
+    /**
+     * Emit the complete lines of {@code pendingText} and keep its unfinished last line, which
+     * the next newline, tool call or turn end flushes. A partial line longer than
+     * {@link #MAX_PENDING_PARTIAL_LINE} is emitted anyway so a run-on paragraph still streams.
+     */
+    private void flushCompleteLines(StringBuilder pendingText,
+                                    TerminalRenderer.SpinnerHandle spinner,
+                                    AtomicBoolean spinnerStopped) {
+        int end = pendingText.lastIndexOf("\n");
+        if (end < 0) {
+            if (pendingText.length() >= MAX_PENDING_PARTIAL_LINE) flushPendingText(pendingText, spinner, spinnerStopped);
+            return;
+        }
+        String complete = pendingText.substring(0, end);
+        pendingText.delete(0, end + 1);
+        // Emitted even when empty: a lone newline is the blank line between paragraphs.
+        emitResponseText(complete, spinner, spinnerStopped);
+    }
+
+    private void emitResponseText(String text, TerminalRenderer.SpinnerHandle spinner,
+                                  AtomicBoolean spinnerStopped) {
         if (spinnerStopped.compareAndSet(false, true)) {
             spinner.stop();
             emitLine("");
         }
-
-        String rendered = ascii.renderMarkdown(pendingText.toString());
+        String rendered = ascii.renderMarkdown(text);
         for (String rl : rendered.split("\n", -1)) {
             emitLine("  " + rl);
         }
-        pendingText.setLength(0);
+        responseStreamed = true;
     }
 
     /**
@@ -1912,6 +1955,7 @@ public class SubprocessAgentRunner {
                 disallowed.addAll(SubagentDelegationGuard.CLAUDE_DISALLOWED);
             }
             disallowed.addAll(SubagentDelegationGuard.nativeShellGuard(injected));
+            disallowed.addAll(SubagentDelegationGuard.messageToolGuard(injected));
             if (!disallowed.isEmpty()) {
                 command = prependGlobalOptions(command, List.of("--disallowedTools="
                         + String.join(",", disallowed)));

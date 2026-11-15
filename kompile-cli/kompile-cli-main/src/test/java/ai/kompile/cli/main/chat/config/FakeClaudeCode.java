@@ -18,6 +18,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -188,6 +189,16 @@ public final class FakeClaudeCode {
         Field field = DirectLlmClient.class.getDeclaredField("claudeServeClient");
         field.setAccessible(true);
         field.set(client, new ClaudeCliClient(workingDirectory, sessionId, binary()));
+        isolatePolicyEnvironment(client);
+    }
+
+    /**
+     * A fake Claude reads only the test's settings files: the shell running the build
+     * (Claude Code itself exports CLAUDE_CODE_AUTO_COMPACT_WINDOW) must not change them.
+     */
+    public static DirectLlmClient isolatePolicyEnvironment(DirectLlmClient client) {
+        client.setClaudePolicyEnvironment(Map.of());
+        return client;
     }
 
     /**
@@ -196,6 +207,7 @@ public final class FakeClaudeCode {
      */
     public void installBinary(DirectLlmClient client) {
         client.setClaudeBinaryOverride(binary());
+        isolatePolicyEnvironment(client);
     }
 
     /** One line per process started: its arguments. */

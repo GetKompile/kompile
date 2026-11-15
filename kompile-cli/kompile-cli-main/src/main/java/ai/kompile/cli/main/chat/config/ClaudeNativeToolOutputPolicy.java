@@ -128,7 +128,8 @@ final class ClaudeNativeToolOutputPolicy {
         }
         notes.add(tool + " " + field + ": " + text.length() + " characters retained as ref:" + handle
                 + ". Retrieve with fetch_result(result_id=\"" + handle
-                + "\", offset=1, limit=40), optionally pattern=<regex>. Follow nextOffset/character_offset "
+                + "\", offset=1, limit=40), optionally pattern=<regex>; for several windows or handles use one "
+                + "fetch_result_batch(requests=[...]) call. Follow nextOffset/character_offset "
                 + "for long-line continuation. Do not re-run the command or bulk-read the transcript to recover it.");
         return prefix(text);
     }

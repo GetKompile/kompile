@@ -85,12 +85,33 @@ public final class CompactionWorkingSet {
      */
     public static String reloadFor(List<CompactionService.ConversationEntry> covered,
                                    Path workingDirectory, int maxChars, ObjectMapper mapper) {
-        CompactionWorkingSet set = new CompactionWorkingSet(workingDirectory, maxChars);
+        return reloadFor(covered, workingDirectory, maxChars, mapper, false);
+    }
+
+    /**
+     * {@link #reloadFor(List, Path, int, ObjectMapper)} for a checkpoint that may cover the
+     * prompt of the turn still running. When {@code promptCovered}, nothing delivers that
+     * prompt's reminders and persistent memory again until the next user message, so the
+     * reload carries them: the reminders it held and the memory index as it is on disk now.
+     */
+    public static String reloadFor(List<CompactionService.ConversationEntry> covered,
+                                   Path workingDirectory, int maxChars, ObjectMapper mapper,
+                                   boolean promptCovered) {
+        // The memory index and reminders get room of their own: maxChars budgets the
+        // memory files and skills, and must not be spent on what every turn carries.
+        int budget = promptCovered ? maxChars + MemoryTool.MAX_CONTEXT_INDEX_CHARS + 2_000 : maxChars;
+        CompactionWorkingSet set = new CompactionWorkingSet(workingDirectory, budget);
+        if (promptCovered) {
+            set.recordPrompt("", MemoryTool.loadMemoryForContext(set.workingDirectory));
+        }
         Map<String, CompactionService.ConversationEntry> calls = new HashMap<>();
         for (CompactionService.ConversationEntry entry : covered) {
             if (entry == null || entry.content == null) continue;
             switch (entry.type) {
-                case USER -> set.recordSkills(entry.content);
+                case USER -> {
+                    if (promptCovered) set.recordPrompt(entry.content, null);
+                    else set.recordSkills(entry.content);
+                }
                 case SYSTEM -> {
                     if (entry.content.contains(OPEN)) set.carryForward(entry.content);
                 }

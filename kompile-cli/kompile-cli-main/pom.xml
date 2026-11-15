@@ -32,6 +32,8 @@
     <properties>
         <!-- Ant's exec task must use npm.cmd on Windows; Unix uses npm. -->
         <npm.executable>npm</npm.executable>
+        <!-- Man-page/asciidoc generation dominates test-run output; -DskipManPages=true quiets it. -->
+        <skipManPages>false</skipManPages>
     </properties>
 
     <dependencies>
@@ -785,6 +787,9 @@
                     </execution>
                 </executions>
                 <configuration>
+                    <!-- exec-maven-plugin 3.x renamed skipExec → skip; skipExec was ignored
+                         (maven logged "Parameter 'skipExec' is unknown") so -DskipManPages did nothing. -->
+                    <skip>${skipManPages}</skip>
                     <includeProjectDependencies>true</includeProjectDependencies>
                     <includePluginDependencies>true</includePluginDependencies>
                     <blockSystemExit>true</blockSystemExit>
@@ -807,6 +812,10 @@
                 <groupId>org.asciidoctor</groupId>
                 <artifactId>asciidoctor-maven-plugin</artifactId>
                 <version>2.2.6</version>
+                <configuration>
+                    <skip>${skipManPages}</skip>
+                    <sourceDirectory>${project.build.directory}/generated-picocli-docs</sourceDirectory>
+                </configuration>
                 <executions>
                     <execution>
                         <id>output-html</id>
@@ -829,9 +838,6 @@
                         </configuration>
                     </execution>
                 </executions>
-                <configuration>
-                    <sourceDirectory>${project.build.directory}/generated-picocli-docs</sourceDirectory>
-                </configuration>
             </plugin>
 
             <plugin>
@@ -852,6 +858,9 @@
                              dedicated child-process bridge has its own process-level contract test. -->
                         <kompile.local.learning.subprocess.enabled>false</kompile.local.learning.subprocess.enabled>
                         <kompile.local.learning.inlineFallback>true</kompile.local.learning.inlineFallback>
+                        <!-- Test JVMs launch background commands too: keep their process leases (and so
+                             the box-wide watchdog's view) away from the developer's live sessions. -->
+                        <kompile.process.leases.dir>${project.build.directory}/process-leases</kompile.process.leases.dir>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>

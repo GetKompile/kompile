@@ -99,9 +99,16 @@ class ChatCompleterTest {
     }
 
     @Test
-    void dashboardCompletesDeterministicControls() {
+    void dashboardCompletesControlsAndCollapsedTopics() {
         Set<String> values = candidateValues(complete("/dashboard "));
-        assertEquals(Set.of("refresh", "show", "hide", "status"), values);
+        assertTrue(values.containsAll(Set.of("refresh", "show", "hide", "status")), values.toString());
+        assertTrue(values.containsAll(Set.of("tools", "disk", "messages", "timeline")), values.toString());
+    }
+
+    @Test
+    void dashboardMessagesTopicSelectorIsCompletable() {
+        Set<String> messages = candidateValues(complete("/dashboard-messages "));
+        assertTrue(messages.contains("session:"), messages.toString());
     }
 
     @Test
@@ -207,7 +214,8 @@ class ChatCompleterTest {
                 "/rag", "/agents", "/local-agents",
                 "/agent", "/local-agent", "/config", "/sessions", "/ask", "/btw",
                 "/agent-chat", "/conversations", "/transcript", "/memory",
-                "/recall", "/reminder", "/reminder-global", "/permissions", "/todos",
+                "/recall", "/reminder", "/reminder-global", "/policy-enforce",
+                "/policy-enforce-global", "/permissions", "/todos",
                 "/todos-ongoing", "/todos-completed", "/todos-canceled",
                 "/plan", "/title", "/queue",
                 "/queues", "/queue-send", "/queue-send-all", "/queue-remove",
@@ -458,6 +466,15 @@ class ChatCompleterTest {
                 candidateValues(complete("/reminder ")));
         assertEquals(Set.of("list", "add", "clear"),
                 candidateValues(complete("/reminder-global ")));
+    }
+
+    @Test
+    void policyEnforceSubArgs() {
+        Set<String> expected = Set.of("status", "add", "list", "remove", "clear", "every", "off", "reset", "agent", "run");
+        assertEquals(expected, candidateValues(complete("/policy-enforce ")));
+        assertEquals(expected, candidateValues(complete("/policy-enforce-global ")));
+        assertTrue(ChatCommandCatalog.isBuiltin("policy-enforce"));
+        assertTrue(ChatCommandCatalog.isBuiltin("policy-enforce-global"));
     }
 
     @Test

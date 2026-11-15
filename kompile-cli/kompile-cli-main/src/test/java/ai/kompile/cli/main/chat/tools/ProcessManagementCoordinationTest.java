@@ -177,6 +177,68 @@ class ProcessManagementCoordinationTest {
         }
     }
 
+    @Test
+    void monitorResolvesSharedPoolProcessesByCoordinationId(@TempDir Path tempDir) throws Exception {
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        CoordinationStateManager owner = new CoordinationStateManager(
+                tempDir, "mcp-owner-2", mapper, tempDir.resolve("system-coordination"));
+        CoordinationStateManager watcher = new CoordinationStateManager(
+                tempDir, "watcher-chat", mapper, tempDir.resolve("system-coordination"));
+        BackgroundProcessManager watcherProcesses = new BackgroundProcessManager("watcher-chat", tempDir);
+        try {
+            owner.registerAgent("MCP stdio tool session", "watcher-chat", "claude", 1,
+                    ProcessHandle.current().pid(), "tool-transcript", null);
+            owner.publishProcess("proc-shared", "mvn -o verify", "Owner build",
+                    4242L, "RUNNING", null, "codex");
+            ProcessManagementTool tool = new ProcessManagementTool(watcherProcesses, watcher);
+            PermissionService permissions = new PermissionService();
+            permissions.setAutoApproveAll(true);
+            ToolContext context = new ToolContext(
+                    "tool-transcript", AgentConfig.builder("coder").build(),
+                    permissions, tempDir, new ToolRegistry(mapper));
+
+            ObjectNode monitor = mapper.createObjectNode();
+            monitor.put("action", "monitor");
+            monitor.put("process_id", "mcp-owner-2/proc-shared");
+            monitor.put("monitor_message", "wake on build");
+            ToolResult result = tool.execute(monitor, context);
+            assertFalse(result.isError(), result::getOutput);
+            assertEquals("shared", String.valueOf(result.getMetadata().get("scope")));
+
+            // A mirror row was projected at once and carries the one-shot monitor.
+            BackgroundProcessManager.ProcessEntry mirrored = watcherProcesses.listAll().stream()
+                    .filter(entry -> entry.getKind() == BackgroundProcessManager.ProcessKind.SHARED
+                            && "proc-shared".equals(entry.getMetadata().get("sharedProcessId")))
+                    .findFirst().orElse(null);
+            assertNotNull(mirrored, "the shared process must be projected locally");
+            assertTrue(mirrored.isRunning());
+            assertNotNull(watcherProcesses.getMonitor(mirrored.getId()));
+            assertNull(watcher.queryProcesses().stream()
+                            .filter(entry -> "proc-shared".equals(entry.getProcessId()))
+                            .findFirst().orElseThrow().getMonitorMessage(),
+                    "the owner's monitor flag must stay untouched");
+
+            // stream on a running shared process registers the monitor, it does not refuse.
+            ObjectNode stream = mapper.createObjectNode();
+            stream.put("action", "stream");
+            stream.put("process_id", "proc-shared");
+            ToolResult streamed = tool.execute(stream, context);
+            assertFalse(streamed.isError(), streamed::getOutput);
+            assertEquals("shared", String.valueOf(streamed.getMetadata().get("scope")));
+
+            // unmonitor resolves through the same id forms.
+            ObjectNode unmonitor = mapper.createObjectNode();
+            unmonitor.put("action", "unmonitor");
+            unmonitor.put("process_id", "mcp-owner-2/proc-shared");
+            assertFalse(tool.execute(unmonitor, context).isError());
+            assertNull(watcherProcesses.getMonitor(mirrored.getId()));
+        } finally {
+            watcherProcesses.close();
+            owner.shutdown();
+            watcher.shutdown();
+        }
+    }
+
     private static ProcessCoordEntry onlyProcess(CoordinationStateManager coordinator) {
         List<ProcessCoordEntry> entries = coordinator.queryProcesses();
         assertEquals(1, entries.size(), "published: " + entries);

@@ -12,12 +12,17 @@ import static org.junit.jupiter.api.Assertions.*;
 class SystemPressureConfigTest {
     @TempDir Path dir;
 
-    @Test void defaultsAreOptInAndCpuUtilizationDoesNotKillOrdinaryBuilds() {
+    @Test void defaultsGuardHostRamOnlyAndReapIdleCommandsAfterAnHour() {
         var settings = SystemPressureConfig.settings(SystemPressureConfig.defaults());
-        assertFalse(settings.enabled());
+        assertTrue(settings.enabled());
+        assertEquals(85, settings.thresholds().get("ram"));
+        // CPU load, a full GPU allocator pool and GPU utilization are normal for builds and tests.
         assertEquals(0, settings.thresholds().get("cpu"));
+        assertEquals(0, settings.thresholds().get("gpuMemory"));
         assertEquals(0, settings.thresholds().get("gpuUtilization"));
-        assertEquals(90, settings.thresholds().get("ram"));
+        assertFalse(settings.gpuThresholds());
+        assertEquals(60, settings.idleTimeoutMinutes());
+        assertEquals(256, settings.minKillRssMb());
     }
 
     @Test void userAndProjectScalarsAndResourceThresholdsInheritIndependently() throws Exception {
@@ -30,14 +35,15 @@ class SystemPressureConfigTest {
         assertEquals(4, settings.breachCount());
         assertEquals(85, settings.thresholds().get("cpu"));
         assertEquals(93, settings.thresholds().get("ram"));
-        assertEquals(95, settings.thresholds().get("gpuMemory"));
+        assertEquals(0, settings.thresholds().get("gpuMemory"));
     }
 
     @Test void invalidTypesRangesAndUnknownSettingsRejected() throws Exception {
         for (String patch : new String[]{"{\"enabled\":1}", "{\"intervalMs\":1}", "{\"breachCount\":1.5}",
                 "{\"cooldownMs\":0}", "{\"momentumAlpha\":0}", "{\"projectionSeconds\":-1}",
                 "{\"minMomentumPercentPerSecond\":0}", "{\"thresholds\":{\"cpu\":101}}",
-                "{\"thresholds\":{\"cpu\":\"90\"}}", "{\"unknown\":5}", "{\"thresholds\":{\"other\":5}}"}) {
+                "{\"thresholds\":{\"cpu\":\"90\"}}", "{\"unknown\":5}", "{\"thresholds\":{\"other\":5}}",
+                "{\"idleTimeoutMinutes\":-1}", "{\"idleTimeoutMinutes\":1.5}", "{\"minKillRssMb\":-1}"}) {
             var config = SystemPressureConfig.defaults();
             var parsed = JsonUtils.standardMapper().readTree(patch);
             assertThrows(IllegalArgumentException.class, () -> {

@@ -161,17 +161,12 @@ public class AmbientMemoryGardener {
         return files;
     }
 
-    private void detectDuplicates(List<MemoryFile> files, GardenReport report) {
-        Map<String, List<MemoryFile>> byName = files.stream()
-            .collect(Collectors.groupingBy(f -> f.name.toLowerCase()));
-
-        for (Map.Entry<String, List<MemoryFile>> entry : byName.entrySet()) {
-            if (entry.getValue().size() > 1) {
-                List<String> paths = entry.getValue().stream()
-                    .map(f -> f.path.getFileName().toString())
-                    .collect(Collectors.toList());
-                report.addDuplicate("Possible duplicates for '" + entry.getKey() + "': " + paths);
-            }
+    /** The groups memory action=compact would collapse, so the report and the fix agree. */
+    private void detectDuplicates(List<MemoryFile> files, GardenReport report) throws IOException {
+        for (MemoryCompactor.Group group : MemoryCompactor.plan(memoryDir).groups()) {
+            List<String> merged = group.merged().stream().map(MemoryCompactor.Entry::fileName).toList();
+            report.addDuplicate(group.survivor().fileName() + " <- " + merged + " (" + group.reason()
+                + "); collapse with memory action=compact apply=true");
         }
     }
 

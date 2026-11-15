@@ -3,7 +3,9 @@ package ai.kompile.cli.main.chat.exec;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.ChatSessionMetrics;
+import ai.kompile.cli.main.chat.ChatTitleGenerator;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
+import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.chat.TokenUsageJournal;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.config.ChatConfig;
@@ -107,6 +109,7 @@ public final class HeadlessPassthroughRunner {
         SubprocessAgentRunner runner = null;
         Thread shutdown = null;
         ChatHistory history = null;
+        ChatTitleGenerator titleGeneration = null;
         StringBuilder answer = new StringBuilder();
         try {
             Path cwd = opts.workingDirectory().toRealPath();
@@ -165,6 +168,34 @@ public final class HeadlessPassthroughRunner {
             Runtime.getRuntime().addShutdownHook(shutdown);
             history = new ChatHistory(opts.sessionId());
             history.open(null, framework, false, cwd);
+            // Same first-prompt title policy as the standard headless runner: a
+            // provisional title from the prompt now, a model-generated one as
+            // soon as its isolated utility request answers.
+            String storedTitle = history.readSessionTitle();
+            boolean emptyTranscript = false;
+            if (opts.webInput() != null && storedTitle == null) {
+                try { emptyTranscript = history.readTurns().isEmpty(); }
+                catch (IOException ignored) { /* Unreadable history is not a new session. */ }
+            }
+            boolean generateTitle = opts.webInput() != null && storedTitle == null && emptyTranscript;
+            String fallbackTitle = generateTitle ? KompileTranscriptFormat.normalizeTitle(
+                    ReminderManager.stripReminderBlock(opts.webInput().rawInput())) : storedTitle;
+            if (generateTitle && fallbackTitle != null) history.logSessionTitle(fallbackTitle);
+            if (opts.webInput() != null && fallbackTitle != null)
+                events.accept(HeadlessRunEvent.sessionTitle(opts.sessionId(), fallbackTitle));
+            final ChatHistory titleHistory = history;
+            ChatConfig titleRoute = ChatTitleGenerator.vendorRoute(config, framework);
+            titleGeneration = generateTitle && fallbackTitle != null && opts.serverBaseUrl() == null
+                    && titleRoute != null
+                    ? ChatTitleGenerator.start(titleRoute, opts.workingDirectory(), opts.webInput().rawInput(), title -> {
+                        synchronized (titleHistory) {
+                            if (titleHistory.readTitleOverride() == null
+                                    && fallbackTitle.equals(titleHistory.readSessionTitle())) {
+                                titleHistory.logSessionTitle(title);
+                                events.accept(HeadlessRunEvent.sessionTitle(opts.sessionId(), title));
+                            }
+                        }
+                    }) : null;
             history.logUserMessage(opts.webInput() == null ? opts.prompt() : opts.webInput().rawInput());
             String pinnedFramework = framework;
             // Same per-request journal as terminal chats, so the project token timeline sees web turns.
@@ -256,6 +287,9 @@ public final class HeadlessPassthroughRunner {
             if (result.nativeSessionId() == null || result.nativeSessionId().isBlank())
                 throw new IllegalStateException("Native adapter returned no session id; this session cannot be resumed exactly");
             markTurnsSeen(opts.sessionId(), cwd, framework, history.readTurns().size(), err);
+            // Headless transports keep the event stream open until the bounded
+            // title request settles, exactly like the standard runner.
+            if (titleGeneration != null) titleGeneration.await();
             events.accept(HeadlessRunEvent.completed(opts.sessionId(), answer.toString(), 0, (int) toolCount[0]));
             writeAnswer(opts, out, answer.toString());
             return new HeadlessAgentRunner.Result(0, answer.toString(), opts.sessionId());
@@ -269,6 +303,7 @@ public final class HeadlessPassthroughRunner {
                 try { Runtime.getRuntime().removeShutdownHook(shutdown); } catch (IllegalStateException ignored) { }
             }
             if (runner != null) { runner.cancelHeadless(); runner.cleanup(); }
+            if (titleGeneration != null) titleGeneration.close();
             if (history != null) history.close();
         }
     }

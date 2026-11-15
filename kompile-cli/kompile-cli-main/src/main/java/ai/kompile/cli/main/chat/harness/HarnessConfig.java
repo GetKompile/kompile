@@ -113,6 +113,38 @@ public class HarnessConfig {
             ai.kompile.cli.main.coordination.EditEnforcement.DEFAULT.name().toLowerCase(java.util.Locale.ROOT);
 
     /**
+     * Script enforcer: blanket ban on programming-language execution in shell commands
+     * (python/node/java/perl/... and direct {@code ./x.py}-style execution), pushing reusable
+     * work into registered scripts run via the {@code script} tool. Default on; enforced by
+     * {@link ai.kompile.cli.main.chat.enforcer.ScriptEnforcerPolicy} inside the static shell
+     * mandate. The environment variable {@code KOMPILE_SCRIPT_ENFORCER=off|false|0} disables
+     * it for one process, {@code on|true|1} forces it on.
+     */
+    @JsonProperty private boolean scriptEnforcerEnabled = true;
+
+    /**
+     * Build enforcer: blanket ban on build tools (mvn/gradle/make/npm/cargo/...) running
+     * through raw shell tools (bash/process), pushing builds into the tracked {@code build}
+     * tool, which records build provenance (commit hash, session id, outputs, description).
+     * Default on; enforced by {@link ai.kompile.cli.main.chat.enforcer.BuildEnforcerPolicy}
+     * inside the static shell mandate. The environment variable
+     * {@code KOMPILE_BUILD_ENFORCER=off|false|0} disables it for one process,
+     * {@code on|true|1} forces it on.
+     */
+    @JsonProperty private boolean buildEnforcerEnabled = true;
+
+    /**
+     * Lane enforcer: ban on hand-rolled cross-session locks and queues in shell tools
+     * ({@code flock} and its siblings, and private scripts that take such a lock), pushing
+     * the wait for shared build/test capacity into the harness lane ({@code process launch}
+     * admission, its queue and wake). Default on; enforced by
+     * {@link ai.kompile.cli.main.chat.enforcer.LaneEnforcerPolicy} inside the static shell
+     * mandate. The environment variable {@code KOMPILE_LANE_ENFORCER=off|false|0} disables
+     * it for one process, {@code on|true|1} forces it on.
+     */
+    @JsonProperty private boolean laneEnforcerEnabled = true;
+
+    /**
      * Load config from disk, or return defaults if file doesn't exist.
      */
     public static HarnessConfig load() {

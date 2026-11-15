@@ -60,14 +60,17 @@ public class WriteTool implements CliTool {
                 "Use this tool for creating new files. For modifying existing files, " +
                 "prefer the edit tool which performs targeted string replacements. " +
                 "Parent directories are created automatically if they don't exist. " +
-                "Managed memory paths are rejected; use the memory tool instead.";
+                "Managed memory paths are rejected; use the memory tool instead. " +
+                "Writes to /tmp are banned and redirected into this session's scratch " +
+                "directory under ~/.kompile (the result reports the real path).";
     }
 
     @Override
     public String compactHint() {
         return "Create or OVERWRITE an entire file (no merge — provide the full final content). "
                 + "Use for NEW files; prefer edit to modify existing ones. Parent dirs are "
-                + "auto-created. Managed memory → memory tool.";
+                + "auto-created. Managed memory → memory tool. /tmp writes redirect to the "
+                + "session scratch dir under ~/.kompile.";
     }
 
     @Override

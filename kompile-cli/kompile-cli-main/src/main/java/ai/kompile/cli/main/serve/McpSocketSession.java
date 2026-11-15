@@ -38,6 +38,7 @@ import ai.kompile.cli.mcp.stdio.StdioEnforcerTool;
 import ai.kompile.cli.mcp.stdio.StdioMultiTaskTool;
 import ai.kompile.cli.mcp.stdio.StdioPostFeedbackTool;
 import ai.kompile.cli.mcp.stdio.StdioQuorumTaskTool;
+import ai.kompile.cli.mcp.stdio.TaskLineage;
 import ai.kompile.cli.mcp.stdio.StdioTaskTool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -526,6 +527,29 @@ public class McpSocketSession implements Runnable {
         sendNotification(om, "notifications/progress", params);
     }
 
+    /** Push a subscribed process's terminal state to this connection's agent (process_notify). */
+    private void notifyProcessCompletion(ObjectMapper om, ProcessNotificationHub.ProcessNotification notice) {
+        ObjectNode params = om.createObjectNode();
+        params.put("level", "info");
+        params.put("logger", "kompile.process");
+        ObjectNode data = params.putObject("data");
+        data.put("event", "process_completed");
+        data.put("process_id", notice.processId());
+        data.put("requested_id", notice.requestedId());
+        data.put("state", notice.state());
+        if (notice.exitCode() != null) data.put("exit_code", notice.exitCode().intValue());
+        data.put("description", notice.description() == null || notice.description().isBlank()
+                ? java.util.Objects.toString(notice.command(), "") : notice.description());
+        if (notice.duration() != null && !notice.duration().isBlank()) data.put("duration", notice.duration());
+        if (notice.endedAt() != null) data.put("ended_at", notice.endedAt().toString());
+        if (notice.outputFile() != null && !notice.outputFile().isBlank()) data.put("output_file", notice.outputFile());
+        if (notice.terminationReason() != null && !notice.terminationReason().isBlank()) {
+            data.put("termination_reason", notice.terminationReason());
+        }
+        data.put("message", notice.summary());
+        sendNotification(om, "notifications/message", params);
+    }
+
     /** Apply the same reference-backed delivery budget as stdio, preserving error status. */
     ObjectNode toolCallResult(ObjectMapper om, String toolName, ToolResult result, boolean fetchAvailable) {
         ToolResult delivered = fetchAvailable
@@ -550,6 +574,9 @@ public class McpSocketSession implements Runnable {
 
         String coordSessionId = "daemon-mcp-" + sessionId;
         coordinator = new CoordinationStateManager(wd, coordSessionId, om);
+        if (enforcerGuard != null) {
+            enforcerGuard.setCoordinationManager(coordinator);
+        }
         highMemoryToolCallGuard = new HighMemoryToolCallGuard(coordinator);
         coordinator.registerAgent("MCP daemon client session", null, "mcp-daemon", 0,
                 ProcessHandle.current().pid(), sessionId, null);
@@ -564,10 +591,16 @@ public class McpSocketSession implements Runnable {
         register(map, new FetchResultTool(resultReferenceCache), om, wd);
         register(map, new FetchResultBatchTool(resultReferenceCache), om, wd);
 
+        // build runs whitelisted build-tool commands and records provenance; build_provenance
+        // browses the ledger — the sanctioned path the build enforcer points builds at.
+        register(map, new BuildTool(), om, wd);
+        register(map, new BuildProvenanceTool(), om, wd);
+
         // Knowledge & memory (kompile-specific, always register)
         register(map, new TranscriptSearchTool(), om, wd);
         register(map, new ConversationImportTool(), om, wd);
         register(map, new MemoryTool(), om, wd);
+        register(map, new GcTool(om), om, wd);
         register(map, new IncidentTool(), om, wd);
         register(map, new FileContextTool(), om, wd);
         register(map, new FileNoteTool(), om, wd);
@@ -577,6 +610,7 @@ public class McpSocketSession implements Runnable {
         register(map, new ConfigArchiveTool(), om, wd);
         register(map, new ProjectConfigTool(), om, wd);
         register(map, new EnforcerConfigTool(), om, wd);
+        register(map, new PolicyEnforceTool(om), om, wd);
         register(map, new JudgeControlTool(), om, wd);
         register(map, new ai.kompile.cli.main.chat.tools.HooksTool(), om, wd);
         register(map, new ai.kompile.cli.main.chat.tools.PeerTool(coordinator), om, wd);
@@ -609,8 +643,11 @@ public class McpSocketSession implements Runnable {
 
         // Process management
         var processManager = new BackgroundProcessManager(coordSessionId, wd);
-        var procTool = new ProcessManagementTool(processManager, coordinator);
-        register(map, procTool, om, wd);
+        var processNotifyHub = new ProcessNotificationHub(processManager, coordinator);
+        processNotifyHub.setNotifier(notice -> notifyProcessCompletion(om, notice));
+        register(map, new ProcessManagementTool(processManager, coordinator, processNotifyHub), om, wd);
+        register(map, new ProcessLogTool(processManager, coordinator), om, wd);
+        register(map, new ProcessNotifyTool(processNotifyHub), om, wd);
 
         // Edit coordination
         register(map, new EditCoordinatorTool(coordinator), om, wd);
@@ -666,6 +703,7 @@ public class McpSocketSession implements Runnable {
         register(map, new ai.kompile.cli.mcp.stdio.StdioSubagentResumeTool(
                 new StdioTaskTool(pool.agentRegistry(), subagentRunner, om, pool.roleManager(), wd), om,
                 new ai.kompile.cli.main.chat.agent.SubagentResumeService(om)), om, wd);
+        register(map, new TaskTranscriptTool(om), om, wd);
 
         // Resume tool — use MCP mode to avoid grabbing the system terminal/intercepting Ctrl+C
         try {
@@ -678,7 +716,25 @@ public class McpSocketSession implements Runnable {
         }
 
         map.replaceAll((name, definition) -> withHooks(definition, () -> ctx(wd)));
+        map.replaceAll((name, definition) -> withTaskLineage(definition, wd));
         return map;
+    }
+
+    /** Record each delegation call so its subagents are found by {@code task_transcript}. */
+    static ToolDef withTaskLineage(ToolDef definition, Path workDir) {
+        if (!TaskLineage.mayDelegate(definition.name())) return definition;
+        return new ToolDef(definition.name(), definition.description(), definition.schema(),
+                definition.annotations(), args -> {
+                    try {
+                        return TaskLineage.track(workDir, definition.name(), args,
+                                () -> definition.executor().apply(args));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return ToolResult.error(definition.name() + " was cancelled");
+                    } catch (Exception e) {
+                        return ToolResult.error(e.getMessage());
+                    }
+                });
     }
 
     static ToolDef withHooks(ToolDef definition, java.util.function.Supplier<ToolContext> context) {
@@ -734,7 +790,7 @@ public class McpSocketSession implements Runnable {
 
     private EnforcerToolCallDecision evaluateEnforcerToolCall(
             String toolName, Map<String, Object> argMap) {
-        return EnforcerToolCallGuard.evaluateSession(enforcerGuard, toolName, argMap,
+        return EnforcerToolCallGuard.evaluateSession(enforcerGuard, coordinator, toolName, argMap,
                 mcpJudgeControl(), pool.objectMapper());
     }
 

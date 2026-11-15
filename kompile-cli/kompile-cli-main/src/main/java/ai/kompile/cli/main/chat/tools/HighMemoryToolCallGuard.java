@@ -282,6 +282,8 @@ public final class HighMemoryToolCallGuard {
                 return ToolResult.error("High-memory request cancelled before work started");
             }
             coordinator.activityWaits().cancelMatching(waitSession(context), toolWaitKey(delegate.id(), params));
+            // Served: other work this session still has waiting rejoins behind everyone else.
+            coordinator.leaveHighMemoryQueue();
             ToolResult result = delegate.execute(params, context);
             reconcileTerminalLifecycle(delegate.id(), params, result);
             if (!result.isError() && call.asynchronous() && !terminal(result)) {
@@ -322,22 +324,22 @@ public final class HighMemoryToolCallGuard {
     }
 
     private ActivityWaitRegistry.Snapshot watch(HighMemoryCall call, ToolContext context) {
+        coordinator.awaitHighMemoryTurn(call.kind().name(), call.description());
         return coordinator.activityWaits().watch(waitSession(context), waitKey(call),
                 call.kind().name(), call.description(), () -> resourcesAvailable(call));
     }
 
     private boolean resourcesAvailable(HighMemoryCall call) {
-        if (!conflictingProcesses().isEmpty()) return false;
-        // Reserve briefly rather than interpreting an empty, failed query as availability.
-        SystemActivityCoordinator.ReservationResult reservation = reserve(call, null, "resource-watch");
-        if (!reservation.admitted()) return false;
+        // Checked first, on every pass, because the check is also what keeps this session's
+        // place in line. Only the first waiter is told a free lane is ready, so the rest are
+        // not woken to lose the same race.
+        boolean firstInLine = coordinator.awaitHighMemoryTurn(call.kind().name(), call.description());
+        if (!firstInLine || !conflictingProcesses().isEmpty()) return false;
         try {
             return capacityProbe.check(false, ignored -> { }).admitted();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return false;
-        } finally {
-            coordinator.releaseHighMemoryActivity(reservation.activity().getActivityId());
         }
     }
 
@@ -345,6 +347,8 @@ public final class HighMemoryToolCallGuard {
                                          String toolName, JsonNode params) {
         if (context != null && context.isAborted()) return blocked;
         try {
+            // Join the line now, not at the watch's first pass, so order follows who was blocked first.
+            coordinator.awaitHighMemoryTurn(call.kind().name(), call.description());
             ActivityWaitRegistry.Snapshot wait = watchToolCall(toolName, params, context);
             Map<String, Object> metadata = new LinkedHashMap<>(blocked.getMetadata());
             metadata.put("resourceWaitId", wait.waitId());

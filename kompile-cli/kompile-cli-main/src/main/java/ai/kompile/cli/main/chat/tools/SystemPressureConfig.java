@@ -11,34 +11,56 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
-/** Independent, opt-in runtime pressure policy; admission/RSS policy is unchanged. */
+/**
+ * Background-process watchdog policy: the box-wide memory-pressure kill ({@code enabled} and
+ * {@code thresholds}; the largest background command tree of any session goes first, never one
+ * under {@code minKillRssMb}) and idle reaping of this session's commands ({@code idleTimeoutMinutes},
+ * 0 disables; independent of {@code enabled}). Admission/RSS policy is unchanged.
+ */
 public final class SystemPressureConfig {
     private SystemPressureConfig() { }
     static final Set<String> METRICS = Set.of("cpu", "ram", "swap", "disk", "gpuMemory", "gpuUtilization");
     private static final Set<String> FIELDS = Set.of("enabled", "intervalMs", "breachCount", "cooldownMs",
-            "projectionSeconds", "momentumAlpha", "minMomentumPercentPerSecond", "thresholds");
+            "projectionSeconds", "momentumAlpha", "minMomentumPercentPerSecond", "thresholds",
+            "idleTimeoutMinutes", "minKillRssMb");
+    static final long DEFAULT_IDLE_TIMEOUT_MINUTES = 60;
+    static final long DEFAULT_MIN_KILL_RSS_MB = 256;
 
     public record Settings(boolean enabled, long intervalMs, int breachCount, long cooldownMs,
                            double projectionSeconds, double momentumAlpha,
-                           double minMomentumPercentPerSecond, Map<String, Double> thresholds) {
+                           double minMomentumPercentPerSecond, Map<String, Double> thresholds,
+                           long idleTimeoutMinutes, long minKillRssMb) {
         public Settings { thresholds = Map.copyOf(thresholds); }
+
+        public Settings(boolean enabled, long intervalMs, int breachCount, long cooldownMs,
+                        double projectionSeconds, double momentumAlpha,
+                        double minMomentumPercentPerSecond, Map<String, Double> thresholds) {
+            this(enabled, intervalMs, breachCount, cooldownMs, projectionSeconds, momentumAlpha,
+                    minMomentumPercentPerSecond, thresholds, DEFAULT_IDLE_TIMEOUT_MINUTES, DEFAULT_MIN_KILL_RSS_MB);
+        }
+
+        boolean gpuThresholds() {
+            return thresholds.getOrDefault("gpuMemory", 0.0) > 0 || thresholds.getOrDefault("gpuUtilization", 0.0) > 0;
+        }
 
         /** Plain values avoid requiring record-reflection registration in the native CLI. */
         Map<String, Object> values() {
             return Map.of("enabled", enabled, "intervalMs", intervalMs, "breachCount", breachCount,
                     "cooldownMs", cooldownMs, "projectionSeconds", projectionSeconds,
                     "momentumAlpha", momentumAlpha, "minMomentumPercentPerSecond", minMomentumPercentPerSecond,
-                    "thresholds", thresholds);
+                    "thresholds", thresholds, "idleTimeoutMinutes", idleTimeoutMinutes, "minKillRssMb", minKillRssMb);
         }
     }
 
     public static ObjectNode defaults() {
         ObjectNode node = JsonUtils.standardMapper().createObjectNode();
-        node.put("enabled", false).put("intervalMs", 2000).put("breachCount", 3)
+        node.put("enabled", true).put("intervalMs", 2000).put("breachCount", 3)
                 .put("cooldownMs", 30000).put("projectionSeconds", 10)
-                .put("momentumAlpha", 0.3).put("minMomentumPercentPerSecond", 0.5);
-        node.putObject("thresholds").put("cpu", 0).put("ram", 90).put("swap", 0)
-                .put("disk", 0).put("gpuMemory", 95).put("gpuUtilization", 0);
+                .put("momentumAlpha", 0.3).put("minMomentumPercentPerSecond", 0.5)
+                .put("idleTimeoutMinutes", DEFAULT_IDLE_TIMEOUT_MINUTES).put("minKillRssMb", DEFAULT_MIN_KILL_RSS_MB);
+        // Host RAM only by default: a full GPU is normal for allocator pools and is not a box OOM.
+        node.putObject("thresholds").put("cpu", 0).put("ram", 85).put("swap", 0)
+                .put("disk", 0).put("gpuMemory", 0).put("gpuUtilization", 0);
         return node;
     }
 
@@ -101,8 +123,10 @@ public final class SystemPressureConfig {
         for (String metric : METRICS) thresholds.put(metric, number(node.path("thresholds"), metric, 0, 100));
         if (node.path("enabled").asBoolean() && thresholds.values().stream().noneMatch(v -> v > 0))
             throw new IllegalArgumentException("Enable at least one resource threshold before enabling the monitor");
+        long idleMinutes = integer(node, "idleTimeoutMinutes", 0, 10_080);
+        long minRss = integer(node, "minKillRssMb", 0, 1_048_576);
         return new Settings(node.path("enabled").asBoolean(), interval, breaches, cooldown,
-                horizon, alpha, minimum, thresholds);
+                horizon, alpha, minimum, thresholds, idleMinutes, minRss);
     }
 
     private static long integer(JsonNode node, String field, long min, long max) {
@@ -131,7 +155,7 @@ public final class SystemPressureConfig {
             Path target = global ? user : projectFile(root);
             String[] parts = input.split("\\s+", 3);
             if (input.isBlank() || input.equals("show"))
-                return "System pressure monitor (owned chat commands only):\n" + load(user, projectFile(root)).toPrettyString()
+                return "Background-process watchdog (background commands of every kompile session; never subagents):\n" + load(user, projectFile(root)).toPrettyString()
                         + "\nSources: " + user + " < " + projectFile(root);
             ObjectNode patch = JsonUtils.standardMapper().createObjectNode();
             if (input.equals("enable") || input.equals("disable")) patch.put("enabled", input.equals("enable"));
@@ -140,7 +164,9 @@ public final class SystemPressureConfig {
                 else patch.set(parts[1], JsonUtils.standardMapper().readTree(parts[2]));
             } else return "Usage: /resources [global] monitor show|enable|disable|set <resource/setting> <value>\n"
                     + "Resources (percent, 0 disables): cpu ram swap disk gpuMemory gpuUtilization\n"
-                    + "Settings: intervalMs breachCount cooldownMs projectionSeconds momentumAlpha minMomentumPercentPerSecond";
+                    + "Settings: intervalMs breachCount cooldownMs projectionSeconds momentumAlpha minMomentumPercentPerSecond\n"
+                    + "          idleTimeoutMinutes (kill this session's commands with no output and no CPU for that long; 0 disables)\n"
+                    + "          minKillRssMb (never pressure-kill a command tree smaller than this)";
             ObjectNode saved = overrides(target);
             // Merge nested resource thresholds without materializing inherited defaults.
             ObjectNode effective = global ? load(user) : load(user, projectFile(root));
@@ -158,7 +184,7 @@ public final class SystemPressureConfig {
                 JsonUtils.standardMapper().writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), saved);
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } finally { Files.deleteIfExists(tmp); }
-            return "Saved " + target + "; applies on the next monitor poll. Only owned chat command trees are killable.";
+            return "Saved " + target + "; applies on the next monitor poll. Only background command trees are killable.";
         } catch (Exception failure) { return "Resource monitor error: " + failure.getMessage(); }
     }
 }

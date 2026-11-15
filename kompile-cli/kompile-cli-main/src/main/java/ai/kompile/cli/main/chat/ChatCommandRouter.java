@@ -58,8 +58,11 @@ import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeam;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeamCommand;
 import ai.kompile.cli.main.chat.workflow.WorkflowWizard;
+import ai.kompile.cli.main.coordination.CoordinationMessage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
@@ -295,6 +298,8 @@ public class ChatCommandRouter {
             case "/dashboard-tools":
             case "/dashboard-judge":
             case "/dashboard-tests":
+            case "/dashboard-disk":
+            case "/dashboard-messages":
             case "/dashboard-crawl":
             case "/dashboard-graph":
             case "/dashboard-tokens":
@@ -432,6 +437,10 @@ public class ChatCommandRouter {
                 handleMemory(rest);
                 return true;
 
+            case "/gc":
+                handleGc(rest);
+                return true;
+
             case "/recall":
                 handleRecall(rest);
                 return true;
@@ -461,6 +470,14 @@ public class ChatCommandRouter {
                 printReminderResult(ReminderManager.Scope.PROJECT, rest);
                 return true;
 
+            case "/policy-enforce":
+                printPolicyEnforceResult(ReminderManager.Scope.SESSION, rest);
+                return true;
+
+            case "/policy-enforce-global":
+                printPolicyEnforceResult(ReminderManager.Scope.PROJECT, rest);
+                return true;
+
             case "/permissions":
                 handlePermissions(rest);
                 return true;
@@ -479,6 +496,14 @@ public class ChatCommandRouter {
 
             case "/todos-canceled":
                 showTodosFiltered("canceled");
+                return true;
+
+            case "/progress-reports":
+                showProgressReports(rest, false);
+                return true;
+
+            case "/progress-reports-subagents":
+                showProgressReports(rest, true);
                 return true;
 
             case "/plan":
@@ -536,6 +561,14 @@ public class ChatCommandRouter {
 
             case "/loop-bounded":
                 handleBoundedLoop(rest);
+                return true;
+
+            case "/loop-broadcast":
+                handleBroadcastLoop(rest);
+                return true;
+
+            case "/message-broadcast":
+                handleMessageBroadcast(rest);
                 return true;
 
             // Background task management commands
@@ -1037,11 +1070,176 @@ public class ChatCommandRouter {
     }
 
     // ========================================================================
+    // Agent broadcasts (/message-broadcast, /loop-broadcast) — messages to
+    // every other active agent on this machine via the edit-coordinator bus
+    // ========================================================================
+
+    private void handleMessageBroadcast(String arguments) {
+        String message = arguments == null ? "" : arguments.strip();
+        if (message.isEmpty()) {
+            System.out.println(renderer.dim("  /message-broadcast <message>"));
+            System.out.println(renderer.dim(
+                    "  Queue a message for every other active agent on this machine"));
+            return;
+        }
+        try {
+            List<CoordinationMessage> delivered = repl.broadcastToAgents(message);
+            if (delivered.isEmpty()) {
+                System.out.println(renderer.yellow(
+                        "No other active agents to receive the broadcast."));
+                return;
+            }
+            System.out.println(renderer.green("✓ Broadcast queued for ") + delivered.size()
+                    + " agent" + (delivered.size() == 1 ? "" : "s")
+                    + renderer.dim(" (" + delivered.stream()
+                    .map(CoordinationMessage::getTargetSessionId)
+                    .collect(Collectors.joining(", ")) + ")"));
+            System.out.println(renderer.dim("  " + message));
+        } catch (IllegalArgumentException invalid) {
+            System.out.println(renderer.red("Broadcast failed: ") + invalid.getMessage());
+        }
+    }
+
+    private void handleBroadcastLoop(String arguments) {
+        String input = arguments == null ? "" : arguments.strip();
+        if (input.isEmpty() || input.equalsIgnoreCase("list")
+                || input.equalsIgnoreCase("status")) {
+            listBroadcastLoops();
+            return;
+        }
+
+        String[] operation = input.split("\\s+", 2);
+        String command = operation[0].toLowerCase(Locale.ROOT);
+        String rest = operation.length > 1 ? operation[1].strip() : "";
+        switch (command) {
+            case "add" -> addBroadcastLoop(rest);
+            case "pause" -> updateBroadcastLoop("pause", rest);
+            case "resume" -> updateBroadcastLoop("resume", rest);
+            case "remove", "delete", "stop" -> updateBroadcastLoop("remove", rest);
+            case "run", "now" -> updateBroadcastLoop("run", rest);
+            case "clear" -> clearBroadcastLoops(rest);
+            default -> addBroadcastLoop(input); // shorthand: /loop-broadcast 5m message
+        }
+    }
+
+    private void addBroadcastLoop(String arguments) {
+        String schedule;
+        String message;
+        if (arguments.startsWith("cron ")) {
+            String cronAndMessage = arguments.substring(5).strip();
+            int separator = cronAndMessage.indexOf(" -- ");
+            if (separator < 0) {
+                printBroadcastLoopUsage();
+                return;
+            }
+            schedule = cronAndMessage.substring(0, separator).strip();
+            message = cronAndMessage.substring(separator + 4).strip();
+        } else {
+            String[] parts = arguments.split("\\s+", 2);
+            if (parts.length < 2) {
+                printBroadcastLoopUsage();
+                return;
+            }
+            schedule = parts[0];
+            message = parts[1].strip();
+        }
+
+        ScheduledLoopManager.ScheduledLoop loop =
+                repl.getBroadcastLoopManager().create(schedule, message);
+        if (loop == null) {
+            System.out.println(renderer.red("Invalid loop schedule or empty message."));
+            printBroadcastLoopUsage();
+            return;
+        }
+        System.out.println(renderer.green("✓ Scheduled broadcast loop [") + loop.getId()
+                + renderer.green("] ") + loop.getFormattedInterval());
+        System.out.println(renderer.dim("  " + message));
+    }
+
+    private void updateBroadcastLoop(String operation, String id) {
+        if (id == null || id.isBlank()) {
+            printBroadcastLoopUsage();
+            return;
+        }
+        ScheduledLoopManager loops = repl.getBroadcastLoopManager();
+        boolean changed = switch (operation) {
+            case "pause" -> loops.pause(id);
+            case "resume" -> loops.resume(id);
+            case "remove" -> loops.remove(id);
+            case "run" -> loops.runNow(id);
+            default -> false;
+        };
+        if (changed) {
+            String label = switch (operation) {
+                case "pause" -> "paused";
+                case "resume" -> "resumed";
+                case "remove" -> "removed";
+                case "run" -> "started";
+                default -> operation;
+            };
+            System.out.println(renderer.green(
+                    "✓ Broadcast loop " + label + ": ") + id);
+        } else {
+            System.out.println(renderer.red(
+                    "Broadcast loop not found or invalid state: ") + id);
+        }
+    }
+
+    private void clearBroadcastLoops(String arguments) {
+        if (arguments != null && !arguments.isBlank()) {
+            printBroadcastLoopUsage();
+            return;
+        }
+        int cleared = repl.getBroadcastLoopManager().clear();
+        System.out.println(renderer.green("✓ Cleared " + cleared + " broadcast loop"
+                + (cleared == 1 ? "." : "s.")));
+    }
+
+    private void listBroadcastLoops() {
+        List<ScheduledLoopManager.ScheduledLoop> loops =
+                repl.getBroadcastLoopManager().list();
+        if (loops.isEmpty()) {
+            System.out.println(renderer.dim("No broadcast loops."));
+            printBroadcastLoopUsage();
+            return;
+        }
+        System.out.println(ascii.sectionHeader("Broadcast Loops"));
+        for (ScheduledLoopManager.ScheduledLoop loop : loops) {
+            System.out.println("  " + ScheduledLoopManager.formatLoop(loop));
+        }
+        System.out.println(renderer.dim(
+                "  Each fire sends the message to every other active agent on this"));
+        System.out.println(renderer.dim(
+                "  machine via the edit-coordinator mailbox; scoped to this conversation."));
+    }
+
+    private void printBroadcastLoopUsage() {
+        System.out.println(renderer.dim("  /loop-broadcast add <5m|2h30m> <message>"));
+        System.out.println(renderer.dim("  /loop-broadcast add cron <min hour dom mon dow> -- <message>"));
+        System.out.println(renderer.dim("  /loop-broadcast list | clear | pause <id> | resume <id>"
+                + " | run <id> | remove <id>"));
+    }
+
+    // ========================================================================
     // Help
     // ========================================================================
 
     private void printReminderResult(ReminderManager.Scope scope, String arguments) {
         System.out.println(reminderManager.handleCommand(scope, arguments));
+    }
+
+    private void printPolicyEnforceResult(ReminderManager.Scope scope, String arguments) {
+        PolicyEnforceManager policy = repl.getPolicyEnforceManager();
+        if (policy == null) {
+            System.out.println(renderer.yellow("  Policy enforcement starts with the interactive chat; "
+                    + "it is unavailable in this session."));
+            return;
+        }
+        if (arguments == null || arguments.isBlank()) {
+            repl.openPolicyEnforceWizard(scope); // shows status when there is no terminal
+            return;
+        }
+        System.out.println(policy.handleCommand(scope, arguments));
     }
 
     private boolean restartCurrentSession(String command, String arguments) {
@@ -1125,6 +1323,8 @@ public class ChatCommandRouter {
             }
             body.append("  ").append(renderer.cyan("/permissions")).append("        View or set tool permissions\n");
             body.append("  ").append(renderer.cyan("/todos")).append("              Show the session task list\n");
+            body.append("  ").append(renderer.cyan("/progress-reports")).append(" [n]  Show the last n agent progress reports (default 1)\n");
+            body.append("  ").append(renderer.cyan("/progress-reports-subagents")).append(" [n]  Show only subagent progress reports\n");
             body.append("  ").append(renderer.cyan("/plan")).append(" [on|off]       Toggle planning mode (plan → approve → execute)\n");
             body.append("\n");
             body.append(renderer.bold(renderer.cyan("Navigation"))).append("\n");
@@ -1142,8 +1342,8 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/reset-all")).append("          Restart every active CLI chat session\n");
             body.append("  ").append(renderer.cyan("/restart")).append("            Alias for /reset\n");
             body.append("  ").append(renderer.cyan("/title [text]")).append("       Show or change the session title\n");
-            body.append("  ").append(renderer.cyan("/dashboard [cmd]")).append("   Session summary + report discovery; refresh/show/hide/status\n");
-            body.append("  ").append(renderer.cyan("/dashboard-* [filters]")).append(" tools/judge/tests/crawl/graph/tokens/tasks/processes\n");
+            body.append("  ").append(renderer.cyan("/dashboard [cmd|topic]")).append("   Session summary + report discovery; refresh/show/hide/status\n");
+            body.append("  ").append(renderer.cyan("/dashboard <topic>")).append("   summary/tools/judge/tests/disk/messages/crawl/graph/tokens/tasks/processes\n");
             body.append("  ").append(renderer.cyan("/timeline [filters]")).append("  Session activity timeline (alias: /dashboard-timeline)\n");
             body.append("  ").append(renderer.cyan("/timeline next|inspect:ID|follow|stop")).append("  Page, inspect, or follow retained events\n");
             body.append("  ").append(renderer.cyan("/dashboard-timeline tokens [from:|to:|last N days]")).append("  Project token usage over time, per model (default last 7 days)\n");
@@ -1163,6 +1363,8 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/loop add <time> <text>")).append("Schedule a session recurring task\n");
             body.append("  ").append(renderer.cyan("/loop-global add <time> <text>")).append("Schedule a project-global task\n");
             body.append("  ").append(renderer.cyan("/loop[-global] list|clear")).append(" List/clear/pause/resume/run/remove schedules\n");
+            body.append("  ").append(renderer.cyan("/message-broadcast <text>")).append("   Queue a message for every other active agent\n");
+            body.append("  ").append(renderer.cyan("/loop-broadcast add <time> <text>")).append("Recurring broadcast to all active agents\n");
             body.append("\n");
             body.append(renderer.bold(renderer.cyan("Hotkeys & Background"))).append("\n");
             body.append("  ").append(renderer.cyan("Escape")).append("              Cancel main LLM/tool operation (not subagents)\n");
@@ -1212,6 +1414,8 @@ public class ChatCommandRouter {
             body.append(renderer.bold(renderer.cyan("Context"))).append("\n");
             body.append("  ").append(renderer.cyan("/reminder [text]")).append("    List/add/clear; 'interval <n|off>' sets cadence\n");
             body.append("  ").append(renderer.cyan("/reminder-global [text]")).append("Project reminders; optional interval override\n");
+            body.append("  ").append(renderer.cyan("/policy-enforce [item]")).append(" Wizard: policy items, trigger, auditor model; interrupt on drift\n");
+            body.append("  ").append(renderer.cyan("/policy-enforce-global")).append(" Project policy items, trigger and auditor\n");
             body.append("  ").append(renderer.cyan("/continue [on|off]")).append("  Auto-reply to agent questions ('Proceed?'); configurable\n");
             body.append("  ").append(renderer.cyan("/continue-trigger")).append("  Manage the /continue trigger keywords (same config)\n");
             body.append("  ").append(renderer.cyan("/compact [focus]")).append("    LLM-summarize conversation, freeing context\n");
@@ -1245,6 +1449,8 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/thinking")).append(" [value|default|status]  Configure supported reasoning effort\n");
             body.append("  ").append(renderer.cyan("/permissions")).append("        View or set tool permissions\n");
             body.append("  ").append(renderer.cyan("/todos")).append("              Show the session task list\n");
+            body.append("  ").append(renderer.cyan("/progress-reports")).append(" [n]  Show the last n agent progress reports (default 1)\n");
+            body.append("  ").append(renderer.cyan("/progress-reports-subagents")).append(" [n]  Show only subagent progress reports\n");
             body.append("  ").append(renderer.cyan("/plan")).append(" [on|off]       Toggle planning mode (plan → approve → execute)\n");
             body.append("\n");
             body.append(renderer.bold(renderer.cyan("Memory & Recall"))).append("\n");
@@ -1267,13 +1473,15 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/config")).append("             Show/update session config\n");
             body.append("  ").append(renderer.cyan("/setup")).append("              Reconfigure LLM provider\n");
             body.append("  ").append(renderer.cyan("/title [text]")).append("       Show or change the session title\n");
-            body.append("  ").append(renderer.cyan("/dashboard [cmd]")).append("   Session summary + report discovery; refresh/show/hide/status\n");
-            body.append("  ").append(renderer.cyan("/dashboard-* [filters]")).append(" tools/judge/tests/crawl/graph/tokens/tasks/processes\n");
+            body.append("  ").append(renderer.cyan("/dashboard [cmd|topic]")).append("   Session summary + report discovery; refresh/show/hide/status\n");
+            body.append("  ").append(renderer.cyan("/dashboard <topic>")).append("   summary/tools/judge/tests/disk/messages/crawl/graph/tokens/tasks/processes\n");
             body.append("  ").append(renderer.cyan("/timeline [filters]")).append("  Session activity timeline (alias: /dashboard-timeline)\n");
             body.append("  ").append(renderer.cyan("/timeline next|inspect:ID|follow|stop")).append("  Page, inspect, or follow retained events\n");
             body.append("  ").append(renderer.cyan("/dashboard-timeline tokens [from:|to:|last N days]")).append("  Project token usage over time, per model (default last 7 days)\n");
             body.append("  ").append(renderer.cyan("/reminder [text]")).append("    List/add/clear; 'interval <n|off>' sets cadence\n");
             body.append("  ").append(renderer.cyan("/reminder-global [text]")).append("Project reminders; optional interval override\n");
+            body.append("  ").append(renderer.cyan("/policy-enforce [item]")).append(" Wizard: policy items, trigger, auditor model; interrupt on drift\n");
+            body.append("  ").append(renderer.cyan("/policy-enforce-global")).append(" Project policy items, trigger and auditor\n");
             body.append("  ").append(renderer.cyan("/continue [on|off]")).append("  Auto-reply to agent questions; /continue help for options\n");
             body.append("  ").append(renderer.cyan("/continue-trigger")).append("  Manage the /continue trigger keywords; same config\n");
             body.append("  ").append(renderer.cyan("/hooks [help]")).append("  Manage project/global tool hooks; list, add, edit, enable, disable, delete\n");
@@ -1332,6 +1540,8 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/loop add <time> <text>")).append("Schedule a session recurring task\n");
             body.append("  ").append(renderer.cyan("/loop-global add <time> <text>")).append("Schedule a project-global task\n");
             body.append("  ").append(renderer.cyan("/loop[-global] list|clear")).append(" List/clear/pause/resume/run/remove schedules\n");
+            body.append("  ").append(renderer.cyan("/message-broadcast <text>")).append("   Queue a message for every other active agent\n");
+            body.append("  ").append(renderer.cyan("/loop-broadcast add <time> <text>")).append("Recurring broadcast to all active agents\n");
             body.append("\n");
             body.append(renderer.bold(renderer.cyan("Hotkeys & Background"))).append("\n");
             body.append("  ").append(renderer.cyan("Escape")).append("              Cancel main LLM/tool operation (not subagents)\n");
@@ -2315,13 +2525,17 @@ public class ChatCommandRouter {
     /** Slash reports execute read-only owners directly, never a model or the generic tool renderer. */
     private void dashboardCommand(String command, String arguments) {
         try {
-            if (command.equals("/timeline") || command.equals("/dashboard-timeline")) {
+            if (command.equals("/timeline")) {
                 repl.printDashboardTimeline(arguments);
                 return;
             }
             DashboardCommands.Request request = DashboardCommands.parse(command, arguments);
             if (request.control() != null) {
                 System.out.println(renderer.cyan("  " + repl.handleDashboardCommand(request.control())));
+                return;
+            }
+            if (request.topic().equals("timeline")) {
+                repl.printDashboardTimeline(request.question());
                 return;
             }
             if (request.topic().equals("summary")) System.out.println(DashboardCommands.DISCOVERY);
@@ -2331,6 +2545,7 @@ public class ChatCommandRouter {
                 context.checkPermission("read", "Read dashboard processes");
                 System.out.println(DashboardCommands.present(request,
                         "Coverage: /processes owner snapshot; running work and source-limited recent completions, not historical paging.\n"
+                                + "Timing aggregates cover recorded start/end times only; completions without an end time (outlived runs) are excluded.\n"
                                 + statusBar.renderProcessPanel()));
                 return;
             }
@@ -3304,6 +3519,35 @@ public class ChatCommandRouter {
     // Todos and plan mode
     // ========================================================================
 
+    /**
+     * /progress-reports [n] and /progress-reports-subagents [n]: the newest n progress reports
+     * of this session (default 1), or only those posted by task subagents.
+     */
+    private void showProgressReports(String rest, boolean subagentsOnly) {
+        String command = subagentsOnly ? "/progress-reports-subagents" : "/progress-reports";
+        int n = 1;
+        String arg = rest == null ? "" : rest.trim();
+        if (!arg.isEmpty()) {
+            try {
+                n = Integer.parseInt(arg);
+            } catch (NumberFormatException e) {
+                n = 0;
+            }
+            if (n < 1) {
+                System.out.println(renderer.yellow("Usage: " + command + " [n]  (n >= 1, default 1)"));
+                return;
+            }
+        }
+        List<ProgressTool.Report> reports = subagentsOnly
+                ? ProgressTool.latestSubagent(sessionId, n) : ProgressTool.latest(sessionId, n);
+        if (reports.isEmpty()) {
+            System.out.println(subagentsOnly ? "No subagent progress reports in the current session."
+                    : "No progress reports in the current session.");
+            return;
+        }
+        System.out.println(ProgressTool.format(reports));
+    }
+
     private void showTodos() {
         List<TodoWriteTool.TodoItem> todos =
                 TodoWriteTool.getTodos(sessionId, repl.getWorkingDirectory());
@@ -4029,6 +4273,106 @@ public class ChatCommandRouter {
     // Memory
     // ========================================================================
 
+    /**
+     * /gc — garbage-collect Kompile home stores through the shared {@link GcTool}.
+     * Subcommands: (none) report, run [targets...], chats, purge [--grace N],
+     * memory [apply], pin/unpin/restore &lt;id&gt;. Any form that destroys data
+     * requires an explicit apply/yes token; everything else is a dry run.
+     */
+    private void handleGc(String rest) {
+        var tool = new GcTool(objectMapper);
+        String[] parts = rest.trim().isEmpty() ? new String[0] : rest.trim().split("\\s+");
+        String sub = parts.length == 0 ? "" : parts[0].toLowerCase();
+        ObjectNode params = new ObjectNode(JsonNodeFactory.instance);
+
+        switch (sub) {
+            case "" -> { params.put("action", "report"); }
+            case "run", "purge" -> {
+                boolean purge = sub.equals("purge");
+                params.put("action", purge ? "purge" : "run");
+                boolean apply = false;
+                List<String> targets = new ArrayList<>();
+                long grace = -1;
+                for (int i = 1; i < parts.length; i++) {
+                    String token = parts[i].toLowerCase();
+                    if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
+                    else if (token.startsWith("--grace=")) grace = parseLong(token.substring("--grace=".length()));
+                    else if (token.equals("--grace") && i + 1 < parts.length) grace = parseLong(parts[++i]);
+                    else targets.add(token);
+                }
+                if (targets.contains("chats") && purge) targets.remove("chats"); // chats go through run
+                if (!targets.isEmpty()) setTargets(params, targets);
+                if (grace > 0) params.put("grace_days", grace);
+                params.put("apply", apply);
+                if (!apply) System.out.println(renderer.dim("  Dry run — add --yes to apply."));
+            }
+            case "chats" -> {
+                params.put("action", "run");
+                boolean apply = false;
+                long older = -1;
+                for (int i = 1; i < parts.length; i++) {
+                    String token = parts[i].toLowerCase();
+                    if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
+                    else if (token.startsWith("--older-than=")) older = parseLong(token.substring("--older-than=".length()));
+                    else if (token.equals("--older-than") && i + 1 < parts.length) older = parseLong(parts[++i]);
+                }
+                setTargets(params, List.of("chats"));
+                if (older > 0) params.put("older_than_days", older);
+                params.put("apply", apply);
+                if (!apply) System.out.println(renderer.dim("  Dry run — add --yes to apply."));
+            }
+            case "memory" -> {
+                params.put("action", "run");
+                boolean apply = List.of(parts).contains("apply");
+                setTargets(params, List.of("memory"));
+                params.put("apply", apply);
+            }
+            case "pin", "unpin", "restore" -> {
+                params.put("action", sub);
+                if (parts.length < 2) {
+                    System.out.println(renderer.yellow("  Usage: /gc " + sub + " <session-id>"));
+                    return;
+                }
+                params.put("session_id", parts[1]);
+            }
+            case "help", "--help", "-h" -> {
+                System.out.println("""
+                        /gc                       sizes every store and reports what a run would reclaim (dry run)
+                        /gc run [targets] [--yes]          clean reversible targets (chats, trash, journals, logs, temp)
+                        /gc chats [--older-than N] [--yes] archive+pack old sessions only
+                        /gc purge [--grace N] [--yes]      IRREVERSIBLE: delete packed archives past grace, compact journals/index
+                        /gc memory [apply]        report or apply the memory dedupe plan
+                        /gc pin|unpin|restore <session-id>"""
+                        .stripIndent());
+                return;
+                }
+            default -> {
+                System.out.println(renderer.yellow("  Unknown /gc subcommand '" + sub + "'. Try /gc help."));
+                return;
+            }
+        }
+        try {
+            Path workDir = repl.getWorkingDirectory();
+            ToolContext context = new ToolContext(sessionId, chatAgent(), permissionService, workDir, toolRegistry);
+            ToolResult result = tool.execute(params, context);
+            String title = result.getTitle() == null || result.getTitle().isEmpty() ? "gc" : result.getTitle();
+            System.out.println(renderer.cyan("  " + title));
+            System.out.println(result.getOutput() == null ? "" : result.getOutput());
+        } catch (ToolExecutionException e) {
+            System.out.println(renderer.yellow("  gc failed: " + e.getMessage()));
+        }
+    }
+
+    private static long parseLong(String raw) {
+        try { return Long.parseLong(raw.strip()); } catch (NumberFormatException e) { return -1; }
+    }
+
+    private static void setTargets(ObjectNode params, List<String> targets) {
+        ArrayNode array = params.putArray("targets");
+        targets.forEach(array::add);
+    }
+
+
     private void handleMemory(String rest) {
         ChatMemory chatMemory = repl.getChatMemory();
         if (chatMemory == null) return;
@@ -4113,6 +4457,8 @@ public class ChatCommandRouter {
                         return;
                     }
                     System.out.println(chatMemory.search(query));
+                } else if (trimmed.equals("compact") || trimmed.startsWith("compact ")) {
+                    compactMemory(trimmed.substring("compact".length()), chatMemory);
                 } else {
                     System.out.println("Usage:");
                     System.out.println("  /memory                 Show memory status");
@@ -4123,8 +4469,28 @@ public class ChatCommandRouter {
                     System.out.println("  /memory show            Show loaded MEMORY.md content");
                     System.out.println("  /memory reload          Reload MEMORY.md from disk");
                     System.out.println("  /memory search <query>  Search all memory sources");
+                    System.out.println("  /memory compact [global] [apply]  Collapse duplicate memories (dry run unless apply)");
                 }
                 break;
+        }
+    }
+
+    /** {@code /memory compact [global] [apply]}: the memory tool's compact action, from the REPL. */
+    private void compactMemory(String args, ChatMemory chatMemory) {
+        Set<String> words = new HashSet<>(Arrays.asList(args.trim().split("\\s+")));
+        String scope = words.contains("global") ? "global" : "project";
+        boolean apply = words.contains("apply") || words.contains("--apply");
+        Path memoryDir = MemoryTool.memoryDirectory(scope, workingDirectoryOrDot());
+        try {
+            MemoryCompactor.Plan plan = apply ? MemoryCompactor.apply(memoryDir) : MemoryCompactor.plan(memoryDir);
+            System.out.println(plan.render(apply));
+            if (apply && !plan.isEmpty()) {
+                chatMemory.reloadPersistentMemory();
+                chatHistory.logSystem("Compacted " + scope + " memory: " + plan.filesRemoved()
+                        + " duplicate(s) collapsed into " + plan.groups().size() + " memories.");
+            }
+        } catch (IOException e) {
+            System.out.println("Memory compaction failed: " + e.getMessage());
         }
     }
 

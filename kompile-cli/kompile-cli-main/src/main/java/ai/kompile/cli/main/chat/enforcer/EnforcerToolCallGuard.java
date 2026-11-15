@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.enforcer;
 
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
@@ -38,6 +39,13 @@ public class EnforcerToolCallGuard implements AutoCloseable {
     private final EnforcerRuntimePolicy runtimePolicy;
     private final Path workingDirectory;
     private final KeywordEnforcerEvaluator keywordEvaluator;
+
+    /**
+     * Optional session mailbox source for the {@link CoordinationMessageMandate}. Set by
+     * the owning MCP process after its coordination manager exists; null disables the
+     * mandate (no coordinator → no mailbox to drain).
+     */
+    private volatile CoordinationStateManager coordinationManager;
 
     /** Lazily-created LLM judge; guarded by {@link #judgeLock}. */
     private volatile EnforcerJudge judge;
@@ -131,8 +139,30 @@ public class EnforcerToolCallGuard implements AutoCloseable {
                     || runtimePolicy.getHarnessConfig().isJudgeGlobalEnabled());
     }
 
+    /**
+     * Attach this session's coordination manager so pending edit-coordinator mailbox
+     * messages can enforce the stop-read-ack mandate at tool-call boundaries. The guard
+     * is built before heavy init, so the manager arrives later; the mandate is inert
+     * until then.
+     */
+    public void setCoordinationManager(CoordinationStateManager manager) {
+        this.coordinationManager = manager;
+    }
+
     /** Standalone MCP has tool-call boundaries, not chat turns. Control calls never consume a one-shot. */
     public static EnforcerToolCallDecision evaluateSession(EnforcerToolCallGuard guard,
+            String toolName, Map<String, Object> args, JudgeControl control, ObjectMapper mapper) {
+        return evaluateSession(guard, null, toolName, args, control, mapper);
+    }
+
+    /**
+     * {@link #evaluateSession(EnforcerToolCallGuard, String, Map, JudgeControl, ObjectMapper)}
+     * with this host's coordinator, whose mailbox mandate applies whether or not a judge policy
+     * exists: without it, an MCP host with no enforcer policy (the default) never made its
+     * model read, acknowledge or answer agent mail.
+     */
+    public static EnforcerToolCallDecision evaluateSession(EnforcerToolCallGuard guard,
+            CoordinationStateManager coordinator,
             String toolName, Map<String, Object> args, JudgeControl control, ObjectMapper mapper) {
         if ("judge_control".equals(JudgeToolPolicy.canonicalToolName(toolName))) {
             return EnforcerToolCallDecision.allow("Operator control; confirmation and permission are checked by the tool");
@@ -141,6 +171,10 @@ public class EnforcerToolCallGuard implements AutoCloseable {
         String serialized = mapper.valueToTree(args == null ? Map.of() : args).toString();
         EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateFromSerializedArgs(toolName, serialized);
         if (mandate != null) return mandate;
+        EnforcerToolCallDecision messageMandate = CoordinationMessageMandate.evaluate(
+                toolName, serialized, coordinator != null ? coordinator
+                        : guard != null ? guard.coordinationManager : null);
+        if (messageMandate != null) return messageMandate;
         if (!snapshot.enabled()) return EnforcerToolCallDecision.allow("Session judge disabled");
         if (snapshot.approvesCommand(toolName, serialized)) {
             control.recordApprovalUsed(snapshot, toolName, serialized);
@@ -161,6 +195,9 @@ public class EnforcerToolCallGuard implements AutoCloseable {
         String serializedArgs = args == null ? "{}" : objectMapper.valueToTree(args).toString();
         EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateFromSerializedArgs(toolName, serializedArgs);
         if (mandate != null) return mandate;
+        EnforcerToolCallDecision messageMandate = CoordinationMessageMandate.evaluate(
+                toolName, serializedArgs, coordinationManager);
+        if (messageMandate != null) return messageMandate;
         if (!isActive()) {
             return EnforcerToolCallDecision.allow("No active enforcer policy");
         }

@@ -88,7 +88,7 @@ public class MemoryTool implements CliTool {
                     + "action='save' instead, which creates a typed memory file and updates the "
                     + "MEMORY.md index for you, or pass file=\"MEMORY.md\" to edit the index on purpose.";
 
-    private static final int MAX_MEMORY_FILE_SIZE = 50_000; // ~50KB
+    static final int MAX_MEMORY_FILE_SIZE = 50_000; // ~50KB
     private static final int MAX_MAIN_MEMORY_LINES = 200;
     private static final int DEFAULT_SEARCH_RESULTS = 20;
     private static final int DEFAULT_RECALL_RESULTS = 10;
@@ -99,14 +99,14 @@ public class MemoryTool implements CliTool {
      * not cut. Sized to sit beside the incident section inside the chat's 6000-char
      * memory envelope, so the envelope's own cut never reaches it.
      */
-    static final int MAX_CONTEXT_INDEX_CHARS = 4_000;
+    public static final int MAX_CONTEXT_INDEX_CHARS = 4_000;
     /** The global index's share when a project index exists too; what it leaves goes to the project. */
     private static final int GLOBAL_INDEX_SHARE = 1_500;
     private static final int MAX_CONTEXT_ENTRY_CHARS = 240;
     private static final Pattern STANDING_HEADING =
             Pattern.compile("(?i)\\b(standing|mandates?|guidance)\\b");
 
-    private static final Set<String> MEMORY_TYPES =
+    static final Set<String> MEMORY_TYPES =
             Set.of("user", "feedback", "project", "reference");
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
@@ -140,6 +140,11 @@ public class MemoryTool implements CliTool {
                 + "memoryType filter; 'types' to browse by type. Typed memories are individual "
                 + "files with YAML frontmatter and are auto-indexed in MEMORY.md. Use for user "
                 + "preferences, workflow feedback, project facts, and external references. "
+                + "'save' merges into an existing near-duplicate of the same type instead of adding "
+                + "another copy; 'compact' collapses duplicate memories already on disk (dry run "
+                + "unless apply=true; backs up first) and repairs the MEMORY.md index; 'merge' with "
+                + "names[] (files or memory names) and the consolidated content collapses memories "
+                + "that say the same thing in different words, which compact cannot detect. "
                 + "(3) PROVIDER MEMORY — 'read_claude' directly reads this project's Claude Code "
                 + "auto-memory from ~/.claude/projects/<project>/memory/; 'scan_providers' reads "
                 + "project memory files from Claude/Codex/Gemini/Qwen/OpenCode locations. "
@@ -161,7 +166,7 @@ public class MemoryTool implements CliTool {
 
         addStringProp(props, "action",
                 "Action. Flat: read|write|append|list|search. "
-                        + "Typed: save|forget|recall|types. "
+                        + "Typed: save|forget|recall|types|compact|merge. "
                         + "Provider memory: read_claude|scan_providers. "
                         + "Graph: create_entity|create_relation|add_observation|"
                         + "delete_entity|delete_relation|delete_observation|"
@@ -186,6 +191,10 @@ public class MemoryTool implements CliTool {
                 "One-line description used as the MEMORY.md index hook for typed memories");
         addIntegerProp(props, "top_k",
                 "Maximum ranked matches returned by search/recall (default 10, max 100)");
+        ObjectNode apply = props.putObject("apply");
+        apply.put("type", "boolean");
+        apply.put("description", "For compact: true collapses the duplicates (after a backup); "
+                + "false or omitted only reports what would be collapsed");
 
         // Array params for batch ops (graph + bulk typed operations)
         addArrayProp(props, "entities",
@@ -197,7 +206,8 @@ public class MemoryTool implements CliTool {
         addArrayProp(props, "deletions",
                 "Array for delete_observation: [{entityName, observations[]}]");
         addArrayProp(props, "names",
-                "Array of names for delete_entity/open_nodes");
+                "Array of names for delete_entity/open_nodes; for merge, the memories to collapse "
+                        + "(file names like rule.md or memory names)");
 
         schema.putArray("required").add("action");
         return schema;
@@ -270,6 +280,10 @@ public class MemoryTool implements CliTool {
                     return recallTypedMemory(memDir, params, scope);
                 case "types":
                     return listByType(memDir, params, scope);
+                case "compact":
+                    return compactMemory(memDir, params.path("apply").asBoolean(false), scope);
+                case "merge":
+                    return mergeMemories(memDir, params, scope);
 
                 // Project-local provider memory discovery for cross-CLI MCP use
                 case "scan_providers":
@@ -779,9 +793,25 @@ public class MemoryTool implements CliTool {
             return ToolResult.error("'content' is required for save");
         }
 
+        if (description.isEmpty()) description = derivedDescription(content);
+
         String fileName = slug(name) + ".md";
         Path file = memDir.resolve(fileName);
         Files.createDirectories(memDir);
+
+        // A new memory that repeats an existing one updates that one instead: every copy
+        // saved here is one 'compact' would otherwise have to collapse later.
+        MemoryCompactor.Entry duplicate = Files.exists(file) ? null
+                : MemoryCompactor.findDuplicate(memDir, memoryType, name, content, fileName);
+        String mergedNote = null;
+        if (duplicate != null) {
+            mergedNote = "'" + name + "' repeats existing memory '" + duplicate.name()
+                    + "'; merged into " + duplicate.fileName() + " instead of adding a duplicate.";
+            content = MemoryCompactor.mergeBodies(content, List.of(duplicate), null).strip();
+            name = duplicate.name();
+            fileName = duplicate.fileName();
+            file = duplicate.file();
+        }
 
         StringBuilder mem = new StringBuilder();
         mem.append("---\n");
@@ -800,9 +830,52 @@ public class MemoryTool implements CliTool {
 
         updateIndex(memDir, fileName, name, description, memoryType, true);
 
-        return ToolResult.success("memory: saved " + scope + "/" + fileName,
-                "Saved typed memory '" + name + "' (type=" + memoryType + ") to " + file,
+        String output = "Saved typed memory '" + name + "' (type=" + memoryType + ") to " + file;
+        if (mergedNote != null) {
+            return ToolResult.success("memory: merged into " + scope + "/" + fileName,
+                    output + "\n" + mergedNote,
+                    Map.of("scope", scope, "file", fileName, "name", name, "type", memoryType,
+                            "merged", true));
+        }
+        return ToolResult.success("memory: saved " + scope + "/" + fileName, output,
                 Map.of("scope", scope, "file", fileName, "name", name, "type", memoryType));
+    }
+
+    /** The index hook for a memory saved without one: its first line of prose. */
+    static String derivedDescription(String content) {
+        for (String line : content.split("\n")) {
+            String text = line.replaceFirst("^[\\s#>*\\-]+", "").strip();
+            if (text.isEmpty() || text.equals("---")) continue;
+            return text.length() > 120 ? text.substring(0, 117) + "..." : text;
+        }
+        return "";
+    }
+
+    private ToolResult mergeMemories(Path memDir, JsonNode params, String scope) throws IOException {
+        List<String> members = new ArrayList<>();
+        for (JsonNode n : params.path("names")) {
+            String ref = n.isTextual() ? n.asText() : n.path("file").asText(n.path("name").asText(""));
+            if (!ref.isBlank()) members.add(ref);
+        }
+        try {
+            MemoryCompactor.Merge merge = MemoryCompactor.merge(memDir, members,
+                    params.path("name").asText(""), params.path("memoryType").asText(""),
+                    params.path("description").asText(""), params.path("content").asText(""));
+            return ToolResult.success("memory: merged " + merge.merged().size() + " into " + scope + "/"
+                            + merge.fileName(), merge.render(),
+                    Map.of("scope", scope, "file", merge.fileName(), "merged", merge.merged()));
+        } catch (IllegalArgumentException e) {
+            return ToolResult.error("merge: " + e.getMessage());
+        }
+    }
+
+    private ToolResult compactMemory(Path memDir, boolean apply, String scope) throws IOException {
+        MemoryCompactor.Plan plan = apply ? MemoryCompactor.apply(memDir) : MemoryCompactor.plan(memDir);
+        String title = "memory: compact " + scope + (apply ? "" : " (dry run)") + " — "
+                + plan.filesRemoved() + " duplicate(s) in " + plan.groups().size() + " group(s)";
+        return ToolResult.success(title, plan.render(apply),
+                Map.of("scope", scope, "applied", apply, "scanned", plan.scanned(),
+                        "groups", plan.groups().size(), "removed", plan.filesRemoved()));
     }
 
     private ToolResult forgetTypedMemory(Path memDir, JsonNode params, String scope)
@@ -1390,6 +1463,24 @@ public class MemoryTool implements CliTool {
         return sb.length() > 0 ? sb.toString() : null;
     }
 
+    /**
+     * The memory a subagent starts with: the same selected global and project indexes
+     * (standing rules, then the newest entries) the parent chat carries every turn.
+     * Empty when there is no memory or {@code -Dkompile.subagent.memory=false}.
+     */
+    public static String subagentMemoryBrief(Path workDir) {
+        if (workDir == null || !Boolean.parseBoolean(System.getProperty("kompile.subagent.memory", "true"))) {
+            return "";
+        }
+        String memory = loadMemoryForContext(workDir);
+        if (memory == null || memory.isBlank()) return "";
+        return "# Kompile memory (standing rules and recent memories)\n"
+                + "Follow these. Read a memory before relying on it (memory action=recall query=<topic>); "
+                + "save durable facts with memory action=save, which merges into an existing "
+                + "near-duplicate instead of adding another copy.\n\n"
+                + memory.strip() + "\n";
+    }
+
     /** The global and project MEMORY.md paths, in that order, whether or not they exist. */
     public static List<Path> memoryIndexFiles(Path workDir) {
         return List.of(memoryDirectory("global", workDir).resolve(INDEX_FILE),
@@ -1508,7 +1599,7 @@ public class MemoryTool implements CliTool {
      * happened to a production MEMORY.md index, losing hundreds of entries. Every memory
      * file write in this tool must go through here instead of writing the target directly.
      */
-    private static void writeAtomically(Path target, String content) throws IOException {
+    static void writeAtomically(Path target, String content) throws IOException {
         Path dir = target.getParent();
         Path temporary = Files.createTempFile(dir, "." + target.getFileName() + ".", ".tmp");
         try {
@@ -1573,14 +1664,14 @@ public class MemoryTool implements CliTool {
 
     // ---- Frontmatter parsing (simple YAML subset) -------------------------
 
-    private static class Frontmatter {
+    static final class Frontmatter {
         String name = "";
         String description = "";
         String type = "";
         String body = "";
     }
 
-    private Frontmatter parseFrontmatter(String content) {
+    static Frontmatter parseFrontmatter(String content) {
         if (content == null || !content.startsWith("---")) return null;
         int firstNewline = content.indexOf('\n');
         if (firstNewline < 0) return null;
@@ -1621,7 +1712,7 @@ public class MemoryTool implements CliTool {
         return fm;
     }
 
-    private String yamlEscape(String v) {
+    static String yamlEscape(String v) {
         if (v == null) return "";
         if (v.contains(":") || v.contains("#") || v.contains("\n")
                 || v.startsWith(" ") || v.endsWith(" ")
@@ -1635,7 +1726,7 @@ public class MemoryTool implements CliTool {
         return v.replace("[", "\\[").replace("]", "\\]");
     }
 
-    private String slug(String name) {
+    static String slug(String name) {
         String s = name.toLowerCase()
                 .replaceAll("[^a-z0-9]+", "_")
                 .replaceAll("^_+|_+$", "");

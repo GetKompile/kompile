@@ -176,6 +176,30 @@ class ResourcePolicyTest {
         assertTrue(ResourcePolicy.command(root, "check custom-job", user).contains("resourceClass=low"));
     }
 
+    @Test void aShellRunningAScriptFileIsClassifiedAsThatScript() throws Exception {
+        var policy = (ObjectNode) JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"low","unknownShellClass":"low","rules":[
+                  {"id":"native-build","tool":"bash","class":"high","all":[
+                    {"path":"/shell/executable","op":"eq","value":"native_build.sh"}
+                  ]}
+                ]}
+                """);
+        assertTrue(decide(policy, "bash tools/agent-workflow/native_build.sh cpu round-7").high());
+        assertTrue(decide(policy, "WORKFLOW_LOG_ROOT=/var/logs bash tools/agent-workflow/native_build.sh cpu").high());
+        assertTrue(decide(policy, "cd /srv/checkout && sh tools/agent-workflow/native_build.sh cuda").high());
+        assertTrue(decide(policy, "tools/agent-workflow/native_build.sh cpu").high());
+        assertFalse(decide(policy, "bash tools/agent-workflow/java_install.sh :nd4j-api").high());
+        // The script's own arguments are the argv a rule sees.
+        ((ObjectNode) policy.path("rules").get(0).path("all").get(0)).put("path", "/shell/argv")
+                .put("op", "prefix").set("value", JsonUtils.standardMapper().readTree("[\"cuda\"]"));
+        assertTrue(decide(policy, "bash native_build.sh cuda round-7").high());
+        assertFalse(decide(policy, "bash native_build.sh cpu round-7").high());
+        // An inline body is still opaque: it is not the script it names.
+        policy.put("unknownShellClass", "high");
+        assertTrue(decide(policy, "bash -c 'git status'").high());
+        assertTrue(decide(policy, "bash").high());
+    }
+
     private ResourcePolicy.Decision decide(ObjectNode policy, String command) {
         return ResourcePolicy.classify(policy, "bash", JsonUtils.standardMapper().createObjectNode().put("command", command));
     }

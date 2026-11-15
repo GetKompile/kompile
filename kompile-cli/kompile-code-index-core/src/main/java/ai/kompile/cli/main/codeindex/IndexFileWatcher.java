@@ -48,14 +48,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class IndexFileWatcher {
 
-    private static final Set<String> IGNORED_DIRS = Set.of(
-            ".git", ".svn", ".hg", "node_modules", "__pycache__", ".gradle",
-            "target", "build", "dist", "out", ".idea", ".vscode", ".settings",
-            ".kompile", ".claude", ".codex", ".gemini", ".opencode", ".cursor",
-            "vendor", "venv", ".venv", ".tox", ".mypy_cache", ".pytest_cache", ".angular",
-            ".next", ".nuxt", "coverage", ".cache", "bin", "obj"
-    );
-
     private static final long DEBOUNCE_MS = 500;
     private static final long MAX_COALESCE_MS = 5000;
 
@@ -63,6 +55,7 @@ public class IndexFileWatcher {
     private final String projectId;
     private final LocalCodeIndexer indexer;
     private final PrintStream out;
+    private final SourceTreeFilter tree;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Object changeLock = new Object();
     private final Set<String> changedFiles = ConcurrentHashMap.newKeySet();
@@ -94,6 +87,7 @@ public class IndexFileWatcher {
         this.projectId = projectId;
         this.indexer = indexer;
         this.out = out;
+        this.tree = new SourceTreeFilter(this.rootDir);
     }
 
     public void setListener(WatchListener listener) {
@@ -190,17 +184,17 @@ public class IndexFileWatcher {
                 @SuppressWarnings("unchecked")
                 WatchEvent<Path> pathEvent = (WatchEvent<Path>) event;
                 Path child = dir.resolve(pathEvent.context());
-                if ("kompile.project.json".equals(child.getFileName().toString())) continue;
 
                 if (kind == StandardWatchEventKinds.ENTRY_CREATE && Files.isDirectory(child)) {
-                    // New directory — register it for watching
+                    // New directory — register it for watching (registration skips ignored trees)
                     try {
                         registerRecursive(child);
                     } catch (IOException ignored) {}
+                    continue;
                 }
 
                 // Track the changed file (relative to root)
-                if (Files.isRegularFile(child) || kind == StandardWatchEventKinds.ENTRY_DELETE) {
+                if (startsRefresh(kind, child)) {
                     try {
                         String relPath = rootDir.relativize(child).toString();
                         synchronized (changeLock) {
@@ -220,6 +214,21 @@ public class IndexFileWatcher {
                 keyPathMap.remove(key);
             }
         }
+    }
+
+    /**
+     * Only a change the index can see starts a pass. Build output written under watched
+     * directories (object files, logs, class files) used to start a full-scope refresh every
+     * few seconds for as long as a build ran. A deleted name without an extension may have
+     * been a directory of sources, so it still counts.
+     */
+    static boolean startsRefresh(WatchEvent.Kind<?> kind, Path child) {
+        if (kind == StandardWatchEventKinds.ENTRY_DELETE) {
+            Path name = child.getFileName();
+            return SourceTreeFilter.indexesFile(child)
+                    || (name != null && name.toString().indexOf('.') < 0);
+        }
+        return SourceTreeFilter.indexesFile(child) && Files.isRegularFile(child);
     }
 
     // -----------------------------------------------------------------------
@@ -284,15 +293,9 @@ public class IndexFileWatcher {
         Files.walkFileTree(start, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                String dirName = dir.getFileName().toString();
-                if (IGNORED_DIRS.contains(dirName)) return FileVisitResult.SKIP_SUBTREE;
-                String relative = rootDir.relativize(dir).toString().replace('\\', '/');
-                if (relative.equals("data/crawls") || relative.startsWith("data/crawls/")
-                        || relative.equals("data/code-projects") || relative.startsWith("data/code-projects/")
-                        || relative.equals("data/graph") || relative.startsWith("data/graph/")
-                        || relative.equals("data/markdown") || relative.startsWith("data/markdown/")) {
-                    return FileVisitResult.SKIP_SUBTREE;
-                }
+                // Same pruning as the index walk, nested .gitignore files included: watching
+                // trees the index skips cost ~100k inotify watches on a large native checkout.
+                if (tree.skipsDirectory(dir)) return FileVisitResult.SKIP_SUBTREE;
                 try {
                     WatchKey key = dir.register(watchService,
                             StandardWatchEventKinds.ENTRY_CREATE,

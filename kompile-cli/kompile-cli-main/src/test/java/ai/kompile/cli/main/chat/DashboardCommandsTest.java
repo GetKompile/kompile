@@ -98,4 +98,44 @@ class DashboardCommandsTest {
             assertEquals(ChatCommandCatalog.WebSupport.NOT_YET_SUPPORTED, ChatCommandCatalog.webSupport(name));
         }
     }
+
+    @Test void collapsedGrammarTakesTheFirstWordAsTopic() {
+        var request = DashboardCommands.parse("/dashboard", "tools session:Chat-AbC offset:3");
+        assertEquals("tools", request.topic());
+        assertEquals("Chat-AbC", request.sessionId());
+        assertEquals("tokens session:Chat-AbC offset:3", request.question());
+    }
+
+    @Test void collapsedTimelineGoesToTheReplOwner() {
+        assertEquals("timeline", DashboardCommands.parse("/dashboard", "timeline next").topic());
+        assertEquals("next", DashboardCommands.parse("/dashboard", "timeline next").question());
+        assertEquals("tokens last 7 days",
+                DashboardCommands.parse("/dashboard-timeline", "tokens last 7 days").question());
+        assertEquals("session:Chat-AbC",
+                DashboardCommands.parse("/dashboard", "timeline session:Chat-AbC").question());
+    }
+
+    @Test void collapsedSummaryQuestionsWithoutTopicStillWork() {
+        var request = DashboardCommands.parse("/dashboard", "what did the judge block today");
+        assertEquals("summary", request.topic());
+        assertEquals("this session what did the judge block today", request.question());
+    }
+
+    @Test void collapsedDiskRejectsSelectorsAndMessagesScopes() {
+        assertEquals("disk", DashboardCommands.parse("/dashboard", "disk").topic());
+        assertThrows(IllegalArgumentException.class, () -> DashboardCommands.parse("/dashboard", "disk session:X"));
+        assertThrows(IllegalArgumentException.class, () -> DashboardCommands.parse("/dashboard-disk", "any arg"));
+        var messages = DashboardCommands.parse("/dashboard", "messages session:Chat-AbC");
+        assertEquals("messages", messages.topic());
+        assertEquals("Chat-AbC", messages.sessionId());
+        assertEquals("session:Chat-AbC", messages.question());
+        assertTrue(DashboardCommands.parse("/dashboard-messages", "").scope().contains("edit-coordinator"));
+    }
+
+    @Test void dashboardTopicAliasStaysAvailableAlongsideTheCollapsedForm() {
+        var collapsed = DashboardCommands.parse("/dashboard", "judge last 2 hours");
+        var alias = DashboardCommands.parse("/dashboard-judge", "last 2 hours");
+        assertEquals(alias.topic(), collapsed.topic());
+        assertEquals(alias.question(), collapsed.question());
+    }
 }

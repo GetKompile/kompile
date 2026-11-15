@@ -53,8 +53,8 @@ public class DynamicToolManager {
      */
     private static final List<String> CORE_TOOL_ORDER = List.of(
             "read", "file_context", "write", "edit", "grep", "glob", "list", "bash",
-            "fetch_result", "poll", "mcp_tool_search", "mcp_tool_call",
-            "activate_tools", "exit_plan_mode");
+            "fetch_result", "fetch_result_batch", "poll", "mcp_tool_search", "mcp_tool_call",
+            "activate_tools", "exit_plan_mode", "progress");
     private static final Set<String> CORE_TOOLS =
             Collections.unmodifiableSet(new LinkedHashSet<>(CORE_TOOL_ORDER));
 
@@ -63,9 +63,9 @@ public class DynamicToolManager {
 
     static {
         GROUPS.put("files", new ToolGroup("files",
-                "Batch file reads, searches, edits, patches, result retrieval, and file activity",
+                "Batch file reads, searches, edits, patches, and file activity",
                 Set.of("read_batch", "edit_batch", "edit_patch", "patch", "grep_batch",
-                        "fetch_result_batch", "explore", "file_activity", "file_note")));
+                        "explore", "file_activity", "file_note")));
 
         GROUPS.put("code", new ToolGroup("code",
                 "Semantic code search, indexes, dependency graphs, language-server queries, and edit history",
@@ -73,8 +73,8 @@ public class DynamicToolManager {
                         "graph_search", "graph_reasoning_query")));
 
         GROUPS.put("workflow", new ToolGroup("workflow",
-                "Todo tracking, hooks, project/enforcer configuration, archives, side panels, and ambient capture",
-                Set.of("todowrite", "todoread", "todo_apply_batch", "project_config", "enforcer_config", "judge_control", "hooks",
+                "Todo tracking, hooks, project/enforcer/policy-audit configuration, archives, side panels, and ambient capture",
+                Set.of("todowrite", "todoread", "todo_apply_batch", "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
                         "config_archive", "side_panel", "dictation", "ambient_garden", "incident")));
 
         GROUPS.put("web", new ToolGroup("web",
@@ -87,12 +87,12 @@ public class DynamicToolManager {
 
         GROUPS.put("process", new ToolGroup("process",
                 "Background processes, subprocess memory watchdog, result polling, server control, process mining, and agent coordination",
-                Set.of("process", "subprocess_watchdog", "poll", "server_mode", "process_mining",
+                Set.of("process", "process_log", "subprocess_watchdog", "poll", "server_mode", "process_mining",
                         "edit_coordinator", "sessions")));
 
         GROUPS.put("delegation", new ToolGroup("delegation",
-                "Subagents, parallel/quorum tasks, roles, and skills",
-                Set.of("task", "multi_task", "quorum_task", "subagent_resume", "resolve_model", "role_manager", "skill_manager")));
+                "Subagents, parallel/quorum tasks, their live transcripts, roles, and skills",
+                Set.of("task", "multi_task", "quorum_task", "subagent_resume", "task_transcript", "resolve_model", "role_manager", "skill_manager")));
 
         GROUPS.put("history", new ToolGroup("history",
                 "Conversation search, import/resume, prior tool-call lookup, and judge/tool/test/crawl/graph insights",
@@ -127,6 +127,10 @@ public class DynamicToolManager {
         GROUPS.put("evaluation", new ToolGroup("evaluation",
                 "Test milestones and their trends, performance harnesses, and agent evaluation",
                 Set.of("test_milestone", "insights", "performance_harness", "eval")));
+
+        GROUPS.put("other", new ToolGroup("other",
+                "Everything else: garbage collection of Kompile home stores (gc) and miscellany",
+                Set.of("gc")));
 
         // Custom tools loaded from ~/.kompile/tools/ and .kompile/tools/ — inactive by default.
         // Group is populated dynamically at startup; tool IDs follow the "custom_<name>" convention.

@@ -9,6 +9,8 @@ import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.auth.channel.ChannelAuthCommand;
 import ai.kompile.cli.main.auth.source.AuthSourceCommand;
 import ai.kompile.cli.main.auth.oauth.CopilotClientIdResolver;
+import ai.kompile.cli.main.auth.oauth.GeminiClientIdResolver;
+import ai.kompile.cli.main.auth.oauth.GeminiCodeAssistOAuthFlow;
 import ai.kompile.cli.main.auth.oauth.GitHubCopilotOAuthFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
@@ -206,6 +208,19 @@ public class AuthCommand implements Callable<Integer> {
                     && CopilotClientIdResolver.preResolveForCommand(
                             GitHubCopilotOAuthFlow.PROVIDER_ID,
                             GitHubCopilotOAuthFlow.CLIENT_ID_ENV)) {
+                return;
+            }
+            // Gemini's Code Assist registration rides the same fetch pattern as the
+            // public clients (the store, the environment, then gemini-cli's own
+            // published registration — see GeminiClientIdResolver): pre-resolve and
+            // cache it so the wizard never prompts for a pair the resolution can
+            // pull, and only falls back to the prompt when no automatic source is
+            // reachable.
+            if ("gemini".equals(providerId)
+                    && GeminiClientIdResolver.preResolveForCommand(
+                            GeminiCodeAssistOAuthFlow.PROVIDER_ID,
+                            GeminiCodeAssistOAuthFlow.CLIENT_ID_ENV,
+                            GeminiCodeAssistOAuthFlow.CLIENT_SECRET_ENV)) {
                 return;
             }
             Console console = System.console();

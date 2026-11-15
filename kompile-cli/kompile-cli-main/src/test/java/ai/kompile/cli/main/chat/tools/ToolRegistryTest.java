@@ -269,6 +269,21 @@ class ToolRegistryTest {
     }
 
     @Test
+    void fetchResultBatchIsCoreBesideFetchResult() {
+        registry.register(namedTool("fetch_result"));
+        registry.register(namedTool("fetch_result_batch"));
+        registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
+        AgentConfig agent = AgentConfig.builder("local-small")
+                .enabledTools(Set.of("*"))
+                .build();
+
+        List<String> names = directToolNames(registry.buildProgressiveDirectToolDefinitions(agent));
+        assertTrue(names.contains("fetch_result"));
+        assertTrue(names.contains("fetch_result_batch"),
+                "a model holding several handles must not need activate_tools to batch its fetches");
+    }
+
+    @Test
     void activationToolSchemaTeachesTheSmallModelValidActionsAndGroups() {
         registry.register(namedTool("crawl_discover"));
         ActivateToolsTool activation = new ActivateToolsTool(registry.getDynamicToolManager());

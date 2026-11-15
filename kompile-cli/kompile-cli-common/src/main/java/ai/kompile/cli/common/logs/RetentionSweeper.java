@@ -67,6 +67,14 @@ public final class RetentionSweeper {
         touch(stamp);
     }
 
+    /**
+     * Explicit sweep requested by the user (for example {@code /gc}). Unlike
+     * {@link #runAtStartup()} it ignores the rate-limit stamp and lets failures surface.
+     */
+    public static SweepResult runNow(LogRetentionPolicy policy) {
+        return runOnce(policy);
+    }
+
     static SweepResult runOnce(LogRetentionPolicy policy) {
         LogArchiver archiver = new LogArchiver();
         LogRetentionManager manager = new LogRetentionManager(policy, archiver, true);

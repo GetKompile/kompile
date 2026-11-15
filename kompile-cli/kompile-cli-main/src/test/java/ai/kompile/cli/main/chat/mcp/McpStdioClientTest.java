@@ -29,7 +29,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -227,6 +233,75 @@ class McpStdioClientTest {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!condition.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(10);
         assertTrue(condition.getAsBoolean(), "fixture condition was not reached within five seconds");
+    }
+
+    @Test
+    void cancelledToolCallStopsTheWaitTellsTheServerAndKeepsTheClientUsable() throws Exception {
+        try (McpStdioClient client = new McpStdioClient(MAPPER, javaCommand(), fixtureArgs("late"),
+                Map.of(), workspace, 15, "fixture", transcriptId)) {
+            await(() -> Files.exists(workspace.resolve("ready")));
+            client.initialize();
+            assertTrue(client.listTools().isEmpty());
+
+            AtomicBoolean cancel = new AtomicBoolean(false);
+            AtomicReference<Thread> callerThread = new AtomicReference<>();
+            ExecutorService caller = Executors.newSingleThreadExecutor();
+            Future<JsonNode> pending = caller.submit(() -> {
+                callerThread.set(Thread.currentThread());
+                return client.callTool("blocked", MAPPER.createObjectNode(), cancel::get);
+            });
+            await(() -> Files.exists(workspace.resolve("call-started")));
+            // Realistic cancel: the flip alone is the cooperative signal, and the
+            // interrupt (what executeToolInterruptibly delivers) unblocks the poll.
+            cancel.set(true);
+            callerThread.get().interrupt();
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> pending.get(10, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof McpCancelledException,
+                    failure.toString());
+            caller.shutdownNow();
+
+            // Release the child so it reads and journals the cancellation notification,
+            // then prove the server was told which in-flight request to stop.
+            Files.writeString(workspace.resolve("release"), "release");
+            await(() -> journalContains(workspace, "notifications/cancelled"));
+            long callId = journaledMethodId(workspace, "tools/call");
+            long cancelledId = journaledCancellationRequestId(workspace);
+            assertEquals(callId, cancelledId, "the cancel must name the in-flight tools/call id");
+
+            // A cancel is a deliberate outcome, not transport uncertainty: the
+            // connection and child stay usable, and the late reply is skipped.
+            assertTrue(client.listTools().isEmpty());
+            assertTrue(ProcessHandle.of(client.childProcessPid()).orElseThrow().isAlive());
+        }
+    }
+
+    private static boolean journalContains(Path workspace, String marker) {
+        try {
+            return Files.readString(workspace.resolve("requests.jsonl")).contains(marker);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static long journaledMethodId(Path workspace, String method) throws IOException {
+        for (String line : Files.readAllLines(workspace.resolve("requests.jsonl"))) {
+            JsonNode request = MAPPER.readTree(line);
+            if (method.equals(request.path("method").asText())) {
+                return request.path("id").asLong();
+            }
+        }
+        throw new AssertionError("no journaled " + method + " request");
+    }
+
+    private static long journaledCancellationRequestId(Path workspace) throws IOException {
+        for (String line : Files.readAllLines(workspace.resolve("requests.jsonl"))) {
+            JsonNode notification = MAPPER.readTree(line);
+            if ("notifications/cancelled".equals(notification.path("method").asText())) {
+                return notification.path("params").path("requestId").asLong();
+            }
+        }
+        throw new AssertionError("no journaled notifications/cancelled request");
     }
 
     /** Standalone child with deterministic release/checkpoint files and an actual RPC journal. */

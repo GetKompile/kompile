@@ -21,12 +21,19 @@ class CliProcessLauncherTest {
     @TempDir Path tempDir;
 
     @Test
-    void jvmCliDefaultsToSmallStartupHeapAndIdleCollectionWithoutHardMax() {
+    void jvmCliDefaultsToSmallStartupHeapIdleCollectionAndBoundedMax() {
+        // min(8 GiB, 25% of RAM)
+        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000", "-Xmx8192m"),
+                CliProcessLauncher.jvmMemoryArguments(Map.of(), 128 * 1024));
+        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000", "-Xmx4096m"),
+                CliProcessLauncher.jvmMemoryArguments(Map.of(), 16 * 1024));
         assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000"),
-                CliProcessLauncher.jvmMemoryArguments(Map.of()));
+                CliProcessLauncher.jvmMemoryArguments(Map.of(), 0));
         assertEquals(List.of("-Xms128m", "-XX:G1PeriodicGCInterval=0", "-Xmx4g"),
                 CliProcessLauncher.jvmMemoryArguments(Map.of("KOMPILE_CLI_INITIAL_HEAP", "128m",
-                        "KOMPILE_CLI_IDLE_GC_MS", "0", "KOMPILE_CLI_MAX_HEAP", "4g")));
+                        "KOMPILE_CLI_IDLE_GC_MS", "0", "KOMPILE_CLI_MAX_HEAP", "4g"), 128 * 1024));
+        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000"),
+                CliProcessLauncher.jvmMemoryArguments(Map.of("KOMPILE_CLI_MAX_HEAP", "off"), 128 * 1024));
     }
 
     @Test
@@ -59,7 +66,10 @@ class CliProcessLauncherTest {
                 assertEquals(0, process.exitValue(), output);
                 assertTrue(output.contains("-Xms64m\n"), output);
                 assertTrue(output.contains("-XX:G1PeriodicGCInterval=60000\n"), output);
-                assertFalse(output.contains("-Xmx"), "no hard maximum until projection peaks are bounded");
+                long quarterMb = Long.parseLong(Files.readAllLines(Path.of("/proc/meminfo")).stream()
+                        .filter(line -> line.startsWith("MemTotal:")).findFirst().orElseThrow()
+                        .replaceAll("[^0-9]", "")) / 1024 / 4;
+                assertTrue(output.contains("-Xmx" + Math.min(8192, quarterMb) + "m\n"), output);
             } finally {
                 process.destroyForcibly();
             }

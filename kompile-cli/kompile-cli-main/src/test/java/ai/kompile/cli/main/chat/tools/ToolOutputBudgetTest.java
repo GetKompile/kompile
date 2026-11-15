@@ -44,7 +44,7 @@ class ToolOutputBudgetTest {
         ToolOutputBudget budget = new ToolOutputBudget(ToolOutputBudget.Settings.defaults(), () -> 1);
         for (int i = 0; i < 100; i++) {
             try (var call = budget.reserve("owner", false)) {
-                assertEquals(8000, call.limit());
+                assertEquals(12000, call.limit());
                 call.complete(1);
                 call.complete(16000); // Idempotent settlement.
             }
@@ -110,7 +110,7 @@ class ToolOutputBudgetTest {
         Path config = directory.resolve("config");
         Files.createDirectories(config);
         Files.writeString(config.resolve("tool-output-budget.json"),
-                "{\"fetchChars\":6000,\"windowChars\":16384}");
+                "{\"fetchChars\":6000,\"floorChars\":2048,\"windowChars\":16384}");
         var cache = new ToolResultReferenceCache(directory);
         String text = "x".repeat(5742) + "😀" + "z".repeat(20000) + "TAIL";
         ToolResult stored = cache.storeAndSummarize("owner", "read", "read", text, Map.of());
@@ -138,7 +138,8 @@ class ToolOutputBudgetTest {
     @Test
     void pressuredBatchDefersSuffixInsteadOfMultiplyingMinimumSliceAllowance() throws Exception {
         var cache = new ToolResultReferenceCache(16000, 60000,
-                new ToolOutputBudget.Settings(true, 2048, 2048, 2048, 64000, 300000), () -> 1);
+                new ToolOutputBudget.Settings(true, 2048, 2048, 2048, 16384, 300000), () -> 1);
+        try (var spent = cache.reserveFetch("owner")) { spent.complete(16384); } // Only the floor remains.
         String id = cache.store("read", "match " + "x".repeat(20000) + "TAIL", Map.of());
         var args = mapper.createObjectNode();
         var requests = args.putArray("requests");
@@ -151,6 +152,24 @@ class ToolOutputBudgetTest {
         assertTrue(result.getOutput().contains("were NOT read"));
         assertTrue(result.getOutput().contains("character_offset="));
         assertTrue(cache.get(id).orElseThrow().output().endsWith("TAIL"));
+    }
+
+    @Test
+    void batchDrawsSeveralFetchAllowancesOnlyWhileTheWindowHasRoom() {
+        ToolOutputBudget budget = new ToolOutputBudget(
+                new ToolOutputBudget.Settings(true, 8000, 6000, 2048, 30000, 300000), () -> 1);
+        try (var single = budget.reserve("a", true)) { assertEquals(6000, single.limit()); }
+        try (var three = budget.reserve("b", true, 3)) { assertEquals(18000, three.limit()); }
+        try (var capped = budget.reserve("c", true, 20)) {
+            assertEquals(6000 * ToolOutputBudget.MAX_BATCH_FETCH_UNITS, capped.limit());
+        }
+        try (var spent = budget.reserve("d", true, 4); var pressured = budget.reserve("d", true, 4)) {
+            assertEquals(24000, spent.limit());
+            assertEquals(6000, pressured.limit(), "the remaining window, not a fresh multiple");
+            try (var floor = budget.reserve("d", true, 4)) {
+                assertEquals(2048, floor.limit(), "pressure yields the single floor, never a multiple");
+            }
+        }
     }
 
     @Test

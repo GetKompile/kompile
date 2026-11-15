@@ -38,6 +38,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -173,6 +174,13 @@ public class BackgroundProcessManager implements AutoCloseable {
          * it yet; closing the manager removes such a log. Changed under the entry's monitor.
          */
         private volatile boolean unwrittenReservation;
+        /** This command's user-wide lease; null when it could not be recorded. See {@link ProcessLeaseRegistry}. */
+        private volatile ProcessLeaseRegistry.Lease lease;
+        /** Idle tracking: written only by the output thread and the watchdog thread. */
+        private volatile long lastOutputNanos;
+        private volatile long lastActivityNanos = System.nanoTime();
+        private volatile long lastIdleCheckNanos;
+        private volatile long lastTreeCpuNanos;
 
         ProcessEntry(String id, String command, long pid, Instant startTime,
                      Path outputFile, String description, Process process,
@@ -202,6 +210,10 @@ public class BackgroundProcessManager implements AutoCloseable {
         public String getDescription() { return description; }
         public ProcessKind getKind() { return kind; }
         public Map<String, String> getMetadata() { return metadata; }
+        /** Why the process watchdog stopped this process, or null when it did not. */
+        public String getTerminationReason() { return metadata.get(TERMINATION_REASON); }
+        /** Exempt from idle reaping (a dev server, a watcher); memory-pressure kills still apply. */
+        public boolean isKeepAlive() { return "true".equals(metadata.get(KEEP_ALIVE)); }
         /** Child presentation is read only by its explicitly opened browser view. */
         public synchronized List<ChatDisplayBlock> transcriptBlocks(TerminalRenderer renderer) {
             // MCP children live in another JVM. Load only an explicitly opened view,
@@ -255,6 +267,18 @@ public class BackgroundProcessManager implements AutoCloseable {
 
     /** How long a killed process's descendants get after SIGTERM before SIGKILL, as the process itself does. */
     private static final long DESCENDANT_GRACE_MILLIS = 500;
+
+    /** Metadata key: why the process watchdog stopped a process (memory pressure, idle, orphaned). */
+    public static final String TERMINATION_REASON = "terminationReason";
+    /** Metadata key: {@code "true"} exempts a command from idle reaping. */
+    public static final String KEEP_ALIVE = "keepAlive";
+    /** How often the watchdog reaps orphans and idle commands. */
+    private static final long MAINTENANCE_INTERVAL_SECONDS = 60;
+    /**
+     * A tree using less than this share of one core between two idle checks counts as inactive:
+     * a stuck JVM still spends a little CPU on GC and safepoints, so "zero" would never hold.
+     */
+    private static final double IDLE_CPU_FRACTION = 0.01;
 
     /** How many ids {@link #reserveId} tries before it gives up. */
     private static final int MAX_ID_ATTEMPTS = 64;
@@ -395,6 +419,15 @@ public class BackgroundProcessManager implements AutoCloseable {
         }
     }
     private final SystemPressureMonitor pressureMonitor;
+    private final ProcessLeaseRegistry leases;
+    private final Path pressureRoot;
+    private final java.util.concurrent.CopyOnWriteArrayList<Consumer<String>> watchdogNoticeListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final Object maintenanceLock = new Object();
+    private ScheduledExecutorService maintenance;
+    /** The settings and ranked candidates of the latest pressure poll, read by its kill callback. */
+    private volatile SystemPressureConfig.Settings watchdogSettings;
+    private volatile Map<String, ProcessLeaseRegistry.Candidate> pressureCandidates = Map.of();
     /** The history last read or written, so an unchanged list is not rewritten. */
     private String lastHistory;
 
@@ -428,7 +461,12 @@ public class BackgroundProcessManager implements AutoCloseable {
      * Create a manager with an optional working directory for log resolution.
      */
     public BackgroundProcessManager(String sessionId, Path workingDirectory) {
+        this(sessionId, workingDirectory, ProcessLeaseRegistry.defaultRegistry());
+    }
+
+    BackgroundProcessManager(String sessionId, Path workingDirectory, ProcessLeaseRegistry leases) {
         this.sessionId = sessionId;
+        this.leases = leases;
         this.outputDir = locateOutputRoot(workingDirectory)
                 .resolve("process-output")
                 .resolve(sessionId);
@@ -442,14 +480,18 @@ public class BackgroundProcessManager implements AutoCloseable {
             return t;
         });
 
-        Path pressureRoot = workingDirectory != null ? workingDirectory : Path.of(System.getProperty("user.dir"));
+        this.pressureRoot = workingDirectory != null ? workingDirectory : Path.of(System.getProperty("user.dir"));
         this.pressureMonitor = SystemPressureMonitor.create(pressureRoot, this::pressureTargets, this::killForPressure);
+        // A session that died without its shutdown hooks left its commands running: reap them now.
+        ioExecutor.submit(this::reapOrphans);
 
         // Register shutdown hook to kill all running processes
         this.shutdownHook = new Thread(() -> {
             stopLaunching();
             pressureMonitor.close();
+            stopMaintenance();
             killAllRunning();
+            releaseEndedLeases();
             discardUnwrittenReservations();
             ioExecutor.shutdownNow();
         }, "bg-proc-manager-shutdown-" + sessionId);
@@ -747,16 +789,21 @@ public class BackgroundProcessManager implements AutoCloseable {
     }
 
     /**
-     * Create or replace a one-shot completion monitor for a running local command.
-     * The entry lock closes the race between registration and terminal-state publication.
+     * Create or replace a one-shot completion monitor for a running local command
+     * or a running shared mirror of another pool session's process. The entry lock
+     * closes the race between registration and terminal-state publication.
      */
     public ProcessMonitor monitor(String processId, String message) {
         ProcessEntry entry = processes.get(processId);
         if (entry == null) return null;
         ProcessMonitor monitor;
         synchronized (entry) {
-            if (!entry.isRunning() || entry.isVirtual()
-                    || entry.getKind() != ProcessKind.COMMAND) {
+            boolean monitorableKind = entry.getKind() == ProcessKind.COMMAND
+                    || entry.getKind() == ProcessKind.SHARED;
+            // A virtual COMMAND row (judge/enforcer watcher, history entry) has no
+            // local lifecycle to observe; a mirror does, through its owner's publications.
+            boolean virtualCommand = entry.getKind() == ProcessKind.COMMAND && entry.isVirtual();
+            if (!entry.isRunning() || !monitorableKind || virtualCommand) {
                 return null;
             }
             monitor = new ProcessMonitor(entry.getId(), message, Instant.now());
@@ -764,6 +811,31 @@ public class BackgroundProcessManager implements AutoCloseable {
         }
         fireChange();
         return monitor;
+    }
+
+    /**
+     * Finalize a shared mirror whose owning session vanished: its coordination
+     * entry was evicted while the mirror still looked running. The mirror row is
+     * about to be pruned; recording a terminal state here lets a held completion
+     * monitor still wake the agent with a truthful outcome.
+     *
+     * @return the finalized entry, or null when there is no running SHARED row
+     */
+    public ProcessEntry markSharedLost(String processId) {
+        ProcessEntry entry = processId == null ? null : processes.get(processId);
+        if (entry == null || entry.getKind() != ProcessKind.SHARED) return null;
+        synchronized (entry) {
+            if (entry.isRunning()) {
+                entry.state = ProcessState.KILLED;
+                entry.exitCode = null;
+                entry.endTime = Instant.now();
+                Map<String, String> updated = new java.util.LinkedHashMap<>(entry.metadata);
+                updated.put(TERMINATION_REASON, "owning session vanished");
+                entry.metadata = Map.copyOf(updated);
+            }
+        }
+        fireChange();
+        return entry;
     }
 
     public boolean removeMonitor(String processId) {
@@ -1105,6 +1177,7 @@ public class BackgroundProcessManager implements AutoCloseable {
                     ProcessKind.COMMAND, Map.of());
             entry.testCapture = capture;
             entry.osStart = process.info().startInstant().orElse(null);
+            entry.lease = leases.register(sessionId, id, process.toHandle(), entry.osStart, command, outputFile);
             // Armed before the entry is listed: an observer never sees a monitored launch without
             // its monitor, which the web harness reads as a cancelled wake-up.
             if (monitored) {
@@ -1120,6 +1193,7 @@ public class BackgroundProcessManager implements AutoCloseable {
         }
 
         pressureMonitor.start();
+        startMaintenance();
         fireChange();
         return entry;
     }
@@ -1214,6 +1288,7 @@ public class BackgroundProcessManager implements AutoCloseable {
                 writer.write(line);
                 writer.newLine();
                 writer.flush();
+                entry.lastOutputNanos = System.nanoTime();
                 // Notify after the durable log is updated so an activity view can
                 // immediately re-read the complete line without racing the writer.
                 if (entry.testCapture != null) entry.testCapture.accept(line);
@@ -1222,6 +1297,18 @@ public class BackgroundProcessManager implements AutoCloseable {
 
             // Process has exited; get exit code
             int exitCode = entry.process.waitFor();
+            // Another session's watchdog leaves its reason beside the lease before it kills.
+            leases.takeReason(entry.lease).ifPresent(reason -> {
+                entry.killRequested.set(true);
+                putMetadata(entry, TERMINATION_REASON, reason);
+            });
+            String terminationReason = entry.getTerminationReason();
+            if (terminationReason != null) {
+                writer.newLine();
+                writer.write(ProcessLeaseRegistry.LOG_PREFIX + "killed: " + terminationReason);
+                writer.newLine();
+                writer.flush();
+            }
             synchronized (entry) {
                 entry.endTime = Instant.now();
                 entry.observedExitCode = exitCode;
@@ -1252,6 +1339,7 @@ public class BackgroundProcessManager implements AutoCloseable {
             }
         }
 
+        leases.release(entry.lease);
         if (entry.testCapture != null) {
             entry.testCapture.finish(entry.observedExitCode != null ? entry.observedExitCode : entry.exitCode,
                     false, entry.state == ProcessState.KILLED, entry.outputFile);
@@ -1299,25 +1387,59 @@ public class BackgroundProcessManager implements AutoCloseable {
         return pressureMonitor.status();
     }
 
-    List<String> pressureTargets() {
-        return processes.values().stream()
-                .filter(entry -> entry.kind == ProcessKind.COMMAND && entry.process != null
-                        && entry.isRunning() && entry.process.isAlive())
-                .sorted(Comparator.comparing(ProcessEntry::getStartTime).reversed())
-                .map(ProcessEntry::getId).toList();
+    /**
+     * Memory-pressure kill order: the background commands of every kompile session on this box
+     * (from their leases), largest process tree first, none smaller than {@code minKillRssMb}.
+     * Subagents and other processes are never candidates.
+     */
+    List<String> pressureTargets(SystemPressureConfig.Settings settings) {
+        watchdogSettings = settings;
+        Map<String, ProcessLeaseRegistry.Candidate> ranked = new LinkedHashMap<>();
+        for (ProcessLeaseRegistry.Candidate candidate : leases.rankedByMemory(settings.minKillRssMb())) {
+            ranked.put(candidate.lease().key(), candidate);
+        }
+        pressureCandidates = ranked;
+        return List.copyOf(ranked.keySet());
     }
 
-    boolean killForPressure(String id, String reason) {
-        ProcessEntry entry = processes.get(id);
-        if (entry == null || entry.kind != ProcessKind.COMMAND || entry.process == null
+    /** Kill one ranked candidate, at most one box-wide per cooldown; its owner reports the reason. */
+    boolean killForPressure(String key, String reason) {
+        ProcessLeaseRegistry.Candidate candidate = pressureCandidates.get(key);
+        if (candidate == null || ProcessLeaseRegistry.command(candidate.lease()).isEmpty()) return false;
+        SystemPressureConfig.Settings settings = watchdogSettings;
+        if (!leases.claimPressureKill(settings != null ? settings.cooldownMs() : 30_000L)) return false;
+        ProcessLeaseRegistry.Lease lease = candidate.lease();
+        String fullReason = reason + "; it was the largest background command tree (" + candidate.treeRssMb() + " MB)";
+        ProcessEntry own = ownEntry(lease);
+        boolean killed = own != null ? killWithReason(own, fullReason) : leases.killOwnedElsewhere(lease, fullReason);
+        if (killed) {
+            leases.record("pressure-killed", lease, candidate.treeRssMb(), fullReason);
+            if (own == null) {
+                // The owner tells its own consumers; this session's user should still hear it.
+                notifyWatchdog("Process watchdog killed " + lease.label() + " ["
+                        + ProcessLeaseRegistry.abbreviate(lease.command()) + "]: " + fullReason);
+            }
+        }
+        return killed;
+    }
+
+    private ProcessEntry ownEntry(ProcessLeaseRegistry.Lease lease) {
+        ProcessEntry entry = processes.get(lease.processId());
+        return entry != null && entry.lease != null && entry.lease.file().equals(lease.file()) ? entry : null;
+    }
+
+    /**
+     * Kill one of this session's commands with its whole tree, recording why. The reason reaches
+     * every exit consumer through {@link ProcessEntry#getTerminationReason()} and the process log.
+     */
+    private boolean killWithReason(ProcessEntry entry, String reason) {
+        if (entry.kind != ProcessKind.COMMAND || entry.process == null
                 || !entry.isRunning() || !entry.process.isAlive()) return false;
-        Map<String, String> metadata = new LinkedHashMap<>(entry.metadata);
-        metadata.put("resourceMonitorReason", reason);
-        entry.metadata = Map.copyOf(metadata);
+        putMetadata(entry, TERMINATION_REASON, reason);
         // A bash wrapper alone is not the workload. Capture identity-bearing handles
-        // before terminating it so its owned children cannot survive the pressure kill.
+        // before terminating it so its owned children cannot survive the kill.
         List<ProcessHandle> descendants = entry.process.descendants().toList();
-        boolean killed = kill(id);
+        boolean killed = kill(entry.id);
         if (killed) {
             for (int i = descendants.size() - 1; i >= 0; i--) {
                 ProcessHandle child = descendants.get(i);
@@ -1325,6 +1447,140 @@ public class BackgroundProcessManager implements AutoCloseable {
             }
         }
         return killed;
+    }
+
+    private static void putMetadata(ProcessEntry entry, String key, String value) {
+        synchronized (entry) {
+            Map<String, String> metadata = new LinkedHashMap<>(entry.metadata);
+            metadata.put(key, value);
+            entry.metadata = Map.copyOf(metadata);
+        }
+    }
+
+    /** Exempt a command from idle reaping, e.g. a dev server that legitimately sits quiet. */
+    public void setKeepAlive(String processId, boolean keepAlive) {
+        ProcessEntry entry = processes.get(processId);
+        if (entry != null) putMetadata(entry, KEEP_ALIVE, Boolean.toString(keepAlive));
+    }
+
+    /**
+     * Kill this session's commands that produced no output and used (almost) no CPU for
+     * {@code idleTimeout}. Keep-alive commands are exempt. Returns how many were killed.
+     */
+    int reapIdle(Duration idleTimeout) {
+        if (idleTimeout == null || idleTimeout.isZero() || idleTimeout.isNegative()) return 0;
+        int killed = 0;
+        for (ProcessEntry entry : processes.values()) {
+            if (entry.kind != ProcessKind.COMMAND || entry.process == null || !entry.isRunning()
+                    || !entry.process.isAlive() || entry.isKeepAlive()) continue;
+            long now = System.nanoTime();
+            long cpu = treeCpuNanos(entry.process.toHandle());
+            if (entry.lastIdleCheckNanos != 0) {
+                long cpuDelta = cpu - entry.lastTreeCpuNanos;
+                // A shrinking total means a child exited: the tree is doing work.
+                if (cpuDelta < 0 || cpuDelta > (now - entry.lastIdleCheckNanos) * IDLE_CPU_FRACTION) {
+                    entry.lastActivityNanos = now;
+                }
+            }
+            entry.lastTreeCpuNanos = cpu;
+            entry.lastIdleCheckNanos = now;
+            long lastActive = Math.max(entry.lastActivityNanos, entry.lastOutputNanos);
+            if (now - lastActive < idleTimeout.toNanos()) continue;
+            String reason = "inactive for " + ProcessManagementTool.formatDuration(idleTimeout)
+                    + ": no output and no CPU use (launch with keep_alive=true to exempt a quiet command)";
+            long rss = ProcessLeaseRegistry.treeRssMb(entry.process.toHandle());
+            if (killWithReason(entry, reason)) {
+                killed++;
+                if (entry.lease != null) leases.record("idle-killed", entry.lease, rss, reason);
+            }
+        }
+        return killed;
+    }
+
+    private static long treeCpuNanos(ProcessHandle root) {
+        long total = root.info().totalCpuDuration().map(Duration::toNanos).orElse(0L);
+        for (ProcessHandle child : root.descendants().toList()) {
+            total += child.info().totalCpuDuration().map(Duration::toNanos).orElse(0L);
+        }
+        return total;
+    }
+
+    /** Kill commands whose owning kompile session died without stopping them. */
+    int reapOrphans() {
+        try {
+            return leases.reapOrphans(this::notifyWatchdog);
+        } catch (RuntimeException e) {
+            return 0;
+        }
+    }
+
+    /** Receives a one-line notice for every watchdog kill this session's user would not otherwise see. */
+    public void addWatchdogNoticeListener(Consumer<String> listener) {
+        if (listener != null) watchdogNoticeListeners.addIfAbsent(listener);
+    }
+
+    public void removeWatchdogNoticeListener(Consumer<String> listener) {
+        watchdogNoticeListeners.remove(listener);
+    }
+
+    private void notifyWatchdog(String notice) {
+        for (Consumer<String> listener : watchdogNoticeListeners) {
+            try {
+                listener.accept(notice);
+            } catch (RuntimeException ignored) {
+                // A notice consumer must never break enforcement.
+            }
+        }
+    }
+
+    /** The watchdog's user-wide event log (every kill and reap, from every session). */
+    public Path watchdogEventLog() {
+        return leases.eventLog();
+    }
+
+    private void startMaintenance() {
+        synchronized (maintenanceLock) {
+            if (maintenance != null || closed) return;
+            maintenance = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "bg-proc-watchdog-" + sessionId);
+                thread.setDaemon(true);
+                return thread;
+            });
+            maintenance.scheduleWithFixedDelay(this::runMaintenance, MAINTENANCE_INTERVAL_SECONDS,
+                    MAINTENANCE_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    private void stopMaintenance() {
+        synchronized (maintenanceLock) {
+            if (maintenance != null) maintenance.shutdownNow();
+            maintenance = null;
+        }
+    }
+
+    private void runMaintenance() {
+        try {
+            reapOrphans();
+            SystemPressureConfig.Settings settings;
+            try {
+                settings = SystemPressureMonitor.settings(pressureRoot);
+            } catch (Exception invalid) {
+                // A broken config file must not switch idle reaping off.
+                settings = SystemPressureConfig.settings(SystemPressureConfig.defaults());
+            }
+            reapIdle(Duration.ofMinutes(settings.idleTimeoutMinutes()));
+        } catch (RuntimeException ignored) {
+            // The next pass retries.
+        }
+    }
+
+    /** Drop the leases of this session's commands that are gone; a survivor keeps its lease for the orphan sweep. */
+    private void releaseEndedLeases() {
+        for (ProcessEntry entry : processes.values()) {
+            if (entry.lease != null && (entry.process == null || !entry.process.isAlive())) {
+                leases.release(entry.lease);
+            }
+        }
     }
 
     /** Kill an explicitly selected tracked process; returns whether a kill was attempted. */
@@ -1854,6 +2110,7 @@ public class BackgroundProcessManager implements AutoCloseable {
     public void close() {
         stopLaunching();
         pressureMonitor.close();
+        stopMaintenance();
         // Kill all running processes and publish their exits. Ones restored from an
         // earlier run are not this run's to stop: they stay recorded as running for a
         // later run to kill.
@@ -1878,6 +2135,7 @@ public class BackgroundProcessManager implements AutoCloseable {
         // The log directory can go with its session, so a late writer (a diagnostics
         // sink still registered) must not recreate it.
         closed = true;
+        releaseEndedLeases();
         discardUnwrittenReservations();
 
         // Remove shutdown hook to prevent leak

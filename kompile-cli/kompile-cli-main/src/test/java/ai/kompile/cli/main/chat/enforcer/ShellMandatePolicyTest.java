@@ -22,6 +22,8 @@ import ai.kompile.cli.main.chat.tools.BashTool;
 import ai.kompile.cli.main.chat.tools.ProcessManagementTool;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -40,6 +42,20 @@ import static org.junit.jupiter.api.Assertions.*;
  * do not perform shell file I/O stay allowed.
  */
 class ShellMandatePolicyTest {
+
+    /**
+     * This suite tests the mandate's own rules; `mvn` is its benign baseline command.
+     * The build enforcer layer is disabled here and covered by BuildEnforcerPolicyTest.
+     */
+    @BeforeEach
+    void disableBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = false;
+    }
+
+    @AfterEach
+    void restoreBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = null;
+    }
 
     private static EnforcerToolCallDecision eval(String tool, String command) {
         return ShellMandatePolicy.evaluateCommand(tool, command);

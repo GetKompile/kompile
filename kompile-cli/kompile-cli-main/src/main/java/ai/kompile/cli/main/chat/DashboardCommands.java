@@ -13,16 +13,16 @@ import java.util.Set;
 public final class DashboardCommands {
     private DashboardCommands() { }
 
-    public static final List<String> TOPICS = List.of("summary", "tools", "judge", "tests", "crawl", "graph",
-            "tokens", "tasks", "processes", "timeline");
+    public static final List<String> TOPICS = List.of("summary", "tools", "judge", "tests", "disk", "messages",
+            "crawl", "graph", "tokens", "tasks", "processes", "timeline");
     private static final Set<String> CONTROLS = Set.of("refresh", "reload", "show", "on", "hide", "off", "status");
     private static final int MAX_LINES = 100;
     private static final int MAX_CHARS = 16_000;
-    public static final String DISCOVERY = "Reports: /dashboard-summary /dashboard-tools /dashboard-judge /dashboard-tests\n"
-            + "         /dashboard-crawl /dashboard-graph /dashboard-tokens /dashboard-tasks /dashboard-processes\n"
-            + "Timeline: /timeline [session:ID run:ID kind:TYPE] | next | inspect:EVENT_ID | follow | stop (alias: /dashboard-timeline)\n"
-            + "          /dashboard-timeline tokens [from:ISO to:ISO | last N days] — project token usage by model, default last 7 days\n"
-            + "Tokens: /dashboard-tokens [last N days] — project total for the window (default last 7 days), then the tool breakdown\n"
+    public static final String DISCOVERY = "Reports: /dashboard <topic> [filters] — topics: summary tools judge tests\n"
+            + "         disk messages crawl graph tokens tasks processes (aliases: /dashboard-<topic>)\n"
+            + "Timeline: /dashboard timeline [session:ID run:ID kind:TYPE] | next | inspect:EVENT_ID | follow | stop\n"
+            + "          (aliases: /timeline, /dashboard-timeline) — tokens [from:ISO to:ISO | last N days] projects token usage\n"
+            + "Tokens: /dashboard tokens [last N days] — project total for the window (default last 7 days), then the tool breakdown\n"
             + "Controls: /dashboard refresh|show|hide|status (aliases: reload|on|off)\n"
             + "Filters: session:ID tool:NAME call:ID offset:N last 2 hours; offset is tool-token rows only.";
 
@@ -38,8 +38,13 @@ public final class DashboardCommands {
                 case "tests" -> "tests: project + global milestones (not session-filtered)";
                 case "crawl" -> "crawl: current project / configured backend (not session-filtered)";
                 case "graph" -> "graph: current state, current project / configured backend (not historical/session-filtered)";
-                case "summary" -> "tools/judge: " + sessionScope() + "; tests: project + global; crawl: project/backend; graph: current state";
+                case "disk" -> "disk: current ~/.kompile sizes and free space; current state, not a time window or session";
+                case "messages" -> "messages: the project edit-coordinator mailbox — pending now, acked in the window; "
+                        + (sessionId != null ? "session " + sessionId : "session:ID scopes to sender/target");
+                case "summary" -> "tools/judge: " + sessionScope() + "; tests: project + global; crawl: project/backend; "
+                        + "graph: current state; disk: home sizes; messages: project mailbox";
                 case "processes" -> "processes: current chat and shared processes, as provided by /processes";
+                case "timeline" -> "timeline: session activity journal" + (sessionId != null ? " " + sessionId : "");
                 default -> topic + ": " + sessionScope();
             };
         }
@@ -53,11 +58,24 @@ public final class DashboardCommands {
         String name = command == null ? "" : command.toLowerCase(Locale.ROOT);
         String rest = arguments == null ? "" : arguments.trim();
         if (rest.length() > 4096) throw new IllegalArgumentException("Dashboard arguments exceed 4096 characters; narrow the query.");
-        if (name.equals("/dashboard") && CONTROLS.contains(rest.toLowerCase(Locale.ROOT))) {
-            return new Request(null, rest.toLowerCase(Locale.ROOT), "", null);
+        String topic;
+        if (name.equals("/dashboard") || name.equals("/dashboard-summary")) {
+            // Collapsed grammar: the first word is a topic, a control, or the start of a summary question.
+            String first = rest.isEmpty() ? "" : rest.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+            if (!rest.isEmpty() && CONTROLS.contains(rest.toLowerCase(Locale.ROOT))) {
+                return new Request(null, rest.toLowerCase(Locale.ROOT), "", null);
+            }
+            if (TOPICS.contains(first)) {
+                topic = first;
+                rest = rest.length() == first.length() ? "" : rest.substring(first.length()).trim();
+            } else {
+                topic = "summary";
+            }
+        } else {
+            topic = name.replaceFirst("^/dashboard-", "");
+            if (!TOPICS.contains(topic)) throw new IllegalArgumentException("Unknown dashboard topic: " + topic);
         }
-        String topic = name.equals("/dashboard") ? "summary" : name.replaceFirst("^/dashboard-", "");
-        if (!TOPICS.contains(topic)) throw new IllegalArgumentException("Unknown dashboard topic: " + topic);
+        if (topic.equals("timeline")) return new Request("timeline", null, rest, null);
         Map<String, String> selectors = new LinkedHashMap<>();
         for (String word : rest.split("\\s+")) {
             int colon = word.indexOf(':');
@@ -83,10 +101,10 @@ public final class DashboardCommands {
                 }
             }
         }
-        if (selectors.containsKey("session") && Set.of("tests", "crawl", "graph", "processes").contains(topic)) {
+        if (selectors.containsKey("session") && Set.of("tests", "crawl", "graph", "processes", "disk").contains(topic)) {
             throw new IllegalArgumentException(topic + " does not support session: filtering; " + new Request(topic, null, "", null).scope());
         }
-        if (Set.of("tasks", "processes").contains(topic) && !rest.isEmpty()
+        if (Set.of("tasks", "processes", "disk").contains(topic) && !rest.isEmpty()
                 && !(topic.equals("tasks") && rest.equals("session:" + selectors.get("session")))) {
             throw new IllegalArgumentException(topic + " supports " + (topic.equals("tasks") ? "only session:ID" : "no selectors or time windows") + ".");
         }

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 
 import java.util.Collection;
 import java.util.List;
@@ -13,6 +14,8 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// Subagent runs record their lineage under the user home when the work dir has no .kompile.
+@TemporaryUserHome
 class AgentRegistryTest {
 
     private AgentRegistry registry;

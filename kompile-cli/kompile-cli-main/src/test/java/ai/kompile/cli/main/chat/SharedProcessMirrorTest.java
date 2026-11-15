@@ -35,10 +35,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -246,6 +248,89 @@ class SharedProcessMirrorTest {
     }
 
     @Test
+    void aProcessThatEndedWhileTheChatWasDownWakesTheNextChatOnTheSession() {
+        Path store = workDir.resolve(".kompile/coordination/awaited/local-chat.json");
+        CoordinationStateManager owner = childOwner("mcp-stdio-9", "local-chat");
+        publish("mcp-stdio-9", "proc-001", "mvn -o test", "Maven test run", "RUNNING", 0);
+        owner.updateProcessMonitor("proc-001", true, "check the report");
+        mirror.keepAwaitedWakes();
+        mirror.pollOnce();
+        assertTrue(Files.isRegularFile(store), "what the chat is waiting on is on record");
+
+        // The chat goes down, and the build finishes before the next chat is up.
+        mirror.close();
+        owner.updateProcessState("proc-001", "COMPLETED", Instant.now(), 0);
+
+        List<String> woken = new CopyOnWriteArrayList<>();
+        SharedProcessMirror next = new SharedProcessMirror(processes, coordination, "local-chat");
+        try {
+            next.keepAwaitedWakes();
+            next.setMonitorListener((entry, monitor) ->
+                    woken.add(monitor.processId() + "|" + monitor.message() + "|" + entry.getState()));
+            next.pollOnce();
+            next.pollOnce();
+
+            assertEquals(List.of("proc-001|check the report|COMPLETED"), woken);
+            assertFalse(Files.exists(store), "a delivered wake is no longer awaited");
+        } finally {
+            next.close();
+        }
+    }
+
+    @Test
+    void anAwaitedProcessWhoseOwnerIsGoneStillWakesTheChat() {
+        List<String> woken = new CopyOnWriteArrayList<>();
+        mirror.keepAwaitedWakes();
+        mirror.setMonitorListener((entry, monitor) -> woken.add(monitor.processId() + "|"
+                + monitor.message() + "|" + entry.getState() + "|" + entry.getExitCode()));
+        CoordinationStateManager owner = childOwner("mcp-stdio-9", "local-chat");
+        publish("mcp-stdio-9", "proc-001", "mvn -o test", "Maven test run", "RUNNING", 0);
+        owner.updateProcessMonitor("proc-001", true, "check the report");
+        mirror.pollOnce();
+
+        // The tool host that launched it dies; its coordination entries go with it.
+        owners.remove("mcp-stdio-9").shutdown();
+        mirror.pollOnce();
+        mirror.pollOnce();
+        assertTrue(woken.isEmpty(), "a record missing for a moment is not yet a lost process: " + woken);
+
+        mirror.pollOnce();
+        assertEquals(List.of("proc-001|check the report|KILLED|null"), woken,
+                "the agent is told, with no exit code invented");
+        mirror.pollOnce();
+        assertEquals(1, woken.size(), "once");
+        assertFalse(Files.exists(workDir.resolve(".kompile/coordination/awaited/local-chat.json")));
+    }
+
+    @Test
+    void aWakeTheChatRefusesStaysAwaitedAndIsOfferedAgain() {
+        Path store = workDir.resolve(".kompile/coordination/awaited/local-chat.json");
+        AtomicBoolean accepting = new AtomicBoolean(false);
+        List<String> woken = new CopyOnWriteArrayList<>();
+        mirror.keepAwaitedWakes();
+        mirror.setMonitorListener((entry, monitor) -> {
+            if (!accepting.get()) throw new IllegalStateException("the chat is stopping");
+            woken.add(monitor.processId());
+        });
+        CoordinationStateManager owner = childOwner("mcp-stdio-9", "local-chat");
+        publish("mcp-stdio-9", "proc-001", "mvn -o test", "Maven test run", "RUNNING", 0);
+        owner.updateProcessMonitor("proc-001", true, null);
+        mirror.pollOnce();
+
+        owner.updateProcessState("proc-001", "COMPLETED", Instant.now(), 0);
+        mirror.pollOnce();
+        assertTrue(woken.isEmpty());
+        assertTrue(Files.isRegularFile(store), "a refused wake is still owed, to this chat or the next");
+
+        accepting.set(true);
+        mirror.pollOnce();
+        assertEquals(List.of("proc-001"), woken);
+        mirror.pollOnce();
+        assertEquals(1, woken.size(), "once taken it is not offered again");
+        assertFalse(Files.exists(store));
+    }
+
+    @Test
     void onlyTheParentChatWakesAndOnlyForAMonitoredProcessThatEndsWhileItWatches() {
         List<String> woken = new CopyOnWriteArrayList<>();
         mirror.setMonitorListener((entry, monitor) -> woken.add(monitor.processId()));
@@ -385,6 +470,98 @@ class SharedProcessMirrorTest {
             blind.close();
             unavailable.shutdown();
         }
+    }
+
+    @Test
+    void anExplicitMonitorOnAnotherSessionsProcessWakesThisChatWhenItEnds() {
+        List<String> woken = new CopyOnWriteArrayList<>();
+        mirror.setMonitorListener((entry, monitor) ->
+                woken.add(monitor.processId() + "|" + monitor.message() + "|" + entry.getState()));
+        childOwner("mcp-stdio-10", "other-chat");
+        publish("mcp-stdio-10", "proc-777", "mvn -o verify", "Another session's build", "RUNNING", 0);
+
+        mirror.pollOnce();
+        var mirrored = sharedMirror("proc-777");
+        assertNotNull(mirrored);
+        // The agent monitors the mirrored row like a local process.
+        assertNotNull(processes.monitor(mirrored.getId(), "check the report"));
+        assertTrue(woken.isEmpty(), "running process wakes nobody: " + woken);
+
+        owners.get("mcp-stdio-10").updateProcessState("proc-777", "COMPLETED", Instant.now(), 0);
+        mirror.pollOnce();
+        mirror.pollOnce();
+
+        // The wake carries the owner's id, which the agent's process tool knows.
+        assertEquals(List.of("proc-777|check the report|COMPLETED"), woken);
+        assertNull(processes.getMonitor(mirrored.getId()), "one-shot monitor must be consumed");
+    }
+
+    @Test
+    void aMonitorCanBeAttachedBeforeTheFirstMirrorPassProjectsTheRow() {
+        List<String> woken = new CopyOnWriteArrayList<>();
+        mirror.setMonitorListener((entry, monitor) ->
+                woken.add(monitor.processId() + "|" + entry.getState()));
+        childOwner("mcp-stdio-11", "other-chat");
+        publish("mcp-stdio-11", "proc-888", "mvn -o test", "Slow build", "RUNNING", 0);
+
+        // The coordination id is projected under the same key the next pass uses.
+        var projected = SharedProcessMirror.projectShared(processes,
+                coordination.queryProcesses().stream()
+                        .filter(entry -> "proc-888".equals(entry.getProcessId()))
+                        .findFirst().orElseThrow());
+        assertNotNull(projected);
+        assertTrue(projected.isRunning());
+        assertNotNull(processes.monitor(projected.getId(), "wake me"));
+
+        mirror.pollOnce();
+        assertTrue(mirror.owesWake(), "the pass must keep the projected row and its monitor");
+
+        owners.get("mcp-stdio-11").updateProcessState("proc-888", "COMPLETED", Instant.now(), 0);
+        mirror.pollOnce();
+        assertEquals(List.of("proc-888|COMPLETED"), woken);
+        assertFalse(mirror.owesWake());
+    }
+
+    @Test
+    void aHeldMonitorStillWakesWhenTheOwnerSessionVanishes() {
+        List<String> woken = new CopyOnWriteArrayList<>();
+        mirror.setMonitorListener((entry, monitor) ->
+                woken.add(monitor.processId() + "|" + entry.getState()));
+        childOwner("mcp-doomed", "other-chat");
+        publish("mcp-doomed", "proc-doomed", "mvn -o verify", "Doomed build", "RUNNING", 0);
+        mirror.pollOnce();
+        var mirrored = sharedMirror("proc-doomed");
+        assertNotNull(mirrored);
+        assertNotNull(processes.monitor(mirrored.getId(), "still watching"));
+
+        // The owner session dies and its coordination entry is evicted.
+        try {
+            Files.deleteIfExists(processFile("mcp-doomed", "proc-doomed"));
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException(failure);
+        }
+        mirror.pollOnce();
+
+        assertEquals(List.of("proc-doomed|KILLED"), woken);
+        assertNull(processes.get(mirrored.getId()), "the lost mirror is pruned");
+        assertNull(processes.getMonitor(mirrored.getId()), "the monitor is consumed");
+    }
+
+    @Test
+    void anExplicitMonitorSuppressesTheOwnerPublicationWakeForTheSameExit() {
+        List<String> woken = new CopyOnWriteArrayList<>();
+        mirror.setMonitorListener((entry, monitor) ->
+                woken.add(monitor.processId() + "|" + monitor.message()));
+        var owner = childOwner("mcp-stdio-12", "local-chat");
+        publish("mcp-stdio-12", "proc-999", "build", "Build for this chat", "RUNNING", 0);
+        owner.updateProcessMonitor("proc-999", true, "owner message");
+        mirror.pollOnce();
+        var mirrored = sharedMirror("proc-999");
+        assertNotNull(processes.monitor(mirrored.getId(), "agent message"));
+
+        owner.updateProcessState("proc-999", "COMPLETED", Instant.now(), 0);
+        mirror.pollOnce();
+        assertEquals(List.of("proc-999|agent message"), woken);
     }
 
     private List<String> sessionJobs() {

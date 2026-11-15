@@ -238,6 +238,39 @@ document ("This chunk is from the introduction of a paper about...").
 Disabled by default (`enabled=false`). Config persisted to
 `~/.kompile/config/contextual-rag-config.json`.
 
+## Memory deduplication and compaction
+
+`memory action=save` does not add a second copy of a memory. When the new memory is a
+near duplicate of an existing one of the same type, or shares its series name (the name
+without dates and attempt/run numbers) and vocabulary, the save updates that memory:
+the new content first, then only the paragraphs the old one adds. A save without a
+description is indexed by its first line of prose.
+
+To collapse duplicates already on disk, run `memory action=compact` (MCP or chat tool)
+or `/memory compact [global] [apply]` in chat. Without `apply` it only reports the
+groups. With `apply`, each group keeps its newest file and gains the paragraphs the older
+ones add. The older files are deleted after a backup to
+`memory-backups/compaction-<timestamp>/` beside the memory directory. `MEMORY.md` is
+repointed at the survivors, and duplicate and dangling entries are dropped. The ambient
+gardener reports the same groups.
+
+Compaction only finds lexical duplicates. A rule saved twice in different words needs
+judgment. The agent merges those with `memory action=merge names=["a.md","b.md"]
+content="<the consolidated memory>"`, optionally with `name`, `description` and
+`memoryType`. `names` takes file names or memory names. The members are backed up the
+same way. The merged memory takes the first member's place in `MEMORY.md`, so it stays
+in its curated section.
+
+Memory reaches more than the main chat turn:
+
+- **Subagents** start with the parent's selected `MEMORY.md` indexes. Native subagents
+  get them in the system prompt. Vendor-CLI subagents from the MCP
+  `task`/`multi_task`/`quorum_task` tools get them as a `<memory_context>` envelope on
+  their first message. Turn this off with `-Dkompile.subagent.memory=false`.
+- **After compaction**, a checkpoint that summarizes the running turn's own prompt
+  restores that turn's reminders and the current `MEMORY.md` index. Nothing else would
+  deliver them again before the next user message.
+
 ## Required workflow memories
 
 Saving a Markdown memory makes it searchable; it does not make it a policy rule.

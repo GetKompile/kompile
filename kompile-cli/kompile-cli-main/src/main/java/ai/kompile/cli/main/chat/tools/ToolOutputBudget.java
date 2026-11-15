@@ -16,7 +16,7 @@ import java.util.function.LongSupplier;
 final class ToolOutputBudget {
     record Settings(boolean enabled, int inlineChars, int fetchChars, int floorChars,
                     int windowChars, long windowMillis) {
-        static Settings defaults() { return new Settings(true, 8000, 6000, 2048, 64000, 300_000); }
+        static Settings defaults() { return new Settings(true, 12000, 12000, 4096, 256000, 300_000); }
         static Settings legacy() { return new Settings(false, 16000, 16000, 2048, 64000, 300_000); }
     }
 
@@ -75,7 +75,18 @@ final class ToolOutputBudget {
         return value.intValue();
     }
 
+    /** Most fetch allowances one batch may draw, so a single call replaces a few sequential fetches. */
+    static final int MAX_BATCH_FETCH_UNITS = 4;
+
     synchronized Reservation reserve(String owner, boolean fetch) {
+        return reserve(owner, fetch, 1);
+    }
+
+    /**
+     * A batch of {@code units} fetches may draw up to that many fetch allowances while the
+     * window has room. Under pressure it gets the single floor, never a multiple of it.
+     */
+    synchronized Reservation reserve(String owner, boolean fetch, int units) {
         if (!settings.enabled()) return new Reservation(null, 16000);
         String key = owner == null ? "mcp" : owner;
         long now = clock.getAsLong();
@@ -85,7 +96,8 @@ final class ToolOutputBudget {
             windows.put(key, window);
             if (windows.size() > 128) windows.remove(windows.keySet().iterator().next());
         }
-        int base = fetch ? settings.fetchChars() : settings.inlineChars();
+        int base = (fetch ? settings.fetchChars() : settings.inlineChars())
+                * Math.max(1, Math.min(units, MAX_BATCH_FETCH_UNITS));
         int allowance = (int) Math.max(settings.floorChars(), Math.min(base, settings.windowChars() - window.chars));
         window.chars += allowance; // Reserve before work so concurrent calls share pressure.
         return new Reservation(window, allowance);

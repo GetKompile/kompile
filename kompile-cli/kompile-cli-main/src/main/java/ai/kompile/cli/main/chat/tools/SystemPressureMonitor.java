@@ -13,11 +13,16 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
-/** Host pressure watchdog, deliberately restricted by its owner to live, owned command trees. */
+/**
+ * Host pressure watchdog. Its owner supplies the killable targets in kill order (background
+ * command trees, largest first) and does the killing; it never touches anything else.
+ */
 public final class SystemPressureMonitor implements AutoCloseable {
     record Reading(String resource, double percent) { }
     private static final class Trend {
@@ -31,7 +36,7 @@ public final class SystemPressureMonitor implements AutoCloseable {
 
     private final Supplier<SystemPressureConfig.Settings> config;
     private final Supplier<Map<String, Reading>> probe;
-    private final Supplier<List<String>> targets;
+    private final Function<SystemPressureConfig.Settings, List<String>> targets;
     private final BiPredicate<String, String> kill;
     private final LongSupplier clock;
     private final Map<String, Trend> trends = new LinkedHashMap<>();
@@ -45,7 +50,8 @@ public final class SystemPressureMonitor implements AutoCloseable {
     private Map<String, Object> lastEvent = Map.of();
 
     SystemPressureMonitor(Supplier<SystemPressureConfig.Settings> config,
-                          Supplier<Map<String, Reading>> probe, Supplier<List<String>> targets,
+                          Supplier<Map<String, Reading>> probe,
+                          Function<SystemPressureConfig.Settings, List<String>> targets,
                           BiPredicate<String, String> kill, LongSupplier clock) {
         this.config = config;
         this.probe = probe;
@@ -54,13 +60,23 @@ public final class SystemPressureMonitor implements AutoCloseable {
         this.clock = clock;
     }
 
-    static SystemPressureMonitor create(Path root, Supplier<List<String>> targets,
+    static SystemPressureMonitor create(Path root, Function<SystemPressureConfig.Settings, List<String>> targets,
                                         BiPredicate<String, String> kill) {
+        // Probed right after the settings it was loaded with: nvidia-smi only runs when a GPU limit is set.
+        AtomicBoolean gpu = new AtomicBoolean();
         return new SystemPressureMonitor(() -> {
-            try { return SystemPressureConfig.settings(SystemPressureConfig.load(
-                    SystemPressureConfig.userFile(), SystemPressureConfig.projectFile(root))); }
-            catch (Exception failure) { throw new IllegalArgumentException(failure.getMessage(), failure); }
-        }, () -> sample(root), targets, kill, () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
+            try {
+                SystemPressureConfig.Settings settings = settings(root);
+                gpu.set(settings.gpuThresholds());
+                return settings;
+            } catch (Exception failure) { throw new IllegalArgumentException(failure.getMessage(), failure); }
+        }, () -> sample(root, gpu.get()), targets, kill, () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
+    }
+
+    /** The effective watchdog settings for a working directory: built-in &lt; user &lt; project. */
+    static SystemPressureConfig.Settings settings(Path root) throws Exception {
+        return SystemPressureConfig.settings(SystemPressureConfig.load(
+                SystemPressureConfig.userFile(), SystemPressureConfig.projectFile(root)));
     }
 
     synchronized void start() {
@@ -89,14 +105,15 @@ public final class SystemPressureMonitor implements AutoCloseable {
                 status = Map.of("state", "disabled", "config", settings.values());
                 return;
             }
-            List<String> candidates = targets.get();
+            if (lastPoll != Long.MIN_VALUE && now - lastPoll < settings.intervalMs()) return;
+            // Ranked once per poll, not per tick: ranking reads every candidate tree's memory.
+            List<String> candidates = targets.apply(settings);
             if (candidates.isEmpty()) {
                 trends.clear();
                 lastPoll = Long.MIN_VALUE;
-                status = Map.of("state", "no owned commands", "config", settings.values());
+                status = Map.of("state", "no killable background commands", "config", settings.values());
                 return;
             }
-            if (lastPoll != Long.MIN_VALUE && now - lastPoll < settings.intervalMs()) return;
             // A delayed/missing probe cannot carry stale momentum into the next kill decision.
             if (lastPoll != Long.MIN_VALUE && now - lastPoll > settings.intervalMs() * 3) trends.clear();
             lastPoll = now;
@@ -137,7 +154,7 @@ public final class SystemPressureMonitor implements AutoCloseable {
                     "metrics", metrics, "eligibleProcesses", List.copyOf(candidates));
             if (!reasons.isEmpty() && (lastKill == Long.MIN_VALUE || now - lastKill >= settings.cooldownMs())) {
                 String reason = "System resource pressure: " + String.join("; ", reasons);
-                // At most one newest eligible command per poll, then resample after cooldown.
+                // At most one command per poll, first in the owner's kill order, then resample after cooldown.
                 for (String id : candidates) {
                     boolean killed;
                     try {
@@ -183,6 +200,10 @@ public final class SystemPressureMonitor implements AutoCloseable {
 
     /** Unknown metrics are omitted, never treated as 0% or as a reason to kill. No native backend initialization. */
     static Map<String, Reading> sample(Path root) {
+        return sample(root, true);
+    }
+
+    static Map<String, Reading> sample(Path root, boolean includeGpu) {
         Map<String, Reading> result = new LinkedHashMap<>();
         try {
             OperatingSystemMXBean os = (OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
@@ -201,6 +222,7 @@ public final class SystemPressureMonitor implements AutoCloseable {
             var store = Files.getFileStore(root);
             ratio(result, "disk", "disk", store.getTotalSpace() - store.getUsableSpace(), store.getTotalSpace());
         } catch (Exception ignored) { /* unsupported filesystem telemetry */ }
+        if (!includeGpu) return result;
         Process process = null;
         try {
             process = new ProcessBuilder("nvidia-smi", "--query-gpu=uuid,memory.used,memory.total,utilization.gpu",

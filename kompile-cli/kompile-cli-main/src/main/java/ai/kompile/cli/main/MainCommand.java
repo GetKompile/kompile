@@ -206,6 +206,10 @@ public class MainCommand implements Callable<Integer> {
         // best-effort: never throws, and rate-limited by an internal stamp file.
         RetentionSweeper.runAtStartup();
 
+        // Per-session scratch (conversations/<id>/tmp) from the /tmp write-ban redirect:
+        // best-effort aged sweep, rate-limited like the log sweep above. Never throws.
+        ai.kompile.cli.common.gc.SessionTmpGcTarget.sweepAtStartup();
+
         CommandLine commandLine = new CommandLine(new MainCommand());
 
         // Discover and register plugin commands via ServiceLoader

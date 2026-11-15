@@ -31,7 +31,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Canonical set of directory names that are never worth searching: version-control
@@ -491,6 +493,55 @@ public final class SearchExclusions {
             return fromLines(Files.readAllLines(gitignore), repoRoot);
         } catch (IOException e) {
             return GitignoreDirFilter.EMPTY;
+        }
+    }
+
+    /**
+     * Directory prunes from the {@code .gitignore} in {@code dir} itself, anchored at {@code dir}.
+     * Empty when the directory has none or it cannot be read.
+     */
+    public static GitignoreDirFilter loadOwnGitignoreDirFilter(Path dir) {
+        if (dir == null) return GitignoreDirFilter.EMPTY;
+        Path gitignore = dir.resolve(".gitignore");
+        if (!Files.isRegularFile(gitignore)) return GitignoreDirFilter.EMPTY;
+        try {
+            return fromLines(Files.readAllLines(gitignore), dir);
+        } catch (IOException | RuntimeException e) {
+            return GitignoreDirFilter.EMPTY;
+        }
+    }
+
+    /**
+     * Directory prunes from every {@code .gitignore} in a tree, the way git applies them: the
+     * repository's file to the whole tree, and each nested file to its own subtree. Reading only
+     * the repository's file missed rules like deeplearning4j's {@code libnd4j/.gitignore}
+     * {@code blasbuild}, so the code index indexed and watched ~300k vendored LLVM and
+     * third-party sources there. Each directory's file is read once; thread-safe.
+     */
+    public static final class GitignoreTree {
+        private final Path root;
+        private final GitignoreDirFilter repoFilter;
+        private final Map<Path, GitignoreDirFilter> ownFilters = new ConcurrentHashMap<>();
+
+        public GitignoreTree(Path root) {
+            this.root = root.toAbsolutePath().normalize();
+            this.repoFilter = loadGitignoreDirFilter(this.root);
+        }
+
+        /** True if git ignores directory {@code dir} below the root. The root itself never is. */
+        public boolean isIgnoredDir(Path dir) {
+            if (dir == null) return false;
+            Path path = dir.toAbsolutePath().normalize();
+            if (path.equals(root) || !path.startsWith(root) || path.getFileName() == null) return false;
+            String name = path.getFileName().toString();
+            if (repoFilter.isIgnoredDir(repoFilter.relativePath(path, root), name)) return true;
+            for (Path parent = path.getParent(); parent != null && parent.startsWith(root);
+                 parent = parent.getParent()) {
+                if (parent.equals(repoFilter.root)) continue; // already applied above
+                GitignoreDirFilter own = ownFilters.computeIfAbsent(parent, SearchExclusions::loadOwnGitignoreDirFilter);
+                if (!own.isEmpty() && own.isIgnoredDir(parent.relativize(path).toString(), name)) return true;
+            }
+            return false;
         }
     }
 

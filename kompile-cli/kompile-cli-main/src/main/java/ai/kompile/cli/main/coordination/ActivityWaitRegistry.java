@@ -34,6 +34,14 @@ public final class ActivityWaitRegistry implements AutoCloseable {
                     : state == State.WAITING ? "\nNo work has started; keep this watch."
                     : "\nInspect the blocker and re-register a watch if the task is still needed.");
         }
+
+        /** What the agent is told when the host holding this watch went away before it fired. */
+        public String lostNotification() {
+            return "[System resource availability]\nResource watch " + waitId + " was lost: the tool host"
+                    + " that held it restarted before the resources were ready.\nRequested: " + kind
+                    + " — " + description + "\nNo work has started and nothing is watching now. Retry the"
+                    + " blocked tool call; normal admission runs it or registers a new watch.";
+        }
     }
 
     private static final class Wait {
@@ -60,8 +68,17 @@ public final class ActivityWaitRegistry implements AutoCloseable {
     private final ScheduledExecutorService executor;
     private final Supplier<Instant> clock;
     private final AtomicBoolean checking = new AtomicBoolean();
+    private volatile Runnable changeListener = () -> { };
     private boolean closed;
     private boolean started;
+
+    /**
+     * Called after a watch is added or leaves WAITING. It runs under this registry's monitor,
+     * so it must only schedule work.
+     */
+    public void setChangeListener(Runnable listener) {
+        changeListener = listener == null ? () -> { } : listener;
+    }
 
     public ActivityWaitRegistry() {
         this(Instant::now);
@@ -102,6 +119,7 @@ public final class ActivityWaitRegistry implements AutoCloseable {
             started = true;
             executor.scheduleWithFixedDelay(this::checkNow, 5, 5, TimeUnit.SECONDS);
         }
+        changeListener.run();
         return snapshot(wait);
     }
 
@@ -122,6 +140,7 @@ public final class ActivityWaitRegistry implements AutoCloseable {
         wait.reason = "Resource watch cancelled; no work started";
         wait.delivered = true;
         notifyAll();
+        changeListener.run();
         return snapshot(wait);
     }
 
@@ -198,6 +217,7 @@ public final class ActivityWaitRegistry implements AutoCloseable {
                 wait.reason = reason;
                 if (next != State.WAITING) {
                     notifyAll();
+                    changeListener.run();
                     Consumer<String> handler = wakeHandlers.get(wait.session);
                     if (handler != null) {
                         try {

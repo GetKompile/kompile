@@ -2,7 +2,6 @@ package ai.kompile.cli.mcp.stdio;
 
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
-import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -30,6 +29,7 @@ public class StdioQuorumTaskTool {
     private final DirectSubagentRunnerStdio subagentRunner;
     private final ObjectMapper objectMapper;
     private final Path workDir;
+    private volatile DelegationMemberListener memberListener;
 
     public StdioQuorumTaskTool(AgentRegistry agentRegistry,
                                DirectSubagentRunnerStdio subagentRunner,
@@ -39,6 +39,11 @@ public class StdioQuorumTaskTool {
         this.subagentRunner = subagentRunner;
         this.objectMapper = objectMapper;
         this.workDir = workDir;
+    }
+
+    /** Announce each voter of a backgrounded quorum as it answers; {@code null} disables it. */
+    public void setMemberListener(DelegationMemberListener memberListener) {
+        this.memberListener = memberListener;
     }
 
     public String id() { return "quorum_task"; }
@@ -141,6 +146,7 @@ public class StdioQuorumTaskTool {
 
         // Run all agents in parallel
         ExecutorService executor = Executors.newFixedThreadPool(agentNames.size());
+        CompletionService<AgentResult> completions = new ExecutorCompletionService<>(executor);
         java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
         List<AgentFuture> futures = new ArrayList<>();
         Map<String, Integer> totalByAgent = new HashMap<>();
@@ -153,7 +159,37 @@ public class StdioQuorumTaskTool {
             int instance = seenByAgent.merge(agentName, 1, Integer::sum);
             String label = totalByAgent.get(agentName) > 1 ? agentName + "#" + instance : agentName;
             futures.add(new AgentFuture(label,
-                executor.submit(SessionEnvironment.wrap(() -> runAgent(agentName, prompt, roleName, model, thinking, provider, authenticationMethod, desc, stop)))));
+                completions.submit(TaskLineage.wrapNamed("quorum:" + label, () -> runAgent(agentName, prompt, roleName, model, thinking, provider, authenticationMethod, desc, stop)))));
+        }
+
+        // A backgrounded quorum announces each voter as it answers, in completion order; the
+        // quorum result below still reads every voter in input order once all have answered.
+        DelegationMemberListener listener = memberListener;
+        String batchId = listener == null ? null : DelegationMemberListener.backgroundBatchId();
+        if (batchId != null) {
+            for (AgentFuture entry : futures) {
+                StdioMultiTaskTool.notifyMember(() -> listener.memberStarted(batchId, id(), entry.label));
+            }
+            Map<Future<AgentResult>, AgentFuture> pending = new IdentityHashMap<>();
+            for (AgentFuture entry : futures) pending.put(entry.future, entry);
+            try {
+                while (!pending.isEmpty()) {
+                    Future<AgentResult> done = completions.take();
+                    AgentFuture entry = pending.remove(done);
+                    if (entry == null) continue;
+                    AgentResult result = voterResult(done);
+                    StdioMultiTaskTool.notifyMember(() -> listener.memberFinished(batchId, id(), entry.label,
+                            result.success, result.output));
+                }
+            } catch (InterruptedException e) {
+                stop.set(true);
+                executor.shutdownNow();
+                Thread.currentThread().interrupt();
+                for (AgentFuture entry : pending.values()) {
+                    StdioMultiTaskTool.notifyMember(() -> listener.memberCancelled(batchId, id(), entry.label));
+                }
+                return ToolResult.error("Quorum task cancelled; active agent cancellation requested");
+            }
         }
 
         // Collect results — full output goes to file, summary to tool result
@@ -227,6 +263,18 @@ public class StdioQuorumTaskTool {
                    "succeeded", succeeded,
                    "failed", failed,
                    "resultFile", resultFile.toAbsolutePath().toString()));
+    }
+
+    /** The answer of a voter that has already ended. */
+    private static AgentResult voterResult(Future<AgentResult> done) throws InterruptedException {
+        try {
+            return done.get();
+        } catch (CancellationException cancelled) {
+            return new AgentResult(false, "Cancelled.");
+        } catch (ExecutionException failed) {
+            Throwable cause = failed.getCause() == null ? failed : failed.getCause();
+            return new AgentResult(false, cause.getMessage());
+        }
     }
 
     private AgentResult runAgent(String agentName, String prompt, String roleName,

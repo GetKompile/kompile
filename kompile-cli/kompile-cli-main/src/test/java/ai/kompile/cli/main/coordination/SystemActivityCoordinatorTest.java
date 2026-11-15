@@ -17,11 +17,13 @@
 package ai.kompile.cli.main.coordination;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -146,6 +148,119 @@ class SystemActivityCoordinatorTest {
         } finally {
             coordinator.close();
         }
+    }
+
+    @Test
+    void aFreedLaneGoesToTheSessionThatWaitedFirst() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator holder = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator first = coordinator(state, "project-b", "session-b");
+        SystemActivityCoordinator second = coordinator(state, "project-c", "session-c");
+        try {
+            CoordinationActivity running = holder.reserve("a", "BUILD", "bash", "long build").activity();
+            assertFalse(first.awaitTurn("BUILD", "first waiter"));
+            assertFalse(second.awaitTurn("TEST", "second waiter"));
+            assertEquals(List.of("session-b", "session-c"), waiting(holder));
+
+            assertTrue(holder.release(running.getActivityId()));
+            assertFalse(second.awaitTurn("TEST", "second waiter"),
+                    "a free lane is offered to the first waiter only");
+            assertTrue(first.awaitTurn("BUILD", "first waiter"));
+            assertEquals(List.of("session-b", "session-c"), waiting(holder),
+                    "checking again keeps a place, it does not move it");
+
+            SystemActivityCoordinator.ReservationResult barged =
+                    holder.reserve("a", "BUILD", "bash", "another build");
+            assertFalse(barged.admitted(), "a session that never waited cannot take the lane from the line");
+            assertTrue(barged.reason().contains("session-b"), barged.reason());
+            assertFalse(second.reserve("c", "TEST", "bash", "second waiter").admitted());
+
+            assertTrue(first.reserve("b", "BUILD", "bash", "first waiter").admitted());
+            first.leaveQueue();
+            assertEquals(List.of("session-c"), waiting(holder));
+        } finally {
+            holder.close();
+            first.close();
+            second.close();
+        }
+    }
+
+    @Test
+    void aPlaceNobodyClaimsLapsesAndTheNextWaiterIsServed() throws Exception {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator absent = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator next = coordinator(state, "project-b", "session-b");
+        try {
+            assertTrue(absent.awaitTurn("BUILD", "told the lane is free, never retried"));
+            assertFalse(next.awaitTurn("TEST", "behind it"));
+
+            // The first waiter stops checking: age its place past the window it had to retry in.
+            Path place = state.resolve("waiters").resolve("session-a.waiter.json");
+            ObjectNode aged = (ObjectNode) JsonUtils.standardMapper().readTree(place.toFile());
+            aged.put("lastSeen", Instant.now().minusSeconds(600).toString());
+            Files.writeString(place, aged.toString());
+
+            assertTrue(next.awaitTurn("TEST", "behind it"));
+            assertTrue(next.reserve("b", "TEST", "bash", "tests").admitted());
+            assertFalse(Files.exists(place));
+        } finally {
+            absent.close();
+            next.close();
+        }
+    }
+
+    @Test
+    void unreadableAndOrphanedPlacesNeverHoldAFreeLaneShut() throws Exception {
+        Path state = tempDir.resolve("system-state");
+        Path waiters = Files.createDirectories(state.resolve("waiters"));
+        Path broken = waiters.resolve("broken.waiter.json");
+        Path orphan = waiters.resolve("orphan.waiter.json");
+        Files.writeString(broken, "{not-json");
+        Files.writeString(orphan, JsonUtils.standardMapper().createObjectNode()
+                .put("sessionId", "orphan").put("ownerPid", Long.MAX_VALUE)
+                .put("queuedAt", Instant.now().minusSeconds(5).toString())
+                .put("lastSeen", Instant.now().toString()).toString());
+        SystemActivityCoordinator coordinator = coordinator(state, "project-a", "session-a");
+        try {
+            assertTrue(coordinator.reserve("codex", "BUILD", "bash", "build").admitted());
+            assertFalse(Files.exists(broken));
+            assertFalse(Files.exists(orphan));
+        } finally {
+            coordinator.close();
+        }
+    }
+
+    @Test
+    void closingASessionGivesUpItsPlaceInLine() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator leaving = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator staying = coordinator(state, "project-b", "session-b");
+        try {
+            leaving.awaitTurn("BUILD", "abandoned");
+            staying.awaitTurn("TEST", "still wanted");
+            leaving.close();
+            assertEquals(List.of("session-b"), waiting(staying));
+            assertTrue(staying.awaitTurn("TEST", "still wanted"));
+        } finally {
+            leaving.close();
+            staying.close();
+        }
+    }
+
+    @Test
+    void aClosedSessionCannotRejoinTheLine() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator coordinator = coordinator(state, "project-a", "session-a");
+        coordinator.close();
+
+        assertFalse(coordinator.awaitTurn("BUILD", "readiness check that outlived its session"));
+        assertFalse(Files.exists(state.resolve("waiters")),
+                "a check after close() must not create a place in line");
+        assertFalse(Files.exists(state.resolve(".activities.lock")));
+    }
+
+    private static List<String> waiting(SystemActivityCoordinator coordinator) {
+        return coordinator.queryWaiters().stream().map(SystemActivityCoordinator.Waiter::sessionId).toList();
     }
 
     @Test

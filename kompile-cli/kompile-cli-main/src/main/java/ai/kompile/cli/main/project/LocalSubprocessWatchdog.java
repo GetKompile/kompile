@@ -794,7 +794,7 @@ public final class LocalSubprocessWatchdog {
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /** Resident-set size in MB from {@code /proc/<pid>/status}; 0 when unavailable. */
-    static long readRssMb(long pid) {
+    public static long readRssMb(long pid) {
         if (!isLinux()) {
             return 0L;
         }

@@ -237,8 +237,43 @@ admission to clear.
 - **Interactive Standard Chat:** with `wakeSupported=true`, the agent may end its current turn.
   A system event starts the next agent turn (or queues behind an active turn), even with ordinary
   auto-dequeue disabled. Open todos and outstanding validation stay pending, not completed.
+- **MCP tool host launched by an interactive chat** (the Claude Code route): the tool host cannot
+  start a model turn, but the chat that launched it can. The host sends the wake to that chat's
+  coordination mailbox and the chat hands it to the running turn, or starts one when idle, so
+  `wakeSupported=true` here too. The same path delivers `process monitor` / `process_notify` for a
+  process **another session** owns, and the release of a watched edit lock. Subscriptions to
+  another session's process are kept under `.kompile/coordination/notify/` and taken up by the
+  next tool host of the same chat, so they survive an MCP reconnect; one whose process ended in
+  between is delivered as soon as the new host starts. Subagents sharing the connection pass
+  `agent_name` to `process_notify` so each keeps its own subscriptions.
+  The chat acknowledges a wake only once it holds the event for delivery
+  (`<session>.pending-events.json`), so a chat that is stopping leaves it for its successor.
+  If that file cannot be written the chat says so once and delivers the events from memory.
+- **Wakes a tool host owes its chat:** a wake raised while the chat is down (a watched process
+  ended, resources freed, an edit lock was released) is kept in
+  `.kompile/coordination/wakes/<chat>/<host>.json` and retried until the chat's mailbox takes it.
+  Resource waits and edit-lock monitors live in the tool host; the same store records the ones
+  still open, and when that host is gone the next host of the chat sends one wake per lost wait
+  telling the agent to retry. A host that serves no chat keeps nothing.
+- **A chat's own monitored processes:** the chat records the ones it is waiting on in
+  `.kompile/coordination/awaited/<chat>.json`. A chat that restarts is woken for a process that
+  ended while it was down, and for one whose owning tool host is gone (reported as killed with
+  no exit code after three passes without a record).
+- **Mail and the queue:** a message the chat queues is acknowledged only after the queue file is
+  on disk; until then it stays in the mailbox, and the chat says once that the queue could not be
+  saved. Delivery is at-least-once: a chat that dies between saving and acknowledging sees the
+  message again.
+- **Sequence numbers:** each message carries its sender's count for that recipient. A recipient
+  that acknowledges a number past ones it never saw is warned how many messages expired or were
+  removed unread.
+- **Delivery receipts:** `edit_coordinator action=message_status message_id=<id>` tells a sender
+  whether its message is still `PENDING` in a mailbox, was `ACKNOWLEDGED` by the recipient and
+  when, or `EXPIRED` unread after 24 hours. Acknowledged means the recipient's host took it and
+  holds it for the model, not that the model has acted on it.
 - **External MCP / headless clients:** `wakeSupported=false` means the server cannot start a new
-  model turn on its own. Keep a normal tool call pending; its response resumes the caller:
+  model turn on its own. A `process_notify` subscription only pushes an MCP log notification,
+  which is not shown to the model: check `process action=status` rather than ending the turn on
+  it. For resource waits, keep a normal tool call pending; its response resumes the caller:
 
   ```json
   {"action":"wait_for_activity","wait_id":"<resourceWaitId>","timeout_seconds":25}
@@ -255,6 +290,59 @@ Cancelling a held call cancels its watch. Identical pending requests share a wat
 admission clears its matching watch. Watches survive idle turns but not host shutdown, expire
 after 24 hours, and are bounded to 128 entries per host. Notifications never auto-execute commands.
 Existing hosts must be rebuilt/restarted before these actions are available.
+
+### Named locks
+
+Work that only one session may do at a time, and that takes more than one tool call (a build
+lane, a shared device, a deploy), is guarded by a named lock of the coordinator. It is plain
+files under `.kompile/coordination/locks/` guarded by a Java file lock, with holder liveness
+from the process table: nothing in it depends on a shell utility or an operating system.
+
+| Action | Effect |
+|---|---|
+| `acquire_lock lock_name=<name> [purpose=...] [wait_seconds=<n>]` | Takes a free lock, or queues the session in arrival order. Calling again keeps the place and reports it. |
+| `release_lock lock_name=<name>` | The holder gives the lock up; a waiter leaves the queue. A released lock goes straight to the first waiter. |
+| `release_lock lock_name=<name> force=true purpose=<reason>` | Takes the lock from another session. Only on the user's instruction. |
+| `query_locks` | Holders and queues of every lock in the project. |
+
+Notifications are wake mail (`wake.lock`), so they are durable, acknowledged by the recipient's
+host and injected into the model's turn like every other wake:
+
+- the **first waiter** is told when the lock becomes its own, and why (released, taken by
+  force, or its holder ended without releasing);
+- the **holder** is told when a session starts waiting, and again every 15 minutes while one
+  still waits;
+- the **holder** is told when the lock is taken from it by force.
+
+A grant that could not be mailed is sent again until it is. A client that cannot be woken
+finds the notice with `read_messages`, or keeps a call open with `wait_seconds` (up to 600).
+
+A lock is never taken from a live holder because time passed. A holder is replaced only when
+its process has been gone for two minutes; a tool host that restarted re-stamps the locks of
+its chat within that time, so a reconnect loses nothing. Locks are per project.
+
+Scripts use the same locks from the command line, where they would have used `flock`:
+
+```bash
+kompile edit-coordinator lock-hold --name workflow-lane --pid $$      # inside a script
+kompile edit-coordinator lock-run --name workflow-lane --wait 600 -- ./build.sh cpu
+kompile edit-coordinator locks
+kompile edit-coordinator unlock --name workflow-lane --reason "holder is stuck"
+```
+
+- `lock-hold` takes the lock for the calling script and returns; the script keeps it until it
+  exits, with nothing left running and nothing to release. Without `--pid` the lock is held for
+  the process that ran the command. A lock held for a script is free the moment that process is
+  gone: there is no two-minute wait, because a script does not come back.
+- `lock-run` holds the lock for the life of one command.
+- Both exit 75 when the lock is still held after `--wait` seconds (default 0), and both queue
+  in the same arrival order as sessions; a session holding the lock is told that a script waits.
+- A process started by the holder runs under the holder's lock instead of queueing behind its
+  own launcher: a script a session starts while holding the lock, or a script started by a
+  script that holds it. The lock is kept while such work still runs, even if the holder's own
+  process has gone. `locks` shows how many processes run under each lock.
+- Pass `--work-dir <project root>` before the subcommand when the script does not run from the
+  project root: locks are per project.
 
 ### Crawl jobs are independently pollable
 

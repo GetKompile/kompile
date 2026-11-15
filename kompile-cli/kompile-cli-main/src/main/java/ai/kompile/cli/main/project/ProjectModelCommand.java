@@ -47,7 +47,7 @@ import static ai.kompile.cli.main.project.ProjectPrintUtils.printPipelines;
 
 /**
  * Picocli subcommand group for model and pipeline management.
- * Contains ListModels, AddModel, CloneModel, ListPipelines, AddPipeline subcommands.
+ * Contains ListModels, AddModel, RemoveModel, CloneModel, ListPipelines, AddPipeline subcommands.
  */
 @Command(name = "model",
         mixinStandardHelpOptions = true,
@@ -55,6 +55,7 @@ import static ai.kompile.cli.main.project.ProjectPrintUtils.printPipelines;
         subcommands = {
                 ProjectModelCommand.ListModels.class,
                 ProjectModelCommand.AddModel.class,
+                ProjectModelCommand.RemoveModel.class,
                 ProjectModelCommand.CloneModel.class,
                 ProjectModelCommand.ListPipelines.class,
                 ProjectModelCommand.AddPipeline.class
@@ -194,6 +195,45 @@ public class ProjectModelCommand implements Callable<Integer> {
             }
             printModels(manifest);
             return 0;
+        }
+    }
+
+    @Command(name = "model-remove", mixinStandardHelpOptions = true,
+            description = "Remove a project model from the manifest and data/models/registry.json; "
+                    + "model files are left in place.")
+    public static class RemoveModel implements Callable<Integer> {
+        @Option(names = {"--root", "-r"}, description = "Project root. Defaults to current directory.", defaultValue = ".")
+        private File root;
+
+        @Parameters(index = "0", description = "Project model ID, model ID, or registry ID.")
+        private String modelId;
+
+        @Override
+        public Integer call() throws IOException {
+            KompileProjectStore store = new KompileProjectStore();
+            Path projectRoot = requireExistingProjectRoot(store, root);
+            KompileProjectManifest current = store.load(projectRoot);
+            KompileProjectModel model = store.findModel(current, modelId).orElse(null);
+            if (model == null) {
+                System.err.println("No project model '" + modelId + "'.");
+                return 1;
+            }
+            List<String> users = current.getPipelines().stream()
+                    .filter(pipeline -> pipeline.getModelRefs().stream().anyMatch(ref -> refersTo(model, ref)))
+                    .map(pipeline -> firstNonBlank(pipeline.getId(), pipeline.getPipelineId()))
+                    .toList();
+            if (!users.isEmpty()) {
+                System.err.println("Model '" + modelId + "' is used by pipeline(s) " + String.join(", ", users)
+                        + "; remove it from them first.");
+                return 1;
+            }
+            printModels(store.removeModel(projectRoot, modelId));
+            return 0;
+        }
+
+        private static boolean refersTo(KompileProjectModel model, String ref) {
+            return ref != null && (ref.equals(model.getId()) || ref.equals(model.getModelId())
+                    || ref.equals(model.getRegistryModelId()));
         }
     }
 

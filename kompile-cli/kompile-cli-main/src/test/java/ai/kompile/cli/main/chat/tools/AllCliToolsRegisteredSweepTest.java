@@ -87,6 +87,10 @@ class AllCliToolsRegisteredSweepTest {
     private static final Map<String, String> REQUIRES_LIVE_STATE = Map.ofEntries(
             Map.entry("ProcessManagementTool",
                     "Requires live BackgroundProcessManager; registered conditionally in factory"),
+            Map.entry("ProcessLogTool",
+                    "Requires live BackgroundProcessManager; registered conditionally in factory"),
+            Map.entry("ProcessNotifyTool",
+                    "Requires a live ProcessNotificationHub over a BackgroundProcessManager; registered conditionally in factory"),
             Map.entry("EditCoordinatorTool",
                     "Requires live CoordinationStateManager; registered conditionally in factory and MCP transports"),
             Map.entry("SemanticMemoryTool",
@@ -259,17 +263,19 @@ class AllCliToolsRegisteredSweepTest {
                     processManager, null, new RoleManager(tempDir), null,
                     tempDir, coordinator);
             Set<String> expected = Set.of(
-                    "edit_coordinator", "sessions", "explore",
-                    "config_archive", "project_config", "enforcer_config",
+                    "edit_coordinator", "sessions", "explore", "process_log",
+                    "config_archive", "project_config", "enforcer_config", "policy_enforce",
                     "test_milestone", "code_search", "code_graph",
                     "local_code_index", "tool_call_catalog", "insights", "server_mode",
                     "skill_manager", "resume", "role_manager");
             assertTrue(registry.ids().containsAll(expected),
                     "Live chat registry is missing bundled tools: "
                             + expected.stream().filter(id -> !registry.ids().contains(id)).toList());
-            assertTrue(registry.getDynamicToolManager().activateGroup("process")
-                            .contains("edit_coordinator"),
+            var processGroup = registry.getDynamicToolManager().activateGroup("process");
+            assertTrue(processGroup.contains("edit_coordinator"),
                     "process activation must expose edit_coordinator");
+            assertTrue(processGroup.contains("process_log"),
+                    "process activation must expose process_log");
         } finally {
             processManager.close();
             coordinator.shutdown();

@@ -188,13 +188,28 @@ public final class KompileTranscriptFormat {
     }
 
     public static Header readHeader(Path file) throws IOException {
+        return readHeaderAndHarvested(file).header();
+    }
+
+    /** Header plus every {@code [harvested:<id>]} marker collected in the same pass. */
+    public record HeaderWithHarvested(Header header, List<String> harvested) { }
+
+    /**
+     * One full pass that parses the header AND collects {@code [harvested:]} markers.
+     * Listing paths previously walked each transcript twice (readHeader + a separate
+     * marker scan); this halves that cost with identical semantics.
+     */
+    public static HeaderWithHarvested readHeaderAndHarvested(Path file) throws IOException {
+        List<String> harvested = new ArrayList<>();
         String started = null;
         String agent = "";
         String workingDirectory = null;
         String title = "";
         if (file == null || !Files.isRegularFile(file)) {
             String override = readTitleOverride(file);
-            return new Header(started, agent, workingDirectory, override == null ? "(untitled)" : override);
+            return new HeaderWithHarvested(
+                    new Header(started, agent, workingDirectory, override == null ? "(untitled)" : override),
+                    harvested);
         }
 
         try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
@@ -204,6 +219,10 @@ public final class KompileTranscriptFormat {
             boolean enforcer = false;
             boolean userPrompt = false;
             while ((line = reader.readLine()) != null) {
+                if (line.startsWith("[harvested:") && line.endsWith("]")) {
+                    harvested.add(line.substring("[harvested:".length(), line.length() - 1));
+                    continue;
+                }
                 if (line.startsWith("[title] ")) {
                     String explicit = line.substring(8).strip();
                     if (!explicit.isEmpty()) title = explicit;
@@ -259,7 +278,9 @@ public final class KompileTranscriptFormat {
         title = title.replace("\u001b", "").replace("\u0007", "").strip().replaceAll("\\s+", " ");
         String override = readTitleOverride(file);
         if (override != null) title = override;
-        return new Header(started, agent, workingDirectory, title.isEmpty() ? "(untitled)" : title);
+        return new HeaderWithHarvested(
+                new Header(started, agent, workingDirectory, title.isEmpty() ? "(untitled)" : title),
+                harvested);
     }
 
     public static Optional<Path> resolveWorkingDirectory(Path file) throws IOException {

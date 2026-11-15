@@ -131,6 +131,8 @@ public class DirectLlmClient implements AutoCloseable {
     private volatile int subagentDepth;
     // The Claude Code binary this client and its one-shot requests start; null = the registry's.
     private volatile String claudeBinaryOverride;
+    // The environment Claude's context policy reads; null = this JVM's, which the process inherits.
+    private volatile Map<String, String> claudePolicyEnvironment;
     // Where the Claude Code route shows its tasks, and who hears of the turns it starts itself.
     private volatile BackgroundProcessManager claudeTaskProcesses;
     private volatile Consumer<String> claudeFollowUpListener;
@@ -429,6 +431,14 @@ public class DirectLlmClient implements AutoCloseable {
     /** Testing seam: the Claude Code binary this client and its one-shot requests start. */
     void setClaudeBinaryOverride(String binary) {
         claudeBinaryOverride = binary;
+    }
+
+    /**
+     * Testing seam: the environment Claude's context policy reads instead of this JVM's,
+     * so a test's Claude settings are not overridden by the shell that runs it.
+     */
+    void setClaudePolicyEnvironment(Map<String, String> environment) {
+        claudePolicyEnvironment = environment;
     }
 
     /**
@@ -1544,6 +1554,12 @@ public class DirectLlmClient implements AutoCloseable {
                                         + permission + " [" + String.join(", ", patterns) + "]");
                             }
                         }
+
+                        @Override
+                        public void onNotice(String notice) {
+                            ProviderActivityListener listener = providerActivityListener;
+                            if (listener != null) listener.onNotice(notice);
+                        }
                     });
             result.text = text;
             if (streamed.length() == 0) {
@@ -1554,6 +1570,14 @@ public class DirectLlmClient implements AutoCloseable {
         } catch (OpenCodeServeClient.TurnNotStartedException e) {
             // The turn never reached the provider: no native session history was
             // touched, so replay-safe stays true and the retry loop can reconnect.
+            recordStreamFailure(result, e, "[Error: ");
+        } catch (OpenCodeServeClient.BlankTurnException e) {
+            // A finished turn that answered nothing: classification below reads the
+            // turn's tool evidence (SSE listeners + REST snapshot) and keeps a
+            // tool-free blank turn replay-safe for the retry loop. Reasoning
+            // streams through the thinking renderer, never into `streamed`, so it
+            // does not block the replay.
+            if (streamed.length() > 0) result.text = streamed.toString();
             recordStreamFailure(result, e, "[Error: ");
         } catch (Exception e) {
             // The turn ran, so the native session may hold partial provider-side
@@ -1974,7 +1998,7 @@ public class DirectLlmClient implements AutoCloseable {
 
     private ClaudeContextPolicy claudeContextPolicy(String modelOverride) {
         String model = modelOverride != null && !modelOverride.isBlank() ? modelOverride : config.getModel();
-        return ClaudeContextPolicy.read(workingDirectory, model);
+        return ClaudeContextPolicy.read(workingDirectory, model, claudePolicyEnvironment);
     }
 
     /** Restore a validated native-session report before the next Claude process starts. */
@@ -6051,6 +6075,29 @@ public class DirectLlmClient implements AutoCloseable {
             result.connectivityFailure = formatExceptionMessage(failure);
             result.connectivityFinalMessage = prefix + result.connectivityFailure + "]";
             return;
+        }
+        if (failure instanceof OpenCodeServeClient.BlankTurnException blank) {
+            if (blank.toolPartsPresent) {
+                // The turn's REST snapshot shows tool parts even when the SSE lane
+                // died: those tools ran provider-side, so the result must not be
+                // replayable and the failover ladder must not re-send the turn.
+                result.providerSideEffectsObserved = true;
+            }
+            if (!result.providerSideEffectsObserved) {
+                // A finished turn (finish=stop) whose message carried reasoning and
+                // step bookkeeping but no answer — seen on the OAuth vendors riding
+                // the agy native route inside opencode. No tool ran, so replaying
+                // the turn against the fresh transport installed by
+                // resetOpenCodeClient() cannot duplicate provider work.
+                result.failed = true;
+                result.retryableConnectivityFailure = true;
+                result.failureKind = FailureKind.PROVIDER_ERROR;
+                result.connectivityFailure = formatExceptionMessage(failure);
+                result.connectivityFinalMessage = prefix + result.connectivityFailure + "]";
+                return;
+            }
+            // Tool activity (SSE-observed or in the snapshot) keeps the mid-turn
+            // semantics below: terminal, not retried.
         }
         if (failure instanceof AgyCliClient.TurnNotStartedException) {
             // Pre-turn agy failure (CLI missing, spawn refused): the provider never

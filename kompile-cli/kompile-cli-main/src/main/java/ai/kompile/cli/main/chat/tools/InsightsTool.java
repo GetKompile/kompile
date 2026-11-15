@@ -17,12 +17,14 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.insights.DiskInsights;
 import ai.kompile.cli.insights.InsightReport;
 import ai.kompile.cli.insights.InsightSource;
 import ai.kompile.cli.insights.Insights;
 import ai.kompile.cli.insights.InsightsConfig;
 import ai.kompile.cli.insights.InsightsQuery;
 import ai.kompile.cli.insights.JudgeInsights;
+import ai.kompile.cli.insights.MessageInsights;
 import ai.kompile.cli.insights.MilestoneInsights;
 import ai.kompile.cli.insights.TestMilestoneReader;
 import ai.kompile.cli.insights.ToolUsageInsights;
@@ -125,8 +127,10 @@ public class InsightsTool implements CliTool {
 
     @Override
     public String compactHint() {
-        return "Read-only session insights (" + String.join(", ", topicNames()) + "): ask in plain words, "
-                + "e.g. 'slowest tools this week'; topic is optional. Returns a table with sparklines.";
+        // The topic enum names every topic; listing them here too pushed the hint past the
+        // compact-schema cap as topics were added.
+        return "Read-only session insights (judge, tools, tests, messages, … see topic): ask in plain words, "
+                + "e.g. 'slowest tools this week'; topic is optional. Returns a table.";
     }
 
     @Override
@@ -211,6 +215,8 @@ public class InsightsTool implements CliTool {
                 .register(new ToolUsageInsights(ToolUsageInsights.defaultToolCallsDir(), config))
                 .register(new MilestoneInsights(TestMilestoneReader.storeDir(workDir),
                         TestMilestoneReader.storeDir(Path.of(System.getProperty("user.home"))), config))
+                .register(new DiskInsights(config))
+                .register(new MessageInsights(workDir.resolve(".kompile").resolve("coordination"), config))
                 .register(new CrawlInsights(workDir, crawlBaseUrl, config))
                 .register(new GraphInsights(workDir, graphBaseUrl, config));
     }

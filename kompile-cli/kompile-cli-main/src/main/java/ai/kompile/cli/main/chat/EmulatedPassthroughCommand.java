@@ -169,6 +169,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     private final PassthroughStreamParser parser = new PassthroughStreamParser();
     private final ChatCompleter chatCompleter = new ChatCompleter(() -> null);
     private final ChatSessionTitle sessionTitle = new ChatSessionTitle();
+    private volatile ChatTitleGenerator titleGeneration;
     private volatile ReminderManager reminderManager;
     private McpUrlResolver mcpUrlResolver = new McpUrlResolver();
 
@@ -7856,6 +7857,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             // Persist the [title] marker so resume keeps the original wording.
             history.logSessionTitle(sessionTitle.get());
             renderer.setReadyTerminalTitle(sessionTitle.get());
+            startTitleGeneration(message, history);
         }
         agentBusy = true;
         beginForegroundTurn();
@@ -8038,6 +8040,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                     // Persist the [title] marker so resume keeps the original wording.
                     history.logSessionTitle(sessionTitle.get());
                     renderer.setReadyTerminalTitle(sessionTitle.get());
+                    startTitleGeneration(message, history);
                 }
                 withCurrentLaunchConfig(runner).runMessage(message, history, metrics);
             } catch (Exception e) {
@@ -8064,6 +8067,25 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             isolatedDispatchReserved.set(false);
             return false;
         }
+    }
+
+    /**
+     * One bounded utility request upgrades the provisional first-prompt title; silent on
+     * any failure. The vendor's own CLI transport serves it, so no extra credential applies.
+     */
+    private void startTitleGeneration(String message, ChatHistory history) {
+        ChatConfig route = ChatTitleGenerator.vendorRoute(new ChatConfig(null, null, model, null), agent);
+        if (route == null) return;
+        Path folder = Path.of(workingDir == null || workingDir.isBlank() ? "." : workingDir);
+        ChatTitleGenerator generator = ChatTitleGenerator.start(route, folder, message, generated -> {
+            if (sessionTitle.applyGenerated(generated)) {
+                history.logSessionTitle(sessionTitle.get());
+                renderer.setReadyTerminalTitle(sessionTitle.get());
+            }
+        });
+        ChatTitleGenerator previous = titleGeneration;
+        titleGeneration = generator;
+        if (previous != null) previous.close();
     }
 
     private synchronized SubprocessAgentRunner isolatedConversationRunner() {

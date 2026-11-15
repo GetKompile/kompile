@@ -86,6 +86,35 @@ class DashboardCommandRoutingTest {
         router.closeDashboardReports();
     }
 
+    @Test void collapsedTopicFormReachesTheSameInsightsOwner() throws Exception {
+        ChatRepl repl = mock(ChatRepl.class);
+        AgenticChatLoop loop = mock(AgenticChatLoop.class);
+        PermissionService permissions = mock(PermissionService.class);
+        RecordingInsights source = new RecordingInsights();
+        ChatCommandRouter router = router(repl, loop, permissions, renderer(), source);
+
+        assertTrue(router.handleSlashCommand("/dashboard tools session:Chat-AbC"));
+
+        assertEquals("tools", source.params.path("topic").asText());
+        assertEquals("session:Chat-AbC", source.params.path("question").asText());
+        verify(repl, never()).handleDashboardCommand(anyString());
+        verify(loop).getCurrentAgentConfig(); // The agent identity, never a model turn.
+        verifyNoMoreInteractions(loop);
+    }
+
+    @Test void collapsedTimelineFormStaysWithTheReplOwner() {
+        ChatRepl repl = mock(ChatRepl.class);
+        AgenticChatLoop loop = mock(AgenticChatLoop.class);
+        RecordingInsights source = new RecordingInsights();
+        ChatCommandRouter router = router(repl, loop, mock(PermissionService.class), renderer(), source);
+        assertTrue(router.handleSlashCommand("/dashboard timeline next"));
+        assertTrue(router.handleSlashCommand("/dashboard-timeline tokens last 7 days"));
+        verify(repl).printDashboardTimeline("next");
+        verify(repl).printDashboardTimeline("tokens last 7 days");
+        assertNull(source.params);
+        verifyNoInteractions(loop);
+    }
+
     private static TerminalRenderer renderer() {
         TerminalRenderer renderer = mock(TerminalRenderer.class);
         when(renderer.startSpinner(anyString())).thenReturn(mock(TerminalRenderer.SpinnerHandle.class));

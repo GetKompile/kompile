@@ -21,6 +21,7 @@ import ai.kompile.cli.main.chat.ChatSessionMetrics;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
 import ai.kompile.cli.main.chat.agent.SessionEnvironment;
+import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
@@ -32,6 +33,8 @@ import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.skill.SkillsInjection;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
+import ai.kompile.cli.main.chat.tools.ProgressTool;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.mcp.McpHttpSubagentHost;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -155,10 +158,11 @@ public class DirectSubagentRunnerStdio {
 
     /**
      * The identity the agent's own MCP server would have run under: this session's, with
-     * the launch's environment on top.
+     * the launch's environment on top. The caller's background id and subtask label stay
+     * with the caller, so the agent's own delegations never record under them.
      */
     static Map<String, String> subagentMcpIdentity(Map<String, String> launchEnvironment) {
-        Map<String, String> identity = new LinkedHashMap<>(SessionEnvironment.current());
+        Map<String, String> identity = TaskLineage.childOverlay(SessionEnvironment.current(), null);
         launchEnvironment.forEach((name, value) -> {
             if (value != null) identity.put(name, value);
         });
@@ -221,6 +225,12 @@ public class DirectSubagentRunnerStdio {
                 + ", policy: FULL_ACCESS" + RESET);
         System.err.println(DIM + "  Prompt: " + effectivePrompt.substring(0, Math.min(80, effectivePrompt.length())) + "..." + RESET);
         System.err.flush();
+
+        // A vendor CLI never sees Kompile's chat envelope; its first message carries the memory.
+        String memoryBrief = MemoryTool.subagentMemoryBrief(workDir);
+        if (!memoryBrief.isBlank()) {
+            effectivePrompt = "<memory_context>\n" + memoryBrief + "</memory_context>\n\n" + effectivePrompt;
+        }
 
         int currentDepth = getCurrentSubagentDepth();
         boolean injectMcpTools = currentDepth < MAX_SUBAGENT_DEPTH;
@@ -329,6 +339,8 @@ public class DirectSubagentRunnerStdio {
         env.put("KOMPILE_SUBAGENT_DEPTH", String.valueOf(currentDepth + 1));
         env.put("KOMPILE_AGENT_NAME", agentName);
         env.putAll(workflowEnvironment);
+        // Whatever this child delegates in turn records it as the parent.
+        env.put(TaskLineage.PARENT_TASK_KEY, sessionId);
         runner.setExtraEnvironment(env);
         BackgroundProcessManager processes = processManager;
         CoordinationStateManager publisher = coordinator;
@@ -345,6 +357,16 @@ public class DirectSubagentRunnerStdio {
                         log.getStartTime(), null, null);
             }
         }
+        TaskLineage.Handle lineage = TaskLineage.start(workDir, TaskRecord.builder()
+                .taskId(sessionId)
+                .taskType(TaskLineage.SUBAGENT_TYPE)
+                .agentName(agentName)
+                .description(log != null ? log.getDescription() : "Subagent " + agentName)
+                .promptSummary(effectivePrompt)
+                .sessionId(sessionId)
+                .outputPath(log != null ? log.getOutputFile().toString() : null)
+                .transcriptPath(history.getTranscriptFile().toString())
+                .build());
         runner.setOutputConsumer(line -> {
             synchronized (captured) {
                 captured.append(line == null ? "" : line).append('\n');
@@ -362,6 +384,7 @@ public class DirectSubagentRunnerStdio {
 
         boolean completed = false;
         String failureDetail = null;
+        String completionSummary = null;
         try {
             currentRunner = runner;
             try {
@@ -374,7 +397,8 @@ public class DirectSubagentRunnerStdio {
 
                 // Task, batch and quorum share this boundary. Do not depend on a parent
                 // prompt manager or on provider-specific system-prompt support to guide children.
-                String response = runner.runMessage(KompileToolGuidance.PROMPT + "\n\n" + effectivePrompt,
+                String response = runner.runMessage(KompileToolGuidance.PROMPT + "\n\n"
+                        + (injectMcpTools ? SubagentReportGate.GUIDANCE + "\n\n" : "") + effectivePrompt,
                         history, metrics);
                 String containmentNotice = runner.getContainmentNotice();
                 if (containmentNotice != null) {
@@ -383,6 +407,11 @@ public class DirectSubagentRunnerStdio {
                             + containmentNotice);
                 }
                 String blockingNotice = runner.getBlockingNotice();
+                // The runner classifies only the agent's own error events, never tool output or
+                // file contents it read, so only its notice can say the provider limited the run.
+                if (blockingNotice != null && isRateLimited(blockingNotice)) {
+                    throw new RateLimitException(agentName, blockingNotice);
+                }
                 if (blockingNotice != null) {
                     throw new IllegalStateException("Subagent '" + agentName + "' stopped: "
                             + blockingNotice + ". Select another agent or retry after the limit resets.");
@@ -390,9 +419,26 @@ public class DirectSubagentRunnerStdio {
                 if (response != null && !response.isBlank()) {
                     synchronized (captured) {
                         if (captured.indexOf(response) < 0) {
+                            // The result keeps the raw response; the log already shows it if it streamed.
                             captured.append(response).append('\n');
-                            if (log != null) processes.appendVirtualOutput(log.getId(), response);
+                            if (log != null && !runner.hasStreamedResponse()) {
+                                processes.appendVirtualOutput(log.getId(), response);
+                            }
                         }
+                    }
+                }
+                // Exit gate: the child's kompile tools tag its reports with this run id
+                // (KOMPILE_PARENT_TASK_ID); resume the same CLI session until one exists.
+                if (injectMcpTools) {
+                    String reportSession = ProgressTool.reportSessionFor(null);
+                    for (int reminder = 0; reminder < SubagentReportGate.MAX_REMINDERS && !cancelSignal.get()
+                            && !ProgressTool.hasRunReport(reportSession, sessionId); reminder++) {
+                        System.err.println(DIM + "  Exit gate: no progress report from " + sessionId
+                                + "; asking for one" + RESET);
+                        if (log != null) {
+                            processes.appendVirtualOutput(log.getId(), "[exit gate] no progress report yet; asking for one");
+                        }
+                        runner.runMessage(SubagentReportGate.reminder(null), history, metrics);
                     }
                 }
             } finally {
@@ -412,10 +458,6 @@ public class DirectSubagentRunnerStdio {
                 output = captured.toString();
             }
             Files.writeString(captureFile, output, StandardCharsets.UTF_8);
-
-            if (isRateLimited(output)) {
-                throw new RateLimitException(agentName, output);
-            }
 
             // CLI transcripts were already durable; add their provider-neutral resume index.
             if (workflowParticipant == null || workflowParticipant.isBlank()) {
@@ -439,13 +481,15 @@ public class DirectSubagentRunnerStdio {
             if (output.isBlank()) {
                 Files.deleteIfExists(captureFile);
                 completed = true;
-                return String.format("Subagent '%s' completed successfully in %.1fs (no output captured).",
+                completionSummary = String.format("Subagent '%s' completed successfully in %.1fs (no output captured).",
                         agentName, elapsed / 1000.0);
+                return completionSummary;
             }
 
             Path resultFile = renameResultFile(captureFile, agentName, header);
             String summary = buildSummaryFromBuffers(output.trim(), output, output.length());
             completed = true;
+            completionSummary = "Full output: " + resultFile.toAbsolutePath() + "\n" + summary;
             return header + "\n\n"
                     + "## Summary\n" + summary + "\n\n"
                     + "**Full output (" + output.length() + " chars) written to:** `"
@@ -459,6 +503,9 @@ public class DirectSubagentRunnerStdio {
             boolean interrupted = Thread.interrupted();
             try {
                 history.close();
+                if (completed) lineage.completed(completionSummary);
+                else if (cancelSignal.get()) lineage.cancelled(failureDetail);
+                else lineage.failed(failureDetail != null ? failureDetail : "Subagent stopped");
                 if (log != null) {
                     if (failureDetail != null) processes.appendVirtualOutput(log.getId(), failureDetail);
                     if (completed) processes.complete(log.getId());

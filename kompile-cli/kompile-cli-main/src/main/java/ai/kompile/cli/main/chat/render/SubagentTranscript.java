@@ -115,6 +115,26 @@ public final class SubagentTranscript {
         return List.copyOf(result);
     }
 
+    /** The child's conversation as plain text, oldest part first, for tools that report progress. */
+    public synchronized String plainText() {
+        StringBuilder out = new StringBuilder();
+        if (omitted) out.append("… (older child transcript omitted)\n");
+        for (Part part : parts) {
+            if ("tool".equals(part.kind)) {
+                out.append("[tool ").append(part.name)
+                        .append(part.running ? " running" : part.error ? " failed" : "").append(']');
+                if (part.input != null && !part.input.isBlank()) out.append(' ').append(part.input.strip());
+                out.append('\n');
+                String output = part.result != null ? part.result : part.content;
+                if (output != null && !output.isBlank()) out.append(output.strip()).append('\n');
+            } else if (part.content != null && !part.content.isBlank()) {
+                if (part.error) out.append("[error] ");
+                out.append(part.content.strip()).append('\n');
+            }
+        }
+        return out.toString();
+    }
+
     /** Raw typed presentation data, never pre-rendered ANSI or parent conversation state. */
     public synchronized void writeSnapshot(Path file) throws IOException {
         var mapper = JsonUtils.standardMapper();

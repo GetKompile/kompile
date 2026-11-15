@@ -267,6 +267,11 @@ public final class ResourcePolicy {
         }
         if (start == words.size()) return null;
         String executable = basename(words.get(start++));
+        // `bash build.sh args` runs that script: classify it as the script, not as an opaque shell.
+        if (Set.of("sh", "bash", "zsh").contains(executable)
+                && start < words.size() && !words.get(start).startsWith("-")) {
+            executable = basename(words.get(start++));
+        }
         if (executable.isEmpty() || executable.startsWith("-") || Set.of("sh", "bash", "zsh", "eval", "source", ".", "env",
                 "sudo", "time", "timeout", "nice", "nohup", "exec", "command", "if", "for", "while", "case", "!", "function").contains(executable)) return null;
         parsed.put("executable", executable);

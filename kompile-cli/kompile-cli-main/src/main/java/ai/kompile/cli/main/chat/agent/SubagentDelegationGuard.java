@@ -76,6 +76,44 @@ public final class SubagentDelegationGuard {
     }
 
     /**
+     * Claude Code's native inter-agent messaging tool (agent teams). When a launch
+     * carries Kompile's MCP server, it is removed from the model's context with a
+     * bare-name {@code --disallowedTools} entry: cross-session messaging routes
+     * through Kompile's {@code edit_coordinator} message bus instead — durable,
+     * wake-bridged and panel-visible — exactly as native shells route through the
+     * {@code process} tool. A scoped rule would leave the tool visible for the
+     * model to pick again; only removal changes the routing.
+     */
+    public static final List<String> CLAUDE_MESSAGE_TOOLS = List.of("SendMessage");
+
+    /**
+     * The native messaging tool to disallow on a claude launch. Non-empty only
+     * when the launch carries Kompile's MCP server ({@code mcp__kompile__edit_coordinator}
+     * exists to route messaging through): without the server there is no replacement,
+     * so the native tool stays.
+     */
+    public static List<String> messageToolGuard(boolean kompileServerInjected) {
+        if (!kompileServerInjected) {
+            return List.of();
+        }
+        return CLAUDE_MESSAGE_TOOLS;
+    }
+
+    /**
+     * The correction prompt returned when {@code SendMessage} still fires (a model
+     * calling it from memory after a config re-exposed it): the hook denial text
+     * teaches the replacement, so the next attempt uses the coordinator.
+     */
+    public static String sendMessageCorrection() {
+        return "BLOCKED: 'SendMessage' is unavailable in Kompile-managed Claude launches. Send the "
+                + "message through Kompile's edit coordinator instead: call the MCP tool "
+                + "`mcp__kompile__edit_coordinator` with action=send_message, "
+                + "target_session_id=<recipient session id — action=query_agents lists sessions "
+                + "and action=message_status confirms delivery> and message=<text>. Read replies "
+                + "with action=read_messages and acknowledge them with action=ack_message.";
+    }
+
+    /**
      * Claude Code tools that hand work to another agent indirectly: {@code a2a}
      * reaches sibling sessions over the kompile MCP server, {@code enforcer}
      * launches a judged CLI agent. Not Claude-native names, so they are not in

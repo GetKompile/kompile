@@ -48,12 +48,13 @@ public class FileWatcherService {
     /** Shared exclusion source of truth + this project's .gitignore directory prunes. The
      *  initial recursive watch registration walks the tree to depth 5; without these it
      *  descended into heavy build/data dirs (e.g. multi-GB model builds), and because tool
-     *  init blocks on it, that delayed the first MCP tool call (even grep). */
-    private final SearchExclusions.GitignoreDirFilter gitFilter;
+     *  init blocks on it, that delayed the first MCP tool call (even grep). Nested .gitignore
+     *  files count too: libnd4j/.gitignore alone ignores blasbuild's vendored LLVM trees. */
+    private final SearchExclusions.GitignoreTree gitignores;
 
     public FileWatcherService(Path rootDir) throws IOException {
         this.rootDir = rootDir;
-        this.gitFilter = SearchExclusions.loadGitignoreDirFilter(rootDir);
+        this.gitignores = new SearchExclusions.GitignoreTree(rootDir);
         this.watchService = FileSystems.getDefault().newWatchService();
         this.watchExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "file-watcher");
@@ -264,12 +265,7 @@ public class FileWatcherService {
             if (SearchExclusions.isExcludedDir(component.toString())) return true;
         }
         // Project-specific git-ignored data directories (e.g. multi-GB model builds).
-        if (!gitFilter.isEmpty() && path.startsWith(rootDir)) {
-            Path rel = rootDir.relativize(path);
-            String name = path.getFileName() != null ? path.getFileName().toString() : "";
-            if (gitFilter.isIgnoredDir(rel.toString(), name)) return true;
-        }
-        return false;
+        return gitignores.isIgnoredDir(path);
     }
 
     private static String kindToString(WatchEvent.Kind<?> kind) {

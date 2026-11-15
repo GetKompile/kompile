@@ -186,7 +186,7 @@ class AgenticChatLoopClaudeNativeResumeTest {
         String expected = compacted ? unknown : measured;
         long expectedInput = compacted ? 0 : 80_000;
         try {
-            try (var client = new DirectLlmClient(contextConfig(), mapper, project)) {
+            try (var client = isolated(new DirectLlmClient(contextConfig(), mapper, project))) {
                 var loop = new AgenticChatLoop(null, mapper, new ToolRegistry(mapper),
                         new PermissionService(), new AgentRegistry(), project, client, null);
                 loop.configureConversationSession(SESSION);
@@ -200,7 +200,7 @@ class AgenticChatLoopClaudeNativeResumeTest {
                 assertEquals("done", loop.chat("turn without new usage", SESSION, "coder", "default", false));
                 assertEquals(expected, metrics.contextTokenSummary());
             }
-            try (var client = new DirectLlmClient(contextConfig(), mapper, project)) {
+            try (var client = isolated(new DirectLlmClient(contextConfig(), mapper, project))) {
                 var loop = new AgenticChatLoop(null, mapper, new ToolRegistry(mapper),
                         new PermissionService(), new AgentRegistry(), project, client, null);
                 var metrics = new ai.kompile.cli.main.chat.ChatSessionMetrics(SESSION);
@@ -250,7 +250,7 @@ class AgenticChatLoopClaudeNativeResumeTest {
                 case "legacy" -> ledger.recordNativeSession("claude-cli", "native-measured", "digest");
             }
             var mapper = JsonUtils.standardMapper();
-            try (var client = new DirectLlmClient(config, mapper, directory)) {
+            try (var client = isolated(new DirectLlmClient(config, mapper, directory))) {
                 var loop = new AgenticChatLoop(null, mapper, new ToolRegistry(mapper),
                         new PermissionService(), new AgentRegistry(), directory, client, null);
                 var metrics = new ai.kompile.cli.main.chat.ChatSessionMetrics(SESSION);
@@ -279,7 +279,7 @@ class AgenticChatLoopClaudeNativeResumeTest {
                 config.setMaxOutputTokens(4096);
             }
             var mapper = JsonUtils.standardMapper();
-            try (var client = new DirectLlmClient(config, mapper, directory)) {
+            try (var client = isolated(new DirectLlmClient(config, mapper, directory))) {
                 var loop = new AgenticChatLoop(null, mapper, new ToolRegistry(mapper),
                         new PermissionService(), new AgentRegistry(), directory, client, null);
                 var metrics = new ai.kompile.cli.main.chat.ChatSessionMetrics(SESSION);
@@ -314,7 +314,7 @@ class AgenticChatLoopClaudeNativeResumeTest {
             ledger.recordNativeSession("claude-cli", "native-context", "rules",
                     new ConversationLedger.NativeContextUsage("claude-opus-5-5", 197_000, 10, 1_000_000, 32_000));
             var mapper = JsonUtils.standardMapper();
-            try (var client = new DirectLlmClient(contextConfig(), mapper, directory)) {
+            try (var client = isolated(new DirectLlmClient(contextConfig(), mapper, directory))) {
                 var loop = new AgenticChatLoop(null, mapper, new ToolRegistry(mapper), new PermissionService(),
                         new AgentRegistry(), directory, client, null);
                 var metrics = new ai.kompile.cli.main.chat.ChatSessionMetrics(SESSION);
@@ -366,7 +366,7 @@ class AgenticChatLoopClaudeNativeResumeTest {
         history.open("(local)", "claude", false, project);
         history.logUserMessage(message);
         history.close();
-        try (DirectLlmClient client = new DirectLlmClient(config, mapper, project)) {
+        try (DirectLlmClient client = isolated(new DirectLlmClient(config, mapper, project))) {
             AgenticChatLoop loop = new AgenticChatLoop(null, mapper, new ToolRegistry(mapper),
                     new PermissionService(), new AgentRegistry(), project, client, null);
             loop.configureConversationSession(SESSION);
@@ -380,6 +380,11 @@ class AgenticChatLoopClaudeNativeResumeTest {
     /** The text of the message the given turn sent to Claude Code, counting from 1. */
     private String prompt(int turn) throws Exception {
         return fake.messages().get(turn - 1);
+    }
+
+    /** A client that reads only this test's Claude settings, never the shell's environment. */
+    private static DirectLlmClient isolated(DirectLlmClient client) {
+        return FakeClaudeCode.isolatePolicyEnvironment(client);
     }
 
     /** Both processes start the same fake, so its logs cover the whole chat. */

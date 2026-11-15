@@ -34,6 +34,7 @@ import java.io.PrintStream;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1041,6 +1042,8 @@ public class StatusBar {
             }
         }
 
+        appendProcessTiming(body, commandProcesses, done);
+
         // Active subagents
         if (!activeSubagents.isEmpty()) {
             if (!running.isEmpty() || !done.isEmpty()) body.append("\n");
@@ -1095,6 +1098,46 @@ public class StatusBar {
         }
 
         return body.toString();
+    }
+
+    /**
+     * How long the session's work takes: average/median/max over completed commands with a
+     * recorded end time, and the longest still-running command. Unknown exit times (outlived
+     * runs) are excluded rather than counted as zero.
+     */
+    private void appendProcessTiming(StringBuilder body,
+                                     List<ProcessEntry> runningCommands, List<ProcessEntry> done) {
+        List<Duration> completed = new ArrayList<>();
+        for (ProcessEntry p : done) {
+            if (p.getKind() != BackgroundProcessManager.ProcessKind.COMMAND) continue;
+            if (p.getEndTime() == null || !p.getEndTime().isAfter(p.getStartTime())) continue;
+            completed.add(Duration.between(p.getStartTime(), p.getEndTime()));
+        }
+        if (completed.isEmpty() && runningCommands.isEmpty()) return;
+
+        body.append("\n");
+        body.append(BOLD + CYAN + "Timing" + RESET).append("\n");
+        if (!runningCommands.isEmpty()) {
+            ProcessEntry longest = runningCommands.stream()
+                    .max(Comparator.comparing(ProcessEntry::getDuration)).orElse(null);
+            body.append("  running ").append(runningCommands.size());
+            if (longest != null) {
+                body.append(DIM + ", longest [" + longest.getId() + "] "
+                        + FormatUtils.formatDuration(longest.getDuration()) + RESET);
+            }
+            body.append("\n");
+        }
+        if (!completed.isEmpty()) {
+            List<Duration> sorted = completed.stream().sorted().toList();
+            long avgMillis = sorted.stream().mapToLong(Duration::toMillis).sum() / sorted.size();
+            long medianMillis = sorted.get(sorted.size() / 2).toMillis();
+            long maxMillis = sorted.get(sorted.size() - 1).toMillis();
+            body.append("  completed ").append(completed.size())
+                    .append(": avg ").append(FormatUtils.formatDuration(Duration.ofMillis(avgMillis)))
+                    .append(", median ").append(FormatUtils.formatDuration(Duration.ofMillis(medianMillis)))
+                    .append(", max ").append(FormatUtils.formatDuration(Duration.ofMillis(maxMillis)))
+                    .append("\n");
+        }
     }
 
     // ========================================================================

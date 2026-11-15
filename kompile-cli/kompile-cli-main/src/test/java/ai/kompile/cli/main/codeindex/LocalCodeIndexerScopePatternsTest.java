@@ -120,6 +120,22 @@ class LocalCodeIndexerScopePatternsTest {
     }
 
     @Test
+    void nestedGitignoreRulesApplyToTheirOwnSubtree() throws Exception {
+        Path repo = temp.resolve("nested-repo");
+        Files.createDirectories(repo.resolve(".git"));
+        Files.writeString(repo.resolve(".gitignore"), "/logs/\n");
+        // Like deeplearning4j: only libnd4j/.gitignore ignores the vendored native build tree.
+        Files.createDirectories(repo.resolve("libnd4j"));
+        Files.writeString(repo.resolve("libnd4j/.gitignore"), "blasbuild\n/preprocessed/\n");
+        write(repo, "libnd4j/include/A.java", "libnd4j/blasbuild/cpu/llvm/B.java",
+                "libnd4j/sub/blasbuild/C.java", "libnd4j/preprocessed/D.java",
+                "libnd4j/sub/preprocessed/E.java", "other/blasbuild/F.java", "logs/G.java");
+
+        assertEquals(Set.of("libnd4j/include/A.java", "libnd4j/sub/preprocessed/E.java",
+                "other/blasbuild/F.java"), indexed(repo, null, null));
+    }
+
+    @Test
     void patternsThatAlwaysWorkedKeepTheirMeaning() throws Exception {
         Path root = tree("legacy", "A.java", "b.py", "sub/C.java", "FooTest.java", "sub/BarTest.java",
                 "Foo.java", "FooBar.java", "generated-sources/G.java", "src/generated/H.java");

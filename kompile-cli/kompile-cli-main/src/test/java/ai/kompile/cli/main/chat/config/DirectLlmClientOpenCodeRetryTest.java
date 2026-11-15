@@ -73,6 +73,67 @@ class DirectLlmClientOpenCodeRetryTest {
     }
 
     @Test
+    void toolFreeBlankTurnIsRetryableAndReplaySafe() throws Exception {
+        ChatConfig config = new ChatConfig("opencode", null, "opencode-go/model", null);
+        DirectLlmClient client = new DirectLlmClient(
+                config, new ObjectMapper(), fastPolicy());
+        client.setOutputConsumer(ignored -> { });
+
+        // The observed failure shape: finish=stop with reasoning/step bookkeeping
+        // parts only (OAuth vendors riding the agy native route emit these), no
+        // tool ever ran, and the answer is missing entirely.
+        DirectLlmClient.StreamResult result = new DirectLlmClient.StreamResult();
+        invokeRecordStreamFailure(client, result,
+                new OpenCodeServeClient.BlankTurnException(
+                        "OpenCode returned no assistant text(finish=stop, "
+                                + "parts=step-start×1, reasoning×1, step-finish×1, "
+                                + "tokens in=596 out=122 reasoning=163)",
+                        false));
+
+        assertTrue(result.failed, "the turn attempt must be marked failed");
+        assertTrue(readRetryable(result),
+                "a tool-free blank turn must be retryable by the connectivity loop");
+        assertTrue(result.isReplaySafe(),
+                "a tool-free blank turn must be replayable: nothing was answered and nothing ran");
+        assertTrue(readFinalMessage(result).contains("returned no assistant text"),
+                "the diagnostic keeps the blank-turn shape detail");
+    }
+
+    @Test
+    void blankTurnThatRanToolsStaysTerminal() throws Exception {
+        ChatConfig config = new ChatConfig("opencode", null, "opencode-go/model", null);
+        DirectLlmClient client = new DirectLlmClient(
+                config, new ObjectMapper(), fastPolicy());
+        client.setOutputConsumer(ignored -> { });
+
+        // The turn's REST snapshot shows tool parts even though the SSE lane died:
+        // replaying would run those tools again, so the result must stay terminal.
+        DirectLlmClient.StreamResult result = new DirectLlmClient.StreamResult();
+        invokeRecordStreamFailure(client, result,
+                new OpenCodeServeClient.BlankTurnException(
+                        "OpenCode returned no assistant text(finish=tool-calls, parts=tool×1)",
+                        true));
+
+        assertTrue(result.failed);
+        assertFalse(readRetryable(result),
+                "a blank turn that ran tools is terminal: a replay would repeat them");
+        assertFalse(result.isReplaySafe(),
+                "tool parts in the turn's snapshot must keep the mid-turn semantics");
+
+        DirectLlmClient.StreamResult sseObserved = new DirectLlmClient.StreamResult();
+        sseObserved.providerSideEffectsObserved = true;
+        invokeRecordStreamFailure(client, sseObserved,
+                new OpenCodeServeClient.BlankTurnException(
+                        "OpenCode returned no assistant text(finish=tool-calls, parts=tool×1)",
+                        false));
+
+        assertFalse(readRetryable(sseObserved),
+                "SSE-observed tool activity must keep the blank turn terminal");
+        assertFalse(sseObserved.isReplaySafe(),
+                "provider-side effects must make the blank turn non-replayable");
+    }
+
+    @Test
     void insufficientFundsOnSummitModelIsQuotaExhaustedWithRouteGuidance() throws Exception {
         ChatConfig config = new ChatConfig("opencode", null, "opencode/glm-5.2", null);
         DirectLlmClient client = new DirectLlmClient(

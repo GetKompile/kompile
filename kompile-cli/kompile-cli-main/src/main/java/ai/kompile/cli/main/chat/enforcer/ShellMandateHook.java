@@ -3,6 +3,9 @@ package ai.kompile.cli.main.chat.enforcer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
+
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.file.Path;
@@ -13,8 +16,20 @@ public final class ShellMandateHook {
 
     private ShellMandateHook() { }
 
+    /** Environment the chat gives its provider process: the chat's coordination session id. */
+    static final String CHAT_SESSION_ENV = "KOMPILE_PARENT_SESSION_ID";
+
     /** Claude Code's blocking hook exit code; stderr is returned to the agent. */
     public static int run(InputStream input, PrintStream error) {
+        return run(input, error, System.getenv(CHAT_SESSION_ENV));
+    }
+
+    /**
+     * {@link #run(InputStream, PrintStream)} for the chat {@code chatSessionId}: besides the shell
+     * mandate, a native tool call is refused while that chat owes a reply to agent mail it took,
+     * since native tools never pass the Kompile tool host where the mailbox mandate runs.
+     */
+    static int run(InputStream input, PrintStream error, String chatSessionId) {
         try {
             JsonNode event = new ObjectMapper().readTree(input);
             if (event == null || !event.isObject() || !event.path("tool_name").isTextual()
@@ -23,6 +38,13 @@ public final class ShellMandateHook {
                 return 2;
             }
             String toolName = event.path("tool_name").asText();
+            // Claude's native inter-agent messaging must route through Kompile's
+            // edit coordinator; the hook denial teaches the replacement on every
+            // attempt that still happens (the launch usually removes the tool).
+            if ("SendMessage".equalsIgnoreCase(toolName)) {
+                error.println("[kompile] " + SubagentDelegationGuard.sendMessageCorrection());
+                return 2;
+            }
             JsonNode args = event.get("tool_input");
             if (ShellMandatePolicy.isShellTool(toolName) && !runsNoCommand(toolName, args)
                     && (!args.isObject() || ShellMandatePolicy.extractCommandFromJson(args.toString()) == null)) {
@@ -35,6 +57,14 @@ public final class ShellMandateHook {
             if (decision != null) {
                 error.println("[kompile] " + decision.getCorrectionPrompt());
                 return 2;
+            }
+            if (chatSessionId != null && !chatSessionId.isBlank()) {
+                EnforcerToolCallDecision owed = CoordinationMessageMandate.evaluateOwedReplies(
+                        toolName, args.toString(), CoordinationStateManager.owedRepliesIn(cwd, chatSessionId));
+                if (owed != null) {
+                    error.println("[kompile] " + owed.getCorrectionPrompt());
+                    return 2;
+                }
             }
             return 0;
         } catch (Exception e) {

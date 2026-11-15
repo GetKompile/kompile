@@ -1,0 +1,146 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.kompile.cli.common.gc;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class SessionTmpGcTargetTest {
+
+    @TempDir Path home;
+
+    private final SessionTmpGcTarget target = new SessionTmpGcTarget();
+
+    private Path conversations() throws IOException {
+        return Files.createDirectories(home.resolve("conversations"));
+    }
+
+    private Path scratch(String id) throws IOException {
+        Path dir = Files.createDirectories(conversations().resolve(id).resolve("tmp").resolve("nested"));
+        Files.writeString(dir.resolve("scratch.txt"), "scratch");
+        return conversations().resolve(id).resolve("tmp");
+    }
+
+    private void age(Path path, int days) throws IOException {
+        try (var files = Files.walk(path)) {
+            for (Path file : files.toList()) Files.setAttribute(file, "basic:lastModifiedTime",
+                    FileTime.from(Instant.now().minus(Duration.ofDays(days))), NOFOLLOW_LINKS);
+        }
+    }
+
+    @Test void explicitSessionScratchIsDeletedRegardlessOfAge() throws Exception {
+        Path idle = scratch("old");
+        age(idle, 90);
+
+        GcResult preview = target.run(GcOptions.builder().kompileHome(home)
+                .explicitSessionTmpId("old").build(), true);
+        assertEquals(1, preview.items());
+        assertTrue(Files.isDirectory(idle, NOFOLLOW_LINKS), "dry run must not delete");
+
+        GcResult result = target.run(GcOptions.builder().kompileHome(home)
+                .explicitSessionTmpId("old").build(), false);
+
+        assertEquals(List.of(), result.failures());
+        assertEquals(1, result.items());
+        assertFalse(Files.exists(idle), "scratch subtree must be gone");
+        assertTrue(Files.isDirectory(conversations().resolve("old"), NOFOLLOW_LINKS),
+                "the conversation itself stays");
+    }
+
+    @Test void ageRuleSweepsIdleScratchButProtectsCurrentAndPinned() throws Exception {
+        Path idle = scratch("idle");
+        age(idle, 10);
+        scratch("fresh");
+        Path current = scratch("current");
+        age(current, 10);
+        Path pinned = scratch("pinned");
+        age(pinned, 10);
+        Files.writeString(conversations().resolve("pinned.pinned"), "protected");
+
+        GcOptions options = GcOptions.builder().kompileHome(home)
+                .sessionTmpMaxIdleDays(7).currentSessionId("current").build();
+
+        GcResult preview = target.run(options, true);
+        assertEquals(1, preview.items());
+
+        GcResult result = target.run(options, false);
+
+        assertEquals(List.of(), result.failures());
+        assertEquals(1, result.items());
+        assertFalse(Files.exists(idle));
+        assertTrue(Files.isDirectory(conversations().resolve("fresh/tmp"), NOFOLLOW_LINKS));
+        assertTrue(Files.isDirectory(conversations().resolve("current/tmp"), NOFOLLOW_LINKS),
+                "the running session's scratch is never swept");
+        assertTrue(Files.isDirectory(conversations().resolve("pinned/tmp"), NOFOLLOW_LINKS),
+                "pinned conversations are protected");
+    }
+
+    @Test void disabledAgeRuleDoesNothing() throws Exception {
+        Path idle = scratch("idle");
+        age(idle, 30);
+
+        GcResult result = target.run(GcOptions.builder().kompileHome(home)
+                .sessionTmpMaxIdleDays(0).build(), false);
+
+        assertEquals(0, result.items());
+        assertTrue(Files.isDirectory(idle, NOFOLLOW_LINKS));
+    }
+
+    @Test void toolResultsAndTranscriptsAreNeverTouched() throws Exception {
+        scratch("session");
+        Path transcript = Files.writeString(conversations().resolve("session.txt"), "user\nassistant\n");
+        Path payload = Files.createDirectories(
+                conversations().resolve("session").resolve("tool-results"));
+        Files.writeString(payload.resolve("0001-read.txt"), "result");
+        age(conversations().resolve("session"), 10);
+
+        GcResult result = target.run(GcOptions.builder().kompileHome(home)
+                .sessionTmpMaxIdleDays(7).build(), false);
+
+        assertEquals(1, result.items());
+        assertTrue(Files.isRegularFile(payload.resolve("0001-read.txt")),
+                "only tmp/ subtrees are garbage-collected");
+        assertTrue(Files.isRegularFile(transcript), "transcripts are the chats target's business");
+    }
+
+    @Test void invalidExplicitSessionIdIsRefused() {
+        assertInvalidId("../escape");
+        assertInvalidId("with/slash");
+    }
+
+    private void assertInvalidId(String id) {
+        try {
+            target.run(GcOptions.builder().kompileHome(home).explicitSessionTmpId(id).build(), false);
+            throw new AssertionError("expected refusal for " + id);
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("Invalid session id"), expected::getMessage);
+        }
+    }
+}

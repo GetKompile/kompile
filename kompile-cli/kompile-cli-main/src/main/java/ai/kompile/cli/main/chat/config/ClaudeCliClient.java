@@ -280,6 +280,8 @@ final class ClaudeCliClient implements AutoCloseable {
             }
             tools.addAll(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.nativeShellGuard(
                     kompileServerInjected));
+            tools.addAll(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.messageToolGuard(
+                    kompileServerInjected));
             return tools;
         }
     }

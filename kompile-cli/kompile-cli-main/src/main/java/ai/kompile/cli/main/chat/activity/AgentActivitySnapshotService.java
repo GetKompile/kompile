@@ -74,7 +74,9 @@ public final class AgentActivitySnapshotService {
         Instant cutoff = now.minus(recentToolWindow);
         List<String> warnings = new ArrayList<>();
 
-        List<AgentEntry> registeredAgents = coordinator.queryAgents();
+        // Observe, never evict: the plain query deletes the presence and edit locks of a session
+        // whose PID is gone, which removed exactly the agents this view reports as unreachable.
+        List<AgentEntry> registeredAgents = coordinator.queryAgents(true);
         List<ProcessCoordEntry> processEntries = coordinator.queryProcesses();
         Map<String, List<AgentActivitySnapshot.ProcessActivity>> processesByOwner =
                 processesByOwner(processEntries);

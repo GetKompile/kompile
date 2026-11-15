@@ -32,6 +32,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /** Minimal MCP Streamable HTTP client for custom chat tool servers. */
 final class McpStreamableHttpClient implements AutoCloseable {
@@ -116,9 +117,20 @@ final class McpStreamableHttpClient implements AutoCloseable {
     }
 
     JsonNode callTool(String name, JsonNode arguments) throws IOException, InterruptedException {
+        return callTool(name, arguments, null);
+    }
+
+    /**
+     * Cooperative cancellation: the supplier is polled around the HTTP exchange.
+     * When it fires, a best-effort {@code notifications/cancelled} is posted so the
+     * server can stop any work the call started, and the wait ends with a
+     * {@link McpCancelledException} instead of a transport failure.
+     */
+    synchronized JsonNode callTool(String name, JsonNode arguments, BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
         ObjectNode params = mapper.createObjectNode().put("name", name);
         params.set("arguments", arguments == null ? mapper.createObjectNode() : arguments);
-        return request("tools/call", params);
+        return request("tools/call", params, true, cancelled);
     }
 
     /** Combined prompts + resources catalog; empty object when neither is supported. */
@@ -150,12 +162,22 @@ final class McpStreamableHttpClient implements AutoCloseable {
 
     private JsonNode request(String method, JsonNode params, boolean allowSessionRecovery)
             throws IOException, InterruptedException {
+        return request(method, params, allowSessionRecovery, null);
+    }
+
+    private JsonNode request(String method, JsonNode params, boolean allowSessionRecovery,
+                             BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
         long id = nextId.getAndIncrement();
         ObjectNode envelope = mapper.createObjectNode()
                 .put("jsonrpc", "2.0")
                 .put("id", id)
                 .put("method", method);
         envelope.set("params", params == null ? mapper.createObjectNode() : params);
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            sendCancellation(id);
+            throw new McpCancelledException("MCP request id=" + id + " cancelled by user");
+        }
         Response response;
         try {
             response = send(envelope);
@@ -164,7 +186,14 @@ final class McpStreamableHttpClient implements AutoCloseable {
             sessionId = null;
             protocolVersion = null;
             initialize();
-            return request(method, params, false);
+            return request(method, params, false, cancelled);
+        } catch (InterruptedException interrupted) {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                sendCancellation(id);
+                throw new McpCancelledException(
+                        "MCP request id=" + id + " cancelled by user", interrupted);
+            }
+            throw interrupted;
         }
         JsonNode message = decodeResponse(response, id);
         JsonNode error = message.get("error");
@@ -189,6 +218,24 @@ final class McpStreamableHttpClient implements AutoCloseable {
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new IOException("MCP notification failed: HTTP " + response.statusCode()
                     + bodySuffix(response.body()));
+        }
+    }
+
+    /**
+     * Tell the server to stop the in-flight request (MCP notifications/cancelled).
+     * Best effort: a failing post never masks the cancellation itself, and the
+     * cancel is a deliberate outcome, not new transport uncertainty.
+     */
+    private void sendCancellation(long id) {
+        try {
+            ObjectNode params = mapper.createObjectNode()
+                    .put("requestId", id)
+                    .put("reason", "user interrupt");
+            notify("notifications/cancelled", params);
+        } catch (IOException | RuntimeException e) {
+            // The caller still fails fast with a McpCancelledException.
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 

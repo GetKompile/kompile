@@ -21,8 +21,13 @@ import ai.kompile.cli.main.chat.config.IdleTimeoutInputStream;
 import ai.kompile.cli.main.chat.config.ProviderConnectivityPolicy;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.utils.StringUtils;
+import ai.kompile.cli.main.chat.enforcer.CoordinationMessageMandate;
+import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.EditCoordinatorTool;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
+import ai.kompile.cli.main.chat.tools.ProgressTool;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
@@ -85,6 +90,7 @@ public class ServerSubagentRunner implements SubagentRunner {
                 new ai.kompile.cli.main.chat.SubagentTelemetry();
         private volatile String remoteProcessId;
         private volatile Thread ownerThread;
+        private volatile ReportWatch reportWatch;
 
         private ServerSession(String id, ToolContext parentContext, WorkflowTeamEnforcement workflow,
                               String label) {
@@ -118,15 +124,37 @@ public class ServerSubagentRunner implements SubagentRunner {
         this.reminderManager = reminderManager;
     }
 
+    /** Exit gate state shared by a run and its report follow-ups: one run id, one verdict. */
+    private static final class ReportWatch {
+        private final AtomicBoolean posted = new AtomicBoolean();
+        private volatile String runId;
+    }
+
     @Override
     public String runSubagent(AgentConfig agent, String prompt, ToolContext parentContext) throws Exception {
         // The server owns model selection and does not expose a verifiable model id here.
         try (SubagentAdmission.Lease admission = SubagentAdmission.acquire("kompile", null)) {
-            return runAdmittedSubagent(agent, prompt, parentContext);
+            ReportWatch watch = new ReportWatch();
+            String result = runAdmittedSubagent(agent, prompt, parentContext, watch);
+            // Exit gate: server runs keep no context between requests, so the follow-up
+            // carries the answer it should report.
+            if (offersReportTool(agent)) {
+                for (int reminder = 0; reminder < SubagentReportGate.MAX_REMINDERS && !watch.posted.get()
+                        && !parentContext.isAborted()
+                        && (result == null || !result.endsWith("[Subagent aborted]")); reminder++) {
+                    runAdmittedSubagent(agent, SubagentReportGate.reminder(result), parentContext, watch);
+                }
+            }
+            return result;
         }
     }
 
-    private String runAdmittedSubagent(AgentConfig agent, String prompt, ToolContext parentContext) throws Exception {
+    private boolean offersReportTool(AgentConfig agent) {
+        return toolRegistry.getToolsForAgent(agent).stream().anyMatch(tool -> "progress".equals(tool.id()));
+    }
+
+    private String runAdmittedSubagent(AgentConfig agent, String prompt, ToolContext parentContext,
+                                       ReportWatch watch) throws Exception {
         if ((agent.getModelOverride() != null && !agent.getModelOverride().isBlank())
                 || (agent.getThinkingOverride() != null && !agent.getThinkingOverride().isBlank())
                 || (agent.getProviderOverride() != null && !agent.getProviderOverride().isBlank())
@@ -144,7 +172,14 @@ public class ServerSubagentRunner implements SubagentRunner {
                 + UUID.randomUUID().toString().substring(0, 8);
         ServerSession session = new ServerSession(subagentId, parentContext, workflow, label);
         session.ownerThread = Thread.currentThread();
+        session.reportWatch = watch;
+        if (watch.runId == null) watch.runId = subagentId;
         sessions.put(subagentId, session);
+        // On the bus under its own id, so mail addressed to it reaches a mailbox it drains.
+        CoordinationStateManager coordinator = EditCoordinatorTool.coordinatorOf(toolRegistry);
+        if (coordinator != null) {
+            coordinator.registerHostedAgent(subagentId, StringUtils.truncate(prompt, 200), agent.getName(), 1);
+        }
         if (lifecycleListener != null) {
             lifecycleListener.onSubagentStart(subagentId, label, StringUtils.truncate(prompt, 60));
             session.telemetry.put("source", "kompile server");
@@ -178,8 +213,15 @@ public class ServerSubagentRunner implements SubagentRunner {
         if (!projectPrompt.isBlank()) {
             systemPrompt += "\n\n" + projectPrompt;
         }
+        String memoryBrief = MemoryTool.subagentMemoryBrief(parentContext.getWorkingDirectory());
+        if (!memoryBrief.isBlank()) {
+            systemPrompt += "\n\n" + memoryBrief;
+        }
         if (workflow != null) {
             systemPrompt += "\n\n" + workflow.participantBrief();
+        }
+        if (offersReportTool(agent)) {
+            systemPrompt += "\n\n" + SubagentReportGate.GUIDANCE;
         }
 
         // Send to server agent endpoint
@@ -393,6 +435,7 @@ public class ServerSubagentRunner implements SubagentRunner {
                 // The run is over (completed, failed or cancelled): free every edit lock it took
                 // under its coordination identity now, before anyone is told it ended.
                 EditCoordinatorTool.releaseAgentLocks(toolRegistry, subagentId);
+                if (coordinator != null) coordinator.deregisterHostedAgent(subagentId);
                 sessions.remove(subagentId, session);
                 if (lifecycleListener != null) {
                     lifecycleListener.onSubagentEnd(subagentId);
@@ -488,6 +531,18 @@ public class ServerSubagentRunner implements SubagentRunner {
                 return "Tool not available to subagent: " + toolName;
             }
 
+            // The subagent's own mailbox gates its calls, never its parent's.
+            EnforcerToolCallDecision mailMandate = CoordinationMessageMandate.evaluate(
+                    toolName, rawInput, EditCoordinatorTool.coordinatorOf(toolRegistry), subagentId);
+            if (mailMandate != null) {
+                String refused = "Not executed: " + mailMandate.blockMessage()
+                        + "\n" + mailMandate.getCorrectionPrompt();
+                emitActivity(subagentId, callSummary + " ✗ mailbox has pending messages",
+                        renderer.renderSubagentToolCall(toolName, rawInput, ToolResult.error(refused)),
+                        parentContext);
+                return refused;
+            }
+
             ToolContext subContext = new ToolContext(
                     parentContext.getSessionId() + "-sub",
                     agent,
@@ -501,11 +556,17 @@ public class ServerSubagentRunner implements SubagentRunner {
             // scopes edit-lock ownership so they arbitrate against each other.
             subContext.setCoordinationAgent(subagentId);
             subContext.bindCoordinator(parentContext.getCoordinator());
+            ReportWatch watch = session.reportWatch;
+            subContext.bindProgressReport(ProgressTool.reportSessionFor(parentContext),
+                    watch == null || watch.runId == null ? subagentId : watch.runId);
             subContext.linkAbortCheck(
                     () -> session.cancelled.get() || parentContext.isAborted());
             subContext.setOutputConsumer(parentContext.getOutputConsumer());
 
             ToolResult result = tool.execute(arguments, subContext);
+            if (watch != null && !result.isError() && SubagentReportGate.isReportPost(toolName, arguments)) {
+                watch.posted.set(true);
+            }
             String outcome = TerminalRenderer.summarizeToolResult(result, 72);
             emitActivity(subagentId,
                     callSummary + (result.isError() ? " ✗ " : " ✓ ") + outcome,

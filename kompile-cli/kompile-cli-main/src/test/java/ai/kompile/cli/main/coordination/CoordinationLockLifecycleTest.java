@@ -108,6 +108,23 @@ class CoordinationLockLifecycleTest {
     }
 
     @Test
+    void aStalledSessionWhosePidIsAliveKeepsItsPresenceAndLocks() throws Exception {
+        var observer = manager("observer");
+        var stalled = manager("stalled");
+        stalled.registerAgent("work", null, "worker", 0, ProcessHandle.current().pid());
+        String id = acquire(stalled, "stalled.txt", null);
+        AgentEntry entry = mapper.readValue(agentFile("stalled").toFile(), AgentEntry.class);
+        // Ten missed heartbeats: past the presence TTL, inside the stall allowance.
+        entry.setLastHeartbeat(Instant.now().minusSeconds(300));
+        mapper.writeValue(agentFile("stalled").toFile(), entry);
+
+        assertTrue(observer.queryAgents().stream().anyMatch(a -> a.getSessionId().equals("stalled")),
+                "a missed heartbeat is not an exit while the PID is alive");
+        assertTrue(Files.exists(agentFile("stalled")));
+        assertTrue(Files.exists(lockFile(id)));
+    }
+
+    @Test
     void queryingAgentsReleasesLocksOfProvablyDeadPid() {
         var observer = manager("observer");
         var dead = manager("dead");

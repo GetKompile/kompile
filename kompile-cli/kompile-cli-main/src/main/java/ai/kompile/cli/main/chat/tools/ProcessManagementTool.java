@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.SharedProcessMirror;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
 import ai.kompile.cli.main.chat.enforcer.ShellMandatePolicy;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
@@ -67,15 +68,23 @@ public class ProcessManagementTool implements CliTool {
 
     private final BackgroundProcessManager processManager;
     private final CoordinationStateManager coordinator;
+    private final ProcessNotificationHub notifyHub;
 
     public ProcessManagementTool(BackgroundProcessManager processManager) {
-        this(processManager, null);
+        this(processManager, null, null);
     }
 
     public ProcessManagementTool(BackgroundProcessManager processManager,
                                  CoordinationStateManager coordinator) {
+        this(processManager, coordinator, null);
+    }
+
+    public ProcessManagementTool(BackgroundProcessManager processManager,
+                                 CoordinationStateManager coordinator,
+                                 ProcessNotificationHub notifyHub) {
         this.processManager = processManager;
         this.coordinator = coordinator;
+        this.notifyHub = notifyHub;
         if (processManager != null && coordinator != null) {
             processManager.addExitListener(this::syncProcessState);
         }
@@ -94,9 +103,13 @@ public class ProcessManagementTool implements CliTool {
                 "(rm, mv, mkdir, chmod) is risk-classified and subject to permissions and judge policy. " +
                 "Actions: list (search/filter/sort/page local and shared processes via query/status/scope/kind, " +
                 "sort_by/sort_dir and offset/limit; compact 20-row pages, max 100; include_details adds log previews), launch (start a background command), " +
-                "kill (stop a local process by ID), output (diagnostic snapshot), stream (register a completion monitor; never waits or emits live logs), " +
-                "status (detailed info plus recent output), monitor (wake this agent when one local process exits), " +
-                "unmonitor (cancel a monitor), monitors (list active monitors), resource_status (system-pressure " +
+                "kill (stop a local process by ID), output (diagnostic snapshot; page, search or grep the full log with process_log), stream (register a completion monitor; never waits or emits live logs), " +
+                "status (detailed info plus recent output), monitor (wake this agent when a process exits — local or any " +
+                "other session's in the kompile pool: a local id, mirror id shared-<owner>-<id>, ownerSession/processId or " +
+                "OS PID all resolve; wait with monitors, never by polling a running process), " +
+                "unmonitor (cancel a monitor), monitors (list active monitors with scope), notify / unnotify / notifications " +
+                "(subscribe this agent to a terminal-state notification for a process it looked up, cancel it, or list " +
+                "subscriptions — see process_notify), resource_status (system-pressure " +
                 "auto-kill telemetry, momentum and last kill; configure via /resources monitor), cleanup (remove old local entries).";
     }
 
@@ -109,14 +122,17 @@ public class ProcessManagementTool implements CliTool {
 
         ObjectNode action = props.putObject("action");
         action.put("type", "string");
-        action.put("description", "Action to perform: list, launch, kill, output, stream, status, monitor, unmonitor, monitors, resource_status, cleanup");
+        action.put("description", "Action to perform: list, launch, kill, output, stream, status, monitor, unmonitor, monitors, notify, unnotify, notifications, resource_status, cleanup");
         action.putArray("enum").add("list").add("launch").add("kill")
                 .add("output").add("stream").add("status").add("monitor")
-                .add("unmonitor").add("monitors").add("resource_status").add("cleanup");
+                .add("unmonitor").add("monitors").add("notify").add("unnotify")
+                .add("notifications").add("resource_status").add("cleanup");
 
         ObjectNode processId = props.putObject("process_id");
         processId.put("type", "string");
-        processId.put("description", "Local process ID (e.g. proc-001) for kill, output, status, monitor, and unmonitor actions");
+        processId.put("description", "Process identifier for kill, output, status, monitor, and unmonitor actions: " +
+                "a local id (proc-001), a shared pool process (mirror id shared-<owner>-<id>, ownerSession/processId, " +
+                "or its OS PID). kill only stops local processes");
 
         ObjectNode command = props.putObject("command");
         command.put("type", "string");
@@ -130,6 +146,14 @@ public class ProcessManagementTool implements CliTool {
         monitor.put("type", "boolean");
         monitor.put("default", true);
         monitor.put("description", "Compatibility flag for launch. The harness always installs a one-shot completion monitor; false is ignored.");
+
+        ObjectNode keepAlive = props.putObject("keep_alive");
+        keepAlive.put("type", "boolean");
+        keepAlive.put("default", false);
+        keepAlive.put("description", "For launch: exempt a long-lived quiet command (dev server, watcher) from the "
+                + "watchdog's idle reaping, which otherwise kills a command with no output and no CPU for "
+                + "idleTimeoutMinutes (60 by default). "
+                + "Memory-pressure kills still apply.");
 
         ObjectNode monitorMessage = props.putObject("monitor_message");
         monitorMessage.put("type", "string");
@@ -177,18 +201,24 @@ public class ProcessManagementTool implements CliTool {
             case "status":
                 return executeStatus(params);
             case "monitor":
-                return executeMonitor(params);
+                return executeMonitor(params, context);
             case "unmonitor":
                 return executeUnmonitor(params);
             case "monitors":
                 return executeMonitors();
+            case "notify":
+                return executeNotify(params, context);
+            case "unnotify":
+                return executeUnnotify(params, context);
+            case "notifications":
+                return executeNotifications(context);
             case "resource_status":
                 return ToolResult.success(JsonUtils.standardMapper().valueToTree(processManager.resourceMonitorStatus()).toPrettyString());
             case "cleanup":
                 return executeCleanup();
             default:
                 return ToolResult.error("Unknown action: " + action +
-                        ". Valid actions: list, launch, kill, output, stream, status, monitor, unmonitor, monitors, resource_status, cleanup");
+                        ". Valid actions: list, launch, kill, output, stream, status, monitor, unmonitor, monitors, notify, unnotify, notifications, resource_status, cleanup");
         }
     }
 
@@ -280,7 +310,9 @@ public class ProcessManagementTool implements CliTool {
             return ToolResult.error("command is required for launch action");
         }
 
-        EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateCommand(id(), command);
+        // The mandate runs before anything needs a context: a call without one is still checked.
+        EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateCommand(
+                id(), command, context == null ? null : context.getWorkingDirectory());
         if (mandate != null) {
             return ToolResult.error(mandate.getCorrectionPrompt());
         }
@@ -312,6 +344,7 @@ public class ProcessManagementTool implements CliTool {
                             // kompile.task/quorum delegation marks the child context; any process
                             // tool launch inside it is subagent work regardless of execution mode.
                             context.isSupervisedChild() ? "subagent" : null);
+            if (params.path("keep_alive").asBoolean(false)) processManager.setKeepAlive(entry.getId(), true);
             publishProcess(entry, context, resource.resourceClass(), monitorMessage);
 
             String output = String.format("Launched background process:\n" +
@@ -424,14 +457,14 @@ public class ProcessManagementTool implements CliTool {
             if (!local.isRunning()) return executeOutput(params);
             // Streaming was a blocking polling loop and leaked logs into Main.
             // Waiting is always owned by a one-shot monitor, not an agent turn.
-            return executeMonitor(params);
+            return executeMonitor(params, context);
         }
         ProcessCoordEntry shared = findSharedProcess(processId);
         if (shared == null) return ToolResult.error("Process not found: " + processId);
         if (!isSharedProcessRunning(shared)) return executeOutput(params);
-        return ToolResult.error("Process " + processId + " belongs to another session. "
-                + "Inspect its live activity view; its owning session must monitor completion. "
-                + "Do not poll or stream its transcript.");
+        // A shared pool process is waited on exactly like a local one: a one-shot
+        // completion monitor wakes this agent at exit instead of a polling loop.
+        return executeMonitor(params, context);
     }
 
     private ToolResult executeStatus(JsonNode params) {
@@ -502,34 +535,77 @@ public class ProcessManagementTool implements CliTool {
                         "scope", "shared"));
     }
 
-    private ToolResult executeMonitor(JsonNode params) {
+    private ToolResult executeMonitor(JsonNode params, ToolContext context) {
         String processId = params.path("process_id").asText("");
         if (processId.isBlank()) {
             return ToolResult.error("process_id is required for monitor action");
         }
         BackgroundProcessManager.ProcessEntry entry = processManager.get(processId);
         if (entry == null) {
-            return ToolResult.error("Only local tracked processes can be monitored: " + processId);
+            entry = sharedMirrorEntry(findSharedProcess(processId));
+        }
+        if (entry == null) {
+            return ToolResult.error("No local or shared pool process matches: " + processId
+                    + ". Run list to find monitorable ids.");
         }
         if (!entry.isRunning()) {
             return ToolResult.error("Process " + processId + " is already " + entry.getState()
                     + "; no monitor was created");
         }
-        BackgroundProcessManager.ProcessMonitor existing = processManager.getMonitor(processId);
+        BackgroundProcessManager.ProcessMonitor existing = processManager.getMonitor(entry.getId());
         String message = params.path("monitor_message").asText(existing == null ? "" : existing.message());
         BackgroundProcessManager.ProcessMonitor monitor =
                 existing != null && existing.message().equals(message) ? existing
-                        : processManager.monitor(processId, message);
+                        : processManager.monitor(entry.getId(), message);
         if (monitor == null) {
             return ToolResult.error("Process " + processId
                     + " cannot be monitored or exited during registration");
         }
-        if (coordinator != null) coordinator.updateProcessMonitor(processId, true, monitor.message());
-        String detail = "Monitoring " + processId + ". This agent will be woken when it exits."
+        // The monitored flag belongs to this session's own publications; a shared
+        // mirror records someone else's process and its owner keeps that flag.
+        if (coordinator != null
+                && entry.getKind() != BackgroundProcessManager.ProcessKind.SHARED) {
+            coordinator.updateProcessMonitor(processId, true, monitor.message());
+        }
+        boolean shared = entry.getKind() == BackgroundProcessManager.ProcessKind.SHARED;
+        // Another session's process never reaches this host's exit dispatch. The hub follows the
+        // owner's publication and delivers through whichever wake channel this host has.
+        if (shared && notifyHub != null) {
+            notifyHub.subscribe(processId, ProcessNotifyTool.subscriber(params, context), monitor.message());
+        }
+        boolean wakes = notifyHub == null || notifyHub.reachesAgent();
+        String detail = "Monitoring " + processId
+                + (shared ? " (shared, owned by " + firstNonBlank(
+                        entry.getMetadata().get("ownerSessionId"),
+                        entry.getMetadata().get("ownerAgent"), "another session") + ")" : "")
+                + (wakes ? ". This agent will be woken when it exits."
+                : ". This host cannot wake its agent: check process action=status instead of ending the turn.")
                 + (monitor.message().isBlank() ? ""
                 : "\nWake-up instructions: " + monitor.message());
         return ToolResult.success("monitoring " + processId, detail,
-                Map.of("processId", processId, "message", monitor.message()));
+                Map.of("processId", processId, "message", monitor.message(),
+                        "scope", shared ? "shared" : "local"));
+    }
+
+    /**
+     * The local mirror row of a shared pool process, matching a coordination
+     * entry by owner session and process id. When this session's mirror pass has
+     * not projected the row yet, one is created immediately so the monitor has a
+     * row to attach to; the next pass refreshes it under the same key.
+     */
+    private BackgroundProcessManager.ProcessEntry sharedMirrorEntry(ProcessCoordEntry shared) {
+        if (shared == null) return null;
+        String ownerSession = firstNonBlank(shared.getSessionId());
+        String sharedId = firstNonBlank(shared.getProcessId());
+        for (BackgroundProcessManager.ProcessEntry candidate : processManager.listAll()) {
+            if (candidate.getKind() != BackgroundProcessManager.ProcessKind.SHARED) continue;
+            Map<String, String> metadata = candidate.getMetadata();
+            if (ownerSession.equals(metadata.get("ownerSessionId"))
+                    && sharedId.equals(metadata.get("sharedProcessId"))) {
+                return candidate;
+            }
+        }
+        return SharedProcessMirror.projectShared(processManager, shared);
     }
 
     private ToolResult executeUnmonitor(JsonNode params) {
@@ -537,10 +613,19 @@ public class ProcessManagementTool implements CliTool {
         if (processId.isBlank()) {
             return ToolResult.error("process_id is required for unmonitor action");
         }
-        if (!processManager.removeMonitor(processId)) {
+        BackgroundProcessManager.ProcessEntry monitored = processManager.get(processId);
+        if (monitored == null) {
+            monitored = sharedMirrorEntry(findSharedProcess(processId));
+        }
+        String monitorId = monitored != null ? monitored.getId() : processId;
+        if (!processManager.removeMonitor(monitorId)) {
             return ToolResult.error("No active monitor for process: " + processId);
         }
-        if (coordinator != null) coordinator.updateProcessMonitor(processId, false, null);
+        if (coordinator != null
+                && (monitored == null
+                || monitored.getKind() != BackgroundProcessManager.ProcessKind.SHARED)) {
+            coordinator.updateProcessMonitor(processId, false, null);
+        }
         return ToolResult.success("unmonitored " + processId,
                 "Cancelled the completion monitor for " + processId + ".",
                 Map.of("processId", processId));
@@ -556,8 +641,15 @@ public class ProcessManagementTool implements CliTool {
             BackgroundProcessManager.ProcessEntry entry = processManager.get(monitor.processId());
             output.append(monitor.processId());
             if (entry != null) {
+                boolean shared = entry.getKind() == BackgroundProcessManager.ProcessKind.SHARED;
                 output.append(" · ").append(entry.getState())
-                        .append(" · ").append(entry.getDescription());
+                        .append(" · ").append(shared ? "shared" : "local");
+                if (shared) {
+                    String owner = firstNonBlank(entry.getMetadata().get("ownerAgent"),
+                            entry.getMetadata().get("ownerSessionId"));
+                    if (!owner.isBlank()) output.append(" (owner ").append(owner).append(")");
+                }
+                output.append(" · ").append(entry.getDescription());
             }
             if (!monitor.message().isBlank()) {
                 output.append("\n  -> ").append(monitor.message());
@@ -575,6 +667,37 @@ public class ProcessManagementTool implements CliTool {
                         processManager.listAll().size() + " entries remaining (" +
                         processManager.listRunning().size() + " running).",
                 Map.of("removed", removed));
+    }
+
+    /** Delegate notification subscriptions to the shared hub behind process_notify. */
+    private ToolResult executeNotify(JsonNode params, ToolContext context) throws ToolExecutionException {
+        if (notifyHub == null) {
+            return ToolResult.error("Process notifications are not available in this session");
+        }
+        return new ProcessNotifyTool(notifyHub).execute(paramsWithAction(params, "subscribe"), context);
+    }
+
+    private ToolResult executeUnnotify(JsonNode params, ToolContext context) throws ToolExecutionException {
+        if (notifyHub == null) {
+            return ToolResult.error("Process notifications are not available in this session");
+        }
+        return new ProcessNotifyTool(notifyHub).execute(paramsWithAction(params, "unsubscribe"), context);
+    }
+
+    private ToolResult executeNotifications(ToolContext context) throws ToolExecutionException {
+        if (notifyHub == null) {
+            return ToolResult.error("Process notifications are not available in this session");
+        }
+        return new ProcessNotifyTool(notifyHub).execute(
+                JsonUtils.standardMapper().createObjectNode().put("action", "list"), context);
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode paramsWithAction(JsonNode params, String action) {
+        com.fasterxml.jackson.databind.node.ObjectNode copy =
+                JsonUtils.standardMapper().createObjectNode();
+        copy.setAll((com.fasterxml.jackson.databind.node.ObjectNode) params);
+        copy.put("action", action);
+        return copy;
     }
 
     private void publishProcess(BackgroundProcessManager.ProcessEntry entry, ToolContext context,
@@ -603,8 +726,16 @@ public class ProcessManagementTool implements CliTool {
 
     private void syncProcessState(BackgroundProcessManager.ProcessEntry entry) {
         if (coordinator == null || entry == null) return;
-        coordinator.updateProcessState(entry.getId(), entry.getState().name(),
-                entry.getEndTime(), entry.getExitCode());
+        String reason = entry.getTerminationReason();
+        if (reason == null) {
+            coordinator.updateProcessState(entry.getId(), entry.getState().name(),
+                    entry.getEndTime(), entry.getExitCode());
+        } else {
+            // Mirrors in other sessions (the chat driving this MCP server) report why it died.
+            coordinator.updateProcessState(entry.getId(), entry.getState().name(),
+                    entry.getEndTime(), entry.getExitCode(),
+                    Map.of(BackgroundProcessManager.TERMINATION_REASON, reason));
+        }
     }
 
     private List<ProcessCoordEntry> sharedProcessEntries(List<BackgroundProcessManager.ProcessEntry> localEntries) {
@@ -639,6 +770,11 @@ public class ProcessManagementTool implements CliTool {
     }
 
     private ProcessCoordEntry findSharedProcess(String processId) {
+        return findSharedProcess(coordinator, processId);
+    }
+
+    /** Shared entry for {@code processId} (id, session/id, or OS PID), preferring a running one. */
+    static ProcessCoordEntry findSharedProcess(CoordinationStateManager coordinator, String processId) {
         String wanted = processId == null ? "" : processId.trim();
         if (wanted.isEmpty() || coordinator == null) return null;
         ProcessCoordEntry fallback = null;
@@ -661,7 +797,8 @@ public class ProcessManagementTool implements CliTool {
         String processId = firstNonBlank(entry.getProcessId());
         String sessionId = firstNonBlank(entry.getSessionId());
         return wanted.equals(processId)
-                || (!sessionId.isBlank() && wanted.equals(sessionId + "/" + processId));
+                || (!sessionId.isBlank() && wanted.equals(sessionId + "/" + processId))
+                || (entry.getPid() > 0 && wanted.equals(String.valueOf(entry.getPid())));
     }
 
     private boolean isSharedProcessRunning(ProcessCoordEntry entry) {
@@ -692,14 +829,14 @@ public class ProcessManagementTool implements CliTool {
         return Math.min(tailLines, 2_000);
     }
 
-    private static String localOutputHeader(BackgroundProcessManager.ProcessEntry entry, String label) {
+    static String localOutputHeader(BackgroundProcessManager.ProcessEntry entry, String label) {
         String pidText = entry.getPid() > 0 ? "PID " + entry.getPid() : "no pid";
         return String.format("[%s] %s | %s | %s | %s | %s\n---\n",
                 entry.getId(), entry.getKind().label(), pidText, entry.getState(),
                 formatDuration(entry.getDuration()), label);
     }
 
-    private static String sharedOutputHeader(ProcessCoordEntry entry, String label) {
+    static String sharedOutputHeader(ProcessCoordEntry entry, String label) {
         String pidText = entry.getPid() > 0 ? "PID " + entry.getPid() : "no pid";
         String owner = firstNonBlank(entry.getAgentName(), entry.getSessionId(), "shared");
         return String.format("[%s] shared:%s | %s | %s | %s | %s\n---\n",

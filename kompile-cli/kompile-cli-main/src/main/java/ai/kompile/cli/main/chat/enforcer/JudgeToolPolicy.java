@@ -36,7 +36,7 @@ import java.util.stream.Collectors;
  */
 public final class JudgeToolPolicy {
 
-    private static final Set<String> ROUTINE_SESSION_TOOLS = Set.of("todoread", "todowrite", "todo_apply_batch");
+    private static final Set<String> ROUTINE_SESSION_TOOLS = Set.of("todoread", "todowrite", "todo_apply_batch", "progress");
     private static final Set<String> EXPLICIT_TOOL_RULE_PREFIXES = Set.of(
             "BAN_TOOL:", "STOP_TOOL:", "BAN_CMD:", "BAN_CMD_REGEX:", "STOP_CMD:");
     /**

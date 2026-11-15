@@ -85,6 +85,12 @@ final class OpenCodeServeClient implements AutoCloseable {
         default void onThinking(String reasoningDelta) { }
 
         /**
+         * Turn-level diagnostics that are not model text: the live event stream
+         * dying mid-turn, or output going quiet while the connection stays up.
+         */
+        default void onNotice(String message) { }
+
+        /**
          * OpenCode parked this turn waiting for a permission request it can
          * only get from an interactive client. Kompile's client auto-rejects
          * the request (provider-owned tools run with grants instead), so this
@@ -107,6 +113,23 @@ final class OpenCodeServeClient implements AutoCloseable {
 
         TurnNotStartedException(String message, Throwable cause) {
             super(message, cause);
+        }
+    }
+
+    /**
+     * The turn finished (finish=stop) but its final message carried no assistant
+     * text and no provider failure — reasoning and step bookkeeping parts only.
+     * Nothing was answered; when no tool ran either, the caller may replay the
+     * turn against the fresh transport installed by {@code resetOpenCodeClient()}
+     * (the native session that produced the blank turn is discarded with it).
+     */
+    static final class BlankTurnException extends IllegalStateException {
+        /** True when the turn's REST snapshot shows tool parts: a replay would run them again. */
+        final boolean toolPartsPresent;
+
+        BlankTurnException(String message, boolean toolPartsPresent) {
+            super(message);
+            this.toolPartsPresent = toolPartsPresent;
         }
     }
 
@@ -175,11 +198,19 @@ final class OpenCodeServeClient implements AutoCloseable {
 
     OpenCodeServeClient(ObjectMapper objectMapper, Path workingDirectory,
                         HttpClient httpClient, String baseUrl, String sessionId) {
+        this(objectMapper, workingDirectory, httpClient, baseUrl, sessionId,
+                ProviderConnectivityPolicy.forProvider("opencode"));
+    }
+
+    /** Test seam: the same transport with an explicit connectivity policy. */
+    OpenCodeServeClient(ObjectMapper objectMapper, Path workingDirectory,
+                        HttpClient httpClient, String baseUrl, String sessionId,
+                        ProviderConnectivityPolicy connectivityPolicy) {
         this.objectMapper = objectMapper;
         this.chatConfig = null;
         this.workingDirectory = workingDirectory.toAbsolutePath().normalize();
         this.compactionReload = new NativeCompactionReload(this.workingDirectory, objectMapper);
-        this.connectivityPolicy = ProviderConnectivityPolicy.forProvider("opencode");
+        this.connectivityPolicy = connectivityPolicy;
         this.httpClient = httpClient;
         this.baseUrl = baseUrl;
         this.sessionId = sessionId;
@@ -322,6 +353,7 @@ final class OpenCodeServeClient implements AutoCloseable {
                     throw new IllegalStateException("OpenCode provider connection was idle for "
                             + connectivityPolicy.subprocessIdleTimeout().toMinutes() + " minutes");
                 }
+                listener.checkOutputStall(now, connectivityPolicy.subprocessIdleTimeout());
                 if (now >= turnDeadline) {
                     abortTurn(activeTurnRequest);
                     throw new IllegalStateException("OpenCode turn timed out");
@@ -357,8 +389,9 @@ final class OpenCodeServeClient implements AutoCloseable {
                 if (!reconciled.isBlank()) {
                     return reconciled;
                 }
-                throw new IllegalStateException(
-                        "OpenCode returned no assistant text" + blankTurnDiagnostics(responseRoot, info));
+                throw new BlankTurnException(
+                        "OpenCode returned no assistant text" + blankTurnDiagnostics(responseRoot, info),
+                        partsIncludeTool(responseRoot));
             }
             return text;
         } catch (CompletionException e) {
@@ -444,6 +477,17 @@ final class OpenCodeServeClient implements AutoCloseable {
         private final Consumer<String> output;
         private final ActivityListener activity;
         private final AtomicLong lastActivity = new AtomicLong(System.nanoTime());
+        /**
+         * Nanotime of the last event that represents visible turn progress —
+         * text/reasoning deltas, part updates, tool activity, permission asks
+         * or grown token counters. Raw frames (session.status, heartbeats,
+         * zero-delta updates, other sessions' events) keep the socket alive
+         * without saying anything, so the output-stall watchdog keys on this
+         * clock, not on {@link #lastActivity}.
+         */
+        private final AtomicLong lastOutputNanos = new AtomicLong(System.nanoTime());
+        /** Set once per output-stall episode so its notice fires only once. */
+        private final AtomicBoolean outputStallActive = new AtomicBoolean(false);
         private final Set<String> startedCalls = new HashSet<>();
         private final Set<String> completedCalls = new HashSet<>();
         private final Set<String> startedSteps = new HashSet<>();
@@ -522,7 +566,18 @@ final class OpenCodeServeClient implements AutoCloseable {
             } catch (IOException | InterruptedException ignored) {
                 // The turn future and turn deadline remain authoritative.
             } finally {
+                boolean midTurn = !stopped;
                 degraded.set(true);
+                if (midTurn && activity != null) {
+                    // The lane that carried live streaming just died: without
+                    // this notice the user only sees output stop with no error
+                    // until the turn deadline. The turn's REST result still
+                    // arrives and is printed when the POST completes.
+                    activity.onNotice("[OpenCode] live output stream is gone: the turn keeps "
+                            + "running and its final answer is still read from the turn "
+                            + "result when it completes; stall detection degrades to the "
+                            + "turn deadline.");
+                }
             }
         }
 
@@ -545,6 +600,7 @@ final class OpenCodeServeClient implements AutoCloseable {
                 case "message.part.delta" -> {
                     String delta = properties.path("delta").asText("");
                     if (delta.isEmpty()) return;
+                    lastOutputNanos.set(System.nanoTime());
                     // Reasoning deltas use the same field="text" wire shape as
                     // answer text; only the part's type distinguishes them.
                     if ("reasoning".equals(partTypes.get(properties.path("partID").asText("")))) {
@@ -556,7 +612,10 @@ final class OpenCodeServeClient implements AutoCloseable {
                         output.accept(delta);
                     }
                 }
-                case "message.part.updated" -> handlePartUpdated(properties.path("part"));
+                case "message.part.updated" -> {
+                    lastOutputNanos.set(System.nanoTime());
+                    handlePartUpdated(properties.path("part"));
+                }
                 case "message.updated" -> handleTokens(properties.path("info"));
                 // OpenCode compacts on overflow mid-turn too; the next prompt re-delivers.
                 case "session.compacted" -> compactionReload.compacted();
@@ -622,6 +681,7 @@ final class OpenCodeServeClient implements AutoCloseable {
          * request instead of burning the turn.
          */
         private void handlePermissionAsk(JsonNode properties) {
+            lastOutputNanos.set(System.nanoTime());
             String requestId = properties.path("id").asText("");
             String permission = properties.path("permission").asText("");
             List<String> patterns = new ArrayList<>();
@@ -663,6 +723,31 @@ final class OpenCodeServeClient implements AutoCloseable {
             return permissionStall;
         }
 
+        /**
+         * Called every watch-loop tick: when the event bus still flows but no
+         * visible output (text or reasoning deltas, part updates, tool or token
+         * progress) crossed for the idle timeout, tell the caller once. Silence
+         * with a running tool is expected (long tool calls) and never warns;
+         * the warning re-arms as soon as output resumes.
+         */
+        synchronized void checkOutputStall(long now, Duration idleTimeout) {
+            boolean toolRunning = startedCalls.size() > completedCalls.size();
+            boolean stalled = !degraded.get() && !toolRunning
+                    && now - lastOutputNanos.get() >= idleTimeout.toNanos();
+            if (stalled && outputStallActive.compareAndSet(false, true)
+                    && activity != null) {
+                String quiet = idleTimeout.toMinutes() >= 1
+                        ? idleTimeout.toMinutes() + "-minute"
+                        : idleTimeout.toSeconds() + "-second";
+                activity.onNotice("[OpenCode] no visible output for a " + quiet
+                        + " stretch while the connection is alive; the turn is still "
+                        + "running (silent model response or provider pause) and ends "
+                        + "at the turn deadline if this persists.");
+            } else if (!stalled) {
+                outputStallActive.set(false);
+            }
+        }
+
         private synchronized void handleTokens(JsonNode info) {
             if (stopped || activity == null || !"assistant".equals(info.path("role").asText(""))) return;
             String infoSession = info.path("sessionID").asText(sessionId);
@@ -693,7 +778,12 @@ final class OpenCodeServeClient implements AutoCloseable {
                 previous[i] = Math.max(previous[i], current[i]);
                 changed |= delta[i] > 0;
             }
-            if (changed) activity.onTokenUsage(delta[0], delta[1], delta[2], delta[3]);
+            if (changed) {
+                // Grown token counters are generation progress even when no
+                // delta frames stream (reasoning bursts often arrive this way).
+                lastOutputNanos.set(System.nanoTime());
+                activity.onTokenUsage(delta[0], delta[1], delta[2], delta[3]);
+            }
             if (messageId.isBlank() || messageId.equals(latestUsageMessage)) {
                 long input = previous[0];
                 for (int index : new int[]{2, 3}) {
@@ -917,6 +1007,20 @@ final class OpenCodeServeClient implements AutoCloseable {
     }
 
     /**
+     * Whether the turn's final REST snapshot shows tool parts. A textless turn
+     * that ran tools must not be replayed even when the SSE lane missed the
+     * activity, because a replay would run those tools again.
+     */
+    static boolean partsIncludeTool(JsonNode root) {
+        JsonNode parts = root.path("parts");
+        if (!parts.isArray()) return false;
+        for (JsonNode part : parts) {
+            if (part.path("type").asText("").startsWith("tool")) return true;
+        }
+        return false;
+    }
+
+    /**
      * Recover the answer a textless final message hid. A turn splits its text
      * across assistant messages — one per model step — and the final message
      * may only close out the tools. List the session's messages and join the
@@ -1013,6 +1117,7 @@ final class OpenCodeServeClient implements AutoCloseable {
         ClaudeCliClient.withParentSession(builder, processPanel);
         injectKompileTools(builder);
         applyPermissionGrants(builder.environment());
+        denyNativeQuestionTool(builder.environment());
         applyProviderApiKey(builder.environment());
         int depth = subagentDepth;
         if (depth > 0) {
@@ -1101,6 +1206,43 @@ final class OpenCodeServeClient implements AutoCloseable {
                 McpDiagnostics.log("[MCP] Warning: could not delete the OpenCode compaction reload: "
                         + e.getMessage());
             }
+        }
+    }
+
+    /**
+     * Deny OpenCode's native {@code question} tool on this server: it parks the
+     * turn until an interactive client answers, and this transport has none —
+     * the turn then hangs with nothing displayed. Kompile's own {@code question}
+     * MCP tool (routed to the chat through the wake bridge) presents the same
+     * question in the chat UI, so the denial tells the model where to ask.
+     */
+    private void denyNativeQuestionTool(Map<String, String> environment) {
+        try {
+            McpToolInjection.denyOpenCodeTools(environment, Set.of("question"));
+        } catch (IOException e) {
+            McpDiagnostics.log("[MCP] Warning: Could not deny the OpenCode question tool: "
+                    + e.getMessage());
+        }
+        try {
+            // Belt and braces: the documented per-tool disable, which works even
+            // where opencode does not consult a permission rule for the tool.
+            // An existing tools object from earlier wiring is extended, not replaced.
+            ObjectNode content = objectMapper.createObjectNode();
+            String current = environment.get(OPENCODE_CONFIG_CONTENT_ENV);
+            if (current != null && !current.isBlank()) {
+                JsonNode parsed = objectMapper.readTree(current);
+                if (parsed != null && parsed.isObject()) {
+                    content = (ObjectNode) parsed;
+                }
+            }
+            JsonNode tools = content.get("tools");
+            ObjectNode toolsNode = tools != null && tools.isObject()
+                    ? (ObjectNode) tools : content.putObject("tools");
+            toolsNode.put("question", false);
+            environment.put(OPENCODE_CONFIG_CONTENT_ENV, objectMapper.writeValueAsString(content));
+        } catch (IOException e) {
+            McpDiagnostics.log("[MCP] Warning: Could not disable the OpenCode question tool: "
+                    + e.getMessage());
         }
     }
 

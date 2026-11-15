@@ -84,7 +84,8 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/restart", "Alias for /reset");
         COMMANDS.put("/compact", "Summarize context; /compact reviewed prepares explicit scope retirement");
         COMMANDS.put("/auto-compact", "Configure automatic model-aware compaction");
-        COMMANDS.put("/memory", "Show memory entries");
+        COMMANDS.put("/memory", "Show, search or compact memory");
+        COMMANDS.put("/gc", "Garbage-collect stores: report/run/chats/purge/memory/pin/unpin/restore");
         COMMANDS.put("/recall", "Recall from memory");
         COMMANDS.put("/transcript", "Show transcript");
         COMMANDS.put("/copy", "Copy the latest assistant response");
@@ -92,7 +93,7 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/sessions", "List sessions");
         COMMANDS.put("/title", "Show or change the session title");
         COMMANDS.put("/timeline", "Session activity timeline; next/inspect:EVENT_ID/follow/stop (alias: /dashboard-timeline)");
-        COMMANDS.put("/dashboard", "Session summary and report discovery; refresh/show/hide/status controls");
+        COMMANDS.put("/dashboard", "Session summary and report discovery; /dashboard <topic> for tools/judge/tests/disk/messages/crawl/graph/tokens/tasks/processes; refresh/show/hide/status controls");
         for (String topic : DashboardCommands.TOPICS) {
             COMMANDS.put("/dashboard-" + topic, topic.equals("timeline")
                     ? "Session activity timeline; next/inspect:EVENT_ID/follow/stop"
@@ -101,6 +102,8 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/hooks", "Manage tool hooks: list, add, edit, enable, disable, delete");
         COMMANDS.put("/reminder", "List or add session reminders");
         COMMANDS.put("/reminder-global", "List or add project-global reminders");
+        COMMANDS.put("/policy-enforce", "Audit session policy items every N turns or interval");
+        COMMANDS.put("/policy-enforce-global", "Project policy items, audit trigger and auditor");
         COMMANDS.put("/continue", "Auto-reply to agent questions (keywords configurable)");
         COMMANDS.put("/continue-trigger", "Manage /continue trigger keywords (same config)");
 
@@ -111,6 +114,8 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/todos-ongoing", "Show pending + in-progress tasks");
         COMMANDS.put("/todos-completed", "Show completed tasks");
         COMMANDS.put("/todos-canceled", "Show cancelled tasks");
+        COMMANDS.put("/progress-reports", "Show the last n agent progress reports (default 1)");
+        COMMANDS.put("/progress-reports-subagents", "Show the last n subagent progress reports (default 1)");
         COMMANDS.put("/test-milestones", "Recent session test milestones (auto capture + agent records)");
 
         // Config & permissions
@@ -151,6 +156,8 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/loop", "Schedule recurring tasks for this session");
         COMMANDS.put("/loop-global", "Schedule recurring tasks for this project");
         COMMANDS.put("/loop-bounded", "Recurring prompt that stops after a count or duration bound");
+        COMMANDS.put("/loop-broadcast", "Recurring message sent to every other active agent");
+        COMMANDS.put("/message-broadcast", "Queue a message for every other active agent");
         COMMANDS.put("/stats", "Session stats; /stats tools [tool:NAME session:ID call:ID offset:N] for token drill-down");
 
         // Roles & skills
@@ -269,14 +276,25 @@ public class ChatCompleter implements Completer {
                 new String[]{"on", "Enable plan mode"},
                 new String[]{"off", "Disable plan mode"}
         ));
-        SUB_ARGS.put("/dashboard", List.of(
+        SUB_ARGS.put("/dashboard", java.util.Arrays.asList(
                 new String[]{"refresh", "Fetch the configured dashboard now"},
                 new String[]{"show", "Show the retained project dashboard"},
                 new String[]{"hide", "Hide the project dashboard"},
-                new String[]{"status", "Show dashboard configuration and snapshot status"}
-        ));
+                new String[]{"status", "Show dashboard configuration and snapshot status"},
+                new String[]{"summary", "Session overview + report discovery"},
+                new String[]{"tools", "Tool-call usage and timing report"},
+                new String[]{"judge", "Judge verdicts report"},
+                new String[]{"tests", "Test milestones report"},
+                new String[]{"disk", "Disk space under ~/.kompile, cache first"},
+                new String[]{"messages", "Edit-coordinator mailbox: pending + ack latency"},
+                new String[]{"crawl", "Crawl jobs report"},
+                new String[]{"graph", "Knowledge graph report"},
+                new String[]{"tokens", "Project token usage report"},
+                new String[]{"tasks", "Session todo list report"},
+                new String[]{"processes", "Process panel with timing aggregates"},
+                new String[]{"timeline", "Session activity timeline"}));
         for (String topic : DashboardCommands.TOPICS) {
-            if (List.of("summary", "tools", "tokens", "judge", "timeline", "tasks").contains(topic)) {
+            if (List.of("summary", "tools", "tokens", "judge", "timeline", "tasks", "messages").contains(topic)) {
                 SUB_ARGS.put("/dashboard-" + topic, topic.equals("tasks")
                         ? java.util.Collections.singletonList(new String[]{"session:", "Exact transcript session ID"})
                         : List.of(new String[]{"session:", "Exact session ID (case preserved)"},
@@ -325,8 +343,25 @@ public class ChatCompleter implements Completer {
                 new String[]{"run", "Run a bounded loop immediately"},
                 new String[]{"remove", "Remove a bounded loop by id"}
         ));
+        SUB_ARGS.put("/loop-broadcast", loopArgs);
         SUB_ARGS.put("/compact", List.<String[]>of(
                 new String[]{"reviewed", "Prepare an exact older-scope review; apply the returned JSON explicitly"}));
+        SUB_ARGS.put("/memory", List.of(
+                new String[]{"show", "Show loaded MEMORY.md content"},
+                new String[]{"search", "Search all memory sources"},
+                new String[]{"compact", "Collapse duplicate memories (dry run; add apply, global)"},
+                new String[]{"reload", "Reload MEMORY.md from disk"},
+                new String[]{"on", "Enable memory"},
+                new String[]{"off", "Disable memory"}));
+        SUB_ARGS.put("/gc", List.of(
+                new String[]{"run", "Clean reversible targets (add --yes; targets: chats, trash, journals, logs, temp)"},
+                new String[]{"chats", "Archive and pack old sessions (--older-than N; add --yes)"},
+                new String[]{"purge", "Delete packed archives past the grace period (IRREVERSIBLE; --grace N, --yes)"},
+                new String[]{"memory", "Report or apply the memory dedupe plan (add apply)"},
+                new String[]{"pin", "Protect a session from retention: /gc pin <session-id>"},
+                new String[]{"unpin", "Allow retention again: /gc unpin <session-id>"},
+                new String[]{"restore", "Restore an archived session: /gc restore <session-id>"},
+                new String[]{"help", "Show /gc usage"}));
         SUB_ARGS.put("/auto-compact", List.of(
                 new String[]{"status", "Show active model limits and trigger"},
                 new String[]{"on", "Enable automatic compaction"},
@@ -367,6 +402,20 @@ public class ChatCompleter implements Completer {
         );
         SUB_ARGS.put("/reminder", reminderArgs);
         SUB_ARGS.put("/reminder-global", reminderArgs);
+        List<String[]> policyArgs = List.of(
+                new String[]{"status", "Items, trigger, auditor and last audit"},
+                new String[]{"add", "Add a policy item"},
+                new String[]{"list", "List policy items"},
+                new String[]{"remove", "Remove policy item <n>"},
+                new String[]{"clear", "Clear policy items"},
+                new String[]{"every", "Audit every N turns or a /loop duration (30m)"},
+                new String[]{"off", "Stop automatic audits"},
+                new String[]{"reset", "Fall back to the project trigger"},
+                new String[]{"agent", "Auditor: <type>|role:<name> [model|thinking|provider|auth|purpose <v>]"},
+                new String[]{"run", "Audit now"}
+        );
+        SUB_ARGS.put("/policy-enforce", policyArgs);
+        SUB_ARGS.put("/policy-enforce-global", policyArgs);
         SUB_ARGS.put("/continue", List.of(
                 new String[]{"on", "Enable auto-reply"},
                 new String[]{"off", "Disable auto-reply"},

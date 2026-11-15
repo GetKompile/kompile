@@ -1,5 +1,6 @@
 package ai.kompile.cli.mcp.stdio;
 
+import ai.kompile.cli.main.chat.config.SubagentConfig;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -91,6 +92,7 @@ class ResolveModelToolTest {
                             new ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model("claude-sonnet-4-5", java.util.List.of()),
                             new ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model("claude-haiku-4-5", java.util.List.of())), java.util.List.of());
                 }
+                @Override SubagentConfig subagentPolicy() { return SubagentConfig.defaults(); }
             };
             ToolResult result = tool.execute(Map.of("action", "models", "provider", "anthropic",
                     "authentication_method", method, "query", "SONNET"));
@@ -132,12 +134,54 @@ class ResolveModelToolTest {
                 return ai.kompile.cli.main.chat.config.ModelDiscovery.Result.success(java.util.List.of(
                         new ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model("claude-sonnet-4-5", java.util.List.of())), java.util.List.of());
             }
+            @Override SubagentConfig subagentPolicy() { return SubagentConfig.defaults(); }
         };
         ToolResult result = tool.execute(Map.of("action", "models", "provider", "github-copilot"));
         assertFalse(result.isError(), result.getOutput());
         assertEquals("github-copilot", read(result).path("models").get(0).path("routesTo").asText());
         assertTrue(tool.compactHint().length() <= 200);
         assertTrue(tool.compactHint().contains("agent=kompile"));
+    }
+
+    @Test
+    void modelsBannedForSubagentsAreNotOffered() {
+        ResolveModelTool tool = new ResolveModelTool(mapper, workDir, () -> null) {
+            @Override ai.kompile.cli.main.chat.config.ModelDiscovery.Result discoverModels(
+                    ai.kompile.cli.main.chat.config.ChatConfig route) {
+                return ai.kompile.cli.main.chat.config.ModelDiscovery.Result.success(java.util.List.of(
+                        new ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model("claude-opus-4-5", java.util.List.of()),
+                        new ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model("claude-sonnet-4-5", java.util.List.of())), java.util.List.of());
+            }
+            @Override SubagentConfig subagentPolicy() {
+                return new SubagentConfig(-1, java.util.List.of("*opus*"));
+            }
+        };
+        ToolResult result = tool.execute(Map.of("action", "models", "provider", "github-copilot"));
+        assertFalse(result.isError(), result.getOutput());
+        JsonNode response = read(result);
+        assertEquals(1, response.path("models").size());
+        assertEquals("claude-sonnet-4-5", response.path("models").get(0).path("id").asText());
+        assertEquals(1, response.path("bannedModelsOmitted").asInt());
+        assertEquals("*opus*", response.path("bannedBy").get(0).asText());
+        assertFalse(result.getOutput().contains("claude-opus-4-5"), "a banned model must not be offered for dispatch");
+    }
+
+    @Test
+    void anUnreadableSubagentPolicyOffersNoModels() {
+        ResolveModelTool tool = new ResolveModelTool(mapper, workDir, () -> null) {
+            @Override ai.kompile.cli.main.chat.config.ModelDiscovery.Result discoverModels(
+                    ai.kompile.cli.main.chat.config.ChatConfig route) {
+                return ai.kompile.cli.main.chat.config.ModelDiscovery.Result.success(java.util.List.of(
+                        new ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model("claude-opus-4-5", java.util.List.of())), java.util.List.of());
+            }
+            @Override SubagentConfig subagentPolicy() throws java.io.IOException {
+                throw new java.io.IOException("Invalid subagent configuration");
+            }
+        };
+        ToolResult result = tool.execute(Map.of("action", "models", "provider", "github-copilot"));
+        assertTrue(result.isError());
+        assertTrue(result.getOutput().contains("Invalid subagent configuration"), result.getOutput());
+        assertFalse(result.getOutput().contains("claude-opus-4-5"));
     }
 
     private JsonNode read(ToolResult result) {

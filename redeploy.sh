@@ -177,6 +177,9 @@ if [ "${DO_CLI}" = true ]; then
         "kompile-cli/kompile-app-cli/target|*-shaded.jar|kompile-app-cli.jar|cli"
         "kompile-cli/kompile-model-cli/target|*-shaded.jar|kompile-model.jar|cli"
         "kompile-cli/kompile-component-cli/target|*-shaded.jar|kompile-component.jar|cli"
+        # Model-free remote request CLI: lane-agnostic (no nd4j), so kind=remote
+        # skips the backend probe; uber-jar and boot-smoke guards still apply.
+        "kompile-cli/kompile-cli-remote/target|*-exec.jar|kompile-remote.jar|remote"
     )
 fi
 if [ "${DO_CHAT}" = true ]; then
@@ -224,6 +227,44 @@ MAVEN_LANE_ARGS=(
     "-Dkompile.backend=${BACKEND_PROFILE}"
     "-Djavacpp.platform=${PLATFORM}"
 )
+
+# ── One redeploy per checkout at a time ──────────────────────────────────────
+
+# Two redeploys in one checkout write the same target/ directories. On
+# 2026-11-14 that failed the Anserini frontend build (ENOENT on .next files the
+# other build had removed) and stretched one jar-shading step to six minutes.
+# The coordinator's named lock serializes them on every platform: it is held
+# for this script's process, ends when the script exits, and is listed by
+# `kompile edit-coordinator locks`. A second redeploy queues behind the first
+# for up to KOMPILE_REDEPLOY_LOCK_WAIT seconds (default 3600).
+if [ "${DRY_RUN}" = false ]; then
+    KOMPILE_BIN="$(command -v kompile || true)"
+    # Ask the installed CLI what it has: an older one answers `lock-hold --help`
+    # with the parent's help and exit 0, so the exit code proves nothing.
+    COORDINATOR_HELP=""
+    if [ -n "${KOMPILE_BIN}" ]; then
+        COORDINATOR_HELP="$("${KOMPILE_BIN}" edit-coordinator --help 2>/dev/null || true)"
+    fi
+    if [[ "${COORDINATOR_HELP}" == *lock-hold* ]]; then
+        REDEPLOY_LOCK_WAIT="${KOMPILE_REDEPLOY_LOCK_WAIT:-3600}"
+        echo "── Redeploy lock (waits up to ${REDEPLOY_LOCK_WAIT}s behind a running redeploy) ──"
+        lock_status=0
+        "${KOMPILE_BIN}" edit-coordinator --work-dir "${REPO}" lock-hold --name kompile-redeploy \
+            --pid "$$" --wait "${REDEPLOY_LOCK_WAIT}" || lock_status=$?
+        if [ "${lock_status}" -eq 75 ]; then
+            echo "Another redeploy of this checkout still holds the lock after ${REDEPLOY_LOCK_WAIT}s; nothing was built." >&2
+            exit 75
+        elif [ "${lock_status}" -ne 0 ]; then
+            echo "Could not take the redeploy lock (kompile edit-coordinator lock-hold exited ${lock_status}); nothing was built." >&2
+            exit 1
+        fi
+        echo ""
+    else
+        # First install, or an installed CLI from before lock-hold existed.
+        echo "  NOTE: the installed kompile CLI has no 'edit-coordinator lock-hold'; this redeploy is not serialized."
+        echo ""
+    fi
+fi
 
 # A lane change (explicit backend ≠ installed backend) must not reuse target/
 # artifacts from the old lane — that is exactly the stale-CUDA-under-CPU trap.
@@ -290,17 +331,17 @@ pick_newest_jar() {
 # backend-identifying path (nd4j-cuda vs nativecpu nativeblas) — the stale-CUDA-
 # under-CPU trap this guard exists for.
 #
-# Delegated sibling CLIs (agent/app-cli/model/component, ~500 entries) bundle NO
-# nd4j at all — the main CLI uber jar carries the whole closure and dispatches
-# to them — so they are lane-agnostic and skip the probe. A jar that DOES carry
-# nd4j must carry the RIGHT lane.
-jar_matches_backend() {
-    local jar="$1"
-    [ -n "${ND4J_BACKEND}" ] || return 0
-    local nd4j_entries
-    nd4j_entries=$(unzip -l "${jar}" 2>/dev/null | grep -c "nd4j" || true)
-    [ "${nd4j_entries:-0}" -gt 0 ] || return 0
-    case "${ND4J_BACKEND}" in
+    # Delegated sibling CLIs (agent/app-cli/model/component, ~500 entries) and the
+    # model-free remote request CLI bundle NO nd4j at all — the main CLI uber jar
+    # carries the whole closure and dispatches to them — so they are lane-agnostic
+    # and skip the probe. A jar that DOES carry nd4j must carry the RIGHT lane.
+    jar_matches_backend() {
+        local jar="$1"
+        [ -n "${ND4J_BACKEND}" ] || return 0
+        local nd4j_entries
+        nd4j_entries=$(unzip -l "${jar}" 2>/dev/null | grep -c "nd4j" || true)
+        [ "${nd4j_entries:-0}" -gt 0 ] || return 0
+        case "${ND4J_BACKEND}" in
         nd4j-native)
             unzip -l "${jar}" 2>/dev/null | grep "org/nd4j/linalg/cpu/nativecpu/" >/dev/null ;;
         nd4j-cuda-*|nd4j-zluda*)
@@ -312,13 +353,15 @@ jar_matches_backend() {
     esac
 }
 
-# Thin-jar guard (launcher execs `java -jar`): CLI uber jar must carry a
+# Thin-jar guard (launcher execs `java -jar`): uber jar must carry a
 # Main-Class and third-party deps. Two independent signals, per the 2026-09-16
-# thin-jar bricking incident.
+# thin-jar bricking incident. picocli matches both its original coordinates
+# (info/picocli/) and the shade-relocated top-level package (picocli/) the
+# remote request CLI uses.
 jar_is_executable_uber() {
     local jar="$1" main_class third_party
     main_class=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null | grep -c '^Main-Class:' || true)
-    third_party=$(unzip -l "$jar" 2>/dev/null | grep -cE 'info/picocli/|ch/qos/logback/' || true)
+    third_party=$(unzip -l "$jar" 2>/dev/null | grep -cE '(^| )(info/)?picocli/|ch/qos/logback/' || true)
     [ "${main_class:-0}" -ge 1 ] && [ "${third_party:-0}" -ge 1 ]
 }
 
@@ -342,14 +385,13 @@ for spec in "${JAR_SPECS[@]}"; do
         exit 1
     fi
 
-    if [ "${kind}" = "cli" ]; then
+    if [ "${kind}" = "cli" ] || [ "${kind}" = "remote" ]; then
         if ! jar_is_executable_uber "${jar}"; then
             echo "  ERROR: ${jar} looks like a THIN jar (no Main-Class / third-party deps)" >&2
             echo "         refusing to deploy — the launcher needs the SHADED uber-jar" >&2
             exit 1
         fi
     fi
-
     if ! jar_matches_backend "${jar}"; then
         echo "  ERROR: ${jar} does not contain ${ND4J_BACKEND} (built on another lane?)" >&2
         echo "         rerun without --skip-build so the lane flags reach Maven" >&2
@@ -389,11 +431,12 @@ deploy_one() {
     local jar="$1" name="$2" kind="$3" tmp dest_bytes src_bytes smoke
     src_bytes="$(wc -c < "${jar}" | tr -d '[:space:]')"
 
-    # Smoke the CLI uber jar BEFORE touching the install: a jar that cannot
-    # boot must never reach ~/.kompile/lib. (Same protection the deploy-local-cli
-    # profile gives its .candidate.) Exec jars are heavy service bootstraps;
-    # unzip -t above is the integrity signal there.
-    if [ "${kind}" = "cli" ]; then
+    # Smoke CLI uber jars and the remote request CLI BEFORE touching the
+    # install: a jar that cannot boot must never reach ~/.kompile/lib. (Same
+    # protection the deploy-local-cli profile gives its .candidate.) Exec jars
+    # are heavy service bootstraps; unzip -t above is the integrity signal
+    # there.
+    if [ "${kind}" = "cli" ] || [ "${kind}" = "remote" ]; then
         smoke="$(mktemp)"
         if ! java -Djarmode=tools -jar "${jar}" --version >"${smoke}" 2>&1 \
                 && ! java -jar "${jar}" --version >"${smoke}" 2>&1; then
@@ -427,6 +470,20 @@ for entry in "${PLAN[@]}"; do
     IFS='|' read -r jar name kind <<<"${entry}"
     deploy_one "${jar}" "${name}" "${kind}"
 done
+
+# A JVM-tier install's bin/kompile is the dist launcher script, which carries the
+# CLI's JVM flags (heap policy, class-data sharing). Swapping only the jars left it
+# stale. A native install's bin/kompile is the native binary and is left alone.
+LAUNCHER_SRC="${REPO}/kompile-dist/src/main/scripts/kompile.sh"
+LAUNCHER_DEST="${INSTALL_DIR}/bin/kompile"
+if [ "${DO_CLI}" = true ] && [ -f "${LAUNCHER_SRC}" ] && [ -f "${LAUNCHER_DEST}" ] \
+        && [ "$(head -c 2 "${LAUNCHER_DEST}")" = "#!" ] \
+        && ! cmp -s "${LAUNCHER_SRC}" "${LAUNCHER_DEST}"; then
+    # Same-dir temp + rename: a running launcher keeps reading its old inode.
+    install -m 755 "${LAUNCHER_SRC}" "${INSTALL_DIR}/bin/.kompile.tmp.$$"
+    mv -f "${INSTALL_DIR}/bin/.kompile.tmp.$$" "${LAUNCHER_DEST}"
+    echo "  deployed: ${LAUNCHER_DEST} (launcher script)"
+fi
 
 # Swapped exec jars invalidate any previously extracted subprocess classpath
 # (AGENTS.md: subprocess classpaths are extracted there and silently go stale).

@@ -79,7 +79,7 @@ public class AgentRegistry {
                         "ask_graph_assert", "ask_graph_explain", "ask_graph_explain_fused",
                         "ask_graph_synthesize", "ask_graph_verify", "ask_graph_claim",
                         "transcript_search", "rag_search",
-                        "todowrite", "todoread", "todo_apply_batch", "exit_plan_mode"))
+                        "todowrite", "todoread", "todo_apply_batch", "progress", "exit_plan_mode"))
                 .canSpawnSubagents(false)
                 .build());
 
@@ -105,9 +105,9 @@ public class AgentRegistry {
                 .displayName("Planner")
                 .description("Read-only architecture and planning agent")
                 .systemPrompt(PLANNER_SYSTEM_PROMPT)
-                .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "webfetch", "websearch",
-                        "task", "todowrite", "todoread", "todo_apply_batch", "transcript_search", "rag_search",
-                        "graph_search", "code_search", "file_context", "process", "exit_plan_mode"))
+                .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "build", "webfetch", "websearch",
+                        "task", "todowrite", "todoread", "todo_apply_batch", "progress", "transcript_search", "rag_search",
+                        "graph_search", "code_search", "file_context", "process", "process_log", "exit_plan_mode"))
                 .permissionOverrides(Map.of(
                         "edit", PermissionService.PermissionLevel.DENY,
                         "write", PermissionService.PermissionLevel.DENY,
@@ -181,8 +181,8 @@ public class AgentRegistry {
                 .description("Analyzes architecture, designs solutions, and creates implementation plans")
                 .systemPrompt(ARCHITECT_PROMPT)
                 .modelHint("default")
-                .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "webfetch", "websearch",
-                        "todowrite", "todoread", "todo_apply_batch", "transcript_search", "rag_search", "graph_search",
+                .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "build", "webfetch", "websearch",
+                        "todowrite", "todoread", "todo_apply_batch", "progress", "transcript_search", "rag_search", "graph_search",
                         "code_search", "file_context"))
                 .isSubagent(true)
                 .permissionOverrides(EXPLORE_PERMISSION_OVERRIDES)
@@ -195,7 +195,7 @@ public class AgentRegistry {
                 .systemPrompt(RESEARCHER_PROMPT)
                 .modelHint("fast")
                 .enabledTools(Set.of("webfetch", "websearch", "read", "grep", "glob", "list",
-                        "rag_search", "graph_search", "todowrite", "todoread", "todo_apply_batch"))
+                        "rag_search", "graph_search", "todowrite", "todoread", "todo_apply_batch", "progress"))
                 .isSubagent(true)
                 .permissionOverrides(EXPLORE_PERMISSION_OVERRIDES)
                 .build());
@@ -319,7 +319,7 @@ public class AgentRegistry {
     private static final Set<String> READ_ONLY_EXPLORE_TOOLS = Set.of(
             "read", "grep", "glob", "list", "bash", "webfetch", "websearch",
             "transcript_search", "rag_search", "graph_search", "code_search", "file_context",
-            "todowrite", "todoread", "todo_apply_batch");
+            "todowrite", "todoread", "todo_apply_batch", "progress");
 
     private static final Map<String, PermissionService.PermissionLevel> EXPLORE_PERMISSION_OVERRIDES = Map.of(
             "edit", PermissionService.PermissionLevel.DENY,
@@ -357,6 +357,14 @@ public class AgentRegistry {
             - general: Full tool access for complex multi-step tasks
             Prefer explore-quick for simple lookups and explore-deep for thorough research.
             Each subagent runs in its own context — include all needed context in the prompt.
+
+            Progress Reports:
+            - Record every summary/report with the progress tool (summary=<full report>, agent=<name>)
+              when a delegated task or milestone finishes, before your final message, so it survives
+              compaction and lost subagent output; subagents post theirs to the same session log
+            - progress action=read n=<k> returns the newest k reports; the user runs /progress-reports [n]
+            - Task subagents must post before they finish (their exit is held until they do); read their
+              reports with progress action=read source=subagent n=<k>; the user runs /progress-reports-subagents [n]
 
             Knowledge & Memory:
             - Use transcript_search to recall context from previous conversations
@@ -407,6 +415,8 @@ public class AgentRegistry {
             - Stay focused on the delegated task
             - %s
             - Return your findings/results clearly
+            - Before your final message, post the same summary with the progress tool
+              (summary=<full report>, agent=<your name>) so it is not lost
             - Use tools efficiently to complete the work
             - Don't spawn additional subagents unless necessary
             """.formatted(CodeNavigationGuidance.RULE);

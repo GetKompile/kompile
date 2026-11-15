@@ -59,6 +59,8 @@ public final class ConversationLedger {
     private final Map<String, byte[]> unpersistedAttachments = new HashMap<>();
     private NativeSession nativeSession;
     private String sessionId;
+    /** The persist failure behind the last false return, for chaining into the surfaced error. */
+    private Exception lastPersistFailure;
 
     public ConversationLedger(ObjectMapper objectMapper) {
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper");
@@ -96,7 +98,8 @@ public final class ConversationLedger {
                 nextSequence, entry.type, entry.role, entry.content,
                 entry.toolName, entry.toolCallId, Instant.now(), entry.attachments, entry.outcome);
         if (!persist(version + 1, "event", event)) {
-            throw new IllegalStateException("Could not durably append conversation context");
+            throw new IllegalStateException("Could not durably append conversation context",
+                    lastPersistFailure);
         }
         events.add(event);
         version++;
@@ -257,7 +260,7 @@ public final class ConversationLedger {
             unpersistedAttachments.remove(digest);
         } catch (IOException e) {
             System.err.println("Warning: Could not save attachment " + path
-                    + " for later turns: " + e.getMessage());
+                    + " for later turns: " + describe(e));
             unpersistedAttachments.put(digest, data.clone());
         }
         return attachment;
@@ -289,7 +292,7 @@ public final class ConversationLedger {
             // Removed outside Kompile; the caller reports it as unavailable.
         } catch (IOException e) {
             System.err.println("Warning: Could not read saved attachment "
-                    + attachment.path() + ": " + e.getMessage());
+                    + attachment.path() + ": " + describe(e));
         }
         return null;
     }
@@ -349,11 +352,20 @@ public final class ConversationLedger {
         if (journal == null) return true;
         try {
             journal.append(version, newVersion, kind, payload);
+            lastPersistFailure = null;
             return true;
         } catch (IOException | IllegalArgumentException e) {
-            System.err.println("Warning: Could not persist conversation context: " + e.getMessage());
+            lastPersistFailure = e instanceof IOException ? e : new IOException(e.toString(), e);
+            System.err.println("Warning: Could not persist conversation context: " + describe(e));
             return false;
         }
+    }
+
+    /** Never print a bare "null": interrupted and async-closed channels have no message. */
+    private static String describe(Throwable failure) {
+        String message = failure.getMessage();
+        return failure.getClass().getSimpleName()
+                + (message == null || message.isBlank() ? "" : ": " + message);
     }
 
     public record Event(

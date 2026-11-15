@@ -2,7 +2,6 @@ package ai.kompile.cli.mcp.stdio;
 
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
-import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.tools.ToolResult;
@@ -38,6 +37,7 @@ public class StdioMultiTaskTool {
     private final ObjectMapper objectMapper;
     private final Path workDir;
     private final RoleManager roleManager;
+    private volatile DelegationMemberListener memberListener;
 
     public StdioMultiTaskTool(AgentRegistry agentRegistry,
                               DirectSubagentRunnerStdio subagentRunner,
@@ -63,6 +63,11 @@ public class StdioMultiTaskTool {
                               Object coordinationStateManager) {
         this(agentRegistry, subagentRunner, objectMapper, workDir, roleManager);
         // coordinationStateManager stored for future use
+    }
+
+    /** Announce each subtask of a backgrounded batch as it ends; {@code null} disables it. */
+    public void setMemberListener(DelegationMemberListener memberListener) {
+        this.memberListener = memberListener;
     }
 
     public String id() { return "multi_task"; }
@@ -394,18 +399,29 @@ public class StdioMultiTaskTool {
                     var stop = new java.util.concurrent.atomic.AtomicBoolean();
                     futures.add(new SubtaskFuture(instanceName, agentType, model, thinking, plan.provider(),
                         plan.participant(), totalPerSubtask, instanceIdx,
-                        completions.submit(SessionEnvironment.wrap(() -> runSubtask(fName, fPrompt, fAgent, plan.role(),
+                        completions.submit(TaskLineage.wrapNamed(instanceName, () -> runSubtask(fName, fPrompt, fAgent, plan.role(),
                                 model, thinking, plan.provider(), plan.authenticationMethod(), plan.participant(), context, stop))), stop));
                 }
             }
+        }
+
+        // A backgrounded batch announces each subtask as it ends; the parent is not waiting on it.
+        DelegationMemberListener listener = memberListener;
+        String batchId = listener == null ? null : DelegationMemberListener.backgroundBatchId();
+        if (batchId != null) {
+            for (SubtaskFuture sf : futures) notifyMember(() -> listener.memberStarted(batchId, id(), sf.name));
         }
 
         // Observe completion order, not submission order. Like task, there is no wall-clock
         // limit: the batch waits for every child unless the parent aborts or interrupts it.
         Map<Future<SubtaskResult>, SubtaskFuture> pending = new IdentityHashMap<>();
         for (SubtaskFuture sf : futures) {
-            if (sf.future.isDone()) sf.result = completedResult(sf.future);
-            else pending.put(sf.future, sf);
+            if (sf.future.isDone()) {
+                sf.result = completedResult(sf.future);
+                announceFinished(listener, batchId, sf);
+            } else {
+                pending.put(sf.future, sf);
+            }
         }
         while (!pending.isEmpty() && (context == null || !context.isAborted())) {
             Future<SubtaskResult> done = completions.poll(100, TimeUnit.MILLISECONDS);
@@ -414,14 +430,18 @@ public class StdioMultiTaskTool {
             if (sf != null) {
                 sf.result = completedResult(done);
                 System.err.println("  [multi_task] " + sf.name + ": " + sf.result.outcome);
+                announceFinished(listener, batchId, sf);
             }
         }
         for (SubtaskFuture sf : futures) {
             if (sf.result != null) continue;
-            if (sf.future.isDone()) sf.result = completedResult(sf.future);
-            else {
+            if (sf.future.isDone()) {
+                sf.result = completedResult(sf.future);
+                announceFinished(listener, batchId, sf);
+            } else {
                 sf.result = SubtaskResult.failed("Task cancelled");
                 sf.cancel();
+                if (batchId != null) notifyMember(() -> listener.memberCancelled(batchId, id(), sf.name));
             }
         }
 
@@ -531,6 +551,21 @@ public class StdioMultiTaskTool {
         } finally {
             for (SubtaskFuture sf : futures) if (!sf.future.isDone()) sf.cancel();
             executor.shutdownNow();
+        }
+    }
+
+    private void announceFinished(DelegationMemberListener listener, String batchId, SubtaskFuture sf) {
+        if (batchId == null) return;
+        SubtaskResult result = sf.result;
+        notifyMember(() -> listener.memberFinished(batchId, id(), sf.name, result.isSuccess(), result.output));
+    }
+
+    /** A failed announcement must never fail or stall the batch that is still collecting. */
+    static void notifyMember(Runnable announcement) {
+        try {
+            announcement.run();
+        } catch (RuntimeException failure) {
+            System.err.println("Delegation member notification failed: " + failure.getMessage());
         }
     }
 

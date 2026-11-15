@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -31,6 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * The child transcript shown by the process viewer must be the same typed parts
  * the main chat renders — prose, reasoning, tool cards — not a flattened log.
  */
+// Subagent runs record their lineage under the user home when the work dir has no .kompile.
+@TemporaryUserHome
 class DirectSubagentRunnerTypedTranscriptTest {
 
     @TempDir Path directory;

@@ -78,7 +78,7 @@ public final class ReminderManager {
             this.displayName = displayName;
         }
 
-        String displayName() {
+        public String displayName() {
             return displayName;
         }
     }
@@ -88,6 +88,8 @@ public final class ReminderManager {
     private final ObjectMapper objectMapper;
     private final Path sessionFile;
     private final Path projectFile;
+    /** What one entry is called in add/list messages ("reminder", "policy item"). */
+    private final String noun;
     private final List<String> inMemorySession;
     private final List<String> inMemoryProject;
     private final AtomicInteger turnCounter = new AtomicInteger();
@@ -100,17 +102,20 @@ public final class ReminderManager {
                 sessionFile(sessionId),
                 projectFile(workingDirectory),
                 null,
-                null);
+                null,
+                "reminder");
     }
 
     private ReminderManager(ObjectMapper objectMapper,
                             Path sessionFile,
                             Path projectFile,
                             List<String> inMemorySession,
-                            List<String> inMemoryProject) {
+                            List<String> inMemoryProject,
+                            String noun) {
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper");
         this.sessionFile = sessionFile;
         this.projectFile = projectFile;
+        this.noun = noun;
         this.inMemorySession = inMemorySession;
         this.inMemoryProject = inMemoryProject;
     }
@@ -119,17 +124,29 @@ public final class ReminderManager {
     public static ReminderManager inMemory(List<String> projectReminders,
                                            List<String> sessionReminders) {
         return new ReminderManager(new ObjectMapper(), null, null,
-                normalizedCopy(sessionReminders), normalizedCopy(projectReminders));
+                normalizedCopy(sessionReminders), normalizedCopy(projectReminders), "reminder");
     }
 
     public static ReminderManager forStorage(ObjectMapper objectMapper,
                                              Path sessionFile,
                                              Path projectFile) {
+        return forStorage(objectMapper, sessionFile, projectFile, "reminder");
+    }
+
+    /**
+     * Same scoped, locked, validated list storage for another kind of entry (policy
+     * items); {@code noun} names one entry in the add messages.
+     */
+    public static ReminderManager forStorage(ObjectMapper objectMapper,
+                                             Path sessionFile,
+                                             Path projectFile,
+                                             String noun) {
         return new ReminderManager(objectMapper,
                 sessionFile.toAbsolutePath().normalize(),
                 projectFile.toAbsolutePath().normalize(),
                 null,
-                null);
+                null,
+                noun);
     }
 
     /**
@@ -152,15 +169,16 @@ public final class ReminderManager {
 
     public AddResult add(Scope scope, String text) throws IOException {
         String normalized = normalize(text);
+        String label = Character.toUpperCase(noun.charAt(0)) + noun.substring(1);
         if (normalized.isEmpty()) {
-            return new AddResult(false, "Reminder text cannot be blank.");
+            return new AddResult(false, label + " text cannot be blank.");
         }
         if (normalized.length() > MAX_REMINDER_CHARS) {
             return new AddResult(false,
-                    "Reminder is too long (maximum " + MAX_REMINDER_CHARS + " characters).");
+                    label + " is too long (maximum " + MAX_REMINDER_CHARS + " characters).");
         }
         if (containsUnsafeControl(normalized)) {
-            return new AddResult(false, "Reminder contains unsupported control characters.");
+            return new AddResult(false, label + " contains unsupported control characters.");
         }
 
         if (isInMemory()) {
@@ -195,6 +213,25 @@ public final class ReminderManager {
             int count = read(path).size();
             write(path, List.of(), readInterval(path));
             return count;
+        });
+    }
+
+    /** Removes the 1-based {@code number}th entry of {@code scope}; null when there is no such entry. */
+    public String remove(Scope scope, int number) throws IOException {
+        if (isInMemory()) {
+            synchronized (this) {
+                List<String> reminders = memoryFor(scope);
+                return number >= 1 && number <= reminders.size() ? reminders.remove(number - 1) : null;
+            }
+        }
+
+        Path path = pathFor(scope);
+        return withFileLock(path, () -> {
+            List<String> reminders = new ArrayList<>(read(path));
+            if (number < 1 || number > reminders.size()) return null;
+            String removed = reminders.remove(number - 1);
+            write(path, reminders, readInterval(path));
+            return removed;
         });
     }
 
@@ -547,15 +584,15 @@ public final class ReminderManager {
     private AddResult addToList(Scope scope, List<String> reminders, String normalized) {
         if (reminders.contains(normalized)) {
             return new AddResult(false,
-                    "That " + scope.displayName() + " reminder is already configured.");
+                    "That " + scope.displayName() + " " + noun + " is already configured.");
         }
         if (reminders.size() >= MAX_REMINDERS) {
             return new AddResult(false,
                     "Cannot add more than " + MAX_REMINDERS + " "
-                            + scope.displayName() + " reminders.");
+                            + scope.displayName() + " " + noun + "s.");
         }
         reminders.add(normalized);
-        return new AddResult(true, "Added " + scope.displayName() + " reminder.");
+        return new AddResult(true, "Added " + scope.displayName() + " " + noun + ".");
     }
 
     private static String formatList(Scope scope, List<String> reminders) {
@@ -715,21 +752,31 @@ public final class ReminderManager {
     }
 
     private static Path sessionFile(String sessionId) {
+        return sessionStateFile(sessionId, ".reminders.json");
+    }
+
+    private static Path projectFile(Path workingDirectory) {
+        return projectMetadataFile(workingDirectory, PROJECT_FILE);
+    }
+
+    /** {@code ~/.kompile/conversations/<sessionId><suffix>}: per-conversation chat state, kept across resume. */
+    static Path sessionStateFile(String sessionId, String suffix) {
         String safeId = sessionId == null || sessionId.isBlank()
                 ? "unknown-session"
                 : sessionId.replaceAll("[^A-Za-z0-9._-]", "_");
         return KompileHome.homeDirectory().toPath()
                 .resolve("conversations")
-                .resolve(safeId + ".reminders.json")
+                .resolve(safeId + suffix)
                 .toAbsolutePath().normalize();
     }
 
-    private static Path projectFile(Path workingDirectory) {
+    /** {@code <projectRoot>/.kompile/<fileName>}: chat state shared by every session in the project. */
+    static Path projectMetadataFile(Path workingDirectory, String fileName) {
         Path working = (workingDirectory == null ? Path.of(".") : workingDirectory)
                 .toAbsolutePath().normalize();
         Path root = new KompileProjectStore().findProjectRoot(working).orElse(working);
         return root.resolve(KompileProjectStore.METADATA_DIR)
-                .resolve(PROJECT_FILE)
+                .resolve(fileName)
                 .toAbsolutePath().normalize();
     }
 

@@ -4,6 +4,7 @@ import ai.kompile.cli.main.chat.BoundedLoopManager;
 import ai.kompile.cli.main.chat.ChatCommandCatalog;
 import ai.kompile.cli.main.chat.ContinueManager;
 import ai.kompile.cli.main.chat.MessageQueue;
+import ai.kompile.cli.main.chat.PolicyEnforceManager;
 import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.chat.ScheduledLoopManager;
 import ai.kompile.cli.main.chat.SharedProcessMirror;
@@ -223,8 +224,13 @@ public final class WebCommandResolver {
             }
             if ("loop-bounded".equals(name)) {
                 return resolveBoundedLoopCommand(
-                        raw.substring(Math.min(end, raw.length())),
-                        command, directory);
+                        stripQuotes(raw.substring(Math.min(end, raw.length())).strip()),
+                        command, input.sessionId());
+            }
+            if ("policy-enforce".equals(name) || "policy-enforce-global".equals(name)) {
+                return resolvePolicyEnforceCommand(name.endsWith("-global"),
+                        stripQuotes(raw.substring(Math.min(end, raw.length())).strip()),
+                        command, input.sessionId(), directory);
             }
             if ("continue".equals(name)) {
                 return resolveContinueCommand(
@@ -1535,7 +1541,7 @@ public final class WebCommandResolver {
                 ? null : input.sessionId();
 
         if (loop) {
-            return resolveLoopCommand(global, rest, command, workDir);
+            return resolveLoopCommand(global, rest, command, workDir, sessionId);
         }
         ReminderManager.Scope scope = global
                 ? ReminderManager.Scope.PROJECT : ReminderManager.Scope.SESSION;
@@ -1594,12 +1600,32 @@ public final class WebCommandResolver {
         }
     }
 
+    /**
+     * Web {@code /policy-enforce[-global]}: items, trigger and auditor persist in the same files
+     * the interactive CLI reads. An audit runs inside a live chat process, so {@code run} reports
+     * that and changes nothing.
+     */
+    private static Resolution resolvePolicyEnforceCommand(
+            boolean global, String rest, String command, String sessionId, Path directory) {
+        String operation = rest.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        if (operation.equals("run") || operation.equals("now")) {
+            return new Resolution(Status.LIVE_SESSION_REQUIRED, command,
+                    command + " run audits inside a live chat process; nothing was started.", null);
+        }
+        PolicyEnforceManager policy = PolicyEnforceManager.builder(JsonUtils.standardMapper(),
+                sessionId == null || sessionId.isBlank() ? "unknown-session" : sessionId,
+                directory == null ? Path.of(".") : directory).build();
+        return new Resolution(Status.COMPLETED, command, policy.handleCommand(global
+                ? ReminderManager.Scope.PROJECT : ReminderManager.Scope.SESSION, rest), null);
+    }
+
     private static Resolution resolveLoopCommand(
-            boolean global, String rest, String command, Path workDir) {
-        // Persistence paths mirror the interactive CLI (ScheduledLoopManager.stateFileFor*).
+            boolean global, String rest, String command, Path workDir, String sessionId) {
+        // Persistence paths mirror the interactive CLI (ScheduledLoopManager.stateFileFor*):
+        // session loops belong to the web session's own conversation, the one it resumes.
         java.nio.file.Path stateFile = global
                 ? ScheduledLoopManager.stateFileForProject(workDir)
-                : ScheduledLoopManager.stateFileForSession("unknown-session");
+                : ScheduledLoopManager.stateFileForSession(sessionId == null ? "unknown-session" : sessionId);
         ScheduledLoopManager loops = new ScheduledLoopManager(prompt -> {
             throw new IllegalStateException(
                     "Loop firing requires a live chat process; this manager only persists edits");
@@ -1724,10 +1750,10 @@ public final class WebCommandResolver {
     // needs a live process to fire into and reports that honestly.
     // ========================================================================
 
-    private static Resolution resolveBoundedLoopCommand(String rest, String command, Path workDir) {
-        // Session-scoped only, mirroring the CLI's per-conversation manager; the
-        // "unknown-session" placeholder matches resolveLoopCommand's session scope.
-        java.nio.file.Path stateFile = BoundedLoopManager.stateFileForSession("unknown-session");
+    private static Resolution resolveBoundedLoopCommand(String rest, String command, String sessionId) {
+        // Session-scoped only, mirroring the CLI's per-conversation manager.
+        java.nio.file.Path stateFile = BoundedLoopManager.stateFileForSession(
+                sessionId == null || sessionId.isBlank() ? "unknown-session" : sessionId);
         BoundedLoopManager loops = new BoundedLoopManager(prompt -> {
             throw new IllegalStateException(
                     "Bounded loop firing requires a live chat process; "

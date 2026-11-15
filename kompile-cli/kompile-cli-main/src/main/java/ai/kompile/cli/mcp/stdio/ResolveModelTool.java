@@ -2,13 +2,11 @@ package ai.kompile.cli.mcp.stdio;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.ChatConfig;
-import ai.kompile.cli.main.chat.config.ChatProvider;
-import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
-import ai.kompile.cli.main.chat.config.ModelDiscoveryHttp;
+import ai.kompile.cli.main.chat.config.ModelRouteCatalog;
 import ai.kompile.cli.main.chat.config.ModelRouting;
-import ai.kompile.cli.main.chat.config.SubagentChatConfig;
+import ai.kompile.cli.main.chat.config.SubagentConfig;
 import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
@@ -18,11 +16,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.IOException;
 import java.nio.file.Path;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /** Route discovery shared by direct chat, stdio MCP, and daemon MCP. Never runs a model turn. */
@@ -100,27 +100,19 @@ public class ResolveModelTool implements CliTool {
     }
 
     private ToolResult providersResult() {
-        ChatConfig current = configuration.get();
-        Map<String, ChatProvider> providers = new LinkedHashMap<>();
-        ChatProviderRegistry.all().forEach(p -> providers.put(p.id(), p));
-        for (String alias : List.of("openai-codex", "kompile-local")) {
-            ChatProvider p = ChatProviderRegistry.find(alias);
-            if (p != null) providers.putIfAbsent(p.id(), p);
-        }
         ArrayNode rows = mapper.createArrayNode();
-        for (ChatProvider provider : providers.values()) {
+        for (ModelRouteCatalog.ProviderRoute provider : catalog().providers()) {
             ObjectNode row = rows.addObject();
             row.put("id", provider.id());
-            row.put("label", provider.displayName());
+            row.put("label", provider.label());
             row.put("registered", true);
-            row.put("configured", current != null && provider.id().equalsIgnoreCase(current.getProvider()));
+            row.put("configured", provider.configured());
             row.put("localOnly", provider.localOnly());
-            ChatConfig route = route(current, provider.id(), "");
-            row.put("authentication_method", auth(route));
-            row.put("transport", route.isClaudeCliNative() ? "claude-code" : "provider");
-            row.put("login", route.describeLogin());
-            if (ChatConfig.isClaudeCliNativeProvider(provider.id())) {
-                row.putArray("authentication_methods").add("oauth").add("native").add("api-key");
+            row.put("authentication_method", provider.authenticationMethod());
+            row.put("transport", provider.transport());
+            row.put("login", provider.login());
+            if (!provider.authenticationMethods().isEmpty()) {
+                row.set("authentication_methods", mapper.valueToTree(provider.authenticationMethods()));
                 row.put("guidance", ChatConfig.ANTHROPIC_AUTH_ROUTES + ". These are not interchangeable credentials.");
             }
         }
@@ -131,20 +123,33 @@ public class ResolveModelTool implements CliTool {
     }
 
     private ToolResult modelsResult(Map<String, Object> arguments) {
-        String providerId = text(arguments, "provider").toLowerCase(Locale.ROOT);
-        if (providerId.isEmpty()) return ToolResult.error("provider is required for action=models; call action=providers to list ids");
-        if (ChatProviderRegistry.find(providerId) == null) return ToolResult.error("Unknown provider '" + providerId + "'; call action=providers to list registered ids");
-        ChatConfig route = route(configuration.get(), providerId, text(arguments, "authentication_method"));
-        ModelDiscovery.Result discovery = discoverModels(route);
-        if (discovery.status() != ModelDiscovery.Status.SUCCESS && discovery.status() != ModelDiscovery.Status.SUCCESS_EMPTY) {
-            return ToolResult.error("Model discovery for provider=" + providerId + ", authentication_method=" + auth(route)
-                    + " returned " + discovery.status() + ": " + discovery.message()
-                    + ". Correct provider/authentication_method or the login; no API-key/subscription fallback was attempted.");
+        ModelRouteCatalog.Models catalog;
+        try {
+            catalog = catalog().models(text(arguments, "provider"), text(arguments, "authentication_method"),
+                    text(arguments, "query"));
+        } catch (IllegalArgumentException invalid) {
+            return ToolResult.error(invalid.getMessage());
+        } catch (ModelRouteCatalog.DiscoveryException failed) {
+            return ToolResult.error(failed.getMessage());
         }
-        String query = text(arguments, "query").toLowerCase(Locale.ROOT);
+        String providerId = catalog.provider();
+        SubagentConfig policy;
+        try {
+            policy = subagentPolicy();
+        } catch (IOException invalid) {
+            return ToolResult.error(invalid.getMessage() + ". No model is offered while the subagent policy cannot be read.");
+        }
+        // A banned model is refused at dispatch, so offering its taskArguments only costs a failed launch.
+        Set<String> bans = new LinkedHashSet<>();
+        int banned = 0;
         ArrayNode models = mapper.createArrayNode();
-        for (LiveModelDiscovery.Model model : discovery.models()) {
-            if (!model.id().toLowerCase(Locale.ROOT).contains(query)) continue;
+        for (LiveModelDiscovery.Model model : catalog.models()) {
+            String ban = policy.matchingBan(providerId, model.id());
+            if (ban != null) {
+                bans.add(ban);
+                banned++;
+                continue;
+            }
             ObjectNode row = models.addObject();
             row.put("id", model.id());
             row.set("thinkingVariants", mapper.valueToTree(model.thinkingVariants()));
@@ -155,30 +160,35 @@ public class ResolveModelTool implements CliTool {
             ObjectNode task = row.putObject("taskArguments");
             task.put("provider", providerId);
             task.put("model", model.id());
-            if (route.getAuthenticationMethod() != null) task.put("authentication_method", route.getAuthenticationMethod());
+            if (catalog.authenticationMethod() != null) task.put("authentication_method", catalog.authenticationMethod());
         }
         ObjectNode result = mapper.createObjectNode();
         result.put("provider", providerId);
-        result.put("authentication_method", auth(route));
-        result.put("transport", route.isClaudeCliNative() ? "claude-code" : "provider");
-        result.put("login", route.describeLogin());
+        result.put("authentication_method", catalog.describeAuthentication());
+        result.put("transport", catalog.transport());
+        result.put("login", catalog.login());
         result.set("models", models);
-        result.put("guidance", "Copy taskArguments into task; MCP also needs agent=kompile. Native chat uses role/agent_type. Do not replace Kompile dispatch with the vendor Agent tool.");
-        return ToolResult.success(id(), result.toString(), Map.of("matched", models.size(), "catalogSize", discovery.models().size()));
+        if (banned > 0) {
+            result.put("bannedModelsOmitted", banned);
+            result.set("bannedBy", mapper.valueToTree(bans));
+        }
+        result.put("guidance", "Copy taskArguments into task; MCP also needs agent=kompile. Native chat uses role/agent_type. Do not replace Kompile dispatch with the vendor Agent tool."
+                + (banned > 0 ? " " + banned + " matching model(s) are omitted because /subagent-config bans them; do not dispatch to them." : ""));
+        return ToolResult.success(id(), result.toString(), Map.of("matched", models.size(), "catalogSize", catalog.catalogSize()));
+    }
+
+    // Test seam: the user-wide policy file is the same one dispatch admission reads.
+    SubagentConfig subagentPolicy() throws IOException {
+        return SubagentConfig.load();
+    }
+
+    private ModelRouteCatalog catalog() {
+        return new ModelRouteCatalog(configuration, this::discoverModels);
     }
 
     // Test seam: use the exact same route as delegation, without real logins/network in unit tests.
     ModelDiscovery.Result discoverModels(ChatConfig route) {
-        if (route.isClaudeCliNative()) return ModelDiscoveryHttp.discoverClaudeCliResult(route);
-        return ModelDiscoveryHttp.discoverResultWithAuth(route.getProvider(), route.resolveRequestAuth(), route.getBaseUrl());
-    }
-
-    private static ChatConfig route(ChatConfig current, String provider, String auth) {
-        return SubagentChatConfig.configure(current == null ? new ChatConfig() : current, provider, null, null, auth);
-    }
-
-    private static String auth(ChatConfig config) {
-        return config.getAuthenticationMethod() == null ? "provider-default" : config.getAuthenticationMethod();
+        return ModelRouteCatalog.discover(route);
     }
 
     private static String text(Map<String, Object> args, String key) {

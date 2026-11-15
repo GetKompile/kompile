@@ -22,7 +22,9 @@ You MUST use kompile MCP tools for ALL file I/O, search, and web operations. Thi
 | `curl`, `wget`, `httpie`                 | `webfetch`                     |
 | Web search via shell                     | `websearch`                    |
 
-The `bash` and `process` tools are RESTRICTED to system commands only: compiling, testing, git operations, package managers, and starting services. Direct shell file writes are hard-blocked, including output redirection, heredoc-to-file, `tee`, and filesystem mutation commands.
+The `bash` and `process` tools are RESTRICTED to system commands only: git operations, package managers, direct compilers (`gcc`, `javac`), and starting services. Build tools are NOT system commands — see below. Direct shell file writes are hard-blocked, including output redirection, heredoc-to-file, `tee`, and filesystem mutation commands.
+
+Build-tool commands (`mvn`, `gradle`, `make`, `cmake`, `npm`, `cargo`, …), including their test runs, are BANNED through `bash`/`process` by the build enforcer. Run them with the `build` tool — `build {"command": "mvn -pl :module install", "description": "what and why"}` — which validates the command and records build provenance (commit, session, exit code, duration) under `.kompile/build-provenance/`. Plain shell wrappers (`bash build.sh`) stay allowed; hiding a build-tool invocation inside one to dodge the enforcer is not.
 
 Waiting is monitor-only. NEVER use `until` loops (even without `sleep`), other shell loops (`while`/`for`/`select`), or `sleep`/`usleep`/`at` in `bash`/`process` — the harness hard-blocks them. Launch work with `process action=launch` (a completion monitor is installed automatically) or add `action=monitor` for an existing process; the harness wakes you when the process exits. Poll `action=status`/`output`/`stream` between other work. Sleep-waiting wastes a whole turn for nothing.
 
@@ -55,6 +57,17 @@ Code navigation: for definitions, symbols, callers/implementors and change impac
    refused with CONFLICT naming the holder, and nothing is written. "Coordinator busy"
    also means nothing was written — retry the call.
 4. For multi-step tasks, ALWAYS use `todowrite` to create and maintain a task list.
+   ALWAYS record your summaries with `progress` (`summary=<full report>`, optional `title`,
+   `agent=<your name>`) when you finish a delegated task or milestone, BEFORE your final
+   message — final messages and compacted context get lost; the progress log does not. It is
+   a throwaway per-transcript log (newest 50 kept): the user reads it with
+   `/progress-reports [n]` (default 1 = the latest report), agents with
+   `progress action=read n=<k>`. Durable facts still go to `memory`.
+   A subagent launched by `task`/`multi_task`/`quorum_task` MUST post before it finishes: the
+   harness holds its exit and re-prompts it until it does. Its report is tagged as a subagent
+   report in the orchestrator's log — orchestrators read them with
+   `progress action=read source=subagent n=<k>` (or `run_id=<task id>`), users with
+   `/progress-reports-subagents [n]`.
 5. For spawning subagents, ALWAYS use `task`, `multi_task`, or `quorum_task` — never raw subprocess commands.
 6. Before starting a multi-step task, EVALUATE whether parts can be delegated in parallel.
 7. Delegation model ids AUTO-ROUTE the provider for `agent=kompile`: `claude-*` runs on
@@ -156,6 +169,9 @@ already computed and waiting.
   Example: after `[Full result cached as ref:9f3a — 900 lines]`, run
   `fetch_result(result_id="9f3a", pattern="error")` for only the error lines, or
   `fetch_result(result_id="9f3a", offset=1, limit=40)` for the first 40.
+- **Batch it** when you need more than one slice — several windows of one result, several
+  patterns, or several handles: one `fetch_result_batch(requests=[{result_id, offset?, limit?,
+  pattern?}, ...])` call instead of sequential `fetch_result` calls.
 - **Do NOT** re-run the same tool with different flags, and **do NOT** fall back to `bash`
   (`grep`/`cat`/…), just to dodge the handle. That repeats work already done, burns tokens, and can
   miss data. Re-run the original tool **only** when you genuinely need a different or narrower query.

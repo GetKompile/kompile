@@ -32,15 +32,19 @@ import java.util.Optional;
  * and hand it to the engines. It is not thread-safe; build it on one thread, then read.</p>
  *
  * <p>Insertion order is preserved for both entities and relations so that results are
- * deterministic regardless of the underlying source's iteration order.</p>
+ * deterministic regardless of the underlying source's iteration order. Replacing a relation id
+ * moves it to the end, everywhere it is listed.</p>
+ *
+ * <p>Every relation index is keyed by relation id, so adding, replacing and removing a relation
+ * costs O(1) even on hub entities with hundreds of thousands of edges. Projections re-add
+ * existing ids all the time, and a list scan there made building a large graph quadratic.</p>
  */
 public final class MutableReasoningGraph implements ReasoningGraph {
 
     private final Map<String, GraphEntity> entities = new LinkedHashMap<>();
-    private final List<GraphRelation> relations = new ArrayList<>();
     private final Map<String, GraphRelation> relationsById = new LinkedHashMap<>();
-    private final Map<String, List<GraphRelation>> outgoing = new LinkedHashMap<>();
-    private final Map<String, List<GraphRelation>> incoming = new LinkedHashMap<>();
+    private final Map<String, Adjacency> outgoing = new LinkedHashMap<>();
+    private final Map<String, Adjacency> incoming = new LinkedHashMap<>();
 
     public MutableReasoningGraph() {
     }
@@ -65,11 +69,11 @@ public final class MutableReasoningGraph implements ReasoningGraph {
         Objects.requireNonNull(id, "id");
         entities.remove(id);
         List<GraphRelation> incidentRelations = new ArrayList<>();
-        for (GraphRelation relation : relations) {
-            if (id.equals(relation.sourceId()) || id.equals(relation.targetId())) {
-                incidentRelations.add(relation);
-            }
-        }
+        Adjacency out = outgoing.get(id);
+        if (out != null) incidentRelations.addAll(out.byId.values());
+        Adjacency in = incoming.get(id);
+        if (in != null) incidentRelations.addAll(in.byId.values());
+        // A self-loop is listed twice; its second removal is a no-op.
         for (GraphRelation relation : incidentRelations) {
             removeRelationInstance(relation);
         }
@@ -90,10 +94,9 @@ public final class MutableReasoningGraph implements ReasoningGraph {
         // prevents an incident-entity removal from affecting an unrelated duplicate-id edge.
         GraphRelation existing = relationsById.get(relation.id());
         if (existing != null) removeRelationInstance(existing);
-        relations.add(relation);
         relationsById.put(relation.id(), relation);
-        outgoing.computeIfAbsent(relation.sourceId(), k -> new ArrayList<>()).add(relation);
-        incoming.computeIfAbsent(relation.targetId(), k -> new ArrayList<>()).add(relation);
+        outgoing.computeIfAbsent(relation.sourceId(), k -> new Adjacency()).add(relation);
+        incoming.computeIfAbsent(relation.targetId(), k -> new Adjacency()).add(relation);
         return this;
     }
 
@@ -111,9 +114,11 @@ public final class MutableReasoningGraph implements ReasoningGraph {
         Objects.requireNonNull(sourceId, "sourceId");
         Objects.requireNonNull(type,     "type");
         Objects.requireNonNull(targetId, "targetId");
+        Adjacency out = outgoing.get(sourceId);
+        if (out == null) return this;
         List<GraphRelation> toRemove = new ArrayList<>();
-        for (GraphRelation r : relations) {
-            if (sourceId.equals(r.sourceId()) && type.equals(r.type()) && targetId.equals(r.targetId())) {
+        for (GraphRelation r : out.byId.values()) {
+            if (type.equals(r.type()) && targetId.equals(r.targetId())) {
                 toRemove.add(r);
             }
         }
@@ -134,12 +139,12 @@ public final class MutableReasoningGraph implements ReasoningGraph {
         return this;
     }
 
+    /** O(1): every index is keyed by relation id, and removal matches the stored instance. */
     private void removeRelationInstance(GraphRelation relation) {
-        relations.remove(relation);
-        relationsById.remove(relation.id(), relation);
-        List<GraphRelation> out = outgoing.get(relation.sourceId());
+        if (relationsById.get(relation.id()) == relation) relationsById.remove(relation.id());
+        Adjacency out = outgoing.get(relation.sourceId());
         if (out != null) out.remove(relation);
-        List<GraphRelation> in = incoming.get(relation.targetId());
+        Adjacency in = incoming.get(relation.targetId());
         if (in != null) in.remove(relation);
     }
 
@@ -150,7 +155,7 @@ public final class MutableReasoningGraph implements ReasoningGraph {
 
     @Override
     public Collection<GraphRelation> relations() {
-        return Collections.unmodifiableList(relations);
+        return Collections.unmodifiableCollection(relationsById.values());
     }
 
     @Override
@@ -163,23 +168,60 @@ public final class MutableReasoningGraph implements ReasoningGraph {
         return Optional.ofNullable(relationsById.get(id));
     }
 
+    /** An immutable snapshot of the entity's outgoing relations as of this call. */
     @Override
     public List<GraphRelation> outgoing(String entityId) {
-        return Collections.unmodifiableList(outgoing.getOrDefault(entityId, List.of()));
+        Adjacency out = outgoing.get(entityId);
+        return out == null ? List.of() : out.view();
     }
 
+    /** An immutable snapshot of the entity's incoming relations as of this call. */
     @Override
     public List<GraphRelation> incoming(String entityId) {
-        return Collections.unmodifiableList(incoming.getOrDefault(entityId, List.of()));
+        Adjacency in = incoming.get(entityId);
+        return in == null ? List.of() : in.view();
     }
 
     @Override
     public List<GraphRelation> relationsOf(String entityId) {
-        List<GraphRelation> out = outgoing.getOrDefault(entityId, List.of());
-        List<GraphRelation> in = incoming.getOrDefault(entityId, List.of());
+        List<GraphRelation> out = outgoing(entityId);
+        List<GraphRelation> in = incoming(entityId);
         List<GraphRelation> all = new ArrayList<>(out.size() + in.size());
         all.addAll(out);
         all.addAll(in);
         return Collections.unmodifiableList(all);
+    }
+
+    /**
+     * One endpoint's relations keyed by relation id, in insertion order. Readers get an immutable
+     * list built on first read after a change and reused until the next one, so repeated reads
+     * stay O(1) with index access. The graph is built on one thread; concurrent readers afterwards
+     * may both build the snapshot, which is harmless because the field is volatile and every
+     * build yields the same list.
+     */
+    private static final class Adjacency {
+        private final Map<String, GraphRelation> byId = new LinkedHashMap<>();
+        private volatile List<GraphRelation> snapshot;
+
+        void add(GraphRelation relation) {
+            byId.put(relation.id(), relation);
+            snapshot = null;
+        }
+
+        void remove(GraphRelation relation) {
+            if (byId.get(relation.id()) == relation) {
+                byId.remove(relation.id());
+                snapshot = null;
+            }
+        }
+
+        List<GraphRelation> view() {
+            List<GraphRelation> current = snapshot;
+            if (current == null) {
+                current = List.copyOf(byId.values());
+                snapshot = current;
+            }
+            return current;
+        }
     }
 }
