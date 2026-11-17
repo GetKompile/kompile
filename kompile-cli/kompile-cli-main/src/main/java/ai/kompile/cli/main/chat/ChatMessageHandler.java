@@ -193,6 +193,21 @@ public class ChatMessageHandler {
     private final Map<String, Injection> injectedExternal = new LinkedHashMap<>();
     /** User input claimed by a native turn until receipt or identity-preserving rollback. */
     private final Map<String, MessageQueue.QueuedMessage> injectedUserInput = new LinkedHashMap<>();
+    /**
+     * Slash reconfiguration commands (picker, auth, setup, model/thinking
+     * selection) typed while a turn owned the model. They must not run on the
+     * reader thread mid-turn: the picker nests readLine under JLine's reader
+     * lock, login/discovery block on the network, and the provider commit
+     * holds the REPL monitor across a synchronous round-trip. The commands are
+     * handed back to the REPL MAIN THREAD (the only legal owner of a nested
+     * readLine modal): once the owner has released, the idle prompt opens the
+     * oldest one on Enter via {@link #pollDeferredInteractiveCommand}. This
+     * mirrors how permission prompts already reach the main loop. Guarded by
+     * turnDispatchLock.
+     */
+    private final List<String> deferredInteractiveCommands = new ArrayList<>();
+    /** Set once a deferral notice was shown for the current backlog. */
+    private boolean deferredInteractiveCommandNoticeShown;
 
     private record Injection(String id, String delivery, List<String> events) { }
     /**
@@ -619,6 +634,9 @@ public class ChatMessageHandler {
         synchronized (turnDispatchLock) {
             acceptingDispatches.set(false);
             mandatoryUserFeedback.clear();
+            // A queued picker would reopen a modal during teardown.
+            deferredInteractiveCommands.clear();
+            deferredInteractiveCommandNoticeShown = false;
             restoreUnclaimedBackgroundInputs();
         }
         stopAcceptingExternalMessages();
@@ -770,6 +788,14 @@ public class ChatMessageHandler {
         if (dispatchProviderFollowUpAfterTurnRelease()) return;
         // The native provider may take this input as its own follow-up turn.
         if (!injectedUserInput.isEmpty()) return;
+        // A reconfiguration command queued mid-response (picker, auth, setup)
+        // is NOT auto-run here: it needs a nested readLine modal, and only the
+        // REPL main thread may own that. The idle prompt opens it on Enter —
+        // before any auto-dequeued chat message, because Enter lands first.
+        if (hasDeferredInteractiveCommands()) {
+            ChatCompleter.showNotice(renderer.cyan(
+                    "  Press Enter to open the queued reconfiguration."));
+        }
         if (!stopped && dispatchPendingUserFeedbackAfterTurnRelease()) return;
         if (!stopped && acceptingExternalMessages.get()
                 && dispatchPendingExternalAfterTurnRelease()) return;
@@ -794,6 +820,71 @@ public class ChatMessageHandler {
                 ? " automatic message is" : " automatic messages are")
                 + " held until the next turn"));
         repl.requestStatusRedraw();
+    }
+
+    /**
+     * Queues an interactive reconfiguration command typed while a turn owned
+     * the model. Called on the REPL reader thread; returns immediately so the
+     * prompt stays live and the user can keep typing (or Escape-cancel) while
+     * the response streams.
+     */
+    public void deferInteractiveCommandUntilTurnRelease(String command) {
+        synchronized (turnDispatchLock) {
+            deferredInteractiveCommands.add(command);
+            if (deferredInteractiveCommandNoticeShown) return;
+            deferredInteractiveCommandNoticeShown = true;
+        }
+        ChatCompleter.showNotice(renderer.cyan("  " + command
+                + " opens when the response finishes — press Enter to launch it sooner."));
+        repl.requestStatusRedraw();
+    }
+
+    /** True when at least one reconfiguration command awaits the idle prompt. */
+    public boolean hasDeferredInteractiveCommands() {
+        synchronized (turnDispatchLock) {
+            return !deferredInteractiveCommands.isEmpty();
+        }
+    }
+
+    /**
+     * Takes the oldest queued reconfiguration command. Called on the REPL main
+     * thread between readLine calls (idle prompt, Enter on an empty line) —
+     * the only thread allowed to open the picker's nested readLine modal.
+     */
+    public String pollDeferredInteractiveCommand() {
+        synchronized (turnDispatchLock) {
+            String command = deferredInteractiveCommands.isEmpty()
+                    ? null : deferredInteractiveCommands.remove(0);
+            if (deferredInteractiveCommands.isEmpty()) {
+                deferredInteractiveCommandNoticeShown = false;
+            }
+            return command;
+        }
+    }
+
+    /**
+     * Cancels a deferral queue entry typed by mistake. Called between
+     * keypresses; only exact matches are dropped.
+     */
+    public boolean cancelDeferredInteractiveCommand(String command) {
+        synchronized (turnDispatchLock) {
+            boolean removed = deferredInteractiveCommands.remove(command);
+            if (deferredInteractiveCommands.isEmpty()) {
+                deferredInteractiveCommandNoticeShown = false;
+            }
+            return removed;
+        }
+    }
+
+    /**
+     * True while a dispatch owner (foreground turn, maintenance turn, or a
+     * Ctrl+B-backgrounded turn) still owns the model and the conversation
+     * history. Mirrors the reservation check used by dispatchMaintenanceTurn.
+     */
+    public boolean isTurnOwnerActive() {
+        synchronized (turnDispatchLock) {
+            return repl.isLlmBusy() || turnActive.get() || activeDispatchThread.get() != null;
+        }
     }
 
     /**
