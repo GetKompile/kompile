@@ -2533,9 +2533,41 @@ public class ChatRepl implements AutoCloseable {
         if (permissionService.submitPromptResponse(line)) return true;
         if (QuestionTool.submitAnswer(line)) return true;
         if (submitHostQuestionAnswer(line)) return true;
+        // A reconfiguration command queued mid-response (picker, auth, setup)
+        // opens on Enter once the session is idle — before the blank-line
+        // short-circuit, and always on this reader-owning main thread, the only
+        // thread that may own the picker's nested readLine modal.
+        if (line != null && line.isBlank() && messageHandler != null
+                && messageHandler.hasDeferredInteractiveCommands()) {
+            if (messageHandler.isTurnOwnerActive()) {
+                ChatCompleter.showNotice(renderer.dim(
+                        "  Reconfiguration is still queued; the response is still running."));
+            } else {
+                String command = messageHandler.pollDeferredInteractiveCommand();
+                if (command != null) {
+                    boolean keepRunning = tui.runCommandOutput(
+                            () -> commandRouter.handleSlashCommand(command))
+                            && !SessionRestartLauncher.isRestartPending();
+                    if (!keepRunning) return false;
+                }
+            }
+            return true;
+        }
         if (line == null || line.isBlank()) return true;
 
         String trimmed = line.trim();
+        // Interactive reconfiguration must not run on the reader thread while a
+        // turn owns the model: the picker nests readLine modals under JLine's
+        // reader lock (streaming printAbove/redraw wedges behind it), login and
+        // model discovery block on the network, and the provider commit holds
+        // this REPL's monitor across a synchronous provider round-trip before
+        // rebuilding the live session history. Queue it; the main loop opens it
+        // on Enter once the owner has released.
+        if (trimmed.startsWith("/") && replRequiresExclusiveTurn(trimmed)
+                && messageHandler != null && messageHandler.isTurnOwnerActive()) {
+            messageHandler.deferInteractiveCommandUntilTurnRelease(trimmed);
+            return true;
+        }
         // Re-upload a retained preview after a tmux client attaches or loses its
         // image cache. Other submitted lines still return to the parent transcript.
         boolean redrawImagePreview = tui.isImagePreviewView() && trimmed.equalsIgnoreCase("/redraw");
@@ -2587,6 +2619,23 @@ public class ChatRepl implements AutoCloseable {
     private static boolean isRestartCommand(String command) {
         String name = command.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
         return name.equals("/restart") || name.equals("/reset") || name.equals("/reset-all");
+    }
+
+    /**
+     * Commands whose handlers assume an idle session: nested readLine modals
+     * (picker), blocking network logins/discovery (SetupWizard), or provider
+     * session reconfiguration (auth, failover, setup, model ladder writes).
+     * Each opens its own modal or waits on the network, so none may run on the
+     * reader thread while a turn owns the model — they are deferred instead.
+     * Ordinary stateless commands (/help, /model &lt;id&gt; apply-fast-path,
+     * /queue, /jobs …) still run immediately.
+     */
+    private static boolean replRequiresExclusiveTurn(String command) {
+        String name = command.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        return switch (name) {
+            case "/auth", "/provider", "/setup", "/model", "/thinking" -> true;
+            default -> false;
+        };
     }
 
     /** Final disposal only, never called when switching focus. */
@@ -3455,6 +3504,11 @@ public class ChatRepl implements AutoCloseable {
      */
     public KompileTui getTui() {
         return tui;
+    }
+
+    /** Router for the turn-release hand-off that drains deferred commands. */
+    ChatCommandRouter getCommandRouter() {
+        return commandRouter;
     }
 
     // ── TUI prompt building ───────────────────────────────────────────────────
@@ -4627,6 +4681,29 @@ public class ChatRepl implements AutoCloseable {
         if (this.chatConfig == null || !canHotSwitchLocalProvider(config)) {
             return false;
         }
+        // A provider-ROUTE change rebuilds (and on provider-owned history
+        // clears) the live session. Doing that while a turn is streaming
+        // corrupts the in-flight request's history, so a same-provider model /
+        // effort / fast-mode tweak still applies, but a route switch is refused
+        // until the owner releases. Same-route changes take the keepSession
+        // branch below and never touch the provider session.
+        String requestedProvider = config.getProvider();
+        String requestedMethod = config.getAuthenticationMethod();
+        String requestedCredential = config.getCredentialName();
+        String requestedBaseUrl = config.getBaseUrl();
+        String activeProvider = this.chatConfig.getProvider();
+        String activeMethod = this.chatConfig.getAuthenticationMethod();
+        String activeCredential = this.chatConfig.getCredentialName();
+        String activeBaseUrl = this.chatConfig.getBaseUrl();
+        boolean routeSwitch = !java.util.Objects.equals(requestedProvider, activeProvider)
+                || !java.util.Objects.equals(requestedMethod, activeMethod)
+                || !java.util.Objects.equals(requestedCredential, activeCredential)
+                || !java.util.Objects.equals(requestedBaseUrl, activeBaseUrl);
+        if (routeSwitch && messageHandler != null && messageHandler.isTurnOwnerActive()) {
+            ChatCompleter.printAbove(renderer.yellow(
+                    "  Provider route change refused mid-turn — retry after the response finishes."));
+            return false;
+        }
 
         String previousProvider = this.chatConfig.getProvider();
         String previousModel = this.chatConfig.getModel();
@@ -5329,12 +5406,21 @@ public class ChatRepl implements AutoCloseable {
         }
     }
 
-    synchronized boolean commitModelProviderSelection(ChatConfig candidate) {
+    boolean commitModelProviderSelection(ChatConfig candidate) {
         if (!modelSelectionPending.compareAndSet(false, true)) {
             ChatCompleter.printAbove(renderer.yellow("  A model selection is awaiting Claude Code's acknowledgement."));
             return false;
         }
-        if (directClient != null && directClient.selectClaudeModel(candidate,
+        // Snapshot under the monitor, then RELEASE it before the provider
+        // round-trip: the callbacks below arrive on a provider worker while the
+        // reader thread may be inside a picker that itself needs this monitor
+        // (updateChatConfig / handleAuthenticationCommand). Holding the monitor
+        // across the wait wedged every mid-response reconfiguration command.
+        DirectLlmClient directClientSnapshot;
+        synchronized (this) {
+            directClientSnapshot = directClient;
+        }
+        if (directClientSnapshot != null && directClientSnapshot.selectClaudeModel(candidate,
                 uiSession.capture((Runnable) () -> {
                     synchronized (ChatRepl.this) {
                         modelSelectionPending.set(false);
