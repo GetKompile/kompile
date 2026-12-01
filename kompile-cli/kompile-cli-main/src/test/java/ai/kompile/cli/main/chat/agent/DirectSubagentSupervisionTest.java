@@ -4,12 +4,14 @@ import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.enforcer.*;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.tools.*;
 import ai.kompile.cli.main.chat.workflow.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -29,6 +31,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @TemporaryUserHome
 class DirectSubagentSupervisionTest {
+    @BeforeEach void subagentLogin() throws Exception { SubagentTestLogins.install("custom"); }
+
     @TempDir Path directory;
     final ObjectMapper mapper = new ObjectMapper();
     final ToolRegistry tools = new ToolRegistry(mapper);

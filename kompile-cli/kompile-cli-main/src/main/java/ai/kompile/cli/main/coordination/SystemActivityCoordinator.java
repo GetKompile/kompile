@@ -19,6 +19,8 @@ package ai.kompile.cli.main.coordination;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 import java.io.IOException;
@@ -35,6 +37,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -48,7 +51,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
 /**
  * User-wide admission lane for memory-intensive agent activity.
@@ -73,6 +78,10 @@ public final class SystemActivityCoordinator implements AutoCloseable {
      * stops checking, so this is also how long it has to retry before the next waiter is served.
      */
     private static final int WAITER_TTL_SECONDS = 120;
+    /** Suffix marking a reader of a lane; see {@link #lanesConflict}. */
+    public static final String READ_SUFFIX = ":read";
+    /** How long a waiter that cannot start waits before its needs are reserved (design 3.4). */
+    static final long DEFAULT_RESERVE_AFTER_SECONDS = 600;
     private static final int LOCK_ATTEMPTS = 40;
     private static final long LOCK_RETRY_MILLIS = 25L;
     private static final Set<PosixFilePermission> OWNER_DIRECTORY_PERMISSIONS =
@@ -89,9 +98,29 @@ public final class SystemActivityCoordinator implements AutoCloseable {
         }
     }
 
-    /** One session's place in line for the lane. */
+    /**
+     * One session's place in line: the lanes and declared weights it is waiting for. Lanes default
+     * to the exclusive {@code "*"}; weights to none.
+     */
     public record Waiter(String sessionId, String projectRoot, String kind, String description,
-                         long ownerPid, Instant queuedAt, Instant lastSeen) { }
+                         long ownerPid, Instant queuedAt, Instant lastSeen, List<String> lanes,
+                         ResourceWeights weights) {
+        public Waiter {
+            lanes = normalizeLanes(lanes);
+            weights = weights == null ? ResourceWeights.NONE : weights;
+        }
+
+        public Waiter(String sessionId, String projectRoot, String kind, String description,
+                      long ownerPid, Instant queuedAt, Instant lastSeen, List<String> lanes) {
+            this(sessionId, projectRoot, kind, description, ownerPid, queuedAt, lastSeen, lanes,
+                    ResourceWeights.NONE);
+        }
+
+        public Waiter(String sessionId, String projectRoot, String kind, String description,
+                      long ownerPid, Instant queuedAt, Instant lastSeen) {
+            this(sessionId, projectRoot, kind, description, ownerPid, queuedAt, lastSeen, List.of("*"));
+        }
+    }
 
     @FunctionalInterface
     private interface LockedAction<T> {
@@ -110,6 +139,9 @@ public final class SystemActivityCoordinator implements AutoCloseable {
     private volatile boolean closed = false;
     /** Whether this session may hold a place in line, so idle sessions never touch the queue. */
     private volatile boolean queued = false;
+    private volatile long reserveAfterSeconds = DEFAULT_RESERVE_AFTER_SECONDS;
+    private volatile LongSupplier availableRamMb = () -> -1L;
+    private volatile ToLongFunction<CoordinationActivity> holderRssMb = activity -> -1L;
 
     public SystemActivityCoordinator(Path stateRoot, Path projectRoot, String sessionId,
                                      ObjectMapper mapper, Consumer<String> warningSink) {
@@ -142,30 +174,62 @@ public final class SystemActivityCoordinator implements AutoCloseable {
     /** Atomically acquire the single user-wide high-memory activity lane. */
     public ReservationResult reserve(String agentName, String kind, String toolName,
                                      String description) {
+        return reserve(agentName, kind, toolName, description, List.of("*"));
+    }
+
+    /**
+     * Atomically acquire the named lanes. Refused while an active reservation shares a lane with
+     * this one, or while an earlier waiter wanting a conflicting lane is queued. {@code "*"} is the
+     * exclusive lane and conflicts with every other lane.
+     */
+    public ReservationResult reserve(String agentName, String kind, String toolName,
+                                     String description, List<String> lanes) {
+        return reserve(agentName, kind, toolName, description, lanes, ResourceWeights.NONE, null);
+    }
+
+    /**
+     * Atomically acquire the named lanes and, when a budget is given, the declared weights
+     * (docs/design/weighted-resource-admission.md 3.2-3.4). Refused on a lane overlap with an
+     * active reservation, when the declared sum or the measured RAM would not fit, or when queue
+     * fairness gives the capacity to an earlier waiter. The admitted record stores the weights
+     * placed on a concrete GPU device.
+     */
+    public ReservationResult reserve(String agentName, String kind, String toolName, String description,
+                                     List<String> lanes, ResourceWeights weights, ResourceBudget budget) {
         String normalizedKind = bounded(kind, "OTHER", 80).toUpperCase(Locale.ROOT);
         String normalizedTool = bounded(toolName, "unknown", 160);
         String normalizedDescription = bounded(description, normalizedTool, 2_000);
+        List<String> normalizedLanes = normalizeLanes(lanes);
+        ResourceWeights want = weights == null ? ResourceWeights.NONE : weights;
         try {
             return withLock(() -> {
                 List<CoordinationActivity> active = readActiveLocked();
-                if (!active.isEmpty()) {
-                    return new ReservationResult(false, null, active,
-                            "another high-memory activity already owns the system lane");
+                List<CoordinationActivity> conflicting = new ArrayList<>();
+                for (CoordinationActivity holder : active) {
+                    if (lanesConflict(holder.getLanes(), normalizedLanes)) conflicting.add(holder);
                 }
-                List<Waiter> ahead = aheadOfThisSession(readWaitersLocked());
-                if (!ahead.isEmpty()) {
-                    Waiter next = ahead.get(0);
-                    return new ReservationResult(false, null, List.of(),
-                            ahead.size() + " session(s) are queued ahead for the high-memory lane; next is "
-                                    + next.sessionId() + " (" + next.kind() + " in " + next.projectRoot()
-                                    + ", waiting since " + next.queuedAt() + ")");
+                if (!conflicting.isEmpty()) {
+                    return new ReservationResult(false, null, conflicting,
+                            conflictReason(conflicting, normalizedLanes));
                 }
+                long available = budget == null ? -1L : availableRamMb.getAsLong();
+                List<WeightedAdmission.Holder> holders = holders(active);
+                WeightedAdmission.Verdict fit = WeightedAdmission.fits(holders, want, budget, available);
+                if (!fit.admitted()) {
+                    return new ReservationResult(false, null,
+                            active.stream().filter(holder -> holder.getWeights() != null).toList(), fit.reason());
+                }
+                String blocker = queueBlocker(readWaitersLocked(), active, holders, normalizedLanes, want,
+                        budget, available);
+                if (blocker != null) return new ReservationResult(false, null, List.of(), blocker);
                 Instant now = Instant.now();
                 CoordinationActivity activity = new CoordinationActivity(
                         UUID.randomUUID().toString(), sessionId,
                         bounded(agentName, "unknown", 160), projectRoot.toString(),
                         normalizedKind, normalizedTool, normalizedDescription,
                         ownerPid, now, DEFAULT_TTL_SECONDS);
+                activity.setLanes(normalizedLanes);
+                activity.setWeights(fit.placed().isNone() ? null : fit.placed());
                 writeAtomically(activityFile(activity.getActivityId()), activity);
                 ownedActivityIds.add(activity.getActivityId());
                 return new ReservationResult(true, activity, List.of(), "admitted");
@@ -175,6 +239,131 @@ public final class SystemActivityCoordinator implements AutoCloseable {
             return new ReservationResult(false, null, List.of(),
                     "system activity coordination unavailable: " + safeMessage(e));
         }
+    }
+
+    /**
+     * Supplies the measured side of weighted admission: host MemAvailable (MB) and each admitted
+     * job's process-tree RSS (MB). Either may report -1 when unknown; unknown RSS counts the whole
+     * declaration as still to come.
+     */
+    public void setMeasuredProbe(LongSupplier availableRamMb, ToLongFunction<CoordinationActivity> holderRssMb) {
+        this.availableRamMb = availableRamMb == null ? () -> -1L : availableRamMb;
+        this.holderRssMb = holderRssMb == null ? activity -> -1L : holderRssMb;
+    }
+
+    void setReserveAfterSeconds(long seconds) {
+        this.reserveAfterSeconds = seconds;
+    }
+
+    private List<WeightedAdmission.Holder> holders(List<CoordinationActivity> active) {
+        List<WeightedAdmission.Holder> holders = new ArrayList<>();
+        for (CoordinationActivity activity : active) {
+            long rss = activity.getWeights() == null ? -1L : holderRssMb.applyAsLong(activity);
+            holders.add(new WeightedAdmission.Holder(activity.getSessionId(), activity.getLanes(),
+                    activity.getWeights(), rss));
+        }
+        return holders;
+    }
+
+    /**
+     * Queue fairness (design 3.4). An earlier waiter refuses this candidate only when it could
+     * start now and would conflict with it (a shared lane, or the two would not fit together):
+     * a job waiting on capacity does not hold back unrelated work. Once a waiter has waited
+     * {@code reserveAfterSeconds} without being able to start, it becomes a reservation: newer
+     * candidates may not take a lane it needs, and the oldest such weighted waiter's declaration
+     * counts against the budget, so a big job is not overtaken forever. Null means admissible.
+     */
+    private String queueBlocker(List<Waiter> waiters, List<CoordinationActivity> active,
+                                List<WeightedAdmission.Holder> holders, List<String> lanes,
+                                ResourceWeights want, ResourceBudget budget, long available) {
+        Instant now = Instant.now();
+        List<WeightedAdmission.Holder> withCandidate = new ArrayList<>(holders);
+        withCandidate.add(new WeightedAdmission.Holder(sessionId, lanes, want, 0));
+        List<WeightedAdmission.Holder> withReservation = new ArrayList<>(holders);
+        boolean budgetReserved = false;
+        List<Waiter> ahead = new ArrayList<>();
+        for (Waiter waiter : aheadOfThisSession(waiters)) {
+            boolean canStart = active.stream().noneMatch(holder -> lanesConflict(holder.getLanes(), waiter.lanes()))
+                    && WeightedAdmission.fits(holders, waiter.weights(), budget, available).admitted();
+            if (canStart) {
+                boolean conflicts = lanesConflict(waiter.lanes(), lanes)
+                        || budget != null && !WeightedAdmission.fits(withCandidate, waiter.weights(), budget,
+                        available).admitted();
+                if (conflicts) ahead.add(waiter);
+                continue;
+            }
+            long waitedSeconds = Duration.between(waiter.queuedAt(), now).getSeconds();
+            if (waitedSeconds < reserveAfterSeconds) continue;
+            if (lanesConflict(waiter.lanes(), lanes)) {
+                return "blocked by the reservation of " + waiter.sessionId() + " (" + waiter.kind()
+                        + ", queued " + waitedSeconds / 60 + " min) on lane(s) " + String.join(", ", waiter.lanes());
+            }
+            if (budget != null && !budgetReserved && !waiter.weights().isNone()) {
+                budgetReserved = true;
+                withReservation.add(new WeightedAdmission.Holder(waiter.sessionId(), waiter.lanes(),
+                        waiter.weights(), 0));
+                WeightedAdmission.Verdict beside = WeightedAdmission.fits(withReservation, want, budget, available);
+                if (!beside.admitted()) {
+                    return "blocked by the reservation of " + waiter.sessionId() + " (" + waiter.kind()
+                            + ", queued " + waitedSeconds / 60 + " min): " + beside.reason();
+                }
+            }
+        }
+        if (ahead.isEmpty()) return null;
+        Waiter next = ahead.get(0);
+        return ahead.size() + " session(s) are queued ahead for the high-memory lane; next is "
+                + next.sessionId() + " (" + next.kind() + " in " + next.projectRoot()
+                + ", waiting since " + next.queuedAt() + ")";
+    }
+
+    /**
+     * Lanes an activity or waiter occupies. Null (a record written before lanes existed) is the
+     * exclusive lane {@code "*"}; an empty list is a weights-only job that holds no lane.
+     */
+    public static List<String> normalizeLanes(List<String> lanes) {
+        return lanes == null ? List.of("*") : List.copyOf(lanes);
+    }
+
+    /**
+     * True when either side holds the exclusive lane {@code "*"}, or the two share a lane. A lane
+     * ending in {@value #READ_SUFFIX} is a reader of its base lane: readers share it with each
+     * other and conflict with its writer ({@code "pt-classes:read"} vs {@code "pt-classes"}).
+     */
+    public static boolean lanesConflict(List<String> a, List<String> b) {
+        List<String> left = normalizeLanes(a);
+        List<String> right = normalizeLanes(b);
+        if (left.contains("*") || right.contains("*")) return true;
+        for (String l : left) {
+            for (String r : right) {
+                if (laneConflict(l, r)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean laneConflict(String left, String right) {
+        boolean leftReads = left.endsWith(READ_SUFFIX);
+        boolean rightReads = right.endsWith(READ_SUFFIX);
+        String leftBase = leftReads ? left.substring(0, left.length() - READ_SUFFIX.length()) : left;
+        String rightBase = rightReads ? right.substring(0, right.length() - READ_SUFFIX.length()) : right;
+        return leftBase.equals(rightBase) && !(leftReads && rightReads);
+    }
+
+    private static String conflictReason(List<CoordinationActivity> conflicting, List<String> lanes) {
+        if (lanes.equals(List.of("*"))
+                && conflicting.stream().allMatch(holder -> holder.getLanes().equals(List.of("*")))) {
+            return "another high-memory activity already owns the system lane";
+        }
+        List<String> shared = new ArrayList<>();
+        for (String lane : lanes) {
+            if (!"*".equals(lane) && !shared.contains(lane)
+                    && conflicting.stream().anyMatch(holder -> holder.getLanes().stream()
+                    .anyMatch(held -> laneConflict(held, lane)))) {
+                shared.add(lane);
+            }
+        }
+        if (shared.isEmpty()) return "the exclusive lane";
+        return "a conflicting high-memory activity holds lane(s) " + String.join(", ", shared);
     }
 
     /** Active reservations across every Kompile project owned by this OS user. */
@@ -194,11 +383,34 @@ public final class SystemActivityCoordinator implements AutoCloseable {
      * calling this for {@value #WAITER_TTL_SECONDS} seconds. Unreadable state is "not yet".
      */
     public boolean awaitTurn(String kind, String description) {
+        return awaitTurn(kind, description, List.of("*"));
+    }
+
+    /** Lane-aware {@link #awaitTurn(String, String)} without declared weights. */
+    public boolean awaitTurn(String kind, String description, List<String> lanes) {
+        return awaitTurn(kind, description, lanes, ResourceWeights.NONE, null);
+    }
+
+    /**
+     * Take or keep this session's place for these lanes and weights, and report whether
+     * {@link #reserve} would admit it now: no active reservation shares a lane, the weights fit
+     * the budget, and queue fairness gives this session the capacity. Several waiters can be ready
+     * at once when their needs do not conflict.
+     */
+    public boolean awaitTurn(String kind, String description, List<String> lanes,
+                             ResourceWeights weights, ResourceBudget budget) {
         // A readiness check still in flight at shutdown must not put the session back in line.
         if (closed) return false;
+        List<String> normalizedLanes = normalizeLanes(lanes);
+        ResourceWeights want = weights == null ? ResourceWeights.NONE : weights;
         try {
             return withLock(() -> {
-                boolean clear = readActiveLocked().isEmpty();
+                List<CoordinationActivity> active = readActiveLocked();
+                long available = budget == null ? -1L : availableRamMb.getAsLong();
+                List<WeightedAdmission.Holder> holders = holders(active);
+                boolean clear = active.stream()
+                        .noneMatch(holder -> lanesConflict(holder.getLanes(), normalizedLanes))
+                        && WeightedAdmission.fits(holders, want, budget, available).admitted();
                 List<Waiter> waiters = readWaitersLocked();
                 Instant now = Instant.now();
                 Instant queuedAt = waiters.stream()
@@ -206,9 +418,11 @@ public final class SystemActivityCoordinator implements AutoCloseable {
                         .map(Waiter::queuedAt).findFirst().orElse(now);
                 writeWaiter(new Waiter(sessionId, projectRoot.toString(),
                         bounded(kind, "OTHER", 80).toUpperCase(Locale.ROOT),
-                        bounded(description, "high-memory work", 200), ownerPid, queuedAt, now));
+                        bounded(description, "high-memory work", 200), ownerPid, queuedAt, now,
+                        normalizedLanes, want));
                 queued = true;
-                return clear && aheadOfThisSession(waiters).isEmpty();
+                return clear && queueBlocker(waiters, active, holders, normalizedLanes, want, budget,
+                        available) == null;
             });
         } catch (Exception e) {
             warn("Could not join the system activity queue: " + safeMessage(e));
@@ -455,10 +669,25 @@ public final class SystemActivityCoordinator implements AutoCloseable {
             String session = safeComponent(node.path("sessionId").asText(""), "sessionId");
             long pid = node.path("ownerPid").asLong(0);
             if (pid <= 0 || !file.getFileName().toString().equals(session + ".waiter.json")) return null;
+            // A waiter without lanes (written before lanes existed) is the exclusive lane; an empty
+            // array is a weights-only request holding no lane.
+            List<String> lanes = null;
+            if (node.path("lanes").isArray()) {
+                lanes = new ArrayList<>();
+                for (JsonNode lane : node.path("lanes")) {
+                    if (lane.isTextual()) lanes.add(lane.asText());
+                }
+            }
+            JsonNode weights = node.path("weights");
+            ResourceWeights declared = weights.isObject()
+                    ? new ResourceWeights(weights.path("cores").asDouble(0), weights.path("ramGb").asDouble(0),
+                    weights.path("gpuDevice").isTextual() ? weights.path("gpuDevice").asText() : null,
+                    weights.path("gpuMemGb").asDouble(0), weights.path("gpuExclusive").asBoolean(false))
+                    : ResourceWeights.NONE;
             return new Waiter(session, node.path("projectRoot").asText(""),
                     node.path("kind").asText("OTHER"), node.path("description").asText(""), pid,
                     Instant.parse(node.path("queuedAt").asText("")),
-                    Instant.parse(node.path("lastSeen").asText("")));
+                    Instant.parse(node.path("lastSeen").asText("")), lanes, declared);
         } catch (IOException | RuntimeException malformed) {
             return null;
         }
@@ -471,14 +700,27 @@ public final class SystemActivityCoordinator implements AutoCloseable {
         }
         harden(waitersDir, OWNER_DIRECTORY_PERMISSIONS);
         // A tree, not a bound class: nothing to register for reflection in the native CLI.
-        writeAtomically(waiterFile(), mapper.createObjectNode()
+        ObjectNode node = mapper.createObjectNode()
                 .put("sessionId", waiter.sessionId())
                 .put("projectRoot", waiter.projectRoot())
                 .put("kind", waiter.kind())
                 .put("description", waiter.description())
                 .put("ownerPid", waiter.ownerPid())
                 .put("queuedAt", waiter.queuedAt().toString())
-                .put("lastSeen", waiter.lastSeen().toString()));
+                .put("lastSeen", waiter.lastSeen().toString());
+        ArrayNode lanes = node.putArray("lanes");
+        for (String lane : waiter.lanes()) {
+            lanes.add(lane);
+        }
+        if (!waiter.weights().isNone()) {
+            ObjectNode weights = node.putObject("weights")
+                    .put("cores", waiter.weights().cores())
+                    .put("ramGb", waiter.weights().ramGb())
+                    .put("gpuMemGb", waiter.weights().gpuMemGb())
+                    .put("gpuExclusive", waiter.weights().gpuExclusive());
+            if (waiter.weights().usesGpu()) weights.put("gpuDevice", waiter.weights().gpuDevice());
+        }
+        writeAtomically(waiterFile(), node);
     }
 
     private Path waiterFile() {

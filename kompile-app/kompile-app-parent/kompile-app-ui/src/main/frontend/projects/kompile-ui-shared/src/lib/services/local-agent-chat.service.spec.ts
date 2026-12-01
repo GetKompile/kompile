@@ -2,7 +2,8 @@ import { TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 
 import {
-  HarnessRunClosedError, InsightsSettingsView, InsightsTopicReport, LocalAgentChatService, SessionInsightsSnapshot
+  HarnessRunClosedError, InsightsSettingsView, InsightsTopicReport, LocalAgentChatService, SessionInsightsSnapshot,
+  TimelineFollowEvent
 } from './local-agent-chat.service';
 import { ChatStorageService } from './chat-storage.service';
 import { SKIP_ERROR_SNACKBAR } from './http-error.interceptor';
@@ -1097,6 +1098,63 @@ describe('LocalAgentChatService harness transport', () => {
       const request = http.expectOne(insightsRead);
       expect(request.request.params.keys()).toEqual([]);
       request.flush({ menu: 'insights', available: false, status: 'Session insights need the chat session id' });
+    });
+  });
+
+  describe('timeline follow', () => {
+    class FakeEventSource {
+      static last: FakeEventSource;
+      readonly listeners: { [type: string]: (event: MessageEvent) => void } = {};
+      onerror: (() => void) | null = null;
+      closed = 0;
+      constructor(readonly url: string) { FakeEventSource.last = this; }
+      addEventListener(type: string, listener: (event: MessageEvent) => void) { this.listeners[type] = listener; }
+      close() { this.closed++; }
+      emit(type: string, data: string) { this.listeners[type]({ data } as MessageEvent); }
+    }
+    let original: typeof EventSource;
+    beforeEach(() => {
+      original = window.EventSource;
+      (window as any).EventSource = FakeEventSource;
+    });
+    afterEach(() => (window as any).EventSource = original);
+
+    it('relays each journal page, then the end, and closes the stream at the end', () => {
+      const events: TimelineFollowEvent[] = [];
+      let completed = false;
+      service.followTimeline('web 1', '/work/project').subscribe({
+        next: event => events.push(event), complete: () => completed = true });
+      const source = FakeEventSource.last;
+      expect(source.url).toContain('/agents/chat/timeline/stream?');
+      const params = new URLSearchParams(source.url.substring(source.url.indexOf('?') + 1));
+      expect(params.get('sessionId')).toBe('web 1');
+      expect(params.get('workingDirectory')).toBe('/work/project');
+
+      source.emit('timeline', JSON.stringify({ type: 'timeline', text: 'Timeline page 1', at: '2026-11-25T10:00:00Z' }));
+      source.emit('timeline', 'not json');
+      source.emit('timeline_end', JSON.stringify({ type: 'timeline_end', reason: 'Follow stopped.' }));
+      expect(events).toEqual([
+        { type: 'timeline', text: 'Timeline page 1', reason: undefined, at: '2026-11-25T10:00:00Z' },
+        { type: 'timeline_end', text: undefined, reason: 'Follow stopped.', at: undefined }]);
+      expect(completed).toBeTrue();
+      expect(source.closed).toBeGreaterThan(0);
+    });
+
+    it('errors on a dropped stream instead of reconnecting, and unsubscribing closes it', () => {
+      let failure: Error | undefined;
+      service.followTimeline('web-1').subscribe({ error: error => failure = error });
+      const dropped = FakeEventSource.last;
+      expect(dropped.url).not.toContain('workingDirectory');
+      dropped.onerror!();
+      expect(failure?.message).toBe('Timeline follow disconnected');
+      expect(dropped.closed).toBeGreaterThan(0);
+      expect(FakeEventSource.last).toBe(dropped);
+
+      const subscription = service.followTimeline('web-1').subscribe();
+      const open = FakeEventSource.last;
+      expect(open.closed).toBe(0);
+      subscription.unsubscribe();
+      expect(open.closed).toBe(1);
     });
   });
 

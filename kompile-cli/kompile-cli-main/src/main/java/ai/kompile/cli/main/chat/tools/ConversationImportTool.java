@@ -63,11 +63,11 @@ public class ConversationImportTool implements CliTool {
 
     @Override
     public String description() {
-        return "Import conversations from external CLI tools into kompile's transcript format. " +
-                "Supports Claude Code (~/.claude/projects/), OpenCode (SQLite database), " +
-                "Codex (~/.codex/history.jsonl), and Qwen (~/.qwen/projects/). " +
+        return "Import conversations from external CLI/IDE harnesses into kompile's transcript format. " +
+                "Supports Claude Code (claude-code), Codex (codex), Gemini (gemini), OpenCode (opencode), " +
+                "Antigravity (agy), Pi (pi), Qwen (qwen), Cursor (cursor), Aider (aider), Cline (cline), and Continue (continue). " +
                 "Use 'discover' to find available sources, 'list' to see conversations from a source, " +
-                "'import' to import a specific conversation, or 'import-all' to import everything from a source.";
+                "'import' to import a specific conversation, or 'import-all' (with source='<id>' or source='all') to import everything.";
     }
 
     @Override
@@ -83,7 +83,7 @@ public class ConversationImportTool implements CliTool {
 
         ObjectNode source = props.putObject("source");
         source.put("type", "string");
-        source.put("description", "Source to import from: 'claude-code', 'opencode', or 'codex'. Required for 'list', 'import', and 'import-all'.");
+        source.put("description", "Source harness id: 'claude-code', 'codex', 'gemini', 'opencode', 'agy', 'pi', 'qwen', 'cursor', 'aider', 'cline', 'continue', or 'all' (for import-all across every detected harness).");
 
         ObjectNode conversationId = props.putObject("conversation_id");
         conversationId.put("type", "string");
@@ -225,7 +225,10 @@ public class ConversationImportTool implements CliTool {
 
     private ToolResult doImportAll(String source) {
         if (source.isEmpty()) {
-            return ToolResult.error("'source' is required for 'import-all' action.");
+            return ToolResult.error("'source' is required for 'import-all' action (use a harness id or 'all').");
+        }
+        if ("all".equalsIgnoreCase(source)) {
+            return doImportAllDetected();
         }
         ChatSourceAdapter adapter = ChatSourceRegistry.getInstance().find(source).orElse(null);
         if (adapter == null) {
@@ -262,6 +265,46 @@ public class ConversationImportTool implements CliTool {
         } catch (IOException e) {
             return ToolResult.error("Failed to import-all from " + source + ": " + e.getMessage());
         }
+    }
+
+    private ToolResult doImportAllDetected() {
+        AggregateChatSourceService aggregate = new AggregateChatSourceService();
+        List<SourceInfo> infos = aggregate.discoverAll();
+        int totalImported = 0;
+        int totalSkipped = 0;
+        int totalFailed = 0;
+        int sourcesImported = 0;
+        StringBuilder details = new StringBuilder();
+        for (SourceInfo info : infos) {
+            if ("kompile".equalsIgnoreCase(info.source()) || !info.available() || info.sessionCount() <= 0) {
+                continue;
+            }
+            ToolResult single = doImportAll(info.source());
+            sourcesImported++;
+            if (single.getMetadata() != null) {
+                Object imp = single.getMetadata().get("imported");
+                Object skip = single.getMetadata().get("skipped");
+                Object fail = single.getMetadata().get("failed");
+                if (imp instanceof Number n) totalImported += n.intValue();
+                if (skip instanceof Number n) totalSkipped += n.intValue();
+                if (fail instanceof Number n) totalFailed += n.intValue();
+            } else if (single.isError()) {
+                totalFailed++;
+            }
+            details.append("[").append(info.source()).append("] ").append(single.getOutput()).append("\n");
+        }
+        if (sourcesImported == 0) {
+            return ToolResult.success("conversation_import: import-all all",
+                    "No external harness conversations found to import.",
+                    Map.of("imported", 0, "skipped", 0, "failed", 0, "sources", 0));
+        }
+        return ToolResult.success(
+                "conversation_import: import-all all",
+                "Imported " + totalImported + " conversation(s) across " + sourcesImported
+                        + " detected harness source(s) (skipped " + totalSkipped
+                        + ", failed " + totalFailed + "):\n\n" + details,
+                Map.of("imported", totalImported, "skipped", totalSkipped,
+                        "failed", totalFailed, "sources", sourcesImported));
     }
 
     private ToolResult buildImportResult(String source, int imported, int skipped,

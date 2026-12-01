@@ -97,12 +97,36 @@ class ChatMemoryTranscriptSearchTest {
 
     @Test void wholeWordCheckMatchesRegexWordBoundaries() {
         String[] texts = {"stall", "a stall here", "stalls only", "prestall", "x_stall", "stall_y",
-                "stall9", "(stall)", "stalls then stall.", "", "sta", "über-stall", "éstall"};
+                "stall9", "(stall)", "stalls then stall.", "", "sta", "über-stall", "éstall",
+                "A STALL here"};
         for (String text : texts) {
-            int first = text.indexOf("stall");
-            boolean expected = Pattern.compile("\\bstall\\b").matcher(text).find();
+            int first = ChatMemory.indexOfIgnoreCase(text, "stall", 0);
+            boolean expected = Pattern.compile("(?i)\\bstall\\b").matcher(text).find();
             boolean actual = first >= 0 && ChatMemory.containsWord(text, "stall", first);
             assertEquals(expected, actual, text);
         }
+    }
+
+    @Test void transcriptCacheBoundsSessionsAndCharsPreferringMostRecent() throws Exception {
+        Path conversationsDir = Path.of(System.getProperty("user.home"), ".kompile", "conversations");
+        seedTranscript("older-session", "older alpha topic " + "a".repeat(300), "older reply " + "b".repeat(300));
+        Files.setLastModifiedTime(conversationsDir.resolve("older-session.txt"),
+                java.nio.file.attribute.FileTime.fromMillis(1_000_000L));
+        seedTranscript("middle-session", "middle beta topic " + "c".repeat(300), "middle reply " + "d".repeat(300));
+        Files.setLastModifiedTime(conversationsDir.resolve("middle-session.txt"),
+                java.nio.file.attribute.FileTime.fromMillis(2_000_000L));
+        seedTranscript("newest-session", "newest gamma topic " + "e".repeat(300), "newest reply " + "f".repeat(300));
+        Files.setLastModifiedTime(conversationsDir.resolve("newest-session.txt"),
+                java.nio.file.attribute.FileTime.fromMillis(3_000_000L));
+
+        ChatMemory memory = new ChatMemory(null, "current-session", true, project);
+        memory.refreshCacheIfNeeded(2, 900, 120);
+
+        assertEquals(2, memory.cachedSessionCount(), "session count must honor maxSessions");
+        assertTrue(memory.cachedCharCount() <= 900, "cached chars must honor maxTotalChars");
+        String hitNewest = memory.searchTranscripts("gamma");
+        assertNotNull(hitNewest);
+        assertTrue(hitNewest.contains("newest-session"), hitNewest);
+        assertNull(memory.searchTranscripts("alpha"), "oldest session beyond cap should not be loaded");
     }
 }

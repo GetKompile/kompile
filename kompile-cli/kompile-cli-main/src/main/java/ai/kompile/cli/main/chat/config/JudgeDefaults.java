@@ -53,7 +53,9 @@ public final class JudgeDefaults {
     }
 
     public static Path configPath(ChatConfig.Scope scope, Path projectRoot) {
-        return ChatConfig.configPath(scope, projectRoot).resolveSibling(CONFIG_FILE);
+        return scope == ChatConfig.Scope.GLOBAL
+                ? ChatConfig.globalConfigPath().resolveSibling(CONFIG_FILE)
+                : ChatConfig.projectConfigPath(projectRoot).resolveSibling(CONFIG_FILE);
     }
 
     public static Selection configured(String provider, Path projectRoot) {

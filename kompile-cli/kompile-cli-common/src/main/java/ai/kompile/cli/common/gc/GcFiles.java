@@ -51,6 +51,35 @@ final class GcFiles {
         return bytes[0];
     }
 
+    /**
+     * Single-pass tree stats: {@code [0] = total regular-file bytes}, {@code [1] = latest mtime millis}.
+     * Never follows symlinks and skips entries that vanish underneath a scan.
+     */
+    static long[] stats(Path path) throws IOException {
+        if (path == null || !Files.exists(path, NOFOLLOW_LINKS)) return new long[]{0L, 0L};
+        long[] result = {0L, Files.getLastModifiedTime(path, NOFOLLOW_LINKS).toMillis()};
+        Files.walkFileTree(path, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                if (attributes.isRegularFile()) {
+                    result[0] += attributes.size();
+                    long mtime = attributes.lastModifiedTime().toMillis();
+                    if (mtime > result[1]) result[1] = mtime;
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult visitFileFailed(Path file, IOException failure) {
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return result;
+    }
+
+    /** Latest modification time across a file or directory tree without following symlinks. */
+    static long lastModified(Path path) throws IOException {
+        return stats(path)[1];
+    }
+
     /** Deletes a file, link or whole directory tree. A link is removed, never its target. */
     static void delete(Path path) throws IOException {
         Files.walkFileTree(path, new SimpleFileVisitor<>() {

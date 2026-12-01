@@ -88,6 +88,14 @@ public interface ChatProvider {
     default boolean localOnly() {
         return false;
     }
+
+    /**
+     * The vendor this provider is a route of. A route of another vendor (Gemini's Code Assist
+     * loop) is reached through that vendor's authentication methods, never listed as a vendor.
+     */
+    default String vendorId() {
+        return id();
+    }
 }
 
 abstract class StaticChatProvider implements ChatProvider {
@@ -126,9 +134,13 @@ abstract class StaticChatProvider implements ChatProvider {
 
 }
 
+/**
+ * The descriptor of OpenAI's ChatGPT-login route ({@code openai} + {@code oauth}), keyed by
+ * {@link ChatConfig#OPENAI_SUBSCRIPTION_ROUTE}. Never listed as a provider of its own.
+ */
 final class OpenAiCodexChatProvider extends StaticChatProvider {
     OpenAiCodexChatProvider() {
-        super("openai-codex", "OpenAI Codex", "https://chatgpt.com/backend-api", null);
+        super(ChatConfig.OPENAI_SUBSCRIPTION_ROUTE, "OpenAI (ChatGPT login)", "https://chatgpt.com/backend-api", null);
     }
 
     @Override
@@ -166,6 +178,32 @@ final class KompileLocalChatProvider extends StaticChatProvider {
     @Override
     public ModelDiscovery.Strategy modelDiscoveryStrategy() {
         return ProviderModelDiscoveryStrategies.kompileLocal();
+    }
+
+    @Override
+    public boolean modelDiscoveryRequiresBaseUrl() {
+        return false;
+    }
+}
+
+final class KompilePeerChatProvider extends StaticChatProvider {
+    KompilePeerChatProvider() {
+        super("kompile-peer", "Kompile peer model", null, null);
+    }
+
+    @Override
+    public boolean localOnly() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsApiKey() {
+        return false;
+    }
+
+    @Override
+    public ModelDiscovery.Strategy modelDiscoveryStrategy() {
+        return ProviderModelDiscoveryStrategies.kompilePeer();
     }
 
     @Override

@@ -26,6 +26,7 @@ import ai.kompile.cli.main.chat.CrawlCommand;
 import ai.kompile.cli.main.chat.EnforcerCommand;
 import ai.kompile.cli.main.chat.LiteChatCommand;
 import ai.kompile.cli.main.chat.PassthroughCommand;
+import ai.kompile.cli.main.chat.ProcessesCommand;
 import ai.kompile.cli.main.chat.ResumeAllCommand;
 import ai.kompile.cli.main.chat.ResumeCommand;
 import ai.kompile.cli.main.chat.SessionCommand;
@@ -53,6 +54,10 @@ import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.kclaw.KclawCommand;
 import ai.kompile.cli.main.knowledge.KnowledgeCommand;
 import ai.kompile.cli.main.manage.ManageComponents;
+import ai.kompile.cli.main.models.LocalModelsCommand;
+import ai.kompile.cli.main.onboarding.ExplainCommand;
+import ai.kompile.cli.main.onboarding.OnboardCommand;
+import ai.kompile.cli.main.sources.SourcesCommand;
 import ai.kompile.cli.main.pipeline.PipelineMain;
 import ai.kompile.cli.main.project.ProjectCommand;
 import ai.kompile.cli.main.run.RunCommand;
@@ -62,12 +67,12 @@ import ai.kompile.cli.main.serve.ServeCommand;
 import ai.kompile.cli.main.status.StatusCommand;
 import ai.kompile.cli.main.sync.SyncCommand;
 import ai.kompile.cli.main.telemetry.TelemetryCommand;
+import ai.kompile.cli.main.usage.UsageCommand;
 import ai.kompile.cli.main.uninstall.UnInstallMain;
 import ai.kompile.cli.main.cloud.CloudCommand;
 import ai.kompile.cli.main.web.WebCommand;
 import ai.kompile.cli.common.logs.RetentionSweeper;
 import ai.kompile.cli.plugin.api.CliCommandRegistrar;
-import ai.kompile.embedding.anserini.subprocess.EmbeddingSubprocessMain;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
@@ -84,6 +89,9 @@ import java.util.concurrent.Callable;
                 UpdateCommand.class,
                 Bootstrap.class,
                 Init.class,
+                ExplainCommand.class,
+                OnboardCommand.class,
+                SourcesCommand.class,
                 ConfigureCommand.class,
                 ConfigMain.class,
                 AuthCommand.class,
@@ -95,6 +103,7 @@ import java.util.concurrent.Callable;
                 InstallMain.class,
                 UnInstallMain.class,
                 ManageComponents.class,
+                LocalModelsCommand.class,
                 SdkMain.class,
                 PipelineMain.class,
                 // Chat and agent commands
@@ -103,6 +112,7 @@ import java.util.concurrent.Callable;
                 ExecCommand.class,
                 LiteChatCommand.class,
                 SessionCommand.class,
+                ProcessesCommand.class,
                 PassthroughCommand.class,
                 ResumeCommand.class,
                 ResumeAllCommand.class,
@@ -130,7 +140,9 @@ import java.util.concurrent.Callable;
                 StatusCommand.class,
                 SyncCommand.class,
                 ai.kompile.cli.main.sync.PeerCommand.class,
+                BlobStoreCommand.class,
                 TelemetryCommand.class,
+                UsageCommand.class,
                 DoctorCommand.class
         },
         mixinStandardHelpOptions = true,
@@ -160,9 +172,17 @@ public class MainCommand implements Callable<Integer> {
 
 
     public static void main(String...args) {
+        // Resolve OS mount symlinks in user.home (e.g. Bazzite /home -> /var/home) before
+        // any subsystem reads System.getProperty("user.home") or initializes log paths.
+        ai.kompile.cli.common.KompileHome.normalizeUserHomeProperty();
         // Native-provider PreToolUse hooks need only the deterministic policy, not CLI/JNI startup.
         if (args.length == 1 && ai.kompile.cli.main.chat.enforcer.ShellMandateHook.ARGUMENT.equals(args[0])) {
             System.exit(ai.kompile.cli.main.chat.enforcer.ShellMandateHook.run(System.in, System.err));
+            return;
+        }
+        // Claude Code Stop hook: hold the turn open until the agent has called memory.
+        if (args.length == 1 && ai.kompile.cli.main.chat.enforcer.MemoryResponseHook.ARGUMENT.equals(args[0])) {
+            System.exit(ai.kompile.cli.main.chat.enforcer.MemoryResponseHook.run(System.in, System.err));
             return;
         }
         // Must run before any org.jline.utils.AttributedString use anywhere in the
@@ -192,14 +212,17 @@ public class MainCommand implements Callable<Integer> {
         // normal CLI bootstrap so re-executing this binary cannot accidentally enter picocli or
         // contact a model-staging service.
         if (isEmbeddingSubprocessRequest(effectiveArgs)) {
-            EmbeddingSubprocessMain.main(Arrays.copyOfRange(effectiveArgs, 1, effectiveArgs.length));
+            dispatchEmbeddingSubprocess(Arrays.copyOfRange(effectiveArgs, 1, effectiveArgs.length));
             return;
         }
 
-        // Native payloads are deliberately excluded from every Graal image. The CLI
-        // owns only its manifest-declared direct JNI closure; CUDA/ND4J initialization
-        // belongs to the model-serving subprocesses spawned on demand.
-        NativeLibraryResolver.bootstrapCoreOrThrow();
+        // Native payloads are deliberately excluded from every Graal image and from the
+        // slim JVM cli-harness. Only resolve JavaCPP/ND4J native libraries when running in
+        // a native image or when the local-runtime companion is on the classpath.
+        if (ai.kompile.utils.NativeImageInfo.isRunningInNativeImage()
+                || InstalledCliExtensions.isLocalRuntimePresent()) {
+            NativeLibraryResolver.bootstrapCoreOrThrow();
+        }
 
         // Automatic log retention for process output (agent/subprocess/crawl runs).
         // Transcripts are intentionally excluded and handled separately. Bounded and
@@ -235,6 +258,8 @@ public class MainCommand implements Callable<Integer> {
             // Shade plugin classloader can lose picocli inner classes during shutdown
             exitCode = 0;
         }
+        // Release the parsed command graph before any fallback restart supervisor blocks.
+        commandLine = null;
         // A requested reset starts a fresh process on the inherited terminal only
         // after execute() has returned through normal chat/session cleanup.
         exitCode = SessionRestartLauncher.finishRestart(exitCode);
@@ -257,6 +282,22 @@ public class MainCommand implements Callable<Integer> {
 
     static boolean isEmbeddingSubprocessRequest(String[] args) {
         return args != null && args.length > 0 && "--subprocess=embedding".equals(args[0]);
+    }
+
+    private static void dispatchEmbeddingSubprocess(String[] subArgs) {
+        try {
+            Class<?> mainClass = Class.forName(
+                    "ai.kompile.embedding.anserini.subprocess.EmbeddingSubprocessMain");
+            mainClass.getMethod("main", String[].class).invoke(null, (Object) subArgs);
+        } catch (ClassNotFoundException e) {
+            System.err.println("Local embedding subprocess requires kompile-local-runtime. "
+                    + "Install it with: kompile install local-runtime");
+            System.exit(1);
+        } catch (Exception e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            cause.printStackTrace(System.err);
+            System.exit(1);
+        }
     }
 
     /**

@@ -51,7 +51,7 @@ public class ModelPerformanceStore {
     /** Number of records added since last flush to disk. */
     private volatile int dirtyCount;
     /** Auto-flush threshold: save after this many new records. 0 = disabled. */
-    private volatile int autoFlushInterval = 5;
+    private volatile int autoFlushInterval = 25;
 
     /** Tracks whether loadFromFile() has been called — enables deferred loading. */
     private volatile boolean loaded;
@@ -471,7 +471,7 @@ public class ModelPerformanceStore {
                 data.savedAt = Instant.now().toString();
                 Path temporary = Files.createTempFile(parent, ".perf-data-", ".tmp");
                 try {
-                    mapper.writerWithDefaultPrettyPrinter().writeValue(temporary.toFile(), data);
+                    mapper.writeValue(temporary.toFile(), data);
                     try {
                         Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
                                 StandardCopyOption.REPLACE_EXISTING);
@@ -539,6 +539,18 @@ public class ModelPerformanceStore {
             Path recovery = file.resolveSibling(file.getFileName()
                     + ".corrupt-" + System.currentTimeMillis());
             Files.copy(file, recovery, StandardCopyOption.REPLACE_EXISTING);
+            Path parent = file.getParent();
+            if (parent != null) {
+                String prefix = file.getFileName() + ".corrupt-";
+                try (var stream = Files.list(parent)) {
+                    List<Path> copies = stream
+                            .filter(p -> Files.isRegularFile(p) && p.getFileName().toString().startsWith(prefix))
+                            .sorted(Comparator.comparing((Path p) -> p.getFileName().toString()).reversed())
+                            .skip(2)
+                            .toList();
+                    for (Path old : copies) Files.deleteIfExists(old);
+                }
+            }
         } catch (IOException ignored) {
             // The following atomic replacement still restores a readable live store.
         }

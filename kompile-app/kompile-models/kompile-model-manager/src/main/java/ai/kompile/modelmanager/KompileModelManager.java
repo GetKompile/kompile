@@ -89,6 +89,7 @@ public class KompileModelManager {
 
     private final Path baseCachePath;
     private final ObjectMapper objectMapper;
+    private volatile String huggingFaceBaseUrl = "https://huggingface.co";
 
     // Cached registry
     private volatile JsonNode cachedRegistry;
@@ -1447,6 +1448,12 @@ public class KompileModelManager {
      * @return Path to the downloaded model directory
      * @throws IOException if the download fails
      */
+    void setHuggingFaceBaseUrlForTest(String baseUrl) {
+        this.huggingFaceBaseUrl = baseUrl == null || baseUrl.isBlank()
+                ? "https://huggingface.co"
+                : baseUrl.replaceAll("/+$", "");
+    }
+
     public Path downloadPipelineModel(String huggingFaceRepoId, String revision, String hfToken,
                                       Consumer<String> progressConsumer)
             throws IOException {
@@ -1455,7 +1462,8 @@ public class KompileModelManager {
         Files.createDirectories(modelDir);
 
         // Build the HuggingFace Hub URL base
-        String baseUrl = "https://huggingface.co/" + huggingFaceRepoId + "/resolve/" + effectiveRevision;
+        String origin = huggingFaceBaseUrl.replaceAll("/+$", "");
+        String baseUrl = origin + "/" + huggingFaceRepoId + "/resolve/" + effectiveRevision;
 
         // Files to try downloading (standard HuggingFace repo layout)
         String[] candidateFiles = {
@@ -1466,6 +1474,7 @@ public class KompileModelManager {
             "added_tokens.json",
             "chat_template.jinja",
             "generation_config.json",
+            "vocab.txt",
             "model.safetensors",
             "model.safetensors.index.json",
             "pytorch_model.bin",
@@ -1476,52 +1485,21 @@ public class KompileModelManager {
         boolean anyDownloaded = false;
         HttpClient httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(30))
-                .followRedirects(HttpClient.Redirect.ALWAYS)
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
 
         for (String fileName : candidateFiles) {
             String fileUrl = baseUrl + "/" + fileName;
             Path destPath = modelDir.resolve(fileName);
 
-            if (Files.exists(destPath)) {
+            if (Files.isRegularFile(destPath)) {
                 if (progressConsumer != null) progressConsumer.accept("Cached: " + fileName);
                 anyDownloaded = true;
                 continue;
             }
-
-            try {
-                var requestBuilder = HttpRequest.newBuilder()
-                        .uri(URI.create(fileUrl))
-                        .timeout(Duration.ofMinutes(30))
-                        .GET();
-                if (hfToken != null && !hfToken.isBlank()) {
-                    requestBuilder.header("Authorization", "Bearer " + hfToken);
-                }
-
-                var response = httpClient.send(requestBuilder.build(),
-                        HttpResponse.BodyHandlers.ofInputStream());
-
-                if (response.statusCode() == 200) {
-                    if (progressConsumer != null) progressConsumer.accept("Downloading: " + fileName);
-                    try (var in = response.body()) {
-                        Files.copy(in, destPath,
-                                StandardCopyOption.REPLACE_EXISTING);
-                    }
-                    anyDownloaded = true;
-                    if (progressConsumer != null) progressConsumer.accept("Downloaded: " + fileName);
-                }
-                // 404/401 = file doesn't exist in this repo, skip silently
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Download interrupted", e);
-            } catch (Exception e) {
-                LOGGER.debug("Could not download {}: {}", fileUrl, e.getMessage());
+            if (downloadSingleFile(fileUrl, destPath, httpClient, hfToken, progressConsumer)) {
+                anyDownloaded = true;
             }
-        }
-
-        if (!anyDownloaded) {
-            throw new IOException("Could not download any files for model: " + huggingFaceRepoId
-                    + ". Check the model ID and ensure the model exists on HuggingFace Hub.");
         }
 
         // Sharded safetensors repositories split weights across
@@ -1532,10 +1510,276 @@ public class KompileModelManager {
                 modelDir.resolve("model.safetensors.index.json"),
                 baseUrl, modelDir, httpClient, hfToken, progressConsumer);
 
+        // Real HuggingFace GGUF repos (e.g., Qwen/Qwen2.5-0.5B-Instruct-GGUF) name files by
+        // quantization (qwen2.5-0.5b-instruct-q4_k_m.gguf) and ONNX repos often place weights
+        // under onnx/model.onnx. When fixed candidate probing did not find a weight file, discover
+        // actual repository files through the HuggingFace Hub tree API.
+        if (!hasCachedWeightFile(modelDir)) {
+            anyDownloaded |= downloadDiscoveredHuggingFaceWeights(
+                    origin, huggingFaceRepoId, effectiveRevision, baseUrl, modelDir,
+                    httpClient, hfToken, progressConsumer);
+        }
+
+        if (!anyDownloaded || !hasCachedWeightFile(modelDir)) {
+            throw new IOException("Could not download model weights for: " + huggingFaceRepoId
+                    + ". Check the model ID and ensure the model exists on HuggingFace Hub"
+                    + (hfToken == null || hfToken.isBlank()
+                    ? " (set HF_TOKEN or configure huggingface auth for gated repositories)." : "."));
+        }
+
         if (progressConsumer != null) {
             progressConsumer.accept("Model saved to: " + modelDir);
         }
         return modelDir;
+    }
+
+    private boolean downloadDiscoveredHuggingFaceWeights(
+            String origin,
+            String huggingFaceRepoId,
+            String revision,
+            String resolveBaseUrl,
+            Path modelDir,
+            HttpClient httpClient,
+            String hfToken,
+            Consumer<String> progressConsumer) throws IOException {
+        List<HfTreeEntry> rootEntries = listHuggingFaceTree(origin, huggingFaceRepoId, revision, "", httpClient, hfToken);
+        if (rootEntries.isEmpty()) {
+            return false;
+        }
+        List<HfTreeEntry> ggufMain = new ArrayList<>();
+        List<HfTreeEntry> ggufMmproj = new ArrayList<>();
+        List<HfTreeEntry> sdzFiles = new ArrayList<>();
+        List<HfTreeEntry> onnxFiles = new ArrayList<>();
+        List<HfTreeEntry> auxiliaryFiles = new ArrayList<>();
+        boolean hasOnnxSubdir = false;
+        for (HfTreeEntry entry : rootEntries) {
+            if ("directory".equalsIgnoreCase(entry.type())) {
+                if ("onnx".equalsIgnoreCase(entry.path())) {
+                    hasOnnxSubdir = true;
+                }
+                continue;
+            }
+            String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
+            if (lower.endsWith(".gguf")) {
+                if (lower.contains("mmproj")) {
+                    ggufMmproj.add(entry);
+                } else {
+                    ggufMain.add(entry);
+                }
+            } else if (lower.endsWith(".sdz")) {
+                sdzFiles.add(entry);
+            } else if (lower.endsWith(".onnx")) {
+                onnxFiles.add(entry);
+            } else if (isAuxiliaryModelFile(lower)) {
+                auxiliaryFiles.add(entry);
+            }
+        }
+
+        List<String> selectedPaths = new ArrayList<>();
+        if (!ggufMain.isEmpty()) {
+            selectedPaths.add(selectPreferredGguf(ggufMain).path());
+            if (!ggufMmproj.isEmpty()) {
+                selectedPaths.add(selectPreferredGguf(ggufMmproj).path());
+            }
+        } else if (!sdzFiles.isEmpty()) {
+            for (HfTreeEntry entry : sdzFiles) {
+                selectedPaths.add(entry.path());
+            }
+        } else {
+            if (onnxFiles.isEmpty() && hasOnnxSubdir) {
+                List<HfTreeEntry> onnxDirEntries = listHuggingFaceTree(
+                        origin, huggingFaceRepoId, revision, "onnx", httpClient, hfToken);
+                for (HfTreeEntry entry : onnxDirEntries) {
+                    if (!"file".equalsIgnoreCase(entry.type())) continue;
+                    String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
+                    if (lower.endsWith(".onnx")) {
+                        onnxFiles.add(entry);
+                    } else if (isAuxiliaryModelFile(lower)) {
+                        auxiliaryFiles.add(entry);
+                    }
+                }
+            }
+            if (!onnxFiles.isEmpty()) {
+                selectedPaths.add(selectPreferredOnnx(onnxFiles).path());
+            }
+        }
+        if (selectedPaths.isEmpty()) {
+            return false;
+        }
+        for (HfTreeEntry aux : auxiliaryFiles) {
+            selectedPaths.add(aux.path());
+        }
+
+        boolean downloadedAny = false;
+        Path normalizedDir = modelDir.toAbsolutePath().normalize();
+        for (String repoPath : new java.util.LinkedHashSet<>(selectedPaths)) {
+            if (!isSafeRepoRelativePath(repoPath)) {
+                LOGGER.warn("Skipping unsafe HuggingFace tree path: {}", repoPath);
+                continue;
+            }
+            String localName = repoPath.contains("/")
+                    ? repoPath.substring(repoPath.lastIndexOf('/') + 1)
+                    : repoPath;
+            Path destPath = normalizedDir.resolve(localName).normalize();
+            if (!destPath.startsWith(normalizedDir)) {
+                continue;
+            }
+            if (Files.isRegularFile(destPath)) {
+                if (progressConsumer != null) progressConsumer.accept("Cached: " + localName);
+                downloadedAny = true;
+                continue;
+            }
+            String encodedPath = encodeRepoPath(repoPath);
+            downloadedAny |= downloadSingleFile(
+                    resolveBaseUrl + "/" + encodedPath, destPath, httpClient, hfToken, progressConsumer);
+        }
+        return downloadedAny;
+    }
+
+    private record HfTreeEntry(String type, String path, long size) { }
+
+    private List<HfTreeEntry> listHuggingFaceTree(
+            String origin,
+            String repoId,
+            String revision,
+            String subpath,
+            HttpClient httpClient,
+            String hfToken) throws IOException {
+        String apiUrl = origin + "/api/models/" + repoId + "/tree/" + revision
+                + (subpath == null || subpath.isBlank() ? "" : "/" + encodeRepoPath(subpath));
+        try {
+            var requestBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(apiUrl))
+                    .timeout(Duration.ofSeconds(30))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "Kompile-ModelManager/1.0")
+                    .GET();
+            if (hfToken != null && !hfToken.isBlank()) {
+                requestBuilder.header("Authorization", "Bearer " + hfToken.trim());
+            }
+            var response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                LOGGER.debug("HuggingFace tree API returned HTTP {} for {}", response.statusCode(), apiUrl);
+                return List.of();
+            }
+            JsonNode tree = objectMapper.readTree(response.body());
+            if (!tree.isArray()) {
+                return List.of();
+            }
+            List<HfTreeEntry> entries = new ArrayList<>();
+            for (JsonNode item : tree) {
+                String type = item.path("type").asText("");
+                String path = item.path("path").asText("");
+                long size = item.path("size").asLong(0L);
+                if (!path.isBlank()) {
+                    entries.add(new HfTreeEntry(type, path, size));
+                }
+            }
+            return entries;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while listing HuggingFace repository " + repoId, e);
+        } catch (Exception e) {
+            LOGGER.debug("Could not list HuggingFace tree {}: {}", apiUrl, e.getMessage());
+            return List.of();
+        }
+    }
+
+    static String selectPreferredGgufPath(List<String> paths) {
+        List<HfTreeEntry> entries = paths.stream().map(p -> new HfTreeEntry("file", p, 0L)).toList();
+        return selectPreferredGguf(entries).path();
+    }
+
+    private static HfTreeEntry selectPreferredGguf(List<HfTreeEntry> candidates) {
+        return candidates.stream()
+                .min(Comparator.comparingInt((HfTreeEntry e) -> ggufQuantizationRank(e.path()))
+                        .thenComparingLong(e -> e.size() > 0 ? e.size() : Long.MAX_VALUE)
+                        .thenComparing(HfTreeEntry::path))
+                .orElseThrow();
+    }
+
+    private static int ggufQuantizationRank(String path) {
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("q4_k_m")) return 0;
+        if (lower.contains("q4_k_s")) return 1;
+        if (lower.contains("q5_k_m")) return 2;
+        if (lower.contains("q5_k_s")) return 3;
+        if (lower.contains("q6_k")) return 4;
+        if (lower.contains("q8_0")) return 5;
+        if (lower.contains("q4_0")) return 6;
+        if (lower.contains("f16") || lower.contains("fp16")) return 7;
+        if (lower.contains("bf16")) return 8;
+        if (lower.contains("f32") || lower.contains("fp32")) return 9;
+        return 10;
+    }
+
+    private static HfTreeEntry selectPreferredOnnx(List<HfTreeEntry> candidates) {
+        return candidates.stream()
+                .min(Comparator.comparingInt((HfTreeEntry e) -> {
+                            String name = e.path().toLowerCase(java.util.Locale.ROOT);
+                            if (name.equals("model.onnx") || name.endsWith("/model.onnx")) return 0;
+                            if (!name.contains("quantized") && !name.contains("int8") && !name.contains("q4")) return 1;
+                            return 2;
+                        })
+                        .thenComparing(HfTreeEntry::path))
+                .orElseThrow();
+    }
+
+    private static boolean isAuxiliaryModelFile(String lowerPath) {
+        String name = lowerPath.contains("/")
+                ? lowerPath.substring(lowerPath.lastIndexOf('/') + 1)
+                : lowerPath;
+        return name.equals("tokenizer.json")
+                || name.equals("tokenizer_config.json")
+                || name.equals("special_tokens_map.json")
+                || name.equals("added_tokens.json")
+                || name.equals("chat_template.jinja")
+                || name.equals("generation_config.json")
+                || name.equals("config.json")
+                || name.equals("vocab.txt");
+    }
+
+    private static boolean isSafeRepoRelativePath(String path) {
+        if (path == null || path.isBlank() || path.startsWith("/") || path.contains("\\")) {
+            return false;
+        }
+        for (String segment : path.split("/")) {
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String encodeRepoPath(String repoPath) {
+        String[] parts = repoPath.split("/");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('/');
+            sb.append(java.net.URLEncoder.encode(parts[i], java.nio.charset.StandardCharsets.UTF_8)
+                    .replace("+", "%20"));
+        }
+        return sb.toString();
+    }
+
+    private static boolean hasCachedWeightFile(Path modelDir) {
+        if (!Files.isDirectory(modelDir)) {
+            return false;
+        }
+        try (var modelFiles = Files.walk(modelDir, 2)) {
+            return modelFiles
+                    .filter(Files::isRegularFile)
+                    .anyMatch(p -> {
+                        String name = p.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                        return !name.endsWith(".part") && (name.endsWith(".safetensors")
+                                || name.endsWith(".gguf")
+                                || name.endsWith(".onnx")
+                                || name.endsWith(".sdz")
+                                || name.endsWith(".bin"));
+                    });
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /**
@@ -1604,21 +1848,58 @@ public class KompileModelManager {
             String hfToken,
             Consumer<String> progressConsumer) throws IOException {
         try {
-            var requestBuilder = HttpRequest.newBuilder()
-                    .uri(URI.create(fileUrl))
-                    .timeout(Duration.ofMinutes(30))
-                    .GET();
-            if (hfToken != null && !hfToken.isBlank()) {
-                requestBuilder.header("Authorization", "Bearer " + hfToken);
+            URI initialUri = URI.create(fileUrl);
+            URI currentUri = initialUri;
+            HttpResponse<InputStream> response = null;
+            for (int redirect = 0; redirect <= 8; redirect++) {
+                var requestBuilder = HttpRequest.newBuilder()
+                        .uri(currentUri)
+                        .timeout(Duration.ofMinutes(30))
+                        .header("User-Agent", "Kompile-ModelManager/1.0")
+                        .GET();
+                if (hfToken != null && !hfToken.isBlank()
+                        && sameAuthOrigin(initialUri, currentUri)) {
+                    requestBuilder.header("Authorization", "Bearer " + hfToken.trim());
+                }
+                response = httpClient.send(requestBuilder.build(),
+                        HttpResponse.BodyHandlers.ofInputStream());
+                int status = response.statusCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    try (var ignored = response.body()) {
+                        // Drain/close redirect body before following.
+                    }
+                    String location = response.headers().firstValue("Location").orElse(null);
+                    if (location == null || location.isBlank()) {
+                        return false;
+                    }
+                    currentUri = currentUri.resolve(location);
+                    continue;
+                }
+                break;
             }
-            var response = httpClient.send(requestBuilder.build(),
-                    HttpResponse.BodyHandlers.ofInputStream());
-            if (response.statusCode() != 200) {
+            if (response == null || response.statusCode() != 200) {
+                if (response != null) {
+                    try (var ignored = response.body()) {
+                        // Close non-200 body.
+                    }
+                }
                 return false;
             }
             if (progressConsumer != null) progressConsumer.accept("Downloading: " + destPath.getFileName());
-            try (var in = response.body()) {
-                Files.copy(in, destPath, StandardCopyOption.REPLACE_EXISTING);
+            Files.createDirectories(destPath.getParent());
+            Path tempPart = Files.createTempFile(destPath.getParent(), destPath.getFileName().toString() + ".", ".part");
+            try {
+                try (var in = response.body()) {
+                    Files.copy(in, tempPart, StandardCopyOption.REPLACE_EXISTING);
+                }
+                try {
+                    Files.move(tempPart, destPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                    Files.move(tempPart, destPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tempPart);
             }
             if (progressConsumer != null) progressConsumer.accept("Downloaded: " + destPath.getFileName());
             return true;
@@ -1631,6 +1912,18 @@ public class KompileModelManager {
             LOGGER.debug("Could not download {}: {}", fileUrl, e.getMessage());
             return false;
         }
+    }
+
+    private static boolean sameAuthOrigin(URI initialUri, URI currentUri) {
+        if (initialUri == null || currentUri == null) return false;
+        String initialHost = initialUri.getHost();
+        String currentHost = currentUri.getHost();
+        if (initialHost == null || currentHost == null) return false;
+        if (initialHost.equalsIgnoreCase(currentHost) && initialUri.getPort() == currentUri.getPort()) {
+            return true;
+        }
+        String lower = currentHost.toLowerCase(java.util.Locale.ROOT);
+        return lower.equals("huggingface.co") || lower.equals("hf.co");
     }
 
     /**
@@ -1649,7 +1942,7 @@ public class KompileModelManager {
      * Check if a pipeline model is cached locally.
      *
      * @param huggingFaceRepoId The HuggingFace repository ID
-     * @return true if the model directory exists and contains a config.json
+     * @return true if the model directory exists and contains runnable/convertible weights
      */
     public boolean isPipelineModelCached(String huggingFaceRepoId) {
         Path modelDir = getPipelineModelDirectory(huggingFaceRepoId);
@@ -1657,25 +1950,29 @@ public class KompileModelManager {
             return false;
         }
 
-        // Must have config.json
-        if (!Files.exists(modelDir.resolve("config.json"))) {
-            return false;
-        }
-
-        // Check for weight files
-        try (var modelFiles = Files.list(modelDir)) {
-            return modelFiles
-                    .anyMatch(p -> {
-                        String name = p.getFileName().toString().toLowerCase();
-                        return name.endsWith(".safetensors") ||
-                               name.endsWith(".gguf") ||
-                               name.endsWith(".onnx") ||
-                               name.endsWith(".sdz") ||
-                               name.endsWith(".bin");
-                    });
+        boolean hasSelfContained = false;
+        boolean hasOtherWeights = false;
+        boolean hasMetadata = Files.isRegularFile(modelDir.resolve("config.json"))
+                || Files.isRegularFile(modelDir.resolve("tokenizer.json"))
+                || Files.isRegularFile(modelDir.resolve("vocab.txt"));
+        try (var modelFiles = Files.walk(modelDir, 2)) {
+            for (Path p : (Iterable<Path>) modelFiles.filter(Files::isRegularFile)::iterator) {
+                String name = p.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                if (name.endsWith(".part")) {
+                    continue;
+                }
+                if (name.endsWith(".gguf") || name.endsWith(".sdz")) {
+                    hasSelfContained = true;
+                    break;
+                }
+                if (name.endsWith(".safetensors") || name.endsWith(".onnx") || name.endsWith(".bin")) {
+                    hasOtherWeights = true;
+                }
+            }
         } catch (IOException e) {
             return false;
         }
+        return hasSelfContained || (hasOtherWeights && hasMetadata);
     }
 
     /**

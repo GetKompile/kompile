@@ -387,6 +387,23 @@ public final class ReminderManager {
         return result;
     }
 
+    /**
+     * The prompt with its leading reminder block moved after the user's text, for a transport
+     * where the message must lead with what the user typed (agy over ACP). A prompt without a
+     * leading block, or with an unterminated one, is returned unchanged.
+     */
+    public static String moveReminderBlockToEnd(String prompt) {
+        if (prompt == null || !prompt.startsWith(OPEN_TAG)) {
+            return prompt;
+        }
+        String request = stripReminderBlock(prompt);
+        if (request.startsWith(OPEN_TAG)) {
+            return prompt;
+        }
+        String block = prompt.substring(0, prompt.length() - request.length()).strip();
+        return request.isBlank() ? block : request.stripTrailing() + "\n\n" + block;
+    }
+
     /** True when line content opens a reminder block (the {@code <kompile_reminders>} open tag). */
     public static boolean opensReminderBlock(String content) {
         return content != null && content.stripLeading().startsWith(OPEN_TAG);

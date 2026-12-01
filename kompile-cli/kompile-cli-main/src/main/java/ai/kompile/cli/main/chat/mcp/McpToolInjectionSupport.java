@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.mcp;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.CliProcessLauncher;
@@ -155,7 +156,7 @@ public final class McpToolInjectionSupport {
     }
 
     private static McpConfig writeConfig(ObjectNode root, String displayTarget, String transport) throws IOException {
-        Path configPath = Files.createTempFile("kompile-mcp-", ".json");
+        Path configPath = SessionTmpPaths.createTempFile("kompile-mcp-", ".json");
         Files.writeString(configPath, OBJECT_MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(root));
         configPath.toFile().deleteOnExit();
         return new McpConfig(configPath.toString(), displayTarget, transport);
@@ -210,6 +211,16 @@ public final class McpToolInjectionSupport {
 
         List<String> buildArgs(Path workingDir) {
             return buildArgs(workingDir, TranscriptLogScope.currentTranscriptId());
+        }
+
+        /**
+         * The stdio server's arguments naming no working directory or transcript: the server
+         * runs in its own working directory and takes its transcript from its environment.
+         */
+        List<String> serverArgs() {
+            List<String> args = new ArrayList<>(prefixArgs);
+            args.add("mcp-stdio");
+            return args;
         }
 
         List<String> buildArgs(Path workingDir, String transcriptId) {

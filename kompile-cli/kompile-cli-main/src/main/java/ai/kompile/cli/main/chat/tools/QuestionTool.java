@@ -19,7 +19,6 @@ package ai.kompile.cli.main.chat.tools;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
@@ -127,8 +126,13 @@ public class QuestionTool implements CliTool {
                 .put("description", "Complete question; self-contained, no context the user has not seen.");
         props.putObject("header").put("type", "string")
                 .put("description", "Very short label shown above the question (max ~30 chars).");
-        ArrayNode options = props.putArray("options");
-        ObjectNode item = options.addObject();
+        // A property schema must be an object. Writing "options" as a bare JSON array made
+        // the whole tool list invalid: Z.AI 400-rejects every request carrying it with a
+        // generic code 1210, so activating the "other" group killed the session.
+        ObjectNode options = props.putObject("options");
+        options.put("type", "array");
+        options.put("description", "Choices; omit for a free-text question.");
+        ObjectNode item = options.putObject("items");
         item.put("type", "object");
         ObjectNode itemProps = item.putObject("properties");
         itemProps.putObject("label").put("type", "string")
@@ -136,7 +140,6 @@ public class QuestionTool implements CliTool {
         itemProps.putObject("description").put("type", "string")
                 .put("description", "Explanation of choice.");
         item.putArray("required").add("label");
-        item.put("description", "Choices; omit for a free-text question.");
         props.putObject("multiple").put("type", "boolean")
                 .put("description", "Allow selecting multiple options (comma-separated).");
         schema.putArray("required").add("question");

@@ -102,7 +102,8 @@ public class ProcessManagementTool implements CliTool {
                 "Shell content reads/writes require dedicated file or memory tools. Filesystem administration " +
                 "(rm, mv, mkdir, chmod) is risk-classified and subject to permissions and judge policy. " +
                 "Actions: list (search/filter/sort/page local and shared processes via query/status/scope/kind, " +
-                "sort_by/sort_dir and offset/limit; compact 20-row pages, max 100; include_details adds log previews), launch (start a background command), " +
+                "sort_by/sort_dir and offset/limit; compact 20-row pages, max 100; include_details adds log previews), launch (start a background command; " +
+                "timeout_minutes kills it after that long, and user-configured limits (/process-config) may kill test runs or long commands — the launch result shows the limit), " +
                 "kill (stop a local process by ID), output (diagnostic snapshot; page, search or grep the full log with process_log), stream (register a completion monitor; never waits or emits live logs), " +
                 "status (detailed info plus recent output), monitor (wake this agent when a process exits — local or any " +
                 "other session's in the kompile pool: a local id, mirror id shared-<owner>-<id>, ownerSession/processId or " +
@@ -152,8 +153,16 @@ public class ProcessManagementTool implements CliTool {
         keepAlive.put("default", false);
         keepAlive.put("description", "For launch: exempt a long-lived quiet command (dev server, watcher) from the "
                 + "watchdog's idle reaping, which otherwise kills a command with no output and no CPU for "
-                + "idleTimeoutMinutes (60 by default). "
-                + "Memory-pressure kills still apply.");
+                + "idleTimeoutMinutes (60 by default) and from maxRuntimeMinutes. "
+                + "Memory-pressure kills, test-run timeouts and timeout_minutes still apply.");
+
+        ObjectNode timeoutMinutes = props.putObject("timeout_minutes");
+        timeoutMinutes.put("type", "integer");
+        timeoutMinutes.put("minimum", 1);
+        timeoutMinutes.put("description", "For launch: kill the command once it has run this many minutes. Set it "
+                + "to how long the command should reasonably take (a scoped test run: minutes, not hours). It can "
+                + "only shorten the user's /process-config limits (maxRuntimeMinutes, testTimeoutMinutes), never "
+                + "extend them. The completion wake-up reports a timeout kill.");
 
         ObjectNode monitorMessage = props.putObject("monitor_message");
         monitorMessage.put("type", "string");
@@ -310,7 +319,10 @@ public class ProcessManagementTool implements CliTool {
             return ToolResult.error("command is required for launch action");
         }
 
-        // The mandate runs before anything needs a context: a call without one is still checked.
+        // Same /tmp redirect as bash, before the mandate's OS-temp rule sees the command.
+        command = BashTool.redirectSessionTmp(command, context);
+
+        // The mandate needs no context: a call without one is still checked.
         EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateCommand(
                 id(), command, context == null ? null : context.getWorkingDirectory());
         if (mandate != null) {
@@ -325,6 +337,17 @@ public class ProcessManagementTool implements CliTool {
                 command, context.getWorkingDirectory());
         if (lockRefusal != null) {
             return ToolResult.error(lockRefusal);
+        }
+
+        JsonNode timeoutParam = params.path("timeout_minutes");
+        long timeoutMinutes = 0;
+        if (!timeoutParam.isMissingNode() && !timeoutParam.isNull()) {
+            if (!timeoutParam.canConvertToLong() || timeoutParam.asLong() < 1
+                    || timeoutParam.asLong() > ProcessLimitsConfig.MAX_MINUTES) {
+                return ToolResult.error("timeout_minutes must be an integer in [1, " + ProcessLimitsConfig.MAX_MINUTES
+                        + "]; omit it to use only the configured limits");
+            }
+            timeoutMinutes = timeoutParam.asLong();
         }
 
         // Require permission for launching processes
@@ -343,9 +366,13 @@ public class ProcessManagementTool implements CliTool {
                             context.getWorkingDirectory(), monitorMessage,
                             // kompile.task/quorum delegation marks the child context; any process
                             // tool launch inside it is subagent work regardless of execution mode.
-                            context.isSupervisedChild() ? "subagent" : null);
+                            context.isSupervisedChild() ? "subagent" : null,
+                            // The watchdog judges a tree against what its policy rule declared.
+                            Math.round(resource.weights().ramGb() * 1024));
             if (params.path("keep_alive").asBoolean(false)) processManager.setKeepAlive(entry.getId(), true);
-            publishProcess(entry, context, resource.resourceClass(), monitorMessage);
+            if (timeoutMinutes > 0) processManager.setTimeoutMinutes(entry.getId(), timeoutMinutes);
+            publishProcess(entry, context, resource.resourceClass(), resource.lanes(), monitorMessage);
+            String limit = processManager.describeRuntimeLimit(entry.getId());
 
             String output = String.format("Launched background process:\n" +
                             "  ID:      %s\n" +
@@ -353,9 +380,11 @@ public class ProcessManagementTool implements CliTool {
                             "  Command: %s\n" +
                             "  Output:  %s\n" +
                             "  Desc:    %s\n" +
+                            "  Limit:   %s\n" +
                             "  Monitor: agent wake-up on exit (required by harness)%s",
                     entry.getId(), entry.getPid(), command,
                     entry.getOutputFile(), description,
+                    limit != null ? limit : "none (runs until it exits)",
                     monitorForced ? " — caller monitor=false ignored" : "");
 
             return ToolResult.success("launched " + entry.getId(), output,
@@ -701,7 +730,7 @@ public class ProcessManagementTool implements CliTool {
     }
 
     private void publishProcess(BackgroundProcessManager.ProcessEntry entry, ToolContext context,
-                                String resourceClass, String monitorMessage) {
+                                String resourceClass, List<String> lanes, String monitorMessage) {
         if (coordinator == null || entry == null) return;
         var agent = context != null ? context.getAgent() : null;
         String roleName = null;
@@ -713,7 +742,7 @@ public class ProcessManagementTool implements CliTool {
                 entry.getPid(), entry.getState().name(),
                 entry.getOutputFile() != null ? entry.getOutputFile().toString() : null,
                 null, roleName, entry.getKind().label(), entry.getStartTime(),
-                entry.getEndTime(), entry.getExitCode(), resourceClass);
+                entry.getEndTime(), entry.getExitCode(), resourceClass, lanes);
         // Every launch is monitored. Publishing that lets the session that started
         // this one (a chat whose agent reaches this tool through the MCP server)
         // wake when the process ends, as a local monitor wakes this session.

@@ -6,6 +6,7 @@ import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
@@ -51,6 +52,57 @@ class DelegationMemberNotificationTest {
         assertTrue(runner.gateOpened, "the slow subtask ran past its gate only after 'fast' was announced");
         assertEquals(List.of("started:fast", "started:slow", "finished:fast:true", "finished:slow:true"),
                 recorder.events);
+    }
+
+    /**
+     * The parent's held wait on a backgrounded multi_task returns the fast subtask's result while
+     * the slow one is still blocked — it is released only after that wait returned.
+     */
+    @Test
+    @Timeout(60)
+    void heldWaitOnABackgroundMultiTaskWakesForTheFastSubtaskWhileTheSlowOneRuns() throws Exception {
+        AsyncToolExecutor executor = new AsyncToolExecutor(null);
+        CountDownLatch release = new CountDownLatch(1);
+        GatedRunner runner = new GatedRunner(tempDir, agent -> "Subtask: slow".equals(agent.getDescription()), release);
+        StdioMultiTaskTool multiTask = new StdioMultiTaskTool(null, runner, objectMapper, tempDir, null);
+        multiTask.setMemberListener(new DelegationMemberListener() {
+            @Override
+            public void memberStarted(String batchTaskId, String tool, String member) {
+                executor.memberStarted(batchTaskId, member);
+            }
+
+            @Override
+            public void memberFinished(String batchTaskId, String tool, String member, boolean success, String output) {
+                executor.memberFinished(batchTaskId, member, success, null, output);
+            }
+
+            @Override
+            public void memberCancelled(String batchTaskId, String tool, String member) {
+            }
+        });
+        try {
+            String id = executor.submit("multi_task", () -> multiTask.execute(Map.of("description", "staggered",
+                    "subtasks", List.of(subtask("fast"), subtask("slow")))));
+
+            AsyncToolExecutor.MonitorUpdate first = executor.awaitCompletionOrMember(id, 20_000);
+            assertEquals("running", first.status().status(), "'slow' is still held, so the batch must be running");
+            assertEquals(1, first.members().size());
+            assertEquals("fast", first.members().get(0).member());
+            assertTrue(first.members().get(0).success());
+            assertEquals(List.of("slow"), first.running());
+
+            release.countDown();
+            AsyncToolExecutor.MonitorUpdate last;
+            do {
+                last = executor.awaitCompletionOrMember(id, 20_000);
+            } while ("running".equals(last.status().status()));
+            assertEquals("completed", last.status().status());
+            assertFalse(last.status().result().isError(), last.status().result().getOutput());
+            assertTrue(runner.gateOpened, "the slow subtask ran past its gate only after 'fast' reached the wait");
+        } finally {
+            release.countDown();
+            executor.shutdown();
+        }
     }
 
     @Test

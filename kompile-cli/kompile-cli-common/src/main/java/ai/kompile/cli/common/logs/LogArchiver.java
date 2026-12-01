@@ -19,11 +19,19 @@ package ai.kompile.cli.common.logs;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.YearMonth;
@@ -32,40 +40,54 @@ import java.time.format.DateTimeParseException;
 import java.util.Comparator;
 import java.util.UUID;
 import java.util.stream.Stream;
+import java.util.zip.GZIPOutputStream;
 
 /**
- * Moves retired log runs into the cold archive tree and prunes expired archives.
+ * Moves retired log runs into the cold archive tree (gzip-compressed) and prunes expired archives.
  *
  * <p>Layout:
  * <pre>
  *   ~/.kompile/logs/archive/
- *     agents/2026-08/&lt;processId&gt;.log (+ .meta.json)
- *     subprocesses/2026-08/&lt;runId&gt;.log (+ .meta.json)
- *     crawls/2026-08/&lt;jobId&gt;.log
+ *     agents/2026-08/&lt;processId&gt;.log.gz (+ .meta.json)
+ *     subprocesses/2026-08/&lt;runId&gt;.log.gz (+ .meta.json)
+ *     crawls/2026-08/&lt;jobId&gt;.log.gz
+ *     lsp/2026-08/&lt;server&gt;.log.gz
+ *     cli/2026-08/&lt;name&gt;.log.gz
  * </pre>
  *
  * <p>The month bucket is derived from the log's modification time. Cold retention
  * deletes a bucket only once the entire month is older than {@code coldRetention}.
- * {@link Files#move} preserves the original mtime so read-back ordering is stable.
+ * Archiving preserves the original mtime so read-back ordering is stable.
  */
 public final class LogArchiver {
 
     private static final Logger log = LoggerFactory.getLogger(LogArchiver.class);
+    private final File logsRootOverride;
 
-    /** {@code ~/.kompile/logs/archive} */
-    public File archiveRoot() {
-        return new File(LogPaths.logsDirectory(), "archive");
+    public LogArchiver() {
+        this(null);
     }
 
-    /** {@code ~/.kompile/logs/archive/<destination>} */
+    /** Explicit logs root (for non-default {@code kompileHome} runs and tests). */
+    public LogArchiver(File logsRootOverride) {
+        this.logsRootOverride = logsRootOverride;
+    }
+
+    /** {@code <logs-root>/archive} */
+    public File archiveRoot() {
+        File base = logsRootOverride != null ? logsRootOverride : LogPaths.logsDirectory();
+        return new File(base, "archive");
+    }
+
+    /** {@code <logs-root>/archive/<destination>} */
     public File destinationRoot(String destination) {
         return new File(archiveRoot(), LogPaths.safePathSegment(destination));
     }
 
     /**
-     * Moves a single log file (and optionally its {@code .meta.json} sidecar) into the
-     * archive tree under the given destination's month bucket. Returns {@code true} if the
-     * log file was successfully moved (the sidecar is best-effort).
+     * Compresses a single log file (gzip, unless already {@code .gz}) into the archive tree under
+     * the given destination's month bucket, removing the original only after durable replacement,
+     * and moves its optional {@code .meta.json} sidecar beside it.
      */
     public boolean archive(File logFile, File metaFile, String destination) {
         if (logFile == null || !logFile.isFile()) {
@@ -74,7 +96,11 @@ public final class LogArchiver {
         try {
             File monthDir = monthDir(destination, logFile.lastModified());
             Files.createDirectories(monthDir.toPath());
-            moveInto(logFile, monthDir);
+            if (logFile.getName().endsWith(".gz")) {
+                moveInto(logFile, monthDir);
+            } else {
+                gzipInto(logFile, monthDir);
+            }
             if (metaFile != null && metaFile.isFile()) {
                 moveInto(metaFile, monthDir);
             }
@@ -130,6 +156,62 @@ public final class LogArchiver {
         YearMonth ym = YearMonth.from(Instant.ofEpochMilli(epochMillis).atZone(ZoneOffset.UTC));
         return new File(destinationRoot(destination),
                 String.format("%04d-%02d", ym.getYear(), ym.getMonthValue()));
+    }
+
+    private static void gzipInto(File src, File monthDir) throws IOException {
+        Path srcPath = src.toPath();
+        FileTime originalMtime = Files.getLastModifiedTime(srcPath, LinkOption.NOFOLLOW_LINKS);
+        String gzName = src.getName() + ".gz";
+        Path target = monthDir.toPath().resolve(gzName);
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            target = monthDir.toPath().resolve(uniqueName(src.getName()) + ".gz");
+        }
+        Path temporary = Files.createTempFile(monthDir.toPath(), ".archive-", ".gz.tmp");
+        try {
+            byte[] buffer = new byte[1 << 16];
+            try (InputStream in = new BufferedInputStream(Files.newInputStream(srcPath, LinkOption.NOFOLLOW_LINKS), 1 << 16);
+                 OutputStream out = new GZIPOutputStream(new BufferedOutputStream(
+                         Files.newOutputStream(temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING), 1 << 16))) {
+                for (int n; (n = in.read(buffer)) >= 0; ) {
+                    out.write(buffer, 0, n);
+                }
+            }
+            Files.setLastModifiedTime(temporary, originalMtime);
+            try {
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.deleteIfExists(srcPath);
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
+    }
+
+    /**
+     * Compresses any legacy uncompressed {@code *.log} files already sitting inside the archive
+     * tree into {@code *.log.gz}. Returns the number of archived logs compressed.
+     */
+    public int compressExistingArchives() {
+        File root = archiveRoot();
+        if (!root.isDirectory()) return 0;
+        int compressed = 0;
+        try (Stream<Path> walk = Files.walk(root.toPath(), 4)) {
+            for (Path file : walk.filter(p -> Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isSymbolicLink(p)
+                    && (p.getFileName().toString().endsWith(".log")
+                    || p.getFileName().toString().matches(".*\\.log\\.[0-9]+"))).toList()) {
+                try {
+                    gzipInto(file.toFile(), file.getParent().toFile());
+                    compressed++;
+                } catch (IOException e) {
+                    log.warn("Failed to compress archived log {}: {}", file, e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            log.warn("Failed to scan archive root {}: {}", root, e.getMessage());
+        }
+        return compressed;
     }
 
     private static void moveInto(File src, File monthDir) throws IOException {

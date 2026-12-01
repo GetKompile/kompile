@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.auth.ManagedCredential;
+import ai.kompile.cli.main.auth.AgyNativeLogin;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.CredentialMenu;
 import ai.kompile.cli.main.auth.NativeCliAuth;
@@ -24,6 +25,7 @@ import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
+import ai.kompile.cli.main.auth.oauth.OAuthUrlDisplay;
 import ai.kompile.cli.main.auth.oauth.TerminalHandoff;
 import ai.kompile.cli.main.chat.ResumeAllCommand;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
@@ -95,11 +97,20 @@ public class SetupWizard {
         /** Same credential as API_KEY; selects the provider's metered endpoint. */
         API_KEY_CREDITS,
         /** Authentication is owned by the provider CLI (OAuth/API selection stays native). */
-        NATIVE;
+        NATIVE,
+        /**
+         * The vendor's stored OAuth login, run by Kompile's own loop instead of the vendor CLI
+         * that OAUTH passes through to: Gemini's Code Assist route beside agy.
+         */
+        OAUTH_KOMPILE;
 
-        /** Billing mode is persisted in baseUrl; both key choices use API-key auth. */
+        /**
+         * Billing mode is persisted in baseUrl; both key choices use API-key auth. Both OAuth
+         * choices persist as oauth: the provider id says which loop runs.
+         */
         public String configValue() {
             return this == API_KEY_CREDITS ? "api-key"
+                    : this == OAUTH_KOMPILE ? "oauth"
                     : name().toLowerCase(java.util.Locale.ROOT).replace('_', '-');
         }
     }
@@ -120,18 +131,34 @@ public class SetupWizard {
      * on its claude process) or else on its own login.
      */
     public static boolean isClaudeCodeRoute(String vendor, AuthMethod method) {
-        return method != null && ChatConfig.isClaudeCliNative(vendor, method.configValue());
+        return method != null && method != AuthMethod.OAUTH_KOMPILE
+                && ChatConfig.isClaudeCliNative(vendor, method.configValue());
     }
 
     /**
      * Whether this vendor/method pair is Gemini's Antigravity CLI route. The chat
-     * passes through to the {@code agy} CLI, whose own Google Code Assist sign-in
-     * (keyring + browser OAuth) owns the subscription. Unlike the Claude Code
-     * route there are no Kompile-stored tokens: the CLI's login is machine-global,
-     * so this route is managed like a native CLI login.
+     * passes through to the {@code agy} CLI, on the Gemini credential the chat
+     * selected (a stored Gemini API key, {@link ChatConfig#resolveAgyLogin()})
+     * or else on agy's own sign-in, exactly as the Claude Code route does.
      */
     public static boolean isAgyCliRoute(String vendor, AuthMethod method) {
-        return method != null && ChatConfig.isAgyCliNative(vendor, method.configValue());
+        // Kompile's loop persists as oauth too, but it is not the agy route.
+        return method != null && method != AuthMethod.OAUTH_KOMPILE
+                && ChatConfig.isAgyCliNative(vendor, method.configValue());
+    }
+
+    /**
+     * A route that passes the chat through to a vendor CLI which runs either on a credential
+     * Kompile stores or on the CLI's own login: Claude Code and agy. Its credential page lists
+     * the stored credentials and offers the CLI's own login.
+     */
+    public static boolean isCliLoginRoute(String vendor, AuthMethod method) {
+        return isClaudeCodeRoute(vendor, method) || isAgyCliRoute(vendor, method);
+    }
+
+    /** Whether this is Gemini's Kompile-loop method: Google Code Assist on a stored Gemini login. */
+    public static boolean isCodeAssistRoute(String vendor, AuthMethod method) {
+        return method == AuthMethod.OAUTH_KOMPILE && ChatConfig.isAgyCliNativeProvider(vendor);
     }
 
     /** Select or create a named account without changing the vendor's global selection. */
@@ -155,9 +182,15 @@ public class SetupWizard {
 
     private static AuthenticationSelection authenticateSessionStep(LineReader reader, String vendor, AuthMethod method,
             BiConsumer<String, List<String>> pageRenderer, String preferredCredential) {
-        String provider = resolveProviderForAuth(vendor, method);
+        final String provider;
+        try {
+            provider = resolveProviderForAuth(vendor, method);
+        } catch (IllegalArgumentException e) {
+            System.err.println("  Authentication route unavailable: " + e.getMessage());
+            return null;
+        }
         if (method == AuthMethod.NONE) return new AuthenticationSelection(provider, method, null);
-        if (method == AuthMethod.NATIVE && !isClaudeCodeRoute(vendor, method)) {
+        if (method == AuthMethod.NATIVE && !isCliLoginRoute(vendor, method)) {
             // Native CLI credentials are owned by the provider CLI and are
             // machine-global; they cannot be pinned per session.
             int choice = CredentialMenu.select(reader, vendorLabel(vendor) + " login:",
@@ -173,9 +206,15 @@ public class SetupWizard {
     public static AuthenticationSelection selectSavedAuthentication(LineReader reader, String vendor, AuthMethod method,
             BiConsumer<String, List<String>> pageRenderer, String preferredCredential) {
         return interaction(reader, () -> {
-            String provider = resolveProviderForAuth(vendor, method);
+            final String provider;
+            try {
+                provider = resolveProviderForAuth(vendor, method);
+            } catch (IllegalArgumentException e) {
+                System.err.println("  Authentication route unavailable: " + e.getMessage());
+                return null;
+            }
             if (method == AuthMethod.NONE
-                    || method == AuthMethod.NATIVE && !isClaudeCodeRoute(vendor, method)) {
+                    || method == AuthMethod.NATIVE && !isCliLoginRoute(vendor, method)) {
                 return new AuthenticationSelection(provider, method, null);
             }
             return selectNamedCredential(reader, vendor, method, pageRenderer, preferredCredential, false, true);
@@ -199,29 +238,44 @@ public class SetupWizard {
             BiConsumer<String, List<String>> pageRenderer, String preferredCredential, boolean global, boolean savedOnly) {
         String provider = resolveProviderForAuth(vendor, method);
         boolean claudeCode = isClaudeCodeRoute(vendor, method);
-        String storeProvider = claudeCode ? ClaudeCodeOAuthFlow.PROVIDER_ID : provider;
-        AuthMethod credentialMethod = claudeCode ? AuthMethod.OAUTH : method;
+        boolean agy = isAgyCliRoute(vendor, method);
+        boolean cliLogin = claudeCode || agy;
+        String storeProvider = claudeCode ? ClaudeCodeOAuthFlow.PROVIDER_ID : ChatConfig.credentialStoreFor(provider);
+        AuthMethod credentialMethod = cliLogin || method == AuthMethod.OAUTH_KOMPILE ? AuthMethod.OAUTH : method;
         try {
             CredentialStore store = CredentialStore.create();
             List<CredentialStore.CredentialInfo> credentials = CredentialMenu.unexpired(store.list(storeProvider)).stream()
-                    .filter(info -> compatibleCredentials(List.of(info), credentialMethod).size() == 1
+                    .filter(info -> agy
+                            // agy takes only a stored Gemini API key (as GEMINI_API_KEY): a Google
+                            // account signs in through agy's own login, never one Kompile holds.
+                            ? compatibleCredentials(List.of(info), AuthMethod.API_KEY).size() == 1
+                            : compatibleCredentials(List.of(info), credentialMethod).size() == 1
                             || credentialMethod == AuthMethod.OAUTH
                             && isLegacyOpenAiCodexCredential(store, storeProvider, info))
                     .toList();
             List<String> labels = new ArrayList<>(credentials.stream()
                     .map(CredentialStore.CredentialInfo::displayLabel).toList());
-            if (!savedOnly) labels.add("Sign in / add another credential");
+            if (!savedOnly) labels.add(agy ? "Add a Gemini API key" : "Sign in / add another credential");
             int ownLogin = -1;
-            if (claudeCode) {
+            if (cliLogin) {
                 ownLogin = labels.size();
-                labels.add("Use Claude Code's own login (`claude auth login`)");
+                labels.add(claudeCode ? "Use Claude Code's own login (`claude auth login`)"
+                        : "Sign in with Google (agy's own login, `kompile auth login agy`)");
             }
             int defaultIndex = CredentialMenu.defaultIndex(store, storeProvider, credentials);
             for (int i = 0; i < credentials.size(); i++) {
                 if (credentials.get(i).credentialName().equalsIgnoreCase(preferredCredential)) defaultIndex = i;
             }
-            // Enter keeps Claude Code's own login rather than starting a sign-in.
-            if (claudeCode && (credentials.isEmpty() || method == AuthMethod.NATIVE)) defaultIndex = ownLogin;
+            // Enter keeps the CLI's own login rather than starting a sign-in.
+            if (cliLogin && (credentials.isEmpty() || method == AuthMethod.NATIVE)) defaultIndex = ownLogin;
+            if (agy) {
+                // A remembered Google login now means agy's own sign-in, so Enter keeps it.
+                String remembered = store.defaultCredentialName(storeProvider);
+                boolean keyChosen = credentials.stream().anyMatch(info -> info.active()
+                        || info.credentialName().equals(remembered)
+                        || info.credentialName().equalsIgnoreCase(preferredCredential));
+                if (!keyChosen) defaultIndex = ownLogin;
+            }
             if (labels.isEmpty()) {
                 if (pageRenderer != null) pageRenderer.accept("Saved authentication", List.of(
                         "No saved credential for " + vendorLabel(vendor) + " · " + authMethodLabel(vendor, method) + ".",
@@ -232,14 +286,22 @@ public class SetupWizard {
                     : CredentialMenu.select(reader, global ? "Default authentication:"
                     : "Authentication for this session:", labels, defaultIndex, pageRenderer);
             if (choice < 0) return null;
-            if (choice == ownLogin) return new AuthenticationSelection(provider, AuthMethod.NATIVE, null);
+            if (choice == ownLogin) {
+                // agy's own login: offer to sign in / switch the Google account, with agy's
+                // link surfaced here, before returning to the native route. Claude Code keeps
+                // its existing behaviour (it drives its own sign-in).
+                if (agy) {
+                    manageAgyOwnLogin(reader, pageRenderer);
+                }
+                return new AuthenticationSelection(provider, AuthMethod.NATIVE, null);
+            }
             String name;
             if (choice < credentials.size()) {
                 name = credentials.get(choice).credentialName();
                 if (global && !store.switchCredential(storeProvider, name)) {
                     throw new IOException("Could not switch to credential '" + name + "'");
                 }
-            } else if (credentialMethod == AuthMethod.OAUTH) {
+            } else if (credentialMethod == AuthMethod.OAUTH && !agy) {
                 String loginMethod = oauthLoginMethod(reader, storeProvider, pageRenderer);
                 if (loginMethod == null) return null;
                 ManagedCredential credential = OAuthCredentialManager.create().login(storeProvider,
@@ -251,7 +313,7 @@ public class SetupWizard {
                 name = "session-" + java.util.UUID.randomUUID();
                 String key = promptApiKey(reader, provider);
                 if (key == null || key.isBlank()) return null;
-                store.putApiKey(provider, name, key, global);
+                store.putApiKey(agy ? storeProvider : provider, name, key, global);
             }
             if (name == null) throw new IOException("Cannot identify selected credential");
             if (!savedOnly) store.recordUsed(storeProvider, name);
@@ -262,6 +324,42 @@ public class SetupWizard {
         } catch (IOException e) {
             System.err.println("Could not select " + (global ? "" : "session ") + "authentication: " + e.getMessage());
             return null;
+        }
+    }
+
+    /**
+     * When the user takes agy's own login, offer to keep the active Google account, or to sign
+     * in / switch — which runs agy's own login ({@code agy acp --login}) and surfaces the Google
+     * link here (clickable, copied to the clipboard). agy owns the token; nothing is stored in
+     * Kompile. Completing the browser sign-in switches agy's active account.
+     */
+    private static void manageAgyOwnLogin(LineReader reader,
+            BiConsumer<String, List<String>> pageRenderer) {
+        AgyNativeLogin.Accounts accounts = NativeCliAuth.agyAccounts();
+        List<String> others = accounts.all().stream()
+                .filter(account -> !account.equalsIgnoreCase(accounts.active()))
+                .toList();
+        List<String> options = new ArrayList<>();
+        int keepIndex = -1;
+        if (accounts.active() != null) {
+            keepIndex = 0;
+            options.add("Keep the active account (" + accounts.active() + ")");
+        }
+        options.add(accounts.isEmpty()
+                ? "Sign in to agy (shows the Google link)"
+                : "Sign in / switch agy account (shows the Google link)");
+        int signInIndex = options.size() - 1;
+        if (!others.isEmpty()) {
+            System.out.println("  Also signed in to agy: " + String.join(", ", others));
+        }
+        int choice = CredentialMenu.select(reader, "agy account:", options,
+                keepIndex >= 0 ? keepIndex : 0, pageRenderer);
+        if (choice < 0 || choice == keepIndex) {
+            return;
+        }
+        if (choice == signInIndex) {
+            AgyNativeLogin.Result result = NativeCliAuth.loginAgyOwn("agy", new WizardOAuthInteraction(reader));
+            System.out.println("  " + result.message());
         }
     }
 
@@ -325,7 +423,7 @@ public class SetupWizard {
      * Returns a chat configuration, a completed resume-action sentinel, or null on cancellation.
      */
     public static ChatConfig run() {
-        return run(ChatConfig.Scope.PROJECT, ChatConfig.defaultProjectRoot());
+        return run(ChatConfig.Scope.GLOBAL, ChatConfig.defaultProjectRoot());
     }
 
     public static ChatConfig runGlobal() {
@@ -452,8 +550,8 @@ public class SetupWizard {
 
     private static SetupResult run(ChatConfig.Scope scope, Path projectRoot,
                                    boolean webHandoff, boolean offerDestination, Integer explicitWebPort) {
-        ChatConfig.Scope targetScope = scope != null ? scope : ChatConfig.Scope.PROJECT;
-        Path targetPath = ChatConfig.configPath(targetScope, projectRoot).toAbsolutePath().normalize();
+        ChatConfig.Scope targetScope = ChatConfig.Scope.GLOBAL;
+        Path targetPath = ChatConfig.globalConfigPath().toAbsolutePath().normalize();
         Terminal terminal = null;
         try {
             terminal = TerminalBuilder.builder().system(true).build();
@@ -464,8 +562,7 @@ public class SetupWizard {
             System.out.println(BOLD + CYAN + "  │       Kompile Chat Setup             │" + RESET);
             System.out.println(BOLD + CYAN + "  ╰──────────────────────────────────────╯" + RESET);
             System.out.println();
-            System.out.println("  " + DIM + "(Config will be saved to "
-                    + targetScope.name().toLowerCase() + " " + targetPath + ")" + RESET);
+            System.out.println("  " + DIM + "(Config will be saved to " + targetPath + ")" + RESET);
             System.out.println();
 
             return runInteractive(reader, targetScope, projectRoot, webHandoff, offerDestination, explicitWebPort);
@@ -502,9 +599,8 @@ public class SetupWizard {
     private static SetupResult runSteps(SetupReader reader, ChatConfig.Scope targetScope, Path projectRoot,
                                         boolean webHandoff, boolean offerDestination, Integer explicitWebPort)
             throws IOException {
-        Path targetPath = ChatConfig.configPath(targetScope, projectRoot).toAbsolutePath().normalize();
-        ChatConfig existingConfig = targetScope == ChatConfig.Scope.GLOBAL
-                ? ChatConfig.loadGlobal() : ChatConfig.loadProject(projectRoot);
+        Path targetPath = ChatConfig.globalConfigPath().toAbsolutePath().normalize();
+        ChatConfig existingConfig = ChatConfig.loadEffective(projectRoot);
         Terminal terminal = reader.getTerminal();
 
             // Step 1: Select chat mode — ALWAYS first
@@ -669,7 +765,7 @@ public class SetupWizard {
                 // sign-in on every new session. The Claude Code route still walks the
                 // stored-credential page, where global scope sets the vendor default.
                 boolean nativeCliLogin = providerSelection.authMethod() == AuthMethod.NATIVE
-                        && !isClaudeCodeRoute(providerSelection.vendor(), providerSelection.authMethod());
+                        && !isCliLoginRoute(providerSelection.vendor(), providerSelection.authMethod());
                 AuthenticationSelection authentication = "global".equals(authScope) && !nativeCliLogin
                         ? authenticate(reader, providerSelection.vendor(), providerSelection.authMethod())
                         : authenticateSession(reader, providerSelection.vendor(), providerSelection.authMethod());
@@ -1574,9 +1670,9 @@ public class SetupWizard {
         if (vendor == null || vendor.isBlank()) {
             throw new IllegalArgumentException("Vendor is required");
         }
-        if (isClaudeCodeRoute(vendor, authMethod)) {
-            // Claude Code route (claude -p stream-json turns): the config keeps the
-            // vendor; its setup tokens are named claude-code credentials.
+        if (isCliLoginRoute(vendor, authMethod)) {
+            // Vendor-CLI routes (Claude Code for anthropic, agy for gemini): the config
+            // keeps the vendor for both stored-credential and CLI-own-login (native) runs.
             return vendor;
         }
         return switch (authMethod) {
@@ -1594,6 +1690,13 @@ public class SetupWizard {
                 }
                 yield oauthProvider;
             }
+            case OAUTH_KOMPILE -> {
+                // Gemini's Code Assist route; its logins are the Gemini vendor's.
+                if (!isCodeAssistRoute(vendor, authMethod)) {
+                    throw new IllegalArgumentException(vendor + " has no Kompile-loop OAuth route");
+                }
+                yield ChatConfig.GEMINI_CODE_ASSIST;
+            }
             case API_KEY, API_KEY_CREDITS -> {
                 if (authMethod == AuthMethod.API_KEY_CREDITS && !"zai".equalsIgnoreCase(vendor)) {
                     throw new IllegalArgumentException(vendor + " does not offer a credits endpoint choice");
@@ -1608,7 +1711,7 @@ public class SetupWizard {
 
     /**
      * Provider choices shared by setup and the in-session picker. These are
-     * user-facing vendor keys, never provider wire IDs such as openai-codex.
+     * user-facing vendor keys, never route keys such as OpenAI's ChatGPT-login store id.
      */
     public static List<String> providerPickerOrder() {
         List<String> providers = new ArrayList<>(directVendorOrder());
@@ -1633,7 +1736,7 @@ public class SetupWizard {
             return flow.userFacingProviderId();
         }
         ChatProvider chatProvider = ChatProviderRegistry.find(provider);
-        return chatProvider == null ? provider : chatProvider.id();
+        return chatProvider == null ? provider : chatProvider.vendorId();
     }
 
     /** Reuse a vendor's session pin or saved default without opening a login/credential menu. */
@@ -1643,7 +1746,7 @@ public class SetupWizard {
         if (methods.isEmpty()) throw new IOException("No authentication route for " + vendor);
         ChatConfig primary = modelPickerVendorRoute(current, vendor, methods.get(0));
         if (methods.get(0) == AuthMethod.NONE || methods.get(0) == AuthMethod.NATIVE
-                || isClaudeCodeRoute(vendor, methods.get(0))) return primary;
+                || isCliLoginRoute(vendor, methods.get(0))) return primary;
 
         CredentialStore store = CredentialStore.create();
         // A session's explicit account wins over a provider's saved default,
@@ -1652,7 +1755,8 @@ public class SetupWizard {
             ChatConfig pinnedFallback = null;
             for (AuthMethod method : methods) {
                 ChatConfig candidate = modelPickerVendorRoute(current, vendor, method);
-                String provider = candidate.getProvider();
+                // The credential store the route bills (OpenAI's ChatGPT login has its own).
+                String provider = candidate.credentialProvider();
                 String name = candidate.getCredentialName();
                 if (pinned && name == null) continue;
                 if (pinned && pinnedFallback == null) pinnedFallback = candidate;
@@ -1707,7 +1811,10 @@ public class SetupWizard {
             String provider, String transientApiKey, ChatConfig config) {
         boolean sameProvider = config != null
                 && provider != null
-                && provider.equalsIgnoreCase(config.getProvider());
+                && (provider.equalsIgnoreCase(config.getProvider())
+                || provider.equalsIgnoreCase(config.routeProvider()));
+        // The configured route decides the catalog: OpenAI's ChatGPT login lists its own models.
+        if (sameProvider) provider = config.routeProvider();
         String baseUrl = sameProvider ? config.getBaseUrl() : null;
         if (transientApiKey != null && !transientApiKey.isBlank()) {
             return ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl);
@@ -1824,11 +1931,22 @@ public class SetupWizard {
             return config.isAgyCliNative() ? AuthMethod.OAUTH : AuthMethod.API_KEY;
         }
         if (config != null && provider != null && provider.equalsIgnoreCase(config.getProvider())) {
-            for (AuthMethod method : authMethodsForPicker(vendorForProvider(provider))) {
-                if (method.configValue().equalsIgnoreCase(config.getAuthenticationMethod())) return method;
+            // Two methods can persist the same value (Gemini's two OAuth loops); the provider decides.
+            String vendor = vendorForProvider(provider);
+            for (AuthMethod method : authMethodsForPicker(vendor)) {
+                if (method.configValue().equalsIgnoreCase(config.getAuthenticationMethod())
+                        && provider.equalsIgnoreCase(resolvedProviderOrNull(vendor, method))) return method;
             }
         }
         return authMethodForProvider(provider);
+    }
+
+    private static String resolvedProviderOrNull(String vendor, AuthMethod method) {
+        try {
+            return resolveProviderForAuth(vendor, method);
+        } catch (IllegalArgumentException unavailable) {
+            return null;
+        }
     }
 
     /** An explicit billing choice overrides a previous URL before discovery and saving. */
@@ -1872,7 +1990,8 @@ public class SetupWizard {
         if (authMethod == AuthMethod.NONE) {
             return new AuthenticationSelection(provider, authMethod, null);
         }
-        if (isClaudeCodeRoute(vendor, authMethod)) {
+        // Code Assist's credentials are the Gemini logins; the named page signs into that store.
+        if (isCliLoginRoute(vendor, authMethod) || isCodeAssistRoute(vendor, authMethod)) {
             return selectNamedCredential(reader, vendor, authMethod, pageRenderer, null, true);
         }
         if (authMethod == AuthMethod.NATIVE) {
@@ -2017,21 +2136,23 @@ public class SetupWizard {
             return List.of(AuthMethod.OAUTH, AuthMethod.API_KEY);
         }
         if (ChatConfig.isAgyCliNativeProvider(vendor)) {
-            // One vendor, two auth routes (mirrors the Anthropic pattern):
-            // OAuth / subscription through the Antigravity CLI's Google Code
-            // Assist login and direct API-key HTTP. The OAuth route passes the
-            // chat through to agy, which owns the sign-in; there is no native
-            // "gemini" fallback choice to offer.
-            return List.of(AuthMethod.OAUTH, AuthMethod.API_KEY);
+            // One vendor, every route under it (mirrors the Anthropic pattern):
+            // OAuth through the Antigravity CLI, on a stored Gemini credential or
+            // agy's own login (its credential page offers both); the stored Google
+            // login on Kompile's own loop (Code Assist); and direct API-key HTTP.
+            return List.of(AuthMethod.OAUTH, AuthMethod.OAUTH_KOMPILE, AuthMethod.API_KEY);
         }
         if (NativeCliAuth.isSupported(vendor)) {
             // A native CLI agent (opencode) can also accept a Kompile-managed API
             // key: its turn transport can inject provider options per launch, and
             // a stored key survives new sessions without re-running the CLI's
-            // interactive sign-in. Native stays as the second choice.
+            // interactive sign-in. A key Kompile already holds for OpenCode comes first
+            // (its usage can be read per message); otherwise the CLI's own login does.
             List<AuthMethod> methods = new ArrayList<>(List.of(AuthMethod.NATIVE));
             if (supportsApiKey(vendor)) {
-                methods.add(AuthMethod.API_KEY);
+                boolean storedKeyFirst = "opencode".equalsIgnoreCase(vendor)
+                        && ChatConfig.activeOpenCodeKeyName() != null;
+                methods.add(storedKeyFirst ? 0 : methods.size(), AuthMethod.API_KEY);
             }
             return List.copyOf(methods);
         }
@@ -2077,6 +2198,10 @@ public class SetupWizard {
     }
 
     public static String authMethodLabel(String vendor, AuthMethod authMethod) {
+        if (authMethod == AuthMethod.OAUTH && ChatConfig.isAgyCliNativeProvider(vendor)) {
+            // Gemini has two OAuth loops; say which one this is.
+            return "OAuth / subscription sign-in via agy (Antigravity CLI)";
+        }
         if (authMethod == AuthMethod.API_KEY) {
             ChatProvider provider = ChatProviderRegistry.find(vendor);
             String label = provider == null ? null : provider.apiKeyAuthLabel();
@@ -2093,6 +2218,7 @@ public class SetupWizard {
             case API_KEY -> "API key";
             case API_KEY_CREDITS -> "API key (credits)";
             case NATIVE -> "Native CLI authentication (requires installed provider CLI)";
+            case OAUTH_KOMPILE -> "OAuth / subscription sign-in, Kompile's own loop (Code Assist)";
             case NONE -> "None";
         };
     }
@@ -2126,7 +2252,13 @@ public class SetupWizard {
     public static List<ThinkingOption> thinkingOptions(
             String provider, String model, String transientApiKey, ChatConfig config) {
         return thinkingOptionsFromDiscovery(
-                provider, model, modelDiscovery(provider, transientApiKey, config));
+                thinkingRoute(provider, config), model, modelDiscovery(provider, transientApiKey, config));
+    }
+
+    /** The configured route's capability key when {@code provider} is that config's provider. */
+    private static String thinkingRoute(String provider, ChatConfig config) {
+        return config != null && provider != null && provider.equalsIgnoreCase(config.getProvider())
+                ? config.routeProvider() : provider;
     }
 
     /**
@@ -2140,7 +2272,7 @@ public class SetupWizard {
             String transientApiKey,
             ChatConfig config,
             ModelDiscovery.Result discovery) {
-        return thinkingOptionsFromDiscovery(provider, model, discovery);
+        return thinkingOptionsFromDiscovery(thinkingRoute(provider, config), model, discovery);
     }
 
     private static List<ThinkingOption> thinkingOptionsFromDiscovery(
@@ -2271,7 +2403,8 @@ public class SetupWizard {
             return null;
         }
         List<String> models = modelIds(provider, discovery);
-        if (!discovery.message().isBlank()) {
+        // With no models the line below carries the message; printing it here too doubled it.
+        if (!models.isEmpty() && !discovery.message().isBlank()) {
             System.err.println("  " + discovery.message());
         }
         if (models.isEmpty()) {
@@ -2679,7 +2812,7 @@ public class SetupWizard {
         @Override
         public void authorizationUrl(URI url, String instructions) {
             System.out.println("  " + instructions);
-            System.out.println("  " + url);
+            OAuthUrlDisplay.print(url, null, reader.getTerminal());
         }
 
         @Override

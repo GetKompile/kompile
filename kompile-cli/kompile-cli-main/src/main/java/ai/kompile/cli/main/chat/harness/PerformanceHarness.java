@@ -74,7 +74,7 @@ public class PerformanceHarness {
     // Retained for lazy judge construction
     private final DirectLlmClient llmClient;
     private final ObjectMapper objectMapper;
-    private final JudgeBackend judgeBackendOverride;
+    private volatile JudgeBackend judgeBackendOverride;
 
     private volatile SwapListener swapListener;
     private volatile boolean initialized;
@@ -272,6 +272,28 @@ public class PerformanceHarness {
             // Quality judging is advisory. Enforcer policy remains the fail-closed lane.
             return EnforcerToolCallDecision.allow(
                     "Harness judge failed open: " + failure.getMessage());
+        }
+    }
+
+    /**
+     * Hot-swap the judge backend after a mid-session credential/provider change or {@code /judge restart}
+     * so subsequent turn/tool evaluations immediately use fresh credentials.
+     */
+    public synchronized void replaceJudgeBackend(JudgeBackend nextBackend) {
+        JudgeBackend previousOverride = this.judgeBackendOverride;
+        this.judgeBackendOverride = nextBackend;
+        JudgeLlmEvaluator previousJudge = this.judge;
+        if (initialized) {
+            this.judge = newJudgeEvaluator();
+        }
+        if (previousJudge != null) {
+            try {
+                previousJudge.close();
+            } catch (RuntimeException ignored) { }
+        } else if (previousOverride != null && previousOverride != nextBackend) {
+            try {
+                previousOverride.close();
+            } catch (RuntimeException ignored) { }
         }
     }
 

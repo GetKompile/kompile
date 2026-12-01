@@ -9,7 +9,7 @@ class DashboardCommandsTest {
     @Test void dashboardDiscoveryExplicitlySurfacesTimelineAndLegacyAlias() {
         assertTrue(DashboardCommands.DISCOVERY.contains("/timeline"));
         assertTrue(DashboardCommands.DISCOVERY.contains("/dashboard-timeline"));
-        assertEquals(ChatCommandCatalog.WebSupport.NOT_YET_SUPPORTED, ChatCommandCatalog.webSupport("timeline"));
+        assertEquals(ChatCommandCatalog.WebSupport.SUPPORTED, ChatCommandCatalog.webSupport("timeline"));
     }
 
     @Test void bareDashboardIsSummaryNotRefresh() {
@@ -91,11 +91,13 @@ class DashboardCommandsTest {
         assertFalse(result.contains("offset:N"));
     }
 
-    @Test void reportCatalogAddsNoWebSupport() {
+    @Test void everyDashboardReportIsAnsweredOnWeb() {
         for (String topic : DashboardCommands.TOPICS) {
             String name = "dashboard-" + topic;
             assertTrue(ChatCommandCatalog.isBuiltin(name));
-            assertEquals(ChatCommandCatalog.WebSupport.NOT_YET_SUPPORTED, ChatCommandCatalog.webSupport(name));
+            // Web answers each report from the same owners (WebTaskReports); web runs journal their
+            // activity, so the timeline reads them too.
+            assertEquals(ChatCommandCatalog.WebSupport.SUPPORTED, ChatCommandCatalog.webSupport(name), name);
         }
     }
 

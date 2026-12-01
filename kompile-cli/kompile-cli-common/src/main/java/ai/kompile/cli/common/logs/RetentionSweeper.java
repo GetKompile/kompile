@@ -72,18 +72,36 @@ public final class RetentionSweeper {
      * {@link #runAtStartup()} it ignores the rate-limit stamp and lets failures surface.
      */
     public static SweepResult runNow(LogRetentionPolicy policy) {
-        return runOnce(policy);
+        return runOnce(null, policy);
+    }
+
+    /** Explicit sweep rooted at {@code logsRoot} (honors non-default {@code kompileHome}). */
+    public static SweepResult runNow(File logsRoot, LogRetentionPolicy policy) {
+        return runOnce(logsRoot, policy);
     }
 
     static SweepResult runOnce(LogRetentionPolicy policy) {
-        LogArchiver archiver = new LogArchiver();
-        LogRetentionManager manager = new LogRetentionManager(policy, archiver, true);
+        return runOnce(null, policy);
+    }
+
+    static SweepResult runOnce(File logsRoot, LogRetentionPolicy policy) {
+        LogArchiver archiver = new LogArchiver(logsRoot);
+        LogRetentionManager manager = new LogRetentionManager(logsRoot, policy, archiver, true);
         LogRetentionManager.RetentionResult agents = manager.applyToAgents();
         LogRetentionManager.RetentionResult subprocesses = manager.applyToSubprocesses();
         LogRetentionManager.RetentionResult crawls = manager.applyToCrawls();
         LogRetentionManager.RetentionResult misc = manager.applyToRootFiles();
+        LogRetentionManager.RetentionResult lsp = manager.applyToLspLogs();
+        LogRetentionManager.RetentionResult cli = manager.applyToCliLogs();
+        if (policy.archiveEnabled()) {
+            archiver.compressExistingArchives();
+        }
         int coldDeleted = archiver.applyColdRetentionAll(policy.coldRetention());
-        return new SweepResult(agents, subprocesses, crawls, misc, coldDeleted);
+        LogRetentionManager.RetentionResult combinedMisc = new LogRetentionManager.RetentionResult(
+                misc.deletedByAge() + lsp.deletedByAge() + cli.deletedByAge(),
+                misc.deletedByPerAgent() + lsp.deletedByPerAgent() + cli.deletedByPerAgent(),
+                misc.deletedBySize() + lsp.deletedBySize() + cli.deletedBySize());
+        return new SweepResult(agents, subprocesses, crawls, combinedMisc, coldDeleted);
     }
 
     private static void touch(File stamp) throws IOException {

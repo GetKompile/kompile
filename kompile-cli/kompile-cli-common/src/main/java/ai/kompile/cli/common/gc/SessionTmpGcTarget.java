@@ -48,6 +48,10 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
  *       interactive session and never pinned/active/published conversations.</li>
  * </ul>
  *
+ * <p>The age rule also covers top-level entries of Kompile's shared tmp ({@code <home>/tmp},
+ * {@link SessionTmpPaths#kompileTmpRoot()}), where Kompile's own temp files live instead of
+ * {@code /tmp}.
+ *
  * <p>Only {@code tmp/} subtrees are touched; tool results and transcripts stay with the
  * chats target. {@link #sweepAtStartup()} is a best-effort, rate-limited automatic pass.
  */
@@ -61,7 +65,8 @@ public final class SessionTmpGcTarget implements GcTarget {
     @Override public String id() { return ID; }
 
     @Override public String description() {
-        return "Delete per-session scratch dirs (conversations/<id>/tmp) idle past the configured age";
+        return "Delete per-session scratch dirs (conversations/<id>/tmp) and Kompile tmp (<home>/tmp)"
+                + " entries idle past the configured age";
     }
 
     @Override public boolean reversible() { return false; }
@@ -71,6 +76,7 @@ public final class SessionTmpGcTarget implements GcTarget {
     @Override public GcResult run(GcOptions options, boolean dryRun) throws IOException {
         Path conversations = options.conversationsDirectory();
         List<Path> candidates = new ArrayList<>();
+        long scanned = 0;
         String note;
         String explicit = options.getExplicitSessionTmpId();
         if (explicit != null && !explicit.isBlank()) {
@@ -78,7 +84,10 @@ public final class SessionTmpGcTarget implements GcTarget {
                 throw new IOException("Invalid session id for session-tmp gc: " + explicit);
             }
             Path scratch = conversations.resolve(explicit).resolve(SessionTmpPaths.DIR_NAME);
-            if (Files.isDirectory(scratch, NOFOLLOW_LINKS)) candidates.add(scratch);
+            if (Files.isDirectory(scratch, NOFOLLOW_LINKS)) {
+                scanned += GcFiles.size(scratch);
+                candidates.add(scratch);
+            }
             note = "explicit session " + explicit;
         } else {
             long idleDays = options.getSessionTmpMaxIdleDays();
@@ -90,22 +99,34 @@ public final class SessionTmpGcTarget implements GcTarget {
             for (Path entry : list(conversations)) {
                 String id = entry.getFileName().toString();
                 if (!SAFE_ID.matcher(id).matches() || id.contains("..")) continue;
-                if (id.equals(options.getCurrentSessionId())) continue;
                 Path scratch = entry.resolve(SessionTmpPaths.DIR_NAME);
                 if (!Files.isDirectory(scratch, NOFOLLOW_LINKS)) continue;
+                long[] st = GcFiles.stats(scratch);
+                scanned += st[0];
+                if (id.equals(options.getCurrentSessionId())) continue;
                 if (protectedFromCleanup(conversations, id)) continue;
-                if (lastModified(scratch) >= cutoff) continue;
+                if (st[1] >= cutoff) continue;
                 candidates.add(scratch);
+            }
+            // Kompile's shared tmp (<home>/tmp): unlike /tmp it is not cleared on reboot, so the
+            // leftovers of a killed process are aged out here, one top-level entry at a time.
+            // Lock files and credential temporaries are always protected.
+            for (Path entry : list(conversations.resolveSibling(SessionTmpPaths.DIR_NAME))) {
+                if (Files.isSymbolicLink(entry)) continue;
+                if (TempFilesGcTarget.protectedName(entry.getFileName().toString())) continue;
+                long[] st = GcFiles.stats(entry);
+                scanned += st[0];
+                if (st[1] >= cutoff) continue;
+                candidates.add(entry);
             }
             note = "idle > " + idleDays + " day" + (idleDays == 1 ? "" : "s");
         }
 
-        long scanned = 0, reclaimed = 0;
+        long reclaimed = 0;
         int removed = 0;
         List<String> failures = new ArrayList<>();
         for (Path candidate : candidates) {
             long bytes = GcFiles.size(candidate);
-            scanned += bytes;
             if (!dryRun) {
                 try {
                     GcFiles.delete(candidate);
@@ -117,7 +138,7 @@ public final class SessionTmpGcTarget implements GcTarget {
             reclaimed += bytes;
             removed++;
         }
-        String summary = (dryRun ? "would delete " : "deleted ") + removed + " scratch director"
+        String summary = (dryRun ? "would delete " : "deleted ") + removed + " scratch entr"
                 + (removed == 1 ? "y" : "ies") + " (" + note + ")";
         return new GcResult(ID, dryRun, scanned, reclaimed, removed, List.of(summary), failures);
     }
@@ -141,6 +162,9 @@ public final class SessionTmpGcTarget implements GcTarget {
         } catch (Throwable failure) {
             log.debug("Automatic session-tmp sweep skipped: {}", failure.getMessage());
         }
+        // Piggyback the remaining bounded, independently stamp-gated startup sweeps.
+        ProcessOutputGcTarget.sweepAtStartup();
+        ChatArchiveGcTarget.sweepAtStartup();
     }
 
     private static boolean protectedFromCleanup(Path conversations, String id) {

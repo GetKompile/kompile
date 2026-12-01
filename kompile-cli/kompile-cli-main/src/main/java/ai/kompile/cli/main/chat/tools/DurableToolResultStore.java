@@ -61,10 +61,11 @@ public final class DurableToolResultStore {
         return conversations.resolve(parts[1]).resolve("result-cache").resolve(parts[2]);
     }
 
-    /** Reject symlinks in every existing path component, including configured root ancestors. */
+    /** Reject symlinks in every existing path component except trusted OS mount prefixes. */
     private static void safeDirectories(Path directory, boolean create) throws IOException {
-        Path current = directory.getRoot();
-        for (Path component : directory) {
+        Path resolved = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(directory);
+        Path current = resolved.getRoot();
+        for (Path component : resolved) {
             current = current.resolve(component);
             if (create && !Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
                 try {

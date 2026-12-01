@@ -110,8 +110,7 @@ public final class WebChatSetup {
     private static ObjectNode applySaves(Path directory, JsonNode selection, ChatConfig config) throws IOException {
         String saveScope = text(selection, "saveScope", "session");
         String saveProfile = text(selection, "saveProfile", null);
-        if (!"session".equals(saveScope)) config.copy().save("global".equals(saveScope)
-                ? ChatConfig.Scope.GLOBAL : ChatConfig.Scope.PROJECT, directory);
+        if (!"session".equals(saveScope)) config.copy().saveGlobal();
         if (saveProfile != null && !ChatProfiles.save(directory, ChatProfiles.capture(saveProfile, config),
                 selection.path("replaceProfile").asBoolean(false))) throw new IllegalArgumentException("Profile already exists");
         applyJudges(directory, selection.path("judges"));
@@ -128,7 +127,7 @@ public final class WebChatSetup {
     private static ChatConfig selection(Path directory, JsonNode input, boolean creating, ChatConfig base)
             throws IOException {
         String profile = text(input, "profile", null);
-        ChatConfig config = base != null ? base : ChatConfig.loadProject(directory);
+        ChatConfig config = base != null ? base : ChatConfig.loadEffective(directory);
         config = config == null ? new ChatConfig() : config.copy();
         if (profile != null) {
             List<ChatProfiles.Profile> profiles = new ArrayList<>(ChatProfiles.list(directory, "standard"));
@@ -165,12 +164,15 @@ public final class WebChatSetup {
             if (input.hasNonNull("vendor") && !allowed.contains(text(input, "vendor", null)))
                 throw new IllegalArgumentException("Vendor is not available for this runtime");
             boolean sameVendor = vendor.equals(SetupWizard.vendorForProvider(config.getProvider()));
-            SetupWizard.AuthMethod method = auth(text(input, "authMethod", sameVendor ? config.getAuthenticationMethod() : null), vendor);
+            // A saved Code Assist route persists as oauth like agy's; its provider names the method.
+            String savedMethod = !sameVendor ? null : config.isCodeAssistFormat()
+                    ? SetupWizard.AuthMethod.OAUTH_KOMPILE.name() : config.getAuthenticationMethod();
+            SetupWizard.AuthMethod method = auth(text(input, "authMethod", savedMethod), vendor);
             // Native is the Claude Code route on Claude Code's own login (the terminal wizard saves it);
             // picking a stored setup token moves the route to OAuth.
-            boolean claudeCode = SetupWizard.isClaudeCodeRoute(vendor, method);
-            if (claudeCode && input.hasNonNull("credentialName")) method = SetupWizard.AuthMethod.OAUTH;
-            if (!methods(vendor).contains(method) && !claudeCode)
+            boolean cliLogin = SetupWizard.isCliLoginRoute(vendor, method);
+            if (cliLogin && input.hasNonNull("credentialName")) method = SetupWizard.AuthMethod.OAUTH;
+            if (!methods(vendor).contains(method) && !cliLogin)
                 throw new IllegalArgumentException("Authentication method not supported by vendor");
             config.setProvider(SetupWizard.resolveProviderForAuth(vendor, method));
             config.setAuthenticationMethod(method.configValue());
@@ -184,9 +186,12 @@ public final class WebChatSetup {
             if (inputKey != null && method != SetupWizard.AuthMethod.API_KEY && method != SetupWizard.AuthMethod.API_KEY_CREDITS)
                 throw new IllegalArgumentException("API key requires API-key authentication");
             String credential = config.getCredentialName();
-            SetupWizard.AuthMethod credentialMethod = config.isClaudeCliNative() ? SetupWizard.AuthMethod.OAUTH : method;
+            SetupWizard.AuthMethod credentialMethod = config.isClaudeCliNative() || config.isCodeAssistFormat()
+                    ? SetupWizard.AuthMethod.OAUTH : method;
+            // agy takes either kind of stored Gemini credential (a Google login or an API key).
+            boolean anyKind = config.isAgyCliNative();
             if (credential != null && CredentialStore.create().list(config.credentialProvider()).stream()
-                    .noneMatch(c -> c.credentialName().equals(credential) && compatible(c, credentialMethod)))
+                    .noneMatch(c -> c.credentialName().equals(credential) && (anyKind || compatible(c, credentialMethod))))
                 throw new IllegalArgumentException("Selected credential is not available for this vendor and authentication route");
         }
         String savedModel = config.getModel();
@@ -273,7 +278,8 @@ public final class WebChatSetup {
         defaults.put("passthroughManaged", config.isPassthroughManaged());
         if (config.getPassthroughAgent() != null) defaults.put("passthroughAgent", config.getPassthroughAgent());
         if (config.getProvider() != null) defaults.put("vendor", SetupWizard.vendorForProvider(config.getProvider()));
-        if (config.getAuthenticationMethod() != null) defaults.put("authMethod", config.getAuthenticationMethod());
+        if (config.isCodeAssistFormat()) defaults.put("authMethod", "oauth-kompile");
+        else if (config.getAuthenticationMethod() != null) defaults.put("authMethod", config.getAuthenticationMethod());
         if (config.getModel() != null) defaults.put("model", config.getModel());
         if (config.getThinking() != null) defaults.put("thinking", config.getThinking());
         if (config.getBaseUrl() != null) defaults.put("baseUrl", config.getBaseUrl());
@@ -287,12 +293,13 @@ public final class WebChatSetup {
             for (var method : methods(vendor)) options.addObject().put("id", method.name().toLowerCase(Locale.ROOT).replace('_', '-'))
                     .put("label", SetupWizard.authMethodLabel(vendor, method))
                     .put("acceptsKey", method == SetupWizard.AuthMethod.API_KEY || method == SetupWizard.AuthMethod.API_KEY_CREDITS)
-                    .put("signIn", method == SetupWizard.AuthMethod.OAUTH || method == SetupWizard.AuthMethod.NATIVE);
+                    .put("signIn", method == SetupWizard.AuthMethod.OAUTH || method == SetupWizard.AuthMethod.OAUTH_KOMPILE
+                            || method == SetupWizard.AuthMethod.NATIVE);
         }
         var credentials = out.putArray("credentials");
         if (config.getProvider() != null) {
             // The Claude Code route lists its claude-code setup tokens, whichever login it runs on now.
-            var method = config.isClaudeCliNative() ? SetupWizard.AuthMethod.OAUTH
+            var method = config.isClaudeCliNative() || config.isCodeAssistFormat() ? SetupWizard.AuthMethod.OAUTH
                     : auth(config.getAuthenticationMethod(), SetupWizard.vendorForProvider(config.getProvider()));
             for (var c : CredentialStore.create().list(config.credentialProvider())) if (compatible(c, method))
                 credentials.addObject().put("name", c.credentialName()).put("label", c.credentialName() + " — " + c.type()
@@ -372,7 +379,8 @@ public final class WebChatSetup {
     }
     private static List<String> vendors(String runtime) {
         return switch (runtime) {
-            case "kompile", "kompile-local" -> List.of(runtime);
+            case "kompile" -> List.of("kompile");
+            case "kompile-local" -> List.of("kompile-local", "kompile-peer");
             case "external-local" -> java.util.stream.Stream.concat(ChatProviderRegistry.localProviders().stream().map(ChatProvider::id),
                     java.util.stream.Stream.of("custom")).distinct().toList();
             case "direct" -> SetupWizard.directVendorOrder();
@@ -380,7 +388,7 @@ public final class WebChatSetup {
         };
     }
     private static List<SetupWizard.AuthMethod> methods(String vendor) {
-        return List.of("kompile", "kompile-local").contains(vendor) || ChatProviderRegistry.localProviders().stream().anyMatch(p -> p.id().equals(vendor))
+        return List.of("kompile", "kompile-local", "kompile-peer").contains(vendor) || ChatProviderRegistry.localProviders().stream().anyMatch(p -> p.id().equals(vendor))
                 ? List.of(SetupWizard.AuthMethod.NONE) : SetupWizard.authMethodsForPicker(vendor);
     }
     private static SetupWizard.AuthMethod auth(String value, String vendor) {
@@ -394,7 +402,7 @@ public final class WebChatSetup {
     }
     private static String runtime(ChatConfig c) {
         if (c.isKompileServer()) return "kompile";
-        if (c.isKompileLocalServing()) return "kompile-local";
+        if (c.isKompileLocalServing() || c.isKompilePeerServing()) return "kompile-local";
         return c.getProvider() != null && vendors("external-local").contains(c.getProvider()) ? "external-local" : "direct";
     }
     private static String runtimeId(SetupWizard.StandardRuntime runtime) {

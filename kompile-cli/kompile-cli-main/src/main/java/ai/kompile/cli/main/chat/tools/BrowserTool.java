@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -123,8 +124,15 @@ public class BrowserTool implements CliTool {
             }
 
             case "screenshot": {
-                String outputPath = params.path("output_path").asText(
-                    System.getProperty("java.io.tmpdir") + "/kompile-screenshot-" + System.currentTimeMillis() + ".png");
+                String outputPath = params.path("output_path").asText("");
+                if (outputPath.isBlank()) {
+                    // Kompile's tmp, never the system temp directory.
+                    try {
+                        outputPath = SessionTmpPaths.createTempFile("kompile-screenshot-", ".png").toString();
+                    } catch (IOException e) {
+                        return ToolResult.error("Could not create the screenshot file: " + e.getMessage());
+                    }
+                }
                 return takeScreenshot(cdpPort, outputPath);
             }
 

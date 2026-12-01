@@ -41,12 +41,14 @@ class BackgroundIndexServiceSessionStartTest {
 
     private static final String BACKGROUND = "KOMPILE_CODE_INDEX_BACKGROUND";
     private static final String WATCH = "KOMPILE_CODE_INDEX_WATCH";
+    private static final String AUTO_PROJECT = "KOMPILE_CODE_INDEX_AUTO_PROJECT";
 
     @TempDir Path project;
 
     private final AtomicInteger projections = new AtomicInteger();
     private String previousBackground;
     private String previousWatch;
+    private String previousAutoProject;
     private BackgroundIndexService service;
     private String projectId;
 
@@ -54,9 +56,12 @@ class BackgroundIndexServiceSessionStartTest {
     void setUp() throws Exception {
         previousBackground = System.getProperty(BACKGROUND);
         previousWatch = System.getProperty(WATCH);
+        previousAutoProject = System.getProperty(AUTO_PROJECT);
         System.setProperty(BACKGROUND, "true");
         // Watchers are allowed, so a watcher-free pass is the session-start path's own choice.
         System.setProperty(WATCH, "true");
+        // Opt into background KGraph projection for this projection-behavior suite.
+        System.setProperty(AUTO_PROJECT, "true");
         BackgroundIndexService.resetForTests();
         service = BackgroundIndexService.getInstance();
         service.setProjectionPublisherForTests((root, id, includes, excludes) -> {
@@ -74,6 +79,7 @@ class BackgroundIndexServiceSessionStartTest {
         BackgroundIndexService.resetForTests();
         restore(BACKGROUND, previousBackground);
         restore(WATCH, previousWatch);
+        restore(AUTO_PROJECT, previousAutoProject);
     }
 
     private static void restore(String key, String previous) {

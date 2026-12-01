@@ -117,9 +117,172 @@ mat-tab-nav-panel {
   background: var(--bg-body);
 }
 
+.cost-filters-box {
+  margin: 4px 0 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-body);
+}
+
+.cost-filters-box summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 0.9em;
+}
+
+.cost-filter-grid {
+  margin-top: 10px;
+}
+
+.usage-card,
+.cost-card {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-surface);
+}
+
+.card-head-inline {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.card-head-inline h2 {
+  margin: 0;
+  font-size: 1.05em;
+  font-weight: 600;
+}
+
+.usage-text {
+  margin-top: 6px;
+  max-height: 220px;
+}
+
+.dashboard-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.dashboard-chips button.chip-active {
+  background: rgba(25, 118, 210, 0.14);
+  border-color: var(--color-primary, #1976d2);
+}
+
 .insights-settings summary {
   cursor: pointer;
   font-weight: 600;
+}
+
+@media (max-width: 768px) {
+  .insights-page {
+    padding: 12px 10px 24px;
+    overflow-x: hidden;
+  }
+
+  .insights-header h1 {
+    font-size: 1.25em;
+  }
+
+  .tab-navigation {
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .tab-navigation::-webkit-scrollbar {
+    display: none;
+  }
+
+  :host ::ng-deep .tab-navigation .mat-mdc-tab-link {
+    min-height: 44px;
+    padding-inline: 12px;
+  }
+
+  .insights-query {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .question-field,
+  .window-field,
+  .directory-field,
+  .insights-query mat-form-field {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .query-actions,
+  .settings-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    padding-top: 4px;
+  }
+
+  .query-actions button,
+  .settings-actions button {
+    min-height: 42px;
+    flex: 1 1 auto;
+  }
+
+  .dashboard-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+    scrollbar-width: none;
+  }
+
+  .dashboard-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .dashboard-chips button {
+    flex: 0 0 auto;
+    min-height: 36px;
+  }
+
+  .card-head-inline {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .usage-card,
+  .cost-card {
+    padding: 12px;
+  }
+
+  .report-text {
+    max-width: 100%;
+    padding: 10px;
+    font-size: 0.76em;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .usage-text {
+    max-height: 45vh;
+  }
+}
+
+@media (max-width: 480px) {
+  .insights-page {
+    padding: 8px 6px 20px;
+  }
+
+  .insights-page input,
+  .insights-page select,
+  .insights-page textarea {
+    font-size: 16px;
+  }
 }
 
 .settings-about {

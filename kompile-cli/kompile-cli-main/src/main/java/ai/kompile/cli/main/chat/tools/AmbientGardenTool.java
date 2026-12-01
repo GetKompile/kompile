@@ -88,10 +88,19 @@ public class AmbientGardenTool implements CliTool {
                     Map.of("issues", report.hasIssues(), "totalFiles", report.totalFiles));
             }
 
-            case "status":
+            case "status": {
+                boolean denseAvailable = SemanticMemoryEngine.isDenseRuntimeInstalled();
+                String searchMode = denseAvailable
+                        ? "hybrid (dense + TF-IDF)"
+                        : "tfidf-only (local embedding runtime not installed; run `kompile install local-runtime` for dense embeddings)";
                 return ToolResult.success("ambient_garden: status",
                     "Running: " + gardener.isRunning() + "\n"
-                    + "Reports: " + gardener.getReports(100).size());
+                    + "Reports: " + gardener.getReports(100).size() + "\n"
+                    + "Search mode: " + searchMode,
+                    Map.of("running", gardener.isRunning(),
+                           "denseRuntimeAvailable", denseAvailable,
+                           "searchMode", denseAvailable ? "hybrid" : "tfidf-only"));
+            }
 
             case "start": {
                 int interval = params.path("interval_minutes").asInt(30);

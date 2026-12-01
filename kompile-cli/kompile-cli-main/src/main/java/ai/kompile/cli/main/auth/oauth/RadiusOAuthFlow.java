@@ -161,7 +161,7 @@ public final class RadiusOAuthFlow implements OAuthProviderFlow {
                     "client_id", clientId,
                     "redirect_uri", REDIRECT_URI,
                     "code", authorization.code(),
-                    "code_verifier", pkce.verifier()), null);
+                    "code_verifier", pkce.verifier()), null, null);
         } finally {
             if (callback != null) {
                 callback.close();
@@ -207,12 +207,12 @@ public final class RadiusOAuthFlow implements OAuthProviderFlow {
                         "client_id", clientId,
                         "device_code", deviceCode));
         if (response.success()) {
-            return OAuthSupport.PollResult.complete(
+            return OAuthSupport.PollResult.complete(withAccountContext(gateway,
                     parseToken(
                             OAuthSupport.json(response, "Radius device token"),
                             gateway,
                             "Radius device token",
-                            null));
+                            null), null));
         }
 
         JsonNode body = OAuthSupport.json(response, "Radius device token");
@@ -235,20 +235,61 @@ public final class RadiusOAuthFlow implements OAuthProviderFlow {
         return requestToken(gateway, Map.of(
                 "grant_type", "refresh_token",
                 "client_id", clientId(),
-                "refresh_token", credential.getRefresh()), credential.getRefresh());
+                "refresh_token", credential.getRefresh()), credential.getRefresh(), credential);
     }
 
     private ManagedCredential requestToken(
             String gateway,
             Map<String, String> fields,
-            String previousRefreshToken) throws IOException, InterruptedException {
+            String previousRefreshToken,
+            ManagedCredential previous) throws IOException, InterruptedException {
         OAuthSupport.Response response = postForm(gateway + "/v1/oauth/token", fields);
         OAuthSupport.requireSuccess(response, "Radius OAuth token request");
-        return parseToken(
+        return withAccountContext(gateway, parseToken(
                 OAuthSupport.json(response, "Radius OAuth token request"),
                 gateway,
                 "Radius OAuth token request",
-                previousRefreshToken);
+                previousRefreshToken), previous);
+    }
+
+    /**
+     * The account the token acts for, from {@code GET /v1/context}: {@code organization.id} (who is
+     * billed) as {@code accountId}, and {@code actor.principal_id} as {@code subject} when the token
+     * names none. Looked up at login; a refresh of the same grant keeps the account it already
+     * names (one request per refresh), and looks up only a credential stored before it had one.
+     * Best effort, like a login's display label: a failed lookup never fails the login or refresh.
+     */
+    private ManagedCredential withAccountContext(String gateway, ManagedCredential credential,
+                                                 ManagedCredential previous) throws InterruptedException {
+        Map<String, String> metadata = new LinkedHashMap<>(credential.getMetadata());
+        String organization = previous == null ? null : previous.getMetadata("accountId");
+        String principal = previous == null ? null : previous.getMetadata("subject");
+        if (organization != null && !organization.isBlank()) {
+            metadata.put("accountId", organization);
+            if (principal != null) metadata.putIfAbsent("subject", principal);
+            return metadata.equals(credential.getMetadata()) ? credential
+                    : ManagedCredential.oauth(credential.getAccess(), credential.getRefresh(), credential.getExpires(), metadata);
+        }
+        try {
+            OAuthSupport.Response response = http.send(new OAuthSupport.Request(
+                    "GET",
+                    URI.create(gateway + "/v1/context"),
+                    Map.of("Authorization", "Bearer " + credential.getAccess(), "Accept", "application/json"),
+                    ""));
+            if (response.success()) {
+                JsonNode body = OAuthSupport.json(response, "Radius account context");
+                String id = OAuthSupport.optionalText(body.path("organization"), "id");
+                String actor = OAuthSupport.optionalText(body.path("actor"), "principal_id");
+                if (id != null && !id.isBlank()) organization = id;
+                if (actor != null && !actor.isBlank()) principal = actor;
+            }
+        } catch (IOException unreadable) {
+            // The previous credential's account (if any) stands.
+        }
+        if (organization != null) metadata.put("accountId", organization);
+        if (principal != null) metadata.putIfAbsent("subject", principal);
+        return metadata.equals(credential.getMetadata()) ? credential
+                : ManagedCredential.oauth(credential.getAccess(), credential.getRefresh(), credential.getExpires(), metadata);
     }
 
     private OAuthSupport.Response postForm(String url, Map<String, String> fields)

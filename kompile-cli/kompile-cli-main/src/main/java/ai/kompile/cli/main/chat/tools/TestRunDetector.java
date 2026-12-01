@@ -148,6 +148,35 @@ final class TestRunDetector {
         return new Plan(cwd, Collections.unmodifiableSet(new LinkedHashSet<>(frameworks)), explicit, false);
     }
 
+    /**
+     * Whether some invocation in {@code command} explicitly runs tests, for runtime limits. Unlike
+     * {@link #plan}, piping into tail or grep, or wrapping in nohup, does not hide the runner: this
+     * asks "is a test suite running", not "can its output be attributed".
+     */
+    static boolean runsTests(String command) {
+        if (command == null || command.isBlank()) return false;
+        TestCaptureConfig defaults = TestCaptureConfig.defaults();
+        Path cwd = Path.of(".").toAbsolutePath().normalize();
+        for (List<String> original : segments(command)) {
+            List<String> t = new ArrayList<>(original);
+            while (!t.isEmpty() && Set.of("nohup", "time", "setsid").contains(base(t.get(0)))) t.remove(0);
+            if (t.isEmpty()) continue;
+            if (t.size() >= 3 && Set.of("sh", "bash", "zsh", "fish").contains(base(t.get(0)))
+                    && t.get(1).matches("-[A-Za-z]*c[A-Za-z]*")) {
+                if (runsTests(t.get(2))) return true;
+                continue;
+            }
+            StringBuilder single = new StringBuilder();
+            for (String token : t) {
+                if (!single.isEmpty()) single.append(' ');
+                single.append(token.matches("[A-Za-z0-9_./:=@%+,-]+") ? token : "'" + token.replace("'", "'\\''") + "'");
+            }
+            Plan plan = plan(single.toString(), cwd, defaults);
+            if (plan != null && plan.explicit() && !plan.suppressed()) return true;
+        }
+        return false;
+    }
+
     /** Small quote-aware tokenizer: operators split invocations; quoted prose never becomes a command. */
     static List<List<String>> segments(String command) {
         List<List<String>> result = new ArrayList<>();

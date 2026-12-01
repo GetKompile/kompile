@@ -16,7 +16,10 @@
 
 package ai.kompile.cli.main.serve;
 
+import ai.kompile.cli.common.metrics.ModelUsageScope;
+import ai.kompile.cli.common.metrics.ToolCallUsage;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.ToolUsageAccounting;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallGuard;
@@ -39,6 +42,7 @@ import ai.kompile.cli.mcp.stdio.StdioMultiTaskTool;
 import ai.kompile.cli.mcp.stdio.StdioPostFeedbackTool;
 import ai.kompile.cli.mcp.stdio.StdioQuorumTaskTool;
 import ai.kompile.cli.mcp.stdio.TaskLineage;
+import ai.kompile.cli.main.chat.tools.SourcesTool;
 import ai.kompile.cli.mcp.stdio.StdioTaskTool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -385,7 +389,31 @@ public class McpSocketSession implements Runnable {
                             if (progressToken != null) sendProgress(om, progressToken, 0, 1);
 
                             long callStart = System.currentTimeMillis();
-                            var tr = td.executor().apply(argMap);
+                            // Same per-call usage accounting as the stdio server: model usage made
+                            // inside the tool (a subagent's requests) is charged to this call.
+                            ToolUsageAccounting.Invocation usage = ToolUsageAccounting.shared().begin(
+                                    sessionId, toolName, "kompile-daemon", "mcp-daemon", args, null);
+                            ToolResult tr;
+                            if (usage != null) usage.open();
+                            try {
+                                tr = td.executor().apply(argMap);
+                            } catch (RuntimeException failure) {
+                                if (usage != null) {
+                                    usage.finish(ToolResult.error(String.valueOf(failure.getMessage())), null,
+                                            ToolCallUsage.ExecutionOutcome.EXECUTION_FAILED);
+                                }
+                                throw failure;
+                            } finally {
+                                if (usage != null) {
+                                    usage.close();
+                                    ModelUsageScope.clearThread(); // the handler thread keeps no stale scope
+                                }
+                            }
+                            if (usage != null) {
+                                usage.finish(tr, tr, "executed".equals(auditDecision)
+                                        ? ToolCallUsage.ExecutionOutcome.EXECUTED
+                                        : ToolCallUsage.ExecutionOutcome.REWRITTEN);
+                            }
                             long callDuration = System.currentTimeMillis() - callStart;
                             if (auditLogger != null) {
                                 auditLogger.recordDecision(toolName, originalArgMap, argMap,
@@ -587,6 +615,9 @@ public class McpSocketSession implements Runnable {
 
         // Patch is kompile-specific (multi-hunk unified diff), always register
         register(map, new PatchTool(coordinator), om, wd);
+        // Version-controlled drafts replace out-of-tree overlay copies (blocked by the enforcer).
+        register(map, new DraftTool(coordinator), om, wd);
+        register(map, new DraftBatchTool(coordinator), om, wd);
         register(map, new ReadBatchTool(), om, wd);
         register(map, new FetchResultTool(resultReferenceCache), om, wd);
         register(map, new FetchResultBatchTool(resultReferenceCache), om, wd);
@@ -614,6 +645,9 @@ public class McpSocketSession implements Runnable {
         register(map, new JudgeControlTool(), om, wd);
         register(map, new ai.kompile.cli.main.chat.tools.HooksTool(), om, wd);
         register(map, new ai.kompile.cli.main.chat.tools.PeerTool(coordinator), om, wd);
+        register(map, new ai.kompile.cli.main.chat.tools.HarnessManagerTool(coordinator), om, wd);
+        register(map, new ai.kompile.cli.main.chat.tools.OnboardingTool(coordinator), om, wd);
+        register(map, new SourcesTool(), om, wd);
 
         // Test milestone
         register(map, new TestMilestoneTool(), om, wd);
@@ -627,6 +661,7 @@ public class McpSocketSession implements Runnable {
         // Tool call catalog
         register(map, new ToolCallCatalogTool(), om, wd);
         register(map, new DiffIndexTool(null, om), om, wd);
+        register(map, new CostTool(om), om, wd);
         register(map, new InsightsTool(), om, wd);
 
         // Full knowledge graph CRUD + graph capabilities

@@ -130,6 +130,34 @@ class SessionTmpGcTargetTest {
         assertTrue(Files.isRegularFile(transcript), "transcripts are the chats target's business");
     }
 
+    @Test void ageRuleAlsoSweepsIdleEntriesOfTheSharedKompileTmp() throws Exception {
+        // <home>/tmp holds Kompile's own temp files; unlike /tmp nothing clears it on reboot.
+        conversations();
+        Path shared = Files.createDirectories(home.resolve("tmp"));
+        Path staleFile = Files.writeString(shared.resolve("kompile-patch-1.diff"), "old");
+        Path staleDir = Files.createDirectories(shared.resolve("kompile-local-source-1/inner"));
+        Files.writeString(staleDir.resolve("doc.md"), "old");
+        age(staleFile, 10);
+        age(shared.resolve("kompile-local-source-1"), 10);
+        Path fresh = Files.writeString(shared.resolve("system-prompt-1-x.md"), "in use");
+        // A directory whose own mtime is old but that holds a fresh file is still in use.
+        Path busy = Files.createDirectories(shared.resolve("kompile-capture-dir"));
+        Files.writeString(busy.resolve("live.log"), "writing");
+        Files.setAttribute(busy, "basic:lastModifiedTime",
+                FileTime.from(Instant.now().minus(Duration.ofDays(10))), NOFOLLOW_LINKS);
+
+        GcResult result = target.run(GcOptions.builder().kompileHome(home)
+                .sessionTmpMaxIdleDays(7).build(), false);
+
+        assertEquals(List.of(), result.failures());
+        assertEquals(2, result.items());
+        assertFalse(Files.exists(staleFile));
+        assertFalse(Files.exists(shared.resolve("kompile-local-source-1")));
+        assertTrue(Files.isRegularFile(fresh));
+        assertTrue(Files.isRegularFile(busy.resolve("live.log")));
+        assertTrue(Files.isDirectory(shared, NOFOLLOW_LINKS), "the shared tmp root itself stays");
+    }
+
     @Test void invalidExplicitSessionIdIsRefused() {
         assertInvalidId("../escape");
         assertInvalidId("with/slash");

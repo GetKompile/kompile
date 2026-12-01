@@ -302,7 +302,7 @@ class ChatAsyncDispatchContextTest {
             field(loop, "backgroundableToolPhase", AtomicBoolean.class).set(true);
             Method execute = AgenticChatLoop.class.getDeclaredMethod("executeToolInterruptibly",
                     CliTool.class, com.fasterxml.jackson.databind.JsonNode.class, ToolContext.class,
-                    String.class, java.util.function.Function.class);
+                    String.class, java.util.function.Function.class, Runnable.class);
             execute.setAccessible(true);
             try {
                 try (var ui = b.ui.bind(); var log = b.log.bind()) {
@@ -310,7 +310,7 @@ class ChatAsyncDispatchContextTest {
                             (java.util.function.Function<ToolResult, Path>) result -> {
                                 a.emit("save-completion");
                                 return null;
-                            });
+                            }, (Runnable) null);
                     release.countDown();
                     assertTrue(completed.await(5, TimeUnit.SECONDS));
                     join(completionThread.get());

@@ -15,6 +15,7 @@
  */
 package ai.kompile.cli.main.project;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.routing.KompileService;
 import ai.kompile.cli.common.routing.KompileServiceEndpoints;
@@ -2116,7 +2117,7 @@ public class ProjectCrawlCommand implements Callable<Integer> {
             throws IOException {
         // stderr goes to its own temp file - never redirectErrorStream(true) - so poppler's
         // "Syntax Warning/Error" chatter can never leak into the extracted document body.
-        Path stderrFile = Files.createTempFile("kompile-pdftotext-table-err-", ".txt");
+        Path stderrFile = SessionTmpPaths.createTempFile("kompile-pdftotext-table-err-", ".txt");
         try {
             Process process = new ProcessBuilder(command)
                     .redirectError(stderrFile.toFile())

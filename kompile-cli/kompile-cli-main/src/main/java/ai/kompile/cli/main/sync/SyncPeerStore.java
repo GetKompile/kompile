@@ -126,6 +126,12 @@ public final class SyncPeerStore {
         return map;
     }
 
+    /** Deletes only the saved baseline for a peer+scope, preserving the peer registration. */
+    public boolean resetBaseline(String peer, SyncScope scope) throws IOException {
+        validateName(peer);
+        return Files.deleteIfExists(baselineFile(peer, scope));
+    }
+
     /** Reject baseline reuse across different local/remote profile mounts. */
     void validateBaselineMounts(String peer, SyncScope scope, String identity) throws IOException {
         Path file = baselineFile(peer, scope);
@@ -137,7 +143,7 @@ public final class SyncPeerStore {
                         || k.startsWith(SyncCatalog.HARNESS_CREDENTIALS + "/"));
         if ((!previous.isEmpty() && !previous.equals(identity)) || (previous.isEmpty() && legacyHarness)) {
             throw new IOException("Sync profile mounts differ from this peer's baseline; nothing was transferred. "
-                    + "Register a separate peer name for different profiles.");
+                    + "Register a separate peer name for different profiles, or pass --reset-baseline if a mount path changed.");
         }
     }
 
@@ -165,8 +171,12 @@ public final class SyncPeerStore {
         return stateDir.resolve(peer + "-" + scope.storageKey() + ".json");
     }
 
+    static boolean isValidPeerName(String name) {
+        return name != null && !name.isBlank() && name.matches("[A-Za-z0-9][A-Za-z0-9._-]*");
+    }
+
     private static void validateName(String name) {
-        if (name == null || name.isBlank() || !name.matches("[A-Za-z0-9][A-Za-z0-9._-]*")) {
+        if (!isValidPeerName(name)) {
             throw new IllegalArgumentException("Invalid peer name: " + name);
         }
     }

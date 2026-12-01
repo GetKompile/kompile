@@ -7,6 +7,8 @@ import ai.kompile.cli.main.chat.agent.DirectSubagentRunner;
 import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
 import ai.kompile.cli.main.chat.permission.PermissionService;
@@ -22,10 +24,12 @@ import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -53,7 +57,8 @@ class KompileNativeTaskRunnerTest {
         configured.setThinking("low");
         ChatConfig selected = KompileNativeTaskRunner.configuration(configured,
                 "openai-codex/gpt-6.1-sol", "xhigh");
-        assertEquals("openai-codex", selected.getProvider());
+        assertEquals("openai", selected.getProvider());
+        assertTrue(selected.isOpenAiCodexFormat());
         assertEquals("gpt-6.1-sol", selected.getModel());
         assertEquals("xhigh", selected.getThinking());
         assertEquals("default-model", configured.getModel());
@@ -85,7 +90,8 @@ class KompileNativeTaskRunnerTest {
         assertNull(selected.getBaseUrl());
         assertNull(selected.getCredentialName());
         // The stored configuration is never mutated (request-local override).
-        assertEquals("openai-codex", configured.getProvider());
+        assertEquals("openai", configured.getProvider());
+        assertTrue(configured.isOpenAiCodexFormat());
         assertEquals("oauth", configured.getAuthenticationMethod());
         assertEquals("high", configured.getThinking());
     }
@@ -142,7 +148,8 @@ class KompileNativeTaskRunnerTest {
         // The existing strip keeps working...
         ChatConfig configured = new ChatConfig("openai-codex", "managed-credential", "default-model", null);
         ChatConfig own = KompileNativeTaskRunner.configuration(configured, null, "openai-codex/gpt-6.1-sol", null);
-        assertEquals("openai-codex", own.getProvider());
+        assertEquals("openai", own.getProvider());
+        assertTrue(own.isOpenAiCodexFormat());
         assertEquals("gpt-6.1-sol", own.getModel());
         // ...but a foreign slash prefix is a legitimate model id on aggregators
         // (openrouter serves anthropic/claude-4) and must NOT switch routes.
@@ -170,7 +177,8 @@ class KompileNativeTaskRunnerTest {
         // Naming the configured route must not reset credentials or thinking.
         ChatConfig selected = KompileNativeTaskRunner.configuration(
                 configured, "openai-codex", "gpt-6.1-sol", null);
-        assertEquals("openai-codex", selected.getProvider());
+        assertEquals("openai", selected.getProvider());
+        assertTrue(selected.isOpenAiCodexFormat());
         assertEquals("https://example.invalid/v1", selected.getBaseUrl());
         assertEquals("low", selected.getThinking());
     }
@@ -206,12 +214,14 @@ class KompileNativeTaskRunnerTest {
                     .modelOverride("claude-sonnet-4-5").build(),
                     "Reply OK", new AtomicBoolean());
             assertTrue(result.contains("provider=anthropic"), result);
-            assertTrue(result.contains("auth=oauth, transport=claude-code"), result);
+            // No named setup token: the child runs on Claude Code's own login, configured outside Kompile.
+            assertTrue(result.contains("auth=native, transport=claude-code"), result);
             assertTrue(result.contains("ok"), result);
             assertFalse(fake.argv().isEmpty(), "a real fixture transport process must execute");
             assertTrue(processes.readOutput(processes.listAll().get(0).getId(), 100)
-                    .contains("auth=oauth, transport=claude-code"));
-            assertEquals("openai-codex", parent.getProvider());
+                    .contains("auth=native, transport=claude-code"));
+            assertEquals("openai", parent.getProvider());
+            assertTrue(parent.isOpenAiCodexFormat());
         }
     }
 
@@ -271,6 +281,7 @@ class KompileNativeTaskRunnerTest {
         });
         server.start();
         try {
+            subagentLogin();
             ChatConfig config = new ChatConfig("custom", "project-auth", "configured-model",
                     "http://127.0.0.1:" + server.getAddress().getPort());
             config.setThinking("low");
@@ -296,7 +307,9 @@ class KompileNativeTaskRunnerTest {
                 assertEquals("native-model", request.path("model").asText());
                 assertEquals("xhigh", request.path("reasoning_effort").asText());
             }
-            assertEquals(List.of("Bearer project-auth", "Bearer project-auth", "Bearer project-auth"), authorization);
+            // Every child bills its own configured credential, never the delegating session's key.
+            String own = "Bearer " + SubagentTestLogins.KEY;
+            assertEquals(List.of(own, own, own), authorization);
             assertEquals("configured-model", config.getModel());
             assertEquals("low", config.getThinking());
         } finally {
@@ -340,6 +353,7 @@ class KompileNativeTaskRunnerTest {
         });
         server.start();
         try (var processes = new ai.kompile.cli.main.chat.tools.BackgroundProcessManager("native-tools", workDir)) {
+            subagentLogin();
             ChatConfig config = new ChatConfig("custom", "project-auth", "test-model",
                     "http://127.0.0.1:" + server.getAddress().getPort());
             KompileNativeTaskRunner runner = new KompileNativeTaskRunner(workDir, null, processes, null,
@@ -403,6 +417,7 @@ class KompileNativeTaskRunnerTest {
         });
         server.start();
         try {
+            subagentLogin();
             ChatConfig config = new ChatConfig("custom", "project-auth", "rejected-model",
                     "http://127.0.0.1:" + server.getAddress().getPort());
             DirectSubagentRunnerStdio runner = routingRunner(config);
@@ -442,16 +457,17 @@ class KompileNativeTaskRunnerTest {
         });
         server.start();
         try {
+            subagentLogin();
             ChatConfig config = new ChatConfig("custom", "project-auth", "limited-model",
                     "http://127.0.0.1:" + server.getAddress().getPort());
             ToolResult one = new StdioTaskTool(new AgentRegistry(), routingRunner(config), mapper, null, workDir)
                     .execute(Map.of("description", "limited provider", "prompt", "answer", "agent", "kompile"));
             assertTrue(one.isError(), one.getOutput());
-            assertTrue(one.getOutput().contains("quota of inline API key on custom is exhausted"), one.getOutput());
-            assertTrue(one.getOutput().contains("login=inline API key"), one.getOutput());
+            assertTrue(one.getOutput().contains("quota of stored credential 'subagent-fixture' on custom is exhausted"), one.getOutput());
+            assertTrue(one.getOutput().contains("login=stored credential 'subagent-fixture'"), one.getOutput());
             assertTrue(one.getOutput().contains("choose another provider"), one.getOutput());
             assertFalse(one.getOutput().contains("then retry Kompile task"), one.getOutput());
-            assertTrue(one.getOutput().contains("Failover found no other usable login"), one.getOutput());
+            assertTrue(one.getOutput().contains("fail over only to configured fallback routes"), one.getOutput());
         } finally {
             server.stop(0);
         }
@@ -487,6 +503,7 @@ class KompileNativeTaskRunnerTest {
         });
         server.start();
         try {
+            subagentLogin();
             ChatConfig config = new ChatConfig("custom", "project-auth", "model",
                     "http://127.0.0.1:" + server.getAddress().getPort());
             StdioTaskTool task = new StdioTaskTool(new AgentRegistry(), routingRunner(config), mapper, null, workDir);
@@ -524,6 +541,7 @@ class KompileNativeTaskRunnerTest {
         });
         server.start();
         try {
+            subagentLogin();
             ChatConfig config = new ChatConfig("custom", "project-auth", "test-model",
                     "http://127.0.0.1:" + server.getAddress().getPort());
             KompileNativeTaskRunner runner = new KompileNativeTaskRunner(workDir, null, null, null,
@@ -585,6 +603,7 @@ class KompileNativeTaskRunnerTest {
         try (var processes = new ai.kompile.cli.main.chat.tools.BackgroundProcessManager("mcp-owner", workDir);
              var chat = new ai.kompile.cli.main.chat.tools.BackgroundProcessManager("chat-parent", workDir);
              var mirror = new ai.kompile.cli.main.chat.SharedProcessMirror(chat, coordinator, "chat-parent")) {
+            subagentLogin();
             ChatConfig config = new ChatConfig("custom", "project-auth", "configured-model",
                     "http://127.0.0.1:" + server.getAddress().getPort());
             var runner = routingRunner(config, processes, coordinator);
@@ -691,6 +710,7 @@ class KompileNativeTaskRunnerTest {
         try (var processes = new ai.kompile.cli.main.chat.tools.BackgroundProcessManager("cancel-owner", workDir);
              var chat = new ai.kompile.cli.main.chat.tools.BackgroundProcessManager("cancel-parent", workDir);
              var mirror = new ai.kompile.cli.main.chat.SharedProcessMirror(chat, coordinator, "cancel-parent")) {
+            subagentLogin();
             var config = new ChatConfig("custom", "test", "test-model", "http://127.0.0.1:1");
             var runner = new KompileNativeTaskRunner(workDir, null, processes, coordinator, new TerminalRenderer(false)) {
                 @Override ChatConfig loadConfiguration() { return config; }
@@ -737,6 +757,17 @@ class KompileNativeTaskRunnerTest {
         } finally {
             coordinator.shutdown();
         }
+    }
+
+    /** The class shares one temporary home: no test inherits another's subagent route. */
+    @BeforeEach
+    void noSubagentRoute() throws IOException {
+        SubagentRoutes.none().save(SubagentRoutes.path());
+    }
+
+    /** The subagent's own login: a stored custom credential the default subagent route names. */
+    private static void subagentLogin() throws IOException {
+        SubagentTestLogins.install("custom");
     }
 
     private DirectSubagentRunnerStdio routingRunner(ChatConfig config) {

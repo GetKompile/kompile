@@ -115,9 +115,7 @@ public class ServiceProber {
     public static ServiceStatus probeOne(ServiceDefinition def) {
         String url = "http://localhost:" + def.getPort() + def.getHealthPath();
         try {
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(CONNECT_TIMEOUT)
-                    .build();
+            HttpClient client = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(CONNECT_TIMEOUT);
 
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(url))

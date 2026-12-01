@@ -199,4 +199,16 @@ class DashboardTimelineCommandsTest {
         assertEquals("session:abc tool:read", window.rest().replaceAll("\\s+", " "));
         assertNull(DashboardTimelineCommands.relativeWindow("session:abc").from());
     }
+
+    @Test void processRowsShowHowLongTheyRan() {
+        assertEquals("2m 5s", DashboardTimelineCommands.ranFor(Map.of(
+                "startTime", "2026-11-20T10:00:00Z", "endTime", "2026-11-20T10:02:05Z")));
+        // Rows that carry their own duration, are still open, or are malformed add nothing.
+        assertNull(DashboardTimelineCommands.ranFor(Map.of("durationMs", "10",
+                "startTime", "2026-11-20T10:00:00Z", "endTime", "2026-11-20T10:02:05Z")));
+        assertNull(DashboardTimelineCommands.ranFor(Map.of("startTime", "2026-11-20T10:00:00Z")));
+        assertNull(DashboardTimelineCommands.ranFor(Map.of("startTime", "yesterday", "endTime", "today")));
+        assertNull(DashboardTimelineCommands.ranFor(Map.of(
+                "startTime", "2026-11-20T10:02:05Z", "endTime", "2026-11-20T10:00:00Z")));
+    }
 }

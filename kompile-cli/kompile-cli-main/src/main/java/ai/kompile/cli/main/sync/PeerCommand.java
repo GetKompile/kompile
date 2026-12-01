@@ -14,15 +14,40 @@ import java.util.concurrent.Callable;
 @Command(name = "peer", mixinStandardHelpOptions = true,
         description = "Pair encrypted CLI peers, sync selected state, exchange agent messages and request advisory judgements.")
 public final class PeerCommand implements Callable<Integer> {
-    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|add|list|remove|status|local_status|agents|sync|send|inbox|ack|judge") String action;
-    @Parameters(index = "1", arity = "0..1", description = "Registered peer name") String peer;
-    @Option(names = "--address", description = "tls://host:port") String address;
-    @Option(names = "--fingerprint", description = "Trusted peer SHA-256 certificate fingerprint") String fingerprint;
-    @Option(names = "--token-file", description = "Private local copy of the peer's pairing token; chmod 600") Path tokenFile;
+    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
+    @Parameters(index = "1", arity = "0..1", description = "Registered peer name (or search query for 'search' when --query is omitted)") String peer;
+    @Option(names = "--address", description = "tls://host:port (optional when peer is discoverable by name on LAN)") String address;
+    @Option(names = "--fingerprint", description = "Optional trusted peer SHA-256 certificate fingerprint (auto-pulled over TLS if omitted)") String fingerprint;
+    @Option(names = "--token-file", description = "Optional private local copy of the peer's pairing token; chmod 600 (auto-pulled over TLS if omitted)") Path tokenFile;
+    @Option(names = "--no-broadcast", description = "For listen: disable LAN UDP peer broadcast and TLS auto-discovery/auto-pair") boolean noBroadcast;
+    @Option(names = "--discovery-port", description = "For listen/discover/add: UDP broadcast discovery port (default: 7338)") Integer discoveryPort;
+    @Option(names = "--timeout-ms", description = "For discover/add: LAN discovery scan timeout in ms (default: 1200)") Integer timeoutMs;
     @Option(names = "--identity", description = "Listener identity directory (default: Kompile home/peer/identity)") Path identity;
-    @Option(names = "--bind", defaultValue = "127.0.0.1", description = "Listener bind address; use a reachable interface for other machines") String bind;
-    @Option(names = "--port", defaultValue = "7337") int port;
-    @Option(names = "--only", split = ",", description = "Explicit sync/listener families; all includes secrets") List<String> components;
+    @Option(names = "--bind", description = "Listener bind address (default: 127.0.0.1 for listen, 0.0.0.0 for serve-install)") String bind;
+    @Option(names = "--port", description = "Listener port (default: 7337 for listen, 8765 for serve-install)") Integer port;
+    @Option(names = "--only", split = ",", description = "Explicit sync/listener/search families; all includes secrets") List<String> components;
+    @Option(names = "--search-only", split = ",", description = "For listen: additional read-only searchable families (e.g. transcripts,memories) without sync write access") List<String> searchComponents;
+    @Option(names = "--no-search", description = "For listen: disable remote server-side search/read") boolean noSearch;
+    @Option(names = "--query", description = "For search: search query") String query;
+    @Option(names = "--no-local", description = "For search: skip local search and query peer(s) only") boolean noLocal;
+    @Option(names = "--component", description = "For read: component family (transcripts, memories, skills, roles, ...)") String component;
+    @Option(names = "--path", description = "For read: file path or transcript session id on the peer") String readPath;
+    @Option(names = "--scope", defaultValue = "global", description = "For read: memory scope (global|project)") String scope;
+    @Option(names = "--offset", defaultValue = "1", description = "For read: 1-based starting line") int offset;
+    @Option(names = "--limit", description = "Max hits for search (default 20) or lines for read (default 200)") Integer limit;
+    @Option(names = "--memory-type", description = "For search: filter memories by type (user|feedback|project|reference)") String memoryType;
+    @Option(names = "--agent", description = "For search: filter transcripts by agent substring") String agentFilter;
+    @Option(names = "--regex", description = "For search: interpret query as regular expression") boolean regex;
+    @Option(names = "--case-sensitive", description = "For search: case-sensitive matching") boolean caseSensitive;
+    @Option(names = "--artifacts", split = ",", description = "Runtime artifacts, native backend libs, and plugins to pull/push over TLS: launcher,cli,cli-harness,local-runtime,backend-libs,plugins,remote-cli,chat,chat-harness,serving,runtime,harness,cli-all,all") List<String> artifacts;
+    @Option(names = "--artifacts-only", description = "Sync selected runtime artifacts over TLS only and skip state sync") boolean artifactsOnly;
+    @Option(names = "--backend", defaultValue = "auto", description = "Target backend profile for runtime artifacts (default: auto)") String backend;
+    @Option(names = "--from-repo", description = "Local Kompile checkout for cross-backend artifact builds") Path fromRepo;
+    @Option(names = "--archive", description = "For serve-install: distribution archive (.tar.gz/.zip) or directory (default: auto-detect dist/)") Path archive;
+    @Option(names = "--install-script", description = "For serve-install: path to install.sh (default: auto-detect)") Path installScript;
+    @Option(names = "--variant", description = "For serve-install: preferred distribution variant when scanning a directory (default: cli-harness)") String variant;
+    @Option(names = "--advertise-host", description = "For serve-install: explicit hostname/IP to print in the bootstrap URL") String advertiseHost;
+    @Option(names = "--peer-port", defaultValue = "7337", description = "For serve-install: peer TLS port shown in follow-up pairing commands") int peerPort;
     @Option(names = "--user-home", description = "Explicit external harness profile home") Path userHome;
     @Option(names = "--home", description = "Kompile profile root") Path home;
     @Option(names = "--project", description = "Project for local/received agent messages (default: cwd)") Path project;
@@ -38,38 +63,93 @@ public final class PeerCommand implements Callable<Integer> {
     @Option(names = "--apply", description = "Apply the sync (default is preview)") boolean apply;
     @Option(names = "--allow-delete", description = "Explicitly enable sync deletions on this side") boolean allowDelete;
     @Option(names = "--allow-judge", description = "Listener may run local configured judge at peer request (costs provider usage)") boolean allowJudge;
-    @Option(names = "--yes", description = "Explicit operator authorization for pairing/listening/applying/secrets/judge usage") boolean yes;
+    @Option(names = "--allow-artifacts", description = "Listener may accept allowlisted runtime artifact updates (bin/kompile, lib/*.jar)") boolean allowArtifacts;
+    @Option(names = "--allow-models", description = "Listener may expose local/staged models for authenticated peer chat inference") boolean allowModels;
+    @Option(names = "--yes", description = "Explicit operator authorization for pairing/listening/applying/secrets/judge/bootstrap serving") boolean yes;
 
     @Override public Integer call() throws Exception {
+        Path profile = home == null ? KompileHome.homeDirectory().toPath() : home;
+        Path wd = project == null ? Path.of(System.getProperty("user.dir")) : project;
         if (action == null) {
-            var console = System.console();
-            if (console == null) { System.err.println("Use kompile peer --help or specify an action."); return 2; }
-            action = console.readLine("Peer action [init/listen/add/list/sync/agents/send/inbox/judge]: ").trim();
-            if (List.of("add", "sync", "agents", "send", "judge", "status", "remove").contains(action)) peer = console.readLine("Peer name: ").trim();
-            if ("add".equals(action)) {
-                address = console.readLine("Peer address (tls://host:port): ").trim();
-                fingerprint = console.readLine("Trusted SHA-256 fingerprint: ").trim();
-                tokenFile = Path.of(console.readLine("Private token file path: ").trim());
+            if (System.console() == null) {
+                System.err.println("Use kompile peer --help or specify an action.");
+                return 2;
             }
-            if ("send".equals(action)) { target = console.readLine("Remote session id: ").trim(); message = console.readLine("Message: "); }
-            if ("inbox".equals(action)) session = console.readLine("Local coordination session id: ").trim();
+            return SyncWizard.runPeer(profile, wd);
         }
-        if (List.of("init", "listen", "stop", "add", "remove", "judge").contains(action) || ("sync".equals(action) && apply)) {
+        if (List.of("init", "listen", "stop", "add", "remove", "judge", "serve-install").contains(action) || ("sync".equals(action) && apply)) {
             if (!yes && System.console() != null) yes = "yes".equalsIgnoreCase(System.console().readLine(
                     "Authorize %s? Selected snapshots may contain secrets; only pair trusted devices. Type yes: ", action));
+        }
+        if ("serve-install".equals(action)) {
+            if (!yes) {
+                System.err.println("Explicit operator authorization required: pass --yes to start the bootstrap HTTP server.");
+                return 2;
+            }
+            String effectiveBind = (bind == null || bind.isBlank()) ? "0.0.0.0" : bind;
+            int effectivePort = port == null ? 8765 : port;
+            try (PeerBootstrapHttpServer server = PeerBootstrapHttpServer.start(
+                    effectiveBind, effectivePort, archive, installScript, variant, advertiseHost, wd)) {
+                Runtime.getRuntime().addShutdownHook(new Thread(server::close, "kompile-bootstrap-http-shutdown"));
+                System.out.println("Kompile bootstrap HTTP server listening on " + server.bindHost() + ":" + server.port());
+                System.out.println("Allowlisted files:");
+                System.out.println("  /install.sh -> " + server.installScript());
+                for (PeerBootstrapHttpServer.ServedArchive a : server.archives()) {
+                    System.out.printf("  /dist/%s (%d bytes, sha256=%s…) + .sha256%n",
+                            a.filename(), a.size(), a.sha256().substring(0, 12));
+                }
+                System.out.println();
+                System.out.println("Run on the target box (requires Java 17+ on PATH; no SSH needed):");
+                System.out.println("  " + server.bootstrapCommand());
+                System.out.println();
+                server.pairingInstructions(profile, peerPort).ifPresentOrElse(
+                        System.out::println,
+                        () -> {
+                            System.out.println("To pair the new box for ongoing TLS sync (no SSH needed), initialize this host's peer identity:");
+                            System.out.println("  kompile peer init --yes");
+                            System.out.println("  kompile peer listen --bind 0.0.0.0 --port " + peerPort + " --allow-artifacts --yes");
+                        });
+                System.out.println();
+                System.out.println("Bootstrap HTTP server is running; Ctrl+C stops it.");
+                try { new java.util.concurrent.CountDownLatch(1).await(); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                return 0;
+            }
         }
         if (List.of("inbox", "ack").contains(action) && (session == null || session.isBlank())) {
             System.err.println("CLI inbox/ack require --session; the MCP tool is automatically bound to its caller."); return 2;
         }
+        String effectiveBind = (bind == null || bind.isBlank()) ? "127.0.0.1" : bind;
+        int effectivePort = port == null ? 7337 : port;
+        String effectivePeer = peer;
+        String effectiveQuery = query;
+        if ("search".equals(action) && (effectiveQuery == null || effectiveQuery.isBlank()) && effectivePeer != null) {
+            effectiveQuery = effectivePeer;
+            effectivePeer = "all";
+        }
         var args = SyncProtocol.mapper().createObjectNode().put("action", action).put("confirmed", yes)
-                .put("bind", bind).put("port", port).put("dryRun", !apply).put("direction", direction).put("conflict", conflict)
-                .put("allowDelete", allowDelete).put("allowJudge", allowJudge);
-        if (peer != null) args.put("peer", peer);
+                .put("bind", effectiveBind).put("port", effectivePort).put("dryRun", !apply).put("direction", direction).put("conflict", conflict)
+                .put("allowDelete", allowDelete).put("allowJudge", allowJudge).put("allowArtifacts", allowArtifacts)
+                .put("allowModels", allowModels)
+                .put("allowSearch", !noSearch).put("includeLocal", !noLocal)
+                .put("broadcast", !noBroadcast)
+                .put("artifactsOnly", artifactsOnly).put("backend", backend)
+                .put("scope", scope).put("offset", offset).put("regex", regex).put("caseSensitive", caseSensitive);
+        if (discoveryPort != null) args.put("discoveryPort", discoveryPort);
+        if (timeoutMs != null) args.put("timeoutMs", timeoutMs);
+        if (effectivePeer != null) args.put("peer", effectivePeer);
+        if (effectiveQuery != null) args.put("query", effectiveQuery);
+        if (component != null) args.put("component", component);
+        if (readPath != null) args.put("path", readPath);
+        if (limit != null) args.put("limit", limit);
+        if (memoryType != null) args.put("memoryType", memoryType);
+        if (agentFilter != null) args.put("agent", agentFilter);
         if (address != null) args.put("address", address);
         if (fingerprint != null) args.put("fingerprint", fingerprint);
         if (tokenFile != null) args.put("tokenFile", tokenFile.toString());
         if (identity != null) args.put("identity", identity.toString());
         if (userHome != null) args.put("userHome", userHome.toString());
+        if (fromRepo != null) args.put("fromRepo", fromRepo.toString());
         if (target != null) args.put("targetSessionId", target);
         if (message != null) args.put("message", message);
         if (messageId != null) args.put("messageId", messageId);
@@ -83,14 +163,14 @@ public final class PeerCommand implements Callable<Integer> {
             }
         }
         if (components != null) { var array = args.putArray("components"); components.forEach(array::add); }
-        Path profile = home == null ? KompileHome.homeDirectory().toPath() : home;
-        Path wd = project == null ? Path.of(System.getProperty("user.dir")) : project;
+        if (searchComponents != null) { var array = args.putArray("searchComponents"); searchComponents.forEach(array::add); }
+        if (artifacts != null) { var array = args.putArray("artifacts"); artifacts.forEach(array::add); }
         var coordinator = new CoordinationStateManager(wd, session == null ? "peer-cli" : session, SyncProtocol.mapper());
         var result = new PeerService(profile, wd, coordinator).execute(args);
         System.out.println(result.toPrettyString());
         if ("listen".equals(action)) {
             System.out.println("Peer listener is running; Ctrl+C stops it. Export only selected families; close active state writers before sync.");
-            try { new java.util.concurrent.CountDownLatch(1).await(); }
+            try { PeerService.awaitListenerExit(profile); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
         return result.path("ok").asBoolean(false) ? 0 : 3;

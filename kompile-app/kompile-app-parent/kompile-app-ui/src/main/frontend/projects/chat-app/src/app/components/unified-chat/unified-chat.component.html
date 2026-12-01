@@ -1033,7 +1033,8 @@
       [sessionId]="currentSession?.id" [workingDirectory]="workingDirectory"
       [outcome]="modelSelectorOutcome"
       [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
-      (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)">
+      (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
+      (authRequested)="openCliAuth($event)">
     </app-chat-model-selector>
 
     <!-- Conversation Area -->
@@ -1177,6 +1178,7 @@
         <div *ngIf="message.kind !== 'compaction'" class="message-bubble" data-testid="message-bubble" [attr.data-role]="message.role" [class.user-message]="message.role === 'user'"
           [class.bot-message]="message.role === 'assistant'"
           [class.system-message]="message.role === 'system'" [class.error-message]="message.error"
+          [class.cost-report-message]="isCostReport(message)"
           [class.streaming]="message.isStreaming">
 
           <div class="message-header">
@@ -1318,8 +1320,11 @@
               </div>
             </div>
 
-            <!-- System/other messages: plain text fallback -->
-            <pre *ngIf="message.role !== 'assistant' && message.role !== 'user'">{{ message.content }}</pre>
+            <!-- System/other messages: plain text fallback; the CLI's /cost report gets its own layout -->
+            <ng-container *ngIf="message.role !== 'assistant' && message.role !== 'user'">
+              <app-cost-report *ngIf="isCostReport(message); else plainSystemText" [text]="message.content"></app-cost-report>
+              <ng-template #plainSystemText><pre>{{ message.content }}</pre></ng-template>
+            </ng-container>
 
             <!-- CLI command outcomes render as plain status text; the interactive
                  pickers live in the Session Configuration modal (settings sidebar). -->
@@ -1719,7 +1724,9 @@
           <button mat-icon-button type="button" (click)="liveCommandOutput = null" title="Dismiss command output"
             aria-label="Dismiss command output"><mat-icon>close</mat-icon></button>
         </div>
-        <pre>{{ liveCommandOutput.text }}</pre>
+        <app-cost-report *ngIf="isCostCommand(liveCommandOutput.command) && liveCommandOutput.ok; else plainLiveOutput"
+          class="live-cost-report" [text]="liveCommandOutput.text"></app-cost-report>
+        <ng-template #plainLiveOutput><pre>{{ liveCommandOutput.text }}</pre></ng-template>
       </div>
       <!-- Streaming indicator with stop button -->
       <div class="streaming-bar" *ngIf="isStreaming" data-testid="streaming-bar">
@@ -1763,13 +1770,32 @@
             title="Show message queue, as /queue does in the terminal (Session Configuration)">Queue…</button>
         </div>
         <div *ngIf="slashSuggestions.length" id="slash-command-menu" class="slash-command-menu"
-          role="listbox" aria-label="Common slash commands" data-testid="slash-command-menu">
-          <button *ngFor="let item of slashSuggestions; let i = index" type="button" role="option"
-            [id]="'slash-command-' + i" [attr.aria-selected]="i === slashSelectedIndex"
-            [class.selected]="i === slashSelectedIndex" tabindex="-1"
-            (mousedown)="$event.preventDefault()" (click)="selectSlashCommand(item.command)">
-            <strong>{{ item.command }}</strong><span>{{ item.description }}</span>
-          </button>
+          role="listbox" [attr.aria-label]="slashSubcommandParent ? 'Subcommands for ' + slashSubcommandParent : 'Common slash commands'"
+          data-testid="slash-command-menu">
+          <div *ngIf="slashSubcommandParent" class="slash-command-menu-header" data-testid="slash-subcommand-header">
+            <button type="button" class="slash-back-btn" tabindex="-1"
+              (mousedown)="$event.preventDefault()" (click)="onUserInputChange('/')">
+              ← All
+            </button>
+            <span>Subcommands for <strong>{{ slashSubcommandParent }}</strong></span>
+            <span class="slash-command-menu-hint">Backspace for all commands · Enter/Tab or click to insert</span>
+          </div>
+          <div *ngFor="let item of slashSuggestions; let i = index" class="slash-command-row">
+            <button type="button" role="option" class="slash-command-option"
+              [id]="'slash-command-' + i" [attr.aria-selected]="i === slashSelectedIndex"
+              [class.selected]="i === slashSelectedIndex" tabindex="-1"
+              (mousedown)="$event.preventDefault()" (click)="selectSlashCommand(item.command)">
+              <strong>{{ item.command }}</strong><span>{{ item.description }}</span>
+            </button>
+            <button *ngIf="!item.isSubcommand && item.subcommands?.length" type="button"
+              class="slash-subcommands-btn" tabindex="-1"
+              [title]="'Show ' + item.subcommands!.length + ' subcommands for ' + item.command + ' (or press Tab)'"
+              [attr.aria-label]="'Show subcommands for ' + item.command"
+              data-testid="slash-subcommands-btn"
+              (mousedown)="$event.preventDefault()" (click)="openSubcommands(item.command, $event)">
+              {{ item.subcommands!.length }} subcommands ▸
+            </button>
+          </div>
         </div>
         <input #fileInput type="file" class="attachment-input"
           accept=".png,.jpg,.jpeg,.gif,.webp,.svg,.pdf,.txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.xml,.yaml,.yml,.log,.properties,.ini,.java,.kt,.py,.ts,.tsx,.js,.jsx,.html,.css,.scss,.sql,.sh,.c,.cc,.cpp,.cu,.cuh,.h,.hpp,.rs,.go,.toml,.gradle"

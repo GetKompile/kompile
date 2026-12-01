@@ -28,7 +28,8 @@ public final class HookExecutor {
     public static ToolResult execute(String tool, JsonNode input, ToolContext context, Invocation invocation)
             throws ToolExecutionException {
         if (context == null) return invocation.run(input);
-        return execute(tool, input, context, invocation, new HookManager(context.getWorkingDirectory()));
+        ToolResult result = execute(tool, input, context, invocation, new HookManager(context.getWorkingDirectory()));
+        return ai.kompile.cli.main.chat.tools.ScopedMemoryDelivery.enrich(tool, input, context, result);
     }
 
     static ToolResult execute(String tool, JsonNode input, ToolContext context, Invocation invocation, HookManager manager)

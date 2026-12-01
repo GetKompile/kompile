@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.agent;
 
 import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.main.chat.SubagentTelemetry;
 import ai.kompile.cli.main.chat.config.IdleTimeoutInputStream;
 import ai.kompile.cli.main.chat.config.ProviderConnectivityPolicy;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
@@ -33,6 +34,7 @@ import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.chat.tools.ToolRegistry;
 import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.workflow.WorkflowController;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeamEnforcement;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -86,8 +88,8 @@ public class ServerSubagentRunner implements SubagentRunner {
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
         private final AtomicBoolean terminalClaimed = new AtomicBoolean(false);
         private final AtomicReference<java.io.InputStream> responseBody = new AtomicReference<>();
-        private final ai.kompile.cli.main.chat.SubagentTelemetry telemetry =
-                new ai.kompile.cli.main.chat.SubagentTelemetry();
+        private final SubagentTelemetry telemetry =
+                new SubagentTelemetry();
         private volatile String remoteProcessId;
         private volatile Thread ownerThread;
         private volatile ReportWatch reportWatch;
@@ -105,9 +107,8 @@ public class ServerSubagentRunner implements SubagentRunner {
                                  PermissionService permissionService, ObjectMapper objectMapper,
                                  TerminalRenderer renderer) {
         this.baseUrl = baseUrl;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(connectivityPolicy.connectTimeout())
-                .build();
+        this.httpClient = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(
+                connectivityPolicy.connectTimeout());
         this.objectMapper = objectMapper;
         this.toolRegistry = toolRegistry;
         this.permissionService = permissionService;
@@ -128,19 +129,34 @@ public class ServerSubagentRunner implements SubagentRunner {
     private static final class ReportWatch {
         private final AtomicBoolean posted = new AtomicBoolean();
         private volatile String runId;
+        /** Token/runtime/session limits shared by the run and its report follow-ups (#3). */
+        private volatile SubagentBudget budget;
+        /** Set once a limit stopped the main run: report follow-ups are the wind-down. */
+        private volatile boolean windingDown;
+        /** The run's project token journal (dashboards), shared with its follow-ups. */
+        private volatile SubagentUsageJournal usageJournal;
+
+        boolean hardStopped() {
+            SubagentBudget b = budget;
+            return b != null && b.state() == SubagentBudget.State.HARD_STOP;
+        }
     }
 
     @Override
     public String runSubagent(AgentConfig agent, String prompt, ToolContext parentContext) throws Exception {
         // The server owns model selection and does not expose a verifiable model id here.
-        try (SubagentAdmission.Lease admission = SubagentAdmission.acquire("kompile", null)) {
+        try (SubagentAdmission.Lease admission = SubagentAdmission.acquire("kompile", null,
+                parentContext == null ? null : parentContext.getSessionId())) {
             ReportWatch watch = new ReportWatch();
+            watch.budget = SubagentBudget.of(agent.getTokenBudget(), agent.getContextCeilingTok(),
+                    agent.getBudgetComponents(), agent.getCostBudgetUsd()).withSessionTally(admission.sessionTally());
             String result = runAdmittedSubagent(agent, prompt, parentContext, watch);
             // Exit gate: server runs keep no context between requests, so the follow-up
-            // carries the answer it should report.
+            // carries the answer it should report. After a limit stop the follow-up is the
+            // wind-down (write the report); it runs until the hard margin, never past it.
             if (offersReportTool(agent)) {
                 for (int reminder = 0; reminder < SubagentReportGate.MAX_REMINDERS && !watch.posted.get()
-                        && !parentContext.isAborted()
+                        && !parentContext.isAborted() && !watch.hardStopped()
                         && (result == null || !result.endsWith("[Subagent aborted]")); reminder++) {
                     runAdmittedSubagent(agent, SubagentReportGate.reminder(result), parentContext, watch);
                 }
@@ -151,6 +167,86 @@ public class ServerSubagentRunner implements SubagentRunner {
 
     private boolean offersReportTool(AgentConfig agent) {
         return toolRegistry.getToolsForAgent(agent).stream().anyMatch(tool -> "progress".equals(tool.id()));
+    }
+
+    /**
+     * Charge one settled request's usage from a server {@code stats} event, never the same
+     * tokens twice. Lanes that relay per-request usage reports send them as
+     * {@code {isError, tokenMetrics}} (harness client) or as a zero-duration, zero-cost stats
+     * (session worker), and then repeat the same counts in a turn summary; lanes without usage
+     * reports (API and subprocess executors) send only the summary. So a usage report always
+     * counts, and a summary counts only while the run has produced no usage report.
+     *
+     * @return whether this run has now produced a usage report (pass it to the next call)
+     */
+    boolean recordStatsUsage(SubagentBudget budget, String data, boolean usageReportsSeen) {
+        return recordStatsUsage(budget, null, null, data, usageReportsSeen);
+    }
+
+    /** As above, also journaling each counted request for the token dashboards. */
+    boolean recordStatsUsage(SubagentBudget budget, SubagentUsageJournal journal, String data,
+                             boolean usageReportsSeen) {
+        return recordStatsUsage(budget, journal, null, data, usageReportsSeen);
+    }
+
+    /** As above, also feeding the child's live telemetry (activity rows, process panel, web). */
+    boolean recordStatsUsage(SubagentBudget budget, SubagentUsageJournal journal,
+                             SubagentTelemetry telemetry, String data,
+                             boolean usageReportsSeen) {
+        try {
+            JsonNode stats = objectMapper.readTree(data);
+            if (stats == null || !stats.isObject()) return usageReportsSeen;
+            JsonNode tokens = stats.path("tokenMetrics");
+            if (!tokens.isObject()) return usageReportsSeen;
+            boolean usageReport = (stats.size() == 2 && stats.has("isError"))
+                    || (stats.has("durationMs") && stats.path("durationMs").asLong(-1) == 0
+                        && stats.path("costUsd").asDouble(-1) == 0
+                        && tokens.path("totalGenerationMs").asLong(-1) == 0);
+            if (!usageReport && usageReportsSeen) return true; // a summary repeating counted reports
+            long input = tokens.path("inputTokens").asLong(0);
+            long output = tokens.path("outputTokens").asLong(0);
+            long read = tokens.path("cacheReadTokens").asLong(0);
+            long creation = tokens.path("cacheCreationTokens").asLong(0);
+            budget.recordUsage(input, output, read, creation);
+            if (journal != null) {
+                journal.route(null, tokens.path("model").asText(null));
+                journal.record(input, output, read, creation);
+            }
+            if (telemetry != null) {
+                telemetry.usage(input, output, read, creation);
+                if (budget.hasLimits()) telemetry.put("budget_pct", Integer.toString(budget.budgetPercent()));
+                if (budget.activeMillis() > 0) telemetry.put("active_ms", Long.toString(budget.activeMillis()));
+            }
+            long context = tokens.has("contextInputTokens")
+                    ? tokens.path("contextInputTokens").asLong(0) : input + read + creation;
+            if (context > 0) budget.recordContext(context);
+            return usageReportsSeen || usageReport;
+        } catch (Exception malformed) {
+            // A malformed stats line carries no usage; accounting continues with the next one.
+            return usageReportsSeen;
+        }
+    }
+
+    /**
+     * Turn-boundary limit decision for the server lane: the first time a limit is reached the
+     * remote run is cancelled server-side (walking away would leave it billing) and the report
+     * follow-up becomes the wind-down; during the wind-down only the hard margin stops it.
+     * Returns the termination marker, or {@code null} to continue.
+     */
+    private String limitStop(ReportWatch watch, String subagentId, String label, ToolContext parentContext) {
+        SubagentBudget budget = watch.budget;
+        if (budget == null || !budget.hasLimits()) return null;
+        SubagentBudget.State state = budget.enforce(watch.posted.get());
+        boolean stop = state == SubagentBudget.State.HARD_STOP
+                || (state == SubagentBudget.State.CHECKPOINT && !watch.windingDown);
+        if (!stop) return null;
+        watch.windingDown = true;
+        cancel(subagentId);
+        emitActivity(subagentId, "limit reached",
+                renderer.renderSubagentStatus(label, "limit reached; stopping at the end of the model turn"),
+                parentContext);
+        notifyStatus(subagentId, "stopped at its limit");
+        return budget.resultMarker(watch.posted.get());
     }
 
     private String runAdmittedSubagent(AgentConfig agent, String prompt, ToolContext parentContext,
@@ -174,6 +270,16 @@ public class ServerSubagentRunner implements SubagentRunner {
         session.ownerThread = Thread.currentThread();
         session.reportWatch = watch;
         if (watch.runId == null) watch.runId = subagentId;
+        if (watch.usageJournal == null) {
+            // One journal per logical run: report follow-ups add to the first run's entries.
+            watch.usageJournal = SubagentUsageJournal.open(watch.runId,
+                    parentContext == null ? null : parentContext.getSessionId(),
+                    parentContext == null ? null : parentContext.getWorkingDirectory(),
+                    agent.getName(), "kompile", null, () -> {
+                        SubagentBudget b = watch.budget;
+                        return b == null ? 0 : b.activeMillis();
+                    }, 0);
+        }
         sessions.put(subagentId, session);
         // On the bus under its own id, so mail addressed to it reaches a mailbox it drains.
         CoordinationStateManager coordinator = EditCoordinatorTool.coordinatorOf(toolRegistry);
@@ -217,6 +323,10 @@ public class ServerSubagentRunner implements SubagentRunner {
         if (!memoryBrief.isBlank()) {
             systemPrompt += "\n\n" + memoryBrief;
         }
+        DirectSubagentSupervision.Contract contract = parentContext.getSubagentSupervision();
+        String required = contract == null ? WorkflowController.requiredMemoryContext(parentContext.getWorkingDirectory())
+                : contract.workflow().memoryContext();
+        if (!required.isBlank()) systemPrompt += "\n\n" + WorkflowController.requiredMemorySection(required);
         if (workflow != null) {
             systemPrompt += "\n\n" + workflow.participantBrief();
         }
@@ -226,7 +336,8 @@ public class ServerSubagentRunner implements SubagentRunner {
 
         // Send to server agent endpoint
         ObjectNode request = objectMapper.createObjectNode();
-        request.put("message", reminderManager == null ? prompt : reminderManager.prependTo(prompt));
+        String taskPrompt = MemoryTool.withTaskMemory(parentContext.getWorkingDirectory(), prompt);
+        request.put("message", reminderManager == null ? taskPrompt : reminderManager.prependTo(taskPrompt));
         request.put("agentName", "claude");
         request.put("enableRag", false);
         request.put("workingDirectory", parentContext.getWorkingDirectory().toAbsolutePath().toString());
@@ -278,6 +389,12 @@ public class ServerSubagentRunner implements SubagentRunner {
         }
         notifyStatus(subagentId, "thinking");
 
+        // Active-runtime clock: the gap between stream events counts as model time, except
+        // while a requested tool executes locally (the clock restarts after each tool).
+        long activeClock = System.nanoTime();
+        // Whether this stream relayed per-request usage reports (its summaries then repeat them).
+        boolean usageReportsSeen = false;
+
         // Parse SSE stream and collect response
         StringBuilder fullResponse = new StringBuilder();
         java.io.InputStream guardedBody = new IdleTimeoutInputStream(
@@ -306,7 +423,25 @@ public class ServerSubagentRunner implements SubagentRunner {
                     String data = dataBuffer.toString();
                     terminalEvent = terminalEvent || "complete".equals(eventType)
                             || "cancelled".equals(eventType) || "error".equals(eventType);
+                    long eventNanos = System.nanoTime();
+                    SubagentBudget budget = watch.budget;
+                    if (budget != null) budget.recordActiveTime((eventNanos - activeClock) / 1_000_000L);
+                    activeClock = eventNanos;
                     switch (eventType) {
+                        case "stats": {
+                            // A settled model request: charge its usage, then this is a turn
+                            // boundary where a reached limit stops the run.
+                            if (budget != null) {
+                                usageReportsSeen = recordStatsUsage(budget, watch.usageJournal, session.telemetry,
+                                        data, usageReportsSeen);
+                                if (lifecycleListener != null) {
+                                    lifecycleListener.onSubagentMetadata(subagentId, session.telemetry.snapshot());
+                                }
+                            }
+                            String stop = limitStop(watch, subagentId, label, parentContext);
+                            if (stop != null) return fullResponse + "\n\n" + stop;
+                            break;
+                        }
                         case "start":
                             try {
                                 JsonNode start = objectMapper.readTree(data);
@@ -332,11 +467,17 @@ public class ServerSubagentRunner implements SubagentRunner {
                             emitOutput(subagentId, chunk);
                             break;
 
-                        case "tool_call":
+                        case "tool_call": {
+                            // The model finished its response and asks for a tool: stop here,
+                            // before the tool runs, when a limit was reached during it.
+                            String stop = limitStop(watch, subagentId, label, parentContext);
+                            if (stop != null) return fullResponse + "\n\n" + stop;
                             String toolResult = handleToolCall(
                                     data, subagentId, agent, parentContext, session);
                             sawToolSideEffects = true;
+                            activeClock = System.nanoTime(); // tool execution is not model time
                             break;
+                        }
 
                         case "error":
                             try {

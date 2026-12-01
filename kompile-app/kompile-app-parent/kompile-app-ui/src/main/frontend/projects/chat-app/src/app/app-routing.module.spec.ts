@@ -19,7 +19,7 @@ import { routes } from './app-routing.module';
 import { productChatRouteGuard } from './components/product-chat/product-chat-context.service';
 
 describeRouteTable('chat-app', routes, {
-  declared: ['/chat', '/single-chat', '/play', '/project', '/fact-sheets', '/graph', '/insights', '/settings'],
+  declared: ['/chat', '/single-chat', '/play', '/project', '/fact-sheets', '/graph', '/insights', '/processes', '/sources', '/settings'],
   redirects: { '/knowledge': '/fact-sheets', '/workspace': '/chat' },
   fallback: '/chat',
   // Crawl-manager and admin surfaces. Chat is an end-user app: none of these may resolve here.

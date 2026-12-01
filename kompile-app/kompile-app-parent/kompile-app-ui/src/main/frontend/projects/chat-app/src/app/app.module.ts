@@ -86,6 +86,7 @@ import { SessionInsightsDrawerComponent } from './components/session-insights-dr
 import { SourceCitationComponent } from '@shared/components/source-citation/source-citation.component';
 import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-call-chart.component';
 import { ChatModelSelectorComponent } from './components/chat-model-selector/chat-model-selector.component';
+import { CostReportComponent } from './components/cost-report/cost-report.component';
 
 /**
  * Root module of the Kompile chat app.
@@ -163,7 +164,8 @@ import { ChatModelSelectorComponent } from './components/chat-model-selector/cha
     SessionInsightsDrawerComponent,
     SourceCitationComponent,
     ToolCallChartComponent,
-    ChatModelSelectorComponent
+    ChatModelSelectorComponent,
+    CostReportComponent
   ],
   providers: [
     { provide: CURRENT_SERVICE_PERSONA, useValue: 'chat' },

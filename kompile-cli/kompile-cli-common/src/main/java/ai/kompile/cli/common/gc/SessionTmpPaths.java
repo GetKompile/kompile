@@ -22,7 +22,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,6 +41,9 @@ public final class SessionTmpPaths {
 
     /** Directory name inside each conversation. */
     public static final String DIR_NAME = "tmp";
+
+    /** Temp-directory variables POSIX tools, Python, Node, Go and Rust read. */
+    public static final List<String> TMP_ENV_VARS = List.of("TMPDIR", "TMP", "TEMP");
 
     /** A session id must never be able to escape the conversations tree. */
     private static final Pattern SAFE_ID = Pattern.compile("[A-Za-z0-9_-][A-Za-z0-9_.-]*");
@@ -165,6 +170,76 @@ public final class SessionTmpPaths {
                 // The command will report its own error; do not mask it.
             }
         }
+    }
+
+    /** Whether {@code absolute} is an OS temp root itself or anything under one. */
+    public static boolean isOsTmpPath(Path absolute) {
+        if (absolute == null) return false;
+        Path normalized = absolute.toAbsolutePath().normalize();
+        for (Path root : tmpRoots()) {
+            if (normalized.startsWith(root)) return true;
+        }
+        return false;
+    }
+
+    /** Kompile's shared scratch directory for work tied to no session: {@code <home>/tmp}. */
+    public static Path kompileTmpRoot() {
+        return KompileHome.homeDirectory().toPath().resolve(DIR_NAME);
+    }
+
+    /**
+     * {@link Files#createTempFile(String, String, java.nio.file.attribute.FileAttribute[])} in
+     * {@link #kompileTmpRoot()} instead of the system temp directory. Kompile's own temp files
+     * (configs, spools, staged downloads, helper scripts) must never land in {@code /tmp}; the
+     * {@code session-tmp} gc target sweeps what a crash leaves behind.
+     */
+    public static Path createTempFile(String prefix, String suffix) throws IOException {
+        return Files.createTempFile(Files.createDirectories(kompileTmpRoot()), prefix, suffix);
+    }
+
+    /** {@link #createTempFile} for a directory. */
+    public static Path createTempDirectory(String prefix) throws IOException {
+        return Files.createTempDirectory(Files.createDirectories(kompileTmpRoot()), prefix);
+    }
+
+    /**
+     * The scratch directory a launch for {@code sessionId} writes temp files to: the session's
+     * own tmp when the id is usable, else {@link #kompileTmpRoot()}.
+     */
+    public static Path scratchRoot(String sessionId) {
+        if (sessionId != null && SAFE_ID.matcher(sessionId).matches() && !sessionId.contains("..")) {
+            return sessionTmpRoot(sessionId);
+        }
+        return kompileTmpRoot();
+    }
+
+    /**
+     * Point a child process's temp-directory variables ({@link #TMP_ENV_VARS}) at the Kompile
+     * scratch directory for {@code sessionId}. Without this every {@code mktemp}, Python
+     * {@code tempfile}, Node {@code os.tmpdir()} and {@code ${TMPDIR:-/tmp}} script fallback in
+     * a tool or agent process lands in {@code /tmp}, where no command text names it and no
+     * path rewrite can see it. Returns the directory, or {@code null} (environment untouched)
+     * when it cannot be created.
+     */
+    public static Path applyTmpEnvironment(Map<String, String> environment, String sessionId) {
+        if (environment == null) return null;
+        Path root = scratchRoot(sessionId).toAbsolutePath().normalize();
+        try {
+            Files.createDirectories(root);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+        for (String key : TMP_ENV_VARS) {
+            environment.put(key, root.toString());
+        }
+        return root;
+    }
+
+    /** {@link #applyTmpEnvironment} as a fresh map, for launchers that take extra variables. */
+    public static Map<String, String> tmpEnvironment(String sessionId) {
+        Map<String, String> environment = new LinkedHashMap<>();
+        applyTmpEnvironment(environment, sessionId);
+        return environment;
     }
 
     /** All accepted OS temp roots for this JVM. */

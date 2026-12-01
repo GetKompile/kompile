@@ -27,7 +27,8 @@ import java.util.Objects;
  *
  * <p>The design follows the ExFaKT "supporting + refuting chains" paradigm:
  * Shiralkar et al., "Finding streams in knowledge graphs to support fact-checking,"
- * <em>WSDM 2017</em>; and the Knowledge Linker: Ciampaglia et al., <em>PLoS ONE</em> 2015.
+ * <em>IEEE ICDM 2017</em> (doi:10.1109/ICDM.2017.105); and the Knowledge Linker:
+ * Ciampaglia et al., <em>PLoS ONE</em> 2015.
  *
  * <p>Build instances via {@link DossierBuilder#assess}.
  *

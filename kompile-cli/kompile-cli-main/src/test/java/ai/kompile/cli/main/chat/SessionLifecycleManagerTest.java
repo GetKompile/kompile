@@ -30,6 +30,9 @@ import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
+import ai.kompile.cli.main.chat.tui.KompileTui;
+import org.jline.terminal.Size;
+import org.jline.terminal.impl.LineDisciplineTerminal;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -118,6 +121,114 @@ class SessionLifecycleManagerTest {
         assertTrue(!rendered.contains("< the prior **assistant answer** with `code`"));
         assertTrue(!rendered.contains("earlier turns"));
         assertTrue(rendered.contains("end of previous conversation (12 turns)"));
+    }
+
+    @Test
+    void restoreSessionIntoTuiShowsLoadingThenCommitsCompleteTranscriptInSingleFrame() throws Exception {
+        String sessionId = "resume-tui-batch-test";
+        ChatHistory history = new ChatHistory(sessionId);
+        history.open("(local)", "coder", false);
+        for (int index = 0; index < 20; index++) {
+            if (index % 2 == 0) {
+                history.logUserMessage("user turn " + index);
+            } else {
+                history.logAssistantMessage("assistant **reply** " + index, 0, 0);
+            }
+        }
+        history.close();
+
+        ByteArrayOutputStream terminalOutput = new ByteArrayOutputStream();
+        List<List<String>> renderedSnapshots = new ArrayList<>();
+        TerminalRenderer renderer = new TerminalRenderer(true);
+        try (LineDisciplineTerminal terminal = new LineDisciplineTerminal(
+                "resume-tui-batch", "xterm", terminalOutput, StandardCharsets.UTF_8);
+             BackgroundProcessManager processes = new BackgroundProcessManager("resume-tui-batch")) {
+            terminal.setSize(new Size(120, 32));
+            KompileTui tui = new KompileTui(new BackgroundTaskManager(), processes,
+                    new MessageQueue("resume-tui-batch-" + java.util.UUID.randomUUID()), renderer) {
+                @Override
+                public void showTransientTranscriptStatus(String key, String text) {
+                    super.showTransientTranscriptStatus(key, text);
+                    renderedSnapshots.add(getVisibleContentLines());
+                }
+
+                @Override
+                public void replaceMainTranscriptBlockWithLines(String key, List<String> lines) {
+                    super.replaceMainTranscriptBlockWithLines(key, lines);
+                    renderedSnapshots.add(getVisibleContentLines());
+                }
+
+                @Override
+                public void printInScrollRegion(String text) {
+                    throw new AssertionError("TUI resume must batch transcript updates instead of per-line printInScrollRegion");
+                }
+            };
+            try {
+                tui.start(terminal);
+                tui.getStatusBar().stop();
+                terminalOutput.reset();
+
+                SessionLifecycleManager manager = new SessionLifecycleManager(
+                        null, sessionId, false, history, null, renderer,
+                        new AsciiRenderer(renderer, 120), null, null, null);
+                manager.restoreSession(tui);
+
+                assertEquals(2, renderedSnapshots.size(),
+                        "expected exactly two TUI updates: Loading... followed by the complete transcript");
+                String loadingFrame = AsciiRenderer.stripAnsi(String.join("\n", renderedSnapshots.get(0)));
+                assertTrue(loadingFrame.contains("Loading..."), loadingFrame);
+                assertFalse(loadingFrame.contains("user turn 0"), loadingFrame);
+
+                String finalFrame = AsciiRenderer.stripAnsi(String.join("\n", renderedSnapshots.get(1)));
+                assertFalse(finalFrame.contains("Loading..."), finalFrame);
+                assertTrue(finalFrame.contains("assistant reply 19"), finalFrame);
+                assertTrue(finalFrame.contains("end of previous conversation (20 turns)"), finalFrame);
+
+                String rawStream = AsciiRenderer.stripAnsi(terminalOutput.toString(StandardCharsets.UTF_8));
+                int loadingOffset = rawStream.indexOf("Loading...");
+                int finalTurnOffset = rawStream.indexOf("assistant reply 19");
+                assertTrue(loadingOffset >= 0, "Loading... must be painted to the terminal");
+                assertTrue(finalTurnOffset > loadingOffset,
+                        "complete transcript must be painted after Loading...");
+                assertFalse(rawStream.contains("user turn 0"),
+                        "earlier off-screen turns must not be streamed through the terminal viewport");
+            } finally {
+                tui.stop();
+            }
+        }
+    }
+
+    @Test
+    void restoreSessionIntoTuiClearsLoadingWhenTranscriptHasNoTurns() throws Exception {
+        String sessionId = "resume-tui-empty-test";
+        ChatHistory history = new ChatHistory(sessionId);
+        Path transcriptFile = history.getTranscriptFile();
+        Files.createDirectories(transcriptFile.getParent());
+        Files.writeString(transcriptFile, "──── Conversation: " + sessionId + " ────\n\n");
+
+        ByteArrayOutputStream terminalOutput = new ByteArrayOutputStream();
+        TerminalRenderer renderer = new TerminalRenderer(true);
+        try (LineDisciplineTerminal terminal = new LineDisciplineTerminal(
+                "resume-tui-empty", "xterm", terminalOutput, StandardCharsets.UTF_8);
+             BackgroundProcessManager processes = new BackgroundProcessManager("resume-tui-empty")) {
+            terminal.setSize(new Size(120, 32));
+            KompileTui tui = new KompileTui(new BackgroundTaskManager(), processes,
+                    new MessageQueue("resume-tui-empty-" + java.util.UUID.randomUUID()), renderer);
+            try {
+                tui.start(terminal);
+                tui.getStatusBar().stop();
+
+                SessionLifecycleManager manager = new SessionLifecycleManager(
+                        null, sessionId, false, history, null, renderer,
+                        new AsciiRenderer(renderer, 120), null, null, null);
+                manager.restoreSession(tui);
+
+                String visible = AsciiRenderer.stripAnsi(String.join("\n", tui.getVisibleContentLines()));
+                assertFalse(visible.contains("Loading..."), visible);
+            } finally {
+                tui.stop();
+            }
+        }
     }
 
     @Test

@@ -55,6 +55,22 @@ public class GcOptions {
     @Builder.Default
     long sessionTmpMaxIdleDays = GcConfig.DEFAULT_SESSION_TMP_MAX_IDLE_DAYS;
 
+    /** Exited sessions' background process logs idle longer than this are swept; 0 disables. */
+    @Builder.Default
+    long processOutputMaxIdleDays = GcConfig.DEFAULT_PROCESS_OUTPUT_MAX_IDLE_DAYS;
+
+    /** Auxiliary state (queues, stale session dirs, breakdowns, web state, enforcer archive) max age; 0 disables. */
+    @Builder.Default
+    long auxMaxAgeDays = GcConfig.DEFAULT_AUX_MAX_AGE_DAYS;
+
+    /** Number of newest memory-compaction backups to retain per scope; 0 disables pruning. */
+    @Builder.Default
+    int memoryBackupsKeep = GcConfig.DEFAULT_MEMORY_BACKUPS_KEEP;
+
+    /** Number of newest deploy jar backups to retain per artifact under {@code backups/lib/}; 0 disables. */
+    @Builder.Default
+    int libBackupsKeep = GcConfig.DEFAULT_LIB_BACKUPS_KEEP;
+
     /**
      * Session whose scratch is cleaned regardless of age (the {@code session_id} parameter,
      * including {@code "current"} resolved by the caller); null = age rule only.

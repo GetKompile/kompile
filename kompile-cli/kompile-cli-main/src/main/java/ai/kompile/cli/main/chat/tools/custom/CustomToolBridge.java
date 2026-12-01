@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools.custom;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.chat.render.ProcessManager;
 import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.ToolContext;
@@ -106,7 +107,8 @@ public class CustomToolBridge implements CliTool {
         int timeoutMs = definition.getTimeoutSeconds() * 1000;
 
         ProcessManager.ProcessResult result = ProcessManager.executeInterruptibly(
-                command, workDir, timeoutMs, context::isAborted);
+                command, workDir, timeoutMs, context::isAborted, null,
+                SessionTmpPaths.tmpEnvironment(context.getSessionId()));
 
         String output = result.getOutput();
         Map<String, Object> meta = new LinkedHashMap<>();

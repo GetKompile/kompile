@@ -58,8 +58,7 @@ public final class ToolJournalFiles {
     }
 
     public static void safe(Path path) throws IOException {
-        for (Path current = path.toAbsolutePath(); current != null; current = current.getParent())
-            if (Files.isSymbolicLink(current)) throw new IOException("Symlinked journal path: " + current);
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlinked journal path");
     }
 
     public static Path lockPath(Path file) {

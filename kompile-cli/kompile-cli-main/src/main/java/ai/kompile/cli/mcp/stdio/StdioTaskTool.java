@@ -3,7 +3,10 @@ package ai.kompile.cli.mcp.stdio;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
+import ai.kompile.cli.main.chat.agent.SubagentBudget;
+import ai.kompile.cli.main.chat.agent.SubagentToolPreload;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.tools.ToolResult;
@@ -122,8 +125,9 @@ public class StdioTaskTool {
         model.put("type", "string");
         model.put("description", "Optional model override. Precedence: explicit value, selected role default, project default, user default, provider native default. For agent=kompile the id auto-routes the provider (claude-* to anthropic, glm-* to zai, ...); an ambiguous multi-host family errors listing candidates.");
         props.putObject("authentication_method").put("type", "string").put("description",
-                "Auth route, not a secret: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ". Omitted, the child inherits the delegating session's login; a rejected or exhausted login fails over to the /subagent-config fallback routes, else the route's other logins.")
+                "Auth route, not a secret: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ". Omitted, the child uses its /subagent-config route; it never borrows the delegating session's login. A rejected or exhausted login fails over only to the /subagent-config fallback routes.")
                 .putArray("enum").add("oauth").add("native").add("api-key");
+        props.putObject("credential").put("type", "string").put("description", SubagentRoutes.CREDENTIAL_PARAM);
         var provider = props.putObject("provider");
         provider.put("type", "string");
         provider.put("description", "Optional Kompile chat provider override for agent=kompile/general (e.g. anthropic, openai, zai). Selects the provider's own auth route. Anthropic defaults to Claude Code login; authentication_method=api-key explicitly selects its HTTP API. Use resolve_model to get exact provider/model/auth arguments.");
@@ -139,6 +143,22 @@ public class StdioTaskTool {
         props.putObject("background").put("type", "boolean").put("default", true).put("description",
                 "Background by default so the parent continues immediately. Set false to wait for the result. "
                         + "Automatic completion notification; use poll action=monitor for a held wait, not status polling. Default: true.");
+        props.putObject("token_budget").put("type", "integer").put("minimum", 0).put("description",
+                "E1: cumulative billed-equivalent token ceiling for this session (input + cache-write + output + 0.1x cache-read; budget_components=RAW sums raw counters). Can only LOWER the harness limit (never raise or disable it); omit or 0 = harness limit. At 100% the session stops after posting its progress report.");
+        props.putObject("cost_budget_usd").put("type", "number").put("minimum", 0).put("description",
+                "Dollar ceiling on priced spend for this session (priced requests only; the price catalog decides what is priced). Can only LOWER the harness cost limit (never raise or disable it); omit or 0 = harness limit. Projected stop: the session checkpoints before the next request would cross it.");
+        props.putObject("context_ceiling_tok").put("type", "integer").put("minimum", 0).put("description",
+                "E1: max request-context size before a forced checkpoint. Can only LOWER the harness limit; omit or 0 = harness limit.");
+        var budgetComponents = props.putObject("budget_components");
+        budgetComponents.put("type", "string");
+        budgetComponents.putArray("enum").add("BILLED_EQUIVALENT").add("RAW");
+        budgetComponents.put("description", "Usage accounting for the budget: BILLED_EQUIVALENT (default, cache reads at 0.1x) or RAW.");
+        props.putObject("fresh_session").put("type", "boolean").put("default", false).put("description",
+                "E3 override: force a fresh dispatch even when the worker pool advises resuming this task's prior lean session.");
+        var preload = props.putObject("preload_tools");
+        preload.put("type", "array");
+        preload.putObject("items").put("type", "string");
+        preload.put("description", SubagentToolPreload.ARGUMENT_DESCRIPTION);
         schema.putArray("required").add("description").add("prompt");
         return schema;
     }
@@ -168,11 +188,30 @@ public class StdioTaskTool {
         String thinking = (String) arguments.get("thinking");
         String provider = (String) arguments.get("provider");
         String authenticationMethod = (String) arguments.get("authentication_method");
+        String credential = (String) arguments.get("credential");
         String roleName = (String) arguments.get("role"); // optional
+        Long tokenBudget = longArgument(arguments, "token_budget");
+        Double costBudgetUsd = SubagentBudget.parseCostBudgetUsd(arguments.get("cost_budget_usd"));
+        Long contextCeilingTok = longArgument(arguments, "context_ceiling_tok");
+        String budgetComponents = (String) arguments.get("budget_components");
+        boolean freshSession = Boolean.TRUE.equals(arguments.get("fresh_session"));
+        List<String> preloadTools = SubagentToolPreload.fromArgument(arguments.get("preload_tools"));
 
         if (prompt == null || prompt.isEmpty()) {
             return ToolResult.error("prompt is required");
         }
+        try {
+            SubagentBudget.parseComponents(budgetComponents);
+        } catch (IllegalArgumentException invalid) {
+            return ToolResult.error(invalid.getMessage());
+        }
+
+        // E3/E4 pre-dispatch gates: worker-pool resume advice and the per-scope review cap.
+        DispatchGate.Decision gate = DispatchGate.check(workDir != null ? workDir : Path.of(""),
+                new DispatchGate.Dispatch(desc, roleName,
+                        (String) arguments.get("purpose"), freshSession, prompt));
+        if (!gate.allowed()) return ToolResult.error(gate.denyMessage());
+        if (gate.promptGuidance() != null) prompt = gate.promptGuidance() + "\n\n" + prompt;
 
         // ── Workflow team enforcement (harness-owned identity) ─────────────
         WorkflowTeamEnforcement workflow;
@@ -226,14 +265,20 @@ public class StdioTaskTool {
         String displayName = requestedAgent.substring(0, 1).toUpperCase(Locale.ROOT) + requestedAgent.substring(1);
         AgentConfig agentConfig = AgentConfig.builder(requestedAgent)
             .displayName(displayName)
-            .description((KompileNativeTaskRunner.supports(requestedAgent) ? "Native " : "External ") + displayName + " agent")
+            .description((DirectSubagentRunnerStdio.runsNatively(requestedAgent) ? "Native " : "External ") + displayName + " agent")
             .systemPrompt(prompt).isSubagent(true).canSpawnSubagents(true)
             .roleName(roleName)
             .modelOverride(model)
             .thinkingOverride(thinking)
             .providerOverride(provider)
             .authenticationMethodOverride(authenticationMethod)
+            .credentialOverride(credential)
             .workflowParticipant(participant)
+            .tokenBudget(tokenBudget)
+            .costBudgetUsd(costBudgetUsd)
+            .contextCeilingTok(contextCeilingTok)
+            .budgetComponents(budgetComponents)
+            .preloadTools(preloadTools)
             .build();
 
         System.err.println("\u001B[32m  ⟳ Spawning " + displayName + " subagent: " + desc + "\u001B[0m");
@@ -245,7 +290,8 @@ public class StdioTaskTool {
             if (resumeSessionId == null) {
                 result = runWithCancellation(ownedRunner, agentConfig, prompt, context);
             } else {
-                if (!KompileNativeTaskRunner.supports(requestedAgent)) return ToolResult.error("Native resume requires agent=kompile/general");
+                if (!DirectSubagentRunnerStdio.runsNatively(requestedAgent)) return ToolResult.error(
+                        "Native resume requires agent=kompile/general or a vendor that runs on its chat route (claude, opencode, agy)");
                 try (CancellationWatch watch = new CancellationWatch(() -> context != null && context.isAborted(), ownedRunner)) {
                     result = ownedRunner.resumeNativeSubagent(agentConfig, resumeSessionId, prompt, context);
                     if (context != null && context.isAborted()) throw new InterruptedException("Subagent resume cancelled");
@@ -283,10 +329,17 @@ public class StdioTaskTool {
             metadata.put("authentication_method", authenticationMethod == null ? "" : authenticationMethod);
             metadata.put("policy", "FULL_ACCESS");
             metadata.put("fallbacksUsed", "0");
+            if (tokenBudget != null) metadata.put("token_budget", tokenBudget);
+            if (costBudgetUsd != null) metadata.put("cost_budget_usd", costBudgetUsd);
+            if (contextCeilingTok != null) metadata.put("context_ceiling_tok", contextCeilingTok);
             if (workflow != null) {
                 metadata.put("workflow", workflow.team().name());
                 metadata.put("workflowParticipant", participant);
             }
+            registerInWorkerPool(workDir, desc, requestedAgent,
+                    ownedRunner.lastResumableChildId() != null
+                            ? ownedRunner.lastResumableChildId()
+                            : (String) metadata.get("sessionId"));
             return ToolResult.success("task:" + requestedAgent, result, metadata);
         } catch (RateLimitException e) {
             System.err.println("\u001B[33m  \u26a0 " + displayName + " rate limited; provider fallback is disabled.\u001B[0m");
@@ -364,6 +417,41 @@ public class StdioTaskTool {
             closed = true;
             thread.interrupt();
         }
+    }
+
+    /**
+     * E3: record the completed run in the worker pool so a follow-up dispatch of the same
+     * task id can be routed to a cheap resume. The pool entry's session id is the child's
+     * RESUMABLE id (the native child's subagent id, or the managed session id).
+     */
+    private static void registerInWorkerPool(Path workDir, String taskKey, String agentName,
+                                             String sessionId) {
+        if (workDir == null || taskKey == null || taskKey.isBlank()) return;
+        try {
+            TaskRecord record = null;
+            try {
+                record = TaskLineage.registry(workDir).get(sessionId);
+            } catch (Exception ignored) {
+                // Registry lookups are best effort.
+            }
+            long lastCtx = WorkerPoolRegistry.lastCtxFromUsageJson(
+                    record != null ? record.getUsageSnapshot() : null);
+            WorkerPoolRegistry.put(workDir, taskKey, new WorkerPoolRegistry.Entry(
+                    sessionId, agentName, lastCtx,
+                    WorkerPoolRegistry.Entry.STATUS_IDLE, java.time.Instant.now().toString()));
+        } catch (Exception poolFailure) {
+            System.err.println("[worker-pool] registration failed: " + poolFailure.getMessage());
+        }
+    }
+
+    private static Long longArgument(Map<String, Object> arguments, String key) {
+        Object value = arguments.get(key);
+        if (value instanceof Number number) return number.longValue();
+        if (value instanceof String text && !text.isBlank()) {
+            try { return Long.parseLong(text.trim()); }
+            catch (NumberFormatException ignored) { }
+        }
+        return null;
     }
 
     static boolean isSupportedAgent(String agentName) {

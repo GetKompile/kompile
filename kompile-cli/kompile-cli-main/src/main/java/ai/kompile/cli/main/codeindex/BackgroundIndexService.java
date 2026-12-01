@@ -21,14 +21,21 @@ import ai.kompile.cli.main.chat.tools.grounding.CodeGraphLearningRunner;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,6 +45,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -102,6 +110,13 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class BackgroundIndexService {
 
     private static final long WRITE_DEBOUNCE_MS = 750;
+    private static final long LOCK_RETRY_MIN_MS = 250;
+    private static final long LOCK_RETRY_MAX_MS = 450;
+    private static final int MAX_LOCK_RETRIES = 6;
+    private static final String WATCHER_LOCK_FILE = "watcher.lock";
+    private static final List<String> PROJECT_MARKERS = List.of(
+            ".git", "pom.xml", "build.gradle", "build.gradle.kts",
+            "package.json", "Cargo.toml", "pyproject.toml", "go.mod");
     private static final long LEARNING_DEBOUNCE_MS = 250;
     private static final long LEARNING_MAX_WAIT_MS = 2_000;
     private static final long ROOT_CACHE_TTL_MS = 60_000;
@@ -143,6 +158,8 @@ public final class BackgroundIndexService {
         private volatile Instant finishedAt;
         private volatile JobStatus status = JobStatus.QUEUED;
         private volatile String progressLine = "";
+        private volatile int filesProcessed;
+        private volatile int filesTotal;
         private volatile LocalCodeIndexer.IndexResult result;
         private volatile LocalCodeKGraphPublisher.ProjectionResult projection;
         private volatile CodeGraphLearningRunner.ConfiguredResult learning;
@@ -164,6 +181,8 @@ public final class BackgroundIndexService {
         public Instant startedAt() { return startedAt; }
         public Instant finishedAt() { return finishedAt; }
         public String progressLine() { return progressLine; }
+        public int filesProcessed() { return filesProcessed; }
+        public int filesTotal() { return filesTotal; }
         public LocalCodeIndexer.IndexResult result() { return result; }
         public LocalCodeKGraphPublisher.ProjectionResult projection() { return projection; }
         public CodeGraphLearningRunner.ConfiguredResult learning() { return learning; }
@@ -192,6 +211,10 @@ public final class BackgroundIndexService {
         volatile Path root;
         volatile IndexFileWatcher watcher;
         volatile boolean watcherFailed;
+        /** True when another active process already holds watcher.lock for this project. */
+        volatile boolean watcherDelegated;
+        FileChannel watcherLockChannel;
+        FileLock watcherFileLock;
         volatile boolean maintenanceIdle;
         volatile long watcherEpoch;
         final AtomicBoolean watcherStartQueued = new AtomicBoolean();
@@ -204,6 +227,10 @@ public final class BackgroundIndexService {
         final AtomicLong writeSeq = new AtomicLong();
         /** writeSeq value covered by the last completed refresh. */
         volatile long cleanSeq;
+        /** Specific modified/deleted paths awaiting targeted incremental indexing. */
+        final Set<Path> pendingChangedPaths = new LinkedHashSet<>();
+        boolean fullRefreshNeeded;
+        int lockContentionRetries;
         volatile boolean refreshQueued;
         boolean forceRefreshRequested;
         boolean startupRefreshRequested;
@@ -219,6 +246,7 @@ public final class BackgroundIndexService {
         final ArrayDeque<IndexJob> projectionJobs = new ArrayDeque<>();
         List<IndexJob> runningProjectionJobs = List.of();
         final AtomicReference<String> lastNote = new AtomicReference<>();
+        volatile String lastError;
         volatile long lastRefreshCompletedMs;
         volatile IndexJob activeJob;
 
@@ -271,6 +299,9 @@ public final class BackgroundIndexService {
     /** rootPath (absolute, normalized) → projectId, rebuilt lazily. */
     private volatile Map<Path, String> rootCache = Map.of();
     private volatile long rootCacheBuiltMs;
+    /** Last code-index project/workspace actively used by a tool in this session (drives StatusBar). */
+    private volatile String lastUsedProjectId;
+    private volatile Path lastUsedWorkingDirectory;
 
     private BackgroundIndexService() {
         ScheduledThreadPoolExecutor ex = new ScheduledThreadPoolExecutor(2, r -> {
@@ -335,6 +366,7 @@ public final class BackgroundIndexService {
             if (w != null) {
                 try { w.stop(); } catch (Exception ignored) {}
             }
+            releaseWatcherLock(state);
         }
         assignLearningFailure(strandedProjectionJobs, "graph projection cancelled");
         for (LearningBatch batch : learningBatches.values()) cancelLearningBatch(batch);
@@ -409,6 +441,8 @@ public final class BackgroundIndexService {
     }
 
     public boolean enabled() { return boolConfig("KOMPILE_CODE_INDEX_BACKGROUND", true); }
+    /** Automatic KGraph projection/learning after background SQLite edits defaults OFF to keep CLI heap flat. */
+    public boolean autoProjectEnabled() { return boolConfig("KOMPILE_CODE_INDEX_AUTO_PROJECT", false); }
     private boolean watchEnabled() { return boolConfig("KOMPILE_CODE_INDEX_WATCH", true); }
     private int maxWatchers() { return (int) longConfig("KOMPILE_CODE_INDEX_MAX_WATCHERS", 8); }
     private long readWaitMs() { return longConfig("KOMPILE_CODE_INDEX_READ_WAIT_MS", 2000); }
@@ -457,16 +491,25 @@ public final class BackgroundIndexService {
         try {
             LocalCodeIndexer.IndexResult result = indexer.index(
                     Path.of(job.rootPath()), job.projectId(), includes, excludes,
-                    job.force(), lastLineStream(job));
+                    job.force(), lastLineStream(job), (done, total) -> {
+                        job.filesProcessed = done;
+                        job.filesTotal = total;
+                    });
             job.result = result;
+            job.filesProcessed = result.filesProcessed();
+            job.filesTotal = result.filesProcessed();
             job.status = JobStatus.COMPLETED;
+            state.lastError = null;
             state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
             state.lastRefreshCompletedMs = System.currentTimeMillis();
             rememberIndexedRoot(Path.of(job.rootPath()), job.projectId());
-            scheduleProjection(state, job);
+            if (autoProjectEnabled()) {
+                scheduleProjection(state, job);
+            }
         } catch (Exception e) {
-            if (job.result != null) state.projectionDirty = true;
+            if (job.result != null && autoProjectEnabled()) state.projectionDirty = true;
             job.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            state.lastError = job.error;
             job.status = JobStatus.FAILED;
             CodeIndexDiagnostics.alert("[code-index] background index failed for '"
                     + job.projectId() + "': " + job.error);
@@ -569,7 +612,7 @@ public final class BackgroundIndexService {
             // Legacy behavior: synchronous throttled inline refresh.
             IndexAutoRefresher.RefreshOutcome outcome = IndexAutoRefresher.refresh(
                     callerIndexer != null ? callerIndexer : indexer, projectId);
-            if (outcome.changed()) {
+            if (outcome.changed() && autoProjectEnabled()) {
                 Path root = lookupRoot(projectId);
                 if (root != null) {
                     try {
@@ -673,25 +716,119 @@ public final class BackgroundIndexService {
         return state.lastNote.getAndSet(null);
     }
 
+    /**
+     * Automatically ensure the workspace opened by CLI chat has an active background
+     * code index:
+     * <ul>
+     *   <li>If an index already exists for the resolved project, schedules a startup
+     *       incremental refresh and acquires the single-leader watcher when available.</li>
+     *   <li>If no index exists yet and the working directory belongs to a recognizable
+     *       code project/git repository below {@code $HOME}, kicks off a non-blocking
+     *       background initial index pass.</li>
+     *   <li>Never indexes {@code $HOME}, ancestors of {@code $HOME}, or explicitly removed projects.</li>
+     * </ul>
+     *
+     * @return the resolved project id if background maintenance was started, else {@code null}
+     */
+    public String ensureSessionIndex(Path workingDirectory) {
+        if (workingDirectory == null || closed.get() || !enabled()) return null;
+        if (!boolConfig("KOMPILE_CODE_INDEX_AUTO_START", true)) return null;
+        try {
+            Path wd = workingDirectory.toAbsolutePath().normalize();
+            if (!Files.isDirectory(wd)) return null;
+            Path home = Path.of(System.getProperty("user.home")).toAbsolutePath().normalize();
+            if (home.startsWith(wd)) return null;
+
+            ProjectIdResolver.Resolution resolution = ProjectIdResolver.resolve(null, wd);
+            if (resolution == null || resolution.projectId() == null || resolution.projectId().isBlank()) {
+                return null;
+            }
+            String projectId = resolution.projectId();
+            if (LocalCodeIndexer.isRemoved(projectId)) return null;
+
+            Path indexDir = LocalCodeIndexer.getIndexDir(projectId);
+            boolean hasDb = Files.isRegularFile(indexDir.resolve("index.db"));
+            if (hasDb) {
+                ProjectState state = stateFor(projectId);
+                if (state.root == null) loadStateMetadata(state, wd);
+                if (state.root == null || home.startsWith(state.root)) return null;
+                rememberIndexedRoot(state.root, projectId);
+                refreshOnSessionStart(projectId);
+                ensureWatcherAsync(state);
+                return projectId;
+            }
+
+            Path detectedRoot = findAutoIndexRoot(wd, home, projectId);
+            if (detectedRoot == null) return null;
+            rememberIndexedRoot(detectedRoot, projectId);
+            submitIndexJob(detectedRoot, projectId, null, null, false);
+            return projectId;
+        } catch (Exception e) {
+            CodeIndexDiagnostics.alert("[code-index] session auto-index skipped for " + workingDirectory
+                    + ": " + diagnosticMessage(e));
+            return null;
+        }
+    }
+
+    private static Path findAutoIndexRoot(Path wd, Path home, String projectId) {
+        Path declared = ProjectIdResolver.declaredRoot(projectId, wd);
+        if (declared != null && Files.isDirectory(declared) && !home.startsWith(declared)) {
+            return declared.toAbsolutePath().normalize();
+        }
+        for (Path dir = wd; dir != null && !home.startsWith(dir); dir = dir.getParent()) {
+            for (String marker : PROJECT_MARKERS) {
+                if (Files.exists(dir.resolve(marker))) {
+                    return dir.toAbsolutePath().normalize();
+                }
+            }
+        }
+        return null;
+    }
+
     // ── Write notifications ─────────────────────────────────────────────────
 
     /**
      * Notify the service that kompile itself just wrote {@code file}. When the
      * file sits inside an indexed project root, the project is marked dirty
-     * and a debounced incremental refresh is scheduled. Cheap and safe to call
-     * on every write; never throws.
+     * and a debounced targeted incremental refresh is scheduled. Cheap and safe
+     * to call on every write; never throws.
      */
     public void noteFileWritten(Path file) {
-        if (file == null || closed.get() || !enabled()) return;
+        if (file == null) return;
+        noteFilesWritten(List.of(file));
+    }
+
+    /**
+     * Batch variant of {@link #noteFileWritten(Path)} used by atomic multi-file
+     * apply operations ({@code draft apply/revert}, {@code edit_batch},
+     * {@code edit_patch}, {@code patch}, {@code lsp rename}, {@code replace}).
+     * Enqueues the exact modified/deleted paths so background refresh re-indexes
+     * only the touched files instead of walking the whole tree.
+     */
+    public void noteFilesWritten(Collection<Path> files) {
+        if (files == null || files.isEmpty() || closed.get() || !enabled()) return;
         try {
-            String projectId = projectForPath(file.toAbsolutePath().normalize());
-            if (projectId == null) return;
-            ProjectState state = stateFor(projectId);
-            if (state.root == null && !loadStateMetadata(state)) return;
-            activate(state);
-            state.lastLocalWriteMs = state.lastTouchedMs;
-            state.writeSeq.incrementAndGet();
-            scheduleRefresh(state, 0);
+            Map<String, List<Path>> byProject = new LinkedHashMap<>();
+            for (Path file : files) {
+                if (file == null) continue;
+                Path abs = file.toAbsolutePath().normalize();
+                String projectId = projectForPath(abs);
+                if (projectId == null) continue;
+                byProject.computeIfAbsent(projectId, k -> new ArrayList<>()).add(abs);
+            }
+            for (Map.Entry<String, List<Path>> entry : byProject.entrySet()) {
+                String projectId = entry.getKey();
+                ProjectState state = stateFor(projectId);
+                if (state.root == null && !loadStateMetadata(state)) continue;
+                activate(state);
+                synchronized (state) {
+                    state.pendingChangedPaths.addAll(entry.getValue());
+                    state.lockContentionRetries = 0;
+                    state.lastLocalWriteMs = state.lastTouchedMs;
+                    state.writeSeq.incrementAndGet();
+                }
+                scheduleRefresh(state, 0);
+            }
         } catch (Exception e) {
             CodeIndexDiagnostics.alert("[code-index] write notification dropped: "
                     + diagnosticMessage(e));
@@ -828,6 +965,8 @@ public final class BackgroundIndexService {
         long seqBefore = state.writeSeq.get();
         boolean verifyProjection;
         boolean startupRefresh;
+        List<Path> targetedPaths;
+        boolean doFullRefresh;
         synchronized (state) {
             state.refreshQueued = false;
             startupRefresh = state.startupRefreshRequested;
@@ -844,50 +983,129 @@ public final class BackgroundIndexService {
                 state.notifyAll();
                 return;
             }
+            doFullRefresh = startupRefresh || state.fullRefreshNeeded || state.pendingChangedPaths.isEmpty();
+            state.fullRefreshNeeded = false;
+            targetedPaths = doFullRefresh ? List.of() : new ArrayList<>(state.pendingChangedPaths);
+            state.pendingChangedPaths.clear();
             state.refreshRunning = true;
             state.startupRefreshRunning = startupRefresh;
         }
+        boolean retryAfterLockContention = false;
         try {
-            IndexAutoRefresher.RefreshOutcome outcome = IndexAutoRefresher.refresh(
-                    indexer, state.projectId, throttleMs, state.root);
-            String note = outcome.note();
-            if (note != null) {
-                state.lastNote.set(note.replace("[index auto-refreshed:",
-                        "[index auto-refreshed in background:"));
-            }
-            if (!outcome.successful()) {
-                if (throttleMs == 0) state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
+            if (!doFullRefresh && !targetedPaths.isEmpty() && state.root != null) {
+                LocalCodeIndexer.IndexResult result = indexer.indexChangedFiles(
+                        state.root, state.projectId, targetedPaths, silentStream());
+                int attempted = Math.max(0, result.filesProcessed() - result.filesSkipped());
+                int failed = Math.min(attempted, Math.max(0, result.errors()));
+                int reindexed = Math.max(0, attempted - failed);
+                int deleted = result.filesDeleted();
+                if (reindexed > 0 || deleted > 0 || failed > 0) {
+                    StringBuilder note = new StringBuilder("[index auto-refreshed in background: ")
+                            .append(reindexed).append(" file").append(reindexed == 1 ? "" : "s")
+                            .append(" re-indexed");
+                    if (deleted > 0) note.append(", ").append(deleted).append(" deleted");
+                    if (failed > 0) note.append(", ").append(failed).append(" failed");
+                    state.lastNote.set(note.append(']').toString());
+                }
+                state.lastError = null;
+                state.lockContentionRetries = 0;
+                if (autoProjectEnabled() && (reindexed > 0 || deleted > 0
+                        || state.projectionDirty || verifyProjection)) {
+                    scheduleProjection(state, null, false);
+                }
+                state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
                 state.lastRefreshCompletedMs = System.currentTimeMillis();
-                return;
+            } else {
+                IndexAutoRefresher.RefreshOutcome outcome = IndexAutoRefresher.refresh(
+                        indexer, state.projectId, throttleMs, state.root);
+                String note = outcome.note();
+                if (note != null) {
+                    state.lastNote.set(note.replace("[index auto-refreshed:",
+                            "[index auto-refreshed in background:"));
+                }
+                if (!outcome.successful()) {
+                    if (throttleMs == 0) state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
+                    state.lastRefreshCompletedMs = System.currentTimeMillis();
+                    return;
+                }
+                state.lastError = null;
+                state.lockContentionRetries = 0;
+                if (autoProjectEnabled() && state.root != null && (outcome.changed()
+                        || throttleMs == 0 && !outcome.fileFailures()
+                        || state.projectionDirty || verifyProjection)) {
+                    scheduleProjection(state, null, startupRefresh);
+                }
+                // A bypass pass (throttle 0) always runs, so it certifies every
+                // write it saw as indexed. A throttled pass may have been skipped
+                // and must not clear dirty state.
+                if (throttleMs == 0) {
+                    state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
+                }
+                state.lastRefreshCompletedMs = System.currentTimeMillis();
             }
-            if (state.root != null && (outcome.changed()
-                    || throttleMs == 0 && !outcome.fileFailures()
-                    || state.projectionDirty || verifyProjection)) {
-                scheduleProjection(state, null, startupRefresh);
-            }
-            // A bypass pass (throttle 0) always runs, so it certifies every
-            // write it saw as indexed. A throttled pass may have been skipped
-            // and must not clear dirty state.
-            if (throttleMs == 0) {
+        } catch (Exception e) {
+            if (isLockContention(e)) {
+                synchronized (state) {
+                    if (!targetedPaths.isEmpty()) state.pendingChangedPaths.addAll(targetedPaths);
+                    if (doFullRefresh) state.fullRefreshNeeded = true;
+                    if (state.lockContentionRetries < MAX_LOCK_RETRIES) {
+                        state.lockContentionRetries++;
+                        retryAfterLockContention = true;
+                    } else {
+                        state.lockContentionRetries = 0;
+                        state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
+                    }
+                }
+            } else {
+                if (autoProjectEnabled()) state.projectionDirty = true;
+                state.lastError = diagnosticMessage(e);
+                CodeIndexDiagnostics.alert("[code-index] background refresh failed for '"
+                        + state.projectId + "': " + state.lastError);
+                // A persistent failure must not keep the project dirty and
+                // reschedule the same alert every debounce interval. A later write or
+                // periodic backstop will retry without wedging reads in the meantime.
                 state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
             }
-            state.lastRefreshCompletedMs = System.currentTimeMillis();
-        } catch (Exception e) {
-            state.projectionDirty = true;
-            CodeIndexDiagnostics.alert("[code-index] background refresh failed for '"
-                    + state.projectId + "': " + diagnosticMessage(e));
-            // A persistent projection failure must not keep the project dirty and
-            // reschedule the same alert every debounce interval. A later write or
-            // periodic backstop will retry without wedging reads in the meantime.
-            state.cleanSeq = Math.max(state.cleanSeq, seqBefore);
         } finally {
             synchronized (state) {
                 state.refreshRunning = false;
                 state.startupRefreshRunning = false;
                 state.notifyAll();
             }
-            if (state.dirty()) scheduleRefresh(state, 0);
+            if (retryAfterLockContention && !closed.get()) {
+                scheduleRetryAfterLockContention(state);
+            } else if (state.dirty()) {
+                scheduleRefresh(state, 0);
+            }
         }
+    }
+
+    private void scheduleRetryAfterLockContention(ProjectState state) {
+        synchronized (state) {
+            if (state.maintenanceIdle || LocalCodeIndexer.isRemoved(state.projectId) || state.refreshQueued) return;
+            state.forceRefreshRequested = true;
+            state.refreshQueued = true;
+        }
+        long delay = ThreadLocalRandom.current().nextLong(LOCK_RETRY_MIN_MS, LOCK_RETRY_MAX_MS + 1);
+        try {
+            executor.schedule(() -> runRefresh(state, 0), delay, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            synchronized (state) {
+                state.refreshQueued = false;
+                state.notifyAll();
+            }
+        }
+    }
+
+    private static boolean isLockContention(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            String message = current.getMessage();
+            if (message != null && (message.contains("Index is locked by another process")
+                    || message.contains("Index is locked by another thread"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ── KGraph projection scheduling ───────────────────────────────────────
@@ -1233,6 +1451,12 @@ public final class BackgroundIndexService {
             existing = state.watcher;
             if (existing != null && existing.isRunning()) return true;
             evictWatchersOverCap(state.projectId);
+            if (!acquireWatcherLock(state)) {
+                // Another active JVM already owns the single-leader inotify watcher for this project.
+                state.watcherDelegated = true;
+                return false;
+            }
+            state.watcherDelegated = false;
             try {
                 watcher = indexer.createWatcher(root, state.projectId, silentStream());
                 watcher.setListener(new IndexFileWatcher.WatchListener() {
@@ -1269,7 +1493,7 @@ public final class BackgroundIndexService {
                                     note.append(", ").append(failed).append(" failed");
                                 }
                                 state.lastNote.set(note.append(']').toString());
-                                if (reindexed > 0 || result.filesDeleted() > 0) {
+                                if (autoProjectEnabled() && (reindexed > 0 || result.filesDeleted() > 0)) {
                                     scheduleProjection(state, null);
                                 }
                             }
@@ -1306,11 +1530,13 @@ public final class BackgroundIndexService {
                 }
                 // Closed/removed/retired during registration: do not resurrect maintenance.
                 watcher.stop(false);
+                releaseWatcherLock(state);
                 return false;
             } catch (Exception e) {
                 if (watcher != null) {
                     try { watcher.stop(); } catch (Exception ignored) { }
                 }
+                releaseWatcherLock(state);
                 // Typically inotify watch exhaustion — degrade to polling.
                 state.watcherFailed = true;
                 CodeIndexDiagnostics.alert("[code-index] watcher unavailable for '"
@@ -1344,7 +1570,62 @@ public final class BackgroundIndexService {
             if (w != null) {
                 try { w.stop(); } catch (Exception ignored) {}
             }
+            releaseWatcherLock(evict);
         }
+    }
+
+    private boolean acquireWatcherLock(ProjectState state) {
+        synchronized (state) {
+            if (state.watcherFileLock != null && state.watcherFileLock.isValid()) return true;
+        }
+        FileChannel channel = null;
+        try {
+            Path indexDir = LocalCodeIndexer.getIndexDir(state.projectId);
+            Files.createDirectories(indexDir);
+            channel = FileChannel.open(indexDir.resolve(WATCHER_LOCK_FILE),
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            FileLock lock = channel.tryLock();
+            if (lock == null) {
+                channel.close();
+                return false;
+            }
+            synchronized (state) {
+                state.watcherLockChannel = channel;
+                state.watcherFileLock = lock;
+            }
+            return true;
+        } catch (OverlappingFileLockException alreadyHeld) {
+            closeQuietly(channel);
+            return false;
+        } catch (IOException ignored) {
+            closeQuietly(channel);
+            // If OS locking fails on an exotic FS, allow watching rather than silently breaking it.
+            return true;
+        }
+    }
+
+    private void releaseWatcherLock(ProjectState state) {
+        FileLock lock;
+        FileChannel channel;
+        synchronized (state) {
+            lock = state.watcherFileLock;
+            channel = state.watcherLockChannel;
+            state.watcherFileLock = null;
+            state.watcherLockChannel = null;
+        }
+        if (lock != null) {
+            try {
+                if (lock.isValid()) lock.release();
+            } catch (IOException ignored) {}
+        }
+        closeQuietly(channel);
+    }
+
+    private static void closeQuietly(FileChannel channel) {
+        if (channel == null) return;
+        try {
+            if (channel.isOpen()) channel.close();
+        } catch (IOException ignored) {}
     }
 
     /** Stop local maintenance after the durable removal fence has been installed. */
@@ -1362,6 +1643,7 @@ public final class BackgroundIndexService {
         }
         // stop may flush pending changes; the indexer's write-locked removal fence rejects that flush.
         if (watcher != null) watcher.stop();
+        releaseWatcherLock(state);
     }
 
     /** Whether a live watcher is maintaining this project's index. */
@@ -1418,15 +1700,147 @@ public final class BackgroundIndexService {
             }
             // Closing inotify and discarding derived-index work must not hold the
             // foreground state monitor or synchronously flush another index pass.
-            if (retired != null) retired.stop(false);
+            if (retired != null) {
+                retired.stop(false);
+                releaseWatcherLock(state);
+            }
             if (idle || !refreshActive) continue;
             Path root = state.root;
             if (root == null || !Files.isDirectory(root)) continue;
+            // If a peer leader exited, try promoting to watcher leader on the backstop tick.
+            if (state.watcherDelegated && !isWatching(state.projectId)) {
+                ensureWatcherAsync(state);
+            }
             scheduleRefresh(state, IndexAutoRefresherDefaultInterval.VALUE);
         }
     }
 
     // ── Status surfacing ────────────────────────────────────────────────────
+
+    /**
+     * Resolve the current immutable {@link CodeIndexState} for a working directory
+     * without opening SQLite or walking the filesystem.
+     */
+    public CodeIndexState stateForWorkspace(Path workingDirectory) {
+        Path wd = (workingDirectory != null ? workingDirectory : Path.of("."))
+                .toAbsolutePath().normalize();
+        ProjectIdResolver.Resolution resolution = ProjectIdResolver.resolve(null, wd);
+        String projectId = resolution == null ? null : resolution.projectId();
+        return stateForProject(projectId, wd);
+    }
+
+    /**
+     * Snapshot the live {@link CodeIndexState} for {@code projectId} without opening SQLite.
+     */
+    public CodeIndexState stateForProject(String projectId, Path workingDirectory) {
+        if (projectId == null || projectId.isBlank()) {
+            return CodeIndexState.unindexed(null, workingDirectory);
+        }
+        ProjectState state = projects.get(projectId);
+        Path indexDir = LocalCodeIndexer.getIndexDir(projectId);
+        boolean hasDb = Files.isRegularFile(indexDir.resolve("index.db"));
+        boolean updatePending = Files.exists(indexDir.resolve(IndexFileStore.UPDATE_PENDING_FILE));
+
+        int files = 0;
+        int entities = 0;
+        Instant indexedAt = null;
+        Path rootPath = state != null ? state.root : null;
+        if (hasDb) {
+            try {
+                Map<String, Object> meta = indexer.getMetadata(projectId);
+                if (meta != null && !meta.isEmpty()) {
+                    if (meta.get("filesProcessed") instanceof Number n) files = n.intValue();
+                    if (meta.get("entitiesFound") instanceof Number n) entities = n.intValue();
+                    Object ts = meta.get("indexedAt");
+                    if (ts instanceof String s && !s.isBlank()) {
+                        try { indexedAt = Instant.parse(s); } catch (DateTimeParseException ignored) {}
+                    }
+                    if (rootPath == null && meta.get("rootPath") instanceof String rp && !rp.isBlank()) {
+                        rootPath = Path.of(rp);
+                    }
+                }
+            } catch (Exception ignored) {
+                // Metadata unreadable — handled as STALE/UNINDEXED below.
+            }
+        }
+
+        IndexJob activeJob = state == null ? null : state.activeJob;
+        if (activeJob != null && !activeJob.isDone()) {
+            Path jobRoot = rootPath != null ? rootPath : Path.of(activeJob.rootPath());
+            if (!hasDb || files == 0) {
+                return new CodeIndexState(projectId, jobRoot, CodeIndexState.Phase.INDEXING,
+                        activeJob.filesProcessed(), activeJob.filesTotal(), entities, indexedAt,
+                        activeJob.progressLine());
+            }
+            return new CodeIndexState(projectId, jobRoot, CodeIndexState.Phase.REFRESHING,
+                    activeJob.filesProcessed() > 0 ? activeJob.filesProcessed() : files,
+                    activeJob.filesTotal() > 0 ? activeJob.filesTotal() : files,
+                    entities, indexedAt, activeJob.progressLine());
+        }
+
+        if (state != null && (state.refreshRunning || state.refreshQueued || state.dirty())) {
+            return new CodeIndexState(projectId, rootPath,
+                    hasDb && files > 0 ? CodeIndexState.Phase.REFRESHING : CodeIndexState.Phase.INDEXING,
+                    files, files, entities, indexedAt, null);
+        }
+
+        if (!hasDb || LocalCodeIndexer.isRemoved(projectId)) {
+            if (state != null && state.lastError != null && !state.lastError.isBlank()) {
+                return new CodeIndexState(projectId, rootPath, CodeIndexState.Phase.ERROR,
+                        0, 0, 0, null, state.lastError);
+            }
+            return CodeIndexState.unindexed(projectId, rootPath != null ? rootPath : workingDirectory);
+        }
+
+        if (updatePending || indexedAt == null) {
+            return new CodeIndexState(projectId, rootPath, CodeIndexState.Phase.STALE,
+                    files, files, entities, indexedAt, updatePending ? "update pending" : "metadata incomplete");
+        }
+
+        return new CodeIndexState(projectId, rootPath, CodeIndexState.Phase.READY,
+                files, files, entities, indexedAt, null);
+    }
+
+    /** Record that a code-index tool was used in this session so the harness surfaces live state. */
+    public void noteIndexUsed(Path workingDirectory, String projectId) {
+        if (workingDirectory != null) {
+            this.lastUsedWorkingDirectory = workingDirectory.toAbsolutePath().normalize();
+        }
+        if (projectId != null && !projectId.isBlank()) {
+            this.lastUsedProjectId = projectId;
+        }
+    }
+
+    /**
+     * Snapshot for the CLI harness {@code StatusBar}: non-null while background indexing or
+     * refresh is active, or once a code-index tool has been used in this session.
+     */
+    public CodeIndexState harnessIndicator() {
+        for (ProjectState state : projects.values()) {
+            IndexJob job = state.activeJob;
+            if ((job != null && !job.isDone()) || state.refreshRunning) {
+                return stateForProject(state.projectId, state.root);
+            }
+        }
+        String usedId = lastUsedProjectId;
+        Path usedWd = lastUsedWorkingDirectory;
+        if (usedId != null && !usedId.isBlank()) {
+            return stateForProject(usedId, usedWd);
+        }
+        if (usedWd != null) {
+            return stateForWorkspace(usedWd);
+        }
+        return null;
+    }
+
+    /** True if any project in this process currently has an active background index/refresh pass. */
+    public boolean hasActiveIndexing() {
+        for (ProjectState state : projects.values()) {
+            IndexJob job = state.activeJob;
+            if ((job != null && !job.isDone()) || state.refreshRunning) return true;
+        }
+        return false;
+    }
 
     /** One-line background-maintenance status for a project, or null. */
     public String statusLine(String projectId) {
@@ -1440,6 +1854,8 @@ public final class BackgroundIndexService {
             if (!job.progressLine().isEmpty()) sb.append(" — ").append(job.progressLine());
         } else if (isWatching(projectId)) {
             sb.append("watching for changes");
+        } else if (state.watcherDelegated) {
+            sb.append("watching via peer session");
         } else if (state.watcherFailed) {
             sb.append("periodic refresh (watcher unavailable)");
         } else {

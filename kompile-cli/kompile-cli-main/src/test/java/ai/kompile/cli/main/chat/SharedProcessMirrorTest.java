@@ -60,11 +60,15 @@ class SharedProcessMirrorTest {
     private BackgroundProcessManager processes;
     private SharedProcessMirror mirror;
     private Path ownerLog;
+    private Path systemRoot;
     private final CopyOnWriteArrayList<String> changes = new CopyOnWriteArrayList<>();
 
     @BeforeEach
     void setUp() throws Exception {
-        coordination = new CoordinationStateManager(workDir, "local-chat", MAPPER);
+        // The high-memory lane and named locks live under the system root, which is
+        // user-wide by default: isolate it so the lane summary only sees this test.
+        systemRoot = workDir.resolve("system-activity");
+        coordination = new CoordinationStateManager(workDir, "local-chat", MAPPER, systemRoot);
         processes = new BackgroundProcessManager("local-chat", workDir);
         processes.addChangeListener(() -> changes.add("change"));
         mirror = new SharedProcessMirror(processes, coordination, "local-chat");
@@ -106,6 +110,28 @@ class SharedProcessMirrorTest {
         mirror.pollOnce();
         assertFalse(entry.isRunning());
         assertEquals("7", entry.getMetadata().get("output_tokens"), "terminal updates retain telemetry");
+    }
+
+    @Test
+    void laneSummaryReportsRunningBuildsOnceAndClearsWhenTheyEnd() {
+        var summaries = new CopyOnWriteArrayList<String>();
+        mirror.setLaneSummaryListener(summaries::add);
+        publish("mcp-stdio-9", "proc-build", "mvn -pl :kompile-cli-main package", "Maven package", "RUNNING", 0);
+
+        mirror.pollOnce();
+
+        assertEquals(1, summaries.size(), "a running build must reach the top-bar listener");
+        String summary = summaries.get(0);
+        assertTrue(summary.startsWith("build "), summary);
+        assertTrue(summary.contains("codex(mvn -pl :kompile-cli-main p"), summary);
+        // A pass that sees the same state must not fire again.
+        mirror.pollOnce();
+        assertEquals(1, summaries.size());
+
+        owners.get("mcp-stdio-9").updateProcessState("proc-build", "COMPLETED", Instant.now(), 0);
+        mirror.pollOnce();
+        assertEquals(2, summaries.size(), "the summary must clear once the build ends");
+        assertEquals("", summaries.get(1));
     }
 
     @Test
@@ -186,7 +212,7 @@ class SharedProcessMirrorTest {
         assertNotNull(entry);
         assertTrue(entry.isRunning());
 
-        // Kill must refuse: the OS PID belongs to the owner session.
+        // Kill must refuse: the owner did not launch it for this chat (no parent link).
         assertFalse(processes.kill(entry.getId()), "mirror kill must be refused");
         assertTrue(entry.isRunning());
 
@@ -571,6 +597,62 @@ class SharedProcessMirrorTest {
                 .toList();
     }
 
+    @Test
+    void deleteOnWorkTheChatsMcpServerRunsAsksTheOwnerToStopIt() throws Exception {
+        var owner = childOwner("mcp-own", "local-chat");
+        List<String> stoppedIds = new CopyOnWriteArrayList<>();
+        owner.setProcessCancelHandler(id -> stoppedIds.add(id));
+        publish("mcp-own", "proc-sub", "claude", "Subagent: review", "RUNNING", 0);
+        publish("mcp-foreign", "proc-other", "mvn test", "Another chat's build", "RUNNING", 0);
+        writeLog("working\n");
+        mirror.pollOnce();
+
+        var own = sharedMirror("proc-sub");
+        var foreign = sharedMirror("proc-other");
+        assertNotNull(own);
+        assertNotNull(foreign);
+        assertTrue(own.isKillable(), "work this chat's MCP server runs must be Delete-targetable");
+        assertFalse(foreign.isKillable(), "another chat's work stays inspect-only");
+        assertFalse(processes.kill(foreign.getId()));
+
+        assertTrue(processes.kill(own.getId()), "Delete must reach the owning MCP server");
+        assertTrue(own.isRunning(), "the mirror follows the owner's published state, not a local guess");
+        assertTrue(awaitCondition(() -> stoppedIds.contains("proc-sub")),
+                "the owner never drained the stop request");
+        assertEquals(List.of("proc-sub"), stoppedIds);
+
+        owner.updateProcessState("proc-sub", "KILLED", Instant.now(), -1);
+        mirror.pollOnce();
+        assertFalse(own.isRunning());
+        assertFalse(own.isKillable());
+    }
+
+    @Test
+    void ownerHonorsStopRequestsOnlyFromItsParentChat() throws Exception {
+        var owner = childOwner("mcp-guarded", "local-chat");
+        List<String> stoppedIds = new CopyOnWriteArrayList<>();
+        owner.setProcessCancelHandler(id -> stoppedIds.add(id));
+
+        assertTrue(coordination.requestProcessCancel("mcp-guarded", "proc-a", "intruder-chat"));
+        assertTrue(coordination.requestProcessCancel("mcp-guarded", "proc-b", "local-chat"));
+
+        assertTrue(awaitCondition(() -> stoppedIds.contains("proc-b")),
+                "the parent chat's request was never honored");
+        Path inbox = workDir.resolve(".kompile/coordination/cancel-requests/mcp-guarded");
+        assertTrue(awaitCondition(() -> !Files.exists(inbox.resolve("proc-a.json"))),
+                "a refused request must still be consumed");
+        assertEquals(List.of("proc-b"), stoppedIds);
+    }
+
+    private static boolean awaitCondition(java.util.function.BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) return true;
+            Thread.sleep(25);
+        }
+        return condition.getAsBoolean();
+    }
+
     private BackgroundProcessManager.ProcessEntry sharedMirror(String sharedProcessId) {
         return processes.listAll().stream()
                 .filter(entry -> entry.getKind() == BackgroundProcessManager.ProcessKind.SHARED)
@@ -591,7 +673,7 @@ class SharedProcessMirrorTest {
         // sessionId-*.proc.json entry, which mirrors real sessions (they publish
         // and then keep running).
         CoordinationStateManager owner = owners.computeIfAbsent(ownerSession,
-                session -> new CoordinationStateManager(workDir, session, MAPPER));
+                session -> new CoordinationStateManager(workDir, session, MAPPER, systemRoot));
         owner.publishProcess(processId, command, description,
                 0L, state, outputFileFor(processId).toString(), "codex");
         if (!"RUNNING".equals(state)) {
@@ -602,7 +684,7 @@ class SharedProcessMirrorTest {
     /** An owner registered as a child of {@code parentSession}, as a chat's MCP server is. */
     private CoordinationStateManager childOwner(String ownerSession, String parentSession) {
         CoordinationStateManager owner = owners.computeIfAbsent(ownerSession,
-                session -> new CoordinationStateManager(workDir, session, MAPPER));
+                session -> new CoordinationStateManager(workDir, session, MAPPER, systemRoot));
         owner.registerAgent("MCP stdio tool session", parentSession, "claude", 1, 0L, null, null);
         return owner;
     }

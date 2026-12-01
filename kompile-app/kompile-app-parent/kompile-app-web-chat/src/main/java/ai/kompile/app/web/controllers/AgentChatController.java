@@ -403,6 +403,33 @@ public class AgentChatController {
     }
 
     /**
+     * Follows the session's activity journal for the Tasks panel's Follow, as {@code /timeline follow}
+     * does in the terminal: a {@code timeline} event per changed page, then {@code timeline_end}.
+     * Between runs too. Read-only; closing the stream ends the harness that reads the journal.
+     */
+    @GetMapping(value = "/timeline/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter followTimeline(
+            @RequestParam(required = false) String sessionId,
+            @RequestParam(required = false) String workingDirectory) {
+        if (harnessClient == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE, "Kompile CLI harness is unavailable");
+        }
+        // A follow ends itself after 30 minutes; the emitter outlives it so the end event arrives.
+        SseEmitter emitter = new SseEmitter(TIMELINE_FOLLOW_TIMEOUT_MS);
+        try {
+            harnessClient.followTimeline(sessionId, workingDirectory, emitter);
+        } catch (IllegalArgumentException invalid) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        } catch (IllegalStateException unavailable) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, unavailable.getMessage());
+        }
+        return emitter;
+    }
+
+    static final long TIMELINE_FOLLOW_TIMEOUT_MS = 31 * 60 * 1000L;
+
+    /**
      * Approves a gate of the session's workflow team between runs, as {@code /workflow approve}
      * does in the terminal; a run in progress takes approvals through its live controls
      * ({@code workflow_approve}). Body: {@code sessionId}, optional {@code workingDirectory} and

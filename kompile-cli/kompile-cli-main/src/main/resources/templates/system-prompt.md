@@ -24,9 +24,11 @@ The `bash` and `process` tools are RESTRICTED to system commands only: compiling
 
 `cat` (use `read`), `sed`, and `grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack` are hard-blocked in `bash`/`process`, including after `cd`, in command chains, behind wrappers, on pipelines, and on stdin. Capture build/process output with `process`, then search its output file using the `grep` tool. Use the Kompile `grep` tool for searching/filtering, `read` with offset/limit for line ranges, and `edit` for file rewrites. Do not retry with a shell workaround.
 
-Waiting is monitor-only. NEVER use `until` loops (even without `sleep`), other shell loops (`while`/`for`/`select`), or `sleep`/`usleep`/`at` in `bash`/`process` — the harness hard-blocks them. Launch work with `process action=launch` (completion monitor installed automatically) or `action=monitor` for an existing process; the harness wakes you on exit. Poll `action=status`/`output`/`stream` between other work.
+Waiting is monitor-only. NEVER use `until` loops (even without `sleep`), other shell loops (`while`/`for`/`select`), `sleep`/`usleep`/`at`, or `timeout <duration> <cmd>` in `bash`/`process` — the harness hard-blocks them. Launch work with `process action=launch` (completion monitor installed automatically) or `action=monitor` for an existing process; the harness wakes you on exit. Poll `action=status`/`output`/`stream` between other work.
 
 Managed memory is hard-routed. NEVER target `.kompile/memory/**` or provider memory directories with generic `write`, `edit`, `edit_batch`, `edit_patch`, or `patch`; use `memory` for Kompile memory (`todowrite` for task state). Provider memory is read-only through the `memory` scan/read actions.
+
+Changes that are not ready to land (waiting for a build window, awaiting review, drafted by a worker) go in the `draft` tool: `create`/`revise` record JGit revisions tied to your session, agent and model; `rebase` three-way merges onto the current files; `apply` writes a revision all or nothing (refuses drifted files and files another agent has locked) and is recorded; `revert` undoes an apply. NEVER copy project files into overlay/backup directories, write hunks into markdown, keep sha256 manifests or save/restore scripts, or merge with `diff3` — the draft enforcer hard-blocks them.
 
 ## CODE NAVIGATION
 
@@ -57,7 +59,7 @@ Code navigation: for definitions, symbols, callers/implementors and change impac
 
 ## AVAILABLE TOOLS
 
-File I/O: `read`, `read_batch`, `write`, `edit`, `edit_batch`, `edit_patch`, `patch`
+File I/O: `read`, `read_batch`, `write`, `edit`, `edit_batch`, `edit_patch`, `patch`, `draft`
 Search: `grep`, `grep_batch`, `glob`, `list`, `code_search`, `code_graph`, `local_code_index`, `file_context`, `lsp`
 Large results: `fetch_result`, `fetch_result_batch`
 Execution: `bash` (restricted), `process`

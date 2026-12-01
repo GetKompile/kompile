@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -359,8 +360,12 @@ class OpenCodeServeClientTest {
                 assertEquals("rest answer", text);
                 assertEquals("/session/session-9/message", turnPath.get());
                 String body = turnBody.get();
-                assertTrue(body.contains("\"providerID\":\"opencode-go\""), body);
-                assertTrue(body.contains("\"modelID\":\"deepseek-v4-pro\""), body);
+                // session.prompt reads the model only as {"model":{providerID,modelID}}; top-level
+                // fields are ignored and the turn silently runs OpenCode's default model.
+                JsonNode posted = objectMapper.readTree(body);
+                assertEquals("opencode-go", posted.path("model").path("providerID").asText(), body);
+                assertEquals("deepseek-v4-pro", posted.path("model").path("modelID").asText(), body);
+                assertFalse(posted.has("providerID") || posted.has("modelID"), body);
                 assertTrue(body.contains("\"variant\":\"xhigh\""), body);
                 assertTrue(body.contains("system instructions"), body);
                 assertTrue(body.contains("hello"), body);
@@ -422,6 +427,85 @@ class OpenCodeServeClientTest {
             assertEquals("page.png", parts.get(1).path("filename").asText());
             assertEquals("data:image/png;base64,cGFnZQ==", parts.get(1).path("url").asText());
             assertEquals("[File: /tmp/notes.txt]\nmargin notes", parts.get(2).path("text").asText());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void eachMessagesReportedCostReachesTheListenerAsADeltaRightBeforeItsTokens() throws Exception {
+        List<String> activity = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/event", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            OutputStream sse = exchange.getResponseBody();
+            try {
+                // OpenCode's message cost is cumulative like its tokens; an OpenCode Go request costs 0.
+                String prefix = "data: {\"type\":\"message.updated\",\"properties\":{\"sessionID\":\"session-cost\","
+                        + "\"info\":{\"sessionID\":\"session-cost\",";
+                String[] frames = {
+                        prefix + "\"id\":\"m1\",\"role\":\"assistant\",\"cost\":0.002,\"tokens\":{\"input\":10,\"output\":2}}}}",
+                        prefix + "\"id\":\"m1\",\"role\":\"assistant\",\"cost\":0.005,\"tokens\":{\"input\":10,\"output\":7}}}}",
+                        // The model OpenCode actually ran: reported ahead of the usage it served.
+                        prefix + "\"id\":\"m2\",\"role\":\"assistant\",\"providerID\":\"opencode-go\","
+                                + "\"modelID\":\"glm-5.3-flash\",\"cost\":0,\"tokens\":{\"input\":4,\"output\":1}}}}",
+                        // A message without a cost reports tokens only; its reasoning is output too.
+                        prefix + "\"id\":\"m3\",\"role\":\"assistant\",\"tokens\":{\"input\":3,\"output\":1,\"reasoning\":2}}}}"
+                };
+                for (String frame : frames) {
+                    sse.write((frame + "\n\n").getBytes(StandardCharsets.UTF_8));
+                    sse.flush();
+                    Thread.sleep(50);
+                }
+                Thread.sleep(4000); // keep lane open through the POST, then end
+            } catch (IOException | InterruptedException expected) {
+                // client stop() closed the stream or the window elapsed
+            } finally {
+                exchange.close();
+            }
+        });
+        server.createContext("/session/session-cost/message", exchange -> {
+            byte[] response = """
+                    {"info":{"id":"m3"},"parts":[{"type":"text","text":"done"}]}
+                    """.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.start();
+        try {
+            try (OpenCodeServeClient client = new OpenCodeServeClient(
+                    objectMapper, Path.of("."), HttpClient.newHttpClient(),
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "session-cost")) {
+                OpenCodeServeClient.ActivityListener listener = new OpenCodeServeClient.ActivityListener() {
+                    @Override
+                    public void onToolStart(String callId, String name, String input) { }
+
+                    @Override
+                    public void onToolComplete(String callId, String name, String output, int exitCode, boolean error) { }
+
+                    @Override
+                    public void onVendorCost(double usd) {
+                        activity.add(String.format(Locale.ROOT, "cost:%.4f", usd));
+                    }
+
+                    @Override
+                    public void onServedModel(String model) {
+                        activity.add("served:" + model);
+                    }
+
+                    @Override
+                    public void onTokenUsage(long input, long output, long cacheRead, long cacheCreation) {
+                        activity.add("usage:" + input + ":" + output);
+                    }
+                };
+                assertEquals("done", client.send("opencode-go/glm-5.2", null, null, "hi", ignored -> { }, listener));
+                assertEquals(List.of(
+                        "cost:0.0020", "usage:10:2",
+                        "cost:0.0030", "usage:0:5",
+                        "served:opencode-go/glm-5.3-flash", "cost:0.0000", "usage:4:1",
+                        "usage:3:3"), activity);
+            }
         } finally {
             server.stop(0);
         }
@@ -1012,6 +1096,54 @@ class OpenCodeServeClientTest {
         }
     }
 
+    @Test
+    void aKompileWorkerIsDeniedEveryOpenCodeToolAndItsServerListsThePreload() throws Exception {
+        try (OpenCodeServeClient client = new OpenCodeServeClient(objectMapper, Path.of("."))) {
+            Map<String, String> environment = new HashMap<>();
+            environment.put("OPENCODE_CONFIG_CONTENT",
+                    "{\"mcp\":{\"kompile\":{\"type\":\"local\"}},\"permission\":{\"bash\":\"deny\"}}");
+            client.applyPermissionGrants(environment);
+            String granted = environment.get("OPENCODE_CONFIG_CONTENT");
+            client.applyWorkerToolSurface(environment);
+            assertEquals(granted, environment.get("OPENCODE_CONFIG_CONTENT"),
+                    "no preload = not a worker: the launch is unchanged");
+            assertFalse(environment.containsKey(WorkerToolSurface.PRELOAD_ENV));
+
+            client.setWorkerPreloadTools(List.of("read", "progress"));
+            client.applyWorkerToolSurface(environment);
+            JsonNode content = objectMapper.readTree(environment.get("OPENCODE_CONFIG_CONTENT"));
+            // Last matching rule wins: deny all, then Kompile's tools, then the launch's own denies.
+            assertEquals(List.of("*", "kompile_*", "bash"), fieldNames(content.path("permission")));
+            assertEquals("deny", content.path("permission").path("*").asText(""));
+            assertEquals("allow", content.path("permission").path("kompile_*").asText(""));
+            assertEquals("deny", content.path("permission").path("bash").asText(""));
+            assertEquals("local", content.path("mcp").path("kompile").path("type").asText(""));
+            assertEquals("read,progress", environment.get(WorkerToolSurface.PRELOAD_ENV));
+            assertEquals("activate", environment.get(WorkerToolSurface.LOADER_ENV));
+            // vendor-prompt include: OpenCode's own prompt stays.
+            assertTrue(content.path("agent").isMissingNode(), content.toString());
+        }
+    }
+
+    @Test
+    void aWorkerWhoseVendorPromptIsReplacedRunsTheBuildAgentOnKompilesFraming() throws Exception {
+        try (OpenCodeServeClient client = new OpenCodeServeClient(objectMapper, Path.of("."))) {
+            Map<String, String> environment = new HashMap<>();
+            environment.put("OPENCODE_CONFIG_CONTENT", "{\"agent\":{\"build\":{\"model\":\"x/y\"}}}");
+            client.setReplaceVendorPrompt(true);
+            client.applyWorkerToolSurface(environment);
+            assertEquals("{\"agent\":{\"build\":{\"model\":\"x/y\"}}}", environment.get("OPENCODE_CONFIG_CONTENT"),
+                    "not a worker: replacing applies to workers only");
+
+            client.setWorkerPreloadTools(List.of("read", "progress"));
+            client.applyWorkerToolSurface(environment);
+            JsonNode build = objectMapper.readTree(environment.get("OPENCODE_CONFIG_CONTENT")).path("agent").path("build");
+            // The agent's prompt replaces OpenCode's own (verified against 1.18.26); its other settings stay.
+            assertEquals(OpenCodeServeClient.WORKER_AGENT_PROMPT, build.path("prompt").asText(""));
+            assertEquals("x/y", build.path("model").asText(""));
+        }
+    }
+
     private static List<String> fieldNames(JsonNode node) {
         List<String> names = new ArrayList<>();
         node.fieldNames().forEachRemaining(names::add);
@@ -1152,7 +1284,8 @@ class OpenCodeServeClientTest {
                 "http://127.0.0.1:" + server.getAddress().getPort(), "session-usage")) {
             assertEquals("done", client.send("opencode-go/deepseek-v4-pro", null, null,
                     "hello", ignored -> { }, usageListener(usage, messagesSeen)));
-            assertEquals(List.of("20:75:1000:200", "10:5:0:0", "20:75:1000:200", "0:25:0:0"), usage);
+            // The fixture's 50 reasoning tokens are output, counted once per message.
+            assertEquals(List.of("20:125:1000:200", "10:5:0:0", "20:125:1000:200", "0:25:0:0"), usage);
         } finally {
             turnOver.countDown();
             server.stop(0);
@@ -1182,7 +1315,7 @@ class OpenCodeServeClientTest {
                 "http://127.0.0.1:" + server.getAddress().getPort(), "session-rest")) {
             assertEquals("done", client.send("opencode-go/deepseek-v4-pro", null, null,
                     "hello", ignored -> { }, usageListener(usage, new CountDownLatch(0))));
-            assertEquals(List.of("20:75:1000:200"), usage);
+            assertEquals(List.of("20:125:1000:200"), usage);
         } finally {
             server.stop(0);
         }
@@ -1209,7 +1342,7 @@ class OpenCodeServeClientTest {
             handle.invoke(listener, event);
             stop.invoke(listener); // also models stopping before HTTP connection completes
             handle.invoke(listener, event.replace("m1", "m2"));
-            assertEquals(List.of("20:75:1000:200"), usage);
+            assertEquals(List.of("20:125:1000:200"), usage);
         }
     }
 
@@ -1237,14 +1370,15 @@ class OpenCodeServeClientTest {
             handle.setAccessible(true);
             handle.invoke(listener, objectMapper.readTree(usageInfo("context-session", "m1", 100, 20)));
             handle.invoke(listener, objectMapper.readTree(usageInfo("context-session", "m2", 200, 30)));
-            // An output-only partial snapshot must preserve the measured cached prefix.
+            // An output-only partial snapshot must preserve the measured cached prefix,
+            // and its output growth counts even though it says nothing of reasoning.
             handle.invoke(listener, objectMapper.readTree("""
                     {"sessionID":"context-session","id":"m2","role":"assistant","tokens":{"output":40}}
                     """));
             handle.invoke(listener, objectMapper.readTree(usageInfo("context-session", "m1", 150, 50)));
             handle.invoke(listener, objectMapper.readTree(usageInfo("other-session", "m3", 9000, 50)));
             assertEquals(List.of(1300L, 1400L, 1400L), contexts);
-            assertEquals(List.of("100:20:1000:200", "200:30:1000:200", "0:10:0:0", "50:30:0:0"), usage);
+            assertEquals(List.of("100:70:1000:200", "200:80:1000:200", "0:10:0:0", "50:30:0:0"), usage);
             var stop = type.getDeclaredMethod("stop");
             stop.setAccessible(true);
             stop.invoke(listener);
@@ -1556,6 +1690,132 @@ class OpenCodeServeClientTest {
                 3, Duration.ofMillis(5), Duration.ofMillis(20));
     }
 
+    @Test
+    void quotaRetryStatusFailsTheTurnFastWithProperQuotaMessage() throws Exception {
+        // The reported failure shape: opencode's server retries a quota-dead
+        // provider forever and the turn sits on its POST with no fail signal
+        // until the hard timeout. The live session.status retry frames carry
+        // the quota evidence; the turn must end now with that message instead.
+        ExecutorService turnThread = Executors.newSingleThreadExecutor();
+        String retryFrame = "{\"type\":\"session.status\",\"properties\":{"
+                + "\"sessionID\":\"session-quota\","
+                + "\"status\":{\"type\":\"retry\",\"attempt\":2,"
+                + "\"message\":\"Free usage exceeded, subscribe to Go\","
+                + "\"action\":{\"reason\":\"free_tier_limit\",\"provider\":\"opencode-go\","
+                + "\"title\":\"Free limit reached\",\"message\":\"Free usage exceeded\","
+                + "\"label\":\"subscribe\",\"link\":\"https://opencode.ai/go\"},"
+                + "\"next\":" + (System.currentTimeMillis() + 60_000) + "}}}";
+        try (StallOpenCodeServer server = new StallOpenCodeServer("session-quota", retryFrame, 200);
+             OpenCodeServeClient client = server.client(objectMapper, shortIdlePolicy())) {
+            List<String> notices = new CopyOnWriteArrayList<>();
+            CountDownLatch failed = new CountDownLatch(1);
+            AtomicReference<String> failureMessage = new AtomicReference<>();
+            Future<?> turn = turnThread.submit(() -> {
+                try {
+                    client.send("opencode-go/deepseek-v4-pro", null, null,
+                            "hello", ignored -> { },
+                            new OpenCodeServeClient.ActivityListener() {
+                                @Override
+                                public void onToolStart(String callId, String name, String input) { }
+
+                                @Override
+                                public void onToolComplete(String callId, String name, String output,
+                                                           int exitCode, boolean error) { }
+
+                                @Override
+                                public void onTokenUsage(long input, long output,
+                                                         long cacheRead, long cacheCreation) { }
+
+                                @Override
+                                public void onNotice(String notice) {
+                                    notices.add(notice);
+                                }
+                            });
+                    failureMessage.set("turn returned instead of failing");
+                } catch (OpenCodeServeClient.ProviderRetryExhaustedException e) {
+                    failureMessage.set(e.getMessage());
+                    failed.countDown();
+                } catch (Exception e) {
+                    failureMessage.set("wrong failure type: " + e);
+                }
+            });
+            assertTrue(server.turnStarted.await(10, TimeUnit.SECONDS),
+                    "the turn never reached the server");
+            assertTrue(failed.await(10, TimeUnit.SECONDS),
+                    "a quota retry stream must fail the turn fast, got: " + failureMessage.get());
+
+            String message = failureMessage.get();
+            assertTrue(message.contains("quota or usage limit"),
+                    "the failure must name the quota shape, got: " + message);
+            assertTrue(message.contains("resets at"),
+                    "opencode's own reset hint must ride the message for the "
+                            + "usage-limit scheduler, got: " + message);
+            assertFalse(notices.isEmpty(),
+                    "the retry attempts must surface as notices while they ran");
+            assertTrue(server.abortCalls.get() >= 1,
+                    "the dead turn must be aborted on the server");
+        } finally {
+            turnThread.shutdownNow();
+        }
+    }
+
+    @Test
+    void transientRetryStatusKeepsTheTurnRunning() throws Exception {
+        // Rate-limit/overload retries recover legitimately: they notify but the
+        // turn keeps waiting for the answer. Only quota evidence fails the turn.
+        ExecutorService turnThread = Executors.newSingleThreadExecutor();
+        String retryFrame = "{\"type\":\"session.status\",\"properties\":{"
+                + "\"sessionID\":\"session-transient\","
+                + "\"status\":{\"type\":\"retry\",\"attempt\":1,"
+                + "\"message\":\"Provider is overloaded\","
+                + "\"next\":" + (System.currentTimeMillis() + 4_000) + "}}}";
+        try (StallOpenCodeServer server = new StallOpenCodeServer("session-transient", retryFrame, 200);
+             OpenCodeServeClient client = server.client(objectMapper, shortIdlePolicy())) {
+            List<String> notices = new CopyOnWriteArrayList<>();
+            CountDownLatch notified = new CountDownLatch(1);
+            AtomicBoolean cancelled = new AtomicBoolean();
+            client.setCancellationCheck(cancelled::get);
+            Future<?> turn = turnThread.submit(() -> {
+                try {
+                    client.send("opencode-go/deepseek-v4-pro", null, null,
+                            "hello", ignored -> { },
+                            new OpenCodeServeClient.ActivityListener() {
+                                @Override
+                                public void onToolStart(String callId, String name, String input) { }
+
+                                @Override
+                                public void onToolComplete(String callId, String name, String output,
+                                                           int exitCode, boolean error) { }
+
+                                @Override
+                                public void onTokenUsage(long input, long output,
+                                                         long cacheRead, long cacheCreation) { }
+
+                                @Override
+                                public void onNotice(String notice) {
+                                    notices.add(notice);
+                                    notified.countDown();
+                                }
+                            });
+                } catch (Exception e) {
+                    // Cancelled below.
+                }
+            });
+            assertTrue(server.turnStarted.await(10, TimeUnit.SECONDS),
+                    "the turn never reached the server");
+            assertTrue(notified.await(10, TimeUnit.SECONDS),
+                    "a transient retry must surface as a notice: " + notices);
+            assertTrue(notices.get(0).contains("provider retry attempt"),
+                    notices.toString());
+
+            // The turn is still running (no quota failure arrived) — cancel it.
+            cancelled.set(true);
+            turn.get(10, TimeUnit.SECONDS);
+        } finally {
+            turnThread.shutdownNow();
+        }
+    }
+
     /**
      * Stand-in for {@code opencode serve} whose turn hangs while its event bus
      * emits a fixed frame on an interval — or whose event bus fails outright,
@@ -1636,5 +1896,154 @@ class OpenCodeServeClientTest {
             server.stop(0);
             handlers.shutdownNow();
         }
+    }
+
+    @Test
+    void nativeQuestionAskIsPresentedAndAnsweredFromTheUsersLine() throws Exception {
+        OpenCodeAgentQuestions.setPresenter(null);
+        OpenCodeAgentQuestions.cancelAll();
+        CountDownLatch presented = new CountDownLatch(1);
+        AtomicReference<OpenCodeAgentQuestions.PromptView> view = new AtomicReference<>();
+        OpenCodeAgentQuestions.setPresenter(prompt -> {
+            view.set(prompt);
+            presented.countDown();
+        });
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+        AtomicReference<String> replyBody = new AtomicReference<>();
+        CountDownLatch answered = new CountDownLatch(1);
+        CountDownLatch streamDone = new CountDownLatch(1);
+        server.createContext("/event", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            OutputStream out = exchange.getResponseBody();
+            out.write(("data: {\"type\":\"question.asked\",\"properties\":{"
+                    + "\"id\":\"que_t1\",\"sessionID\":\"session-q\","
+                    + "\"questions\":[{\"question\":\"Which lane?\",\"header\":\"Pick\","
+                    + "\"options\":[{\"label\":\"Option A\",\"description\":\"first\"},"
+                    + "{\"label\":\"Option B\",\"description\":\"second\"}],"
+                    + "\"multiple\":false,\"custom\":true}]}}\n\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            try {
+                streamDone.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        server.createContext("/question/que_t1/reply", exchange -> {
+            replyBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, "true");
+            answered.countDown();
+        });
+        server.createContext("/session/session-q/message", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            try {
+                answered.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            respond(exchange, "{\"info\":{\"id\":\"m1\",\"role\":\"assistant\",\"finish\":\"stop\"},"
+                    + "\"parts\":[{\"type\":\"text\",\"text\":\"answered\"}]}");
+        });
+        server.start();
+        try {
+            try (OpenCodeServeClient client = new OpenCodeServeClient(
+                    objectMapper, Path.of("."), HttpClient.newHttpClient(),
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "session-q")) {
+                ExecutorService turns = Executors.newSingleThreadExecutor();
+                try {
+                    Future<String> turn = turns.submit(() -> client.send(
+                            "opencode-go/test-model", null, null, "ask me", ignored -> { }));
+                    assertTrue(presented.await(10, TimeUnit.SECONDS),
+                            "the ask must reach the presenter");
+                    assertEquals("session-q", view.get().question().sessionId());
+                    assertEquals("Which lane?", view.get().question().prompts().get(0).question());
+                    assertTrue(OpenCodeAgentQuestions.submitAnswer("2"),
+                            "the user's next line must route to the ask");
+                    assertEquals("answered", turn.get(15, TimeUnit.SECONDS));
+                    assertEquals("{\"answers\":[[\"Option B\"]]}", replyBody.get(),
+                            "the numeric answer must resolve to the option label");
+                } finally {
+                    turns.shutdownNow();
+                }
+            }
+        } finally {
+            OpenCodeAgentQuestions.cancelAll();
+            OpenCodeAgentQuestions.setPresenter(null);
+            streamDone.countDown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void nativeQuestionAskWithoutAPresenterIsRejectedSoTheTurnDoesNotPark() throws Exception {
+        OpenCodeAgentQuestions.setPresenter(null);
+        OpenCodeAgentQuestions.cancelAll();
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+        CountDownLatch rejected = new CountDownLatch(1);
+        CountDownLatch streamDone = new CountDownLatch(1);
+        server.createContext("/event", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            OutputStream out = exchange.getResponseBody();
+            out.write(("data: {\"type\":\"question.asked\",\"properties\":{"
+                    + "\"id\":\"que_t2\",\"sessionID\":\"session-q2\","
+                    + "\"questions\":[{\"question\":\"Proceed?\",\"header\":\"\","
+                    + "\"options\":[{\"label\":\"Yes\",\"description\":\"go\"}],"
+                    + "\"multiple\":false,\"custom\":true}]}}\n\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            try {
+                streamDone.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        server.createContext("/question/que_t2/reject", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, "true");
+            rejected.countDown();
+        });
+        server.createContext("/session/session-q2/message", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            try {
+                rejected.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            respond(exchange, "{\"info\":{\"id\":\"m1\",\"role\":\"assistant\",\"finish\":\"stop\"},"
+                    + "\"parts\":[{\"type\":\"text\",\"text\":\"done\"}]}");
+        });
+        server.start();
+        try {
+            try (OpenCodeServeClient client = new OpenCodeServeClient(
+                    objectMapper, Path.of("."), HttpClient.newHttpClient(),
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "session-q2")) {
+                ExecutorService turns = Executors.newSingleThreadExecutor();
+                try {
+                    Future<String> turn = turns.submit(() -> client.send(
+                            "opencode-go/test-model", null, null, "ask me", ignored -> { }));
+                    assertTrue(rejected.await(10, TimeUnit.SECONDS),
+                            "an ask with no interactive presenter must be rejected, not parked");
+                    assertEquals("done", turn.get(15, TimeUnit.SECONDS));
+                    assertFalse(OpenCodeAgentQuestions.hasPendingQuestion());
+                } finally {
+                    turns.shutdownNow();
+                }
+            }
+        } finally {
+            OpenCodeAgentQuestions.cancelAll();
+            streamDone.countDown();
+            server.stop(0);
+        }
+    }
+
+    private static void respond(HttpExchange exchange, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(200, bytes.length);
+        exchange.getResponseBody().write(bytes);
+        exchange.close();
     }
 }

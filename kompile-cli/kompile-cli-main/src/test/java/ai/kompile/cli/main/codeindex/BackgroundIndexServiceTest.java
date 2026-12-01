@@ -81,6 +81,8 @@ class BackgroundIndexServiceTest {
         // and no watchers by default — individual tests opt in.
         System.setProperty("KOMPILE_CODE_INDEX_READ_WAIT_MS", "15000");
         System.setProperty("KOMPILE_CODE_INDEX_WATCH", "false");
+        // These tests exercise the opt-in background KGraph projection & learning lanes.
+        System.setProperty("KOMPILE_CODE_INDEX_AUTO_PROJECT", "true");
         BackgroundIndexService.resetForTests();
 
         projectDir = Files.createTempDirectory("background-index-project");
@@ -106,6 +108,7 @@ class BackgroundIndexServiceTest {
             BackgroundIndexService.resetForTests();
             System.clearProperty("KOMPILE_CODE_INDEX_READ_WAIT_MS");
             System.clearProperty("KOMPILE_CODE_INDEX_WATCH");
+            System.clearProperty("KOMPILE_CODE_INDEX_AUTO_PROJECT");
             System.clearProperty("KOMPILE_CODE_INDEX_BACKGROUND");
             System.clearProperty("KOMPILE_CODE_INDEX_LEARNING_DEBOUNCE_MS");
             System.clearProperty("KOMPILE_CODE_INDEX_LEARNING_MAX_WAIT_MS");

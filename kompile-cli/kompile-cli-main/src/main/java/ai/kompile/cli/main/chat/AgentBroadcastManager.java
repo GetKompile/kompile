@@ -131,7 +131,8 @@ public final class AgentBroadcastManager {
             String id = message.getMessageId();
             seen.add(id);
             String content = message.getMessage() == null ? "" : message.getMessage().strip();
-            boolean broadcast = MESSAGE_KIND.equalsIgnoreCase(message.getKind());
+            boolean broadcast = MESSAGE_KIND.equalsIgnoreCase(message.getKind())
+                    || CoordinationMessage.BROADCAST_INFO_KIND.equalsIgnoreCase(message.getKind());
             // Queued on an earlier pass while the queue could not be saved: nothing is left to
             // do with it but acknowledge it once the queue is on disk.
             boolean heldBack = unsaved.contains(id);
@@ -159,7 +160,8 @@ public final class AgentBroadcastManager {
                         + " from "
                         + (message.getSenderSessionId() == null ? "another agent"
                         : message.getSenderSessionId())
-                        + (queued ? " queued: " : ": ") + truncate(content, 60);
+                        + (queued ? " queued: " : ": ")
+                        + truncate(content, queued ? 60 : 200);
                 try {
                     arrivalNotice.accept(notice);
                 } catch (RuntimeException ignored) {

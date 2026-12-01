@@ -192,14 +192,29 @@ public class WebCommand implements Callable<Integer> {
             return 0;
         }
 
-        // 4. Find or auto-install kompile-app-main JAR
+        // 4. Find or auto-install kompile-app-main JAR; on slim cli-harness installs,
+        //    launch the installed chat harness webapp instead of failing on missing server.
         File appJar = findGlobalAppJar();
+        boolean harnessChatFallback = false;
+        if (appJar == null) {
+            ComponentRegistry registry = new ComponentRegistry();
+            File chatHarness = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CHAT_HARNESS);
+            if (chatHarness == null) {
+                chatHarness = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CHAT);
+            }
+            if (chatHarness != null && chatHarness.isFile()) {
+                appJar = chatHarness;
+                harnessChatFallback = true;
+                System.out.println("  Slim harness install detected — launching " + chatHarness.getName()
+                        + " (for full admin/RAG server, run: kompile install full).");
+            }
+        }
         if (appJar == null) {
             System.out.println("\n  kompile-app-main not installed. Installing...");
             appJar = autoInstallAppMain();
             if (appJar == null) {
                 System.err.println("\nFailed to install kompile-app-main.");
-                System.err.println("Install manually with: kompile install kompile-app");
+                System.err.println("Install manually with: kompile install full  (or: kompile install kompile-app)");
                 System.err.println("Or create a project with: kompile init-project");
                 return 1;
             }
@@ -211,7 +226,8 @@ public class WebCommand implements Callable<Integer> {
         System.out.println("  Port:    " + appPort);
 
         // 5. Build app args with absolute paths for global mode
-        List<String> appArgs = buildGlobalAppArgs(homeDir);
+        List<String> appArgs = harnessChatFallback ? List.of() : buildGlobalAppArgs(homeDir);
+        String launchType = harnessChatFallback ? ComponentRegistry.KOMPILE_APP_CHAT_HARNESS : TYPE_APP;
 
         // 6. Register shutdown hook
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -222,7 +238,7 @@ public class WebCommand implements Callable<Integer> {
         }));
 
         // 7. Start the app (foreground, blocks until Ctrl+C)
-        System.out.println("\nStarting kompile-app-main on port " + appPort + "...");
+        System.out.println("\nStarting " + launchType + " on port " + appPort + "...");
         System.out.println("  Press Ctrl+C to stop.\n");
 
         // Open browser after a delay so the app has time to start
@@ -231,7 +247,7 @@ public class WebCommand implements Callable<Integer> {
         }
 
         Process appProcess = serviceManager.startProjectComponent(
-                GLOBAL_INSTANCE_NAME, TYPE_APP, appJar, appPort,
+                GLOBAL_INSTANCE_NAME, launchType, appJar, appPort,
                 homeDir, jvmArgs, appArgs, null, true);
 
         System.out.println("  PID: " + appProcess.pid());

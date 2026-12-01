@@ -67,6 +67,7 @@ public final class CodeIndexSessionBrief {
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
 
     private final CompletableFuture<String> statusLine = new CompletableFuture<>();
+    private final CompletableFuture<CodeIndexState> resolvedState = new CompletableFuture<>();
     private final CompletableFuture<Void> settled = new CompletableFuture<>();
     private final long budgetMs;
 
@@ -91,7 +92,8 @@ public final class CodeIndexSessionBrief {
         try {
             worker.start();
         } catch (RuntimeException | OutOfMemoryError e) {
-            // No worker thread to spare: the session still gets the guidance.
+            // No worker thread to spare: fall back to honest unindexed guidance.
+            brief.resolvedState.complete(null);
             brief.statusLine.complete(null);
             brief.settled.complete(null);
         }
@@ -99,17 +101,19 @@ public final class CodeIndexSessionBrief {
     }
 
     /**
-     * The guidance plus the status line, or the guidance alone when the line is not
-     * ready within the budget or could not be built. Never throws.
+     * State-gated guidance plus the status line. Never claims code-index navigation is
+     * ready when no committed index exists yet. Never throws.
      */
     public String instructions() {
         try {
-            return compose(statusLine.get(budgetMs, TimeUnit.MILLISECONDS));
+            String line = statusLine.get(budgetMs, TimeUnit.MILLISECONDS);
+            CodeIndexState state = resolvedState.getNow(null);
+            return compose(state, line);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return GUIDANCE;
+            return CodeNavigationGuidance.UNINDEXED_RULE;
         } catch (ExecutionException | TimeoutException | RuntimeException e) {
-            return GUIDANCE;
+            return CodeNavigationGuidance.UNINDEXED_RULE;
         }
     }
 
@@ -127,6 +131,14 @@ public final class CodeIndexSessionBrief {
             ProjectIdResolver.Resolution resolution = resolver.apply(wd);
             JsonNode metadata = resolution != null && INDEXED_SOURCES.contains(resolution.source())
                     ? readMetadata(resolution.projectId()) : null;
+            CodeIndexState state = metadata != null
+                    ? new CodeIndexState(resolution.projectId(), wd, CodeIndexState.Phase.READY,
+                            metadata.path("filesProcessed").asInt(0), metadata.path("filesProcessed").asInt(0),
+                            metadata.path("entitiesFound").asInt(0),
+                            parseInstant(metadata.path("indexedAt").asText("")), null)
+                    : BackgroundIndexService.getInstance().stateForProject(
+                            resolution == null ? null : resolution.projectId(), wd);
+            resolvedState.complete(state);
             statusLine.complete(describe(wd, home, resolution, metadata, Instant.now()));
             if (refreshable(wd, home, resolution, metadata)) {
                 refresh.accept(resolution.projectId());
@@ -135,6 +147,7 @@ public final class CodeIndexSessionBrief {
             CodeIndexDiagnostics.alert("[code-index] session brief for " + workingDirectory + " failed: "
                     + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         } finally {
+            resolvedState.complete(null);
             statusLine.complete(null);
             settled.complete(null);
         }
@@ -142,8 +155,18 @@ public final class CodeIndexSessionBrief {
 
     /** The guidance and the status line, capped at {@link #MAX_CHARS}. */
     static String compose(String line) {
-        if (line == null || line.isBlank()) return GUIDANCE;
-        String text = GUIDANCE + "\n\n" + line;
+        return composeWithGuidance(GUIDANCE, line);
+    }
+
+    /** State-gated guidance and status line, capped at {@link #MAX_CHARS}. */
+    static String compose(CodeIndexState state, String line) {
+        String guidance = CodeNavigationGuidance.forState(state, false);
+        return composeWithGuidance(guidance, line);
+    }
+
+    private static String composeWithGuidance(String guidance, String line) {
+        if (line == null || line.isBlank()) return guidance;
+        String text = guidance + "\n\n" + line;
         return text.length() <= MAX_CHARS ? text : text.substring(0, MAX_CHARS - 3) + "...";
     }
 

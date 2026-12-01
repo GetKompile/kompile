@@ -92,7 +92,19 @@ public class LspServerManager {
                         + " (extension " + LspLanguages.extensionOf(file) + ")"));
         Path fallback = workingDirectory != null ? workingDirectory : file.toAbsolutePath().getParent();
         Path root = registry.resolveRoot(file, cfg, fallback);
-        return getOrStartForRoot(cfg, root);
+        return getOrStartForRoot(cfg, root, "", null);
+    }
+
+    /**
+     * Start (or return) a named variant of {@code cfg}'s server at {@code root}, launched with
+     * {@code command} instead of the configured one. Variants are pooled independently of the
+     * plain server (key {@code root|language#variant}) — e.g. one clangd per compile database.
+     */
+    public LspServerConnection getOrStartVariant(LspServerConfig cfg, Path root, String variant, List<String> command) {
+        if (variant == null || variant.isBlank()) {
+            throw new IllegalArgumentException("variant name is required");
+        }
+        return getOrStartForRoot(cfg, root, variant, command);
     }
 
     /** Start (or return) the server for an explicit language + root. */
@@ -101,14 +113,15 @@ public class LspServerManager {
         if (cfg == null) {
             throw new LspException("unknown language: " + language);
         }
-        return getOrStartForRoot(cfg, root);
+        return getOrStartForRoot(cfg, root, "", null);
     }
 
-    private synchronized LspServerConnection getOrStartForRoot(LspServerConfig cfg, Path root) {
+    private synchronized LspServerConnection getOrStartForRoot(LspServerConfig cfg, Path root,
+                                                               String variant, List<String> command) {
         if (!cfg.enabled()) {
             throw new LspException(cfg.language() + " language server is disabled in lsp-servers.json");
         }
-        String key = key(root, cfg.language());
+        String key = key(root, variantLanguage(cfg.language(), variant));
         LspServerConnection existing = connections.get(key);
         if (existing != null && existing.isAlive()
                 && existing.state() != LspServerConnection.State.STOPPED
@@ -127,19 +140,31 @@ public class LspServerManager {
                         + "fix the environment then run: lsp action=servers server_action=restart language=" + cfg.language());
             }
         }
-        if (!registry.isAvailable(cfg)) {
-            String binary = cfg.command().isEmpty() ? "?" : cfg.command().get(0);
-            throw new IllegalStateException("language server binary not found: " + binary
-                    + " for " + cfg.language() + ". " + cfg.installHint());
+        LspServerConfig launch;
+        if (command != null) {
+            if (command.isEmpty() || !registry.isAvailable(cfg.withCommand(command))) {
+                throw new IllegalStateException("language server binary not found: "
+                        + (command.isEmpty() ? "?" : command.get(0)) + " for " + cfg.language()
+                        + ". " + cfg.installHint());
+            }
+            launch = cfg.withCommand(command);
+        } else {
+            launch = registry.resolveCommand(cfg).map(cfg::withCommand).orElseThrow(() ->
+                    new IllegalStateException("language server binary not found: " + candidateNames(cfg)
+                            + " for " + cfg.language() + ". " + cfg.installHint()));
         }
-        LspServerConnection conn = startConnection(cfg, root);
+        LspServerConnection conn = startConnection(launch, root, variantLanguage(cfg.language(), variant));
         connections.put(key, conn);
         return conn;
     }
 
     private LspServerConnection startConnection(LspServerConfig cfg, Path root) {
+        return startConnection(cfg, root, cfg.language());
+    }
+
+    private LspServerConnection startConnection(LspServerConfig cfg, Path root, String logName) {
         try {
-            LspServerConnection conn = new LspServerConnection(cfg, root, logFileFor(cfg, root));
+            LspServerConnection conn = new LspServerConnection(cfg, root, logFileFor(logName, root));
             try {
                 conn.initialize();
                 return conn;
@@ -249,11 +274,24 @@ public class LspServerManager {
         }
     }
 
-    private static Path logFileFor(LspServerConfig cfg, Path root) {
+    private static Path logFileFor(String logName, Path root) {
         String hash = Integer.toHexString(root.toAbsolutePath().normalize().toString().hashCode());
+        String safe = logName.replaceAll("[^A-Za-z0-9._-]", "_");
         return KompileHome.homeDirectory().toPath()
                 .resolve("logs").resolve("lsp")
-                .resolve(cfg.language() + "-" + hash + ".log");
+                .resolve(safe + "-" + hash + ".log");
+    }
+
+    private static String variantLanguage(String language, String variant) {
+        return variant == null || variant.isEmpty() ? language : language + "#" + variant;
+    }
+
+    private static String candidateNames(LspServerConfig cfg) {
+        List<String> names = new ArrayList<>();
+        for (List<String> candidate : cfg.commandCandidates()) {
+            names.add(candidate.isEmpty() ? "?" : candidate.get(0));
+        }
+        return names.isEmpty() ? "?" : String.join(" | ", names);
     }
 
     private static String key(Path root, String language) {

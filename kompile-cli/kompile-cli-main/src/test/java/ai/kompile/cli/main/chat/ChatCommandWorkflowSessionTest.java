@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
@@ -10,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +39,14 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 @TemporaryUserHome
 class ChatCommandWorkflowSessionTest {
+
+    /** The fake model's request count is the team's; the memory mandate is tested elsewhere. */
+    @BeforeEach
+    void optOutOfMemoryMandate() throws Exception {
+        EnforcerConfig optOut = new EnforcerConfig();
+        optOut.setMemoryBeforeResponse(false);
+        optOut.saveUser();
+    }
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 

@@ -130,10 +130,11 @@ public final class ActivityStorage {
     }
 
     private static void validateRootParents(Path root) {
-        for (Path current = root; current != null; current = current.getParent()) {
-            if (Files.isSymbolicLink(current)) {
-                throw new IllegalArgumentException("Conversation storage path contains a symbolic link: " + current);
-            }
+        try {
+            ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                    root, "Conversation storage path contains a symbolic link");
+        } catch (IOException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
         }
     }
 

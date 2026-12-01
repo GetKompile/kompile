@@ -94,6 +94,17 @@ public class AskGraphExplainTool implements CliTool {
                 + "PSL (soft-rule reasoning), or MEBN (probabilistic network reasoning). "
                 + "Default: auto-detected from atom shape.");
         modeNode.putArray("enum").add("GROUNDING").add("HYBRID").add("CAUSAL").add("PSL").add("MEBN");
+        ObjectNode formatNode = props.putObject("format");
+        formatNode.put("type", "string");
+        formatNode.put("description", "Optional provenance export format: 'prov-n' (W3C PROV-N) or 'prov-json' (W3C PROV-JSON).");
+        formatNode.putArray("enum").add("json").add("prov-n").add("prov-json");
+        ObjectNode attrNode = props.putObject("attribution");
+        attrNode.put("type", "string");
+        attrNode.put("description", "Optional source attribution mode: 'shapley' runs Shapley value attribution over Datalog derivation witnesses.");
+        attrNode.putArray("enum").add("shapley");
+        props.putObject("inconsistency")
+                .put("type", "boolean")
+                .put("description", "When true, include Belnap 4-valued neighborhood inconsistency & Hunter-Konieczny blame.");
         props.putObject("sessionId")
                 .put("type", "string");
 

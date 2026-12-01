@@ -482,12 +482,13 @@ profile; choose No (or Enter) to continue normal setup. New choices can be saved
 a name at the end of setup. Reusing a name within the same vendor and mode requires
 confirmation before replacement.
 
-Profiles live in **`<project>/.kompile/chat-profiles.json`**, grouped by vendor and
+Profiles live in **`~/.kompile/chat-profiles.json`**, grouped by vendor and
 `standard`, `passthrough-managed`, or `passthrough-direct`. They retain the model,
 thinking selection, endpoint/authentication route, and applicable fast-mode or agent
 style choices—not API keys or OAuth tokens. Credentials continue to come from the
-managed credential store. Profiles never fall back to another project or the global
-profile collection; `--working-dir` selects the project even with `--global-config`.
+managed credential store under `~/.kompile/auth.json`. If `~/.kompile/chat-profiles.json`
+does not exist yet, an existing legacy `<project>/.kompile/chat-profiles.json` is read
+as a fallback until the first profile save promotes the store under `~/.kompile`.
 
 Both passthrough styles offer optional native model/thinking choices. Native model
 catalogs are used when available; otherwise enter the CLI's model ID. Thinking is
@@ -507,32 +508,30 @@ then a vendor. You can create, replace, select, delete, or clear a named judge
 profile. Replacement and deletion require confirmation. Each vendor can have one
 active judge profile; deleting it returns that vendor to its fallback defaults.
 
-Judge profiles use the same **`<project>/.kompile/chat-profiles.json`** store as chat
+Judge profiles use the same **`~/.kompile/chat-profiles.json`** store as chat
 profiles, under the separate `judge` mode, with per-vendor `activeJudges` selections.
-They remain project-local even with `--global-config`; `--working-dir` selects the
-project. They store only model/thinking and its provider capability provenance—not
+They store only model/thinking and its provider capability provenance—not
 credentials, endpoints, or main-chat launch settings. Selecting one neither enables
 a disabled judge nor changes its vendor or authentication.
 
-Model precedence is: **explicit judge model → active project judge profile → project
+Model precedence is: **explicit judge model → active judge profile → project
 vendor default → global vendor default → backend fallback**. Claude/Anthropic and
 Codex/OpenAI/OpenAI-Codex aliases share their vendor's profiles. Profiles never leak
-into another project or the main-chat profile picker. Native CLI thinking flags are
+into the main-chat profile picker. Native CLI thinking flags are
 only emitted for supported agent contracts.
 
 New judge profiles/defaults select the lowest advertised thinking option (`off`,
 `none`, `minimal`, or `low`, where supported). Unknown capabilities remain unset;
 main-chat thinking is never inherited. The wizard still offers **Edit fallback
-vendor default**, saving `judge-defaults.json` beside `chat-config.json` in the
-selected project or global scope. An active project profile takes precedence until
-cleared.
+vendor default**, saving `judge-defaults.json` under `~/.kompile` (or a legacy
+project scope). An active judge profile takes precedence until cleared.
 
 ## Fast mode
 
 In standard chat, `/fast` toggles premium fast/priority mode independently of thinking
 effort. Use `/fast on`, `/fast off`, or `/fast status` for explicit control. Setup
 also offers an on/off choice for supported providers. It defaults to **off**, is
-saved at the loaded chat-config scope, and applies to subsequent requests without
+saved to `~/.kompile/chat-config.json` (or the active session snapshot), and applies to subsequent requests without
 clearing the conversation. The top pane shows `fast: on (requested)` or `fast: off`.
 
 Kompile accepts **every model ID** on Anthropic, OpenAI/Codex, Gemini, Groq,

@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -69,6 +70,7 @@ public final class ActivityWaitRegistry implements AutoCloseable {
     private final Supplier<Instant> clock;
     private final AtomicBoolean checking = new AtomicBoolean();
     private volatile Runnable changeListener = () -> { };
+    private volatile Runnable drainedListener = () -> { };
     private boolean closed;
     private boolean started;
 
@@ -78,6 +80,16 @@ public final class ActivityWaitRegistry implements AutoCloseable {
      */
     public void setChangeListener(Runnable listener) {
         changeListener = listener == null ? () -> { } : listener;
+    }
+
+    /**
+     * Called, off this registry's monitor, once a watch is cancelled or expires and no watch in this
+     * host is still WAITING. The host's place in the user-wide line belongs to its waiting requests:
+     * with none left it must be given up, or a later request from this host inherits the abandoned
+     * position and every other session queues behind work nobody is waiting for.
+     */
+    public void setDrainedListener(Runnable listener) {
+        drainedListener = listener == null ? () -> { } : listener;
     }
 
     public ActivityWaitRegistry() {
@@ -141,7 +153,29 @@ public final class ActivityWaitRegistry implements AutoCloseable {
         wait.delivered = true;
         notifyAll();
         changeListener.run();
+        scheduleDrainCheck();
         return snapshot(wait);
+    }
+
+    /** True when no watch of this host still waits; callers hold the monitor. */
+    private boolean drained() {
+        return waits.values().stream().noneMatch(w -> w.state == State.WAITING);
+    }
+
+    /** Re-checks on the watch thread so the listener's file I/O never runs under this monitor. */
+    private void scheduleDrainCheck() {
+        if (closed) return;
+        try {
+            executor.execute(() -> {
+                boolean drained;
+                synchronized (this) {
+                    drained = !closed && drained();
+                }
+                if (drained) drainedListener.run();
+            });
+        } catch (RejectedExecutionException shuttingDown) {
+            // The host is closing; its place in line ends with its owner process.
+        }
     }
 
     /** Clear only the matching request after it has actually passed admission. */
@@ -218,6 +252,9 @@ public final class ActivityWaitRegistry implements AutoCloseable {
                 if (next != State.WAITING) {
                     notifyAll();
                     changeListener.run();
+                    // An expired watch abandons its request like a cancel; a READY one keeps the
+                    // place so the agent's retry is admitted first.
+                    if (next == State.EXPIRED) scheduleDrainCheck();
                     Consumer<String> handler = wakeHandlers.get(wait.session);
                     if (handler != null) {
                         try {

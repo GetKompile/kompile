@@ -36,7 +36,7 @@ class ChatCompleterTest {
                 new McpSseClient.ToolInfo("glob", "Find files by pattern", null),
                 new McpSseClient.ToolInfo("bash", "Execute shell command", null)
         );
-        skillNames = new LinkedHashSet<>(List.of("commit", "review", "fix", "test", "explain", "simplify", "pr"));
+        skillNames = new LinkedHashSet<>(List.of("commit", "review", "fix", "test", "explain-code", "simplify", "pr"));
 
         completer = new ChatCompleter(
                 () -> toolList,
@@ -211,7 +211,7 @@ class ChatCompleterTest {
                 "/quit", "/exit", "/help", "/setup", "/tools", "/subagents",
                 "/local-tools", "/tool", "/local-tool", "/status", "/dashboard", "/history",
                 "/clear", "/reset", "/reset-all", "/restart", "/compact", "/auto-compact",
-                "/rag", "/agents", "/local-agents",
+                "/rag", "/agents", "/local-agents", "/install",
                 "/agent", "/local-agent", "/config", "/sessions", "/ask", "/btw",
                 "/agent-chat", "/conversations", "/transcript", "/memory",
                 "/recall", "/reminder", "/reminder-global", "/policy-enforce",
@@ -222,7 +222,7 @@ class ChatCompleterTest {
                 "/queue-edit", "/queue-move", "/queue-clear", "/queue-status",
                 "/loop", "/loop-global", "/loop-bounded", "/jobs", "/jobs-remove",
                 "/jobs-clear", "/activity", "/processes", "/process-kill", "/process-output",
-                "/process-status", "/process-monitors", "/statusbar", "/auto-dequeue", "/judge", "/judge-global", "/stats",
+                "/process-status", "/process-monitors", "/process-config", "/statusbar", "/auto-dequeue", "/judge", "/judge-global", "/stats",
                 "/passthrough", "/keys", "/render", "/resume", "/resume-all", "/mode", "/menu", "/skills",
                 "/roles", "/role", "/model", "/forward", "/archive", "/rollback", "/diff", "/purge",
                 "/rules", "/image", "/file", "/attach", "/attachments"
@@ -372,8 +372,8 @@ class ChatCompleterTest {
         List<Candidate> candidates = complete("/judge ");
         Set<String> values = candidateValues(candidates);
         assertEquals(Set.of("status", "on", "off", "pause", "resume", "global",
-                "workflow", "judgements", "config", "show", "rules", "init", "delete", "reload", "run",
-                "direction", "chat", "feedback", "override", "restart", "agent"), values);
+                "workflow", "judgements", "cost", "config", "show", "rules", "init", "delete", "reload", "run",
+                "direction", "memory", "chat", "feedback", "override", "restart", "agent"), values);
     }
 
     @Test
@@ -616,9 +616,10 @@ class ChatCompleterTest {
 
     @Test
     void commandWithTrailingSpaceAndNoSubArgs() {
-        // "/stats " has no sub-args — should produce empty list
-        List<Candidate> candidates = complete("/stats ");
+        // "/help " has no sub-args — should produce empty list
+        List<Candidate> candidates = complete("/help ");
         assertTrue(candidates.isEmpty());
+        assertTrue(candidateValues(complete("/stats ")).contains("tools"));
     }
 
     @Test

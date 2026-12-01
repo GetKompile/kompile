@@ -84,6 +84,14 @@ public class ToolContext implements ToolInvocationContext {
      */
     private final List<String> tmpRedirectNotes = new ArrayList<>();
 
+    /** Scoped memories already surfaced via action-time delivery in this session (at most once each). */
+    private final Set<String> deliveredScopedMemories = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** Returns true the first time {@code memoryKey} is surfaced in this session. */
+    public boolean markScopedMemoryDelivered(String memoryKey) {
+        return memoryKey != null && !memoryKey.isBlank() && deliveredScopedMemories.add(memoryKey);
+    }
+
     /** Records one redirected write for the next result the registry renders. */
     void noteTmpRedirect(String note) {
         if (note != null && !note.isBlank()) tmpRedirectNotes.add(note);
@@ -196,6 +204,8 @@ public class ToolContext implements ToolInvocationContext {
     /** The workflow participant this context acts as, or {@code null} outside a workflow. */
     public WorkflowTeamEnforcement getWorkflow() { return workflow; }
 
+    private volatile String usageParentSessionId;
+
     /**
      * File-read snapshots keyed by sessionId + path, shared process-wide. Deliberately static:
      * the MCP servers construct short-lived ToolContext instances (McpStdioCommand caches one
@@ -225,10 +235,32 @@ public class ToolContext implements ToolInvocationContext {
     }
 
     public String getSessionId() { return sessionId; }
+
+    /**
+     * The chat whose usage the subagents of this context roll up under, when that is not
+     * {@link #getSessionId()}: an MCP task runs in its own {@code kompile-task-…} session, but its
+     * workers' cost belongs to the chat that asked for the task. Null means {@link #getSessionId()}.
+     */
+    public String getUsageParentSessionId() { return usageParentSessionId; }
+    public void setUsageParentSessionId(String sessionId) {
+        this.usageParentSessionId = sessionId == null || sessionId.isBlank() ? null : sessionId;
+    }
+
     public AgentConfig getAgent() { return agent; }
     public PermissionService getPermissionService() { return permissionService; }
     public Path getWorkingDirectory() { return workingDirectory; }
     public ToolRegistry getToolRegistry() { return toolRegistry; }
+
+    /**
+     * The tool surface this context's activations change. A worker gets its own (its preload
+     * set plus what it activates), so its activations never alter the parent chat's tools;
+     * null means the registry's shared manager.
+     */
+    private volatile DynamicToolManager toolSurface;
+
+    public DynamicToolManager getToolSurface() { return toolSurface; }
+
+    public void setToolSurface(DynamicToolManager toolSurface) { this.toolSurface = toolSurface; }
 
     public boolean isAborted() {
         BooleanSupplier additional = additionalAbortCheck;

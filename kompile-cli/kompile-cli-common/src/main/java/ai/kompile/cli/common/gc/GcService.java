@@ -23,6 +23,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Ordered registry of {@link GcTarget}s and the one place that runs them. A target that
@@ -56,9 +60,37 @@ public final class GcService {
         return execute(select(targetIds), options, dryRun);
     }
 
-    /** Dry run of every registered target, including the report-only ones. */
+    /** Dry run of every registered target, including the report-only ones, executed concurrently. */
     public GcReport report(GcOptions options) {
-        return execute(targets(), options, true);
+        List<GcTarget> all = targets();
+        if (all.size() <= 1) return execute(all, options, true);
+        int threads = Math.min(4, all.size());
+        ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, "kompile-gc-report");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<Future<GcResult>> futures = new ArrayList<>(all.size());
+            for (GcTarget target : all) {
+                Callable<GcResult> task = () -> runOne(target, options, true);
+                futures.add(pool.submit(task));
+            }
+            List<GcResult> results = new ArrayList<>(all.size());
+            for (int i = 0; i < all.size(); i++) {
+                GcTarget target = all.get(i);
+                try {
+                    results.add(futures.get(i).get());
+                } catch (Exception failure) {
+                    Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
+                    String message = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+                    results.add(GcResult.failure(target.id(), true, message));
+                }
+            }
+            return new GcReport(true, results);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private List<GcTarget> select(Collection<String> targetIds) {
@@ -74,14 +106,18 @@ public final class GcService {
     private static GcReport execute(List<GcTarget> selected, GcOptions options, boolean dryRun) {
         List<GcResult> results = new ArrayList<>();
         for (GcTarget target : selected) {
-            try {
-                results.add(target.run(options, dryRun));
-            } catch (IOException | RuntimeException failure) {
-                String message = failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName();
-                results.add(GcResult.failure(target.id(), dryRun, message));
-            }
+            results.add(runOne(target, options, dryRun));
         }
         return new GcReport(dryRun, results);
+    }
+
+    private static GcResult runOne(GcTarget target, GcOptions options, boolean dryRun) {
+        try {
+            return target.run(options, dryRun);
+        } catch (IOException | RuntimeException failure) {
+            String message = failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName();
+            return GcResult.failure(target.id(), dryRun, message);
+        }
     }
 
     /** The targets that need nothing beyond this module. Callers may register more. */
@@ -93,6 +129,9 @@ public final class GcService {
                 .register(new LogsGcTarget())
                 .register(new TempFilesGcTarget())
                 .register(new SessionTmpGcTarget())
+                .register(new ProcessOutputGcTarget())
+                .register(new AuxiliaryStoresGcTarget())
+                .register(new CompressArchivesGcTarget())
                 .register(new DirectorySizeGcTarget("models", "models", "Downloaded and staged models"))
                 .register(new DirectorySizeGcTarget("components", "components", "Installed components"))
                 .register(new DirectorySizeGcTarget("native-libs", "native-libs", "Native libraries"))

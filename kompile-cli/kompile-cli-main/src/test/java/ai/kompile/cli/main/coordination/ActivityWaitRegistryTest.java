@@ -31,6 +31,55 @@ class ActivityWaitRegistryTest {
     }
 
     @Test
+    void cancellingTheLastWaitingWatchGivesUpThePlaceInLine() throws Exception {
+        try (var registry = new ActivityWaitRegistry()) {
+            AtomicInteger drained = new AtomicInteger();
+            CountDownLatch firstDrain = new CountDownLatch(1);
+            registry.setDrainedListener(() -> {
+                drained.incrementAndGet();
+                firstDrain.countDown();
+            });
+            var first = registry.watch("owner", "a", "BUILD", "first", () -> false);
+            var second = registry.watch("owner", "b", "TEST", "second", () -> false);
+
+            registry.cancel("owner", first.waitId());
+            // The drain check runs on the watch thread; a later no-op task orders after it.
+            registry.checkNow();
+            assertFalse(firstDrain.await(300, TimeUnit.MILLISECONDS),
+                    "a host with another WAITING watch keeps its place");
+
+            registry.cancel("owner", second.waitId());
+            assertTrue(firstDrain.await(2, TimeUnit.SECONDS), "the last cancel must leave the line");
+            assertEquals(1, drained.get());
+        }
+    }
+
+    @Test
+    void expiryOfTheLastWatchGivesUpThePlaceInLine() throws Exception {
+        var time = new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.now());
+        try (var registry = new ActivityWaitRegistry(time::get)) {
+            CountDownLatch drained = new CountDownLatch(1);
+            registry.setDrainedListener(drained::countDown);
+            registry.watch("owner", "key", "BUILD", "build", () -> false);
+            time.set(time.get().plus(java.time.Duration.ofHours(24)));
+            registry.checkNow();
+            assertTrue(drained.await(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void readyWatchKeepsThePlaceForTheRetry() throws Exception {
+        try (var registry = new ActivityWaitRegistry()) {
+            AtomicInteger drained = new AtomicInteger();
+            registry.setDrainedListener(drained::incrementAndGet);
+            registry.watch("owner", "key", "BUILD", "build", () -> true);
+            registry.checkNow();
+            Thread.sleep(300);
+            assertEquals(0, drained.get());
+        }
+    }
+
+    @Test
     void daemonChecksReadinessWhileAgentIsIdle() throws Exception {
         try (var registry = new ActivityWaitRegistry()) {
             CountDownLatch notification = new CountDownLatch(1);

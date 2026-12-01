@@ -4,6 +4,8 @@ import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.SubagentResumeMetadata;
 import ai.kompile.cli.main.chat.agent.SubagentResumeService;
 import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -20,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@TemporaryUserHome
 class StdioSubagentResumeToolTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String ID = "subagent-original-codex";
@@ -42,7 +45,7 @@ class StdioSubagentResumeToolTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"codex", "claude", "opencode", "gemini", "qwen", "pi"})
+    @ValueSource(strings = {"codex", "gemini", "qwen", "pi"})
     void everyCliCanContinueAnotherAgentsHistory(String agent) throws Exception {
         var service = seed();
         AtomicReference<Map<String, Object>> invocation = new AtomicReference<>();
@@ -73,13 +76,14 @@ class StdioSubagentResumeToolTest {
         assertFalse(reopened.isLocked(ID));
         // A second fresh adapter, using yet another CLI, sees the first continuation too.
         var second = new StdioSubagentResumeTool(task, MAPPER, reopened);
-        assertFalse(second.execute(params.put("agent", "claude").put("prompt", "third task"), context()).isError());
+        assertFalse(second.execute(params.put("agent", "qwen").put("prompt", "third task"), context()).isError());
         assertTrue(invocation.get().get("prompt").toString().contains("continued by " + agent));
         assertEquals(6, reopened.ledger(ID).size());
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"kompile", "general"})
+    // claude/opencode/agy run on their chat route like normal agents, so they resume natively too.
+    @ValueSource(strings = {"kompile", "general", "claude", "opencode", "agy"})
     void nativeTargetUsesTypedResumeWithTheSameIdAndExplicitRoute(String agent) throws Exception {
         var service = seed();
         var task = new StdioTaskTool(null, null, MAPPER, null) {
@@ -118,6 +122,7 @@ class StdioSubagentResumeToolTest {
         var config = new ai.kompile.cli.main.chat.config.ChatConfig();
         config.setProvider("openai"); config.setModel("target-model"); config.setApiKey("test-key");
         config.setBaseUrl("http://127.0.0.1:1");
+        SubagentTestLogins.install("openai");
         AtomicReference<String> resumed = new AtomicReference<>();
         var nativeRunner = new KompileNativeTaskRunner(directory, null, null, null,
                 new ai.kompile.cli.main.chat.render.TerminalRenderer(false)) {
@@ -149,7 +154,7 @@ class StdioSubagentResumeToolTest {
 
     @Test void portableContinuationPersistsFullAnswerNotTheTaskSummary() throws Exception {
         var service = seed();
-        String childId = "subagent-claude-new";
+        String childId = "subagent-qwen-new";
         Files.writeString(directory.resolve(childId + ".ledger.jsonl"), "{\"v\":1}\n"
                 + "{\"type\":\"ASSISTANT\",\"role\":\"assistant\",\"content\":\"full untruncated answer\"}\n");
         var task = new StdioTaskTool(null, null, MAPPER, null) {
@@ -159,7 +164,7 @@ class StdioSubagentResumeToolTest {
         };
         var tool = new StdioSubagentResumeTool(task, MAPPER, service);
         var result = tool.execute(MAPPER.createObjectNode().put("action", "resume").put("session_id", ID)
-                .put("prompt", "next task").put("agent", "claude").put("background", false), context());
+                .put("prompt", "next task").put("agent", "qwen").put("background", false), context());
         assertFalse(result.isError(), result.getOutput());
         assertEquals("short summary", result.getOutput());
         assertEquals("full untruncated answer", service.ledger(ID).get(3).content);

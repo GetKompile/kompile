@@ -1,0 +1,166 @@
+package ai.kompile.app.services.agent;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class HarnessAuthWebServiceTest {
+
+    private HarnessAuthWebService service;
+
+    @AfterEach
+    void tearDown() {
+        if (service != null) service.close();
+    }
+
+    @Test
+    void statusAndApiKeyActionsDelegateToCliLauncher() throws Exception {
+        AtomicReference<List<String>> lastCmd = new AtomicReference<>();
+        AtomicReference<String> lastStdin = new AtomicReference<>();
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> {
+                    lastCmd.set(cmd);
+                    boolean statusCmd = cmd.contains("--web-status");
+                    String response = statusCmd
+                            ? "{\"ok\":true,\"providers\":[{\"id\":\"agy\",\"connected\":false}]}\n"
+                            : "{\"ok\":true,\"provider\":\"openai\",\"credentialName\":\"work\"}\n";
+                    return new FakeOneShotProcess(response, lastStdin);
+                });
+
+        ObjectNode status = service.status();
+        assertEquals(List.of("/opt/kompile/bin/kompile", "auth", "--web-status"), lastCmd.get());
+        assertTrue(status.path("ok").asBoolean());
+        assertEquals("agy", status.path("providers").get(0).path("id").asText());
+
+        ObjectNode saved = service.saveApiKey("openai", "work", "sk-test-key", true);
+        assertEquals(List.of("/opt/kompile/bin/kompile", "auth", "--web-action"), lastCmd.get());
+        assertTrue(saved.path("ok").asBoolean());
+        assertTrue(lastStdin.get().contains("\"action\":\"api-key\""));
+        assertTrue(lastStdin.get().contains("\"apiKey\":\"sk-test-key\""));
+
+        assertThrows(IllegalArgumentException.class, () -> service.saveApiKey("bad;id", null, "sk", true));
+    }
+
+    @Test
+    void interactiveLoginStreamsUrlPromptReplyAndCompletion() throws Exception {
+        PipedOutputStream cliStdoutWriter = new PipedOutputStream();
+        PipedInputStream cliStdout = new PipedInputStream(cliStdoutWriter);
+        PipedOutputStream hostStdinWriter = new PipedOutputStream();
+        PipedInputStream cliStdin = new PipedInputStream(hostStdinWriter);
+
+        FakeInteractiveProcess proc = new FakeInteractiveProcess(cliStdout, hostStdinWriter);
+        Thread fakeCli = new Thread(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(cliStdin, StandardCharsets.UTF_8));
+                 PrintWriter out = new PrintWriter(cliStdoutWriter, true, StandardCharsets.UTF_8)) {
+                String start = in.readLine();
+                if (start == null || !start.contains("\"provider\":\"agy\"")) {
+                    out.println("{\"type\":\"done\",\"ok\":false,\"exitCode\":2,\"message\":\"bad start\"}");
+                    return;
+                }
+                out.println("{\"type\":\"info\",\"message\":\"Starting agy sign-in\"}");
+                out.println("{\"type\":\"url\",\"url\":\"https://accounts.google.com/o/oauth2/auth\",\"instructions\":\"Complete sign-in\"}");
+                out.println("{\"type\":\"prompt\",\"promptId\":\"1\",\"message\":\"Paste code:\",\"secret\":false}");
+                String reply = in.readLine();
+                if (reply != null && reply.contains("4/0code")) {
+                    out.println("{\"type\":\"done\",\"ok\":true,\"exitCode\":0,\"account\":\"bob@example.com\",\"message\":\"Signed in as bob@example.com\"}");
+                    proc.finish(0);
+                } else {
+                    out.println("{\"type\":\"done\",\"ok\":false,\"exitCode\":130,\"message\":\"Cancelled\"}");
+                    proc.finish(130);
+                }
+            } catch (IOException ignored) {
+                proc.finish(1);
+            }
+        }, "fake-web-login-cli");
+        fakeCli.setDaemon(true);
+        fakeCli.start();
+
+        service = new HarnessAuthWebService(() -> List.of("kompile"), cmd -> proc);
+
+        ObjectNode started = service.startLogin("agy", "native", null, true, null, null);
+        assertFalse(started.path("done").asBoolean());
+        assertEquals("https://accounts.google.com/o/oauth2/auth", started.path("authorizationUrl").asText());
+        assertEquals("1", started.path("prompt").path("promptId").asText());
+        assertEquals("Paste code:", started.path("prompt").path("message").asText());
+
+        String flowId = started.path("flowId").asText();
+        ObjectNode completed = service.replyLogin(flowId, "1", "4/0code");
+        assertTrue(completed.path("done").asBoolean());
+        assertTrue(completed.path("ok").asBoolean());
+        assertEquals("bob@example.com", completed.path("account").asText());
+    }
+
+    private static final class FakeOneShotProcess extends Process {
+        private final InputStream stdout;
+        private final ByteArrayOutputStream stdin;
+        private final AtomicReference<String> stdinCapture;
+
+        FakeOneShotProcess(String stdoutText, AtomicReference<String> stdinCapture) {
+            this.stdout = new ByteArrayInputStream(stdoutText.getBytes(StandardCharsets.UTF_8));
+            this.stdinCapture = stdinCapture;
+            this.stdin = new ByteArrayOutputStream() {
+                @Override
+                public void close() throws IOException {
+                    super.close();
+                    stdinCapture.set(toString(StandardCharsets.UTF_8));
+                }
+            };
+        }
+
+        @Override public OutputStream getOutputStream() { return stdin; }
+        @Override public InputStream getInputStream() { return stdout; }
+        @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+        @Override public int waitFor() { return 0; }
+        @Override public boolean waitFor(long timeout, TimeUnit unit) { return true; }
+        @Override public int exitValue() { return 0; }
+        @Override public void destroy() { }
+        @Override public boolean isAlive() { return false; }
+    }
+
+    private static final class FakeInteractiveProcess extends Process {
+        private final InputStream stdout;
+        private final OutputStream stdin;
+        private volatile boolean alive = true;
+        private volatile int exitCode = 0;
+
+        FakeInteractiveProcess(InputStream stdout, OutputStream stdin) {
+            this.stdout = stdout;
+            this.stdin = stdin;
+        }
+
+        void finish(int code) {
+            this.exitCode = code;
+            this.alive = false;
+        }
+
+        @Override public OutputStream getOutputStream() { return stdin; }
+        @Override public InputStream getInputStream() { return stdout; }
+        @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+        @Override public int waitFor() { return exitCode; }
+        @Override public boolean waitFor(long timeout, TimeUnit unit) { return !alive; }
+        @Override public int exitValue() { return exitCode; }
+        @Override public void destroy() { alive = false; }
+        @Override public boolean isAlive() { return alive; }
+    }
+}

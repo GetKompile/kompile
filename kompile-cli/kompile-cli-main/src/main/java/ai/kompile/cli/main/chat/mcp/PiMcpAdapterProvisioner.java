@@ -5,38 +5,54 @@
  */
 package ai.kompile.cli.main.chat.mcp;
 
+import ai.kompile.cli.common.util.NativeCliProcess;
+
+import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Provisions the Pi MCP adapter extension from the CLI classpath.
- *
- * <p>The release build may replace the classpath resources with the complete
- * pi-mcp-adapter distribution. Keeping extraction here makes the Java launch
- * paths independent of whether the CLI is running from a jar or a native image.</p>
+ * Bootstraps the {@code pi-mcp-adapter} Pi extension on demand into
+ * {@code ~/.kompile/cache/pi-mcp-adapter/<version>/<platform>/}, matching how
+ * Kompile bootstraps managed CLI harnesses without vendoring third-party
+ * packages in the source tree or JAR artifacts.
  */
 public final class PiMcpAdapterProvisioner {
+    public static final String ADAPTER_PACKAGE = "pi-mcp-adapter";
     public static final String ADAPTER_VERSION = "2.21.0";
-    private static final String RESOURCE_ROOT = "pi-mcp-adapter/";
-    private static final List<String> RESOURCE_FILES = List.of("package.json", "index.ts");
+    public static final String ADAPTER_SPEC = ADAPTER_PACKAGE + "@" + ADAPTER_VERSION;
+
+    private static final long INSTALL_TIMEOUT_MINUTES = 5;
+    private static final int OUTPUT_TAIL_LINES = 40;
+
+    @FunctionalInterface
+    interface AdapterInstaller {
+        void install(Path stagingDir, String packageSpec) throws IOException;
+    }
 
     private PiMcpAdapterProvisioner() {
     }
 
     /**
-     * Return a local Pi extension directory, extracting the embedded adapter
-     * once per version/platform. An explicit path is useful for development and
-     * release smoke tests and is never copied or modified.
+     * Return a local Pi extension directory, bootstrapping {@value #ADAPTER_SPEC}
+     * via {@code npm} once per version/platform when first needed. An explicit
+     * override ({@code kompile.pi.adapter.path} or {@code KOMPILE_PI_MCP_ADAPTER})
+     * is used as-is and is never copied or modified.
      */
     public static Path ensureProvisioned() throws IOException {
+        return ensureProvisioned(PiMcpAdapterProvisioner::installWithNpm);
+    }
+
+    static Path ensureProvisioned(AdapterInstaller installer) throws IOException {
         String explicit = System.getProperty("kompile.pi.adapter.path");
         if (explicit == null || explicit.isBlank()) {
             explicit = System.getenv("KOMPILE_PI_MCP_ADAPTER");
@@ -51,8 +67,9 @@ public final class PiMcpAdapterProvisioner {
 
         String platform = platformId();
         Path cacheParent = Path.of(System.getProperty("user.home"), ".kompile", "cache",
-                "pi-mcp-adapter", ADAPTER_VERSION);
+                ADAPTER_PACKAGE, ADAPTER_VERSION);
         Path cacheRoot = cacheParent.resolve(platform);
+        Path installedPackage = cacheRoot.resolve("node_modules").resolve(ADAPTER_PACKAGE);
         Files.createDirectories(cacheParent);
         Path lockPath = cacheParent.resolve(platform + ".lock");
 
@@ -61,58 +78,135 @@ public final class PiMcpAdapterProvisioner {
                 java.nio.file.StandardOpenOption.WRITE);
              var ignored = channel.lock()) {
             Path marker = cacheRoot.resolve(".complete");
-            if (Files.isRegularFile(marker) && Files.isRegularFile(cacheRoot.resolve("package.json"))
-                    && Files.isRegularFile(cacheRoot.resolve("index.ts"))) {
-                return cacheRoot;
+            if (Files.isRegularFile(marker)
+                    && Files.isRegularFile(installedPackage.resolve("package.json"))) {
+                return installedPackage;
             }
 
             Path temp = cacheParent.resolve(platform + ".tmp-" + ProcessHandle.current().pid());
-            deleteTree(temp);
-            Files.createDirectories(temp);
+            boolean moved = false;
+            try {
+                deleteTree(temp);
+                Files.createDirectories(temp);
 
-            ClassLoader loader = PiMcpAdapterProvisioner.class.getClassLoader();
-            String archiveResource = RESOURCE_ROOT + "adapter.zip";
-            try (InputStream archive = loader.getResourceAsStream(archiveResource)) {
-                if (archive != null) {
-                    extractArchive(archive, temp);
-                } else {
-                    for (String file : RESOURCE_FILES) {
-                        String resource = RESOURCE_ROOT + file;
-                        try (InputStream input = loader.getResourceAsStream(resource)) {
-                            if (input == null) {
-                                throw new IOException("Embedded Pi MCP adapter resource is missing: " + resource);
-                            }
-                            Files.copy(input, temp.resolve(file), StandardCopyOption.REPLACE_EXISTING);
-                        }
-                    }
+                McpDiagnostics.log("[MCP] Bootstrapping " + ADAPTER_SPEC + " into " + cacheRoot);
+                installer.install(temp, ADAPTER_SPEC);
+
+                Path stagedPackage = temp.resolve("node_modules").resolve(ADAPTER_PACKAGE);
+                if (!Files.isRegularFile(stagedPackage.resolve("package.json"))) {
+                    throw new IOException("Bootstrapped Pi MCP adapter is missing "
+                            + ADAPTER_PACKAGE + "/package.json under " + temp);
+                }
+
+                Files.writeString(temp.resolve(".complete"), ADAPTER_SPEC + "\n", StandardCharsets.UTF_8);
+                deleteTree(cacheRoot);
+                try {
+                    Files.move(temp, cacheRoot, StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                    Files.move(temp, cacheRoot, StandardCopyOption.REPLACE_EXISTING);
+                }
+                moved = true;
+                McpDiagnostics.log("[MCP] Bootstrapped " + ADAPTER_SPEC + " at " + installedPackage);
+                return installedPackage;
+            } finally {
+                if (!moved) {
+                    deleteTreeQuietly(temp);
                 }
             }
-            Files.writeString(temp.resolve(".complete"), ADAPTER_VERSION + "\n", StandardCharsets.UTF_8);
-            deleteTree(cacheRoot);
-            try {
-                Files.move(temp, cacheRoot, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(temp, cacheRoot, StandardCopyOption.REPLACE_EXISTING);
-            }
-            return cacheRoot;
         }
     }
 
-    private static void extractArchive(InputStream input, Path target) throws IOException {
-        try (ZipInputStream zip = new ZipInputStream(input)) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                Path output = target.resolve(entry.getName()).normalize();
-                if (!output.startsWith(target)) {
-                    throw new IOException("Unsafe Pi MCP adapter archive entry: " + entry.getName());
+    static List<String> npmCommand(Path stagingDir, String packageSpec, boolean windows) {
+        return List.of(
+                windows ? "npm.cmd" : "npm",
+                "--prefix", stagingDir.toString(),
+                "install",
+                "--no-save",
+                "--omit=dev",
+                packageSpec);
+    }
+
+    static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    }
+
+    private static void installWithNpm(Path stagingDir, String packageSpec) throws IOException {
+        List<String> command = npmCommand(stagingDir, packageSpec, isWindows());
+        ProcessBuilder builder = NativeCliProcess.processBuilder(command, stagingDir)
+                .redirectErrorStream(true);
+        Process process;
+        try {
+            process = builder.start();
+        } catch (IOException e) {
+            throw new IOException("Failed to bootstrap " + packageSpec + ": could not start '"
+                    + command.get(0) + "' (" + e.getMessage() + "). Install Node.js/npm so Kompile "
+                    + "can bootstrap the Pi MCP adapter on demand, or set KOMPILE_PI_MCP_ADAPTER "
+                    + "to a local extension directory.", e);
+        }
+
+        Deque<String> tail = new ArrayDeque<>(OUTPUT_TAIL_LINES);
+        Thread reader = new Thread(() -> {
+            try (BufferedReader lines = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = lines.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        synchronized (tail) {
+                            if (tail.size() >= OUTPUT_TAIL_LINES) {
+                                tail.removeFirst();
+                            }
+                            tail.addLast(trimmed);
+                        }
+                    }
                 }
-                if (entry.isDirectory()) {
-                    Files.createDirectories(output);
-                } else {
-                    Files.createDirectories(output.getParent());
-                    Files.copy(zip, output, StandardCopyOption.REPLACE_EXISTING);
-                }
+            } catch (IOException ignored) {
+                // Stream closes when npm exits or is terminated.
             }
+        }, "pi-mcp-adapter-installer-output");
+        reader.setDaemon(true);
+        reader.start();
+
+        boolean finished;
+        try {
+            finished = process.waitFor(INSTALL_TIMEOUT_MINUTES, TimeUnit.MINUTES);
+        } catch (InterruptedException e) {
+            process.destroyForcibly();
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while bootstrapping " + packageSpec, e);
+        }
+
+        if (!finished) {
+            process.destroyForcibly();
+            joinQuietly(reader);
+            throw new IOException("Timed out after " + INSTALL_TIMEOUT_MINUTES + " minutes while bootstrapping "
+                    + packageSpec + " with " + String.join(" ", command)
+                    + formatOutputTail(tail));
+        }
+
+        joinQuietly(reader);
+        int exitCode = process.exitValue();
+        if (exitCode != 0) {
+            throw new IOException("Failed to bootstrap " + packageSpec + " (npm exited with code "
+                    + exitCode + "). Ensure npm can reach the registry, or install it manually and set "
+                    + "KOMPILE_PI_MCP_ADAPTER." + formatOutputTail(tail));
+        }
+    }
+
+    private static void joinQuietly(Thread reader) {
+        try {
+            reader.join(TimeUnit.SECONDS.toMillis(5));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String formatOutputTail(Deque<String> tail) {
+        synchronized (tail) {
+            if (tail.isEmpty()) {
+                return "";
+            }
+            return "\n" + String.join("\n", tail);
         }
     }
 
@@ -138,6 +232,14 @@ public final class PiMcpAdapterProvisioner {
                 : arch.contains("x86_64") || arch.contains("amd64") ? "x86_64"
                 : arch.replaceAll("[^a-z0-9]+", "-");
         return osId + "-" + archId;
+    }
+
+    private static void deleteTreeQuietly(Path root) {
+        try {
+            deleteTree(root);
+        } catch (IOException ignored) {
+            // Best-effort cleanup of a failed staging directory.
+        }
     }
 
     private static void deleteTree(Path root) throws IOException {

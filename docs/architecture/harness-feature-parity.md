@@ -230,3 +230,278 @@ structural split added an uninstalled `kompile-cli-tool-api` dependency. Final C
 validation, including two additional saved-order/short-circuit executor cases, is
 pending that owner's install-ready notice; it is not claimed as passing. No deployment
 or live configuration changes were made.
+
+## Task, progress and subagent reports (2026-11-25)
+
+Web input now answers, between runs and from the terminal's own stores keyed by the web
+session id (`WebTaskReports`): `/todos`, `/todos-ongoing`, `/todos-completed`,
+`/todos-canceled`, `/progress-reports [n]`, `/progress-reports-subagents [n]`,
+`/dashboard-tasks [session:ID]` (owner counts, the `todoread` page and the subagent runs
+the chat launched) and `/subagent-breakdown [id|latest]`. Terminal and web share
+`ProgressTool.command`, `TodoWriteTool.view` and `DashboardCommands.tasksReport`, so the
+two outputs cannot diverge. The browser offers them in slash autocomplete, not as welcome chips.
+
+`ChatCommandCatalog` was missing four router commands: `/install`, `/ui`, `/workflow`
+(now `TERMINAL_REQUIRED`) and `/subagent-breakdown`. A missing builtin fell through to
+skill lookup on web, so `/workflow` expanded a same-named project skill there, while
+the terminal ran the team command. `WebTaskReportsTest` now fails when a completer
+command is missing from the catalog; only the managed passthrough/enforcer REPL
+commands are exempt.
+
+Validation: 228 CLI tests across 11 classes and 53 browser specs passed, with zero
+failures/errors/skips. Not redeployed.
+
+### Round 2 (2026-11-25)
+
+- **Catalog-driven slash menu.** `kompile chat --capabilities` `commands[]` rows now carry
+  `description` (`ChatCompleter.description`) and `live` (`isLiveRunCommand`). `AgentService`
+  keeps the rows that are `SUPPORTED` or live as `harnessCommands`. The unified chat builds its
+  menu from them (live first), and falls back to the static lists only when the harness sent
+  no catalog.
+- **`/subagent-breakdown` is project-scoped.** A breakdown records the parent's
+  `workingDirectory`, and the web lists only breakdowns that ran in the session's project
+  (`SubagentBreakdown.commandForProject`). The terminal keeps its own session-scoped list.
+- **`/stats`, `/dashboard` and `/dashboard-<topic>` on web.** Both surfaces go through
+  `DashboardCommands.report`, so the output is identical, including the `tokens` journal
+  totals and the `summary` discovery line. `/dashboard-processes` reuses the between-runs
+  `/processes` resolution. `/timeline` is covered in Round 3 below.
+- **Bare `/subagents` matches the terminal.** It lists the delegation targets (built-in plus
+  custom agents, with model). Saved durable children moved to `/subagents saved`.
+- **Structured todos and task edits.** `/todos done|cancel|reopen|start <id>` (both
+  surfaces) goes through `TodoWriteTool.userEdit` → `todowrite update`. Web todo outcomes carry
+  `items[id,subject,status,priority]`. The command dialog's Tasks panel (`TaskReportsComponent`)
+  loads tasks, progress reports, subagent reports and `/dashboard-tasks`, and offers per-task
+  Done/Cancel/Reopen.
+- **Progress reports in the UI.** Available on demand from the same panel. The live notice is
+  covered in Round 3 below.
+- **`/plan` persists per session.** `/plan on|off` writes `planMode` to `ChatSessionStateStore`.
+  `HeadlessAgentRunner` enables planning mode on the next run, except on a durable resume or
+  under a product policy. Bare `/plan` reports the current state. Passthrough agents still
+  refuse `/plan`.
+
+Validation: the CLI classes passed (`WebTaskReportsTest` 16, `WebDurableSubagentsTest` 11,
+`DashboardCommandsTest` 17, `ChatCompleterTest` 54, `TodoWriteToolTest` 48,
+`WebCommandResolverRoleFastTest` 62, `ChatHarnessCapabilitiesTest` 4, among others), along
+with 77 chat-app specs and 46 kompile-ui-shared specs, with zero failures. Not redeployed.
+
+### Round 3 (2026-11-25)
+
+- **Web runs write the activity journal.** A live web run (`HeadlessAgentRunner` with
+  `WebHarnessControls`) opens the terminal's own recorder, `ChatRepl.TimelineLifecycle`, for
+  its session and project. It records `run.started`/`run.resumed`, `turn.started`/
+  `turn.finished` per turn, `tool.started`/`tool.finished`/`tool.denied`, and the run's
+  processes (`BackgroundProcessManager.bindTimeline`), then `run.closed`. The headless
+  `onToolDenied` keeps closing the tool card, as the interface default did. Journal failures
+  warn and never fail the run.
+- **`/timeline` and `/dashboard-timeline` on web.** `WebTaskReports.timeline` renders the
+  terminal's `DashboardTimelineCommands` over that journal, with the same selectors,
+  `inspect:ID` and `tokens`. Each web request answers one page, so `next` and `follow`/`stop`
+  (which need a view that stays open) return INVALID and say why; older events come from
+  `to:ISO_INSTANT`. The catalog marks `/timeline` and every dashboard topic `SUPPORTED`.
+- **Live progress-report notice.** When a harness tool call posts a progress report
+  (`progressReportPosted` mirrors `ProgressTool.isPost`, including `mcp__*__progress`), the
+  unified chat shows a snackbar once per call. **View** puts `/progress-reports` in the input
+  without sending it, so a running turn is not interrupted.
+- `WebHarnessControlsTest.typedNativeChildTranscriptAndTelemetryRemainVisibleAfterCompletion`
+  timed out under load (a 4 s run deadline, and a timed-out run publishes no final snapshot).
+  It now has a 15 s upper bound and asserts that the run completed.
+
+Validation: 18 CLI classes passed with zero failures, including the new
+`HeadlessWebTimelineTest` (a real web run against a fake model is read back through web
+`/timeline`), `WebTaskReportsTest` 17 and `WebHarnessControlsTest` 39. 81 chat-app specs
+passed. Not redeployed.
+
+### Round 4 (2026-11-25): remaining session, agent and broadcast commands
+
+- **Session reports on web.** `WebSessionReports` answers `/diffs [n]`, `/sessions` and
+  `/conversations`, `/transcript` and `/history` (the last 64 KiB; the reply names the full
+  file), `/recall <query>` (`ChatMemory.search`), and `/status` (mode, route, local agent,
+  role, planning mode, transcript, tools and memory status). They read the same owners the
+  terminal reads. `ChatDiffsCommand` is public now, and the new `ChatListings` renders the
+  conversation, tool and agent tables for both the terminal router and the web.
+- **Agent listings.** `/tools` and `/local-tools` list the tools this chat's agent would get.
+  MCP bundle tools join once a run starts its servers, and the reply says so. `/agents` and
+  `/local-agents` list primary agents, subagents and the recorded workflow team. `/roles` opens
+  the role menu (`data.menu == "role"`). `/ask` and `/agent-chat <message>` become a model turn.
+- **Broadcasts.** `/message-broadcast <message>` queues durable mail for every other active
+  agent. It goes through the new `CoordinationStateManager.relayBroadcast`: the web chat sends
+  through a short-lived `forCli` manager, and `broadcastMessageAs` would have mailed that
+  manager's own throwaway id as the "host". A manager cannot use the web session's id either,
+  because its `shutdown()` deregisters that id and would remove a live run's presence.
+  `/loop-broadcast` edits the session's broadcast loops in the file the terminal schedules
+  from (`ScheduledLoopManager.stateFileForBroadcasts`), and `run <id>` sends one now. Web
+  requests never fire loops on a schedule.
+- **Answers during a live run.** `ChatCommandCatalog.DURING_RUN` (REPORTS minus `/plan` and
+  `/dashboard-processes`) is answered right away instead of waiting for the run to finish.
+  `/status context` answers from the live loop's context inventory; between runs it returns
+  LIVE_SESSION_REQUIRED.
+- **Timeline paging.** `/timeline next` resumes a cursor saved per session
+  (`~/.kompile/web-session-state/<id>.timeline-cursor.json`, refused for another
+  conversation). Timeline outcomes carry `data {menu:"timeline", older}`, and the Tasks panel
+  has **Timeline** and **Older** buttons, with Older enabled only by `data.older` (text is
+  never parsed). `follow`/`stop` stay terminal-side because the web chat already streams each
+  run's activity live; the reply says so.
+- Fixed while testing: `ResumeTool.permissionKey()` is null by design, which made the shared
+  tool table (terminal `/local-tools` too) throw from `List.of`. It now shows `none`.
+
+Validation: 15 CLI classes passed with zero failures (`WebSessionReportsTest` 14, including a
+peer agent that receives a broadcast while the relay does not, `CoordinationMailboxTest`,
+`ChatCommandRoutingTest`, `WebHarnessControlsTest`). 82 chat-app specs passed. Not redeployed.
+
+### Round 5 (2026-11-25): timeline follow and the last unsupported commands
+
+`ChatCommandCatalog` no longer reports any command as NOT_YET_SUPPORTED on web.
+
+- **Timeline follow.** Replaces the Round 4 decision above: follow is now on web too. A web-json
+  input with `timelineFollow:true` (and only a `sessionId`) runs
+  `DashboardTimelineCommands` follow mode headlessly in `WebTimelineFollow`. It prints an NDJSON
+  `{"type":"timeline","text","at"}` line each time the journal changes, then
+  `{"type":"timeline_end","reason"}`. Follow ends after 30 minutes, when stdout closes, or when
+  the view stops. `GET /agents/chat/timeline/stream` (web-chat, SSE) runs that one-shot CLI
+  and relays the lines as `timeline` / `timeline_end` events. Each chat has one follow (a second
+  replaces the first), with at most 16 in total. Closing the stream ends the CLI process. The
+  Tasks panel's **Follow** toggle streams the journal, between runs as well as during them. A
+  dropped stream shows "disconnected" and does not reconnect, because each connection starts a
+  process. SSE fits because the stream only goes one way; Stop just closes it.
+- **`/config` and `/provider`.** These show the chat route (mode, agent or provider/model/base
+  URL, whether an API key is set without showing any of it, and the config file). They answer
+  with `data {menu:"session-config", section:"route"}`, which opens Session configuration once
+  the turn completes. Arguments are refused: changes go through the dialog.
+- **`/resources`.** Runs `ResourcePolicy.command`. Changes (`set`, `rule`, `add`, `inherit`,
+  monitor changes) need management permission. The interactive wizard is refused and the reply
+  names the one-line `rule` form.
+- **`/tool` and `/local-tool <name> [json]`.** Runs one tool directly as the chat's run
+  principal (agent or role, with saved permissions). An ASK decision is denied, because no
+  operator is attached to approve it, and the reply points to Session configuration →
+  Permissions. Background launches (`bash background:true`, `process action=launch`) are
+  refused. Standard chat permissions allow `bash.destructive` by default, so `/tool bash` can
+  run `rm` unless a rule says ask or deny.
+- **`/crawl`.** `status` lists runs (or shows one), and `events <run> [n]` shows its ledger.
+  `pause|resume|step|approve|stop [run]` write a request to the run's `control.jsonl`.
+  `CrawlRunStore` polls that file every 500 ms in the running process, applies the request
+  through the run's controller, and records the applied event. The web reply waits up to 3 s for
+  that event and otherwise says when the request will apply. Requests already in the file when a
+  run opens are never replayed. Controls need management permission and refuse ended runs.
+- **Passthrough chats** (Claude Code, Codex and other native lanes) now answer session reports
+  (`ChatCommandCatalog.PASSTHROUGH_REPORTS`) and `/crawl` / `/resources`, using the default
+  local agent as a read-only principal. Kompile-agent listings (`/tools`, `/agents`, `/status`,
+  `/tool`) still do not apply there.
+- **`/dashboard-processes`** answers during a live run from the run's own process panel.
+- **`/tools` between runs** lists the configured MCP servers (`McpConfigStore`) with their
+  scope, without starting them, and points to `/tool`.
+- Fixed while testing: `ChatCommandRoutingTest` read the real `~/.agents/skills`; it now uses
+  `@TemporaryUserHome`. `CustomSkillLoader` now logs a skill named after a built-in command
+  (for example `workflow`) as a clash with that command instead of as "invalid name".
+
+Validation: 16 CLI classes, 288 tests, zero failures (`WebSessionCommandsTest` 7,
+`WebTimelineFollowTest` 2, `HeadlessPassthroughRunnerTest` 20, `WebHarnessControlsTest` 39).
+web-chat `KompileCliHarnessClientTest` and `AgentChatControllerHarnessTest` passed. Karma:
+84 chat-app specs and 55 shared specs (including the `followTimeline` EventSource relay) passed.
+Not redeployed.
+
+### Round 6 (2026-11-25): commands that were refused even during a live run
+
+Twenty-six commands were labeled LIVE_SESSION_REQUIRED, but nothing on web ever ran them.
+Between runs the resolver refused them as needing "a durable live-session runtime", and a live
+run passed them to the same resolver, which refused them again. Each now either runs from its
+durable owner or says what does the same job on web.
+
+- **Run on web** (`WebMaintenanceCommands`, catalog set `MAINTENANCE`):
+  - `/title [text]` shows the transcript title or writes it (`ChatHistory.renameSession`). A
+    rename carries `data.renamed`. The runner then publishes the `title` event, and the page
+    applies the rename the way it applies one typed in the chat list, so it wins over generated
+    titles. Reading the title renames nothing. It also works in passthrough chats.
+  - `/memory` shows status, `show`, `search <query>` and `compact [global] [apply]`. The
+    on/off source toggles change a running terminal session's memory, so they say so.
+  - `/auto-compact` shows and saves the compaction settings later runs use, always in the saved
+    config and never in the session-overlaid route. The grammar lives in `AutoCompactSettings`,
+    which the terminal router now calls too.
+  - `/gc` uses the terminal's grammar (now `GcTool.parseCommand`, shared with the router) and
+    runs as one gc tool call with the run's agent and approvals, like `/tool`.
+  - `/mcp` lists the configured servers. Reconnecting the servers of a running Claude Code
+    route stays in the terminal.
+  - `/agent` and `/local-agent` show the run's agent. Switching agents belongs to the agent menu,
+    and switching roles to `/role`.
+  - `/mode standard|plan` is `/plan off|on`.
+  - `/enforce` and `/enforcer` are `/judge`, as in the terminal.
+  - Changing auto-compaction, applying gc and applying memory compaction need management
+    permission. Reports and dry runs do not.
+- **Terminal-bound, now TERMINAL_REQUIRED with the web counterpart:**
+  - `/restart` and `/reset` point to a new chat or `/clear`. `/reset-all` has no web
+    counterpart.
+  - `/passthrough` and `/forward` point to the agent menu.
+  - `/resume` and `/resume-all` point to the chat list and `/sessions`.
+  - `/image`, `/file`, `/attach` and `/attachments` point to the attach button.
+- **Bound to a running terminal conversation** (still LIVE_SESSION_REQUIRED, now with an
+  accurate reply): `/compact` points to `/auto-compact`, `/auto-dequeue` to `/queue-status`,
+  `/direction` and `/deflection` to `/judge`. `/rag` applies only to server-mode chats, and the
+  terminal refuses it in local mode too.
+- Fixed while testing: `/enforce` and `/enforcer` replied labeled `/judge`; the reply now keeps
+  the name typed.
+
+Validation: 14 CLI classes, 267 tests (`WebMaintenanceCommandsTest` 7 covers every command
+above, including management refusals and the shared gc grammar). The one failure, the label
+above, is fixed, and the affected classes were rerun green (`WebCommandResolverRoleFastTest` 62,
+`HeadlessPassthroughRunnerTest` 20, `ChatTitleCommandTest` 1). Karma: 69 chat-app specs,
+including the `/title` rename and the session-config opener. Not redeployed.
+
+### Review of rounds 5 and 6 (2026-11-25)
+
+Three read-only reviews covered crawl and `/tool`, maintenance commands, and timeline follow.
+Each finding was checked against the code before anything was changed. The fixes:
+
+- **`/auto-compact` save target.** A change was written into whatever config the chat ran
+  with. With no config file, that was the route built from the environment, which
+  `saveLoadedOrGlobal` wrote to the global config. With flag overrides (`--model`), it was a
+  copy that wrote the override into the project file. Now it is shown from the route but saved
+  only to a file the user saved (`WebCommandResolver.savedConfig`): the chat's pinned session
+  settings, else the project or global file. With no such file it refuses and writes nothing.
+- **Management fails closed.** `managementAllowed` allowed an unknown route (no config at all).
+  It now needs a local standard route.
+- **`/gc purge chats`** removed `chats`, the only target, and so purged every default store.
+  It now refuses and points to `/gc chats`. `/gc memory apply` is case-insensitive. The
+  terminal prints a failed gc title as a warning.
+- **`/tool local_code_index {"action":"index"}`** started a background index job (the default)
+  that outlived the request. It is refused like other background launches, unless
+  `"background": false` is passed.
+- **Crawl controls for a dead run.** A run whose process died without a closing event still
+  counted as active. `/crawl stop` then reported "applies at the next poll", but a resumed run
+  skips earlier requests. `run_started` now records the owner's pid and start time, and a run
+  whose owner is gone (`BackgroundProcessManager.isProcessAlive`, the lease liveness check)
+  takes no controls and reports why. Ledgers without them keep the old rule.
+- **Crawl control mailbox.**
+  - A truncated or replaced `control.jsonl` resets the read offset.
+  - A control the controller refuses no longer drops the rest of its batch.
+  - Each request starts with a newline, so a line a dead writer left unfinished cannot swallow it.
+  - User info in a crawl URL is stripped before it reaches the ledger, which any chat can read.
+  - `kompile crawl --resume` restores its checkpoint before the control watcher starts.
+  - The offline worker's setup after `open` sits inside the try that closes the run.
+- **Timeline follow.**
+  - A quiet follow writes a `timeline_heartbeat` line every 15 s. The server relays it as an
+    SSE comment, so a closed browser fails the send and stops the harness at once, instead of
+    holding one of the 16 slots for up to 30 minutes. The CLI notices a dead server the same way.
+  - The relay reads lines with a bound, and replaces an oversized page with a notice instead
+    of dropping it silently.
+  - Check, replace and register happen under one lock, with a closed guard after `close()`, and
+    any failure after registration releases the slot.
+  - The cap, a start failure, a replacement and shutdown reach the page as `timeline_end`
+    reasons (EventSource cannot read a status body).
+  - `timeline_end` is printed after the view closes.
+  - `timelineFollow` input rejects every other field, as its contract says.
+
+Checked and left as is:
+- `/tool` approves ASK prompts when the chat skips permissions, as that chat's runs do.
+- A failed `/config` still opens Session configuration, where the remedy is.
+- A `/crawl` control waits up to 3 s on the request thread to report the control applied.
+- An unrestricted `/gc run --yes` also applies memory dedupe. That is the gc tool's existing
+  behaviour, but its help lists only chats, trash, journals, logs and temp; it needs a decision.
+
+Validation:
+- CLI: 12 classes, 219 tests, all green. New coverage: the env-only refusal and saved-file
+  target of `/auto-compact`, an unknown route refused management, `/gc purge chats`, a
+  `local_code_index` background refusal, a dead-owner run refusing controls, the
+  truncated and partial-line mailbox with user info stripped, heartbeats with the end line
+  last, and `timelineFollow` field rejection.
+- web-chat: `KompileCliHarnessClientTest` 53 (heartbeat comment, oversize notice, cap reason,
+  bounded line reads) and `AgentChatControllerHarnessTest` 13, all green.
+- Not redeployed.

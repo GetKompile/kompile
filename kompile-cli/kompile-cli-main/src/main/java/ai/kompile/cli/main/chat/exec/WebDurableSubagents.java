@@ -3,7 +3,9 @@ package ai.kompile.cli.main.chat.exec;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
+import ai.kompile.cli.main.chat.agent.CustomAgentLoader;
 import ai.kompile.cli.main.chat.agent.SubagentResumeService;
 import ai.kompile.cli.main.chat.config.SubagentChatConfig;
 import ai.kompile.cli.main.chat.config.ChatConfig;
@@ -19,6 +21,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.List;
 import java.util.Set;
 
 import static ai.kompile.cli.main.chat.exec.WebCommandResolver.Status.*;
@@ -49,7 +52,9 @@ public final class WebDurableSubagents {
         try {
             requireRead(principal);
             String rest = arguments == null ? "" : arguments.strip();
-            if (rest.isEmpty() || rest.equals("saved")) {
+            // Bare /subagents is the terminal's: the agents a task can delegate to.
+            if (rest.isEmpty()) return types(directory);
+            if (rest.equals("saved")) {
                 return outcome(COMPLETED, "Saved durable children.", list(directory, principal));
             }
             if (rest.startsWith("show ")) return show(rest.substring(5).strip(), directory);
@@ -66,10 +71,35 @@ public final class WebDurableSubagents {
                 // headless host may turn it into COMPLETED after the real tool returns.
                 return outcome(INTERACTION_REQUIRED, "Durable child continuation requires host execution.", data);
             }
-            return invalid("Usage: /subagents saved | show <session-id> | resume <JSON>");
+            return invalid("Usage: /subagents [saved | show <session-id> | resume <JSON>]");
         } catch (Exception refused) {
             return invalid("Durable child request was refused; check workspace, child id and permissions.");
         }
+    }
+
+    /** The subagents a task can delegate to: built-ins plus this project's and the user's custom agents. */
+    private WebCommandResolver.Resolution types(Path directory) {
+        AgentRegistry agents = new AgentRegistry();
+        if (directory != null) new CustomAgentLoader(directory).loadAll().values().forEach(agents::register);
+        List<AgentConfig> subagents = agents.getSubagents();
+        ObjectNode data = menu("types");
+        var rows = data.putArray("agents");
+        StringBuilder text = new StringBuilder();
+        if (subagents.isEmpty()) {
+            text.append("No subagents available for delegation. Subagents can be added in ~/.kompile/agents/ or .kompile/agents/");
+        } else {
+            text.append("Available subagents (").append(subagents.size()).append("):");
+            for (AgentConfig subagent : subagents) {
+                String model = subagent.getModelHint() != null ? subagent.getModelHint() : "default";
+                rows.addObject().put("name", subagent.getName()).put("description", subagent.getDescription())
+                        .put("model", model).put("custom", subagent.isCustom());
+                text.append("\n  ").append(subagent.getName()).append(subagent.isCustom() ? " [custom]" : "")
+                        .append(" — ").append(subagent.getDescription() == null ? "" : subagent.getDescription())
+                        .append(" (model: ").append(model).append(')');
+            }
+        }
+        text.append("\nSaved durable children: /subagents saved");
+        return outcome(COMPLETED, text.toString(), data);
     }
 
     ObjectNode list(Path directory, ToolContext principal) throws ToolExecutionException {

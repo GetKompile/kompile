@@ -92,7 +92,9 @@ public final class SyncInventoryScanner {
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 String name = dir.getFileName() == null ? "" : dir.getFileName().toString();
                 if (!dir.equals(componentRoot)) {
-                    if (name.startsWith(".") || SyncCatalog.NEVER_SYNCED_NAMES.contains(name)) {
+                    boolean skipNeverSynced = !SyncCatalog.EXTENSIONS.equals(component)
+                            && SyncCatalog.NEVER_SYNCED_NAMES.contains(name);
+                    if (name.startsWith(".") || skipNeverSynced) {
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                 }
@@ -105,7 +107,12 @@ public final class SyncInventoryScanner {
                 if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
                     return FileVisitResult.CONTINUE;
                 }
-                if (name.endsWith(".tmp") || SyncCatalog.NEVER_SYNCED_NAMES.contains(name.toLowerCase(Locale.ROOT))) {
+                if (name.startsWith(".") && SyncCatalog.EXTENSIONS.equals(component)) {
+                    return FileVisitResult.CONTINUE;
+                }
+                boolean skipNeverSyncedFile = !SyncCatalog.EXTENSIONS.equals(component)
+                        && SyncCatalog.NEVER_SYNCED_NAMES.contains(name.toLowerCase(Locale.ROOT));
+                if (name.endsWith(".tmp") || skipNeverSyncedFile) {
                     return FileVisitResult.CONTINUE;
                 }
                 String relative = componentRoot.relativize(file).toString().replace('\\', '/');
@@ -117,7 +124,8 @@ public final class SyncInventoryScanner {
                         byte[] bytes = paths.read(SyncEntry.file(component, relative, null, 0, unitId));
                         out.add(SyncEntry.file(component, relative, SyncSession.sha256(bytes), bytes.length, unitId));
                     } else {
-                        out.add(SyncEntry.file(component, relative, sha256(file), Files.size(file), unitId));
+                        boolean executable = SyncCatalog.EXTENSIONS.equals(component) && Files.isExecutable(file);
+                        out.add(SyncEntry.file(component, relative, sha256(file), Files.size(file), unitId, executable));
                     }
                 } catch (IOException e) {
                     if (SyncCatalog.isSensitive(component)) throw e;

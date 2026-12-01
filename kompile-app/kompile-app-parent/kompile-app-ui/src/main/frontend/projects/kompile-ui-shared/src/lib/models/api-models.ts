@@ -2984,20 +2984,67 @@ export interface ModelFailoverPolicy {
   rungs: ModelRung[];
 }
 
+/** Harness caps every subagent dispatch can only lower (CLI SubagentHarnessConfig). */
+export interface SubagentHarnessLimits {
+  defaultTokenBudget: number;
+  defaultContextCeilingTok: number;
+  /**
+   * Active runtime limit per subagent: minutes spent inside model turns (tool execution and
+   * waiting do not count), carried across resumes. 0 = no limit. Historical key name.
+   */
+  defaultWallClockMinutes: number;
+  workerAutoResume: boolean;
+  workerResumeGraceSeconds: number;
+  /**
+   * Billed-equivalent tokens all subagents of one chat session may spend together; at the
+   * total, running subagents wind down and new ones are refused. 0 = no session total.
+   * Absent when the CLI predates the session total.
+   */
+  defaultSessionTokenBudget?: number;
+}
+
+/** A subagent login by reference (stored credential NAME, never a secret); its model is optional. */
+export interface SubagentRoute {
+  provider: string | null;
+  model: string | null;
+  credentialName: string | null;
+  label: string | null;
+  thinking: string | null;
+  authenticationMethod: string | null;
+}
+
+/** The default subagent route and per-role routes (CLI SubagentRoutes). */
+export interface SubagentRoutesData {
+  default: SubagentRoute | null;
+  roles: Record<string, SubagentRoute>;
+}
+
 /**
  * Structured payload of a command outcome. Browser-rendered shapes today:
  * {@code menu:"model"}, {@code menu:"role"}, {@code menu:"fast"},
  * {@code menu:"ultracode"}, {@code menu:"reminders"}, {@code menu:"loops"}, {@code menu:"queue"},
- * and {@code menu:"clear"}; unknown menus degrade to status text.
+ * and {@code menu:"clear"}; unknown menus degrade to status text. {@code menu:"session-config"}
+ * (from /config and /provider) opens the Session configuration dialog at {@code section}, and
+ * {@code menu:"auth"} (from /auth) opens the Provider Accounts & Sign-In dialog.
  */
 export interface CommandEventData {
-  menu?: 'model' | 'thinking' | 'role' | 'fast' | 'ultracode' | 'reminders' | 'loops' | 'queue' | 'clear' | 'continue' | 'continue-trigger' | 'judge' | 'subagent-config' | 'failover';
+  menu?: 'model' | 'thinking' | 'role' | 'fast' | 'ultracode' | 'reminders' | 'loops' | 'queue' | 'clear' | 'continue' | 'continue-trigger' | 'judge' | 'subagent-config' | 'failover' | 'session-config' | 'auth';
+  /** The Session configuration section a {@code menu:"session-config"} answer points at. */
+  section?: string;
+  /** /title: the chat's title; {@code renamed} marks an explicit rename the chat list applies. */
+  title?: string;
+  renamed?: boolean;
   /** Persisted subagent policy and ordered main/child failover menus. */
   maxConcurrent?: number;
   bannedModels?: string[];
   activeCount?: number | null;
   activeCountScope?: string;
   failover?: ModelFailoverPolicy;
+  /** Subagent harness caps; absent from a CLI that predates them. */
+  harness?: SubagentHarnessLimits;
+  /** Subagent routes; null with routesError when the saved routes are unreadable. */
+  routes?: SubagentRoutesData | null;
+  routesError?: string;
   enabled?: boolean;
   rungs?: ModelRung[];
   provider?: string;

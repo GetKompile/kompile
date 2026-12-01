@@ -417,23 +417,44 @@ class AgenticChatLoopContextOverflowRecoveryTest {
     }
 
     @Test
-    void exactLowerCountReplacesStaleUsageAndAnchorsMidLoopGrowth() throws Exception {
+    void reportedAnchorSkipsThePerTurnCountProbe() throws Exception {
         ObjectMapper mapper = JsonUtils.standardMapper();
         ScriptedClient client = millionTokenClient(mapper);
         client.exactInputTokens = 100_000;
         AgenticChatLoop loop = newLoop(mapper, client, new ToolRegistry(mapper));
-        String session = "exact-lower-" + UUID.randomUUID();
+        String session = "anchor-skips-count-" + UUID.randomUUID();
         seedHistoryOfTokens(loop, session, 90_000);
-        setUsageAnchor(loop, 900_000, 90_000);
+        setUsageAnchor(loop, 100_000, 90_000);
+
+        assertEquals("done", loop.chat("continue", session, "coder", "default", false));
+
+        assertEquals(0, client.tokenCountCalls,
+                "a provider-reported anchor recorded after every send must not pay a "
+                + "count_tokens round trip over the full request");
+        assertEquals(0, client.summaryCalls);
+        assertEquals(0, client.toolCompactionCalls);
+        assertEquals(100_000, loop.lastReportedInputTokens());
+        assertTrue(ledgerOf(loop).snapshot().checkpoint() == null);
+    }
+
+    @Test
+    void missingAnchorStillCountsTheFullRequestOnce() throws Exception {
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        ScriptedClient client = millionTokenClient(mapper);
+        client.exactInputTokens = 100_000;
+        AgenticChatLoop loop = newLoop(mapper, client, new ToolRegistry(mapper));
+        String session = "missing-anchor-count-" + UUID.randomUUID();
+        seedHistoryOfTokens(loop, session, 90_000);
         loop.setReminderManager(ReminderManager.inMemory(List.of("preserve this reminder"), List.of()));
 
-        assertEquals("done", loop.chat("continue".repeat(25_000), session, "coder", "default", false));
+        assertEquals("done", loop.chat("continue", session, "coder", "default", false));
 
-        assertEquals(1, client.tokenCountCalls);
+        assertEquals(1, client.tokenCountCalls,
+                "without a usage anchor the turn must measure the full request");
         assertEquals(client.prompts, client.countedPrompts,
                 "the exact count must use the same reminder-decorated request");
         assertTrue(client.countedPrompts.get(0).contains("preserve this reminder"));
-        assertEquals(0, client.summaryCalls, "old 900K usage cannot override the new exact 100K count");
+        assertEquals(0, client.summaryCalls);
         assertEquals(0, client.toolCompactionCalls, "mid-loop pruning must not reuse the stale anchor");
         assertEquals(100_000, loop.lastReportedInputTokens());
         var projection = AgenticChatLoop.class.getDeclaredMethod("projectedInputTokens", String.class);
@@ -444,18 +465,19 @@ class AgenticChatLoopContextOverflowRecoveryTest {
     }
 
     @Test
-    void exactHigherCountTriggersCompactionOnceAndResetsItsAnchor() throws Exception {
+    void reportedAnchorTriggersCompactionWithoutACountProbe() throws Exception {
         ObjectMapper mapper = JsonUtils.standardMapper();
         ScriptedClient client = millionTokenClient(mapper);
-        client.exactInputTokens = 900_000;
         AgenticChatLoop loop = newLoop(mapper, client, new ToolRegistry(mapper));
-        String session = "exact-higher-" + UUID.randomUUID();
+        String session = "anchor-compacts-" + UUID.randomUUID();
         seedHistoryOfTokens(loop, session, 90_000);
-        setUsageAnchor(loop, 100_000, 90_000);
+        setUsageAnchor(loop, 900_000, 90_000);
         List<String> notices = captureNotices(loop);
 
         assertEquals("done", loop.chat("continue", session, "coder", "default", false));
 
+        assertEquals(0, client.tokenCountCalls,
+                "provider-reported occupancy above the trigger compacts without counting");
         assertEquals(1, client.summaryCalls);
         assertEquals(0, client.toolCompactionCalls);
         assertEquals(0, loop.lastReportedInputTokens(), "pre-checkpoint counts must be invalidated");
@@ -464,7 +486,7 @@ class AgenticChatLoopContextOverflowRecoveryTest {
     }
 
     @Test
-    void unsupportedCountKeepsTheUsagePlusGrowthFallback() throws Exception {
+    void reportedAnchorCompactsViaUsageGrowthWithoutACount() throws Exception {
         ObjectMapper mapper = JsonUtils.standardMapper();
         ScriptedClient client = millionTokenClient(mapper);
         AgenticChatLoop loop = newLoop(mapper, client, new ToolRegistry(mapper));
@@ -474,7 +496,7 @@ class AgenticChatLoopContextOverflowRecoveryTest {
 
         assertEquals("done", loop.chat("continue", session, "coder", "default", false));
 
-        assertEquals(1, client.tokenCountCalls);
+        assertEquals(0, client.tokenCountCalls);
         assertEquals(1, client.summaryCalls);
         assertTrue(ledgerOf(loop).snapshot().checkpoint() != null);
     }

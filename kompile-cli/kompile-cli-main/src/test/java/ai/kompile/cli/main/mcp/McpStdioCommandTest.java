@@ -18,6 +18,7 @@ package ai.kompile.cli.main.mcp;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
+import ai.kompile.cli.main.chat.config.WorkerToolSurface;
 import ai.kompile.cli.main.chat.roles.BuiltInRoles;
 import ai.kompile.cli.main.chat.tools.DynamicToolManager;
 import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
@@ -56,6 +57,31 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.*;
 
 class McpStdioCommandTest {
+
+    @Test
+    void memberProgressResultCarriesEachFinishedMemberAndWhoIsStillRunning() {
+        String longOutput = "x".repeat(McpStdioCommand.MEMBER_OUTPUT_INLINE_CHARS + 50);
+        var update = new AsyncToolExecutor.MonitorUpdate(null, List.of(
+                new AsyncToolExecutor.MemberCompletion("api", true, "/logs/bg-multi_task-1.api.log", "api findings"),
+                new AsyncToolExecutor.MemberCompletion("ui", false, null, longOutput)),
+                List.of("docs"));
+
+        ToolResult result = McpStdioCommand.memberProgressResult("bg-multi_task-1", "multi_task", update);
+
+        assertFalse(result.isError(), "a member report is progress, not a failure of the batch");
+        String text = result.getOutput();
+        assertTrue(text.contains("member 'api' completed"), text);
+        assertTrue(text.contains("api findings"), text);
+        assertTrue(text.contains("/logs/bg-multi_task-1.api.log"), text);
+        assertTrue(text.contains("member 'ui' FAILED"), text);
+        assertTrue(text.contains("[... 50 more chars in the output file]"), text);
+        assertFalse(text.contains(longOutput), "oversized output stays in the member's file");
+        assertTrue(text.contains("Still running (1): docs."), text);
+        assertTrue(text.contains("poll action=monitor task_id=bg-multi_task-1 again"), text);
+        assertEquals("api,ui", result.getMetadata().get("finishedMembers"));
+        assertEquals("docs", result.getMetadata().get("runningMembers"));
+        assertEquals("member_finished", result.getMetadata().get("status"));
+    }
 
     @Test
     void backgroundDispatchForcesMonitorAndSendsOneTerminalNotification(@TempDir Path project) throws Exception {
@@ -735,6 +761,19 @@ class McpStdioCommandTest {
     }
 
     @Test
+    void detectOwningAgentRecognizesAgyAndAntigravityWithoutFalseMatches() {
+        assertEquals("agy", McpStdioCommand.detectOwningAgent(null,
+                "/home/user/.local/bin/agy acp --dangerously-skip-permissions --add-dir /tmp/agy-native-tools"));
+        assertEquals("agy", McpStdioCommand.detectOwningAgent(null, "agy acp"));
+        assertEquals("agy", McpStdioCommand.detectOwningAgent(null, "C:\\tools\\agy.exe acp"));
+        assertEquals("agy", McpStdioCommand.detectOwningAgent(null, "/opt/antigravity/bin/antigravity acp"));
+        assertEquals("gemini", McpStdioCommand.detectOwningAgent(null, "/home/user/strategy/gemini --headless"));
+        assertEquals("claude", McpStdioCommand.detectOwningAgent(null, "/usr/local/bin/claude -p"));
+        assertEquals("custom-agent", McpStdioCommand.detectOwningAgent("custom-agent", "/usr/local/bin/agy acp"));
+        assertEquals("mcp-stdio", McpStdioCommand.detectOwningAgent(null, ""));
+    }
+
+    @Test
     void architectRoleLeavesModelAndThinkingToTheSelectedAgent() {
         assertNull(BuiltInRoles.ARCHITECT.getAgentDefaultsFor("codex"));
         assertTrue(BuiltInRoles.ARCHITECT.isCanSpawnSubagents());
@@ -819,11 +858,109 @@ class McpStdioCommandTest {
                 current.remove();
                 calls.clear();
             }
+
+            // The parent chat's Delete on a running call's row: the call aborts but is
+            // not client-cancelled, so its aborted result still goes back to the client.
+            var stopped = new McpStdioCommand.InFlightCall();
+            var sibling = new McpStdioCommand.InFlightCall();
+            current.set(stopped);
+            ToolContext stoppedContext = (ToolContext) contextMethod.invoke(command, workDir);
+            contexts.remove();
+            current.set(sibling);
+            ToolContext siblingContext = (ToolContext) contextMethod.invoke(command, workDir);
+            assertFalse(stoppedContext.isAborted());
+            stopped.stopRequested.set(true);
+            assertTrue(stoppedContext.isAborted(), "a stop request must abort the running command");
+            assertFalse(stopped.cancelled.get(), "a stopped call still owes the client its response");
+            assertFalse(siblingContext.isAborted());
         } finally {
             contexts.remove();
             current.remove();
             calls.clear();
         }
+    }
+
+    @Test
+    void parentChatStopReachesOnlyTheCallOwningThatLiveLog(@TempDir Path workDir) {
+        var server = new ai.kompile.cli.main.coordination.CoordinationStateManager(
+                workDir, "mcp-stop", JsonUtils.standardMapper());
+        try {
+            var target = new McpStdioCommand.InFlightCall();
+            var sibling = new McpStdioCommand.InFlightCall();
+            var silent = new McpStdioCommand.InFlightCall();
+            target.liveLog = new McpToolCallLiveLog(server, workDir, "mvn install", "build: install", "claude");
+            sibling.liveLog = new McpToolCallLiveLog(server, workDir, "sleep 5", "bash: wait", "claude");
+
+            List<McpStdioCommand.InFlightCall> calls = List.of(sibling, silent, target);
+            assertTrue(McpStdioCommand.stopToolCall(calls, target.liveLog.processId()));
+            assertTrue(target.stopRequested.get());
+            assertFalse(sibling.stopRequested.get());
+            assertFalse(silent.stopRequested.get());
+            assertFalse(McpStdioCommand.stopToolCall(calls, "toolcall-gone"),
+                    "an id no running call owns is reported as not found");
+            assertFalse(McpStdioCommand.stopToolCall(calls, ""));
+        } finally {
+            server.shutdown();
+        }
+    }
+
+    private static Map<String, McpStdioCommand.ToolDef> workerCatalog(ObjectMapper mapper) {
+        Map<String, McpStdioCommand.ToolDef> tools = new LinkedHashMap<>();
+        for (String name : List.of("read", "grep", "progress", "activate_tools", "webfetch", "websearch", "browser", "build")) {
+            tools.put(name, new McpStdioCommand.ToolDef(name, name + " tool", mapper.createObjectNode(),
+                    McpToolAnnotations.READ_ONLY, args -> ToolResult.success(name, "ok")));
+        }
+        return tools;
+    }
+
+    private static Map<String, JsonNode> listTools(McpStdioCommand command, Map<String, McpStdioCommand.ToolDef> tools,
+                                                   ObjectMapper mapper) {
+        ObjectNode message = mapper.createObjectNode();
+        message.put("jsonrpc", "2.0").put("id", 1).put("method", "tools/list");
+        JsonNode response = command.handleMessage(message, tools, mapper);
+        Map<String, JsonNode> listed = new LinkedHashMap<>();
+        response.path("result").path("tools").forEach(tool -> listed.put(tool.path("name").asText(), tool));
+        return listed;
+    }
+
+    @Test
+    void aDeferringHostListsEveryToolAndMarksOnlyTheWorkersPreloadAlwaysLoad() throws Exception {
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        McpStdioCommand command = new McpStdioCommand();
+        Map<String, McpStdioCommand.ToolDef> tools = workerCatalog(mapper);
+        prepareToolDispatch(command);
+        command.serveWorker(new WorkerToolSurface.Spec(
+                List.of("read", "progress"), WorkerToolSurface.Loader.DEFER), tools);
+
+        Map<String, JsonNode> listed = listTools(command, tools, mapper);
+
+        // Claude Code defers every MCP tool behind ToolSearch; the preload skips it.
+        assertTrue(listed.keySet().containsAll(tools.keySet()), listed.keySet().toString());
+        for (var entry : listed.entrySet()) {
+            boolean alwaysLoad = entry.getValue().path("_meta").path("anthropic/alwaysLoad").asBoolean(false);
+            assertEquals(Set.of("read", "progress").contains(entry.getKey()), alwaysLoad, entry.getKey());
+        }
+    }
+
+    @Test
+    void aHostWithoutDeferralListsOnlyThePreloadUntilTheWorkerActivatesAGroup() throws Exception {
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        McpStdioCommand command = new McpStdioCommand();
+        Map<String, McpStdioCommand.ToolDef> tools = workerCatalog(mapper);
+        prepareToolDispatch(command);
+        command.serveWorker(new WorkerToolSurface.Spec(
+                List.of("read", "progress"), WorkerToolSurface.Loader.ACTIVATE), tools);
+
+        assertEquals(Set.of("read", "progress", "activate_tools"), listTools(command, tools, mapper).keySet());
+        assertFalse(listTools(command, tools, mapper).values().stream()
+                .anyMatch(tool -> tool.has("_meta") && tool.path("_meta").has("anthropic/alwaysLoad")),
+                "always-load is a deferring host's mark only");
+
+        // Growth after activate_tools is DynamicToolManagerTest's; here, a non-worker server is unchanged.
+        McpStdioCommand plain = new McpStdioCommand();
+        prepareToolDispatch(plain);
+        assertEquals(tools.keySet(), listTools(plain, tools, mapper).keySet(),
+                "a server that serves no worker keeps listing its whole catalog");
     }
 
     private static AsyncToolExecutor prepareToolDispatch(McpStdioCommand command)

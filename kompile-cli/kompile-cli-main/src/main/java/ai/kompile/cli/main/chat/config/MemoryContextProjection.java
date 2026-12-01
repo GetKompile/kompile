@@ -1,6 +1,8 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -17,9 +19,11 @@ final class MemoryContextProjection {
     private static final String CLOSE = "</memory_context>";
     private static final String PERSISTENT_HEADER = "[Persistent memory]\n";
     private static final String[] SECTION_HEADERS = {
-            PERSISTENT_HEADER, "[Previous conversations]\n", "[Retrieved documents]\n",
+            PERSISTENT_HEADER, MemoryTool.TASK_MEMORY_HEADER, "[Previous conversations]\n", "[Retrieved documents]\n",
             "[Relevant incidents — warn-only historical evidence]\n",
-            "[Incident context unavailable; no regression conclusion]\n"};
+            "[Incident context unavailable; no regression conclusion]\n",
+            // The memory mandate's per-turn directive is its own section, never persistent memory.
+            MemoryResponseMandate.TURN_DIRECTIVE_HEADER};
 
     private MemoryContextProjection() { }
 
@@ -82,7 +86,8 @@ final class MemoryContextProjection {
             // Generated memory precedes retrieval. A quoted heading inside retrieved
             // evidence must never authorize stripping that evidence as persistent memory.
             if (persistentHeader < 0 && ("[Previous conversations]\n".equals(header)
-                    || "[Retrieved documents]\n".equals(header))) return null;
+                    || "[Retrieved documents]\n".equals(header)
+                    || MemoryTool.TASK_MEMORY_HEADER.equals(header))) return null;
             int body = section + header.length();
             int end = close;
             for (String candidate : SECTION_HEADERS) {

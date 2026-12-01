@@ -1,0 +1,671 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+import { HttpClient, HttpContext, HttpParams } from '@angular/common/http';
+import { Injectable } from '@angular/core';
+import { Observable } from 'rxjs';
+import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
+
+export interface HarnessSourceEntry {
+  name: string;
+  enabled: boolean;
+  type: 'peer' | 'blob-store' | 'github-releases' | 'local-dir' | 'external-harness' | string;
+  ref: string;
+  mode: 'read-write' | 'read-only' | 'write-only' | string;
+  priority: number;
+  autoIncludeInSearch: boolean;
+  prefix?: string;
+  description?: string;
+  components: string[];
+}
+
+export interface SourceCatalogItem {
+  id: string;
+  kind: 'local-runtime' | 'backend-libs' | 'extension' | 'distribution' | string;
+  name: string;
+  version: string;
+  platform: string;
+  backend: string;
+  sizeBytes: number;
+  hasSha256?: boolean;
+  sha256?: string;
+  sha256Ref?: string;
+  downloadRef?: string;
+  transport?: string;
+  description?: string;
+  compatible: boolean;
+}
+
+export interface SourceCatalogResponse {
+  ok: boolean;
+  source: string;
+  sourceType: string;
+  sourceRef: string;
+  writable: boolean;
+  kind: string;
+  localPlatform: string;
+  localBackendProfile: string;
+  localInstalledBackend?: string;
+  count: number;
+  availableKinds: string[];
+  items: SourceCatalogItem[];
+}
+
+export interface SourceInstallResponse {
+  ok: boolean;
+  source: string;
+  sourceType: string;
+  dryRun: boolean;
+  targetInstallRoot?: string;
+  item?: SourceCatalogItem;
+  sha256?: string;
+  sha256Verified?: boolean;
+  binaryVerified?: boolean;
+  compatible?: boolean;
+  installedJars?: number;
+  installedFiles?: number;
+  extensionId?: string;
+  extensionVersion?: string;
+  message?: string;
+}
+
+export interface DiscoveredBackend {
+  suggestedName: string;
+  type: string;
+  ref: string;
+  mode: string;
+  detail: string;
+  alreadyAttached: boolean;
+  components: string[];
+}
+
+export interface SourcesStatusResponse {
+  ok: boolean;
+  configFile?: string;
+  configuredCount: number;
+  discoveredUnattachedCount: number;
+  sources: HarnessSourceEntry[];
+  discovered: DiscoveredBackend[];
+  availableComponents?: string[];
+  availableTypes?: string[];
+}
+
+export interface SourceItemEntry {
+  path: string;
+  size: number;
+  modifiedAt?: string;
+  sha256?: string;
+  scope?: string;
+}
+
+export interface SourceItemsResponse {
+  ok: boolean;
+  source: string;
+  sourceType: string;
+  component: string;
+  count: number;
+  totalCount?: number;
+  offset?: number;
+  limit?: number;
+  hasMore?: boolean;
+  items: SourceItemEntry[];
+}
+
+export interface SourceReadResponse {
+  ok: boolean;
+  source: string;
+  sourceType: string;
+  component: string;
+  path: string;
+  offset: number;
+  returnedLines: number;
+  totalLines: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface SourceSearchHit {
+  source: string;
+  sourceType: string;
+  component: string;
+  path: string;
+  title: string;
+  snippet: string;
+  line: number;
+  score: number;
+  scope?: string;
+}
+
+export interface SourceSearchResponse {
+  ok: boolean;
+  query: string;
+  hitCount: number;
+  sourcesQueried: string[];
+  sourceErrors?: Record<string, string>;
+  hits: SourceSearchHit[];
+}
+
+export interface TransferResponse {
+  ok: boolean;
+  direction: 'pull' | 'push' | string;
+  source: string;
+  dryRun: boolean;
+  itemCount: number;
+  items: Array<{ component: string; sourcePath?: string; localPath?: string; path?: string; action: string }>;
+}
+
+export interface PeerListEntry {
+  name?: string;
+  peer?: string;
+  address?: string;
+  fingerprint?: string;
+  transport?: string;
+  remoteHomeId?: string;
+  remoteHostname?: string;
+  remotePlatform?: string;
+  remoteBackendProfile?: string;
+  remoteInstalledBackend?: string;
+  remoteDetectedBackend?: string;
+  remoteInstalledVariant?: string;
+  remoteAllowArtifacts?: boolean;
+  remoteInstalledArtifacts?: string[];
+  remoteInstalledBackends?: string[];
+  remoteInstalledPlugins?: string[];
+  selfPeer?: boolean;
+  validSyncPeer?: boolean;
+  duplicateOf?: string;
+  invalidReason?: string;
+}
+
+export interface PeerListResponse {
+  ok: boolean;
+  localHomeId?: string;
+  localKompileHome?: string;
+  localHostname?: string;
+  localPlatform?: string;
+  localBackendProfile?: string;
+  localInstalledBackend?: string;
+  localDetectedBackend?: string;
+  localInstalledVariant?: string;
+  localInstalledArtifacts?: string[];
+  localInstalledBackends?: string[];
+  localInstalledPlugins?: string[];
+  localIdentityInitialized?: boolean;
+  localFingerprint?: string;
+  localTokenFile?: string;
+  peers?: PeerListEntry[];
+}
+
+export interface PeerArtifactFileEntry {
+  family: string;
+  relativeDest: string;
+  size: number;
+  executable: boolean;
+  backendCoupled: boolean;
+}
+
+export interface PeerArtifactSideInfo {
+  platform: string;
+  backendProfile: string;
+  installedBackend?: string;
+  detectedBackend?: string;
+  installedVariant?: string;
+  installedVersion?: string;
+  allowArtifacts?: boolean;
+  installedFamilies: string[];
+  installedBackends: string[];
+  installedPlugins: string[];
+  files: PeerArtifactFileEntry[];
+}
+
+export interface PeerArtifactsResponse {
+  ok: boolean;
+  peer: string;
+  local: PeerArtifactSideInfo;
+  remote: PeerArtifactSideInfo;
+  availableFamilies: string[];
+}
+
+export interface PeerArtifactTransferResult {
+  ok: boolean;
+  dryRun: boolean;
+  artifacts?: {
+    direction: 'pull' | 'push' | string;
+    strategy: string;
+    localPlatform?: string;
+    localBackend?: string;
+    remotePlatform?: string;
+    remoteBackend?: string;
+    targetPlatform?: string;
+    targetBackend?: string;
+    remoteAllowArtifacts?: boolean;
+    reason?: string;
+    items?: Array<{ family: string; dest: string; source: string }>;
+    pulled?: string[];
+    deployed?: string[];
+  };
+}
+
+export interface LocalInstanceEntry {
+  name: string;
+  type: string;
+  port: number;
+  pid: number;
+  startedAt?: string;
+  kompileHome?: string;
+  homeId?: string;
+}
+
+export interface BlobStoresResponse {
+  ok: boolean;
+  count: number;
+  stores: Array<{ name: string; enabled: boolean; provider: string; readOnly: boolean; endpoint?: string; bucket?: string; localPath?: string; scopes?: string[] }>;
+}
+
+export interface DiscoveredPeerEntry {
+  suggestedName: string;
+  hostname?: string;
+  host: string;
+  port: number;
+  address: string;
+  fingerprint?: string;
+  homeId?: string;
+  platform?: string;
+  backendProfile?: string;
+  installedBackend?: string;
+  detectedBackend?: string;
+  installedVariant?: string;
+  installedArtifacts?: string[];
+  installedBackends?: string[];
+  installedPlugins?: string[];
+  allowAutoPair?: boolean;
+  allowSearch?: boolean;
+  allowArtifacts?: boolean;
+  alreadyPaired?: boolean;
+  pairedName?: string;
+  components?: string[];
+}
+
+export interface PeerDiscoverResponse {
+  ok: boolean;
+  localHomeId?: string;
+  localHostname?: string;
+  discoveryPort?: number;
+  count: number;
+  discovered: DiscoveredPeerEntry[];
+}
+
+export interface PeerListenerStatus {
+  ok: boolean;
+  listening: boolean;
+  external?: boolean;
+  pid?: number;
+  bind?: string;
+  port?: number;
+  fingerprint?: string;
+  project?: string;
+  components?: string[];
+  searchableComponents?: string[];
+  allowSearch?: boolean;
+  allowArtifacts?: boolean;
+  allowModels?: boolean;
+  allowDelete?: boolean;
+  allowJudge?: boolean;
+  broadcast?: boolean;
+  discoveryPort?: number;
+  startedAt?: string;
+  logFile?: string;
+  logTail?: string;
+  stopped?: boolean;
+  note?: string;
+  localHomeId?: string;
+  localKompileHome?: string;
+  localHostname?: string;
+  localIdentityInitialized?: boolean;
+  localFingerprint?: string;
+  localTokenFile?: string;
+  activeInstances?: LocalInstanceEntry[];
+  activeWebInstanceCount?: number;
+  duplicateInstancesDetected?: boolean;
+  duplicateInstanceWarning?: string;
+  availableListenerComponents?: string[];
+}
+
+export interface StartPeerListenerRequest {
+  bind?: string;
+  port?: number;
+  components?: string[];
+  searchComponents?: string[];
+  allowSearch?: boolean;
+  allowArtifacts?: boolean;
+  allowModels?: boolean;
+  allowDelete?: boolean;
+  allowJudge?: boolean;
+  autoInit?: boolean;
+  broadcast?: boolean;
+}
+
+export interface LocalModelServerInfo {
+  modelId: string;
+  pid: number;
+  host: string;
+  port: number;
+  baseUrl: string;
+  mode: string;
+  startedAt?: string;
+  logFile?: string;
+}
+
+export interface LocalModelsStatusResponse {
+  ok: boolean;
+  hostPlatform: string;
+  detectedBackend: string;
+  effectiveBackend: string;
+  localRuntimeInstalled: boolean;
+  localRuntimeLoaded?: boolean;
+  modelServingInstalled: boolean;
+  servingLauncherPath?: string;
+  stagingUrl: string;
+  stagingHealthy: boolean;
+  installedCount: number;
+  pipelinesCacheDir?: string;
+  runningServers: LocalModelServerInfo[];
+}
+
+export interface LocalModelEntry {
+  id: string;
+  source: string;
+  path?: string;
+  sizeBytes: number;
+  removable?: boolean;
+  staged?: boolean;
+  stagingUrl?: string;
+  serving: boolean;
+  servingUrl?: string;
+  servingPid?: number;
+  servingMode?: string;
+}
+
+export interface LocalModelsListResponse {
+  ok: boolean;
+  count: number;
+  models: LocalModelEntry[];
+}
+
+export interface HuggingFaceModelEntry {
+  id: string;
+  downloads: number;
+  likes: number;
+  pipelineTag?: string;
+  gated?: boolean;
+  privateRepo?: boolean;
+  ggufReady?: boolean;
+  lastModified?: string;
+  cachedLocally?: boolean;
+  tags?: string[];
+}
+
+export interface HuggingFaceSearchResponse {
+  ok: boolean;
+  query: string;
+  ggufOnly: boolean;
+  count: number;
+  models: HuggingFaceModelEntry[];
+}
+
+export interface PeerModelEntry {
+  id: string;
+  peer: string;
+  remoteModelId: string;
+  qualifiedId: string;
+  source?: string;
+  serving?: boolean;
+  sizeBytes?: number;
+}
+
+export interface PeerModelsResponse {
+  ok: boolean;
+  count: number;
+  peers?: Array<{ ok: boolean; peer: string; address?: string; platform?: string; backendProfile?: string; count: number; error?: string }>;
+  models: PeerModelEntry[];
+}
+
+@Injectable({ providedIn: 'root' })
+export class HarnessSourcesService {
+  private readonly base = '/api/agents/chat/sources';
+
+  constructor(private readonly http: HttpClient) {}
+
+  private opts(silent: boolean): { context?: HttpContext } {
+    return silent ? { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) } : {};
+  }
+
+  status(silent = false): Observable<SourcesStatusResponse> {
+    return this.http.get<SourcesStatusResponse>(this.base, this.opts(silent));
+  }
+
+  autoAttach(apply: boolean): Observable<any> {
+    return this.http.post(`${this.base}/auto-attach`, { apply });
+  }
+
+  addSource(body: {
+    name: string;
+    type: string;
+    ref: string;
+    mode: string;
+    components: string[];
+    priority?: number;
+    prefix?: string;
+    autoIncludeInSearch?: boolean;
+    description?: string;
+  }): Observable<any> {
+    return this.http.post(this.base, body);
+  }
+
+  configureSource(name: string, body: {
+    enabled?: boolean;
+    mode?: string;
+    components?: string[];
+    priority?: number;
+    prefix?: string;
+    autoIncludeInSearch?: boolean;
+  }): Observable<any> {
+    return this.http.put(`${this.base}/${encodeURIComponent(name)}`, body);
+  }
+
+  removeSource(name: string): Observable<any> {
+    return this.http.delete(`${this.base}/${encodeURIComponent(name)}`);
+  }
+
+  testSources(name?: string): Observable<any> {
+    return this.http.post(`${this.base}/test`, name ? { name } : {});
+  }
+
+  search(query: string, components: string[], source: string, includeLocal: boolean, limit = 30): Observable<SourceSearchResponse> {
+    let params = new HttpParams()
+      .set('query', query)
+      .set('includeLocal', String(includeLocal))
+      .set('limit', String(limit));
+    if (components.length > 0) params = params.set('components', components.join(','));
+    if (source && source !== 'all') params = params.set('source', source);
+    return this.http.get<SourceSearchResponse>(`${this.base}/search`, { params });
+  }
+
+  listItems(source: string, component: string, prefix = '', query = '', offset = 0, limit = 100): Observable<SourceItemsResponse> {
+    let params = new HttpParams()
+      .set('component', component)
+      .set('offset', String(Math.max(0, offset)))
+      .set('limit', String(limit > 0 ? limit : 100));
+    if (prefix.trim()) params = params.set('prefix', prefix.trim());
+    if (query.trim()) params = params.set('query', query.trim());
+    return this.http.get<SourceItemsResponse>(`${this.base}/${encodeURIComponent(source)}/items`, { params });
+  }
+
+  readItem(source: string, component: string, path: string, offset = 1, limit = 200): Observable<SourceReadResponse> {
+    const params = new HttpParams()
+      .set('component', component)
+      .set('path', path)
+      .set('offset', String(offset))
+      .set('limit', String(limit));
+    return this.http.get<SourceReadResponse>(`${this.base}/${encodeURIComponent(source)}/read`, { params });
+  }
+
+  writeItem(source: string, component: string, path: string, content: string): Observable<any> {
+    return this.http.post(`${this.base}/${encodeURIComponent(source)}/write`, { component, path, content });
+  }
+
+  deleteItem(source: string, component: string, path: string): Observable<any> {
+    return this.http.post(`${this.base}/${encodeURIComponent(source)}/delete`, { component, path });
+  }
+
+  pull(source: string, components: string[], paths: string[], apply: boolean): Observable<TransferResponse> {
+    return this.http.post<TransferResponse>(`${this.base}/${encodeURIComponent(source)}/pull`, { components, paths, apply });
+  }
+
+  push(source: string, components: string[], paths: string[], apply: boolean): Observable<TransferResponse> {
+    return this.http.post<TransferResponse>(`${this.base}/${encodeURIComponent(source)}/push`, { components, paths, apply });
+  }
+
+  getSourceCatalog(source: string, kind = 'all', silent = false): Observable<SourceCatalogResponse> {
+    let params = new HttpParams();
+    if (kind && kind !== 'all') {
+      params = params.set('kind', kind);
+    }
+    return this.http.get<SourceCatalogResponse>(`${this.base}/${encodeURIComponent(source)}/catalog`, { ...this.opts(silent), params });
+  }
+
+  installFromSource(
+    source: string,
+    body: { artifactId?: string; kind?: string; backend?: string; replace?: boolean; apply: boolean }
+  ): Observable<SourceInstallResponse> {
+    return this.http.post<SourceInstallResponse>(`${this.base}/${encodeURIComponent(source)}/install`, body);
+  }
+
+  listPeers(silent = false): Observable<PeerListResponse> {
+    return this.http.get<PeerListResponse>(`${this.base}/peers`, this.opts(silent));
+  }
+
+  discoverPeers(timeoutMs = 1200, silent = false): Observable<PeerDiscoverResponse> {
+    const params = new HttpParams().set('timeoutMs', String(timeoutMs));
+    return this.http.get<PeerDiscoverResponse>(`${this.base}/peers/discover`, { ...this.opts(silent), params });
+  }
+
+  initPeerIdentity(): Observable<any> {
+    return this.http.post(`${this.base}/peers/init`, {});
+  }
+
+  addPeer(body: { name: string; address?: string; fingerprint?: string; tokenFile?: string; autoAttachSource: boolean }): Observable<any> {
+    return this.http.post(`${this.base}/peers`, body);
+  }
+
+  peerStatus(name: string, silent = false): Observable<any> {
+    return this.http.get(`${this.base}/peers/${encodeURIComponent(name)}/status`, this.opts(silent));
+  }
+
+  peerArtifacts(name: string, silent = false): Observable<PeerArtifactsResponse> {
+    return this.http.get<PeerArtifactsResponse>(`${this.base}/peers/${encodeURIComponent(name)}/artifacts`, this.opts(silent));
+  }
+
+  transferPeerArtifacts(
+    name: string,
+    body: { direction: 'pull' | 'push'; artifacts: string[]; backend?: string; apply: boolean }
+  ): Observable<PeerArtifactTransferResult> {
+    return this.http.post<PeerArtifactTransferResult>(`${this.base}/peers/${encodeURIComponent(name)}/artifacts/transfer`, body);
+  }
+
+  removePeer(name: string): Observable<any> {
+    return this.http.delete(`${this.base}/peers/${encodeURIComponent(name)}`);
+  }
+
+  getPeerListenerStatus(silent = false): Observable<PeerListenerStatus> {
+    return this.http.get<PeerListenerStatus>(`${this.base}/peers/listener`, this.opts(silent));
+  }
+
+  startPeerListener(body: StartPeerListenerRequest): Observable<PeerListenerStatus> {
+    return this.http.post<PeerListenerStatus>(`${this.base}/peers/listener/start`, body);
+  }
+
+  stopPeerListener(): Observable<PeerListenerStatus> {
+    return this.http.post<PeerListenerStatus>(`${this.base}/peers/listener/stop`, {});
+  }
+
+  getLocalModelsStatus(silent = false): Observable<LocalModelsStatusResponse> {
+    return this.http.get<LocalModelsStatusResponse>(`${this.base}/local-models/status`, this.opts(silent));
+  }
+
+  getLocalModelsList(silent = false): Observable<LocalModelsListResponse> {
+    return this.http.get<LocalModelsListResponse>(`${this.base}/local-models/list`, this.opts(silent));
+  }
+
+  searchHuggingFaceModels(query: string, ggufOnly = true, limit = 20): Observable<HuggingFaceSearchResponse> {
+    let params = new HttpParams()
+      .set('ggufOnly', String(ggufOnly))
+      .set('limit', String(limit));
+    if (query.trim()) params = params.set('q', query.trim());
+    return this.http.get<HuggingFaceSearchResponse>(`${this.base}/local-models/search`, { params });
+  }
+
+  downloadLocalModel(repository: string, revision?: string): Observable<any> {
+    return this.http.post(`${this.base}/local-models/download`, {
+      repository,
+      revision: revision?.trim() || undefined
+    });
+  }
+
+  startLocalModel(modelId: string, port?: number, viaStaging = false): Observable<any> {
+    return this.http.post(`${this.base}/local-models/start`, {
+      modelId,
+      port: port || undefined,
+      viaStaging
+    });
+  }
+
+  stopLocalModel(modelId: string): Observable<any> {
+    return this.http.post(`${this.base}/local-models/stop`, { modelId });
+  }
+
+  removeLocalModel(modelId: string): Observable<any> {
+    return this.http.post(`${this.base}/local-models/remove`, { modelId });
+  }
+
+  getPeerModels(peer?: string, silent = false): Observable<PeerModelsResponse> {
+    let params = new HttpParams();
+    if (peer?.trim()) params = params.set('peer', peer.trim());
+    return this.http.get<PeerModelsResponse>(`${this.base}/peers/models`, { ...this.opts(silent), params });
+  }
+
+  listBlobStores(silent = false): Observable<BlobStoresResponse> {
+    return this.http.get<BlobStoresResponse>(`${this.base}/blob-stores`, this.opts(silent));
+  }
+
+  addBlobStore(body: {
+    name: string;
+    provider: string;
+    localPath?: string;
+    endpoint?: string;
+    bucket?: string;
+    region?: string;
+    prefix?: string;
+    fingerprint?: string;
+    secretFile?: string;
+    useEnvCredentials?: boolean;
+    readOnly?: boolean;
+    autoAttachSource?: boolean;
+  }): Observable<any> {
+    return this.http.post(`${this.base}/blob-stores`, body);
+  }
+
+  testBlobStore(name: string): Observable<any> {
+    return this.http.post(`${this.base}/blob-stores/${encodeURIComponent(name)}/test`, {});
+  }
+
+  removeBlobStore(name: string): Observable<any> {
+    return this.http.delete(`${this.base}/blob-stores/${encodeURIComponent(name)}`);
+  }
+}

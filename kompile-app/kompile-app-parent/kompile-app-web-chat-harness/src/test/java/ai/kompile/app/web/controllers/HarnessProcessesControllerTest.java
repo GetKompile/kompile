@@ -1,0 +1,118 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+package ai.kompile.app.web.controllers;
+
+import ai.kompile.app.services.agent.HarnessProcessesWebService;
+import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class HarnessProcessesControllerTest {
+
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+
+    @Test
+    void delegatesProcessAndSubagentOperationsWithValidation() throws Exception {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessProcessesWebService service = new HarnessProcessesWebService((args, timeout) -> {
+            captured.add(List.copyOf(args));
+            if (args.size() >= 2 && "list".equals(args.get(1))) {
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"summary\":{\"runningProcesses\":2,\"activeSubagents\":1},\"processes\":[{\"id\":\"proc-001\",\"state\":\"RUNNING\"}],\"agents\":[],\"instances\":[]}", "");
+            }
+            if (args.size() >= 2 && "output".equals(args.get(1))) {
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"processId\":\"proc-001\",\"output\":\"hello log\",\"tailLines\":200}", "");
+            }
+            if (args.size() >= 2 && "kill".equals(args.get(1))) {
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"processId\":\"proc-001\",\"killed\":true,\"state\":\"KILLED\"}", "");
+            }
+            if (args.size() >= 2 && "subagents".equals(args.get(1))) {
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"types\":[{\"name\":\"general\"}],\"activeProcesses\":[],\"activeAgents\":[],\"saved\":[],\"breakdowns\":[],\"config\":{\"maxConcurrent\":4}}", "");
+            }
+            return new HarnessProcessesWebService.CommandOutcome(0, "{\"ok\":true}", "");
+        });
+
+        HarnessProcessesController controller = new HarnessProcessesController(service);
+
+        ObjectNode listed = controller.list(null, "running", "subagent");
+        assertTrue(listed.path("ok").asBoolean());
+        assertEquals(2, listed.path("summary").path("runningProcesses").asInt());
+        assertTrue(captured.get(0).contains("running"));
+        assertTrue(captured.get(0).contains("subagent"));
+
+        ObjectNode out = controller.output("proc-001", "sess-1", null, 200);
+        assertEquals("hello log", out.path("output").asText());
+        assertTrue(captured.get(1).contains("--session-id"));
+
+        ObjectNode killed = controller.kill("proc-001", new HarnessProcessesController.KillProcessRequest("sess-1", null, true));
+        assertTrue(killed.path("killed").asBoolean());
+        assertTrue(captured.get(2).contains("--force"));
+
+        ObjectNode subs = controller.listSubagents(null);
+        assertEquals(4, subs.path("config").path("maxConcurrent").asInt());
+
+        // Save config writes temp file and passes --file.
+        ObjectNode cfgDraft = MAPPER.createObjectNode().put("enabled", true).put("maxConcurrent", 5);
+        ObjectNode cfgSaved = controller.saveProcessConfig(cfgDraft);
+        assertTrue(cfgSaved.path("ok").asBoolean());
+        assertTrue(captured.get(captured.size() - 1).contains("--file"));
+
+        // Invalid state / traversal IDs are rejected with 400.
+        assertThrows(ResponseStatusException.class, () -> controller.list(null, "bogus", "all"));
+        assertThrows(ResponseStatusException.class, () -> controller.output("../etc/passwd", null, null, 50));
+        assertThrows(ResponseStatusException.class, () -> controller.showSubagent("not-a-subagent", null));
+    }
+
+    @Test
+    void listsAndReadsProcessLogsWithValidation() {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessProcessesWebService service = new HarnessProcessesWebService((args, timeout) -> {
+            captured.add(List.copyOf(args));
+            if (args.size() >= 2 && "logs".equals(args.get(1))) {
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"scope\":\"project-process\",\"totalCount\":1,\"count\":1,\"hasMore\":false,\"logs\":[{\"logId\":\"project:sess-1/proc-001.log\",\"fileName\":\"proc-001.log\",\"sizeBytes\":128}]}", "");
+            }
+            if (args.size() >= 2 && "log".equals(args.get(1))) {
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"logId\":\"project:sess-1/proc-001.log\",\"mode\":\"grep\",\"totalLines\":50,\"totalMatches\":2,\"output\":\"12:ERROR boom\"}", "");
+            }
+            return new HarnessProcessesWebService.CommandOutcome(0, "{\"ok\":true}", "");
+        });
+        HarnessProcessesController controller = new HarnessProcessesController(service);
+
+        ObjectNode listed = controller.listLogs(null, "project-process", "proc-001", 0, 25);
+        assertTrue(listed.path("ok").asBoolean());
+        assertEquals(1, listed.path("totalCount").asInt());
+        assertEquals("logs", captured.get(0).get(1));
+        assertTrue(captured.get(0).contains("project-process"));
+
+        ObjectNode read = controller.readLog("project:sess-1/proc-001.log", "grep", 1L, 200, 150,
+                null, "ERROR", true, 2, 100, null);
+        assertTrue(read.path("ok").asBoolean());
+        assertEquals(2, read.path("totalMatches").asInt());
+        assertEquals("log", captured.get(1).get(1));
+        assertEquals("project:sess-1/proc-001.log", captured.get(1).get(2));
+        assertTrue(captured.get(1).contains("--pattern"));
+        assertTrue(captured.get(1).contains("ERROR"));
+
+        // Validation guards reject traversal logId, unknown mode/scope, and missing pattern for grep.
+        assertThrows(ResponseStatusException.class, () -> controller.listLogs(null, "bogus", null, 0, 50));
+        assertThrows(ResponseStatusException.class, () -> controller.readLog("../secret.log", "tail", null, null, 100, null, null, null, null, null, null));
+        assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "delete", null, null, 100, null, null, null, null, null, null));
+        assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "grep", null, null, 100, null, "", null, null, null, null));
+    }
+}

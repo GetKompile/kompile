@@ -16,6 +16,7 @@
 package ai.kompile.cli.main;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.util.OSResolver;
 import ai.kompile.utils.NativeImageInfo;
@@ -59,7 +60,7 @@ public final class UpdateCommand implements Callable<Integer> {
             "[0-9]+(?:\\.[0-9]+)*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?");
     private static final Pattern QUALIFIER_TOKEN = Pattern.compile("[0-9]+|[A-Za-z]+");
     private static final Set<String> SUPPORTED_VARIANTS = Set.of(
-            "full", "local", "cli-only", "hosted", "cpu-intel", "cpu-arm", "cuda", "amd-zluda");
+            "full", "local", "cli-only", "cli-harness", "hosted", "cpu-intel", "cpu-arm", "cuda", "amd-zluda");
     private static final Set<String> UPDATE_CONTROL_ENV = Set.of(
             "KOMPILE_BASE_URL", "KOMPILE_VERSION", "KOMPILE_VARIANT",
             "KOMPILE_BACKEND_PROFILE", "KOMPILE_DEV", "KOMPILE_MODIFY_PATH",
@@ -234,7 +235,8 @@ public final class UpdateCommand implements Callable<Integer> {
             out.println("Kompile is already at " + installed.version() + ". Use --force to reinstall it.");
             return 0;
         }
-        if (installed.platform().startsWith("windows-")) {
+        if (installed.platform().startsWith("windows-")
+                || ("any".equals(installed.platform()) && "windows".equalsIgnoreCase(OSResolver.os()))) {
             err.println("Windows can check for updates, but in-process replacement is not yet supported safely.");
             err.println("Close Kompile and run the installer for " + artifact.version()
                     + " with variant " + installed.variant() + " at " + installed.root() + ".");
@@ -356,11 +358,14 @@ public final class UpdateCommand implements Callable<Integer> {
         if (!SUPPORTED_VARIANTS.contains(variant)) {
             throw new IllegalArgumentException("unsupported installed variant: " + variant);
         }
-        if (!installedPlatform.equals(currentPlatform)) {
+        boolean platformNeutral = "any".equals(installedPlatform) || "noarch".equals(installedPlatform);
+        if (!platformNeutral && !installedPlatform.equals(currentPlatform)) {
             throw new IllegalArgumentException("installed platform " + installedPlatform
                     + " does not match this machine (" + currentPlatform + ")");
         }
-        if (!classifier.startsWith(variant + "-") || !classifier.contains(installedPlatform)) {
+        boolean classifierMatches = classifier.equals(variant)
+                || (classifier.startsWith(variant + "-") && classifier.contains(installedPlatform));
+        if (!classifierMatches) {
             throw new IllegalArgumentException("distribution classifier does not match its variant/platform: "
                     + classifier);
         }
@@ -434,13 +439,13 @@ public final class UpdateCommand implements Callable<Integer> {
         return Map.copyOf(result);
     }
 
-    private static Path materializeBundledInstaller() throws IOException {
+    public static Path materializeBundledInstaller() throws IOException {
         ClassLoader loader = UpdateCommand.class.getClassLoader();
         try (InputStream input = loader.getResourceAsStream(INSTALLER_RESOURCE)) {
             if (input == null) {
                 throw new IOException("bundled installer resource is missing: " + INSTALLER_RESOURCE);
             }
-            Path installer = Files.createTempFile("kompile-update-installer-", ".sh");
+            Path installer = SessionTmpPaths.createTempFile("kompile-update-installer-", ".sh");
             Files.copy(input, installer, StandardCopyOption.REPLACE_EXISTING);
             return installer;
         }

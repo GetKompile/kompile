@@ -120,7 +120,9 @@ while [ $# -gt 0 ]; do
             echo "  --version, -v VERSION   Version to install (default: latest)"
             echo "  --variant VARIANT       Distribution variant (default: auto)"
             echo "                          Auto tries 'full' first, falls back to 'cli-only'."
-            echo "                          Options: full, local, cli-only, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+            echo "                          Options: full, local, cli-only, cli-harness, local-runtime, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+            echo "                          'cli-harness' is the slim backend-agnostic CLI + chat webapp (no ND4J/GPU payload)."
+            echo "                          'local-runtime' overlays local ML/embeddings/graph support onto a slim cli-harness install."
             echo "                          'local' contains the CLI and native folder-local MCP/model workers."
             echo "                          The 'full' variant includes server jars and a bundled Java runtime."
             echo "                          'kompile project init' works fully with full or local distributions."
@@ -306,6 +308,8 @@ if [ "${DEV_MODE}" = "1" ]; then
     # CLI web handoff payload (ChatInstanceBootstrap). Absent target/ prints a
     # graceful SKIP, same as every other row.
     dev_copy "kompile-app/kompile-app-parent/kompile-app-chat/target"                                       kompile-app-chat                  exec   kompile-chat.jar
+    dev_copy "kompile-app/kompile-app-parent/kompile-app-chat-harness/target"                               kompile-app-chat-harness          exec   kompile-chat-harness.jar
+    dev_copy "kompile-cli/kompile-local-runtime/target"                                                     kompile-local-runtime             shaded kompile-local-runtime.jar
     dev_copy "kompile-app/kompile-app-parent/kompile-app-subprocess/kompile-app-subprocess-serving/target"  kompile-app-subprocess-serving    exec   kompile-model-serving.jar
     dev_copy "kompile-app/kompile-data/kompile-pipelines/kompile-pipeline-serving/target"                   kompile-pipeline-serving          exec   kompile-pipeline-serving.jar
 
@@ -389,9 +393,15 @@ validate_token "version" "${VERSION}"
 
 # ── Download URL ─────────────────────────────────────────────────────────────
 
-# Check whether a URL is reachable (HEAD request).
+# Check whether a URL is reachable (HEAD request, or direct stat for file://).
 url_exists() {
     local url="$1"
+    case "${url}" in
+        file://*)
+            [ -f "${url#file://}" ]
+            return $?
+            ;;
+    esac
     if command -v curl &>/dev/null; then
         curl -fsSL --head -o /dev/null "${url}" 2>/dev/null
     elif command -v wget &>/dev/null; then
@@ -404,7 +414,8 @@ url_exists() {
 resolve_download_url() {
     local variant="$1"
     local extension="$2"
-    local name="kompile-dist-${VERSION}-${variant}-${RELEASE_PLATFORM}.${extension}"
+    local lane="${3:-${RELEASE_PLATFORM}}"
+    local name="kompile-dist-${VERSION}-${variant}-${lane}.${extension}"
     if [ -n "${BASE_URL}" ]; then
         echo "${BASE_URL%/}/${name}"
     else
@@ -413,7 +424,11 @@ resolve_download_url() {
 }
 
 select_download_url() {
-    local variant="$1" extension candidate
+    local variant="$1" extension lane candidate
+    local lanes=("${RELEASE_PLATFORM}")
+    if [ "${variant}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
+        lanes=("any" "${RELEASE_PLATFORM}")
+    fi
     if [ "${UPDATE_MODE}" = true ]; then
         local extensions=(zip)
     elif [[ "${PLATFORM}" == windows* ]]; then
@@ -421,12 +436,14 @@ select_download_url() {
     else
         local extensions=(tar.gz zip)
     fi
-    for extension in "${extensions[@]}"; do
-        candidate=$(resolve_download_url "${variant}" "${extension}")
-        if url_exists "${candidate}"; then
-            printf '%s|%s\n' "${extension}" "${candidate}"
-            return 0
-        fi
+    for lane in "${lanes[@]}"; do
+        for extension in "${extensions[@]}"; do
+            candidate=$(resolve_download_url "${variant}" "${extension}" "${lane}")
+            if url_exists "${candidate}"; then
+                printf '%s|%s|%s\n' "${extension}" "${lane}" "${candidate}"
+                return 0
+            fi
+        done
     done
     return 1
 }
@@ -442,7 +459,11 @@ if [ -z "${VARIANT}" ]; then
     fi
 fi
 if [ -z "${DISTRIBUTION_CLASSIFIER}" ]; then
-    DISTRIBUTION_CLASSIFIER="${VARIANT}-${RELEASE_PLATFORM}"
+    if [ "${VARIANT}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
+        DISTRIBUTION_CLASSIFIER="${VARIANT}-any"
+    else
+        DISTRIBUTION_CLASSIFIER="${VARIANT}-${RELEASE_PLATFORM}"
+    fi
 fi
 
 if [ -n "${ARCHIVE_URL}" ]; then
@@ -460,8 +481,11 @@ else
         exit 1
     fi
     ARCHIVE_EXT="${DOWNLOAD_SELECTION%%|*}"
-    DOWNLOAD_URL="${DOWNLOAD_SELECTION#*|}"
-    ARCHIVE_NAME="kompile-dist-${VERSION}-${VARIANT}-${RELEASE_PLATFORM}.${ARCHIVE_EXT}"
+    _DL_REST="${DOWNLOAD_SELECTION#*|}"
+    SELECTED_LANE="${_DL_REST%%|*}"
+    DOWNLOAD_URL="${_DL_REST#*|}"
+    ARCHIVE_NAME="kompile-dist-${VERSION}-${VARIANT}-${SELECTED_LANE}.${ARCHIVE_EXT}"
+    DISTRIBUTION_CLASSIFIER="${VARIANT}-${SELECTED_LANE}"
 fi
 if [ "${UPDATE_MODE}" = true ] && [ "${ARCHIVE_EXT}" != "zip" ]; then
     echo "Managed updates require a ZIP archive so link-free extraction can be validated safely" >&2
@@ -634,8 +658,12 @@ validate_staged_distribution() {
         || { error "Archive version mismatch: expected ${VERSION}, got ${actual_version}"; return 1; }
     [ "${actual_variant}" = "${VARIANT}" ] \
         || { error "Archive variant mismatch: expected ${VARIANT}, got ${actual_variant}"; return 1; }
-    [ "${actual_platform}" = "${PLATFORM}" ] \
-        || { error "Archive platform mismatch: expected ${PLATFORM}, got ${actual_platform}"; return 1; }
+    if [ "${actual_platform}" != "${PLATFORM}" ]; then
+        if ! { [ "${VARIANT}" = "cli-harness" ] && { [ "${actual_platform}" = "any" ] || [ "${actual_platform}" = "noarch" ]; }; }; then
+            error "Archive platform mismatch: expected ${PLATFORM}, got ${actual_platform}"
+            return 1
+        fi
+    fi
     [ "${actual_backend:-none}" = "${BACKEND_PROFILE:-none}" ] \
         || { error "Archive backend mismatch: expected ${BACKEND_PROFILE:-none}, got ${actual_backend:-none}"; return 1; }
     [ "${actual_classifier}" = "${expected_classifier}" ] \
@@ -942,7 +970,7 @@ if [ "${UPDATE_MODE}" = true ]; then
     set_update_permissions
     UPDATE_COMMITTED=true
     step "Update complete!"
-    info "Updated ${VARIANT}-${RELEASE_PLATFORM} to ${VERSION} in ${INSTALL_DIR}"
+    info "Updated ${DISTRIBUTION_CLASSIFIER} to ${VERSION} in ${INSTALL_DIR}"
     exit 0
 else
     # Clean files owned by the previous distribution before every extraction.
@@ -957,7 +985,19 @@ else
         cp -p "${INSTALL_DIR}/data/mcp-config.json" "${PRESERVED_MCP_CONFIG}"
     fi
 
-    if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
+    PRESERVED_DIST_INFO=""
+    PRESERVED_MANIFEST=""
+    if [ "${VARIANT}" = "local-runtime" ]; then
+        step "Overlaying local-runtime companion into ${INSTALL_DIR} (preserving base CLI install)"
+        if [ -f "${INSTALL_DIR}/.dist-info.json" ]; then
+            PRESERVED_DIST_INFO="${TEMP_DIR}/base-dist-info.json"
+            cp -p "${INSTALL_DIR}/.dist-info.json" "${PRESERVED_DIST_INFO}"
+        fi
+        if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
+            PRESERVED_MANIFEST="${TEMP_DIR}/base-manifest.sha256"
+            cp -p "${INSTALL_DIR}/manifest.sha256" "${PRESERVED_MANIFEST}"
+        fi
+    elif [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
         step "Cleaning previous distribution payload"
         while IFS= read -r manifest_line; do
             managed_path="${manifest_line#*  }"
@@ -983,6 +1023,34 @@ else
     if [ -n "${PRESERVED_MCP_CONFIG}" ]; then
         mkdir -p "${INSTALL_DIR}/data"
         cp -p "${PRESERVED_MCP_CONFIG}" "${INSTALL_DIR}/data/mcp-config.json"
+    fi
+    if [ -n "${PRESERVED_DIST_INFO}" ]; then
+        if [ -f "${INSTALL_DIR}/.dist-info.json" ]; then
+            cp -p "${INSTALL_DIR}/.dist-info.json" "${INSTALL_DIR}/.local-runtime-dist-info.json"
+        fi
+        cp -p "${PRESERVED_DIST_INFO}" "${INSTALL_DIR}/.dist-info.json"
+        if command -v python3 >/dev/null 2>&1 && [ -f "${INSTALL_DIR}/.local-runtime-dist-info.json" ]; then
+            python3 - "${INSTALL_DIR}/.dist-info.json" "${INSTALL_DIR}/.local-runtime-dist-info.json" <<'PY' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+base_p, ov_p = Path(sys.argv[1]), Path(sys.argv[2])
+base = json.loads(base_p.read_text(encoding="utf-8"))
+ov = json.loads(ov_p.read_text(encoding="utf-8"))
+comps = base.setdefault("components", {})
+for key, val in ov.get("components", {}).items():
+    if isinstance(val, dict) and val.get("present"):
+        comps[key] = val
+if ov.get("backendProfile") and ov.get("backendProfile") != "none":
+    base["localRuntimeBackendProfile"] = ov["backendProfile"]
+base_p.write_text(json.dumps(base, indent=2) + "\n", encoding="utf-8")
+PY
+        fi
+    fi
+    if [ -n "${PRESERVED_MANIFEST}" ] && [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
+        MERGED_MANIFEST="${TEMP_DIR}/merged-manifest.sha256"
+        awk 'NF >= 2 { p = substr($0, index($0, "  ") + 2); seen[p] = $0 } END { for (p in seen) print seen[p] }' \
+            "${PRESERVED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256" | LC_ALL=C sort > "${MERGED_MANIFEST}"
+        mv -- "${MERGED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256"
     fi
     if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
         FILTERED_MANIFEST="${TEMP_DIR}/installed-manifest.sha256"
@@ -1121,6 +1189,16 @@ if [ "${VARIANT}" = "cli-only" ]; then
         echo "Note: installed the plain cli-only variant. Folder-local model execution requires"
         echo "a backend-qualified cli-only archive, or the local/full distribution."
     fi
+    echo ""
+elif [ "${VARIANT}" = "cli-harness" ]; then
+    echo "Note: installed the slim backend-agnostic cli-harness variant (CLI + chat webapp,"
+    echo "no local ML/GPU runtime). To add local models, dense embeddings, and graph reasoning"
+    echo "on demand, run: install.sh --variant local-runtime --backend-profile cpu|cuda-12.9"
+    echo "or: kompile sync <peer> --artifacts local-runtime"
+    echo ""
+elif [ "${VARIANT}" = "local-runtime" ]; then
+    echo "Note: installed the local-runtime companion (lib/kompile-local-runtime.jar)."
+    echo "bin/kompile detects it automatically on the next invocation."
     echo ""
 elif [ "${VARIANT}" = "local" ]; then
     echo "Note: installed the native local-execution variant. It includes project-local"

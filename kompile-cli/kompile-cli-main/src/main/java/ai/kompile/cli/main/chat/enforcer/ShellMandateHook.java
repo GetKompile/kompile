@@ -3,6 +3,7 @@ package ai.kompile.cli.main.chat.enforcer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 
@@ -21,7 +22,12 @@ public final class ShellMandateHook {
 
     /** Claude Code's blocking hook exit code; stderr is returned to the agent. */
     public static int run(InputStream input, PrintStream error) {
-        return run(input, error, System.getenv(CHAT_SESSION_ENV));
+        return run(input, error, System.getenv(CHAT_SESSION_ENV),
+                SessionEnvironment.get(SubagentDelegationGuard.DEPTH_ENV));
+    }
+
+    static int run(InputStream input, PrintStream error, String chatSessionId) {
+        return run(input, error, chatSessionId, null);
     }
 
     /**
@@ -29,7 +35,7 @@ public final class ShellMandateHook {
      * mandate, a native tool call is refused while that chat owes a reply to agent mail it took,
      * since native tools never pass the Kompile tool host where the mailbox mandate runs.
      */
-    static int run(InputStream input, PrintStream error, String chatSessionId) {
+    static int run(InputStream input, PrintStream error, String chatSessionId, String subagentDepth) {
         try {
             JsonNode event = new ObjectMapper().readTree(input);
             if (event == null || !event.isObject() || !event.path("tool_name").isTextual()
@@ -65,6 +71,13 @@ public final class ShellMandateHook {
                     error.println("[kompile] " + owed.getCorrectionPrompt());
                     return 2;
                 }
+            }
+            // Memory mandate: a turn's first action is a memory call.
+            String memoryRefusal = MemoryResponseHook.preToolRefusal(
+                    event, toolName, args.toString(), subagentDepth);
+            if (memoryRefusal != null) {
+                error.println(memoryRefusal);
+                return 2;
             }
             return 0;
         } catch (Exception e) {

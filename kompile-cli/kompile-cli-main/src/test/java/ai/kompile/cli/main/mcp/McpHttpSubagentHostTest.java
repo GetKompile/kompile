@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.mcp;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.common.agent.acp.McpToolsReady;
 import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -34,6 +35,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -236,6 +238,26 @@ class McpHttpSubagentHostTest {
         } finally {
             ticket.close();
             topLevel.close();
+        }
+    }
+
+    @Test
+    void theRealServerTellsItsLauncherItsToolsAreReadyOnlyOnceItHasListedThem() throws Exception {
+        McpStdioCommand parent = new McpStdioCommand();
+        McpHttpSubagentHost.install(parent::openSubagentEngine);
+        Path marker = workDir.resolve("agy-tools.ready");
+        McpHttpSubagentHost.Ticket ticket = McpHttpSubagentHost.openTicket(workDir,
+                Map.of(McpToolsReady.ENV, marker.toString()));
+        try {
+            String session = openSession(ticket);
+            assertFalse(Files.exists(marker), "initialize alone does not hand the agent any tools");
+
+            List<String> tools = toolNames(ticket, session);
+
+            assertFalse(tools.isEmpty());
+            assertTrue(Files.exists(marker), "the launcher holding its first prompt is never told to go on");
+        } finally {
+            ticket.close();
         }
     }
 

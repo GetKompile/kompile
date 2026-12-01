@@ -213,11 +213,12 @@ class ProductSessionRuntimeTest {
 
     private ToolResult invokeTool(AgenticChatLoop loop, CliTool tool, ToolContext context) throws Exception {
         var execute = AgenticChatLoop.class.getDeclaredMethod("executeToolInterruptibly", CliTool.class,
-                JsonNode.class, ToolContext.class, String.class, java.util.function.Function.class);
+                JsonNode.class, ToolContext.class, String.class, java.util.function.Function.class,
+                Runnable.class);
         execute.setAccessible(true);
         try {
             return (ToolResult) execute.invoke(loop, tool, mapper.createObjectNode(), context, tool.id(),
-                    (java.util.function.Function<ToolResult, Path>) result -> null);
+                    (java.util.function.Function<ToolResult, Path>) result -> null, (Runnable) null);
         } catch (java.lang.reflect.InvocationTargetException e) {
             if (e.getCause() instanceof Exception cause) throw cause;
             throw new AssertionError(e.getCause());

@@ -370,25 +370,33 @@ public class LocalCodeIndexTool implements CliTool {
                         "'debug_trace', 'changed_context', or 'modules'.");
             };
 
-            // Apply token budget truncation + resolution/freshness annotations
-            if (result != null && !result.isError()) {
-                String text = result.getOutput();
-                if (maxTokens > 0) {
-                    text = truncateToTokenBudget(text, maxTokens);
+            // Apply token budget truncation + resolution/freshness annotations + live index state
+            String effectiveProjectId = resolution != null
+                    ? resolution.projectId() : params.path("project_id").asText("");
+            BackgroundIndexService.getInstance().noteIndexUsed(context.getWorkingDirectory(), effectiveProjectId);
+            CodeIndexState indexState = BackgroundIndexService.getInstance().stateForProject(
+                    effectiveProjectId, context.getWorkingDirectory());
+            if (result != null) {
+                Map<String, Object> mergedMeta = new LinkedHashMap<>(result.getMetadata());
+                mergedMeta.putAll(indexState.metadataMap());
+                if (!result.isError()) {
+                    String text = result.getOutput();
+                    if (maxTokens > 0) {
+                        text = truncateToTokenBudget(text, maxTokens);
+                    }
+                    StringBuilder suffix = new StringBuilder();
+                    if (refreshNote != null) {
+                        suffix.append('\n').append(refreshNote);
+                    }
+                    if (resolution != null && resolution.autoResolved()
+                            && !"cwd-name".equals(resolution.source())) {
+                        suffix.append("\n[project_id '").append(resolution.projectId())
+                                .append("' auto-resolved via ").append(resolution.source()).append(']');
+                    }
+                    return ToolResult.success(result.getTitle(),
+                            suffix.length() > 0 ? text + suffix : text, mergedMeta);
                 }
-                StringBuilder suffix = new StringBuilder();
-                if (refreshNote != null) {
-                    suffix.append('\n').append(refreshNote);
-                }
-                if (resolution != null && resolution.autoResolved()
-                        && !"cwd-name".equals(resolution.source())) {
-                    suffix.append("\n[project_id '").append(resolution.projectId())
-                            .append("' auto-resolved via ").append(resolution.source()).append(']');
-                }
-                if (suffix.length() > 0 || !text.equals(result.getOutput())) {
-                    return ToolResult.success(result.getTitle(), text + suffix,
-                            result.getMetadata());
-                }
+                return new ToolResult(result.getTitle(), result.getOutput(), mergedMeta, true);
             }
             return result;
         } catch (Exception e) {
@@ -629,6 +637,18 @@ public class LocalCodeIndexTool implements CliTool {
             projectId = Path.of(cwd).getFileName().toString();
         }
 
+        CodeIndexState preState = BackgroundIndexService.getInstance()
+                .stateForProject(projectId, Path.of(cwd));
+        if (preState.phase() == CodeIndexState.Phase.INDEXING) {
+            return ToolResult.error("Code index is still building in the background ("
+                    + preState.compactBadge() + ") for project '" + projectId
+                    + "'. Use grep/glob/read until indexing finishes.");
+        }
+        if (preState.phase() == CodeIndexState.Phase.UNINDEXED) {
+            return ToolResult.error("Project '" + projectId + "' is not indexed yet. "
+                    + "Use grep/glob/read, or run action='index' from the repository root.");
+        }
+
         String entityType = params.path("entity_type").asText("");
         int maxResults = params.path("max_results").asInt(20);
 
@@ -637,7 +657,7 @@ public class LocalCodeIndexTool implements CliTool {
 
         if (results.isEmpty()) {
             return ToolResult.success("No results found for: " + query +
-                    " (project: " + projectId + "). Run action='index' first if you haven't indexed.");
+                    " (project: " + projectId + ").");
         }
 
         StringBuilder sb = new StringBuilder();

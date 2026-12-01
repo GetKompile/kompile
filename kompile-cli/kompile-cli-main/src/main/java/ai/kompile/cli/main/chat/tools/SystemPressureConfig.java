@@ -13,8 +13,8 @@ import java.util.Set;
 
 /**
  * Background-process watchdog policy: the box-wide memory-pressure kill ({@code enabled} and
- * {@code thresholds}; the largest background command tree of any session goes first, never one
- * under {@code minKillRssMb}) and idle reaping of this session's commands ({@code idleTimeoutMinutes},
+ * {@code thresholds}; trees over their declared RAM go first, then undeclared trees by size, then
+ * declared trees newest first, never one under {@code minKillRssMb}) and idle reaping of this session's commands ({@code idleTimeoutMinutes},
  * 0 disables; independent of {@code enabled}). Admission/RSS policy is unchanged.
  */
 public final class SystemPressureConfig {

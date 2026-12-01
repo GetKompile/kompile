@@ -1,0 +1,761 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+package ai.kompile.cli.main.models;
+
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.SafePaths;
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.KompileLocalModels;
+import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.sync.RemoteInstallProbe;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
+
+/**
+ * Unified local model lifecycle service: checks runtime/serving/staging readiness,
+ * lists locally cached and staged models, searches &amp; downloads from HuggingFace,
+ * and starts/stops persistent local {@code ServingSubprocessMain} daemons (or delegates
+ * to {@code kompile-model-staging}).
+ */
+public final class LocalModelManagerService {
+
+    public static final String STAGING_URL_PROP = "kompile.model.staging.url";
+    public static final String CACHE_DIR_PROP = "kompile.models.cacheDir";
+    private static final String DEFAULT_STAGING_URL = "http://127.0.0.1:8090";
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(2))
+            .build();
+
+    private LocalModelManagerService() { }
+
+    public record RunningServer(
+            String modelId,
+            long pid,
+            String host,
+            int port,
+            String baseUrl,
+            String mode,
+            String startedAt,
+            String logFile) {
+    }
+
+    public static Path defaultPipelinesCacheDir() {
+        String prop = System.getProperty(CACHE_DIR_PROP);
+        if (prop != null && !prop.isBlank()) {
+            return Path.of(prop.trim()).toAbsolutePath().normalize();
+        }
+        return KompileHome.userHomeDirectory()
+                .resolve(".cache").resolve("kompile").resolve("models").resolve("pipelines");
+    }
+
+    public static String stagingBaseUrl() {
+        String prop = System.getProperty(STAGING_URL_PROP);
+        if (prop != null && !prop.isBlank()) {
+            return stripTrailingSlash(prop.trim());
+        }
+        String env = System.getenv("KOMPILE_MODEL_STAGING_URL");
+        if (env != null && !env.isBlank()) {
+            return stripTrailingSlash(env.trim());
+        }
+        return DEFAULT_STAGING_URL;
+    }
+
+    /** Returns local runtime, model-serving launcher, staging health, and active servers. */
+    public static ObjectNode status(Path kompileHome, Path installRoot) throws IOException {
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        Path normInstall = SafePaths.resolveTrustedPrefix(installRoot);
+        RemoteInstallProbe probe = RemoteInstallProbe.probeLocal(normInstall);
+
+        boolean localRuntimeJar = Files.isRegularFile(normInstall.resolve("lib/kompile-local-runtime.jar"))
+                || Files.isRegularFile(normHome.resolve("lib/kompile-local-runtime.jar"));
+        boolean localRuntimeLoaded = InstalledCliExtensions.isLocalRuntimePresent();
+        Path servingLauncher = findServingLauncher(normInstall, normHome);
+        String stagingUrl = stagingBaseUrl();
+        boolean stagingHealthy = probeHttpHealthy(stagingUrl);
+        List<RunningServer> activeServers = loadAndPruneServers(normHome);
+        ObjectNode listResp = list(normHome, normInstall);
+
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("hostPlatform", probe.platform());
+        out.put("detectedBackend", probe.detectedBackend());
+        out.put("effectiveBackend", probe.effectiveBackend());
+        out.put("localRuntimeInstalled", localRuntimeJar || localRuntimeLoaded);
+        out.put("localRuntimeLoaded", localRuntimeLoaded);
+        out.put("modelServingInstalled", servingLauncher != null);
+        if (servingLauncher != null) {
+            out.put("servingLauncherPath", servingLauncher.toString());
+        }
+        out.put("stagingUrl", stagingUrl);
+        out.put("stagingHealthy", stagingHealthy);
+        out.put("installedCount", listResp.path("count").asInt(0));
+        out.put("pipelinesCacheDir", defaultPipelinesCacheDir().toString());
+        ArrayNode serversNode = out.putArray("runningServers");
+        for (RunningServer srv : activeServers) {
+            serversNode.add(serverToJson(srv));
+        }
+        return out;
+    }
+
+    /** Lists all locally available models (HF cache, ~/.kompile/models, dist models, staging). */
+    public static ObjectNode list(Path kompileHome, Path installRoot) throws IOException {
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        Path normInstall = SafePaths.resolveTrustedPrefix(installRoot);
+        List<RunningServer> activeServers = loadAndPruneServers(normHome);
+        Map<String, RunningServer> serverByModelLower = new LinkedHashMap<>();
+        for (RunningServer s : activeServers) {
+            serverByModelLower.put(s.modelId().toLowerCase(Locale.ROOT), s);
+        }
+
+        Map<String, ObjectNode> byIdLower = new LinkedHashMap<>();
+
+        // 1. HuggingFace pipeline cache (~/.cache/kompile/models/pipelines)
+        Path pipelinesDir = defaultPipelinesCacheDir();
+        if (Files.isDirectory(pipelinesDir)) {
+            try (Stream<Path> stream = Files.list(pipelinesDir)) {
+                stream.filter(Files::isDirectory)
+                        .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                        .forEach(dir -> {
+                            if (!hasModelPayload(dir)) {
+                                return;
+                            }
+                            String id = inferRepoIdFromDirName(dir.getFileName().toString());
+                            String key = id.toLowerCase(Locale.ROOT);
+                            ObjectNode entry = byIdLower.computeIfAbsent(key, k -> createModelNode(id, "huggingface-cache", dir));
+                            entry.put("sizeBytes", computeDirectorySizeBounded(dir));
+                            entry.put("removable", true);
+                        });
+            }
+        }
+
+        // 2. Local model directories (~/.kompile/models and <installRoot>/models)
+        for (Path modelsDir : List.of(normHome.resolve("models"), normInstall.resolve("models"))) {
+            if (!Files.isDirectory(modelsDir)) {
+                continue;
+            }
+            try (Stream<Path> stream = Files.walk(modelsDir, 2)) {
+                stream.filter(p -> !p.equals(modelsDir))
+                        .filter(p -> isModelArtifactFile(p) || (Files.isDirectory(p) && hasModelPayload(p)))
+                        .sorted(Comparator.comparing(Path::toString))
+                        .forEach(p -> {
+                            String id = stripModelExt(p.getFileName().toString());
+                            String key = id.toLowerCase(Locale.ROOT);
+                            byIdLower.computeIfAbsent(key, k -> {
+                                ObjectNode node = createModelNode(id, "local-dir", p);
+                                node.put("sizeBytes", Files.isDirectory(p) ? computeDirectorySizeBounded(p) : safeFileSize(p));
+                                node.put("removable", false);
+                                return node;
+                            });
+                        });
+            }
+        }
+
+        // 3. KompileLocalModels.discover() when local runtime is loaded on classpath
+        if (InstalledCliExtensions.isLocalRuntimePresent()) {
+            try {
+                for (LiveModelDiscovery.Model m : KompileLocalModels.discover()) {
+                    String id = m.id();
+                    if (id == null || id.isBlank()) continue;
+                    byIdLower.computeIfAbsent(id.toLowerCase(Locale.ROOT), k -> {
+                        ObjectNode node = MAPPER.createObjectNode();
+                        node.put("id", id);
+                        node.put("source", "kompile-local");
+                        node.put("sizeBytes", 0L);
+                        node.put("removable", false);
+                        return node;
+                    });
+                }
+            } catch (RuntimeException | NoClassDefFoundError ignored) {
+                // Keep filesystem discovery resilient even if optional runtime classes fail.
+            }
+        }
+
+        // 4. Running kompile-model-staging models if healthy
+        String stagingUrl = stagingBaseUrl();
+        for (String stagedId : fetchStagingModelIds(stagingUrl)) {
+            String key = stagedId.toLowerCase(Locale.ROOT);
+            ObjectNode node = byIdLower.computeIfAbsent(key, k -> {
+                ObjectNode n = MAPPER.createObjectNode();
+                n.put("id", stagedId);
+                n.put("source", "staging");
+                n.put("sizeBytes", 0L);
+                n.put("removable", false);
+                return n;
+            });
+            node.put("staged", true);
+            node.put("stagingUrl", stagingUrl);
+        }
+
+        // Attach active local serving status
+        for (ObjectNode node : byIdLower.values()) {
+            String idLower = node.path("id").asText("").toLowerCase(Locale.ROOT);
+            RunningServer srv = serverByModelLower.get(idLower);
+            if (srv != null) {
+                node.put("serving", true);
+                node.put("servingUrl", srv.baseUrl());
+                node.put("servingPid", srv.pid());
+                node.put("servingMode", srv.mode());
+            } else {
+                node.put("serving", false);
+            }
+        }
+
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("count", byIdLower.size());
+        ArrayNode arr = out.putArray("models");
+        byIdLower.values().forEach(arr::add);
+        return out;
+    }
+
+    /** Searches HuggingFace Hub and annotates which repositories are already cached locally. */
+    public static ObjectNode searchHuggingFace(Path kompileHome,
+                                               Path installRoot,
+                                               String query,
+                                               boolean ggufOnly,
+                                               int limit) throws IOException, InterruptedException {
+        Set<String> cached = new LinkedHashSet<>();
+        ObjectNode localList = list(kompileHome, installRoot);
+        for (JsonNode m : localList.path("models")) {
+            String id = m.path("id").asText("").trim();
+            if (!id.isEmpty()) {
+                cached.add(id.toLowerCase(Locale.ROOT));
+            }
+        }
+        String token = KompileLocalModels.resolveHuggingFaceToken(null, null);
+        return HuggingFaceModelSearch.search(query, ggufOnly, limit, token, cached);
+    }
+
+    /** Downloads a HuggingFace repository into the shared local model cache. */
+    public static ObjectNode downloadFromHuggingFace(Path kompileHome,
+                                                     String repository,
+                                                     String revision,
+                                                     String token) throws IOException, InterruptedException {
+        String repo = repository == null ? "" : repository.trim();
+        if (!KompileLocalModels.isHuggingFaceRepoId(repo)) {
+            throw new IOException("Invalid HuggingFace repository id '" + repository
+                    + "' (expected owner/model, e.g. Qwen/Qwen2.5-0.5B-Instruct-GGUF).");
+        }
+        String effectiveToken = KompileLocalModels.resolveHuggingFaceToken(token, null);
+        Path directory;
+        boolean usedLocalRuntime = false;
+        if (InstalledCliExtensions.isLocalRuntimePresent() && System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP) == null) {
+            directory = KompileLocalModels.downloadFromHuggingFace(repo, revision, effectiveToken, null);
+            usedLocalRuntime = true;
+        } else {
+            directory = HuggingFaceModelSearch.downloadDirectFallback(
+                    repo, revision, effectiveToken, defaultPipelinesCacheDir());
+        }
+        long size = computeDirectorySizeBounded(directory);
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("repository", repo);
+        out.put("directory", directory.toString());
+        out.put("sizeBytes", size);
+        out.put("usedLocalRuntime", usedLocalRuntime);
+        out.put("message", "Downloaded '" + repo + "' into " + directory + " (" + formatBytes(size) + ").");
+        return out;
+    }
+
+    /** Starts a persistent local serving subprocess (or delegates to staging when {@code viaStaging=true}). */
+    public static ObjectNode startServer(Path kompileHome,
+                                         Path installRoot,
+                                         String modelId,
+                                         String host,
+                                         Integer port,
+                                         boolean viaStaging,
+                                         int timeoutSeconds) throws Exception {
+        if (modelId == null || modelId.isBlank()) {
+            throw new IllegalArgumentException("modelId is required.");
+        }
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        String cleanModel = modelId.trim();
+        List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+        for (RunningServer existing : servers) {
+            if (existing.modelId().equalsIgnoreCase(cleanModel) && probeHttpHealthy(existing.baseUrl())) {
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("ok", true);
+                out.put("alreadyRunning", true);
+                out.set("server", serverToJson(existing));
+                out.put("message", "Model '" + cleanModel + "' is already running at " + existing.baseUrl());
+                return out;
+            }
+        }
+
+        if (viaStaging) {
+            String stagingUrl = stagingBaseUrl();
+            int targetPort = (port != null && port > 0) ? port : 8091;
+            ObjectNode reqBody = MAPPER.createObjectNode()
+                    .put("modelId", cleanModel)
+                    .put("port", targetPort);
+            HttpRequest req = HttpRequest.newBuilder(URI.create(stagingUrl + "/api/staging/serve"))
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(Math.max(30, timeoutSeconds)))
+                    .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(reqBody)))
+                    .build();
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new IOException("Staging service failed to start model (HTTP " + resp.statusCode() + "): " + resp.body());
+            }
+            String endpoint = "http://127.0.0.1:" + targetPort;
+            RunningServer srv = new RunningServer(cleanModel, -1L, "127.0.0.1", targetPort,
+                    endpoint, "staging", Instant.now().toString(), "");
+            servers.removeIf(s -> s.modelId().equalsIgnoreCase(cleanModel));
+            servers.add(srv);
+            saveServers(normHome, servers);
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", true);
+            out.set("server", serverToJson(srv));
+            out.put("message", "Started model '" + cleanModel + "' via kompile-model-staging at " + endpoint);
+            return out;
+        }
+
+        String effectiveHost = (host == null || host.isBlank()) ? "127.0.0.1" : host.trim();
+        Map<String, Object> opts = new LinkedHashMap<>();
+        opts.put("host", effectiveHost);
+        opts.put("detached", Boolean.TRUE);
+        if (port != null && port > 0) {
+            opts.put("port", port);
+        }
+        ChatConfig cfg = new ChatConfig("kompile-local", null, cleanModel, null);
+        KompileLocalServingBootstrap.StartupResult started =
+                KompileLocalServingBootstrap.ensureReady(cfg, Math.max(30, timeoutSeconds), opts);
+        URI uri = started.baseUrl();
+        RunningServer srv = new RunningServer(
+                started.modelId(),
+                started.process().pid(),
+                uri.getHost(),
+                uri.getPort(),
+                uri.toString(),
+                "local-serving",
+                Instant.now().toString(),
+                started.logFile() != null ? started.logFile().toString() : "");
+        servers.removeIf(s -> s.modelId().equalsIgnoreCase(cleanModel) || s.modelId().equalsIgnoreCase(started.modelId()));
+        servers.add(srv);
+        saveServers(normHome, servers);
+
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.set("server", serverToJson(srv));
+        out.put("message", "Started local model server for '" + started.modelId() + "' at " + uri
+                + " (PID " + srv.pid() + ").");
+        return out;
+    }
+
+    /** Stops a persistent local model server recorded in {@code servers.json}. */
+    public static ObjectNode stopServer(Path kompileHome, String modelId) throws IOException {
+        if (modelId == null || modelId.isBlank()) {
+            throw new IllegalArgumentException("modelId is required.");
+        }
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        String cleanModel = modelId.trim();
+        List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+        RunningServer target = servers.stream()
+                .filter(s -> s.modelId().equalsIgnoreCase(cleanModel))
+                .findFirst()
+                .orElse(null);
+        if (target == null) {
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", true);
+            out.put("stopped", false);
+            out.put("message", "No running local model server found for '" + cleanModel + "'.");
+            return out;
+        }
+        if (target.pid() > 0) {
+            Optional<ProcessHandle> ph = ProcessHandle.of(target.pid());
+            if (ph.isPresent() && ph.get().isAlive()) {
+                ph.get().destroy();
+                try {
+                    ph.get().onExit().get(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    if (ph.get().isAlive()) {
+                        ph.get().destroyForcibly();
+                    }
+                }
+            }
+        }
+        servers.removeIf(s -> s.modelId().equalsIgnoreCase(cleanModel));
+        saveServers(normHome, servers);
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("stopped", true);
+        out.put("modelId", target.modelId());
+        out.put("pid", target.pid());
+        out.put("message", "Stopped local model server for '" + target.modelId() + "' (PID " + target.pid() + ").");
+        return out;
+    }
+
+    /** Deletes a cached HuggingFace model directory from {@code ~/.cache/kompile/models/pipelines}. */
+    public static ObjectNode removeCachedModel(Path kompileHome, String modelId) throws IOException {
+        if (modelId == null || modelId.isBlank()) {
+            throw new IllegalArgumentException("modelId is required.");
+        }
+        String cleanModel = modelId.trim();
+        // Stop any running server for this model first
+        stopServer(kompileHome, cleanModel);
+
+        Path pipelinesRoot = defaultPipelinesCacheDir().toAbsolutePath().normalize();
+        String dirName = cleanModel.replace('/', '_');
+        Path candidate = pipelinesRoot.resolve(dirName).normalize();
+        if (!candidate.startsWith(pipelinesRoot) || candidate.equals(pipelinesRoot)) {
+            throw new IOException("Refusing to remove path outside model cache: " + cleanModel);
+        }
+        if (!Files.isDirectory(candidate)) {
+            // Also check double-underscore convention (owner__repo)
+            Path alt = pipelinesRoot.resolve(cleanModel.replace("/", "__")).normalize();
+            if (alt.startsWith(pipelinesRoot) && Files.isDirectory(alt)) {
+                candidate = alt;
+            } else {
+                throw new IOException("Cached HuggingFace model not found: " + cleanModel);
+            }
+        }
+        deleteTree(candidate);
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("removed", cleanModel);
+        out.put("directory", candidate.toString());
+        out.put("message", "Removed cached model '" + cleanModel + "' (" + candidate + ").");
+        return out;
+    }
+
+    /** Returns the live endpoint URI if a persistent local server is already serving {@code modelId}. */
+    public static URI resolveRunningEndpoint(Path kompileHome, String modelId) {
+        if (kompileHome == null || modelId == null || modelId.isBlank()) {
+            return null;
+        }
+        try {
+            for (RunningServer srv : loadAndPruneServers(SafePaths.resolveTrustedPrefix(kompileHome))) {
+                if (srv.modelId().equalsIgnoreCase(modelId.trim()) && probeHttpHealthy(srv.baseUrl())) {
+                    return URI.create(srv.baseUrl());
+                }
+            }
+        } catch (IOException ignored) {
+            return null;
+        }
+        return null;
+    }
+
+    public static String formatStatusText(ObjectNode status) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Local Models Status:\n");
+        sb.append("  Host:           ").append(status.path("hostPlatform").asText("unknown"))
+                .append(" / ").append(status.path("effectiveBackend").asText("cpu")).append("\n");
+        sb.append("  Local runtime:  ").append(status.path("localRuntimeInstalled").asBoolean() ? "installed" : "not installed").append("\n");
+        sb.append("  Model serving:  ").append(status.path("modelServingInstalled").asBoolean()
+                ? "ready (" + status.path("servingLauncherPath").asText("") + ")" : "missing (install local-runtime overlay or pull `runtime` from peer)").append("\n");
+        sb.append("  Model staging:  ").append(status.path("stagingHealthy").asBoolean()
+                ? "healthy (" + status.path("stagingUrl").asText("") + ")" : "not running (" + status.path("stagingUrl").asText("") + ")").append("\n");
+        sb.append("  Cached models:  ").append(status.path("installedCount").asInt(0)).append("\n");
+        JsonNode servers = status.path("runningServers");
+        if (servers.isArray() && !servers.isEmpty()) {
+            sb.append("  Active servers:\n");
+            for (JsonNode s : servers) {
+                sb.append("    - ").append(s.path("modelId").asText())
+                        .append(" @ ").append(s.path("baseUrl").asText())
+                        .append(" (").append(s.path("mode").asText())
+                        .append(s.path("pid").asLong(-1) > 0 ? ", pid=" + s.path("pid").asLong() : "")
+                        .append(")\n");
+            }
+        }
+        return sb.toString();
+    }
+
+    public static String formatListText(ObjectNode list) {
+        StringBuilder sb = new StringBuilder();
+        JsonNode models = list.path("models");
+        sb.append("Local Models (").append(list.path("count").asInt(0)).append("):\n");
+        if (!models.isArray() || models.isEmpty()) {
+            sb.append("  (No local models cached yet. Run `kompile local-models search qwen` or `kompile local-models download <owner/model>`.)\n");
+            return sb.toString();
+        }
+        for (JsonNode m : models) {
+            sb.append(m.path("serving").asBoolean() ? "  [RUN] " : "  [ - ] ")
+                    .append(m.path("id").asText())
+                    .append("  (").append(m.path("source").asText("local"));
+            long sz = m.path("sizeBytes").asLong(0L);
+            if (sz > 0) sb.append(", ").append(formatBytes(sz));
+            if (m.path("serving").asBoolean()) sb.append(", ").append(m.path("servingUrl").asText());
+            sb.append(")\n");
+        }
+        return sb.toString();
+    }
+
+    public static String formatSearchText(ObjectNode search) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("HuggingFace Models");
+        String q = search.path("query").asText("");
+        if (!q.isBlank()) sb.append(" for '").append(q).append("'");
+        sb.append(" (").append(search.path("count").asInt(0)).append("):\n");
+        for (JsonNode m : search.path("models")) {
+            sb.append(m.path("cachedLocally").asBoolean() ? "  [cached] " : "  [  hf  ] ")
+                    .append(m.path("id").asText())
+                    .append("  (downloads=").append(m.path("downloads").asLong(0L))
+                    .append(", likes=").append(m.path("likes").asLong(0L))
+                    .append(m.path("ggufReady").asBoolean() ? ", gguf" : "")
+                    .append(m.path("gated").asBoolean() ? ", gated" : "")
+                    .append(")\n");
+        }
+        return sb.toString();
+    }
+
+    // ── Helpers ─────────────────────────────────────────────────────────────
+
+    static List<RunningServer> loadAndPruneServers(Path kompileHome) throws IOException {
+        Path file = serversFile(kompileHome);
+        if (!Files.isRegularFile(file)) {
+            return List.of();
+        }
+        JsonNode root;
+        try {
+            root = MAPPER.readTree(file.toFile());
+        } catch (IOException ignored) {
+            return List.of();
+        }
+        List<RunningServer> alive = new ArrayList<>();
+        boolean pruned = false;
+        for (JsonNode n : root.path("servers")) {
+            String modelId = n.path("modelId").asText("");
+            long pid = n.path("pid").asLong(-1L);
+            String host = n.path("host").asText("127.0.0.1");
+            int port = n.path("port").asInt(0);
+            String baseUrl = n.path("baseUrl").asText("");
+            String mode = n.path("mode").asText("local-serving");
+            String startedAt = n.path("startedAt").asText("");
+            String logFile = n.path("logFile").asText("");
+            if (modelId.isBlank() || baseUrl.isBlank()) {
+                pruned = true;
+                continue;
+            }
+            boolean isAlive = pid > 0
+                    ? ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)
+                    : probeHttpHealthy(baseUrl);
+            if (isAlive) {
+                alive.add(new RunningServer(modelId, pid, host, port, baseUrl, mode, startedAt, logFile));
+            } else {
+                pruned = true;
+            }
+        }
+        if (pruned) {
+            saveServers(kompileHome, alive);
+        }
+        return alive;
+    }
+
+    static void saveServers(Path kompileHome, List<RunningServer> servers) throws IOException {
+        Path file = serversFile(kompileHome);
+        Files.createDirectories(file.getParent());
+        ObjectNode root = MAPPER.createObjectNode();
+        root.put("schemaVersion", 1);
+        ArrayNode arr = root.putArray("servers");
+        for (RunningServer s : servers) {
+            arr.add(serverToJson(s));
+        }
+        Path tmp = Files.createTempFile(file.getParent(), ".servers-", ".tmp");
+        try {
+            MAPPER.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), root);
+            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static Path serversFile(Path kompileHome) {
+        return kompileHome.resolve("local-models").resolve("servers.json");
+    }
+
+    private static ObjectNode serverToJson(RunningServer s) {
+        ObjectNode n = MAPPER.createObjectNode();
+        n.put("modelId", s.modelId());
+        n.put("pid", s.pid());
+        n.put("host", s.host());
+        n.put("port", s.port());
+        n.put("baseUrl", s.baseUrl());
+        n.put("mode", s.mode());
+        n.put("startedAt", s.startedAt());
+        if (s.logFile() != null && !s.logFile().isBlank()) {
+            n.put("logFile", s.logFile());
+        }
+        return n;
+    }
+
+    private static Path findServingLauncher(Path installRoot, Path kompileHome) {
+        for (Path root : List.of(installRoot, kompileHome)) {
+            if (root == null) continue;
+            for (String rel : List.of(
+                    "bin/kompile-model-serving",
+                    "bin/kompile-model-serving.exe",
+                    "lib/kompile-model-serving.jar",
+                    "lib/kompile-app-subprocess-serving-exec.jar")) {
+                Path p = root.resolve(rel);
+                if (Files.isRegularFile(p)) {
+                    return p;
+                }
+            }
+        }
+        return null;
+    }
+
+    static boolean probeHttpHealthy(String baseUrl) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            return false;
+        }
+        String clean = stripTrailingSlash(baseUrl);
+        for (String path : List.of("/health", "/api/staging/models")) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(clean + path))
+                        .timeout(Duration.ofMillis(1200))
+                        .GET()
+                        .build();
+                HttpResponse<Void> resp = HTTP.send(req, HttpResponse.BodyHandlers.discarding());
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // Not reachable at this endpoint.
+            }
+        }
+        return false;
+    }
+
+    private static List<String> fetchStagingModelIds(String stagingUrl) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(stripTrailingSlash(stagingUrl) + "/api/staging/models"))
+                    .header("Accept", "application/json")
+                    .timeout(Duration.ofMillis(1500))
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                return List.of();
+            }
+            JsonNode root = MAPPER.readTree(resp.body());
+            JsonNode listNode = root.isArray() ? root : root.path("models");
+            if (!listNode.isArray()) {
+                return List.of();
+            }
+            List<String> ids = new ArrayList<>();
+            for (JsonNode n : listNode) {
+                String id = n.isTextual() ? n.asText("") : n.path("id").asText(n.path("modelId").asText(""));
+                if (!id.isBlank()) {
+                    ids.add(id.trim());
+                }
+            }
+            return ids;
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    private static ObjectNode createModelNode(String id, String source, Path path) {
+        ObjectNode node = MAPPER.createObjectNode();
+        node.put("id", id);
+        node.put("source", source);
+        node.put("path", path.toString());
+        return node;
+    }
+
+    private static boolean isModelArtifactFile(Path p) {
+        if (!Files.isRegularFile(p)) return false;
+        String lower = p.getFileName().toString().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".gguf") || lower.endsWith(".sdz") || lower.endsWith(".safetensors");
+    }
+
+    private static boolean hasModelPayload(Path dir) {
+        try (Stream<Path> s = Files.walk(dir, 2)) {
+            return s.anyMatch(LocalModelManagerService::isModelArtifactFile);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static String inferRepoIdFromDirName(String name) {
+        if (name.contains("__")) {
+            return name.replaceFirst("__", "/");
+        }
+        int idx = name.indexOf('_');
+        if (idx > 0 && idx < name.length() - 1) {
+            return name.substring(0, idx) + "/" + name.substring(idx + 1);
+        }
+        return name;
+    }
+
+    private static String stripModelExt(String fileName) {
+        for (String ext : List.of(".gguf", ".sdz", ".safetensors")) {
+            if (fileName.toLowerCase(Locale.ROOT).endsWith(ext)) {
+                return fileName.substring(0, fileName.length() - ext.length());
+            }
+        }
+        return fileName;
+    }
+
+    private static long computeDirectorySizeBounded(Path dir) {
+        try (Stream<Path> s = Files.walk(dir, 4)) {
+            return s.filter(Files::isRegularFile)
+                    .mapToLong(LocalModelManagerService::safeFileSize)
+                    .sum();
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    private static long safeFileSize(Path p) {
+        try {
+            return Files.size(p);
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    private static void deleteTree(Path root) throws IOException {
+        try (Stream<Path> walk = Files.walk(root)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
+    }
+
+    private static String stripTrailingSlash(String url) {
+        return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024L * 1024L) return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+        return String.format(Locale.ROOT, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+}

@@ -22,6 +22,8 @@ import java.util.Set;
 /** Explicit maintenance: remove global records only after their session payload was purged. */
 public final class ToolJournalCompactor {
     private static final int MAX_RECORD_BYTES = 8 * 1024 * 1024;
+    private static final long DEFAULT_COMBINED_MAX_BYTES = 256L * 1024 * 1024;
+    private static final long DEFAULT_COMBINED_KEEP_BYTES = 128L * 1024 * 1024;
     private final Path root;
     public ToolJournalCompactor(Path conversations) { root = conversations.toAbsolutePath().normalize(); }
 
@@ -52,15 +54,93 @@ public final class ToolJournalCompactor {
 
     private Result run(boolean dryRun) throws IOException {
         Set<String> purged = purgedSessions();
-        if (purged.isEmpty()) return new Result(dryRun, List.of());
         List<FileResult> results = new ArrayList<>();
         for (String name : List.of("all-tool-calls.jsonl", "tool-usage.jsonl")) {
             Path file = root.resolve("tool-calls").resolve(name); ToolJournalFiles.safe(file);
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
-            if (dryRun) results.add(rewrite(file, purged, true));
-            else results.add(ToolJournalFiles.locked(file, () -> rewrite(file, purged, false)));
+            FileResult purgedResult = null;
+            if (!purged.isEmpty()) {
+                purgedResult = dryRun ? rewrite(file, purged, true)
+                        : ToolJournalFiles.locked(file, () -> rewrite(file, purged, false));
+            }
+            // Cap oversized combined catalog even before sessions are purged; per-session <id>.jsonl stays complete.
+            if ("all-tool-calls.jsonl".equals(name)) {
+                long maxBytes = longProperty("kompile.toolcalls.combined.maxBytes", DEFAULT_COMBINED_MAX_BYTES);
+                long keepBytes = longProperty("kompile.toolcalls.combined.keepBytes", DEFAULT_COMBINED_KEEP_BYTES);
+                long currentBytes = purgedResult != null ? purgedResult.retainedBytes() : Files.size(file);
+                if (maxBytes > 0 && keepBytes > 0 && keepBytes < maxBytes && currentBytes > maxBytes) {
+                    long trimmed = dryRun ? Math.max(0L, currentBytes - keepBytes)
+                            : ToolJournalFiles.locked(file, () -> trimToNewestWholeLines(file, keepBytes));
+                    long original = purgedResult != null ? purgedResult.originalBytes() : currentBytes;
+                    long retained = Math.max(0L, currentBytes - trimmed);
+                    long removed = purgedResult != null ? purgedResult.removedRecords() : 0L;
+                    purgedResult = new FileResult(name, original, retained, removed);
+                }
+            }
+            if (purgedResult != null) results.add(purgedResult);
         }
         return new Result(dryRun, List.copyOf(results));
+    }
+
+    /**
+     * Byte-level newest-tail trim keeping whole JSONL lines within {@code keepBytes}.
+     * Safe for append-only combined catalogs where per-session {@code <id>.jsonl} holds full history.
+     */
+    public static long trimToNewestWholeLines(Path file, long keepBytes) throws IOException {
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return 0L;
+        long size = Files.size(file);
+        if (size <= keepBytes || keepBytes <= 0) return 0L;
+        long from = size - keepBytes;
+        long boundary = -1L;
+        try (FileChannel in = FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            in.position(from);
+            java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(8192);
+            long offset = from;
+            outer:
+            while (in.read(buffer) > 0) {
+                buffer.flip();
+                while (buffer.hasRemaining()) {
+                    if (buffer.get() == '\n') {
+                        boundary = offset;
+                        break outer;
+                    }
+                    offset++;
+                }
+                buffer.clear();
+            }
+        }
+        if (boundary < 0) return 0L;
+        long keepFrom = boundary + 1;
+        if (keepFrom >= size) return 0L;
+        Path tmp = Files.createTempFile(file.getParent(), ".trim-", ".tmp");
+        try {
+            try (FileChannel in = FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+                 FileChannel out = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                in.position(keepFrom);
+                long remaining = size - keepFrom;
+                while (remaining > 0) {
+                    long moved = in.transferTo(in.position(), remaining, out);
+                    if (moved <= 0) throw new IOException("journal tail trim stalled at " + in.position());
+                    in.position(in.position() + moved);
+                    remaining -= moved;
+                }
+                out.force(true);
+            }
+            try { Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+            catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return keepFrom;
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static long longProperty(String key, long fallback) {
+        String raw = System.getProperty(key);
+        if (raw == null || raw.isBlank()) return fallback;
+        try { return Math.max(0L, Long.parseLong(raw.trim())); }
+        catch (NumberFormatException ignored) { return fallback; }
     }
 
     private Set<String> purgedSessions() throws IOException {

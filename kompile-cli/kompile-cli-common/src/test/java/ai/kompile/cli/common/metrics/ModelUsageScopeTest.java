@@ -146,4 +146,81 @@ class ModelUsageScopeTest {
         // model ledger sums uniquely
         assertEquals(150L, usage.modelExecutions().get(0).totalTokens());
     }
+
+    @Test
+    @DisplayName("bind carries the invocation's scope to a worker thread (subagent batch pool, output reader)")
+    void bindAttributesWorkerThreadUsageToTheInvocation() throws Exception {
+        ModelUsageScope.open("inv-batch");
+        try {
+            ModelUsageScope.Handle handle = ModelUsageScope.current();
+            assertNotNull(handle);
+            assertEquals("inv-batch", handle.invocationId());
+            int[] workerDepthAfter = new int[1];
+            Thread worker = new Thread(ModelUsageScope.bind(handle, () -> {
+                ModelUsageScope.capture("anthropic", "claude-sonnet", 1_000, 200, 50_000, 3_000);
+                ModelUsageScope.capture("anthropic", "claude-sonnet", 400, 100, 51_000, 0);
+            }));
+            worker.start();
+            worker.join();
+            // A bound value-returning task (the batch pool path) attributes too.
+            var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+            String value;
+            try {
+                value = pool.submit(ModelUsageScope.bind(handle, () -> {
+                    ModelUsageScope.capture("openai", "gpt", 10, 5, 0, 0);
+                    workerDepthAfter[0] = ModelUsageScope.depth();
+                    return "done";
+                })).get();
+            } finally {
+                pool.shutdownNow();
+            }
+            assertEquals("done", value);
+            assertEquals(1, workerDepthAfter[0], "bound scope is the worker's innermost while it runs");
+
+            List<ModelUsageEvent> events = ModelUsageScope.closeAndCollect();
+            assertEquals(3, events.size(), "usage from both worker threads lands on the invocation");
+            assertTrue(events.stream().allMatch(e -> "inv-batch".equals(e.invocationId())));
+            assertEquals(50_000L, events.get(0).cacheReadTokens());
+        } finally {
+            ModelUsageScope.clearThread();
+        }
+    }
+
+    @Test
+    @DisplayName("bound worker threads are left with no scope afterwards (pool safety)")
+    void bindLeavesPooledThreadsClean() throws Exception {
+        ModelUsageScope.open("inv-pool");
+        var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(ModelUsageScope.bind(ModelUsageScope.current(),
+                    () -> ModelUsageScope.capture("p", "m", 5, 5, 0, 0))).get();
+            ModelUsageScope.closeAndCollect();
+            // A later, unscoped task on the same pooled thread must not attribute anywhere.
+            assertEquals(0, pool.submit(ModelUsageScope::depth).get());
+        } finally {
+            pool.shutdownNow();
+            ModelUsageScope.clearThread();
+        }
+    }
+
+    @Test
+    @DisplayName("explicit-handle capture works from a thread that never bound the scope; null handle no-ops")
+    void explicitHandleCapture() throws Exception {
+        ModelUsageScope.open("inv-native");
+        try {
+            ModelUsageScope.Handle handle = ModelUsageScope.current();
+            Thread reader = new Thread(() -> {
+                ModelUsageScope.capture(handle, "anthropic", "claude", 100, 40, 0, 0);
+                ModelUsageScope.capture(null, "anthropic", "claude", 999, 999, 0, 0);
+            });
+            reader.start();
+            reader.join();
+            List<ModelUsageEvent> events = ModelUsageScope.closeAndCollect();
+            assertEquals(1, events.size());
+            assertEquals(140L, events.get(0).totalTokens());
+        } finally {
+            ModelUsageScope.clearThread();
+        }
+        assertNull(ModelUsageScope.current(), "no scope open after close");
+    }
 }

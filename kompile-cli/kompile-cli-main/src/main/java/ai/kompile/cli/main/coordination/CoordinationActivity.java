@@ -22,6 +22,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.time.Instant;
+import java.util.List;
 
 /**
  * Durable reservation for work that can materially increase host RAM or GPU use.
@@ -85,6 +86,28 @@ public class CoordinationActivity {
 
     @JsonProperty("ttlSeconds")
     private int ttlSeconds;
+
+    @JsonProperty("lanes")
+    private List<String> lanes;
+
+    /** Declared weights placed on a concrete GPU device; null for a reservation without weights. */
+    @JsonProperty("weights")
+    private ResourceWeights weights;
+
+    /**
+     * Activity lanes this reservation occupies. A record without lanes (legacy) is exclusive:
+     * it reports {@code ["*"]}, which conflicts with every other lane. An empty list is a
+     * weights-only reservation that holds no lane.
+     */
+    @JsonProperty("lanes")
+    public List<String> getLanes() {
+        return lanes == null ? List.of("*") : lanes;
+    }
+
+    @JsonProperty("lanes")
+    public void setLanes(List<String> lanes) {
+        this.lanes = lanes;
+    }
 
     public CoordinationActivity(String activityId, String sessionId, String agentName,
                                 String projectRoot, String kind, String toolName,

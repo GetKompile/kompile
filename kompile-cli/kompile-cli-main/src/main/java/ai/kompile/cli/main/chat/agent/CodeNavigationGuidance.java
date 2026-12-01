@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.agent;
 
+import ai.kompile.cli.main.codeindex.CodeIndexState;
+
 /**
  * Canonical code-navigation guidance shared by the built-in agent and role prompts and
  * the MCP {@code initialize} instructions ({@code CodeIndexSessionBrief}). The bundled
@@ -46,6 +48,27 @@ public final class CodeNavigationGuidance {
             + "config and non-code files, and to confirm index results. If the index reports missing or "
             + "stale, say so in your findings and continue with grep - do not index it yourself; the "
             + "caller runs local_code_index action=index or action=repair from the repository root.";
+
+    /** Honest fallback guidance when no committed local code index exists yet. */
+    public static final String UNINDEXED_RULE = "Code navigation: no local code index is ready for this "
+            + "workspace yet. Use grep, glob, and read for code navigation, and do not claim code-index "
+            + "lookup functionality is available until indexing completes.";
+
+    /**
+     * Return state-gated code-navigation guidance so sessions never advertise code-index
+     * lookup as ready before an index actually exists.
+     */
+    public static String forState(CodeIndexState state, boolean readOnly) {
+        if (state != null && state.isUsable()) {
+            return readOnly ? READ_ONLY_RULE : RULE;
+        }
+        if (state != null && state.phase() == CodeIndexState.Phase.INDEXING) {
+            return "Code navigation: the local code index is currently building in the background ("
+                    + state.compactBadge() + ") and is not ready yet. Use grep, glob, and read for code "
+                    + "navigation until indexing finishes; do not claim code-index lookup is available yet.";
+        }
+        return UNINDEXED_RULE;
+    }
 
     private CodeNavigationGuidance() {
     }

@@ -18,6 +18,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -224,6 +225,51 @@ class ShellMandateHookTest {
             chat.shutdown();
             peer.shutdown();
         }
+    }
+
+    @Test
+    void everyToolButMemoryIsRefusedUntilTheTurnCallsMemory(@TempDir Path project) throws Exception {
+        Path transcript = project.resolve("session.jsonl");
+        Files.writeString(transcript,
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Continue\"}}\n");
+        var read = mapper.createObjectNode().put("tool_name", "Read").put("cwd", project.toString())
+                .put("transcript_path", transcript.toString());
+        read.putObject("tool_input").put("file_path", "notes.md");
+        var error = new ByteArrayOutputStream();
+        assertEquals(2, run(read.toString(), error), "a native tool before the turn's memory call");
+        assertTrue(error.toString(StandardCharsets.UTF_8).contains(MemoryResponseMandate.MARKER), error.toString());
+
+        var mcpBash = read.deepCopy().put("tool_name", "mcp__kompile__bash");
+        mcpBash.putObject("tool_input").put("command", "git status");
+        assertEquals(2, run(mcpBash.toString(), new ByteArrayOutputStream()), "Kompile's MCP tools too");
+
+        for (String allowed : new String[] {"mcp__kompile__memory", "ToolSearch", "mcp__kompile__activate_tools"}) {
+            var loader = read.deepCopy().put("tool_name", allowed);
+            loader.putObject("tool_input").put("action", "recall").put("query", "select:mcp__kompile__memory");
+            assertEquals(0, run(loader.toString(), new ByteArrayOutputStream()), allowed + " reaches memory");
+        }
+
+        Files.writeString(transcript, "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":["
+                + "{\"type\":\"tool_use\",\"id\":\"m\",\"name\":\"mcp__kompile__memory\","
+                + "\"input\":{\"action\":\"recall\",\"query\":\"notes\"}}]}}\n",
+                StandardOpenOption.APPEND);
+        assertEquals(2, run(read.toString(), new ByteArrayOutputStream()), "a start is not a recall result");
+        Files.writeString(transcript, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":["
+                + "{\"type\":\"tool_result\",\"tool_use_id\":\"m\",\"is_error\":false,"
+                + "\"content\":\"No memory matches\"}]}}\n", StandardOpenOption.APPEND);
+        assertEquals(0, run(read.toString(), new ByteArrayOutputStream()), "after successful recall");
+
+        Files.writeString(transcript,
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Next request\"}}\n",
+                StandardOpenOption.APPEND);
+        assertEquals(2, run(read.toString(), new ByteArrayOutputStream()), "a new prompt needs its own call");
+
+        assertEquals(0, ShellMandateHook.run(new ByteArrayInputStream(read.toString().getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(new ByteArrayOutputStream()), null, "1"), "Kompile subagents are exempt");
+        EnforcerConfig optOut = new EnforcerConfig();
+        optOut.setMemoryBeforeResponse(false);
+        optOut.save(project);
+        assertEquals(0, run(read.toString(), new ByteArrayOutputStream()), "the project opted out");
     }
 
     private int run(String event, ByteArrayOutputStream error) {

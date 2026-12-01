@@ -398,6 +398,7 @@ public class CliJudgeBackend implements JudgeBackend {
     @Override
     public synchronized void restart() {
         invalidatePersistentProcess();
+        PersistentJudgeProcessPool.invalidateAll();
         sessionId = null;
         failed = false;
         failureReason = null;

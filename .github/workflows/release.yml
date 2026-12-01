@@ -94,6 +94,7 @@ on:
         type: choice
         options:
           - cli
+          - cli-harness
           - full
           - both
         default: cli
@@ -142,6 +143,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
+      native_variant: ${{ steps.plan.outputs.native_variant }}
       java_distribution: ${{ steps.plan.outputs.java_distribution }}
       java_platforms: ${{ steps.plan.outputs.java_platforms }}
       java_variants: ${{ steps.plan.outputs.java_variants }}
@@ -169,6 +171,7 @@ jobs:
           JAVA_DISTRIBUTION=""
           JAVA_PLATFORMS=""
           JAVA_VARIANTS=""
+          NATIVE_VARIANT="cli-only"
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
             # full-dist-linux owns linux-x86_64 (smoke test + standalone JARs);
@@ -177,6 +180,9 @@ jobs:
             JAVA_PLATFORMS=linux-arm64,windows-x86_64,macosx-arm64
           else
             VERSION="${INPUT_VERSION}"
+            if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ]; then
+              NATIVE_VARIANT="cli-harness"
+            fi
             JAVA_VARIANTS="${INPUT_JAVA_VARIANTS//[[:space:]]/}"
             if [ -n "${JAVA_VARIANTS}" ]; then
               # Per-classifier distributions go to R2 in place of the JVM
@@ -191,7 +197,12 @@ jobs:
               fi
             elif [ "${INPUT_EXECUTION}" = "java" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
               JAVA_DISTRIBUTION="${INPUT_DISTRIBUTION}"
-              JAVA_PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
+              if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ] && [ "${INPUT_EXECUTION}" = "both" ]; then
+                # Portable cli-harness-any.zip coexists with platform native cli-harness-<os>-<arch>.zip
+                JAVA_PLATFORMS="any"
+              else
+                JAVA_PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
+              fi
               if [ -z "${JAVA_PLATFORMS}" ]; then
                 echo "ERROR: execution=${INPUT_EXECUTION} needs at least one platform." >&2
                 exit 2
@@ -199,9 +210,9 @@ jobs:
             fi
             # JVM and AOT cli-only archives share one file name per platform.
             if [ "${INPUT_PUBLISH}" = "true" ] && [ "${INPUT_EXECUTION}" = "both" ] \
-                && [ "${INPUT_DISTRIBUTION}" != "full" ]; then
+                && [ "${INPUT_DISTRIBUTION}" != "full" ] && [ "${INPUT_DISTRIBUTION}" != "cli-harness" ]; then
               echo "ERROR: execution=both with distribution=${INPUT_DISTRIBUTION} builds JVM and AOT cli-only archives under the same names." >&2
-              echo "A release carries one cli-only archive per platform: publish with distribution=full, or with execution=java or native alone." >&2
+              echo "A release carries one cli-only archive per platform: publish with distribution=full, cli-harness, or with execution=java or native alone." >&2
               exit 2
             fi
           fi
@@ -211,6 +222,7 @@ jobs:
           fi
           {
             echo "version=${VERSION}"
+            echo "native_variant=${NATIVE_VARIANT}"
             echo "java_distribution=${JAVA_DISTRIBUTION}"
             echo "java_platforms=${JAVA_PLATFORMS}"
             echo "java_variants=${JAVA_VARIANTS}"
@@ -251,7 +263,7 @@ jobs:
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   build:
-    name: build ${{ matrix.variant }} (${{ matrix.os_id }}-${{ matrix.arch }})
+    name: build ${{ needs.plan.outputs.native_variant }} (${{ matrix.os_id }}-${{ matrix.arch }})
     needs: plan
     if: github.event_name == 'push' || inputs.execution == 'native' || inputs.execution == 'both'
     runs-on: ${{ matrix.runner }}
@@ -264,20 +276,16 @@ jobs:
           - runner: ${{ vars.KOMPILE_AOT_LINUX_X64_RUNNER || vars.KOMPILE_LINUX_X64_RUNNER || 'ubuntu-latest' }}
             os_id: linux
             arch: x86_64
-            variant: cli-only
           - runner: ${{ vars.KOMPILE_AOT_MACOS_ARM64_RUNNER || vars.KOMPILE_MACOS_ARM64_RUNNER || 'macos-14' }}   # Apple Silicon
             os_id: macosx
             arch: arm64
-            variant: cli-only
           - runner: ${{ vars.KOMPILE_AOT_WINDOWS_X64_RUNNER || vars.KOMPILE_WINDOWS_X64_RUNNER || 'windows-latest' }}
             os_id: windows
             arch: x86_64
-            variant: cli-only
           # Enable once you have arm64 Linux runners:
           # - runner: ubuntu-24.04-arm
           #   os_id: linux
           #   arch: arm64
-          #   variant: cli-only
 
     steps:
       - name: Require a GitHub-hosted runner
@@ -398,13 +406,21 @@ jobs:
         shell: bash
         # Applying -Dkompile.dist to -am would activate every upstream native
         # profile and AOT-build unrelated pipeline/service images before the CLI.
+        env:
+          VARIANT: ${{ needs.plan.outputs.native_variant }}
         run: |
-          mvn -B -ntp -DskipTests \
-            -Dnd4j.version="${ND4J_VERSION}" \
-            -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
-            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
-            -pl kompile-cli/kompile-cli-main -am \
-            clean install
+          if [ "${VARIANT}" = "cli-harness" ]; then
+            mvn -B -ntp -DskipTests \
+              -pl :kompile-cli-harness,:kompile-app-chat-harness,:kompile-cli-remote -am \
+              clean install
+          else
+            mvn -B -ntp -DskipTests \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
+              -pl kompile-cli/kompile-cli-main -am \
+              clean install
+          fi
 
       - name: Test Windows direct-provider model discovery
         if: steps.platform.outputs.selected == 'true' && matrix.os_id == 'windows'
@@ -421,17 +437,28 @@ jobs:
       - name: Build CLI native image
         if: steps.platform.outputs.selected == 'true'
         shell: bash
-        # Activate the native profile only in cli-main, matching build-dist.sh.
+        # Activate the native profile only in the target CLI/chat module, matching build-dist.sh.
+        env:
+          VARIANT: ${{ needs.plan.outputs.native_variant }}
         run: |
-          mvn -B -ntp -f kompile-cli/kompile-cli-main/pom.xml \
-            -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
-            -Dnd4j.version="${ND4J_VERSION}" \
-            -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
-            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
-            package
+          if [ "${VARIANT}" = "cli-harness" ]; then
+            mvn -B -ntp -f kompile-cli/kompile-cli-harness/pom.xml \
+              -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              package
+            mvn -B -ntp -f kompile-app/kompile-app-parent/kompile-app-chat-harness/pom.xml \
+              -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              package
+          else
+            mvn -B -ntp -f kompile-cli/kompile-cli-main/pom.xml \
+              -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
+              package
+          fi
 
       - name: Build chat handoff JAR
-        if: steps.platform.outputs.selected == 'true'
+        if: steps.platform.outputs.selected == 'true' && needs.plan.outputs.native_variant != 'cli-harness'
         shell: bash
         # The CLI web handoff (ChatInstanceBootstrap) launches lib/kompile-chat.jar
         # from the archive and refuses to run without an installed chat persona.
@@ -452,15 +479,16 @@ jobs:
         id: pkg
         if: steps.platform.outputs.selected == 'true'
         shell: bash
+        env:
+          VARIANT: ${{ needs.plan.outputs.native_variant }}
         run: |
           set -euo pipefail
           VERSION="${{ steps.ver.outputs.version }}"
-          VARIANT="${{ matrix.variant }}"
           PLATFORM="${{ matrix.os_id }}-${{ matrix.arch }}"
           NAME="kompile-dist-${VERSION}-${VARIANT}-${PLATFORM}"
           OUTPUT_DIR="${PWD}/release-dist"
 
-          # Reuse the installed CLI native image and build the sibling model CLI
+          # Reuse the installed CLI native image and build sibling binaries
           # at release optimization. The canonical builder owns layout, metadata,
           # manifests, archives, and platform-specific executable naming.
           export EXTRA_MVN_FLAGS="-Dnative.quickBuild=false"
@@ -474,6 +502,14 @@ jobs:
             --archive-format both
           )
           ./build-dist.sh "${DIST_ARGS[@]}"
+
+          if [ "${VARIANT}" = "cli-harness" ]; then
+            python3 kompile-dist/src/main/build/verify-persona-artifacts.py \
+              --dist-root "${OUTPUT_DIR}/${NAME}" \
+              --variant "${VARIANT}" \
+              --platform "${PLATFORM}" \
+              --require-native
+          fi
 
           cp "${OUTPUT_DIR}/${NAME}.zip" "${NAME}.zip"
           cp "${OUTPUT_DIR}/${NAME}.zip.sha256" "${NAME}.zip.sha256"

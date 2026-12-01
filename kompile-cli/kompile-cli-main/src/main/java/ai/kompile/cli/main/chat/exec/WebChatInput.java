@@ -35,11 +35,14 @@ import com.fasterxml.jackson.databind.JsonNode;
  *                      {@code null} for the panel. Only with insightsQuery.
  * @param insightsQuestion the question in plain words, such as {@code failed crawls last 7 days};
  *                         {@code null} when there is none. Only with an insightsTopic.
+ * @param timelineFollow when true, the CLI follows the session's activity journal, as the
+ *                       terminal's {@code /timeline follow} does: it prints a page whenever the
+ *                       journal changes until it is stopped. Needs a session id and nothing else.
  */
 public record WebChatInput(int version, String rawInput, String supplementalContext,
                            String sessionId, boolean configQuery, String modelVendor,
                            String workflowApprove, boolean insightsQuery, String insightsTopic,
-                           String insightsQuestion) {
+                           String insightsQuestion, boolean timelineFollow) {
     public static final int VERSION = 1;
     public static final String FORMAT = "web-json";
     /** Gate names are short identifiers; the limit only bounds what a request can carry. */
@@ -85,9 +88,27 @@ public record WebChatInput(int version, String rawInput, String supplementalCont
                 insightsQuery, null, null);
     }
 
+    /** Compatibility constructor: any input but a timeline follow. */
+    public WebChatInput(int version, String rawInput, String supplementalContext,
+                        String sessionId, boolean configQuery, String modelVendor,
+                        String workflowApprove, boolean insightsQuery, String insightsTopic,
+                        String insightsQuestion) {
+        this(version, rawInput, supplementalContext, sessionId, configQuery, modelVendor, workflowApprove,
+                insightsQuery, insightsTopic, insightsQuestion, false);
+    }
+
     public WebChatInput {
         if (version != VERSION) throw new IllegalArgumentException("Unsupported web input version: " + version);
-        if (insightsQuery) {
+        if (timelineFollow) {
+            if (configQuery || insightsQuery || workflowApprove != null || (rawInput != null && !rawInput.isBlank())
+                    || insightsTopic != null || insightsQuestion != null
+                    || (modelVendor != null && !modelVendor.isBlank())
+                    || (supplementalContext != null && !supplementalContext.isBlank())) {
+                throw new IllegalArgumentException("timelineFollow takes only a sessionId, not rawInput, supplementalContext, "
+                        + "configQuery, modelVendor, workflowApprove or insights fields");
+            }
+            if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("timelineFollow needs a sessionId");
+        } else if (insightsQuery) {
             if (configQuery || workflowApprove != null || (rawInput != null && !rawInput.isBlank())) {
                 throw new IllegalArgumentException(
                         "insightsQuery cannot be combined with rawInput, configQuery or workflowApprove");
@@ -109,7 +130,7 @@ public record WebChatInput(int version, String rawInput, String supplementalCont
                     || workflowApprove.chars().anyMatch(Character::isISOControl)) {
                 throw new IllegalArgumentException("Invalid workflowApprove gate name");
             }
-        } else if (!configQuery && (rawInput == null || rawInput.isBlank())) {
+        } else if (!timelineFollow && !configQuery && (rawInput == null || rawInput.isBlank())) {
             throw new IllegalArgumentException("rawInput must be a nonblank string");
         }
         rawInput = rawInput == null ? "" : rawInput;
@@ -142,19 +163,21 @@ public record WebChatInput(int version, String rawInput, String supplementalCont
                     || (root.has("workflowApprove") && !root.path("workflowApprove").isTextual())
                     || (root.has("insightsQuery") && !root.path("insightsQuery").isBoolean())
                     || (root.has("insightsTopic") && !root.path("insightsTopic").isTextual())
-                    || (root.has("insightsQuestion") && !root.path("insightsQuestion").isTextual())) {
+                    || (root.has("insightsQuestion") && !root.path("insightsQuestion").isTextual())
+                    || (root.has("timelineFollow") && !root.path("timelineFollow").isBoolean())) {
                 throw new IllegalArgumentException("Expected web-json object: version, rawInput, "
                         + "supplementalContext (optional string), sessionId (optional string), "
                         + "configQuery (optional boolean), modelVendor (optional string), "
                         + "workflowApprove (optional string), insightsQuery (optional boolean), "
-                        + "insightsTopic (optional string), insightsQuestion (optional string)");
+                        + "insightsTopic (optional string), insightsQuestion (optional string), "
+                        + "timelineFollow (optional boolean)");
             }
             var fields = root.fieldNames();
             while (fields.hasNext()) {
                 String field = fields.next();
                 if (!java.util.Set.of("version", "rawInput", "supplementalContext", "sessionId",
                         "configQuery", "modelVendor", "workflowApprove", "insightsQuery",
-                        "insightsTopic", "insightsQuestion").contains(field)) {
+                        "insightsTopic", "insightsQuestion", "timelineFollow").contains(field)) {
                     throw new IllegalArgumentException("Unknown web input field: " + field);
                 }
             }
@@ -167,7 +190,8 @@ public record WebChatInput(int version, String rawInput, String supplementalCont
                     root.has("workflowApprove") ? root.get("workflowApprove").textValue() : null,
                     root.path("insightsQuery").asBoolean(false),
                     root.has("insightsTopic") ? root.get("insightsTopic").textValue() : null,
-                    root.has("insightsQuestion") ? root.get("insightsQuestion").textValue() : null);
+                    root.has("insightsQuestion") ? root.get("insightsQuestion").textValue() : null,
+                    root.path("timelineFollow").asBoolean(false));
         } catch (java.io.IOException e) {
             throw new IllegalArgumentException("Invalid web-json input", e);
         }

@@ -16,10 +16,17 @@
 
 package ai.kompile.cli.common.gc;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.chat.aggregate.ChatTranscriptRetention;
+import ai.kompile.cli.common.logs.LogPaths;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -31,6 +38,8 @@ import java.util.List;
 public final class ChatArchiveGcTarget implements GcTarget {
 
     public static final String ID = "chats";
+    private static final Logger log = LoggerFactory.getLogger(ChatArchiveGcTarget.class);
+    private static final Duration MIN_SWEEP_INTERVAL = Duration.ofHours(24);
 
     @Override public String id() { return ID; }
 
@@ -68,5 +77,27 @@ public final class ChatArchiveGcTarget implements GcTarget {
         failures.addAll(packed.failures());
         return new GcResult(ID, dryRun, archived.hotBytesBefore(), packed.reclaimedBytes(),
                 archived.totalRetired() + packed.packed(), notes, failures);
+    }
+
+    /**
+     * Best-effort, 24h rate-limited reversible archive+pack pass for aged unpinned chats.
+     * Controlled by {@link GcConfig#autoArchiveAtStartup}; never performs irreversible purge.
+     */
+    public static void sweepAtStartup() {
+        try {
+            GcConfig config = GcConfig.load();
+            if (!config.autoArchiveAtStartup) return;
+            File stamp = new File(LogPaths.logsDirectory(), ".chat-archive-sweep.stamp");
+            if (stamp.isFile()
+                    && System.currentTimeMillis() - stamp.lastModified() < MIN_SWEEP_INTERVAL.toMillis()) {
+                return;
+            }
+            new ChatArchiveGcTarget().run(config.toOptions(KompileHome.homeDirectory().toPath(), null), false);
+            File parent = stamp.getParentFile();
+            if (parent != null) Files.createDirectories(parent.toPath());
+            Files.writeString(stamp.toPath(), Instant.now().toString());
+        } catch (Throwable failure) {
+            log.debug("Automatic chat archive sweep skipped: {}", failure.getMessage());
+        }
     }
 }

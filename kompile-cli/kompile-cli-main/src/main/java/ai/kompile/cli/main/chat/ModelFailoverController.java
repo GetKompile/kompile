@@ -68,7 +68,9 @@ public final class ModelFailoverController {
     }
 
     static ChatConfig candidate(ChatConfig source, SessionModelLadder.ModelRung rung) {
-        String provider = rung.provider() == null ? source.getProvider() : rung.provider();
+        // Route keys: OpenAI's ChatGPT login (openai + oauth) is a route of its own.
+        String provider = rung.provider() == null ? source.routeProvider()
+                : ChatConfig.routeProvider(rung.provider(), rung.authenticationMethod());
         ChatConfig candidate = ChatRepl.buildModelProviderCandidateFrom(source, provider, rung.model(), null);
         if (rung.authenticationMethod() != null) candidate.setAuthenticationMethod(rung.authenticationMethod());
         if (rung.credentialName() != null || rung.authenticationMethod() != null) {

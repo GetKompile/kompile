@@ -46,7 +46,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 import java.util.zip.DeflaterOutputStream;
+import ai.kompile.cli.common.auth.ManagedCredential;
+import ai.kompile.cli.main.auth.CredentialStore;
+import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
+import ai.kompile.cli.main.auth.oauth.GeminiCodeAssistOAuthFlow;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.ChatProfiles;
 import ai.kompile.cli.main.chat.config.ChatProvider;
 import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 
@@ -83,7 +88,8 @@ public final class NativeChatModels {
         if (value.startsWith("chat:")) value = value.substring(5);
         return switch (value) {
             case "chat", "active-chat", "configured-chat" -> null;
-            case "codex" -> "openai-codex";
+            // OpenAI's ChatGPT login: a request for it matches only that route.
+            case "codex" -> ChatConfig.OPENAI_SUBSCRIPTION_ROUTE;
             case "claude", "claude-code" -> "anthropic";
             case "google" -> "gemini";
             default -> value;
@@ -113,32 +119,22 @@ public final class NativeChatModels {
 
     private static ChatConfig configuration(Path root, String provider) throws IOException {
         String requested = normalizeProvider(provider);
-        ChatConfig selected = null;
-        for (Path path : List.of(ChatConfig.projectConfigPath(root), ChatConfig.globalConfigPath())) {
-            if (!Files.isRegularFile(path)) continue;
-            ChatConfig candidate;
-            try {
-                candidate = MAPPER.readValue(path.toFile(), ChatConfig.class);
-            } catch (IOException invalid) {
-                throw new IOException("Cannot read native chat settings; repair chat-config.json before running a pipeline");
-            }
-            if (requested == null || requested.equals(normalizeProvider(candidate.getProvider()))) {
-                selected = candidate;
-                break;
-            }
-        }
+        ChatConfig selected = findMatchingConfig(root, requested);
         if (selected == null) {
             if (requested == null) throw new IOException(
                     "CHAT_MODEL requires project/global chat settings or an explicit provider and model");
             // Never inherit another provider's endpoint, model, reasoning policy, or credentials.
             selected = new ChatConfig(requested, null, null, null);
+            inferStoredAuthenticationMethod(selected);
         }
         if (requested == null && "passthrough".equalsIgnoreCase(selected.getChatMode())) {
             throw new IOException("CHAT_MODEL requires standard native chat; select an explicit provider to avoid passthrough mode");
         }
-        String canonical = requested == null ? normalizeProvider(selected.getProvider()) : requested;
-        if (canonical == null) throw new IOException("CHAT_MODEL has no configured provider");
-        selected.setProvider(canonical);
+        String configured = normalizeProvider(selected.getProvider());
+        if (configured == null) throw new IOException("CHAT_MODEL has no configured provider");
+        selected.setProvider(configured);
+        // Endpoint and descriptor are keyed by route: OpenAI's ChatGPT login has its own.
+        String canonical = selected.routeProvider();
         selected.setChatMode("standard");
         ChatProvider descriptor = ChatProviderRegistry.find(canonical);
         // The configurable OpenAI-compatible endpoint is a ChatConfig built-in, not an SPI provider.
@@ -152,6 +148,170 @@ public final class NativeChatModels {
             throw new IOException("CHAT_MODEL provider requires an endpoint in its matching chat configuration");
         }
         return selected;
+    }
+
+    /**
+     * Read-only lookup of Kompile's active chat configuration (parent session → spin project →
+     * global {@code ~/.kompile/chat-config.json} → legacy project) without mutating disk or
+     * refreshing tokens. Returns {@code null} when no chat configuration exists.
+     */
+    public static ChatConfig configuredDefault(Path root) {
+        try {
+            return findMatchingConfig(root, null);
+        } catch (IOException unreadable) {
+            return null;
+        }
+    }
+
+    /**
+     * Whether {@code provider} names a direct remote chat provider registered in Kompile
+     * (excluding local serving, managed kompile server, and external CLI runtimes).
+     */
+    public static boolean isDirectRemoteProvider(String provider) {
+        String normalized = normalizeProvider(provider);
+        if (normalized == null || Set.of("kompile", "kompile-local", "opencode").contains(normalized)) {
+            return false;
+        }
+        if ("custom".equals(normalized) || ChatConfig.GEMINI_CODE_ASSIST.equals(normalized)
+                || ChatConfig.OPENAI_SUBSCRIPTION_ROUTE.equals(normalized)) {
+            return true;
+        }
+        ChatProvider descriptor = ChatProviderRegistry.find(normalized);
+        return descriptor != null && !descriptor.localOnly();
+    }
+
+    private static ChatConfig findMatchingConfig(Path root, String requested) throws IOException {
+        // Active parent chat session (e.g., inside an interactive `kompile chat` turn where the
+        // user switched model/provider/auth with /model or /auth) takes priority when it matches.
+        try {
+            ChatConfig parent = ChatConfig.loadParentSession();
+            if (parent != null && matchesRequestedProvider(parent, requested)) {
+                return parent.copy();
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through to persisted config files.
+        }
+
+        Path effectiveRoot = root == null ? Path.of(".").toAbsolutePath().normalize() : root;
+        Path projectPath = ChatConfig.projectConfigPath(effectiveRoot);
+        Path globalPath = ChatConfig.globalConfigPath();
+        List<Path> ordered = new ArrayList<>();
+        if (Files.isRegularFile(projectPath)) {
+            ChatConfig projectCandidate;
+            try {
+                projectCandidate = ChatConfig.read(projectPath);
+            } catch (IOException invalid) {
+                throw new IOException("Cannot read native chat settings; repair chat-config.json before running a pipeline");
+            }
+            if (projectCandidate.isManagedBySpin()) {
+                ordered.add(projectPath);
+            }
+        }
+        ordered.add(globalPath);
+        if (!ordered.contains(projectPath)) {
+            ordered.add(projectPath);
+        }
+        for (Path path : ordered) {
+            if (!Files.isRegularFile(path)) continue;
+            ChatConfig candidate;
+            try {
+                candidate = ChatConfig.read(path);
+            } catch (IOException invalid) {
+                throw new IOException("Cannot read native chat settings; repair chat-config.json before running a pipeline");
+            }
+            if (matchesRequestedProvider(candidate, requested)) {
+                return candidate;
+            }
+        }
+        // When an explicit provider is requested and isn't the currently active provider in
+        // chat-config.json, check saved standard ChatProfiles (~/.kompile/chat-profiles.json)
+        // so that provider's saved endpoint, auth method, model, and thinking policy are reused.
+        if (requested != null) {
+            try {
+                for (ChatProfiles.Profile profile : ChatProfiles.list(effectiveRoot, "standard")) {
+                    ChatConfig candidate = profile.toConfig();
+                    if (matchesRequestedProvider(candidate, requested)) {
+                        return candidate;
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Unreadable/missing profiles never block explicit resolution.
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesRequestedProvider(ChatConfig candidate, String requested) {
+        if (candidate == null) return false;
+        // "openai" is whichever OpenAI login the settings chose; the ChatGPT route id only that login.
+        return requested == null
+                || requested.equals(normalizeProvider(candidate.getProvider()))
+                || requested.equals(normalizeProvider(candidate.routeProvider()));
+    }
+
+    /**
+     * Pure local read of Kompile's {@link CredentialStore} to align a detached provider config
+     * with the user's existing Kompile OAuth login when no API key is configured for that provider.
+     * Never writes files, refreshes tokens, or contacts the network.
+     */
+    private static void inferStoredAuthenticationMethod(ChatConfig selected) {
+        if (selected == null || selected.getAuthenticationMethod() != null) {
+            return;
+        }
+        String provider = selected.getProvider();
+        if (provider == null || provider.isBlank()) {
+            return;
+        }
+        if (ChatConfig.GEMINI_CODE_ASSIST.equals(provider)) {
+            selected.setAuthenticationMethod("oauth");
+            return;
+        }
+        try {
+            CredentialStore store = CredentialStore.create();
+            if ("openai".equals(provider)) {
+                if (!hasDirectApiKey(store, "openai", "OPENAI_API_KEY")
+                        && hasStoredCredential(store, ChatConfig.OPENAI_SUBSCRIPTION_ROUTE, ManagedCredential.OAUTH)) {
+                    selected.setAuthenticationMethod("oauth");
+                }
+            } else if ("gemini".equals(provider)) {
+                if (!hasDirectApiKey(store, "gemini", "GEMINI_API_KEY", "GOOGLE_API_KEY")
+                        && (hasStoredCredential(store, GeminiCodeAssistOAuthFlow.PROVIDER_ID, ManagedCredential.OAUTH)
+                        || hasStoredCredential(store, ChatConfig.GEMINI_CODE_ASSIST, ManagedCredential.OAUTH))) {
+                    selected.setProvider(ChatConfig.GEMINI_CODE_ASSIST);
+                    selected.setAuthenticationMethod("oauth");
+                }
+            } else if ("anthropic".equals(provider)) {
+                if (!hasDirectApiKey(store, "anthropic", "ANTHROPIC_API_KEY")
+                        && hasStoredCredential(store, ClaudeCodeOAuthFlow.PROVIDER_ID, ManagedCredential.OAUTH)) {
+                    selected.setAuthenticationMethod("oauth");
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Keep default auth method when auth store cannot be read.
+        }
+    }
+
+    private static boolean hasDirectApiKey(CredentialStore store, String providerId, String... envVars)
+            throws IOException {
+        ManagedCredential stored = store.read(providerId);
+        if (stored != null && stored.isApiKey() && stored.getKey() != null && !stored.getKey().isBlank()) {
+            return true;
+        }
+        for (String env : envVars) {
+            String value = System.getenv(env);
+            if (value != null && !value.isBlank()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasStoredCredential(CredentialStore store, String providerId, String expectedType)
+            throws IOException {
+        ManagedCredential stored = store.read(providerId);
+        if (stored == null) return false;
+        if (expectedType == null) return true;
+        return expectedType.equals(stored.getType());
     }
 
     /** Explicit catalog lookup using native chat discovery/auth, not an inference probe or a model allowlist. */
@@ -172,7 +332,7 @@ public final class NativeChatModels {
             catalog = selected.isClaudeCliNative()
                     ? ModelDiscoveryHttp.discoverClaudeCliResult(selected)
                     : ModelDiscoveryHttp.discoverResultWithAuth(
-                            selected.getProvider(), selected.resolveRequestAuth(), selected.getBaseUrl());
+                            selected.routeProvider(), selected.resolveRequestAuth(), selected.getBaseUrl());
         } catch (RuntimeException unavailable) {
             // Auth/transport exceptions may contain credentials or endpoint query strings.
             catalog = ModelDiscovery.Result.failure(ModelDiscovery.Status.UNAVAILABLE, "", List.of());
@@ -205,7 +365,8 @@ public final class NativeChatModels {
 
     private static void requireInHostHttp(DirectLlmClient.WireProtocol protocol) throws IOException {
         if (!Set.of(DirectLlmClient.WireProtocol.OPENAI_CHAT, DirectLlmClient.WireProtocol.OPENAI_RESPONSES,
-                DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES, DirectLlmClient.WireProtocol.PI_MESSAGES).contains(protocol))
+                DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES, DirectLlmClient.WireProtocol.PI_MESSAGES,
+                DirectLlmClient.WireProtocol.CODE_ASSIST).contains(protocol))
             throw new IOException("Product CHAT_MODEL requires an in-host HTTP route, not " + protocol);
     }
 
@@ -228,7 +389,8 @@ public final class NativeChatModels {
                 case "text", "graph_extraction" -> true;
                 case "image", "pdf" -> protocol == DirectLlmClient.WireProtocol.OPENAI_CHAT
                         || protocol == DirectLlmClient.WireProtocol.OPENAI_RESPONSES
-                        || protocol == DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES;
+                        || protocol == DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES
+                        || protocol == DirectLlmClient.WireProtocol.CODE_ASSIST;
                 // Structured output is a transport capability declared by the
                 // provider descriptor (see ProviderStructuredOutputCapabilities);
                 // DirectLlmClient emits response_format json_schema, or documented
@@ -276,7 +438,6 @@ public final class NativeChatModels {
     public static List<Map<String, Object>> providers() {
         Map<String, ChatProvider> descriptors = new LinkedHashMap<>();
         for (ChatProvider provider : ChatProviderRegistry.all()) descriptors.put(provider.id(), provider);
-        descriptors.put("openai-codex", ChatProviderRegistry.find("openai-codex"));
         List<Map<String, Object>> result = new ArrayList<>();
         for (ChatProvider provider : descriptors.values()) {
             if (provider == null) continue;

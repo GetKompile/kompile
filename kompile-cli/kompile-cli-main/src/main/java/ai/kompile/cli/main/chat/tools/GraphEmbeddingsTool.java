@@ -51,9 +51,7 @@ public class GraphEmbeddingsTool implements CliTool {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
         this.localBackend = new LocalProjectGraphBackend(objectMapper);
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
     }
 
     @Override

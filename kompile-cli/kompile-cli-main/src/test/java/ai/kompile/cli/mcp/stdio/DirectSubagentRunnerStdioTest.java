@@ -27,6 +27,7 @@ import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.config.KompileToolGuidance;
 import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.tools.ProgressTool;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
@@ -40,6 +41,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +62,24 @@ class DirectSubagentRunnerStdioTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void workerPromptCarriesRequiredRulesWithoutAnIndexAndPreservesTheTask() throws Exception {
+        var config = new EnforcerConfig();
+        config.setWorkflowMode("enforced");
+        config.setWorkflowRequiredMemories(List.of("rule.md"));
+        config.save(tempDir);
+        Path mem = Files.createDirectories(tempDir.resolve(".kompile/memory"));
+        Files.writeString(mem.resolve("rule.md"), "Run preview validation before deployment.\n"
+                + "Never deploy from chat.\n");
+        Files.writeString(mem.resolve("quasar.md"), "---\nname: quasar\ntype: reference\n"
+                + "description: quasar route\n---\nThe route is preview-blue.\n");
+
+        String prompt = DirectSubagentRunnerStdio.withWorkerMemory(tempDir, "quasar", "Inspect quasar");
+        assertTrue(prompt.contains("Never deploy from chat."), prompt);
+        assertTrue(prompt.contains("The route is preview-blue."), prompt);
+        assertTrue(prompt.endsWith("Inspect quasar"), prompt);
+    }
 
     @Test
     void codexMcpOverridesPrecedeExecSubcommand() {
@@ -184,13 +204,35 @@ class DirectSubagentRunnerStdioTest {
 
     @Test
     void everyCliProviderGetsToolGuidanceAndInjectionWithoutAParentPromptManager() throws Exception {
-        for (String provider : List.of("claude", "codex", "gemini", "qwen", "opencode", "pi")) {
+        // claude/opencode/agy run on their chat route through the native harness
+        // (NormalAgentRouteDispatchTest); these are the CLIs that stay managed children.
+        for (String provider : List.of("codex", "gemini", "qwen", "pi")) {
             ManagedTestRunner runner = new ManagedTestRunner(tempDir);
+            // A Gemini CLI subagent needs a login Google allows delegated work on.
+            if ("gemini".equals(provider)) runner.setExtraEnvironment(Map.of("GEMINI_API_KEY", "AIza-subagent"));
             runner.runSubagent(AgentConfig.builder(provider).build(), "inspect available capabilities");
             assertTrue(runner.fake.message.startsWith(KompileToolGuidance.PROMPT), provider);
             assertTrue(runner.fake.message.endsWith("inspect available capabilities"), provider);
             assertTrue(runner.fake.injectMcpToolsCalled, provider);
         }
+    }
+
+    @Test
+    void aGeminiCliSubagentOnAPersonalGoogleLoginIsRefusedBeforeItStarts() {
+        Map<String, String> personal = Map.of("GEMINI_API_KEY", "", "GOOGLE_API_KEY", "",
+                "GOOGLE_GENAI_USE_VERTEXAI", "");
+        String refusal = DirectSubagentRunnerStdio.managedGoogleLoginRefusal("gemini", personal);
+        assertNotNull(refusal);
+        assertTrue(refusal.contains("personal login"), refusal);
+        assertNull(DirectSubagentRunnerStdio.managedGoogleLoginRefusal("gemini", Map.of("GEMINI_API_KEY", "AIza-k")),
+                "a key handed to the child is allowed");
+        assertNull(DirectSubagentRunnerStdio.managedGoogleLoginRefusal("codex", personal));
+
+        ManagedTestRunner runner = new ManagedTestRunner(tempDir);
+        runner.setExtraEnvironment(personal);
+        assertThrows(IllegalArgumentException.class,
+                () -> runner.runSubagent(AgentConfig.builder("gemini").build(), "inspect"));
+        assertNull(runner.fake, "no child process was started");
     }
 
     @Test
@@ -303,7 +345,7 @@ class DirectSubagentRunnerStdioTest {
         runner.setExtraEnvironment(Map.of("KOMPILE_TEST_FORK_ENV", "forked-value"));
 
         ManagedTestRunner fork = (ManagedTestRunner) runner.forkForSubagent();
-        String result = fork.runSubagent(AgentConfig.builder("opencode").build(), "delegate checks");
+        String result = fork.runSubagent(AgentConfig.builder("qwen").build(), "delegate checks");
 
         assertTrue(result.contains("managed-output"));
         assertEquals("forked-value", fork.fake.extraEnvironment.get("KOMPILE_TEST_FORK_ENV"));
@@ -483,14 +525,14 @@ class DirectSubagentRunnerStdioTest {
             runner.setProcessTracking(processes, null);
             String result = SessionEnvironment.call(
                     Map.of(TaskLineage.PARENT_TASK_KEY, "bg-task-9-1"),
-                    () -> runner.runSubagent(AgentConfig.builder("claude").build(), "read the task tool"));
+                    () -> runner.runSubagent(AgentConfig.builder("qwen").build(), "read the task tool"));
             assertTrue(result.contains("completed"), result);
 
             TaskRecord child = TaskLineage.registry(tempDir).listChildren("bg-task-9-1").get(0);
             assertEquals(TaskRecord.Status.COMPLETED, child.getStatus());
             assertEquals(TaskLineage.SUBAGENT_TYPE, child.getTaskType());
-            assertEquals("claude", child.getAgentName());
-            assertTrue(child.getTaskId().startsWith("subagent-claude-"), child.getTaskId());
+            assertEquals("qwen", child.getAgentName());
+            assertTrue(child.getTaskId().startsWith("subagent-qwen-"), child.getTaskId());
             assertEquals(processes.listAll().get(0).getOutputFile().toString(), child.getOutputPath());
             assertTrue(child.getTranscriptPath().endsWith(child.getTaskId() + ".txt"), child.getTranscriptPath());
             // What the child delegates in turn records the child as its parent.
@@ -513,7 +555,7 @@ class DirectSubagentRunnerStdioTest {
                 }
             };
             runner.setProcessTracking(processes, null);
-            String result = runner.runSubagent(AgentConfig.builder("claude").build(), "answer");
+            String result = runner.runSubagent(AgentConfig.builder("qwen").build(), "answer");
 
             String log = processes.readOutput(processes.listAll().get(0).getId(), 100);
             assertTrue(log.contains("FINAL ANSWER"), log);
@@ -536,7 +578,7 @@ class DirectSubagentRunnerStdioTest {
                 }
             };
             runner.setProcessTracking(processes, null);
-            runner.runSubagent(AgentConfig.builder("claude").build(), "answer");
+            runner.runSubagent(AgentConfig.builder("qwen").build(), "answer");
 
             String log = processes.readOutput(processes.listAll().get(0).getId(), 100);
             assertTrue(log.contains("## Final answer"), log);
@@ -555,7 +597,7 @@ class DirectSubagentRunnerStdioTest {
             }
         };
         assertThrows(RateLimitException.class,
-                () -> runner.runSubagent(AgentConfig.builder("claude").build(), "anything"));
+                () -> runner.runSubagent(AgentConfig.builder("qwen").build(), "anything"));
         TaskRecord record = TaskLineage.registry(tempDir).listAll().get(0);
         assertEquals(TaskRecord.Status.FAILED, record.getStatus());
         assertTrue(record.getResultSummary().contains("RateLimitException"), record.getResultSummary());

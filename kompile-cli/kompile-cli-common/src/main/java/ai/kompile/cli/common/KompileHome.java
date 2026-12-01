@@ -19,10 +19,12 @@ package ai.kompile.cli.common;
 import ai.kompile.utils.NativeImageInfo;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Properties;
+import java.util.function.Predicate;
 
 /**
  * Central location for Kompile home directory paths.
@@ -36,10 +38,53 @@ public final class KompileHome {
     }
 
     /**
+     * Returns the canonical user home directory, resolving trusted OS-level mount
+     * symlinks (such as {@code /home -> var/home} on Bazzite / Fedora Atomic / ostree)
+     * so paths resolve directly to the real home root (e.g. {@code /var/home/<user>}).
+     */
+    public static Path userHomeDirectory() {
+        return resolveUserHome(System.getProperty("user.home"), System.getenv("HOME"));
+    }
+
+    /**
+     * Canonicalizes the JVM {@code user.home} system property across trusted OS
+     * mount symlinks so every direct {@code System.getProperty("user.home")} caller
+     * and logging configuration resolves to the real home directory.
+     */
+    public static Path normalizeUserHomeProperty() {
+        String raw = System.getProperty("user.home");
+        Path resolved = resolveUserHome(raw, System.getenv("HOME"));
+        if ((raw == null || !resolved.toString().equals(raw)) && Files.isDirectory(resolved)) {
+            System.setProperty("user.home", resolved.toString());
+        }
+        return resolved;
+    }
+
+    static Path resolveUserHome(String userHomeProperty, String envHome) {
+        return resolveUserHome(userHomeProperty, envHome, SafePaths::isTrustedOsMountSymlink);
+    }
+
+    static Path resolveUserHome(String userHomeProperty, String envHome, Predicate<Path> trustedOsSymlink) {
+        String raw = (userHomeProperty != null && !userHomeProperty.isBlank() && !"?".equals(userHomeProperty.trim()))
+                ? userHomeProperty
+                : (envHome != null && !envHome.isBlank() ? envHome : ".");
+        Path candidate = Path.of(raw).toAbsolutePath().normalize();
+        Path resolved = SafePaths.resolveTrustedPrefix(candidate, trustedOsSymlink);
+        if (resolved.equals(candidate) && Files.isDirectory(candidate) && trustedOsSymlink.test(candidate)) {
+            try {
+                return candidate.toRealPath();
+            } catch (IOException ignored) {
+                return candidate;
+            }
+        }
+        return resolved;
+    }
+
+    /**
      * Returns the root Kompile home directory ({@code ~/.kompile}).
      */
     public static File homeDirectory() {
-        return new File(System.getProperty("user.home"), ".kompile");
+        return userHomeDirectory().resolve(".kompile").toFile();
     }
 
     /**
@@ -61,19 +106,19 @@ public final class KompileHome {
                                         Path executablePath, File fallbackHome) {
         String propertyInstall = properties.getProperty("kompile.install.dir");
         if (propertyInstall != null && !propertyInstall.isBlank()) {
-            return new File(propertyInstall);
+            return SafePaths.resolveTrustedPrefix(Path.of(propertyInstall)).toFile();
         }
         String environmentInstall = environment.get("KOMPILE_INSTALL_DIR");
         if (environmentInstall != null && !environmentInstall.isBlank()) {
-            return new File(environmentInstall);
+            return SafePaths.resolveTrustedPrefix(Path.of(environmentInstall)).toFile();
         }
         String propertyDistribution = properties.getProperty("kompile.dist.home");
         if (propertyDistribution != null && !propertyDistribution.isBlank()) {
-            return new File(propertyDistribution);
+            return SafePaths.resolveTrustedPrefix(Path.of(propertyDistribution)).toFile();
         }
         String environmentDistribution = environment.get("KOMPILE_DIST_HOME");
         if (environmentDistribution != null && !environmentDistribution.isBlank()) {
-            return new File(environmentDistribution);
+            return SafePaths.resolveTrustedPrefix(Path.of(environmentDistribution)).toFile();
         }
         File inferredDistribution = inferDistributionHome(executablePath);
         return inferredDistribution != null ? inferredDistribution : fallbackHome;
@@ -83,7 +128,7 @@ public final class KompileHome {
         if (artifactPath == null) {
             return null;
         }
-        Path artifactDirectory = artifactPath.toAbsolutePath().normalize().getParent();
+        Path artifactDirectory = SafePaths.resolveTrustedPrefix(artifactPath).getParent();
         if (artifactDirectory == null || artifactDirectory.getFileName() == null) {
             return null;
         }

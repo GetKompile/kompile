@@ -54,9 +54,7 @@ public class GraphBayesTool implements CliTool {
     public GraphBayesTool(String baseUrl, ObjectMapper objectMapper) {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
     }
 
     @Override
@@ -70,6 +68,9 @@ public class GraphBayesTool implements CliTool {
                 "'mpe' (joint most-probable explanation — the single most-likely state of every variable), " +
                 "'sensitivity' (which input variables most influence a conclusion, and by how much), " +
                 "'whatif' (posteriors under hypothetical evidence — \"what would change if X were true\"), " +
+                "'mre' (Most Relevant Explanation — concise partial assignment maximizing Generalized Bayes Factor), " +
+                "'woe' (Good's Weight of Evidence — leave-one-out log Bayes factor per finding), " +
+                "'next_evidence' (Expected Information Gain — which unobserved node to check next to reduce uncertainty), " +
                 "'stats' (network topology: node count, edge count, connected components). " +
                 "All actions accept seedNodeIds or a single nodeId. " +
                 "evidence/hypotheticalEvidence are maps from node identifier to observed state (0/1). " +
@@ -91,7 +92,7 @@ public class GraphBayesTool implements CliTool {
         ObjectNode props = schema.putObject("properties");
 
         addStringProp(props, "action",
-                "Action: query|mpe|sensitivity|whatif|stats");
+                "Action: query|mpe|sensitivity|whatif|mre|woe|next_evidence|stats");
         addStringProp(props, "node_id",
                 "Single KG node ID to seed the Bayesian network (use knowledge_graph to find IDs)");
         addArrayStringProp(props, "seed_node_ids",

@@ -65,6 +65,12 @@ public class KompileBackendClient {
     /** Re-verify a healthy URL after this interval (milliseconds). */
     private static final long HEALTH_RECHECK_MS = 300_000;
 
+    /** Lazy holder for a single shared CLI HttpClient (GraalVM native-image safe). */
+    private static final class SharedHttpClientHolder {
+        static final HttpClient INSTANCE =
+                ai.kompile.cli.common.http.KompileHttpClient.sharedRedirectingHttpClient(DEFAULT_CONNECT_TIMEOUT);
+    }
+
     /** Lazy holder for safe static initialization in GraalVM native image. */
     private static final class Holder {
         static final KompileBackendClient INSTANCE = new KompileBackendClient();
@@ -79,10 +85,12 @@ public class KompileBackendClient {
     private final AtomicLong lastSuccessTimeMs = new AtomicLong(0);
 
     private KompileBackendClient() {
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
+        this.httpClient = SharedHttpClientHolder.INSTANCE;
+    }
+
+    /** Shared process-wide HttpClient so tools do not each spawn a SelectorManager thread. */
+    public static HttpClient sharedHttpClient() {
+        return SharedHttpClientHolder.INSTANCE;
     }
 
     public static KompileBackendClient getInstance() {

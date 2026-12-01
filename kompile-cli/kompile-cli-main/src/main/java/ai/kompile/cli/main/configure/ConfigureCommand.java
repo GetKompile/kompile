@@ -32,6 +32,7 @@ import ai.kompile.cli.main.codeindex.CodeIndexCommand;
 import ai.kompile.cli.main.codeindex.LocalCodeIndexer;
 import ai.kompile.cli.main.config.AppConfigWizard;
 import ai.kompile.cli.main.config.ToolGatewayWizard;
+import ai.kompile.cli.main.onboarding.OnboardCommand;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.jline.reader.LineReader;
@@ -99,6 +100,7 @@ public class ConfigureCommand implements Callable<Integer> {
                 System.out.println(BOLD + "  What do you want to configure?" + RESET);
                 System.out.println();
                 List<String> items = List.of(
+                        "Quick onboard: auto-detect harnesses, download CLIs, import conversations, connect peers",
                         "Initialize this project's .kompile directory and global defaults",
                         "Application config: vector store, embeddings, ingestion, feature flags",
                         "Chat session intent: choose mode, provider, and agent for this project",
@@ -115,18 +117,19 @@ public class ConfigureCommand implements Callable<Integer> {
                 int choice = selectNumbered(reader, items, true);
                 if (choice < 0 || choice == 0) return 0;
                 int result = switch (choice) {
-                    case 1 -> new InitConfigureCommand().call();
-                    case 2 -> new AppConfigureCommand().call();
-                    case 3 -> new ChatConfigureCommand().call();
-                    case 4 -> new PassthroughConfigureCommand().call();
-                    case 5 -> new EnforcerConfigureCommand().call();
-                    case 6 -> new JudgeConfigureCommand().call();
-                    case 7 -> new CodeIndexConfigureCommand().call();
-                    case 8 -> new McpConfigureCommand().call();
-                    case 9 -> new GatewayConfigureCommand().call();
-                    case 10 -> new AgentDefaultsConfigureCommand().call();
-                    case 11 -> { printStatus(workingDir); yield 0; }
-                    case 12 -> new UiConfigureCommand().call();
+                    case 1 -> new CommandLine(new OnboardCommand()).execute();
+                    case 2 -> new InitConfigureCommand().call();
+                    case 3 -> new AppConfigureCommand().call();
+                    case 4 -> new ChatConfigureCommand().call();
+                    case 5 -> new PassthroughConfigureCommand().call();
+                    case 6 -> new EnforcerConfigureCommand().call();
+                    case 7 -> new JudgeConfigureCommand().call();
+                    case 8 -> new CodeIndexConfigureCommand().call();
+                    case 9 -> new McpConfigureCommand().call();
+                    case 10 -> new GatewayConfigureCommand().call();
+                    case 11 -> new AgentDefaultsConfigureCommand().call();
+                    case 12 -> { printStatus(workingDir); yield 0; }
+                    case 13 -> new UiConfigureCommand().call();
                     default -> 0;
                 };
                 if (result != 0) return result;
@@ -141,14 +144,12 @@ public class ConfigureCommand implements Callable<Integer> {
     private static void printStatus(Path workingDir) {
         File home = Info.homeDirectory();
         Path projectRoot = ChatConfig.defaultProjectRoot();
-        Path projectChatConfig = ChatConfig.projectConfigPath(projectRoot);
         Path globalChatConfig = ChatConfig.globalConfigPath();
         System.out.println(BOLD + "  Current status" + RESET);
         System.out.println("    Home:          " + status(Files.isDirectory(home.toPath())) + " " + home.getAbsolutePath());
         System.out.println("    Project:       " + status(Files.isDirectory(projectRoot.resolve(".kompile"))) + " " + projectRoot.resolve(".kompile"));
         System.out.println("    App config:    " + status(Files.isRegularFile(home.toPath().resolve("config").resolve(AppConfigWizard.APP_INDEX_CONFIG))));
-        System.out.println("    Chat(project): " + status(ChatConfig.existsProject(projectRoot)) + " " + projectChatConfig);
-        System.out.println("    Chat(global):  " + status(ChatConfig.existsGlobal()) + " " + globalChatConfig);
+        System.out.println("    Chat:          " + status(ChatConfig.existsGlobal()) + " " + globalChatConfig);
         System.out.println("    Enforcer:      " + status(EnforcerConfig.exists(workingDir)) + " " + EnforcerConfig.resolveConfigPath(workingDir));
         System.out.println("    Judge:         " + status(Files.isRegularFile(HarnessConfig.getConfigFilePath())) + " " + HarnessConfig.getConfigFilePath());
         System.out.println("    Code index:    " + status(Files.isDirectory(LocalCodeIndexer.getBaseIndexDir())) + " " + LocalCodeIndexer.getBaseIndexDir());
@@ -258,9 +259,7 @@ public class ConfigureCommand implements Callable<Integer> {
                 System.out.println(wrote ? "Default configs written." : "Default configs already exist.");
 
                 if (chatWizard) {
-                    ChatConfig config = (globalOnly || globalChat)
-                            ? SetupWizard.runGlobal()
-                            : SetupWizard.run(ChatConfig.Scope.PROJECT, projectRoot);
+                    ChatConfig config = SetupWizard.run(ChatConfig.Scope.GLOBAL, projectRoot);
                     if (config == null) return 1;
                 }
                 if (appWizard) AppConfigWizard.run();
@@ -283,21 +282,19 @@ public class ConfigureCommand implements Callable<Integer> {
     }
 
     @Command(name = "chat", mixinStandardHelpOptions = true,
-            description = "Choose chat intent, provider, and agent. Saves project-local config by default.")
+            description = "Choose chat intent, provider, and agent. Saves to ~/.kompile/chat-config.json.")
     public static class ChatConfigureCommand implements Callable<Integer> {
-        @Option(names = {"--project-dir", "-d"}, description = "Project directory to configure (default: resolved project root)")
+        @Option(names = {"--project-dir", "-d"}, description = "Project directory context for workflows and judges (default: resolved project root)")
         String projectDir;
 
-        @Option(names = {"--global-config"}, description = "Save to global ~/.kompile/chat-config.json")
+        @Option(names = {"--global-config"}, description = "Compatibility flag; chat config is saved to ~/.kompile/chat-config.json")
         boolean globalConfig;
 
         @Override
         public Integer call() {
             System.out.println();
             System.out.println(DIM + "Chat is task-specific. This wizard asks for the session mode and agent/provider each time." + RESET);
-            ChatConfig config = globalConfig
-                    ? SetupWizard.runGlobal()
-                    : SetupWizard.run(ChatConfig.Scope.PROJECT, resolveProjectDir(projectDir));
+            ChatConfig config = SetupWizard.run(ChatConfig.Scope.GLOBAL, resolveProjectDir(projectDir));
             return config != null ? 0 : 1;
         }
     }

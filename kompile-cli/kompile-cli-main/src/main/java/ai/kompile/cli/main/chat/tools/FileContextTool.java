@@ -90,7 +90,13 @@ public final class FileContextTool implements CliTool {
                 maxChars > 0 ? maxChars : FileContextService.DEFAULT_RENDER_CHARS));
         String incidents = new IncidentStore(context.getWorkingDirectory())
                 .context(null, path.toString(), Math.min(2000, maxChars / 2));
-        Map<String, Object> metadata = snapshot.metadata();
+        Map<String, Object> metadata = new java.util.LinkedHashMap<>(snapshot.metadata());
+        ai.kompile.cli.main.codeindex.BackgroundIndexService bg =
+                ai.kompile.cli.main.codeindex.BackgroundIndexService.getInstance();
+        ai.kompile.cli.main.codeindex.CodeIndexState idxState =
+                bg.stateForWorkspace(context.getWorkingDirectory());
+        bg.noteIndexUsed(context.getWorkingDirectory(), idxState.projectId());
+        metadata.putAll(idxState.metadataMap());
         String rendered = incidents + service.render(snapshot, maxChars - incidents.length());
         if (rendered.length() > maxChars) rendered = rendered.substring(0, maxChars);
         return ToolResult.success("file_context: " + display(context, path), rendered, metadata);

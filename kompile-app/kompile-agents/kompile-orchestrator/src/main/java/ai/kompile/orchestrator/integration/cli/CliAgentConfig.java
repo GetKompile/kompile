@@ -15,6 +15,7 @@
  */
 package ai.kompile.orchestrator.integration.cli;
 
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import lombok.Builder;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
@@ -90,7 +91,7 @@ public class CliAgentConfig {
             .name("agy-cli")
             .displayName("Antigravity CLI")
             .command("agy")
-            .skipPermissionsFlag("--yolo")
+            .skipPermissionsFlag(AgyAcpSession.SKIP_PERMISSIONS_FLAG)
             .promptFlag("-p")
             .defaultArgs(List.of())
             .environment(Map.of())
@@ -176,6 +177,17 @@ public class CliAgentConfig {
         } catch (Exception e) {
             log.debug("Failed to detect MCP capabilities for {}: {}", name, e.getMessage());
         }
+    }
+
+    /**
+     * Antigravity ({@code agy}) runs on its Agent Client Protocol server ({@code agy acp}),
+     * not a per-turn command; see {@link CliAgentExecutor}.
+     */
+    public boolean runsOnAcp() {
+        String lowerName = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        String lowerCommand = command == null ? "" : command.toLowerCase(Locale.ROOT);
+        return lowerName.contains("agy") || lowerName.contains("antigravity")
+                || lowerCommand.contains("agy") || lowerCommand.contains("antigravity");
     }
 
     /**

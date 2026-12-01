@@ -367,6 +367,9 @@ public class AgentRegistry {
               reports with progress action=read source=subagent n=<k>; the user runs /progress-reports-subagents [n]
 
             Knowledge & Memory:
+            - Use `memory` (action=recall query=<topic>) for targeted lookups; use action=read file=<name> when a preview is truncated
+            - When saving durable rules or gotchas with `memory` (action=save), attach `paths` (globs) and/or `commands` triggers so future sessions receive them automatically when touching matching files or running matching commands
+            - Use `supersedes` on `memory` save when replacing an older memory instead of creating duplicates; reserve type='feedback' for reusable standing rules (keep one-off test/debug logs in `progress`, `test_milestone`, or `incident`)
             - Use transcript_search to recall context from previous conversations
             - Use rag_search to query the knowledge base (semantic + keyword search over indexed documents)
             - Use graph_search to query the knowledge graph for entities and relationships
@@ -402,6 +405,7 @@ public class AgentRegistry {
             4. Call exit_plan_mode when all steps are planned
 
             Knowledge & Memory:
+            - Use `memory` (action=recall query=<topic>) to verify existing project decisions and constraints before planning
             - Use transcript_search to recall context from previous conversations
             - Use rag_search to query the knowledge base for relevant documentation
             - Use graph_search to find entities and relationships in the knowledge graph

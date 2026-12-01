@@ -14,6 +14,7 @@ import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.FakeClaudeCode;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.CliTool;
@@ -23,6 +24,7 @@ import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -55,6 +57,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @TemporaryUserHome
 class ChatMessageHandlerQueueTest {
+
+    /** Turn and request counts here are the queue's; the memory mandate is tested elsewhere. */
+    @BeforeEach
+    void optOutOfMemoryMandate() throws Exception {
+        EnforcerConfig optOut = new EnforcerConfig();
+        optOut.setMemoryBeforeResponse(false);
+        optOut.saveUser();
+    }
 
     @Test
     void nativeClaudeAgentBackgroundReleasesQueuedAndFreshInput(@TempDir Path temp) throws Exception {
@@ -1906,6 +1916,88 @@ class ChatMessageHandlerQueueTest {
                     "server-stream owner did not release after cancellation");
         } finally {
             releaseStream.countDown();
+            server.stop(0);
+            serverExecutor.shutdownNow();
+            processes.close();
+            ChatCompleter.setActivity(null);
+        }
+    }
+
+    @Test
+    void serverAskRelayedConnectionErrorIsRetriedWithContinuation() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        CopyOnWriteArrayList<String> retryBodies = new CopyOnWriteArrayList<>();
+        ExecutorService serverExecutor = Executors.newCachedThreadPool();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.setExecutor(serverExecutor);
+        server.createContext("/api/agents/chat/stream", exchange -> {
+            int attempt = requests.incrementAndGet();
+            try {
+                exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                exchange.sendResponseHeaders(200, 0);
+                var out = exchange.getResponseBody();
+                if (attempt == 1) {
+                    out.write(("event: start\n"
+                            + "data: {\"agent\":\"test-agent\",\"processId\":\"remote-retry\"}\n\n"
+                            + "event: chunk\ndata: \"partial answer tail-XYZ\"\n\n"
+                            + "event: error\n"
+                            + "data: {\"message\":\"Connection Error: Connection Closed\"}\n\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                } else {
+                    retryBodies.add(new String(exchange.getRequestBody().readAllBytes(),
+                            StandardCharsets.UTF_8));
+                    out.write(("event: chunk\ndata: \"final answer-ABC\"\n\n"
+                            + "event: complete\ndata: {}\n\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+            } catch (Exception ignored) {
+                // Client may close the exchange mid-write.
+            } finally {
+                exchange.close();
+            }
+        });
+        server.createContext("/api/agents/chat/cancel/remote-retry", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            exchange.close();
+        });
+        server.start();
+
+        ChatConfig config = new ChatConfig(
+                "custom", null, "server-retry-test",
+                "http://127.0.0.1:" + server.getAddress().getPort());
+        ChatRepl repl = new ChatRepl(
+                null, "http://127.0.0.1:" + server.getAddress().getPort(),
+                "server-retry-test", false, "default", false, config);
+        ChatMessageHandler handler = field(repl, "messageHandler", ChatMessageHandler.class);
+        BackgroundProcessManager processes =
+                field(repl, "processManager", BackgroundProcessManager.class);
+
+        java.io.PrintStream originalOut = System.out;
+        var output = new java.io.ByteArrayOutputStream();
+        try (var capture = new java.io.PrintStream(output)) {
+            System.setOut(capture);
+            handler.streamAgentChat("ask about retry behavior");
+            assertTrue(awaitCondition(() -> requests.get() >= 2, 10, TimeUnit.SECONDS),
+                    "a relayed connection error must be retried, not rendered as terminal");
+            assertTrue(awaitCondition(() -> !repl.isLlmBusy(), 10, TimeUnit.SECONDS),
+                    "the retry must end in a completed turn");
+            assertEquals(2, requests.get(), "the relayed error must consume exactly one retry");
+            assertFalse(retryBodies.isEmpty(), "second attempt must carry a body");
+            String secondBody = retryBodies.get(0);
+            assertTrue(secondBody.contains("Your previous reply was cut off by a connection drop"),
+                    "second attempt must send the continuation prompt: " + secondBody);
+            assertTrue(secondBody.contains("partial answer tail-XYZ"),
+                    "continuation must carry the retained partial output");
+            String rendered = output.toString();
+            assertFalse(rendered.contains("Error: Connection Error: Connection Closed"),
+                    "retryable relayed error must not surface as a red terminal line");
+            assertTrue(rendered.contains("final answer-ABC"),
+                    "the retried attempt's answer must render");
+        } finally {
+            System.setOut(originalOut);
             server.stop(0);
             serverExecutor.shutdownNow();
             processes.close();

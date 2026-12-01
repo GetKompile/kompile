@@ -5,15 +5,22 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpTimeoutException;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.UnresolvedAddressException;
+import java.security.cert.CertPathBuilderException;
+import java.security.cert.CertPathValidatorException;
+import java.security.cert.CertificateException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
@@ -65,16 +72,25 @@ public record ProviderConnectivityPolicy(
             case "openai", "github-copilot", "xai" -> remote(20, 120, 4, 1_000);
             case "anthropic", "gemini", "deepseek", "openrouter", "radius" ->
                     remote(20, 180, 4, 1_000);
+            // Z.AI's coding endpoint sees transient 1302/1305 concurrency/overload bursts
+            // and edge drops alongside long GLM thinking streams. Give it a 6-attempt
+            // exponential backoff window (1s..16s = 31s total) and 180s idle tolerance.
+            case "zai" -> new ProviderConnectivityPolicy(
+                    Duration.ofSeconds(20), Duration.ofMinutes(10), Duration.ofSeconds(180),
+                    Duration.ofMinutes(10), 6, Duration.ofSeconds(1), Duration.ofSeconds(16));
             case "groq" -> remote(10, 60, 4, 500);
 
             // Local inference may spend minutes in model load or prefill before producing
             // a token. Keep its TCP failure detection tight without treating compute as a
             // dead connection.
-            case "kompile-local" -> local(3, 30, 10, 3);
-            case "opencode" -> nativeProcess(2, 10, 3);
+            case "kompile-local", "kompile-peer" -> local(3, 30, 10, 3);
+            // Native-session vendors now retry every turn failure (DirectLlmClient's
+            // unified loop), so they ride the same four-attempt budget as the remote
+            // HTTP vendors instead of giving up after three.
+            case "opencode" -> nativeProcess(2, 10, 4);
             // The claude -p transport is also a per-turn native process; the same
             // local-process budget applies (CLI boot counts toward connect).
-            case "claude" -> nativeProcess(2, 10, 3);
+            case "claude" -> nativeProcess(2, 10, 4);
 
             // The Kompile app is a local or LAN service with a persistent MCP/SSE lane.
             case "kompile" -> new ProviderConnectivityPolicy(
@@ -132,6 +148,9 @@ public record ProviderConnectivityPolicy(
                 // Codex's upstream proxy reports exhausted request-retry buffering
                 // as 507. Replay with the existing budget, not model compaction.
                 || statusCode == 507
+                // Cloudflare / edge-proxy origin connection and timeout errors
+                // (520-526, 530) are transient gateway failures, not bad requests.
+                || (statusCode >= 520 && statusCode <= 526) || statusCode == 530
                 // 529 is Anthropic's overloaded_error: the provider (or its edge) is
                 // temporarily at capacity, not permanently broken.
                 || statusCode == 529;
@@ -143,15 +162,24 @@ public record ProviderConnectivityPolicy(
      */
     public boolean isRetryableFailure(Throwable failure) {
         for (Throwable current = failure; current != null; current = current.getCause()) {
-            if (current instanceof InterruptedException || current instanceof SSLHandshakeException) {
+            if (current instanceof InterruptedException) {
                 return false;
+            }
+            if (current instanceof SSLHandshakeException) {
+                return isTransientTlsHandshakeDrop(current);
+            }
+            if (current instanceof SSLException) {
+                return !isPermanentTlsError(current);
             }
             if (current instanceof IdleTimeoutInputStream.StreamIdleTimeoutException
                     || current instanceof HttpConnectTimeoutException
                     || current instanceof HttpTimeoutException
+                    || current instanceof SocketTimeoutException
                     || current instanceof ConnectException
                     || current instanceof UnknownHostException
-                    || current instanceof EOFException) {
+                    || current instanceof UnresolvedAddressException
+                    || current instanceof EOFException
+                    || current instanceof ClosedChannelException) {
                 return true;
             }
             if (current instanceof SocketException) {
@@ -163,7 +191,21 @@ public record ProviderConnectivityPolicy(
                         || message.contains("stream closed")
                         || message.contains("stream ended") || message.contains("stream reset")
                         || message.contains("goaway")
-                        || message.contains("premature eof") || message.contains("no bytes")) {
+                        || message.contains("rst_stream") || message.contains("refused_stream")
+                        || message.contains("enhance_your_calm")
+                        || message.contains("too many concurrent streams")
+                        || message.contains("max concurrent streams")
+                        || message.contains("premature eof") || message.contains("eof reached")
+                        || message.contains("early eof") || message.contains("unexpected eof")
+                        || message.contains("unexpected end") || message.contains("no bytes")
+                        || message.contains("broken pipe") || message.contains("reset by peer")
+                        || message.contains("network is unreachable")
+                        || message.contains("no route to host")
+                        || message.contains("socket closed") || message.contains("channel closed")
+                        || message.contains("read timed out") || message.contains("timed out")
+                        || message.contains("error writing to server")
+                        || message.contains("received fatal alert")
+                        || message.contains("inbound closed")) {
                     return true;
                 }
             }
@@ -178,6 +220,9 @@ public record ProviderConnectivityPolicy(
                     // retry budget instead of ending the conversation.
                     || message.contains("connection closed") || message.contains("connection error")
                     || message.contains("upstream connect error") || message.contains("disconnect/reset")
+                    // Z.AI signals mid-stream transport drops via finish_reason=network_error
+                    // and business code 1234 ("Network error, please try again later").
+                    || message.contains("network_error") || message.contains("network error")
                     // The same Codex proxy failure may arrive in an SSE envelope
                     // or a native CLI exception without an HTTP status.
                     || (message.contains("exceed")
@@ -187,6 +232,13 @@ public record ProviderConnectivityPolicy(
                     // rate-limit envelopes delivered inside a 200 SSE stream.
                     || message.contains("overloaded")
                     || message.contains("rate limit") || message.contains("rate_limit")
+                    || message.contains("too many requests") || message.contains("high concurrency")
+                    || message.contains("try again later")
+                    || message.contains("temporarily unavailable")
+                    || message.contains("service unavailable")
+                    || message.contains("bad gateway") || message.contains("gateway timeout")
+                    || message.contains("server busy") || message.contains("system busy")
+                    || containsZaiTransientCode(message)
                     // OpenRouter wraps a routed upstream failure as
                     // {"error":{"message":"Provider returned error","code":429,...}}
                     // inside a 200 stream: the wrap text carries no rate-limit words
@@ -207,6 +259,74 @@ public record ProviderConnectivityPolicy(
                     // admitting a server-side failure it cannot describe; it is
                     // never a request-shape problem worth dying on immediately.
                     || message.contains("unknown error")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Certificate and trust-configuration failures will never heal on retry; transient
+     * socket drops during TLS handshake (peer reset / EOF / read timeout) will.
+     */
+    private static boolean isTransientTlsHandshakeDrop(Throwable handshakeFailure) {
+        if (isPermanentTlsError(handshakeFailure)) {
+            return false;
+        }
+        String message = normalizedMessage(handshakeFailure);
+        if (message.contains("remote host terminated")
+                || message.contains("connection reset")
+                || message.contains("broken pipe")
+                || message.contains("unexpected eof")
+                || message.contains("read timed out")
+                || message.contains("timed out")) {
+            return true;
+        }
+        for (Throwable cause = handshakeFailure.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof EOFException
+                    || cause instanceof SocketException
+                    || cause instanceof SocketTimeoutException
+                    || cause instanceof ClosedChannelException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPermanentTlsError(Throwable tlsFailure) {
+        for (Throwable current = tlsFailure; current != null; current = current.getCause()) {
+            if (current instanceof CertificateException
+                    || current instanceof CertPathBuilderException
+                    || current instanceof CertPathValidatorException) {
+                return true;
+            }
+            String message = normalizedMessage(current);
+            if (message.contains("pkix")
+                    || message.contains("certification path")
+                    || message.contains("certificate")
+                    || message.contains("bad_certificate")
+                    || message.contains("unknown_ca")
+                    || message.contains("unsupported_protocol")
+                    || message.contains("protocol_version")
+                    || message.contains("no cipher suites")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Z.AI transient business error codes (docs.z.ai/api-reference/api-code):
+     * 1200/1230 (internal API call error), 1234 (network error), 1302 (request rate limit),
+     * 1303 (high concurrency), 1305 (service temporarily overloaded). Quota codes
+     * (1113, 1308-1310, 1314, 1316-1321) are deliberately excluded and classified terminal.
+     */
+    private static boolean containsZaiTransientCode(String normalizedMessage) {
+        for (String code : new String[]{"1200", "1230", "1234", "1302", "1303", "1305"}) {
+            if (normalizedMessage.contains("\"code\":\"" + code + "\"")
+                    || normalizedMessage.contains("\"code\": \"" + code + "\"")
+                    || normalizedMessage.contains("\"code\":" + code)
+                    || normalizedMessage.contains("\"code\": " + code)) {
                 return true;
             }
         }

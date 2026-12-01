@@ -29,6 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -257,6 +258,317 @@ class SystemActivityCoordinatorTest {
         assertFalse(Files.exists(state.resolve("waiters")),
                 "a check after close() must not create a place in line");
         assertFalse(Files.exists(state.resolve(".activities.lock")));
+    }
+
+    @Test
+    void differentLanesAreAdmittedTogether() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator first = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator second = coordinator(state, "project-b", "session-b");
+        try {
+            assertTrue(first.reserve("codex-a", "BUILD", "bash", "cpu build",
+                    List.of("build:cpu")).admitted());
+            assertTrue(second.reserve("codex-b", "BUILD", "bash", "cuda build",
+                    List.of("build:cuda")).admitted());
+            assertEquals(2, first.queryActive().size());
+        } finally {
+            first.close();
+            second.close();
+        }
+    }
+
+    @Test
+    void sameLaneIsRefusedWithBlocker() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator first = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator second = coordinator(state, "project-b", "session-b");
+        try {
+            SystemActivityCoordinator.ReservationResult admitted = first.reserve(
+                    "codex-a", "BUILD", "bash", "cuda build A", List.of("build:cuda"));
+            SystemActivityCoordinator.ReservationResult blocked = second.reserve(
+                    "codex-b", "BUILD", "bash", "cuda build B", List.of("build:cuda"));
+
+            assertTrue(admitted.admitted());
+            assertFalse(blocked.admitted());
+            assertEquals(1, blocked.blockers().size());
+            assertEquals("session-a", blocked.blockers().get(0).getSessionId());
+            assertTrue(blocked.reason().contains("build:cuda"), blocked.reason());
+        } finally {
+            first.close();
+            second.close();
+        }
+    }
+
+    @Test
+    void exclusiveLaneConflictsWithEverything() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator first = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator second = coordinator(state, "project-b", "session-b");
+        try {
+            // Exclusive first, then a named lane: refused.
+            CoordinationActivity exclusive = first.reserve("a", "BUILD", "bash", "exclusive",
+                    List.of("*")).activity();
+            assertFalse(second.reserve("b", "BUILD", "bash", "cpu build",
+                    List.of("build:cpu")).admitted());
+            assertTrue(first.release(exclusive.getActivityId()));
+
+            // Named lane first, then an exclusive reservation: refused.
+            SystemActivityCoordinator.ReservationResult cpu = second.reserve("b", "BUILD", "bash",
+                    "cpu build", List.of("build:cpu"));
+            assertTrue(cpu.admitted());
+            assertFalse(first.reserve("a", "BUILD", "bash", "exclusive again",
+                    List.of("*")).admitted());
+        } finally {
+            first.close();
+            second.close();
+        }
+    }
+
+    @Test
+    void waiterOnlyBlocksConflictingLanes() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator holder = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator waiter = coordinator(state, "project-c", "session-c");
+        SystemActivityCoordinator cpu = coordinator(state, "project-b", "session-b");
+        SystemActivityCoordinator late = coordinator(state, "project-d", "session-d");
+        try {
+            CoordinationActivity running = holder.reserve("a", "BUILD", "bash", "cuda build",
+                    List.of("build:cuda")).activity();
+            assertFalse(waiter.awaitTurn("BUILD", "cuda waiter", List.of("build:cuda")));
+            assertEquals(List.of("session-c"), waiting(holder));
+
+            assertTrue(cpu.reserve("b", "BUILD", "bash", "cpu build",
+                    List.of("build:cpu")).admitted(), "a waiter for build:cuda must not block build:cpu");
+
+            assertTrue(holder.release(running.getActivityId()));
+            SystemActivityCoordinator.ReservationResult jumped = late.reserve("d", "BUILD", "bash",
+                    "cuda build", List.of("build:cuda"));
+            assertFalse(jumped.admitted());
+            assertTrue(jumped.reason().contains("queued ahead"), jumped.reason());
+            assertTrue(waiter.awaitTurn("BUILD", "cuda waiter", List.of("build:cuda")));
+        } finally {
+            holder.close();
+            waiter.close();
+            cpu.close();
+            late.close();
+        }
+    }
+
+    @Test
+    void legacyActivityWithoutLanesIsExclusive() throws Exception {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator legacy = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator other = coordinator(state, "project-b", "session-b");
+        try {
+            assertTrue(legacy.reserve("a", "BUILD", "bash", "legacy build",
+                    List.of("build:cpu")).admitted());
+            // Rewrite the record the way a pre-lanes build wrote it: no "lanes" field.
+            Path record;
+            try (Stream<Path> files = Files.list(state.resolve("activities"))) {
+                record = files.findFirst().orElseThrow();
+            }
+            ObjectNode node = (ObjectNode) JsonUtils.standardMapper().readTree(record.toFile());
+            node.remove("lanes");
+            Files.writeString(record, node.toString());
+
+            assertEquals(List.of("*"), other.queryActive().get(0).getLanes());
+            assertFalse(other.reserve("b", "BUILD", "bash", "cpu build",
+                    List.of("build:cpu")).admitted());
+        } finally {
+            legacy.close();
+            other.close();
+        }
+    }
+
+    private static final ResourceBudget BUDGET = new ResourceBudget(8, 16, List.of(
+            new ResourceBudget.Gpu("0", 22), new ResourceBudget.Gpu("1", 7)));
+
+    private static ResourceWeights weights(double cores, double ramGb) {
+        return new ResourceWeights(cores, ramGb, null, 0, false);
+    }
+
+    private static ResourceWeights gpu(double memGb) {
+        return new ResourceWeights(0, 0, ResourceWeights.ANY_DEVICE, memGb, false);
+    }
+
+    @Test
+    void weightedJobsShareTheBudgetPerDimension() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator a = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator b = coordinator(state, "project-b", "session-b");
+        SystemActivityCoordinator c = coordinator(state, "project-c", "session-c");
+        try {
+            assertTrue(a.reserve("a", "TEST", "bash", "cpu batch", List.of(), weights(4, 8), BUDGET).admitted());
+            assertTrue(b.reserve("b", "TEST", "bash", "cpu batch", List.of(), weights(4, 8), BUDGET).admitted());
+            SystemActivityCoordinator.ReservationResult refused =
+                    c.reserve("c", "TEST", "bash", "cpu batch", List.of(), weights(1, 1), BUDGET);
+            assertFalse(refused.admitted());
+            assertTrue(refused.reason().startsWith("cores:"), refused.reason());
+            assertEquals(2, refused.blockers().size());
+        } finally {
+            a.close();
+            b.close();
+            c.close();
+        }
+    }
+
+    @Test
+    void jobLargerThanTheBudgetRunsAlone() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator a = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator b = coordinator(state, "project-b", "session-b");
+        try {
+            assertTrue(a.reserve("a", "BUILD", "bash", "huge", List.of(), weights(64, 400), BUDGET).admitted(),
+                    "an over-declared job is serialized, not refused forever");
+            assertFalse(b.reserve("b", "TEST", "bash", "small", List.of(), weights(1, 1), BUDGET).admitted());
+        } finally {
+            a.close();
+            b.close();
+        }
+    }
+
+    @Test
+    void weightsOnlyJobHoldsNoLaneButYieldsToExclusive() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator a = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator b = coordinator(state, "project-b", "session-b");
+        try {
+            CoordinationActivity batch = a.reserve("a", "TEST", "bash", "batch", List.of(), weights(2, 2), BUDGET)
+                    .activity();
+            assertEquals(List.of(), batch.getLanes());
+            assertTrue(b.reserve("b", "BUILD", "bash", "cuda build", List.of("build:cuda")).admitted(),
+                    "a weights-only job does not hold a named lane");
+            assertFalse(b.reserve("b", "BUILD", "bash", "release", List.of("*")).admitted(),
+                    "the exclusive lane still excludes a weights-only job");
+        } finally {
+            a.close();
+            b.close();
+        }
+    }
+
+    @Test
+    void gpuAnyIsPlacedOnADeviceThatFits() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator a = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator b = coordinator(state, "project-b", "session-b");
+        SystemActivityCoordinator c = coordinator(state, "project-c", "session-c");
+        SystemActivityCoordinator d = coordinator(state, "project-d", "session-d");
+        try {
+            assertEquals("0", a.reserve("a", "TEST", "bash", "gpu", List.of(), gpu(12), BUDGET)
+                    .activity().getWeights().gpuDevice());
+            assertEquals("0", b.reserve("b", "TEST", "bash", "gpu", List.of(), gpu(6), BUDGET)
+                    .activity().getWeights().gpuDevice());
+            assertEquals("1", c.reserve("c", "TEST", "bash", "gpu", List.of(), gpu(5), BUDGET)
+                    .activity().getWeights().gpuDevice());
+            SystemActivityCoordinator.ReservationResult refused =
+                    d.reserve("d", "TEST", "bash", "gpu", List.of(), gpu(5), BUDGET);
+            assertFalse(refused.admitted());
+            assertTrue(refused.reason().startsWith("gpu 1:"), refused.reason());
+        } finally {
+            a.close();
+            b.close();
+            c.close();
+            d.close();
+        }
+    }
+
+    @Test
+    void measuredRuleCountsDeclarationsNotYetMaterialized() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator a = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator b = coordinator(state, "project-b", "session-b");
+        ResourceBudget roomy = new ResourceBudget(64, 100, List.of());
+        try {
+            // 10 GB available; the admitted job declared 8 GB but has only reached 1 GB.
+            a.setMeasuredProbe(() -> 10 * 1024L, activity -> 1024L);
+            b.setMeasuredProbe(() -> 10 * 1024L, activity -> 1024L);
+            assertTrue(a.reserve("a", "BUILD", "bash", "ramping", List.of(), weights(1, 8), roomy).admitted());
+            SystemActivityCoordinator.ReservationResult refused =
+                    b.reserve("b", "TEST", "bash", "4 GB", List.of(), weights(1, 4), roomy);
+            assertFalse(refused.admitted(), "7 GB of the first job is still to come: 3 GB remain");
+            assertTrue(refused.reason().contains("once admitted jobs reach their declarations"), refused.reason());
+            assertTrue(b.reserve("b", "TEST", "bash", "2 GB", List.of(), weights(1, 2), roomy).admitted());
+        } finally {
+            a.close();
+            b.close();
+        }
+    }
+
+    @Test
+    void smallJobOvertakesAWaiterThatCannotStart() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator holder = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator big = coordinator(state, "project-w", "session-w");
+        SystemActivityCoordinator small = coordinator(state, "project-s", "session-s");
+        try {
+            assertTrue(holder.reserve("a", "BUILD", "bash", "build", List.of(), weights(2, 12), BUDGET).admitted());
+            assertFalse(big.awaitTurn("BUILD", "needs 8 GB", List.of(), weights(2, 8), BUDGET));
+            assertTrue(small.reserve("s", "TEST", "bash", "needs 4 GB", List.of(), weights(1, 4), BUDGET).admitted(),
+                    "a waiter blocked on capacity must not hold back work that fits beside the running job");
+        } finally {
+            holder.close();
+            big.close();
+            small.close();
+        }
+    }
+
+    @Test
+    void longWaiterBecomesAReservationAndIsNotOvertaken() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator holder = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator big = coordinator(state, "project-w", "session-w");
+        SystemActivityCoordinator small = coordinator(state, "project-s", "session-s");
+        try {
+            small.setReserveAfterSeconds(0);
+            assertTrue(holder.reserve("a", "BUILD", "bash", "build", List.of(), weights(2, 12), BUDGET).admitted());
+            assertFalse(big.awaitTurn("BUILD", "needs 8 GB", List.of(), weights(2, 8), BUDGET));
+            SystemActivityCoordinator.ReservationResult refused =
+                    small.reserve("s", "TEST", "bash", "needs 4 GB", List.of(), weights(1, 4), BUDGET);
+            assertFalse(refused.admitted());
+            assertTrue(refused.reason().contains("reservation of session-w"), refused.reason());
+        } finally {
+            holder.close();
+            big.close();
+            small.close();
+        }
+    }
+
+    @Test
+    void readersShareALaneAndExcludeItsWriter() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator a = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator b = coordinator(state, "project-b", "session-b");
+        SystemActivityCoordinator c = coordinator(state, "project-c", "session-c");
+        try {
+            assertTrue(a.reserve("a", "TEST", "bash", "batch", List.of("pt-classes:read")).admitted());
+            assertTrue(b.reserve("b", "TEST", "bash", "batch", List.of("pt-classes:read")).admitted());
+            SystemActivityCoordinator.ReservationResult writer =
+                    c.reserve("c", "BUILD", "bash", "test compile", List.of("pt-classes"));
+            assertFalse(writer.admitted());
+            assertTrue(writer.reason().contains("pt-classes"), writer.reason());
+        } finally {
+            a.close();
+            b.close();
+            c.close();
+        }
+    }
+
+    @Test
+    void waiterRecordsItsDeclaredWeights() {
+        Path state = tempDir.resolve("system-state");
+        SystemActivityCoordinator holder = coordinator(state, "project-a", "session-a");
+        SystemActivityCoordinator waiter = coordinator(state, "project-w", "session-w");
+        try {
+            assertTrue(holder.reserve("a", "BUILD", "bash", "build", List.of("build:cuda")).admitted());
+            ResourceWeights declared = new ResourceWeights(4, 12, ResourceWeights.ANY_DEVICE, 12, false);
+            assertFalse(waiter.awaitTurn("BUILD", "cuda", List.of("build:cuda"), declared, BUDGET));
+            SystemActivityCoordinator.Waiter queued = holder.queryWaiters().get(0);
+            assertEquals(declared, queued.weights());
+            assertEquals(List.of("build:cuda"), queued.lanes());
+        } finally {
+            holder.close();
+            waiter.close();
+        }
     }
 
     private static List<String> waiting(SystemActivityCoordinator coordinator) {

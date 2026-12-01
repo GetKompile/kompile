@@ -5,11 +5,13 @@ import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.agent.DirectSubagentRunner;
 import ai.kompile.cli.main.chat.agent.DirectSubagentSupervision;
+import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.agent.SubagentRunner;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.FailureKind;
 import ai.kompile.cli.main.chat.config.ModelRouting;
 import ai.kompile.cli.main.chat.config.SubagentChatConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.agent.ProjectChatContext;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConversationContext;
@@ -39,11 +41,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** MCP adapter for Kompile's chat harness, including its provider-owned subscription transports. */
 class KompileNativeTaskRunner {
+    static final String TASK_SESSION_PREFIX = "kompile-task-";
+
+    /**
+     * Which chat a task's worker cost rolls up under: the dispatching context's own choice, else the
+     * chat that launched this MCP server ({@code KOMPILE_PARENT_SESSION_ID}), else the dispatching
+     * context's session. Null when none is known (the worker then rolls up under its task session).
+     */
+    static String usageParent(ToolContext parentContext, String launchingChat) {
+        if (parentContext != null && parentContext.getUsageParentSessionId() != null) {
+            return parentContext.getUsageParentSessionId();
+        }
+        if (launchingChat != null && !launchingChat.isBlank()) return launchingChat;
+        return parentContext == null ? null : parentContext.getSessionId();
+    }
+
     private final Path workDir;
     private final RoleManager roles;
     private final BackgroundProcessManager processes;
     private final CoordinationStateManager coordinator;
     private final TerminalRenderer renderer;
+    /** E2: the live child's resumable session id, set when it starts; null before/after. */
+    private volatile String lastChildSessionId;
 
     KompileNativeTaskRunner(Path workDir, RoleManager roles, BackgroundProcessManager processes,
                             CoordinationStateManager coordinator, TerminalRenderer renderer) {
@@ -91,6 +110,22 @@ class KompileNativeTaskRunner {
     ChatConfig loadConfiguration() {
         ChatConfig session = ChatConfig.loadParentSession();
         return session != null ? session : ChatConfig.loadOrFromEnv(workDir);
+    }
+
+    /** The resumable session id of the most recent child this runner started, or null. */
+    String lastChildSessionId() {
+        return lastChildSessionId;
+    }
+
+    /** E6: persist the child's live usage snapshot onto its task record for task_transcript. */
+    private void recordUsageSnapshot(String childId, Map<String, String> metadata) {
+        if (metadata == null || !metadata.containsKey("input_tokens") || workDir == null) return;
+        try {
+            String json = JsonUtils.standardMapper().writeValueAsString(metadata);
+            TaskLineage.registry(workDir).update(childId, record -> record.setUsageSnapshot(json));
+        } catch (Exception bestEffort) {
+            // Usage display is best effort; never break the dispatch.
+        }
     }
 
     ToolRegistry createRegistry(ChatConfig config, AgentRegistry agents, PermissionService permissions) {
@@ -156,8 +191,11 @@ class KompileNativeTaskRunner {
 
     private String run(AgentConfig request, String prompt, AtomicBoolean cancelled, String resumeSessionId, ToolContext parentContext) throws Exception {
         if (cancelled.get()) throw new InterruptedException("Native Kompile task cancelled");
-        ChatConfig config = SubagentChatConfig.configure(loadConfiguration(), request.getProviderOverride(),
-                request.getModelOverride(), request.getThinkingOverride(), request.getAuthenticationMethodOverride());
+        // The child's own route and login (never the delegating chat's credential).
+        ChatConfig config = SubagentChatConfig.forSubagent(loadConfiguration(),
+                SubagentRoutes.load().routeFor(DirectSubagentRunner.routeKey(request, request.getWorkflowParticipant())),
+                request.getProviderOverride(), request.getModelOverride(), request.getThinkingOverride(),
+                request.getAuthenticationMethodOverride(), request.getCredentialOverride());
         if ("passthrough".equalsIgnoreCase(config.getChatMode()) || !config.isValid()) {
             throw new IllegalStateException("Incomplete Kompile chat configuration for provider '"
                     + config.getProvider() + "'. Run kompile chat --setup; no vendor CLI fallback was attempted.");
@@ -169,14 +207,23 @@ class KompileNativeTaskRunner {
                 .isSubagent(true).canSpawnSubagents(false).roleName(request.getRoleName())
                 .modelOverride(config.getModel()).thinkingOverride(config.getThinking())
                 .providerOverride(config.getProvider()).authenticationMethodOverride(config.getAuthenticationMethod())
-                .workflowParticipant(request.getWorkflowParticipant()).build();
+                .credentialOverride(config.getCredentialName())
+                .workflowParticipant(request.getWorkflowParticipant())
+                // E1: the dispatch's budget fields ride to the child; the harness caps them.
+                .tokenBudget(request.getTokenBudget()).costBudgetUsd(request.getCostBudgetUsd())
+                .contextCeilingTok(request.getContextCeilingTok())
+                .budgetComponents(request.getBudgetComponents())
+                // The dispatcher's preload choice; null resolves to the configured default.
+                .preloadTools(request.getPreloadTools()).build();
         PermissionService permissions = new PermissionService();
         permissions.setAutoApproveAll(true); // Same full-access contract as managed MCP delegation.
         ToolRegistry tools = createRegistry(config, agents, permissions);
         SubagentRunner runner = tools.getSubagentRunner();
-        String sessionId = "kompile-task-" + UUID.randomUUID();
+        String sessionId = TASK_SESSION_PREFIX + UUID.randomUUID();
         ToolContext context = new ToolContext(parentContext == null ? sessionId : parentContext.getSessionId(), child, permissions, workDir, tools);
         context.linkAbortSignal(cancelled);
+        // The worker's cost belongs to the chat that asked for this task, not to the task session.
+        context.setUsageParentSessionId(usageParent(parentContext, SessionEnvironment.get("KOMPILE_PARENT_SESSION_ID")));
         if (parentContext != null) {
             context.linkAbortCheck(parentContext::isAborted);
             context.setSubagentSupervision(parentContext.getSubagentSupervision());
@@ -207,77 +254,46 @@ class KompileNativeTaskRunner {
             if (log != null) processes.appendVirtualOutput(log.getId(), text);
             else System.err.println(text);
         });
-        var transcriptMetadata = new java.util.concurrent.atomic.AtomicReference<Map<String, String>>(Map.of());
+        var childId = new java.util.concurrent.atomic.AtomicReference<String>();
+        var transcriptPublisher = new ChildTranscriptPublisher(processes, coordinator, log, () -> {
+            String id = childId.get();
+            return id == null ? null : runner.transcriptOf(id);
+        });
         runner.setLifecycleListener(new SubagentRunner.LifecycleListener() {
-            private String childId;
-            private boolean ended;
-            private boolean publicationQueued;
-            private long transcriptRevision;
             public synchronized void onSubagentStart(String id, String type, String description) {
-                childId = id;
+                childId.set(id);
+                lastChildSessionId = id;
                 if (log != null && runner.transcriptOf(id) != null) {
                     processes.setVirtualTranscript(log.getId(), runner.transcriptOf(id));
                 }
                 // The child's record is the one its caller finds; point it at this live log.
                 if (log != null) {
-                    Path snapshot = log.getOutputFile().resolveSibling(log.getOutputFile().getFileName() + ".transcript.json");
-                    TaskLineage.attachOutput(workDir, id, log.getOutputFile().toString(), snapshot.toString());
+                    TaskLineage.attachOutput(workDir, id, log.getOutputFile().toString(),
+                            ChildTranscriptPublisher.snapshotFile(log).toString());
                 }
-                queuePublication();
+                transcriptPublisher.changed();
             }
-            public synchronized void onSubagentEnd(String id) {
-                ended = true;
-                publishTranscript();
+            public void onSubagentEnd(String id) {
+                transcriptPublisher.ended();
             }
             public synchronized void onSubagentMetadata(String id, Map<String, String> metadata) {
                 if (log == null) return;
                 Map<String, String> snapshot = new java.util.LinkedHashMap<>(log.getMetadata());
                 snapshot.putAll(metadata);
                 processes.updateVirtual(log.getId(), null, snapshot, false);
-                queuePublication();
-            }
-            private synchronized void queuePublication() {
-                if (log != null && !publicationQueued && !ended) {
-                    publicationQueued = true;
-                    java.util.concurrent.CompletableFuture.delayedExecutor(250, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            .execute(() -> publishPending());
-                }
-            }
-            private void publishTranscript() {
-                var transcript = childId == null ? null : runner.transcriptOf(childId);
-                if (log == null || transcript == null) return;
-                Path file = log.getOutputFile().resolveSibling(log.getOutputFile().getFileName() + ".transcript.json");
-                try {
-                    transcript.writeSnapshot(file);
-                    Map<String, String> snapshot = new java.util.LinkedHashMap<>(log.getMetadata());
-                    var reference = Map.of("transcript_file", file.toAbsolutePath().toString(),
-                            "transcript_revision", Long.toString(++transcriptRevision));
-                    transcriptMetadata.set(reference);
-                    snapshot.putAll(reference);
-                    processes.updateVirtual(log.getId(), null, snapshot, false);
-                } catch (java.io.IOException failure) {
-                    processes.appendVirtualOutput(log.getId(), "Child transcript snapshot unavailable: " + failure.getMessage());
-                }
-            }
-            private synchronized void publishPending() {
-                publicationQueued = false;
-                // The terminal path flushes the final snapshot. Never resurrect a finished child.
-                if (!ended && log.isRunning()) {
-                    publishTranscript();
-                    if (coordinator != null) coordinator.updateProcessState(
-                            log.getId(), "RUNNING", null, null, log.getMetadata());
-                }
+                transcriptPublisher.changed();
+                recordUsageSnapshot(id, metadata);
             }
             public void onSubagentActivity(String id, String summary, String detail) {
                 if (log != null && detail != null && !detail.isBlank()) {
                     processes.appendVirtualOutput(log.getId(), detail);
-                    queuePublication();
+                    transcriptPublisher.changed();
                 }
             }
             public void onSubagentOutput(String id, String chunk) {
                 if (log != null && chunk != null) {
                     processes.appendVirtualOutputChunk(log.getId(), chunk);
-                    queuePublication();
+                    transcriptPublisher.changed();
                 }
             }
         });
@@ -311,7 +327,7 @@ class KompileNativeTaskRunner {
                         // A user kill may settle the row before onSubagentEnd. Publish its
                         // final display reference without mutating or resurrecting that row.
                         Map<String, String> metadata = new java.util.LinkedHashMap<>(log.getMetadata());
-                        metadata.putAll(transcriptMetadata.get());
+                        metadata.putAll(transcriptPublisher.reference());
                         coordinator.updateProcessState(log.getId(), log.getState().name(),
                                 log.getEndTime(), log.getExitCode(), metadata);
                     }
@@ -332,9 +348,11 @@ class KompileNativeTaskRunner {
                     && rejected.failureKind() == FailureKind.QUOTA_EXHAUSTED) {
                 return "The quota of " + config.describeLogin() + " on " + config.getProvider()
                         + " is exhausted: retrying it with any model fails the same way until it resets. "
-                        + "Failover found no other usable login for this route (stored credentials: "
-                        + "`kompile auth list`; fallback routes: /subagent-config), so choose another provider "
-                        + "with resolve_model. Do not substitute the vendor Agent tool.";
+                        + "Subagents fail over only to configured fallback routes, and none was usable "
+                        + "(subagent routes and fallbacks: /subagent-config; stored credentials: `kompile auth list`). "
+                        + "Retry with credential=<name> of another stored login, configure another subagent route, "
+                        + "or choose another provider with resolve_model. "
+                        + "Do not substitute the vendor Agent tool.";
             }
         }
         return "Use resolve_model with this provider/authentication_method, then retry Kompile task with "

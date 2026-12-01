@@ -1,0 +1,1199 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+import { CommonModule } from '@angular/common';
+import { Component, OnDestroy, OnInit } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { MatButtonModule } from '@angular/material/button';
+import { MatCardModule } from '@angular/material/card';
+import { MatCheckboxModule } from '@angular/material/checkbox';
+import { MatChipsModule } from '@angular/material/chips';
+import { MatFormFieldModule } from '@angular/material/form-field';
+import { MatIconModule } from '@angular/material/icon';
+import { MatInputModule } from '@angular/material/input';
+import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
+import { MatSelectModule } from '@angular/material/select';
+import { MatSlideToggleModule } from '@angular/material/slide-toggle';
+import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
+import { MatTabsModule } from '@angular/material/tabs';
+import { finalize } from 'rxjs/operators';
+import {
+  BlobStoresResponse,
+  DiscoveredBackend,
+  DiscoveredPeerEntry,
+  HarnessSourceEntry,
+  HarnessSourcesService,
+  HuggingFaceModelEntry,
+  LocalModelEntry,
+  LocalModelsStatusResponse,
+  PeerArtifactsResponse,
+  PeerArtifactTransferResult,
+  PeerListEntry,
+  PeerListenerStatus,
+  PeerListResponse,
+  PeerModelEntry,
+  PeerModelsResponse,
+  SourceCatalogItem,
+  SourceCatalogResponse,
+  SourceInstallResponse,
+  SourceItemEntry,
+  SourceReadResponse,
+  SourceSearchHit,
+  SourceSearchResponse,
+  TransferResponse
+} from './sources-page.service';
+
+@Component({
+  selector: 'app-sources-page',
+  standalone: true,
+  imports: [
+    CommonModule,
+    FormsModule,
+    MatButtonModule,
+    MatCardModule,
+    MatCheckboxModule,
+    MatChipsModule,
+    MatFormFieldModule,
+    MatIconModule,
+    MatInputModule,
+    MatProgressSpinnerModule,
+    MatSelectModule,
+    MatSlideToggleModule,
+    MatSnackBarModule,
+    MatTabsModule
+  ],
+  templateUrl: './sources-page.component.html',
+  styleUrls: ['./sources-page.component.css']
+})
+export class SourcesPageComponent implements OnInit, OnDestroy {
+  readonly allComponents = [
+    'memories', 'transcripts', 'skills', 'roles',
+    'prompts', 'provider-skills', 'agents', 'config', 'extensions'
+  ];
+  readonly sourceTypes = ['peer', 'blob-store', 'github-releases', 'local-dir', 'external-harness'];
+  readonly catalogKindOptions = ['all', 'local-runtime', 'backend-libs', 'extension', 'distribution'];
+
+  // Source-backed runtimes & extensions catalog panel
+  selectedCatalogSource = '';
+  catalogKindFilter = 'all';
+  catalogCompatibleOnly = false;
+  catalogLoading = false;
+  catalogBusyId = '';
+  sourceCatalog: SourceCatalogResponse | null = null;
+  lastSourceInstall: SourceInstallResponse | null = null;
+
+  activeTab = 0;
+  loading = false;
+  autoRefresh = true;
+  private pollHandle: ReturnType<typeof setInterval> | null = null;
+  private readonly peerProbing = new Set<string>();
+  busy = false;
+  error = '';
+
+  sources: HarnessSourceEntry[] = [];
+  discovered: DiscoveredBackend[] = [];
+  peers: PeerListResponse['peers'] = [];
+  localHomeId = '';
+  localKompileHome = '';
+  localPlatform = '';
+  localBackendProfile = '';
+  localInstalledVariant = '';
+  localInstalledArtifacts: string[] = [];
+  localInstalledPlugins: string[] = [];
+  localIdentityInitialized = false;
+  localFingerprint = '';
+  localTokenFile = '';
+  peerStatusMap: Record<string, any> = {};
+
+  // Backend, native runtime & plugins distribution panel
+  readonly artifactFamilyOptions: Array<{ id: string; label: string; hint: string }> = [
+    { id: 'local-runtime', label: 'Native Runtime', hint: 'lib/kompile-local-runtime.jar (ND4J / graph / embeddings)' },
+    { id: 'backend-libs', label: 'Backend Libs', hint: 'lib/backends/* native accelerator libraries' },
+    { id: 'plugins', label: 'CLI Plugins', hint: 'extensions/* installed CLI plugins' },
+    { id: 'harness', label: 'Slim Harness', hint: 'launcher + cli-harness + chat-harness' },
+    { id: 'cli', label: 'Full CLI', hint: 'lib/kompile-cli.jar' },
+    { id: 'chat', label: 'Full Chat', hint: 'lib/kompile-chat.jar' },
+    { id: 'serving', label: 'Serving', hint: 'model-serving + pipeline-serving jars' }
+  ];
+  readonly backendOverrideOptions = ['auto', 'cpu', 'cuda-12.6', 'cuda-12.9', 'cuda-13.1', 'vulkan', 'zluda'];
+  selectedDistributionPeer = '';
+  peerArtifactsLoading = false;
+  peerArtifactsBusy = false;
+  peerArtifactsInfo: PeerArtifactsResponse | null = null;
+  selectedArtifactFamilies: Record<string, boolean> = {
+    'local-runtime': true,
+    'backend-libs': false,
+    'plugins': true,
+    'harness': false,
+    'cli': false,
+    'chat': false,
+    'serving': false
+  };
+  artifactBackendOverride = 'auto';
+  lastArtifactTransfer: PeerArtifactTransferResult | null = null;
+  sourceHealthMap: Record<string, any> = {};
+  blobStores: BlobStoresResponse['stores'] = [];
+  blobStoreHealthMap: Record<string, any> = {};
+
+  // Add Source form
+  newName = '';
+  newType = 'blob-store';
+  newRef = '';
+  newMode = 'read-write';
+  newPriority = 100;
+  newPrefix = '';
+  newComponents: Record<string, boolean> = {
+    memories: true, transcripts: true, skills: true, roles: true,
+    prompts: true, 'provider-skills': false, agents: true, config: true, extensions: false
+  };
+
+  // Browse & Pull/Push tab
+  browseSource = 'local';
+  browseComponent = 'memories';
+  browsePrefix = '';
+  browseQuery = '';
+  browseOffset = 0;
+  readonly browsePageSize = 100;
+  browseTotalCount = 0;
+  browseHasMore = false;
+  browseItems: SourceItemEntry[] = [];
+  browseLoading = false;
+  selectedItem: SourceReadResponse | null = null;
+  lastTransfer: TransferResponse | null = null;
+  writePath = '';
+  writeContent = '';
+  showWritePanel = false;
+
+  // Federated Search tab
+  searchQuery = '';
+  searchSource = 'all';
+  searchIncludeLocal = true;
+  searchComponents: Record<string, boolean> = {
+    memories: true, transcripts: true, skills: true, roles: false,
+    prompts: false, 'provider-skills': false, agents: false, config: false, extensions: false
+  };
+  searchLoading = false;
+  searchResult: SourceSearchResponse | null = null;
+
+  // Local Peer Listener state & form
+  readonly listenerComponentOptions = [
+    'skills', 'memories', 'roles', 'prompts', 'provider-skills',
+    'agents', 'config', 'extensions', 'transcripts', 'judge-records'
+  ];
+  peerListener: PeerListenerStatus | null = null;
+  listenerBusy = false;
+  showListenerLog = false;
+  listenerBind = '0.0.0.0';
+  listenerPort = 7337;
+  listenerComponents: Record<string, boolean> = {
+    skills: true, memories: true, roles: true, prompts: false, 'provider-skills': false,
+    agents: false, config: false, extensions: false, transcripts: true, 'judge-records': false
+  };
+  listenerAllowSearch = true;
+  listenerAllowArtifacts = false;
+  listenerAllowModels = false;
+  listenerAllowDelete = false;
+  listenerAllowJudge = false;
+  listenerBroadcast = true;
+
+  // Local & Peer Models tab state
+  localModelsStatus: LocalModelsStatusResponse | null = null;
+  localModels: LocalModelEntry[] = [];
+  localModelsLoading = false;
+  localModelBusyId = '';
+  hfQuery = 'Qwen2.5';
+  hfGgufOnly = true;
+  hfSearchLoading = false;
+  hfResults: HuggingFaceModelEntry[] = [];
+  hfSearched = false;
+  hfCustomRepo = '';
+  peerModelsResponse: PeerModelsResponse | null = null;
+  peerModelsLoading = false;
+
+  // LAN peer auto-discovery
+  discoveredPeers: DiscoveredPeerEntry[] = [];
+  peerDiscoverLoading = false;
+  peerDiscoverScanned = false;
+
+  // Connect Peer form
+  peerName = '';
+  peerAddress = '';
+  peerFingerprint = '';
+  peerTokenFile = '';
+  peerAutoAttach = true;
+
+  // Add Blob Store form
+  blobName = '';
+  blobProvider = 'filesystem';
+  blobLocalPath = '';
+  blobEndpoint = '';
+  blobBucket = '';
+  blobRegion = 'auto';
+  blobPrefix = '';
+  blobFingerprint = '';
+  blobSecretFile = '';
+  blobUseEnvCredentials = false;
+  blobReadOnly = false;
+  blobAutoAttach = true;
+
+  constructor(
+    private readonly api: HarnessSourcesService,
+    private readonly snackBar: MatSnackBar
+  ) {}
+
+  ngOnInit(): void {
+    this.refreshAll(false);
+    this.configurePolling();
+  }
+
+  ngOnDestroy(): void {
+    this.stopPolling();
+  }
+
+  toggleAutoRefresh(): void {
+    this.configurePolling();
+  }
+
+  onTabChange(index: number): void {
+    this.activeTab = index;
+    if (index === 1 && this.browseItems.length === 0) {
+      this.loadBrowseItems();
+    } else if (index === 3) {
+      this.probeAllPeers(true);
+    } else if (index === 4) {
+      this.refreshLocalModels(false);
+      this.refreshPeerModels(true);
+    }
+  }
+
+  private configurePolling(): void {
+    this.stopPolling();
+    if (this.autoRefresh) {
+      this.pollHandle = setInterval(() => {
+        if (document.visibilityState === 'hidden' || this.loading || this.busy || this.listenerBusy) return;
+        this.refreshAll(true);
+      }, 10_000);
+    }
+  }
+
+  private stopPolling(): void {
+    if (this.pollHandle !== null) {
+      clearInterval(this.pollHandle);
+      this.pollHandle = null;
+    }
+  }
+
+  refreshAll(silent = false): void {
+    if (!silent) {
+      this.loading = true;
+      this.error = '';
+    }
+    this.api.status(silent).pipe(finalize(() => { if (!silent) this.loading = false; })).subscribe({
+      next: res => {
+        this.sources = res.sources || [];
+        this.discovered = (res.discovered || []).filter(d => !d.alreadyAttached);
+        if (this.browseSource === 'local' && this.sources.length > 0) {
+          this.browseSource = this.sources[0].name;
+        }
+      },
+      error: err => { if (!silent) this.error = this.errMsg(err, 'Could not load harness sources.'); }
+    });
+    this.api.listPeers(silent).subscribe({
+      next: res => {
+        if (res.localHomeId) this.localHomeId = res.localHomeId;
+        if (res.localKompileHome) this.localKompileHome = res.localKompileHome;
+        if (res.localPlatform) this.localPlatform = res.localPlatform;
+        if (res.localBackendProfile) this.localBackendProfile = res.localBackendProfile;
+        if (res.localInstalledVariant !== undefined) this.localInstalledVariant = res.localInstalledVariant || '';
+        if (Array.isArray(res.localInstalledArtifacts)) this.localInstalledArtifacts = res.localInstalledArtifacts;
+        if (Array.isArray(res.localInstalledPlugins)) this.localInstalledPlugins = res.localInstalledPlugins;
+        this.localIdentityInitialized = !!res.localIdentityInitialized;
+        this.localFingerprint = res.localFingerprint || '';
+        this.localTokenFile = res.localTokenFile || '';
+        this.peers = res.peers || [];
+        if (this.activeTab === 3 && this.peers.length > 0) {
+          this.probeAllPeers(true);
+        }
+      },
+      error: () => { /* Peer store optional */ }
+    });
+    this.api.getPeerListenerStatus(silent).subscribe({
+      next: res => this.applyListenerStatus(res),
+      error: () => { /* Listener status optional */ }
+    });
+    this.api.listBlobStores(silent).subscribe({
+      next: res => this.blobStores = res.stores || [],
+      error: () => { /* Blob store optional */ }
+    });
+  }
+
+  probeAllPeers(silent = false): void {
+    for (const p of this.peers || []) {
+      const name = this.peerKey(p);
+      if (!name || this.peerProbing.has(name)) continue;
+      this.peerProbing.add(name);
+      this.api.peerStatus(name, true)
+        .pipe(finalize(() => this.peerProbing.delete(name)))
+        .subscribe({
+          next: res => { this.peerStatusMap[name] = res; },
+          error: err => { this.peerStatusMap[name] = { ok: false, error: this.errMsg(err, 'Unreachable') }; }
+        });
+    }
+    if (!silent && this.peers && this.peers.length > 0) {
+      this.notify(`Checking reachability of ${this.peers.length} peer(s)…`);
+    }
+  }
+
+  isProbingPeer(name: string): boolean {
+    return this.peerProbing.has(name);
+  }
+
+  get browseSourceOptions(): string[] {
+    return ['local', ...this.sources.map(s => s.name)];
+  }
+
+  get selectedBrowseEntry(): HarnessSourceEntry | undefined {
+    return this.sources.find(s => s.name === this.browseSource);
+  }
+
+  get canWriteSelectedSource(): boolean {
+    if (this.browseSource === 'local') return true;
+    const entry = this.selectedBrowseEntry;
+    return !!entry && entry.enabled && entry.mode !== 'read-only';
+  }
+
+  autoAttachAll(): void {
+    this.busy = true;
+    this.api.autoAttach(true).pipe(finalize(() => this.busy = false)).subscribe({
+      next: res => {
+        this.notify(`Attached ${res.attachedCount ?? 0} source(s)`);
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Auto-attach failed.')
+    });
+  }
+
+  attachDiscovered(item: DiscoveredBackend): void {
+    this.busy = true;
+    this.api.addSource({
+      name: item.suggestedName,
+      type: item.type,
+      ref: item.ref,
+      mode: item.mode,
+      components: item.components,
+      description: item.detail
+    }).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Attached source '${item.suggestedName}'`);
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Could not attach source.')
+    });
+  }
+
+  addSource(): void {
+    const picked = this.allComponents.filter(c => this.newComponents[c]);
+    if (!this.newName.trim() || !this.newRef.trim()) {
+      this.error = 'Name and target ref are required.';
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    const isGitHub = this.newType === 'github-releases';
+    this.api.addSource({
+      name: this.newName.trim(),
+      type: this.newType,
+      ref: this.newRef.trim(),
+      mode: isGitHub ? 'read-only' : this.newMode,
+      components: isGitHub ? ['extensions'] : (picked.length > 0 ? picked : ['memories', 'transcripts']),
+      priority: this.newPriority,
+      prefix: this.newPrefix.trim() || undefined
+    }).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Added source '${this.newName.trim()}'`);
+        this.newName = '';
+        this.newRef = '';
+        this.newPrefix = '';
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to add source.')
+    });
+  }
+
+  toggleSourceEnabled(src: HarnessSourceEntry): void {
+    this.busy = true;
+    this.api.configureSource(src.name, { enabled: !src.enabled })
+      .pipe(finalize(() => this.busy = false))
+      .subscribe({
+        next: () => {
+          this.notify(`${src.name} ${!src.enabled ? 'enabled' : 'disabled'}`);
+          this.refreshAll();
+        },
+        error: err => this.error = this.errMsg(err, 'Update failed.')
+      });
+  }
+
+  removeSource(name: string): void {
+    this.busy = true;
+    this.api.removeSource(name).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Removed source '${name}'`);
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Remove failed.')
+    });
+  }
+
+  testSource(name?: string): void {
+    this.busy = true;
+    this.api.testSources(name).pipe(finalize(() => this.busy = false)).subscribe({
+      next: res => {
+        for (const r of (res.results || [])) {
+          if (r.id) this.sourceHealthMap[r.id] = r;
+        }
+        this.notify(res.ok ? 'Source check passed' : 'One or more sources reported errors');
+      },
+      error: err => this.error = this.errMsg(err, 'Connectivity check failed.')
+    });
+  }
+
+  openInBrowser(sourceName: string, component?: string): void {
+    this.browseSource = sourceName;
+    if (component) this.browseComponent = component;
+    this.browseOffset = 0;
+    this.activeTab = 1;
+    this.loadBrowseItems(true);
+  }
+
+  loadBrowseItems(resetPage = true): void {
+    if (resetPage) {
+      this.browseOffset = 0;
+    }
+    this.browseLoading = true;
+    this.error = '';
+    this.selectedItem = null;
+    this.lastTransfer = null;
+    this.api.listItems(
+      this.browseSource,
+      this.browseComponent,
+      this.browsePrefix,
+      this.browseQuery,
+      this.browseOffset,
+      this.browsePageSize
+    )
+      .pipe(finalize(() => this.browseLoading = false))
+      .subscribe({
+        next: res => {
+          this.browseItems = res.items || [];
+          this.browseTotalCount = res.totalCount ?? this.browseItems.length;
+          this.browseOffset = res.offset ?? this.browseOffset;
+          this.browseHasMore = !!res.hasMore;
+        },
+        error: err => {
+          this.browseItems = [];
+          this.browseTotalCount = 0;
+          this.browseHasMore = false;
+          this.error = this.errMsg(err, 'Could not list component items.');
+        }
+      });
+  }
+
+  prevBrowsePage(): void {
+    if (this.browseOffset <= 0 || this.browseLoading) return;
+    this.browseOffset = Math.max(0, this.browseOffset - this.browsePageSize);
+    this.loadBrowseItems(false);
+  }
+
+  nextBrowsePage(): void {
+    if (!this.browseHasMore || this.browseLoading) return;
+    this.browseOffset += this.browsePageSize;
+    this.loadBrowseItems(false);
+  }
+
+  get browseRangeLabel(): string {
+    if (this.browseTotalCount <= 0 || this.browseItems.length === 0) return '0 items';
+    const start = this.browseOffset + 1;
+    const end = this.browseOffset + this.browseItems.length;
+    return `${start}–${end} of ${this.browseTotalCount}`;
+  }
+
+  readItem(path: string, offset = 1): void {
+    this.readFromSource(this.browseSource, this.browseComponent, path, offset);
+  }
+
+  readFromSource(source: string, component: string, path: string, offset = 1): void {
+    this.busy = true;
+    this.error = '';
+    this.api.readItem(source, component, path, offset, 200)
+      .pipe(finalize(() => this.busy = false))
+      .subscribe({
+        next: res => {
+          if (offset > 1 && this.selectedItem && this.selectedItem.path === path && this.selectedItem.source === source) {
+            this.selectedItem = {
+              ...res,
+              content: this.selectedItem.content + '\n' + res.content,
+              offset: this.selectedItem.offset,
+              returnedLines: this.selectedItem.returnedLines + res.returnedLines
+            };
+          } else {
+            this.selectedItem = res;
+          }
+        },
+        error: err => this.error = this.errMsg(err, 'Could not read item.')
+      });
+  }
+
+  loadMoreSelected(): void {
+    if (!this.selectedItem || !this.selectedItem.truncated) return;
+    const nextOffset = this.selectedItem.offset + this.selectedItem.returnedLines;
+    this.readFromSource(this.selectedItem.source, this.selectedItem.component, this.selectedItem.path, nextOffset);
+  }
+
+  pullItems(source: string, components: string[], paths: string[], apply: boolean): void {
+    this.busy = true;
+    this.error = '';
+    this.api.pull(source, components, paths, apply)
+      .pipe(finalize(() => this.busy = false))
+      .subscribe({
+        next: res => {
+          this.lastTransfer = res;
+          this.notify(apply
+            ? `Pulled ${res.itemCount} item(s) from '${source}' into local Kompile home`
+            : `Preview: ${res.itemCount} item(s) would be pulled from '${source}'`);
+        },
+        error: err => this.error = this.errMsg(err, 'Pull failed.')
+      });
+  }
+
+  pushItems(source: string, components: string[], paths: string[], apply: boolean): void {
+    this.busy = true;
+    this.error = '';
+    this.api.push(source, components, paths, apply)
+      .pipe(finalize(() => this.busy = false))
+      .subscribe({
+        next: res => {
+          this.lastTransfer = res;
+          this.notify(apply
+            ? `Pushed ${res.itemCount} local item(s) to '${source}'`
+            : `Preview: ${res.itemCount} local item(s) would be pushed to '${source}'`);
+          if (apply && this.browseSource === source) {
+            this.loadBrowseItems();
+          }
+        },
+        error: err => this.error = this.errMsg(err, 'Push failed.')
+      });
+  }
+
+  writeComponentItem(): void {
+    if (!this.writePath.trim()) {
+      this.error = 'Relative item path is required (e.g. feedback_note.md or my-skill/SKILL.md).';
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    this.api.writeItem(this.browseSource, this.browseComponent, this.writePath.trim(), this.writeContent)
+      .pipe(finalize(() => this.busy = false))
+      .subscribe({
+        next: () => {
+          this.notify(`Wrote ${this.browseComponent}/${this.writePath.trim()} to '${this.browseSource}'`);
+          this.showWritePanel = false;
+          this.writePath = '';
+          this.writeContent = '';
+          this.loadBrowseItems();
+        },
+        error: err => this.error = this.errMsg(err, 'Write failed.')
+      });
+  }
+
+  runSearch(): void {
+    if (!this.searchQuery.trim()) return;
+    const comps = this.allComponents.filter(c => this.searchComponents[c]);
+    this.searchLoading = true;
+    this.error = '';
+    this.api.search(this.searchQuery.trim(), comps, this.searchSource, this.searchIncludeLocal, 40)
+      .pipe(finalize(() => this.searchLoading = false))
+      .subscribe({
+        next: res => this.searchResult = res,
+        error: err => this.error = this.errMsg(err, 'Search failed.')
+      });
+  }
+
+  openSearchHit(hit: SourceSearchHit): void {
+    this.readFromSource(hit.source, hit.component, hit.path, Math.max(1, hit.line - 10));
+  }
+
+  initLocalPeerIdentity(): void {
+    this.busy = true;
+    this.api.initPeerIdentity().pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify('Initialized local TLS peer identity');
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to initialize peer identity.')
+    });
+  }
+
+  scanLanPeers(silent = false): void {
+    this.peerDiscoverLoading = true;
+    if (!silent) this.error = '';
+    this.api.discoverPeers(1200, silent)
+      .pipe(finalize(() => {
+        this.peerDiscoverLoading = false;
+        this.peerDiscoverScanned = true;
+      }))
+      .subscribe({
+        next: res => {
+          this.discoveredPeers = res.discovered || [];
+          if (!silent) {
+            this.notify(this.discoveredPeers.length > 0
+              ? `Found ${this.discoveredPeers.length} broadcasting peer(s) on the network`
+              : 'No broadcasting peers found on the LAN');
+          }
+        },
+        error: err => {
+          if (!silent) this.error = this.errMsg(err, 'LAN peer scan failed.');
+        }
+      });
+  }
+
+  connectDiscoveredPeer(d: DiscoveredPeerEntry): void {
+    const name = d.suggestedName || d.hostname || 'peer';
+    this.busy = true;
+    this.error = '';
+    this.api.addPeer({
+      name,
+      address: d.address,
+      autoAttachSource: this.peerAutoAttach
+    }).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Connected to discovered peer '${name}' (${d.address})`);
+        this.refreshAll();
+        this.scanLanPeers(true);
+      },
+      error: err => this.error = this.errMsg(err, `Could not connect to peer '${name}'.`)
+    });
+  }
+
+  connectPeer(): void {
+    if (!this.peerName.trim() || !this.peerAddress.trim()) {
+      this.error = 'Peer name and tls:// address are required (fingerprint and token file are optional — auto-pulled if left blank).';
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    const body: { name: string; address: string; fingerprint?: string; tokenFile?: string; autoAttachSource: boolean } = {
+      name: this.peerName.trim(),
+      address: this.peerAddress.trim(),
+      autoAttachSource: this.peerAutoAttach
+    };
+    if (this.peerFingerprint.trim()) body.fingerprint = this.peerFingerprint.trim();
+    if (this.peerTokenFile.trim()) body.tokenFile = this.peerTokenFile.trim();
+    this.api.addPeer(body).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Connected to peer '${this.peerName.trim()}'`);
+        this.peerName = '';
+        this.peerAddress = '';
+        this.peerFingerprint = '';
+        this.peerTokenFile = '';
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Could not connect to peer.')
+    });
+  }
+
+  checkPeer(name: string): void {
+    this.busy = true;
+    this.api.peerStatus(name).pipe(finalize(() => this.busy = false)).subscribe({
+      next: res => {
+        this.peerStatusMap[name] = res;
+        this.notify(res.ok ? `Peer '${name}' is reachable` : `Peer '${name}' reported an error`);
+      },
+      error: err => {
+        this.peerStatusMap[name] = { ok: false, error: this.errMsg(err, 'Unreachable') };
+      }
+    });
+  }
+
+  removePeer(name: string): void {
+    this.busy = true;
+    this.api.removePeer(name).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Removed peer '${name}'`);
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Could not remove peer.')
+    });
+  }
+
+  peerKey(p: { name?: string; peer?: string }): string {
+    return p.name || p.peer || '';
+  }
+
+  peerBackendLabel(p: PeerListEntry): string {
+    const st = this.peerStatusMap[this.peerKey(p)];
+    const platform = st?.platform || p.remotePlatform || '';
+    const backend = st?.backendProfile || p.remoteBackendProfile || '';
+    if (platform && backend) return `${platform} · ${backend}`;
+    return backend || platform || '';
+  }
+
+  peerPluginsList(p: PeerListEntry): string[] {
+    const st = this.peerStatusMap[this.peerKey(p)];
+    if (Array.isArray(st?.installedPlugins)) return st.installedPlugins;
+    return Array.isArray(p.remoteInstalledPlugins) ? p.remoteInstalledPlugins : [];
+  }
+
+  peerArtifactsList(p: PeerListEntry): string[] {
+    const st = this.peerStatusMap[this.peerKey(p)];
+    if (Array.isArray(st?.installedArtifacts)) return st.installedArtifacts;
+    return Array.isArray(p.remoteInstalledArtifacts) ? p.remoteInstalledArtifacts : [];
+  }
+
+  peerAllowsArtifactPush(p: PeerListEntry): boolean | undefined {
+    const st = this.peerStatusMap[this.peerKey(p)];
+    if (st && typeof st.allowArtifacts === 'boolean') return st.allowArtifacts;
+    return p.remoteAllowArtifacts;
+  }
+
+  openPeerDistribution(name: string): void {
+    if (this.selectedDistributionPeer === name && this.peerArtifactsInfo) {
+      this.selectedDistributionPeer = '';
+      this.peerArtifactsInfo = null;
+      this.lastArtifactTransfer = null;
+      return;
+    }
+    this.selectedDistributionPeer = name;
+    this.lastArtifactTransfer = null;
+    this.refreshPeerArtifacts(name);
+  }
+
+  refreshPeerArtifacts(name = this.selectedDistributionPeer): void {
+    if (!name) return;
+    this.peerArtifactsLoading = true;
+    this.error = '';
+    this.api.peerArtifacts(name)
+      .pipe(finalize(() => this.peerArtifactsLoading = false))
+      .subscribe({
+        next: res => {
+          this.peerArtifactsInfo = res;
+          if (res.local) {
+            this.localPlatform = res.local.platform || this.localPlatform;
+            this.localBackendProfile = res.local.backendProfile || this.localBackendProfile;
+            this.localInstalledArtifacts = res.local.installedFamilies || this.localInstalledArtifacts;
+            this.localInstalledPlugins = res.local.installedPlugins || this.localInstalledPlugins;
+          }
+          if (res.remote) {
+            this.peerStatusMap[name] = {
+              ...(this.peerStatusMap[name] || {}),
+              ok: true,
+              platform: res.remote.platform,
+              backendProfile: res.remote.backendProfile,
+              allowArtifacts: res.remote.allowArtifacts,
+              installedArtifacts: res.remote.installedFamilies,
+              installedPlugins: res.remote.installedPlugins
+            };
+          }
+        },
+        error: err => {
+          this.peerArtifactsInfo = null;
+          this.error = this.errMsg(err, `Could not inspect artifacts on peer '${name}'.`);
+        }
+      });
+  }
+
+  transferPeerArtifacts(direction: 'pull' | 'push', apply: boolean): void {
+    if (!this.selectedDistributionPeer) return;
+    const picked = this.artifactFamilyOptions
+      .map(o => o.id)
+      .filter(id => this.selectedArtifactFamilies[id]);
+    if (picked.length === 0) {
+      this.error = 'Select at least one runtime, library, or plugin family to transfer.';
+      return;
+    }
+    this.peerArtifactsBusy = true;
+    this.error = '';
+    this.api.transferPeerArtifacts(this.selectedDistributionPeer, {
+      direction,
+      artifacts: picked,
+      backend: this.artifactBackendOverride || 'auto',
+      apply
+    }).pipe(finalize(() => this.peerArtifactsBusy = false)).subscribe({
+      next: res => {
+        this.lastArtifactTransfer = res;
+        const count = res.artifacts?.items?.length || 0;
+        const verb = direction === 'pull' ? (apply ? 'Pulled' : 'Preview pull:') : (apply ? 'Pushed' : 'Preview push:');
+        this.notify(`${verb} ${count} artifact file(s) (${picked.join(', ')})`);
+        if (apply) {
+          this.refreshPeerArtifacts(this.selectedDistributionPeer);
+          this.refreshAll(true);
+        }
+      },
+      error: err => this.error = this.errMsg(err, `Artifact ${direction} failed.`)
+    });
+  }
+
+  formatBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  supportsArtifactCatalog(s: HarnessSourceEntry): boolean {
+    return s.type === 'blob-store' || s.type === 'github-releases' || s.type === 'local-dir';
+  }
+
+  openSourceCatalog(name: string): void {
+    if (this.selectedCatalogSource === name && this.sourceCatalog) {
+      this.closeSourceCatalog();
+      return;
+    }
+    this.selectedCatalogSource = name;
+    this.lastSourceInstall = null;
+    this.refreshSourceCatalog(name);
+  }
+
+  closeSourceCatalog(): void {
+    this.selectedCatalogSource = '';
+    this.sourceCatalog = null;
+    this.lastSourceInstall = null;
+  }
+
+  refreshSourceCatalog(name = this.selectedCatalogSource): void {
+    if (!name) return;
+    this.catalogLoading = true;
+    this.error = '';
+    this.api.getSourceCatalog(name, this.catalogKindFilter)
+      .pipe(finalize(() => this.catalogLoading = false))
+      .subscribe({
+        next: res => {
+          this.sourceCatalog = res;
+        },
+        error: err => {
+          this.sourceCatalog = null;
+          this.error = this.errMsg(err, `Could not load installable catalog from '${name}'.`);
+        }
+      });
+  }
+
+  get filteredCatalogItems(): SourceCatalogItem[] {
+    const items = this.sourceCatalog?.items || [];
+    if (!this.catalogCompatibleOnly) return items;
+    return items.filter(item => item.compatible);
+  }
+
+  installCatalogItem(item: SourceCatalogItem, apply: boolean): void {
+    if (!this.selectedCatalogSource) return;
+    if (apply && !item.compatible) {
+      this.error = `Cannot install '${item.id}' on this host (${item.platform} / ${item.backend} is incompatible with ${this.sourceCatalog?.localPlatform || 'this platform'}).`;
+      return;
+    }
+    this.catalogBusyId = item.id;
+    this.error = '';
+    this.api.installFromSource(this.selectedCatalogSource, {
+      artifactId: item.id,
+      kind: item.kind,
+      backend: item.backend && item.backend !== 'any' ? item.backend : 'auto',
+      replace: true,
+      apply
+    }).pipe(finalize(() => this.catalogBusyId = '')).subscribe({
+      next: res => {
+        this.lastSourceInstall = res;
+        if (res.ok === false) {
+          this.error = res.message || `Artifact '${item.id}' is not compatible with this host.`;
+          return;
+        }
+        this.notify(res.message || (apply ? `Installed ${item.id}` : `Preview ready for ${item.id}`));
+        if (apply) {
+          this.refreshAll(true);
+        }
+      },
+      error: err => this.error = this.errMsg(err, `Could not ${apply ? 'install' : 'preview'} '${item.id}'.`)
+    });
+  }
+
+  isInvalidPeer(p: { name?: string; peer?: string; selfPeer?: boolean; validSyncPeer?: boolean }): boolean {
+    if (p.selfPeer || p.validSyncPeer === false) return true;
+    const st = this.peerStatusMap[this.peerKey(p)];
+    return !!(st && (st.selfPeer || st.validSyncPeer === false));
+  }
+
+  peerInvalidReason(p: { name?: string; peer?: string; invalidReason?: string; duplicateOf?: string }): string {
+    const st = this.peerStatusMap[this.peerKey(p)];
+    if (st?.invalidReason) return st.invalidReason;
+    if (p.invalidReason) return p.invalidReason;
+    if (p.duplicateOf) return `Duplicate of '${p.duplicateOf}'`;
+    return 'Points to this same Kompile home (not a valid sync peer)';
+  }
+
+  refreshPeerListener(): void {
+    this.listenerBusy = true;
+    this.api.getPeerListenerStatus().pipe(finalize(() => this.listenerBusy = false)).subscribe({
+      next: res => this.applyListenerStatus(res),
+      error: err => this.error = this.errMsg(err, 'Could not read peer listener status.')
+    });
+  }
+
+  startPeerListener(): void {
+    const selected = this.listenerComponentOptions.filter(c => this.listenerComponents[c]);
+    if (selected.length === 0) {
+      this.error = 'Select at least one component family for the peer listener.';
+      return;
+    }
+    const port = Math.floor(Number(this.listenerPort) || 7337);
+    if (port < 1 || port > 65535) {
+      this.error = 'Listener port must be between 1 and 65535.';
+      return;
+    }
+    this.listenerBusy = true;
+    this.error = '';
+    this.api.startPeerListener({
+      bind: this.listenerBind.trim() || '0.0.0.0',
+      port,
+      components: selected,
+      allowSearch: this.listenerAllowSearch,
+      allowArtifacts: this.listenerAllowArtifacts,
+      allowModels: this.listenerAllowModels,
+      allowDelete: this.listenerAllowDelete,
+      allowJudge: this.listenerAllowJudge,
+      autoInit: true,
+      broadcast: this.listenerBroadcast
+    }).pipe(finalize(() => this.listenerBusy = false)).subscribe({
+      next: res => {
+        this.applyListenerStatus(res);
+        this.notify(`Peer listener started on ${res.bind || this.listenerBind}:${res.port || port}`);
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to start peer listener.')
+    });
+  }
+
+  stopPeerListener(): void {
+    this.listenerBusy = true;
+    this.error = '';
+    this.api.stopPeerListener().pipe(finalize(() => this.listenerBusy = false)).subscribe({
+      next: res => {
+        this.applyListenerStatus(res);
+        this.notify(res.note || (res.stopped ? 'Peer listener stopped.' : 'No active peer listener was running.'));
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to stop peer listener.')
+    });
+  }
+
+  refreshLocalModels(silent = false): void {
+    if (!silent) this.localModelsLoading = true;
+    this.api.getLocalModelsStatus(silent).subscribe({
+      next: res => {
+        this.localModelsStatus = res;
+      },
+      error: err => {
+        if (!silent) this.error = this.errMsg(err, 'Could not load local model runtime status.');
+      }
+    });
+    this.api.getLocalModelsList(silent)
+      .pipe(finalize(() => this.localModelsLoading = false))
+      .subscribe({
+        next: res => {
+          this.localModels = res.models || [];
+        },
+        error: err => {
+          if (!silent) this.error = this.errMsg(err, 'Could not list local models.');
+        }
+      });
+  }
+
+  searchHuggingFace(): void {
+    this.hfSearchLoading = true;
+    this.error = '';
+    this.api.searchHuggingFaceModels(this.hfQuery, this.hfGgufOnly, 20)
+      .pipe(finalize(() => this.hfSearchLoading = false))
+      .subscribe({
+        next: res => {
+          this.hfResults = res.models || [];
+          this.hfSearched = true;
+        },
+        error: err => this.error = this.errMsg(err, 'HuggingFace model search failed.')
+      });
+  }
+
+  downloadHuggingFaceModel(repoId: string): void {
+    const clean = (repoId || '').trim();
+    if (!clean) return;
+    this.localModelBusyId = clean;
+    this.error = '';
+    this.api.downloadLocalModel(clean)
+      .pipe(finalize(() => this.localModelBusyId = ''))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || `Downloaded ${clean}`);
+          this.hfCustomRepo = '';
+          this.refreshLocalModels(true);
+          this.hfResults = this.hfResults.map(m => m.id === clean ? { ...m, cachedLocally: true } : m);
+        },
+        error: err => this.error = this.errMsg(err, `Failed to download '${clean}'.`)
+      });
+  }
+
+  startLocalModel(modelId: string, viaStaging = false): void {
+    this.localModelBusyId = modelId;
+    this.error = '';
+    this.api.startLocalModel(modelId, undefined, viaStaging)
+      .pipe(finalize(() => this.localModelBusyId = ''))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || `Started local model ${modelId}`);
+          this.refreshLocalModels(true);
+        },
+        error: err => this.error = this.errMsg(err, `Could not start model '${modelId}'.`)
+      });
+  }
+
+  stopLocalModel(modelId: string): void {
+    this.localModelBusyId = modelId;
+    this.error = '';
+    this.api.stopLocalModel(modelId)
+      .pipe(finalize(() => this.localModelBusyId = ''))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || `Stopped local model ${modelId}`);
+          this.refreshLocalModels(true);
+        },
+        error: err => this.error = this.errMsg(err, `Could not stop model '${modelId}'.`)
+      });
+  }
+
+  removeLocalModel(modelId: string): void {
+    this.localModelBusyId = modelId;
+    this.error = '';
+    this.api.removeLocalModel(modelId)
+      .pipe(finalize(() => this.localModelBusyId = ''))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || `Removed cached model ${modelId}`);
+          this.refreshLocalModels(true);
+        },
+        error: err => this.error = this.errMsg(err, `Could not remove model '${modelId}'.`)
+      });
+  }
+
+  refreshPeerModels(silent = false): void {
+    this.peerModelsLoading = true;
+    this.api.getPeerModels(undefined, silent)
+      .pipe(finalize(() => this.peerModelsLoading = false))
+      .subscribe({
+        next: res => {
+          this.peerModelsResponse = res;
+        },
+        error: err => {
+          if (!silent) this.error = this.errMsg(err, 'Could not discover peer-hosted models.');
+        }
+      });
+  }
+
+  get peerModels(): PeerModelEntry[] {
+    return this.peerModelsResponse?.models || [];
+  }
+
+  private applyListenerStatus(res: PeerListenerStatus): void {
+    this.peerListener = res;
+    if (res.localHomeId) this.localHomeId = res.localHomeId;
+    if (res.localKompileHome) this.localKompileHome = res.localKompileHome;
+    if (res.localIdentityInitialized != null) {
+      this.localIdentityInitialized = !!res.localIdentityInitialized;
+    }
+    if (res.localFingerprint) this.localFingerprint = res.localFingerprint;
+    if (res.localTokenFile) this.localTokenFile = res.localTokenFile;
+  }
+
+  get localPeerPairingCommand(): string {
+    if (!this.localFingerprint) return '';
+    const port = this.peerListener?.listening && this.peerListener.port
+      ? this.peerListener.port
+      : (this.listenerPort || 7337);
+    if (this.peerListener?.listening && this.peerListener.broadcast === false) {
+      return `kompile peer add <name> --address tls://<this-host>:${port} --fingerprint ${this.localFingerprint} --token-file <local-copy-of-token> --yes`;
+    }
+    return `kompile peer add <name> --address tls://<this-host>:${port} --yes`;
+  }
+
+  copyText(text: string, label: string): void {
+    if (!text) return;
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(() => this.notify(`Copied ${label}`))
+        .catch(() => this.notify(`Copy failed — select and copy ${label} manually`));
+    } else {
+      this.notify(`Select and copy ${label}`);
+    }
+  }
+
+  addBlobStore(): void {
+    if (!this.blobName.trim()) {
+      this.error = 'Blob store name is required.';
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    this.api.addBlobStore({
+      name: this.blobName.trim(),
+      provider: this.blobProvider,
+      localPath: this.blobProvider === 'filesystem' ? this.blobLocalPath.trim() : undefined,
+      endpoint: this.blobProvider !== 'filesystem' ? (this.blobEndpoint.trim() || undefined) : undefined,
+      bucket: this.blobProvider === 's3' ? this.blobBucket.trim() : undefined,
+      region: this.blobProvider === 's3' ? (this.blobRegion.trim() || undefined) : undefined,
+      prefix: this.blobProvider === 's3' ? (this.blobPrefix.trim() || undefined) : undefined,
+      fingerprint: this.blobProvider === 'kompile-http' ? (this.blobFingerprint.trim() || undefined) : undefined,
+      secretFile: this.blobSecretFile.trim() || undefined,
+      useEnvCredentials: this.blobUseEnvCredentials,
+      readOnly: this.blobReadOnly,
+      autoAttachSource: this.blobAutoAttach
+    }).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Added blob store '${this.blobName.trim()}'`);
+        this.blobName = '';
+        this.blobLocalPath = '';
+        this.blobEndpoint = '';
+        this.blobBucket = '';
+        this.blobPrefix = '';
+        this.blobFingerprint = '';
+        this.blobSecretFile = '';
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to add blob store.')
+    });
+  }
+
+  testBlobStore(name: string): void {
+    this.busy = true;
+    this.api.testBlobStore(name).pipe(finalize(() => this.busy = false)).subscribe({
+      next: res => {
+        this.blobStoreHealthMap[name] = res;
+        this.notify(res.ok ? `Blob store '${name}' check passed` : `Blob store '${name}' reported an error`);
+      },
+      error: err => {
+        this.blobStoreHealthMap[name] = { ok: false, error: this.errMsg(err, 'Check failed') };
+      }
+    });
+  }
+
+  removeBlobStore(name: string): void {
+    this.busy = true;
+    this.api.removeBlobStore(name).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Removed blob store '${name}'`);
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Could not remove blob store.')
+    });
+  }
+
+  private notify(message: string): void {
+    this.snackBar.open(message, 'Close', { duration: 3500 });
+  }
+
+  private errMsg(err: any, fallback: string): string {
+    return err?.error?.message || err?.error?.error || err?.message || fallback;
+  }
+}

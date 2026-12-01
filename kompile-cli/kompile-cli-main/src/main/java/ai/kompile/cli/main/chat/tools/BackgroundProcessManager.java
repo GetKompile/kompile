@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.chat.render.ChatDisplayBlock;
 import ai.kompile.cli.main.chat.render.SubagentTranscript;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
@@ -39,6 +40,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -165,6 +167,11 @@ public class BackgroundProcessManager implements AutoCloseable {
         private final AtomicBoolean timelineExitWatchArmed = new AtomicBoolean(false);
         /** Stops the work a virtual entry stands for; null when its owner cannot stop it. */
         private volatile Runnable stopHandler;
+        /**
+         * Asks the owning session to stop what a SHARED mirror stands for; null when this
+         * session may not (the work was not launched on its behalf). See {@link #setSharedCanceller}.
+         */
+        private volatile Predicate<ProcessEntry> sharedCanceller;
         /** Restored from the session's process history: an earlier run of the session launched it. */
         private volatile boolean fromHistory;
         /** OS start time of {@link #pid}; tells the recorded process from a later one reusing the PID. */
@@ -214,6 +221,8 @@ public class BackgroundProcessManager implements AutoCloseable {
         public String getTerminationReason() { return metadata.get(TERMINATION_REASON); }
         /** Exempt from idle reaping (a dev server, a watcher); memory-pressure kills still apply. */
         public boolean isKeepAlive() { return "true".equals(metadata.get(KEEP_ALIVE)); }
+        /** Whether the command runs a test suite, which {@code testTimeoutMinutes} limits. */
+        public boolean isTestRun() { return "true".equals(metadata.get(TEST_RUN)); }
         /** Child presentation is read only by its explicitly opened browser view. */
         public synchronized List<ChatDisplayBlock> transcriptBlocks(TerminalRenderer renderer) {
             // MCP children live in another JVM. Load only an explicitly opened view,
@@ -254,11 +263,13 @@ public class BackgroundProcessManager implements AutoCloseable {
         /**
          * Whether killing this entry stops what it stands for: an owned process, a
          * virtual entry registered with a stop handler, or a process an earlier run of
-         * the session launched. Shared mirrors are never killable.
+         * the session launched. A shared mirror is killable when its owner can be asked
+         * to stop it (work launched on this session's behalf).
          */
         public boolean isKillable() {
-            return isRunning() && kind != ProcessKind.SHARED
-                    && (process != null || stopHandler != null || (fromHistory && pid > 0));
+            if (!isRunning()) return false;
+            if (kind == ProcessKind.SHARED) return sharedCanceller != null;
+            return process != null || stopHandler != null || (fromHistory && pid > 0);
         }
     }
 
@@ -272,7 +283,11 @@ public class BackgroundProcessManager implements AutoCloseable {
     public static final String TERMINATION_REASON = "terminationReason";
     /** Metadata key: {@code "true"} exempts a command from idle reaping. */
     public static final String KEEP_ALIVE = "keepAlive";
-    /** How often the watchdog reaps orphans and idle commands. */
+    /** Metadata key: the launching agent's own wall-clock limit in minutes (process launch timeout_minutes). */
+    public static final String TIMEOUT_MINUTES = "timeoutMinutes";
+    /** Metadata key: {@code "true"} when the command runs a test suite. */
+    public static final String TEST_RUN = "testRun";
+    /** How often the watchdog reaps orphans, idle commands and commands past their runtime limit. */
     private static final long MAINTENANCE_INTERVAL_SECONDS = 60;
     /**
      * A tree using less than this share of one core between two idle checks counts as inactive:
@@ -369,6 +384,7 @@ public class BackgroundProcessManager implements AutoCloseable {
     private void fireLifecycle(ProcessEntry entry, LifecycleTransition transition) {
         synchronized (timelineLock) {
             if (timelineListener == null) return;
+            if (entry.kind == ProcessKind.SHARED && !sharedBelongsToTimeline(entry)) return;
             Integer code = entry.process != null ? entry.observedExitCode : entry.exitCode;
             if (code != null && code == -1 && entry.process == null) code = null;
             ProcessState state = entry.state;
@@ -386,6 +402,16 @@ public class BackgroundProcessManager implements AutoCloseable {
                 // Observation cannot alter process control or completion delivery.
             }
         }
+    }
+
+    /**
+     * A mirrored entry joins this chat's timeline only when its owner launched it for this
+     * chat; other sessions' work in the same project stays in the process browser.
+     */
+    private boolean sharedBelongsToTimeline(ProcessEntry entry) {
+        if (timelineIdentity == null) return true;
+        String parent = entry.metadata == null ? null : entry.metadata.get("parentSessionId");
+        return parent != null && parent.equals(timelineIdentity.conversationId());
     }
 
     private void fireTimelineTerminal(ProcessEntry entry) {
@@ -406,8 +432,10 @@ public class BackgroundProcessManager implements AutoCloseable {
                 // Cancellation intent is not proof that the OS process has exited.
             }
         }
+        // A mirror's outcome is known once its owner published an exit code.
         boolean known = entry.process != null ? entry.observedExitCode != null
-                : !entry.fromHistory && entry.kind != ProcessKind.SHARED;
+                : !entry.fromHistory && (entry.kind != ProcessKind.SHARED
+                        || (entry.exitCode != null && entry.exitCode != -1));
         AtomicBoolean notified = known ? entry.timelineTerminalNotified : entry.timelineUnknownNotified;
         if (notified.compareAndSet(false, true)) {
             fireLifecycle(entry, known ? LifecycleTransition.TERMINAL : LifecycleTransition.OUTCOME_UNKNOWN);
@@ -548,6 +576,11 @@ public class BackgroundProcessManager implements AutoCloseable {
     public static boolean isSafeSessionId(String sessionId) {
         return sessionId != null && SAFE_SESSION_ID.matcher(sessionId).matches()
                 && !sessionId.equals(".") && !sessionId.equals("..");
+    }
+
+    /** Whether process {@code pid} that started at {@code start} still runs (never a later reuse of the pid). */
+    public static boolean isProcessAlive(long pid, Instant start) {
+        return ProcessLeaseRegistry.matching(pid, start).isPresent();
     }
 
     /**
@@ -1022,6 +1055,9 @@ public class BackgroundProcessManager implements AutoCloseable {
                     entry.exitCode = exitCode;
                     entry.endTime = newEnd;
                     changed = true;
+                    // The owner's terminal state closes the row the timeline opened
+                    // when it first saw the mirror running (once per outcome kind).
+                    fireTimelineTerminal(entry);
                 }
             }
             // RUNNING snapshots keep the current state: they must not resurrect a
@@ -1107,8 +1143,18 @@ public class BackgroundProcessManager implements AutoCloseable {
      */
     public ProcessEntry launchMonitored(String command, String description, Path workDir,
                                         String monitorMessage, String captureOrigin) throws IOException {
+        return launchMonitored(command, description, workDir, monitorMessage, captureOrigin, 0L);
+    }
+
+    /**
+     * As above, recording the RAM the command's resource-policy rule declared, so the pressure
+     * watchdog can tell a tree that broke its declaration from one within it.
+     */
+    public ProcessEntry launchMonitored(String command, String description, Path workDir,
+                                        String monitorMessage, String captureOrigin,
+                                        long declaredRamMb) throws IOException {
         return launch(new String[]{"bash", "-c", command}, command, description, workDir,
-                true, monitorMessage, captureOrigin);
+                true, monitorMessage, captureOrigin, declaredRamMb);
     }
 
     /**
@@ -1133,12 +1179,28 @@ public class BackgroundProcessManager implements AutoCloseable {
 
     private ProcessEntry launch(String[] args, String command, String description, Path workDir,
                                 boolean monitored, String monitorMessage, String captureOrigin) throws IOException {
+        return launch(args, command, description, workDir, monitored, monitorMessage, captureOrigin, 0L);
+    }
+
+    private ProcessEntry launch(String[] args, String command, String description, Path workDir,
+                                boolean monitored, String monitorMessage, String captureOrigin,
+                                long declaredRamMb) throws IOException {
         ProcessEntry entry;
         synchronized (launchLock) {
             // A process started past close() would run on with no one left to kill it.
             if (stopping) {
                 throw new IOException("Background process manager for session " + sessionId
                         + " is closed");
+            }
+            int cap = processLimits().concurrencyCap();
+            if (cap > 0) {
+                long running = processes.values().stream()
+                        .filter(e -> e.kind == ProcessKind.COMMAND && e.isRunning()).count();
+                if (running >= cap) {
+                    throw new IOException("this session already runs " + running + " background command(s), the "
+                            + "maxConcurrent limit set with /process-config. Wait for one to finish (process "
+                            + "action=monitor) or kill one before launching another.");
+                }
             }
             ProcessBuilder pb = new ProcessBuilder(args);
             pb.directory(workDir != null ? workDir.toFile() : new File("."));
@@ -1153,6 +1215,8 @@ public class BackgroundProcessManager implements AutoCloseable {
                 if (val != null) env.put(key, val);
             }
             env.put("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            // mktemp, tempfile and ${TMPDIR:-/tmp} script fallbacks write to the session scratch dir.
+            SessionTmpPaths.applyTmpEnvironment(env, sessionId);
 
             String id = reserveId(ProcessKind.COMMAND);
             Path outputFile = outputDir.resolve(id + ".log");
@@ -1174,10 +1238,11 @@ public class BackgroundProcessManager implements AutoCloseable {
             }
             entry = new ProcessEntry(
                     id, command, process.pid(), Instant.now(), outputFile, description, process,
-                    ProcessKind.COMMAND, Map.of());
+                    ProcessKind.COMMAND, TestRunDetector.runsTests(command) ? Map.of(TEST_RUN, "true") : Map.of());
             entry.testCapture = capture;
             entry.osStart = process.info().startInstant().orElse(null);
-            entry.lease = leases.register(sessionId, id, process.toHandle(), entry.osStart, command, outputFile);
+            entry.lease = leases.register(sessionId, id, process.toHandle(), entry.osStart, command, outputFile,
+                    declaredRamMb);
             // Armed before the entry is listed: an observer never sees a monitored launch without
             // its monitor, which the web harness reads as a cancelled wake-up.
             if (monitored) {
@@ -1389,13 +1454,15 @@ public class BackgroundProcessManager implements AutoCloseable {
 
     /**
      * Memory-pressure kill order: the background commands of every kompile session on this box
-     * (from their leases), largest process tree first, none smaller than {@code minKillRssMb}.
-     * Subagents and other processes are never candidates.
+     * (from their leases), none smaller than {@code minKillRssMb}, ordered by
+     * {@link ProcessLeaseRegistry#orderForKill}: trees over their declared RAM first, then
+     * undeclared trees by size, then declared trees newest first. Subagents and other processes
+     * are never candidates.
      */
     List<String> pressureTargets(SystemPressureConfig.Settings settings) {
         watchdogSettings = settings;
         Map<String, ProcessLeaseRegistry.Candidate> ranked = new LinkedHashMap<>();
-        for (ProcessLeaseRegistry.Candidate candidate : leases.rankedByMemory(settings.minKillRssMb())) {
+        for (ProcessLeaseRegistry.Candidate candidate : leases.rankedForKill(settings.minKillRssMb())) {
             ranked.put(candidate.lease().key(), candidate);
         }
         pressureCandidates = ranked;
@@ -1409,7 +1476,7 @@ public class BackgroundProcessManager implements AutoCloseable {
         SystemPressureConfig.Settings settings = watchdogSettings;
         if (!leases.claimPressureKill(settings != null ? settings.cooldownMs() : 30_000L)) return false;
         ProcessLeaseRegistry.Lease lease = candidate.lease();
-        String fullReason = reason + "; it was the largest background command tree (" + candidate.treeRssMb() + " MB)";
+        String fullReason = reason + "; " + ProcessLeaseRegistry.victimReason(candidate);
         ProcessEntry own = ownEntry(lease);
         boolean killed = own != null ? killWithReason(own, fullReason) : leases.killOwnedElsewhere(lease, fullReason);
         if (killed) {
@@ -1461,6 +1528,98 @@ public class BackgroundProcessManager implements AutoCloseable {
     public void setKeepAlive(String processId, boolean keepAlive) {
         ProcessEntry entry = processes.get(processId);
         if (entry != null) putMetadata(entry, KEEP_ALIVE, Boolean.toString(keepAlive));
+    }
+
+    /**
+     * Give one command a wall-clock limit of its own (process launch {@code timeout_minutes}). It
+     * only tightens: the configured limits still apply, and the shortest one wins.
+     */
+    public void setTimeoutMinutes(String processId, long minutes) {
+        ProcessEntry entry = processes.get(processId);
+        if (entry != null && minutes > 0) putMetadata(entry, TIMEOUT_MINUTES, Long.toString(minutes));
+    }
+
+    /** The limits {@code /process-config} set for this session; none when a file is unreadable. */
+    public ProcessLimitsConfig.Limits processLimits() {
+        try {
+            return ProcessLimitsConfig.load(ProcessLimitsConfig.globalFile(), ProcessLimitsConfig.sessionFile(outputDir));
+        } catch (IOException | RuntimeException invalid) {
+            // A broken config file must not block launches or kill anything.
+            return ProcessLimitsConfig.Limits.NONE;
+        }
+    }
+
+    /** {@code /process-config} for this session: show, or edit the session's or the global limits. */
+    public String configureLimits(String args) {
+        return ProcessLimitsConfig.command(args, ProcessLimitsConfig.sessionFile(outputDir));
+    }
+
+    /** The shortest wall-clock limit that applies to a command, and which setting it comes from. */
+    record RuntimeLimit(long minutes, String source) { }
+
+    /** The runtime limit for {@code entry} under {@code limits}; null when none applies. */
+    static RuntimeLimit runtimeLimit(ProcessEntry entry, ProcessLimitsConfig.Limits limits) {
+        RuntimeLimit shortest = null;
+        long own = 0;
+        try {
+            own = Long.parseLong(entry.metadata.getOrDefault(TIMEOUT_MINUTES, "0"));
+        } catch (NumberFormatException ignored) {
+            // Never written by anything but setTimeoutMinutes.
+        }
+        if (own > 0) shortest = new RuntimeLimit(own, "timeout_minutes given at launch");
+        // Disabled limits or a user exclusion leave only the agent's own choice in force.
+        if (limits.exempts(entry.command)) return shortest;
+        boolean test = entry.isTestRun() || limits.matchesTestPattern(entry.command);
+        if (test && limits.testTimeoutMinutes() > 0
+                && (shortest == null || limits.testTimeoutMinutes() < shortest.minutes())) {
+            shortest = new RuntimeLimit(limits.testTimeoutMinutes(), "testTimeoutMinutes");
+        }
+        // keep_alive marks a dev server or watcher, which is meant to outlive any general limit.
+        if (!entry.isKeepAlive() && limits.maxRuntimeMinutes() > 0
+                && (shortest == null || limits.maxRuntimeMinutes() < shortest.minutes())) {
+            shortest = new RuntimeLimit(limits.maxRuntimeMinutes(), "maxRuntimeMinutes");
+        }
+        return shortest;
+    }
+
+    /** A one-line description of the runtime limit on a process, or null when it has none. */
+    public String describeRuntimeLimit(String processId) {
+        ProcessEntry entry = processes.get(processId);
+        if (entry == null || entry.kind != ProcessKind.COMMAND) return null;
+        ProcessLimitsConfig.Limits limits = processLimits();
+        RuntimeLimit limit = runtimeLimit(entry, limits);
+        if (limit == null && limits.enabled() && limits.matchesExcludePattern(entry.command)) {
+            return "none (the user excluded this command from runtime limits)";
+        }
+        return limit == null ? null
+                : "killed after " + ProcessLimitsConfig.formatMinutes(limit.minutes()) + " (" + limit.source() + ")";
+    }
+
+    /**
+     * Kill this session's commands that have run longer than their runtime limit (see
+     * {@link #runtimeLimit}). Returns how many were killed.
+     */
+    int reapOverdue(ProcessLimitsConfig.Limits limits) {
+        return reapOverdue(limits, Instant.now());
+    }
+
+    int reapOverdue(ProcessLimitsConfig.Limits limits, Instant now) {
+        int killed = 0;
+        for (ProcessEntry entry : processes.values()) {
+            if (entry.kind != ProcessKind.COMMAND || entry.process == null || !entry.isRunning()
+                    || !entry.process.isAlive()) continue;
+            RuntimeLimit limit = runtimeLimit(entry, limits);
+            if (limit == null || Duration.between(entry.startTime, now).toMinutes() < limit.minutes()) continue;
+            String reason = "exceeded its " + ProcessLimitsConfig.formatMinutes(limit.minutes()) + " runtime limit ("
+                    + limit.source() + "); change limits with /process-config";
+            long rss = ProcessLeaseRegistry.treeRssMb(entry.process.toHandle());
+            if (killWithReason(entry, reason)) {
+                killed++;
+                if (entry.lease != null) leases.record("timeout-killed", entry.lease, rss, reason);
+                notifyWatchdog("Killed [" + entry.id + "] " + entry.description + ": " + reason);
+            }
+        }
+        return killed;
     }
 
     /**
@@ -1568,7 +1727,11 @@ public class BackgroundProcessManager implements AutoCloseable {
                 // A broken config file must not switch idle reaping off.
                 settings = SystemPressureConfig.settings(SystemPressureConfig.defaults());
             }
-            reapIdle(Duration.ofMinutes(settings.idleTimeoutMinutes()));
+            ProcessLimitsConfig.Limits limits = processLimits();
+            reapOverdue(limits);
+            // A /process-config idle timeout overrides the watchdog's for this session.
+            Long idle = limits.idleOverride();
+            reapIdle(Duration.ofMinutes(idle != null ? idle : settings.idleTimeoutMinutes()));
         } catch (RuntimeException ignored) {
             // The next pass retries.
         }
@@ -1589,12 +1752,33 @@ public class BackgroundProcessManager implements AutoCloseable {
         if (entry == null) return false;
         if (entry.getKind() == ProcessKind.SHARED) {
             fireLifecycle(entry, LifecycleTransition.CANCEL_REQUESTED);
-            fireLifecycle(entry, LifecycleTransition.CANCEL_REFUSED);
-            // Another session owns this OS process; a local refusal keeps the
-            // mirror following the owner's true state instead of faking one.
-            return false;
+            // Another session owns the work: ask it to stop and let the mirror follow
+            // the owner's published terminal state instead of faking one locally.
+            Predicate<ProcessEntry> canceller = entry.sharedCanceller;
+            boolean requested = false;
+            if (entry.isRunning() && canceller != null) {
+                try {
+                    requested = canceller.test(entry);
+                } catch (RuntimeException failed) {
+                    requested = false;
+                }
+            }
+            if (!requested) fireLifecycle(entry, LifecycleTransition.CANCEL_REFUSED);
+            return requested;
         }
         return killProcess(entry);
+    }
+
+    /**
+     * Route Delete/kill on a SHARED mirror to the session that owns it; null makes the
+     * row inspect-only. Set by the mirror on every pass, so ownership changes follow.
+     */
+    public void setSharedCanceller(String localId, Predicate<ProcessEntry> canceller) {
+        ProcessEntry entry = localId == null ? null : processes.get(localId);
+        if (entry == null || entry.getKind() != ProcessKind.SHARED) return;
+        boolean changed = (entry.sharedCanceller == null) != (canceller == null);
+        entry.sharedCanceller = canceller;
+        if (changed) fireChange();
     }
 
     /**
@@ -1663,6 +1847,7 @@ public class BackgroundProcessManager implements AutoCloseable {
                 });
             }
             Runnable stop = entry.stopHandler;
+            entry.stopHandler = null;
             if (stop != null) {
                 try {
                     stop.run();
@@ -1815,6 +2000,8 @@ public class BackgroundProcessManager implements AutoCloseable {
             entry.endTime = Instant.now();
             entry.exitCode = 0;
             entry.state = ProcessState.COMPLETED;
+            // Release any closure (e.g. ToolContext/ToolRegistry) once the virtual task is terminal.
+            entry.stopHandler = null;
         }
         if (entry.process == null) fireTimelineTerminal(entry);
         fireChange();
@@ -1832,6 +2019,7 @@ public class BackgroundProcessManager implements AutoCloseable {
             entry.endTime = Instant.now();
             entry.exitCode = exitCode;
             entry.state = ProcessState.FAILED;
+            entry.stopHandler = null;
         }
         if (entry.process == null) fireTimelineTerminal(entry);
         fireChange();

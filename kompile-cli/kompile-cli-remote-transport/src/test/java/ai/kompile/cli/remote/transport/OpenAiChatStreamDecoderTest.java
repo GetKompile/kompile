@@ -248,6 +248,39 @@ class OpenAiChatStreamDecoderTest {
         assertTrue(input.closed);
     }
 
+    @Test
+    void zaiFinishReasonsMapNetworkErrorSensitiveAndContextWindowExceeded() throws Exception {
+        List<JsonNode> errors = new ArrayList<>();
+        var networkState = new OpenAiChatStreamDecoder.State();
+        String networkWire = delta(mapper.createObjectNode().put("content", "partial"), null)
+                + tool(0, "call-1", "read", "{\"path\":")
+                + delta(mapper.createObjectNode(), "network_error")
+                + "data: [DONE]\n";
+        OpenAiChatStreamDecoder.decode(input(networkWire), mapper, () -> false,
+                new OpenAiChatStreamDecoder.Listener() {
+                    @Override public void onError(JsonNode error) { errors.add(error); }
+                }, networkState);
+        assertEquals(1, errors.size());
+        assertEquals("network_error", errors.get(0).path("type").asText());
+        assertTrue(networkState.protocolError);
+        assertFalse(networkState.terminalEventSeen);
+        assertTrue(networkState.hasIncompleteToolCall);
+        assertTrue(networkState.toolCalls.isEmpty());
+        assertEquals("partial", networkState.text);
+
+        var sensitiveState = new OpenAiChatStreamDecoder.State();
+        decode(delta(mapper.createObjectNode().put("content", "blocked"), "sensitive") + "data: [DONE]\n",
+                sensitiveState);
+        assertTrue(sensitiveState.refusalDetected);
+        assertTrue(sensitiveState.terminalEventSeen);
+
+        var contextState = new OpenAiChatStreamDecoder.State();
+        decode(delta(mapper.createObjectNode().put("content", "cut"), "model_context_window_exceeded")
+                + "data: [DONE]\n", contextState);
+        assertTrue(contextState.truncatedDetected);
+        assertTrue(contextState.terminalEventSeen);
+    }
+
     private void decode(String wire, OpenAiChatStreamDecoder.State state) throws Exception {
         OpenAiChatStreamDecoder.decode(input(wire), mapper, () -> false, new OpenAiChatStreamDecoder.Listener() { }, state);
     }

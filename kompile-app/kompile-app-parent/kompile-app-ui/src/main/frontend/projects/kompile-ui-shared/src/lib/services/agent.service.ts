@@ -72,6 +72,31 @@ export interface ChatHarnessCapabilities {
   workflowEnabled: boolean;
   attachmentsSupported: boolean;
   personas: ChatHarnessPersona[];
+  /** The CLI's ChatCommandCatalog: every builtin, its web support and the terminal's menu description. */
+  commands?: HarnessCatalogCommand[];
+}
+
+export interface HarnessSlashSubcommand {
+  name: string;
+  description: string;
+}
+
+export interface HarnessCatalogCommand {
+  name: string;
+  kind?: string;
+  webSupport: string;
+  description?: string;
+  live?: boolean;
+  subcommands?: HarnessSlashSubcommand[];
+}
+
+export interface HarnessSlashCommand {
+  command: string;
+  description: string;
+  /** Answered by the running harness mid-run (process/job controls); others wait for the run to end. */
+  live?: boolean;
+  /** Authoritative CLI subcommands from ChatCompleter.SUB_ARGS when the command accepts subcommands. */
+  subcommands?: HarnessSlashSubcommand[];
 }
 
 /**
@@ -95,6 +120,7 @@ export class AgentService extends BaseService {
   private diagnosticSummarySubject = new BehaviorSubject<AgentDiagnosticSummary | null>(null);
   private loadingSubject = new BehaviorSubject<boolean>(false);
   private errorSubject = new BehaviorSubject<string | null>(null);
+  private harnessCommandsSubject = new BehaviorSubject<HarnessSlashCommand[]>([]);
 
   // Polling control
   private pollingStop$ = new Subject<void>();
@@ -106,6 +132,11 @@ export class AgentService extends BaseService {
   diagnosticSummary$ = this.diagnosticSummarySubject.asObservable();
   loading$ = this.loadingSubject.asObservable();
   error$ = this.errorSubject.asObservable();
+
+  /** The harness's web slash commands from the last capabilities read; empty until one arrives. */
+  get harnessCommands(): HarnessSlashCommand[] {
+    return this.harnessCommandsSubject.value;
+  }
 
   constructor(private http: HttpClient) {
     super();
@@ -162,6 +193,26 @@ export class AgentService extends BaseService {
         if (!capabilities.available) {
           throw new Error(capabilities.status || 'Kompile chat harness is unavailable');
         }
+        // The slash menu offers what web input answers: supported commands and the live-run controls.
+        this.harnessCommandsSubject.next((capabilities.commands || []).filter(item =>
+          typeof item?.name === 'string' && /^\/[a-z][a-z-]*$/.test(item.name)
+          && (item.webSupport === 'SUPPORTED' || item.live === true))
+          .map(item => {
+            const subcommands = Array.isArray(item.subcommands)
+              ? item.subcommands
+                  .filter(sub => typeof sub?.name === 'string' && sub.name.trim().length > 0)
+                  .map(sub => ({
+                    name: sub.name.trim(),
+                    description: typeof sub.description === 'string' ? sub.description : ''
+                  }))
+              : [];
+            return {
+              command: item.name,
+              description: typeof item.description === 'string' ? item.description : '',
+              live: item.live === true,
+              ...(subcommands.length ? { subcommands } : {})
+            };
+          }));
       }),
       map(capabilities => (capabilities.personas || []).map(persona => ({
         name: persona.name,

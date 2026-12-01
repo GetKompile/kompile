@@ -6,6 +6,7 @@ import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.agent.SubagentResumeMetadata;
 import ai.kompile.cli.main.chat.agent.SubagentResumeService;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -35,7 +36,10 @@ class HeadlessDurableSubagentsTest {
         Files.writeString(conversations.resolve(id + ".txt"), "Started: now\nCWD: " + project + "\n\n> old child prompt\n\n< old child answer\n");
         var service = new SubagentResumeService(conversations, mapper);
         service.registerTranscript(id, "general", "fixture-model", "original-parent");
-        service.writeMetadata(service.metadataFor(id).withRoute("custom", "api-key"));
+        // The durable child saved its own login; a resume keeps it rather than the caller's key.
+        SubagentTestLogins.install("custom");
+        service.writeMetadata(service.metadataFor(id).withRoute("custom", "api-key", "fixture-model",
+                SubagentTestLogins.NAME, null));
         Files.writeString(conversations.resolve(parent + ".txt"), "CWD: " + project + "\n< PARENT-CONTENT-MUST-NOT-CHANGE\n");
         return id;
     }

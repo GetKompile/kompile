@@ -17,6 +17,7 @@
 package ai.kompile.app.services.agent;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.crawl.graph.AgentCallContext;
 import ai.kompile.core.crawl.graph.CrawlProgressEvent;
@@ -351,7 +352,8 @@ public class CliAgentLLMChat implements LLMChat {
     private void ensurePoolInitialized() {
         if (poolInitialized.compareAndSet(false, true)) {
             AgentProvider agent = getActiveAgent();
-            if (agent == null) {
+            if (agent == null || subprocessExecutor.runsOnAcp(agent)) {
+                // agy keeps its own warm ACP servers; it never needs PTY sessions.
                 poolInitialized.set(false);
                 return;
             }
@@ -362,6 +364,22 @@ public class CliAgentLLMChat implements LLMChat {
             // Each session is pinned to a specific model so the pool holds a healthy mix.
             String initialModel = nextRotationModel(agent);
             sessionPool.scheduleReplenish(agent, initialModel, subprocessExecutor, targetPoolSize);
+        }
+    }
+
+    /**
+     * One stateless agy call over ACP. Like the other transports it answers failures as an
+     * {@code "Error: ..."} string, which {@link CliAgentModelService#classifyOutcome} reads.
+     */
+    private String promptOverAcp(AgentProvider agent, String model, String prompt, int timeoutSeconds) {
+        try {
+            return subprocessExecutor.runAcpTurn(agent, model, prompt, true, false, null, timeoutSeconds,
+                    "llm-acp-" + UUID.randomUUID(), new ConcurrentHashMap<>(), event -> { }).text();
+        } catch (AgyAcpSession.TurnFailedException e) {
+            return "Error: " + (e.kind() == AgyAcpSession.TurnFailedException.Kind.TIMED_OUT
+                    ? "timed out after " + timeoutSeconds + "s" : e.getMessage());
+        } catch (AgyAcpSession.NotStartedException e) {
+            return "Error: " + e.getMessage();
         }
     }
 
@@ -668,10 +686,17 @@ public class CliAgentLLMChat implements LLMChat {
             String requested = forcedAgentCall ? " Requested agent: " + forcedAgentName + "." : "";
             throw new IllegalStateException("No CLI agent available for execution." + requested);
         }
+        String googleRefusal = subprocessExecutor.automatedGoogleLoginRefusal(agent,
+                "Kompile's CLI-agent LLM lane (crawl extraction and other app LLM calls)");
+        if (googleRefusal != null) {
+            throw new IllegalStateException(googleRefusal);
+        }
 
         boolean opencode = isOpencodeAgent(agent);
-        // Only PTY agents use the headless session pool; opencode extraction goes through opencode serve.
-        if (!opencode) {
+        boolean acp = subprocessExecutor.runsOnAcp(agent);
+        // Only PTY agents use the headless session pool; opencode extraction goes through opencode
+        // serve, agy through its ACP server.
+        if (!opencode && !acp) {
             ensurePoolInitialized();
         }
 
@@ -707,10 +732,12 @@ public class CliAgentLLMChat implements LLMChat {
                     : timeoutCeiling;
 
             // Transport split: opencode → managed `opencode serve` HTTP subprocess (clean structured
-            // turns); everything else → the PTY headless interactive session pool.
+            // turns); agy → its ACP server (warm, a new conversation per call); everything else → the
+            // PTY headless interactive session pool.
             long startMs = System.currentTimeMillis();
             String rawContent = opencode
                     ? opencodeServeManager.prompt(agent, rotationModel, fullPrompt, callTimeoutSeconds)
+                    : acp ? promptOverAcp(agent, rotationModel, fullPrompt, callTimeoutSeconds)
                     : sessionPool.prompt(agent, rotationModel, subprocessExecutor,
                             fullPrompt, callTimeoutSeconds, poolSize);
             latencyMs = System.currentTimeMillis() - startMs;

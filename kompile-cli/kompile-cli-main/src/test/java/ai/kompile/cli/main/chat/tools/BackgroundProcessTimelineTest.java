@@ -137,7 +137,7 @@ class BackgroundProcessTimelineTest {
             manager.bindTimeline(identity("mirror-run"), recorder);
             ProcessEntry mirror = manager.upsertShared("shared-001", "secret-command", "secret-label",
                     123456789L, Instant.now(), ProcessState.RUNNING, null, null,
-                    temp.resolve("foreign.log"), Map.of("secret", "do-not-copy"));
+                    temp.resolve("foreign.log"), Map.of("secret", "do-not-copy", "parentSessionId", SESSION));
             assertFalse(manager.kill(mirror.getId()));
             assertFalse(manager.killByPid(mirror.getPid()));
             assertEquals(ProcessState.RUNNING, mirror.getState());
@@ -148,6 +148,53 @@ class BackgroundProcessTimelineTest {
             assertTrue(events.stream().noneMatch(event -> event.eventType().equals("process.terminal")));
             assertTrue(events.get(0).source().path().isBlank()); // foreign log cannot escape manager root
             assertFalse(Files.readString(storage.eventsPath(identity("mirror-run"))).contains("secret"));
+        }
+    }
+
+    @Test
+    void ownerTerminalStateClosesTheMirrorRowWithItsOutcomeAndDuration() throws Exception {
+        try (BackgroundProcessManager manager = manager()) {
+            manager.bindTimeline(identity("mirror-close-run"), recorder);
+            Instant start = Instant.parse("2026-11-20T10:00:00Z");
+            Instant end = Instant.parse("2026-11-20T10:03:00Z");
+            Map<String, String> ours = Map.of("parentSessionId", SESSION, "active_ms", "90000");
+            manager.upsertShared("shared-sub", "subagent", "subagent explore", -1L, start,
+                    ProcessState.RUNNING, null, null, null, ours);
+            // A repeated RUNNING snapshot is not a transition.
+            manager.upsertShared("shared-sub", "subagent", "subagent explore", -1L, start,
+                    ProcessState.RUNNING, null, null, null, ours);
+            manager.upsertShared("shared-sub", "subagent", "subagent explore", -1L, start,
+                    ProcessState.COMPLETED, 0, end, null, ours);
+            // Re-publishing the same terminal state does not duplicate the row.
+            manager.upsertShared("shared-sub", "subagent", "subagent explore", -1L, start,
+                    ProcessState.COMPLETED, 0, end.plusSeconds(1), null, ours);
+
+            List<ActivityEvent> events = events();
+            assertEquals(List.of("process.retained", "process.terminal"),
+                    events.stream().map(ActivityEvent::eventType).toList());
+            ActivityEvent terminal = events.get(1);
+            assertEquals("succeeded", terminal.attributes().get("outcome"));
+            assertEquals("SHARED", terminal.attributes().get("kind"));
+            assertEquals(start.toString(), terminal.attributes().get("startTime"));
+            assertEquals(end.toString(), terminal.attributes().get("endTime"));
+        }
+    }
+
+    @Test
+    void mirrorsLaunchedForOtherChatsStayOutOfThisTimeline() throws Exception {
+        try (BackgroundProcessManager manager = manager()) {
+            manager.bindTimeline(identity("foreign-run"), recorder);
+            Instant start = Instant.now();
+            manager.upsertShared("shared-foreign", "subagent", "subagent", -1L, start,
+                    ProcessState.RUNNING, null, null, null, Map.of("parentSessionId", "another-chat"));
+            manager.upsertShared("shared-foreign", "subagent", "subagent", -1L, start,
+                    ProcessState.FAILED, 1, start.plusSeconds(5), null, Map.of("parentSessionId", "another-chat"));
+            manager.upsertShared("shared-orphan", "subagent", "subagent", -1L, start,
+                    ProcessState.RUNNING, null, null, null, Map.of());
+            assertTrue(events().isEmpty(), events().toString());
+            // The process browser still lists them.
+            assertNotNull(manager.get("shared-foreign"));
+            assertNotNull(manager.get("shared-orphan"));
         }
     }
 

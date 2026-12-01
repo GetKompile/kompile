@@ -119,6 +119,49 @@ class SessionTmpRedirectTest {
 
     @Test
     void shellFileAdministrationIsRewrittenIntoTheScratchButProjectPathsStay() throws Exception {
+        // Not a project file: copying one of those out is an overlay (see the test below).
+        // Not under /tmp either, since the shell rewrite would move a /tmp source too.
+        Path source = scratch.resolve("inputs/source.bin");
+        Files.createDirectories(source.getParent());
+        Files.writeString(source, "payload");
+
+        ToolResult result = registry.execute("bash",
+                mapper.createObjectNode().put("command",
+                        "cp " + source + " /tmp/kompile-test/copy.bin && cp " + source + " "
+                                + tempDir.resolve("copy.bin")), context);
+
+        assertFalse(result.isError(), result::getOutput);
+        assertEquals("payload", Files.readString(scratch.resolve("kompile-test/copy.bin")));
+        assertEquals("payload", Files.readString(tempDir.resolve("copy.bin")),
+                "a project path stays put even though the project lives under the OS temp dir");
+        assertFalse(Files.exists(Path.of("/tmp/kompile-test/copy.bin")),
+                "the OS temp path itself must never be written");
+        assertTrue(result.getOutput().contains("redirected"), result::getOutput);
+    }
+
+    @Test
+    void shellChildrenGetTheSessionScratchAsTheirTempDirectory() throws Exception {
+        // mktemp / tempfile / ${TMPDIR:-/tmp} scripts name no /tmp path a rewrite could see.
+        ToolResult result = registry.execute("bash",
+                mapper.createObjectNode().put("command", "printenv TMPDIR TMP TEMP"), context);
+
+        assertFalse(result.isError(), result::getOutput);
+        String root = scratch.toAbsolutePath().normalize().toString();
+        assertEquals(3, result.getOutput().lines().filter(root::equals).count(), result::getOutput);
+        assertTrue(Files.isDirectory(scratch), "the scratch dir exists before the command runs");
+    }
+
+    @Test
+    void aBareTmpReferenceNoRewriteCanFixIsBlocked() throws Exception {
+        ToolResult result = registry.execute("bash",
+                mapper.createObjectNode().put("command", "cd /tmp && pwd"), context);
+
+        assertTrue(result.isError(), result::getOutput);
+        assertTrue(result.getOutput().contains("system temp directory"), result::getOutput);
+    }
+
+    @Test
+    void copyingAProjectFileIntoTheScratchIsAnOverlayAndIsRefused() throws Exception {
         Path source = tempDir.resolve("source.bin");
         Files.writeString(source, "payload");
 
@@ -126,12 +169,9 @@ class SessionTmpRedirectTest {
                 mapper.createObjectNode().put("command",
                         "cp " + source + " /tmp/kompile-test/copy.bin"), context);
 
-        assertFalse(result.isError(), result::getOutput);
-        assertEquals("payload", Files.readString(scratch.resolve("kompile-test/copy.bin")));
-        assertEquals("payload", Files.readString(source),
-                "the project source must keep its original path");
-        assertFalse(Files.exists(Path.of("/tmp/kompile-test/copy.bin")),
-                "the OS temp path itself must never be written");
-        assertTrue(result.getOutput().contains("redirected"), result::getOutput);
+        assertTrue(result.isError(), result::getOutput);
+        assertTrue(result.getOutput().contains("untracked overlay"), result::getOutput);
+        assertFalse(Files.exists(scratch.resolve("kompile-test/copy.bin")), "nothing was copied");
+        assertEquals("payload", Files.readString(source));
     }
 }

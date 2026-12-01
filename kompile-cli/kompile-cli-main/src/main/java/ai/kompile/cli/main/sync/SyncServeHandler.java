@@ -15,6 +15,7 @@
  */
 package ai.kompile.cli.main.sync;
 
+import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -100,6 +101,16 @@ public final class SyncServeHandler implements AutoCloseable {
         response.put("version", SyncCatalog.PROTOCOL_VERSION);
         response.put("hostname", hostname);
         response.put("mountIdentity", paths.mountIdentity());
+        try {
+            response.put("homeId", KompileHomeIdentity.loadOrCreate(paths.scopeRoot()).homeId());
+        } catch (IOException ignored) {
+            // Best-effort; older callers omit homeId gracefully.
+        }
+        RemoteInstallProbe local = RemoteInstallProbe.probeLocal(
+                ai.kompile.cli.common.KompileHome.installDirectory().toPath());
+        response.put("platform", local.platform());
+        response.put("backendProfile", local.effectiveBackend());
+        response.put("cliVersion", ai.kompile.cli.main.Info.getVersion());
         return response;
     }
 
@@ -169,7 +180,8 @@ public final class SyncServeHandler implements AutoCloseable {
             return SyncEntry.deletion(component, path, null);
         }
         return SyncEntry.file(component, path,
-                node.path("sha256").asText(""), node.path("size").asLong(0), null);
+                node.path("sha256").asText(""), node.path("size").asLong(0), null,
+                node.path("executable").asBoolean(false));
     }
 
     @Override

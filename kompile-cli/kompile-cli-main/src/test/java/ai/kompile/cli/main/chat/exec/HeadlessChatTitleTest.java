@@ -2,6 +2,7 @@ package ai.kompile.cli.main.chat.exec;
 
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,6 +25,10 @@ class HeadlessChatTitleTest {
     @Test
     @Timeout(30)
     void webTitleUsesAnIsolatedRequestAndRestoresManualNames(@TempDir Path project) throws Exception {
+        // The test pins title-vs-chat request counts; its fake model never calls memory.
+        EnforcerConfig memoryOptOut = new EnforcerConfig();
+        memoryOptOut.setMemoryBeforeResponse(false);
+        memoryOptOut.save(project);
         ObjectMapper mapper = new ObjectMapper();
         List<JsonNode> requests = new CopyOnWriteArrayList<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

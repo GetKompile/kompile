@@ -100,7 +100,7 @@ class ChatHarnessCapabilitiesTest {
     }
 
     @Test
-    void explicitGlobalScopeIsNotShadowedByProjectConfig() throws Exception {
+    void globalConfigIsNotShadowedByLegacyProjectConfig() throws Exception {
         String oldHome = System.getProperty("user.home");
         try {
             System.setProperty("user.home", tempDir.toString());
@@ -109,12 +109,13 @@ class ChatHarnessCapabilitiesTest {
             global.setChatMode("standard");
             global.setContextWindowTokens(8192);
             global.save(ChatConfig.Scope.GLOBAL, project);
-            ChatConfig local = new ChatConfig("custom", "secret", "project-model", "https://example.test/v1");
-            local.setChatMode("standard");
-            local.setContextWindowTokens(8192);
-            local.save(ChatConfig.Scope.PROJECT, project);
+            Path legacyProject = ChatConfig.projectConfigPath(project);
+            java.nio.file.Files.createDirectories(legacyProject.getParent());
+            java.nio.file.Files.writeString(legacyProject, """
+                    {"provider":"custom","model":"project-model","baseUrl":"https://example.test/v1","chatMode":"standard"}
+                    """);
             assertEquals("global-model", ChatHarnessCapabilities.inspect(project, true).model());
-            assertEquals("project-model", ChatHarnessCapabilities.inspect(project, false).model());
+            assertEquals("global-model", ChatHarnessCapabilities.inspect(project, false).model());
         } finally {
             System.setProperty("user.home", oldHome);
         }

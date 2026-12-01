@@ -87,6 +87,76 @@ class SessionRestartLauncherTest {
     }
 
     @Test
+    void resumeInPlaceQueuesExplicitChatResumeCommandForTargetSession() {
+        AtomicReference<List<String>> command = new AtomicReference<>();
+        AtomicReference<Path> directory = new AtomicReference<>();
+        SessionRestartLauncher launcher = new SessionRestartLauncher(
+                () -> List.of("kompile"),
+                (args, cwd) -> {
+                    command.set(args);
+                    directory.set(cwd);
+                    return 4321L;
+                },
+                () -> 1234L);
+
+        SessionRestartLauncher.LaunchResult result = launcher.resumeInPlace(
+                "e6dbb315-251e-454e-a61e-92c5b5ab6817",
+                tempDir,
+                List.of("chat", "--resume", "e6dbb315-251e-454e-a61e-92c5b5ab6817", "--mode", "standard"));
+
+        assertTrue(result.started());
+        assertEquals(List.of(
+                "kompile",
+                SessionRestartLauncher.PARENT_PID_ARGUMENT + "1234",
+                "chat", "--resume", "e6dbb315-251e-454e-a61e-92c5b5ab6817", "--mode", "standard"), command.get());
+        assertEquals(tempDir.toAbsolutePath().normalize(), directory.get());
+    }
+
+    @Test
+    void midSessionResumeParserAcceptsBareIdAndCliResumeCommandForms() throws Exception {
+        String id = "e6dbb315-251e-454e-a61e-92c5b5ab6817";
+
+        var bare = SessionLifecycleManager.parseMidSessionResumeRequest(id, tempDir);
+        assertEquals(id, bare.sessionId());
+        assertEquals(List.of("resume", "--session-id", id), bare.commandArgs());
+        assertEquals(tempDir, bare.workingDirectory());
+
+        var withMode = SessionLifecycleManager.parseMidSessionResumeRequest(id + " --mode standard", tempDir);
+        assertEquals(id, withMode.sessionId());
+        assertEquals(List.of("chat", "--resume", id, "--mode", "standard"), withMode.commandArgs());
+
+        var pastedFull = SessionLifecycleManager.parseMidSessionResumeRequest(
+                "kompile chat --resume " + id + " --mode standard", tempDir);
+        assertEquals(id, pastedFull.sessionId());
+        assertEquals(List.of("chat", "--resume", id, "--mode", "standard"), pastedFull.commandArgs());
+
+        var flagFirst = SessionLifecycleManager.parseMidSessionResumeRequest(
+                "--mode standard --resume " + id, tempDir);
+        assertEquals(id, flagFirst.sessionId());
+        assertEquals(List.of("chat", "--mode", "standard", "--resume", id), flagFirst.commandArgs());
+
+        var sessionFlag = SessionLifecycleManager.parseMidSessionResumeRequest(
+                "--session-id=" + id + " --agent claude", tempDir);
+        assertEquals(id, sessionFlag.sessionId());
+        assertEquals(List.of("resume", "--session-id", id, "--agent", "claude"), sessionFlag.commandArgs());
+
+        Path subDir = Files.createDirectories(tempDir.resolve("sub project"));
+        var withWorkDir = SessionLifecycleManager.parseMidSessionResumeRequest(
+                "--resume " + id + " --mode standard --working-dir \"sub project\"", tempDir);
+        assertEquals(subDir.toAbsolutePath().normalize(), withWorkDir.workingDirectory());
+        assertEquals(List.of("chat", "--resume", id, "--mode", "standard",
+                "--working-dir", subDir.toAbsolutePath().normalize().toString()), withWorkDir.commandArgs());
+
+        assertThrows(IllegalArgumentException.class, () ->
+                SessionLifecycleManager.parseMidSessionResumeRequest("--mode standard", tempDir));
+        assertThrows(IllegalArgumentException.class, () ->
+                SessionLifecycleManager.parseMidSessionResumeRequest(id + " \"unclosed", tempDir));
+        assertThrows(IllegalArgumentException.class, () ->
+                SessionLifecycleManager.parseMidSessionResumeRequest(
+                        id + " " + SessionRestartLauncher.PARENT_PID_ARGUMENT + "99", tempDir));
+    }
+
+    @Test
     void restartAllUsesEachSessionOwnerAndPreservesManagedMode() {
         List<List<String>> commands = new ArrayList<>();
         List<Long> terminated = new ArrayList<>();
@@ -451,11 +521,32 @@ class SessionRestartLauncherTest {
     }
 
     @Test
+    void shellMailboxHandoffWritesNulDelimitedRequestAndExitsWithoutSpawningSupervisor() throws Exception {
+        Path mailbox = Files.createTempFile(tempDir, "shell-restart-", ".bin");
+        SessionRestartLauncher.RestartHandoff handoff = new SessionRestartLauncher.RestartHandoff();
+        handoff.prepare(new String[]{"chat"}, mailbox.toString());
+        handoff.queue(List.of("/opt/kompile", SessionRestartLauncher.PARENT_PID_ARGUMENT + "99",
+                "resume", "--session-id", "sess-1"), tempDir, 99L);
+
+        int code = handoff.finish(0, (command, directory) -> {
+            fail("shell-supervised JVM must exit 75 instead of staying alive as a JVM supervisor");
+            return 1;
+        });
+
+        assertEquals(SessionRestartLauncher.RESTART_EXIT_CODE, code);
+        String payload = Files.readString(mailbox, java.nio.charset.StandardCharsets.UTF_8);
+        String expected = tempDir + "\0/opt/kompile\0resume\0--session-id\0sess-1\0";
+        assertEquals(expected, payload);
+    }
+
+    @Test
     void realFreshProcessesRetainInputAndCompleteHooksBeforeNextReset() throws Exception {
         List<String> command = RestartProcessProbe.command(0, tempDir);
         Path output = tempDir.resolve("probe-output.txt");
-        Process process = new ProcessBuilder(command).redirectErrorStream(true)
-                .redirectOutput(output.toFile()).start();
+        ProcessBuilder pb = new ProcessBuilder(command).redirectErrorStream(true)
+                .redirectOutput(output.toFile());
+        pb.environment().remove(SessionRestartLauncher.SHELL_MAILBOX_ENV);
+        Process process = pb.start();
         try {
             process.getOutputStream().write("inherited input\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             process.getOutputStream().flush();
@@ -479,8 +570,10 @@ class SessionRestartLauncherTest {
                 .collect(java.util.stream.Collectors.joining(" "));
         String interactiveShell = "/bin/bash -ic " + shellQuote(probe + "; printf '\\nshell returned\\n'");
         Path output = tempDir.resolve("pty-output.txt");
-        Process process = new ProcessBuilder("/usr/bin/script", "-q", "-e", "-c", interactiveShell, "/dev/null")
-                .redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        ProcessBuilder pb = new ProcessBuilder("/usr/bin/script", "-q", "-e", "-c", interactiveShell, "/dev/null")
+                .redirectErrorStream(true).redirectOutput(output.toFile());
+        pb.environment().remove(SessionRestartLauncher.SHELL_MAILBOX_ENV);
+        Process process = pb.start();
         try {
             awaitProbeOutput(process, output, "ready for input");
             assertTrue(Files.readString(output).contains("console: true"), "fresh CLI retains the controlling TTY");

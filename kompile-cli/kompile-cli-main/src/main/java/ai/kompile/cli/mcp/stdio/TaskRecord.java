@@ -122,11 +122,19 @@ public class TaskRecord {
     @JsonProperty("sessionId")
     private String sessionId;
 
+    /** The chat session that launched this subagent run, so the chat's dashboards find its children. */
+    @JsonProperty("parentSessionId")
+    private String parentSessionId;
+
     @JsonProperty("workDir")
     private String workDir;
 
     @JsonProperty("description")
     private String description;
+
+    /** E1/E6: the child's usage snapshot (input/cache/output/context/budget keys) as JSON, updated live. */
+    @JsonProperty("usageSnapshot")
+    private String usageSnapshot;
 
     // ── Manual no-arg constructor (sets dynamic defaults that @Builder.Default cannot) ──
 

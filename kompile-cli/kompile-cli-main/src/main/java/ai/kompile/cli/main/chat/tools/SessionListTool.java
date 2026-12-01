@@ -62,9 +62,7 @@ public class SessionListTool implements CliTool {
     public SessionListTool(CoordinationStateManager coordinator) {
         this.coordinator = coordinator;
         this.mapper = JsonUtils.standardMapper();
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
     }
 
     @Override

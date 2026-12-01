@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.agent.acp.AcpContent;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.chat.LocalServingRuntimePool;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
@@ -23,6 +25,7 @@ import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.ToolResultStore;
+import ai.kompile.cli.main.sync.PeerModelClient;
 import ai.kompile.cli.remote.transport.OpenAiChatExchange;
 import ai.kompile.cli.remote.transport.OpenAiChatRequestBody;
 import ai.kompile.cli.remote.transport.OpenAiChatStreamDecoder;
@@ -46,7 +49,10 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -56,6 +62,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -102,8 +109,10 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     private final ChatConfig config;
-    private final HttpClient httpClient;
-    private final ProviderConnectivityPolicy connectivityPolicy;
+    private final Object httpClientLock = new Object();
+    private volatile HttpClient httpClient;
+    private volatile Duration httpClientConnectTimeout;
+    private final ProviderConnectivityPolicy explicitConnectivityPolicy;
     private final ObjectMapper objectMapper;
     private final Path workingDirectory;
     private final List<ObjectNode> conversationHistory;
@@ -118,7 +127,11 @@ public class DirectLlmClient implements AutoCloseable {
     private volatile ProviderActivityListener providerActivityListener;
     private volatile RadiusGatewayConfig radiusGatewayConfig;
     private volatile String radiusGatewayConfigSource;
+    /** Gemini thought signatures of this chat's Code Assist function calls, by call id. */
+    private final Map<String, String> codeAssistSignatures = new ConcurrentHashMap<>();
     private volatile OpenCodeServeClient openCodeServeClient;
+    /** Memory mandate: true while the turn has no memory call, so provider-run tools are refused. */
+    private volatile boolean memoryToolGateClosed;
     private volatile ClaudeCliClient claudeServeClient;
     // Gemini's OAuth/native route turns run on one-shot agy CLI processes that
     // keep their conversation id across turns in this client.
@@ -129,6 +142,8 @@ public class DirectLlmClient implements AutoCloseable {
     private volatile ClaudeCliClient.Mode claudeMode = ClaudeCliClient.Mode.CHAT;
     // KOMPILE_SUBAGENT_DEPTH of the agent this client serves; 0 for a top-level chat.
     private volatile int subagentDepth;
+    // The subagent run identity its provider CLIs carry into their environment.
+    private volatile Map<String, String> subagentEnvironment = Map.of();
     // The Claude Code binary this client and its one-shot requests start; null = the registry's.
     private volatile String claudeBinaryOverride;
     // The environment Claude's context policy reads; null = this JVM's, which the process inherits.
@@ -161,6 +176,9 @@ public class DirectLlmClient implements AutoCloseable {
     private static final String ANTHROPIC_CONTEXT_BETA = "context-management-2025-06-27";
     /** Continuation passes after a mid-answer connection close (1 initial + 3 resumes). */
     private static final int ANTHROPIC_MID_STREAM_RESUME_ATTEMPTS = 3;
+    /** Continuation passes for an output length cut: each one resumes the same
+     * answer where it stopped, so the budget covers very long generations. */
+    private static final int ANTHROPIC_LENGTH_CUTOFF_RESUME_ATTEMPTS = 6;
     private record AnthropicCapabilityKey(String endpoint, String model, OAuthProviderFlow.RequestAuth auth) { }
     private record AnthropicContextCapabilities(boolean summarize, boolean clearTools) {
         private static final AnthropicContextCapabilities NONE = new AnthropicContextCapabilities(false, false);
@@ -189,19 +207,20 @@ public class DirectLlmClient implements AutoCloseable {
             "not");
 
     public DirectLlmClient(ChatConfig config, ObjectMapper objectMapper) {
-        this(config, objectMapper, config.connectivityPolicy(),
+        this(config, objectMapper, null,
                 Path.of(System.getProperty("user.dir")));
     }
 
     /** Create a direct client scoped to the same project as the owning chat. */
     public DirectLlmClient(ChatConfig config, ObjectMapper objectMapper,
                            Path workingDirectory) {
-        this(config, objectMapper, config.connectivityPolicy(), workingDirectory);
+        this(config, objectMapper, null, workingDirectory);
     }
 
     DirectLlmClient(ChatConfig config, ObjectMapper objectMapper,
                     ProviderConnectivityPolicy connectivityPolicy) {
-        this(config, objectMapper, connectivityPolicy,
+        this(config, objectMapper,
+                Objects.requireNonNull(connectivityPolicy, "connectivityPolicy"),
                 Path.of(System.getProperty("user.dir")));
     }
 
@@ -210,13 +229,13 @@ public class DirectLlmClient implements AutoCloseable {
                     Path workingDirectory) {
         this.config = config;
         this.objectMapper = objectMapper;
-        this.connectivityPolicy = connectivityPolicy;
+        this.explicitConnectivityPolicy = connectivityPolicy;
         this.workingDirectory = (workingDirectory == null
                 ? Path.of(System.getProperty("user.dir")) : workingDirectory)
                 .toAbsolutePath().normalize();
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(connectivityPolicy.connectTimeout())
-                .build();
+        Duration connectTimeout = connectivityPolicy().connectTimeout();
+        this.httpClient = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(connectTimeout);
+        this.httpClientConnectTimeout = connectTimeout;
         this.conversationHistory = new ArrayList<>();
     }
 
@@ -228,7 +247,32 @@ public class DirectLlmClient implements AutoCloseable {
     public static DirectLlmClient withConnectivityPolicy(
             ChatConfig config, ObjectMapper objectMapper,
             ProviderConnectivityPolicy connectivityPolicy, Path workingDirectory) {
-        return new DirectLlmClient(config, objectMapper, connectivityPolicy, workingDirectory);
+        return new DirectLlmClient(config, objectMapper,
+                Objects.requireNonNull(connectivityPolicy, "connectivityPolicy"),
+                workingDirectory);
+    }
+
+    private ProviderConnectivityPolicy connectivityPolicy() {
+        return explicitConnectivityPolicy != null
+                ? explicitConnectivityPolicy : config.connectivityPolicy();
+    }
+
+    private HttpClient httpClient() {
+        Duration desired = connectivityPolicy().connectTimeout();
+        HttpClient current = httpClient;
+        if (current != null && desired.equals(httpClientConnectTimeout)) {
+            return current;
+        }
+        synchronized (httpClientLock) {
+            current = httpClient;
+            if (current != null && desired.equals(httpClientConnectTimeout)) {
+                return current;
+            }
+            HttpClient next = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(desired);
+            this.httpClient = next;
+            this.httpClientConnectTimeout = desired;
+            return next;
+        }
     }
 
     /**
@@ -292,20 +336,24 @@ public class DirectLlmClient implements AutoCloseable {
 
     /**
      * Show the Claude Code route's tasks as rows of this process manager, where
-     * killing a row stops its task. Null stops showing them. The Claude Code and
-     * OpenCode routes' Kompile MCP servers register under this manager's session,
-     * so the processes they launch belong to this chat.
+     * killing a row stops its task. Null stops showing them. The Claude Code,
+     * OpenCode, and Antigravity (agy) routes' Kompile MCP servers register under
+     * this manager's session, so the processes they launch belong to this chat
+     * and coordination mail/wakes route back to this chat's mailbox bridge.
      */
     public void setClaudeTaskProcesses(BackgroundProcessManager processes) {
         ClaudeCliClient client;
         OpenCodeServeClient openCode;
+        AgyCliClient agy;
         synchronized (this) {
             claudeTaskProcesses = processes;
             client = claudeServeClient;
             openCode = openCodeServeClient;
+            agy = agyServeClient;
         }
         if (client != null) client.setTaskProcesses(processes);
         if (openCode != null) openCode.setProcessPanel(processes);
+        if (agy != null) agy.setProcessPanel(processes);
     }
 
     /**
@@ -417,7 +465,42 @@ public class DirectLlmClient implements AutoCloseable {
      * Set before the first turn.
      */
     public void runAsSubagent(int depth) {
+        runAsSubagent(depth, Map.of());
+    }
+
+    /**
+     * {@link #runAsSubagent(int)} with the run's identity ({@code ProgressTool.subagentEnvironment}):
+     * the Kompile MCP server a provider CLI starts reads it to tag the child's progress posts
+     * with its run, which the runner's report detection and {@code source=subagent} reads need.
+     */
+    public void runAsSubagent(int depth, Map<String, String> environment) {
         subagentDepth = Math.max(0, depth);
+        subagentEnvironment = environment == null ? Map.of() : Map.copyOf(environment);
+    }
+
+    // The Kompile tools a Kompile worker has loaded from its first request; null = no worker.
+    private volatile List<String> workerPreloadTools;
+
+    /**
+     * Serve a Kompile worker: the runtime this client starts (Claude Code, OpenCode) loads
+     * none of its own tools, and Kompile's server preloads these ({@link WorkerToolSurface}).
+     * HTTP routes get their tools from the runner, which applies the same preload. Set
+     * before the first turn.
+     */
+    public void serveKompileWorker(List<String> preloadTools) {
+        workerPreloadTools = preloadTools == null ? null : List.copyOf(preloadTools);
+    }
+
+    // Whether a worker's runtime (Claude Code, OpenCode) runs without its own system prompt.
+    private volatile boolean replaceWorkerVendorPrompt;
+
+    /**
+     * A Kompile worker gets Kompile's instructions in place of its runtime's own system
+     * prompt (and, on Claude Code, without its auto-memory). Applies only with
+     * {@link #serveKompileWorker}; set before the first turn.
+     */
+    public void replaceWorkerVendorPrompt(boolean replace) {
+        replaceWorkerVendorPrompt = replace;
     }
 
     /**
@@ -570,6 +653,9 @@ public class DirectLlmClient implements AutoCloseable {
             boolean authenticationRefreshAttempted = false;
             OAuthProviderFlow.RequestAuth retryAuth = null;
             StreamResult previousAttempts = null;
+            // Non-null when the next attempt resumes a native session whose turn
+            // already ran: the continuation prompt replaces the original message.
+            String continuationPrompt = null;
             // HTTP routes stage accepted tool results in history, including on a
             // length cutoff. Replays must submit them once, not append duplicates.
             List<ObjectNode> historyBeforeTurn = new ArrayList<>(conversationHistory);
@@ -578,7 +664,7 @@ public class DirectLlmClient implements AutoCloseable {
                 while (true) {
                     StreamResult result = streamAttempt(
                             route, userMessage, systemPrompt, toolDefs, toolResults,
-                            effectiveModel, requestAttachments, retryAuth);
+                            effectiveModel, requestAttachments, retryAuth, continuationPrompt);
                     // A replay-safe failure can still report billed input (for example
                     // message_start followed by EOF). Keep that usage, not its context.
                     mergePreviousAttemptUsage(result, previousAttempts);
@@ -606,53 +692,88 @@ public class DirectLlmClient implements AutoCloseable {
                     }
                     boolean truncated = result.failureKind == FailureKind.TRUNCATED;
                     if (truncated) {
-                        // Cancellation can bypass the parser's terminal cleanup.
-                        result.toolCalls.clear();
+                        // Cancellation can bypass the parser's terminal cleanup. An
+                        // incomplete tool_use cut also forces a from-scratch replay,
+                        // so nothing from this attempt may survive into the next one.
+                        if (result.cancelled || result.isTruncatedWithIncompleteToolUse()) {
+                            result.toolCalls.clear();
+                        }
                         if (!result.cancelled && acceptedTruncatedHistory == null) {
                             acceptedTruncatedHistory = new ArrayList<>(conversationHistory);
                         }
                     }
-                    if (!result.retryableConnectivityFailure && !truncated) {
+                    // One retry decision for every vendor: this loop retries ALL
+                    // failure shapes within the provider's connectivity budget.
+                    // Transient failures replay the request; a native session whose
+                    // turn already ran (opencode/claude/agy) resumes that session
+                    // with a continuation prompt — the manual "continue" move —
+                    // because its provider-side history must not be regenerated
+                    // from scratch. Everything else keeps its terminal semantics:
+                    // HTTP vendors resume mid-stream drops inside the attempt
+                    // (Anthropic/Z.AI continuation passes), so a non-replayable
+                    // HTTP failure surfaces instead of resending identical bytes;
+                    // billing rides the failover ladder, context overflow rides
+                    // compaction, a refusal is an answer, and cancellation stops.
+                    // Vendor-specific classification below only shapes the terminal
+                    // message, the failover kind, and replay safety; it no longer
+                    // decides retries.
+                    boolean failed = result.failed
+                            || result.retryableConnectivityFailure || truncated;
+                    if (!failed) {
                         return result;
                     }
                     if (result.cancelled || isCancelled()) {
                         result.cancelled = true;
                         return result;
                     }
-
                     // A cutoff may have streamed text/tool arguments, but the calls
                     // were discarded and never executed. Only provider-side effects
                     // make regenerating this response unsafe.
                     boolean replaySafe = truncated
                             ? !result.providerSideEffectsObserved : result.isReplaySafe();
-                    if (!replaySafe || connectivityAttempt >= connectivityPolicy.maxAttempts()) {
+                    boolean nativeContinuation = !replaySafe && !truncated
+                            && isNativeSessionRoute(route);
+                    if (!result.retryableConnectivityFailure && !truncated && !nativeContinuation) {
+                        return result;
+                    }
+                    FailureKind failureKind = result.failureKind;
+                    if (failureKind == FailureKind.QUOTA_EXHAUSTED
+                            || failureKind == FailureKind.CONTEXT_OVERFLOW
+                            || failureKind == FailureKind.REFUSAL
+                            || (!nativeContinuation && !replaySafe)
+                            || connectivityAttempt >= connectivityPolicy().maxAttempts()) {
                         return truncated ? finishTruncatedFailure(result)
-                                : finishConnectivityFailure(result, replaySafe);
+                                : finishTurnFailure(result, replaySafe);
                     }
                     if (truncated) {
                         conversationHistory.clear();
                         conversationHistory.addAll(historyBeforeTurn);
                     }
 
-                    Duration delay = connectivityPolicy.retryDelay(
+                    Duration delay = connectivityPolicy().retryDelay(
                             connectivityAttempt, result.connectivityHeaders);
+                    boolean continuation = nativeContinuation;
                     emitConnectivityEvent(new ConnectivityEvent(
                             config.getProvider(), connectivityAttempt + 1,
-                            connectivityPolicy.maxAttempts(),
-                            delay, truncated
-                                    ? "provider response was truncated; retrying the request (incomplete tool calls discarded)"
-                                    : result.connectivityFailure));
+                            connectivityPolicy().maxAttempts(),
+                            delay, retryReason(result, truncated, continuation)));
                     if (!waitForRetry(delay)) {
                         result.cancelled = true;
                         result.retryableConnectivityFailure = false;
                         return result;
                     }
-                    if (route.protocol() == WireProtocol.OPENCODE) {
-                        resetOpenCodeClient();
+                    if (continuation) {
+                        continuationPrompt = continuationMessage(result.text);
+                    } else {
+                        if (route.protocol() == WireProtocol.OPENCODE) {
+                            resetOpenCodeClient();
+                        }
+                        // ClaudeCliClient restarts an exited process with --resume itself.
+                        // Keep the transport's session receipt across connectivity
+                        // retries; resetting it would discard valid native context and
+                        // replay history.
+                        continuationPrompt = null;
                     }
-                    // ClaudeCliClient restarts an exited process with --resume itself.
-                    // Keep the transport's session receipt across connectivity retries;
-                    // resetting it would discard valid native context and replay history.
                     connectivityAttempt++;
                 }
             } finally {
@@ -682,20 +803,27 @@ public class DirectLlmClient implements AutoCloseable {
     private StreamResult streamAttempt(
             ResolvedRoute route, String userMessage, String systemPrompt,
             ArrayNode toolDefs, List<ToolCallResultInput> toolResults,
-            String effectiveModel, List<AttachmentInput> attachments, OAuthProviderFlow.RequestAuth retryAuth) {
+            String effectiveModel, List<AttachmentInput> attachments,
+            OAuthProviderFlow.RequestAuth retryAuth, String continuationPrompt) {
         StreamResult result = switch (route.protocol()) {
-            case KOMPILE_LOCAL -> streamKompileServing(
+            case KOMPILE_LOCAL, KOMPILE_PEER -> streamKompileServing(
                     userMessage, systemPrompt, toolDefs, toolResults, attachments);
             case OPENCODE -> streamOpenCode(
-                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel, attachments);
+                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
+                    attachments, continuationPrompt);
             case AGY_CLI -> streamAgyCli(
-                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel, attachments);
+                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
+                    attachments, continuationPrompt);
             case CLAUDE_CLI -> streamClaudeCli(
-                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel, attachments);
+                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
+                    attachments, continuationPrompt);
             case OPENAI_RESPONSES -> streamOpenAiResponses(
                     userMessage, systemPrompt, toolDefs, toolResults,
                     effectiveModel, route.codexBackend(), attachments, retryAuth);
             case PI_MESSAGES -> streamPiMessages(
+                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
+                    attachments, retryAuth);
+            case CODE_ASSIST -> streamCodeAssist(
                     userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
                     attachments, retryAuth);
             case ANTHROPIC_MESSAGES -> streamAnthropic(
@@ -710,6 +838,12 @@ public class DirectLlmClient implements AutoCloseable {
                 && route.protocol() != WireProtocol.AGY_CLI) {
             ProviderActivityListener listener = providerActivityListener;
             if (listener != null && hasTokenUsage(result)) {
+                reportCacheWriteTtl(listener, result);
+                if (result.vendorCostUsd >= 0) listener.onVendorCost(result.vendorCostUsd);
+                if (result.billingSource != null || result.planAllowanceUsd >= 0) {
+                    listener.onPlanCharge(result.billingSource,
+                            result.planAllowanceUsd >= 0 ? Double.valueOf(result.planAllowanceUsd) : null);
+                }
                 listener.onTokenUsage(
                         result.inputTokens + result.compactionInputTokens,
                         result.outputTokens + result.compactionOutputTokens,
@@ -718,6 +852,16 @@ public class DirectLlmClient implements AutoCloseable {
             }
         }
         return result;
+    }
+
+    /**
+     * Report the top-level cache writes' lifetimes before their {@code onTokenUsage}, clamped to the
+     * writes they split. Nothing is reported when the provider reported no split.
+     */
+    private static void reportCacheWriteTtl(ProviderActivityListener listener, StreamResult result) {
+        long write1h = Math.min(result.cacheWrite1hTokens, result.cacheCreationTokens);
+        long write5m = Math.min(result.cacheWrite5mTokens, result.cacheCreationTokens - write1h);
+        if (write5m + write1h > 0) listener.onCacheWriteTtl(write5m, write1h);
     }
 
     private static boolean hasTokenUsage(StreamResult result) {
@@ -734,6 +878,8 @@ public class DirectLlmClient implements AutoCloseable {
         result.outputTokens += previous.outputTokens;
         result.cacheReadTokens += previous.cacheReadTokens;
         result.cacheCreationTokens += previous.cacheCreationTokens;
+        result.cacheWrite5mTokens += previous.cacheWrite5mTokens;
+        result.cacheWrite1hTokens += previous.cacheWrite1hTokens;
         result.compactionInputTokens += previous.compactionInputTokens;
         result.compactionOutputTokens += previous.compactionOutputTokens;
         result.compactionCacheReadTokens += previous.compactionCacheReadTokens;
@@ -745,6 +891,10 @@ public class DirectLlmClient implements AutoCloseable {
                 ? config.getModel() : modelOverride.strip();
         if (config.isKompileLocalServing()) {
             return new ResolvedRoute(WireProtocol.KOMPILE_LOCAL, false,
+                    ProviderCompactionCapabilities.generic());
+        }
+        if (config.isKompilePeerServing()) {
+            return new ResolvedRoute(WireProtocol.KOMPILE_PEER, false,
                     ProviderCompactionCapabilities.generic());
         }
         if (config.isOpenCodeNative()) {
@@ -759,9 +909,15 @@ public class DirectLlmClient implements AutoCloseable {
             return new ResolvedRoute(WireProtocol.AGY_CLI, false,
                     ProviderCompactionCapabilities.claudeCodeSession());
         }
+        if (config.isCodeAssistFormat()) {
+            // Kompile's own loop on Google Code Assist with the stored Google login; the
+            // history stays OpenAI-shaped, so Kompile compacts it like any direct route.
+            return new ResolvedRoute(WireProtocol.CODE_ASSIST, false,
+                    ProviderCompactionCapabilities.generic());
+        }
         if (config.isOpenAiCodexFormat()) {
             return new ResolvedRoute(WireProtocol.OPENAI_RESPONSES, true,
-                    ProviderCompactionCapabilities.forProvider("openai-codex"));
+                    ProviderCompactionCapabilities.forProvider(ChatConfig.OPENAI_SUBSCRIPTION_ROUTE));
         }
         if (config.isPiMessagesFormat()) {
             return new ResolvedRoute(WireProtocol.PI_MESSAGES, false,
@@ -969,7 +1125,7 @@ public class DirectLlmClient implements AutoCloseable {
                 .timeout(Duration.ofSeconds(5)).header("anthropic-version", "2023-06-01").GET();
         applyAnthropicAuthentication(builder, auth, config.getProvider(), false);
         builder.setHeader("anthropic-beta", mergeHeaderValue(auth, "anthropic-beta", ANTHROPIC_COMPACTION_BETA));
-        HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> response = httpClient().send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() / 100 != 2) {
             if (response.statusCode() == 400 || response.statusCode() == 404 || response.statusCode() == 422) {
                 anthropicContextCapabilities.put(key, AnthropicContextCapabilities.NONE);
@@ -1027,11 +1183,12 @@ public class DirectLlmClient implements AutoCloseable {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(config.resolveBaseUrl(auth) + "/v1/messages"))
                 .timeout(Duration.ofMinutes(2)).header("content-type", "application/json")
                 .header("anthropic-version", "2023-06-01")
-                .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(request), StandardCharsets.UTF_8));
+                .POST(HttpRequest.BodyPublishers.ofString(
+                        objectMapper.writeValueAsString(sanitizeAnthropicRequest(request)), StandardCharsets.UTF_8));
         applyAnthropicAuthentication(builder, auth, config.getProvider(), false);
         builder.setHeader("anthropic-beta", mergeHeaderValue(auth, "anthropic-beta", ANTHROPIC_COMPACTION_BETA));
         if (isCancelled()) return new NativeCompactionResult(true, false, null, null, "Compaction cancelled");
-        HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> response = httpClient().send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() / 100 != 2) {
             if ((response.statusCode() == 400 || response.statusCode() == 404 || response.statusCode() == 422)
                     && !isContextOverflowFailure(response.statusCode(), response.body())
@@ -1045,9 +1202,12 @@ public class DirectLlmClient implements AutoCloseable {
         StreamResult usage = new StreamResult();
         readAnthropicUsage(body.path("usage"), usage);
         ProviderActivityListener listener = providerActivityListener;
-        if (listener != null && hasTokenUsage(usage)) listener.onTokenUsage(
-                usage.inputTokens + usage.compactionInputTokens, usage.outputTokens + usage.compactionOutputTokens,
-                usage.cacheReadTokens + usage.compactionCacheReadTokens, usage.cacheCreationTokens + usage.compactionCacheCreationTokens);
+        if (listener != null && hasTokenUsage(usage)) {
+            reportCacheWriteTtl(listener, usage);
+            listener.onTokenUsage(
+                    usage.inputTokens + usage.compactionInputTokens, usage.outputTokens + usage.compactionOutputTokens,
+                    usage.cacheReadTokens + usage.compactionCacheReadTokens, usage.cacheCreationTokens + usage.compactionCacheCreationTokens);
+        }
         JsonNode content = body.path("content");
         JsonNode block = content.isArray() && content.size() == 1 ? content.get(0) : objectMapper.nullNode();
         boolean valid = !isCancelled() && "compaction".equals(body.path("stop_reason").asText())
@@ -1150,7 +1310,7 @@ public class DirectLlmClient implements AutoCloseable {
                 .POST(HttpRequest.BodyPublishers.ofString(
                         objectMapper.writeValueAsString(request), StandardCharsets.UTF_8));
         applyBearerAuthentication(builder, auth);
-        HttpResponse<String> response = httpClient.send(
+        HttpResponse<String> response = httpClient().send(
                 builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() == 404 || response.statusCode() == 405
                 || response.statusCode() == 501) {
@@ -1181,8 +1341,9 @@ public class DirectLlmClient implements AutoCloseable {
             List<ToolCallResultInput> toolResults, String modelOverride,
             List<AttachmentInput> attachments) {
         ResolvedRoute route = resolveRoute(modelOverride);
-        if (route.protocol() != WireProtocol.OPENAI_CHAT
-                && route.protocol() != WireProtocol.OPENAI_RESPONSES) {
+        boolean chatShaped = route.protocol() == WireProtocol.OPENAI_CHAT
+                || route.protocol() == WireProtocol.CODE_ASSIST;
+        if (!chatShaped && route.protocol() != WireProtocol.OPENAI_RESPONSES) {
             return TokenCountResult.unsupported();
         }
         List<AttachmentInput> media = attachments == null ? List.of() : attachments;
@@ -1193,7 +1354,7 @@ public class DirectLlmClient implements AutoCloseable {
                 ArrayNode input;
                 ArrayNode tools = null;
                 long instructions = 0L;
-                if (route.protocol() == WireProtocol.OPENAI_CHAT) {
+                if (chatShaped) {
                     input = buildOpenAiMessages(userMessage, systemPrompt, toolResults, media);
                     if (toolDefs != null) tools = convertToolDefsToOpenAi(toolDefs);
                 } else {
@@ -1288,12 +1449,12 @@ public class DirectLlmClient implements AutoCloseable {
                 .header("content-type", "application/json")
                 .header("anthropic-version", "2023-06-01")
                 .POST(HttpRequest.BodyPublishers.ofString(
-                        objectMapper.writeValueAsString(request), StandardCharsets.UTF_8));
+                        objectMapper.writeValueAsString(sanitizeAnthropicRequest(request)), StandardCharsets.UTF_8));
         applyAnthropicAuthentication(builder, auth, config.getProvider(), false);
         if (!contextBeta.isEmpty()) {
             builder.setHeader("anthropic-beta", mergeHeaderValue(auth, "anthropic-beta", contextBeta));
         }
-        HttpResponse<String> response = httpClient.send(
+        HttpResponse<String> response = httpClient().send(
                 builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() / 100 != 2) {
             return TokenCountResult.unavailable("anthropic", response.statusCode());
@@ -1331,7 +1492,7 @@ public class DirectLlmClient implements AutoCloseable {
                 .POST(HttpRequest.BodyPublishers.ofString(
                         objectMapper.writeValueAsString(request), StandardCharsets.UTF_8));
         applyBearerAuthentication(builder, auth);
-        HttpResponse<String> response = httpClient.send(
+        HttpResponse<String> response = httpClient().send(
                 builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() / 100 != 2) {
             return TokenCountResult.unavailable("openai-responses", response.statusCode());
@@ -1394,7 +1555,7 @@ public class DirectLlmClient implements AutoCloseable {
                         objectMapper.writeValueAsString(request), StandardCharsets.UTF_8));
         applyTokenAuthentication(builder, auth, "x-goog-api-key");
         applyHeaders(builder, auth);
-        HttpResponse<String> response = httpClient.send(
+        HttpResponse<String> response = httpClient().send(
                 builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() / 100 != 2) {
             return TokenCountResult.unavailable("gemini", response.statusCode());
@@ -1410,11 +1571,14 @@ public class DirectLlmClient implements AutoCloseable {
 
     public enum WireProtocol {
         KOMPILE_LOCAL(false),
+        KOMPILE_PEER(false),
         OPENCODE(true),
         CLAUDE_CLI(true),
         AGY_CLI(true),
         OPENAI_RESPONSES(false),
         PI_MESSAGES(false),
+        /** Google Code Assist (Kompile's loop on a Google login); OpenAI-shaped history. */
+        CODE_ASSIST(false),
         ANTHROPIC_MESSAGES(false),
         OPENAI_CHAT(false);
 
@@ -1458,16 +1622,26 @@ public class DirectLlmClient implements AutoCloseable {
 
     private StreamResult streamOpenCode(String userMessage, String systemPrompt,
                                          ArrayNode toolDefs, List<ToolCallResultInput> toolResults,
-                                         String effectiveModel, List<AttachmentInput> attachments) {
+                                         String effectiveModel, List<AttachmentInput> attachments,
+                                         String continuationPrompt) {
         StreamResult result = new StreamResult();
         result.lastRequestInputTokens = 0; // Never use a multi-request billing sum as context.
         StringBuilder streamed = new StringBuilder();
         try {
             OpenCodeServeClient client = openCodeClient();
             // A new native session gets the earlier conversation ahead of the
-            // message, labeled as past turns rather than instructions.
-            String turnMessage = userMessage;
-            String restored = openCodeNeedsSeed ? restoredConversation(systemPrompt, userMessage) : "";
+            // message, labeled as past turns rather than instructions. A
+            // continuation resumes the same durable session whose turn already
+            // ran: the seed rode with the original message, so the nudge goes in
+            // alone while the history bookkeeping below still records the user's
+            // prompt with the recovered answer.
+            String turnMessage = continuationPrompt != null
+                    ? continuationPrompt : userMessage;
+            String restored = continuationPrompt == null && openCodeNeedsSeed
+                    ? restoredConversation(systemPrompt, userMessage) : "";
+            if (continuationPrompt != null) {
+                openCodeNeedsSeed = false;
+            }
             if (!restored.isEmpty()) {
                 turnMessage = restored + "\n\n" + (userMessage == null ? "" : userMessage);
             }
@@ -1504,6 +1678,18 @@ public class DirectLlmClient implements AutoCloseable {
                                 listener.onToolComplete(
                                         callId, name, output, exitCode, error);
                             }
+                        }
+
+                        @Override
+                        public void onVendorCost(double usd) {
+                            ProviderActivityListener listener = providerActivityListener;
+                            if (listener != null) listener.onVendorCost(usd);
+                        }
+
+                        @Override
+                        public void onServedModel(String model) {
+                            ProviderActivityListener listener = providerActivityListener;
+                            if (listener != null) listener.onServedModel(model);
                         }
 
                         @Override
@@ -1617,6 +1803,17 @@ public class DirectLlmClient implements AutoCloseable {
         return true;
     }
 
+    /**
+     * Close or open the memory mandate's tool gate for tools the provider runs itself. Routes
+     * whose tools Kompile runs gate them in the chat loop, and Claude Code gates its own in its
+     * PreToolUse hook; OpenCode's guard plugin reads this state.
+     */
+    public void setMemoryToolGate(boolean closed) {
+        memoryToolGateClosed = closed;
+        OpenCodeServeClient client = openCodeServeClient;
+        if (client != null) client.setMemoryToolGate(closed);
+    }
+
     private OpenCodeServeClient openCodeClient() {
         OpenCodeServeClient client = openCodeServeClient;
         if (client == null) {
@@ -1626,6 +1823,10 @@ public class DirectLlmClient implements AutoCloseable {
                     client = new OpenCodeServeClient(objectMapper, workingDirectory, config);
                     client.setProcessPanel(claudeTaskProcesses);
                     client.setSubagentDepth(subagentDepth);
+                    client.setSubagentEnvironment(subagentEnvironment);
+                    client.setWorkerPreloadTools(workerPreloadTools);
+                    client.setReplaceVendorPrompt(replaceWorkerVendorPrompt);
+                    client.setMemoryToolGate(memoryToolGateClosed);
                     openCodeServeClient = client;
                 }
             }
@@ -1647,7 +1848,8 @@ public class DirectLlmClient implements AutoCloseable {
      */
     private StreamResult streamClaudeCli(String userMessage, String systemPrompt,
                                          ArrayNode toolDefs, List<ToolCallResultInput> toolResults,
-                                         String effectiveModel, List<AttachmentInput> attachments) {
+                                         String effectiveModel, List<AttachmentInput> attachments,
+                                         String continuationPrompt) {
         StreamResult result = new StreamResult();
         // A turn's usage adds up all of its requests; only the last one's input
         // describes the session, and it stays 0 when Claude Code reports none.
@@ -1657,9 +1859,18 @@ public class DirectLlmClient implements AutoCloseable {
         try {
             client = claudeClient();
             boolean resumed = client.nativeSession() != null;
+            // A continuation resumes the same durable session whose turn already
+            // ran: the seed rode with the original message, so the nudge goes in
+            // alone while the history bookkeeping below still records the user's
+            // prompt with the recovered answer.
+            String turnMessage = continuationPrompt != null
+                    ? continuationPrompt : userMessage;
+            if (continuationPrompt != null) {
+                claudeNeedsSeed = false;
+            }
             String text;
             try {
-                text = sendClaudeTurn(client, effectiveModel, systemPrompt, userMessage,
+                text = sendClaudeTurn(client, effectiveModel, systemPrompt, turnMessage,
                         attachments, result, streamed);
             } catch (ClaudeCliClient.TurnNotStartedException e) {
                 // Recreate only a confirmed missing native session, not every
@@ -1682,7 +1893,7 @@ public class DirectLlmClient implements AutoCloseable {
                             + e.getMessage() + "); starting a new one with the earlier "
                             + "conversation restored.");
                 }
-                text = sendClaudeTurn(client, effectiveModel, systemPrompt, userMessage,
+                text = sendClaudeTurn(client, effectiveModel, systemPrompt, turnMessage,
                         attachments, result, streamed);
             }
             result.text = text;
@@ -1837,6 +2048,12 @@ public class DirectLlmClient implements AutoCloseable {
             }
 
             @Override
+            public void onModelEndedTurn() {
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) listener.onModelEndedTurn();
+            }
+
+            @Override
             public void onCompactionStarted() {
                 ProviderActivityListener listener = providerActivityListener;
                 if (listener != null) listener.onCompactionStarted();
@@ -1883,6 +2100,24 @@ public class DirectLlmClient implements AutoCloseable {
                     listener.onToolComplete(
                             callId, name, output, exitCode, error);
                 }
+            }
+
+            @Override
+            public void onCacheWriteTtl(long cacheWrite5m, long cacheWrite1h) {
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) listener.onCacheWriteTtl(cacheWrite5m, cacheWrite1h);
+            }
+
+            @Override
+            public void onUsageAccount(String account) {
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) listener.onUsageAccount(account);
+            }
+
+            @Override
+            public void onServedModel(String model) {
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) listener.onServedModel(model);
             }
 
             @Override
@@ -1971,6 +2206,16 @@ public class DirectLlmClient implements AutoCloseable {
     public ModelContextResolver.ModelLimits contextBudgetLimits(ModelContextResolver resolver, String modelOverride) {
         var reported = claudeReportedLimits(modelOverride);
         var limits = resolver.resolveLimits(config, modelOverride, reported);
+        // A provider that already rejected a smaller request bounds the working
+        // budget whatever the catalog claims: the auto-compact ratio is applied
+        // to this window, so clamping it is what makes proactive compaction fire
+        // BEFORE the next rejection instead of after it (models.dev advertises
+        // ~1M tokens for glm-5.3-flash; the coding endpoint rejects far below).
+        long learned = learnedContextWindowTokens();
+        if (learned > 0 && learned < limits.contextWindow()) {
+            limits = new ModelContextResolver.ModelLimits(
+                    (int) Math.min(learned, Integer.MAX_VALUE), limits.maxOutputTokens());
+        }
         if (resolveRoute(modelOverride).protocol() != WireProtocol.CLAUDE_CLI) return limits;
         int window = reported != null && reported.contextWindow() > 0
                 ? Math.min(limits.contextWindow(), reported.contextWindow()) : limits.contextWindow();
@@ -2046,38 +2291,68 @@ public class DirectLlmClient implements AutoCloseable {
     /**
      * One agy CLI turn. A new conversation receives the earlier conversation
      * ahead of the message, labeled as past turns; later turns resume the agy
-     * conversation with {@code --conversation}. Failures before any process
-     * starts stay replayable; anything after that does not.
+     * conversation with {@code --conversation}. Images and text files ride as
+     * ACP prompt blocks after the text. Failures before any process starts stay
+     * replayable; anything after that does not.
      */
     private StreamResult streamAgyCli(String userMessage, String systemPrompt,
                                        ArrayNode toolDefs, List<ToolCallResultInput> toolResults,
-                                       String effectiveModel, List<AttachmentInput> attachments) {
+                                       String effectiveModel, List<AttachmentInput> attachments,
+                                       String continuationPrompt) {
         StreamResult result = new StreamResult();
         // Usage on this route rides the CLI's own turn envelope; only that
         // last report describes the session, and 0 means agy reported none.
         result.lastRequestInputTokens = 0;
-        if (attachments != null && !attachments.isEmpty()) {
-            return attachmentFailure("The Antigravity CLI (agy) route takes its turns as plain text,"
-                    + " so attachments cannot be sent to it; attach through a direct chat provider");
+        List<AcpContent> agyAttachments;
+        try {
+            agyAttachments = agyAttachments(attachments);
+        } catch (IllegalArgumentException e) {
+            return attachmentFailure(e.getMessage());
         }
         StringBuilder streamed = new StringBuilder();
         try {
             AgyCliClient client = agyClient();
-            String restored = agyNeedsSeed ? restoredConversation(systemPrompt, userMessage) : "";
+            boolean personalLogin;
+            try {
+                // Resolved every turn: the chat may switch credentials between turns.
+                ChatConfig.AgyLogin login = config.resolveAgyLogin();
+                client.setLogin(login);
+                personalLogin = ChatConfig.agyPersonalLogin(login);
+            } catch (ChatConfig.AuthenticationException e) {
+                recordStreamFailure(result, e, "[Error: ");
+                return result;
+            }
+            // Kompile's instructions extend agy's own system prompt (ACP systemPrompt.append) on a
+            // login Google allows a harness on; a personal sign-in gets none.
+            client.setSystemPromptAppend(personalLogin ? null : systemPrompt);
             StringBuilder prompt = new StringBuilder();
-            if (systemPrompt != null && !systemPrompt.isBlank()) {
-                prompt.append("[Instructions]\n").append(systemPrompt.strip()).append("\n\n");
+            if (continuationPrompt != null) {
+                // A continuation resumes the same conversation whose turn already
+                // ran: the instructions and seed rode with the original message, so
+                // the nudge goes in alone while the history bookkeeping below still
+                // records the user's prompt with the recovered answer.
+                agyNeedsSeed = false;
+                prompt.append(continuationPrompt);
+            } else {
+                // On a personal Google login agy is the agent and the user prompts it directly:
+                // Kompile sends what the user typed (reminders after it) and keeps its own copy of
+                // the transcript, but no harness instructions, replayed history or reloads. agy
+                // keeps the conversation itself and resumes it across restarts.
+                String restored = agyNeedsSeed && !personalLogin
+                        ? restoredConversation(systemPrompt, userMessage) : "";
+                if (!restored.isEmpty()) {
+                    prompt.append(restored).append("\n\n");
+                }
+                // After agy compacted the conversation, the memory files and skills it used
+                // ride ahead of this message; the summary keeps at most a mention of them.
+                NativeCompactionReload reload = client.compactionReload();
+                String message = personalLogin ? userMessage : reload.withPendingReload(userMessage);
+                reload.recordPrompt(userMessage);
+                // The message leads with what the user typed; their reminders follow it.
+                prompt.append(message == null ? "" : ReminderManager.moveReminderBlockToEnd(message));
             }
-            if (!restored.isEmpty()) {
-                prompt.append(restored).append("\n\n");
-            }
-            // After agy compacted the conversation, the memory files and skills it used
-            // ride ahead of this message; the summary keeps at most a mention of them.
-            NativeCompactionReload reload = client.compactionReload();
-            String message = reload.withPendingReload(userMessage);
-            reload.recordPrompt(userMessage);
-            prompt.append(message == null ? "" : message);
-            String text = client.send(effectiveModel, prompt.toString(), agyEvents(result, streamed));
+            String text = client.send(effectiveModel, prompt.toString(), agyAttachments,
+                    agyEvents(result, streamed));
             result.text = text;
             if (streamed.length() == 0) {
                 printStreamingChunk(text);
@@ -2098,10 +2373,42 @@ public class DirectLlmClient implements AutoCloseable {
         return result;
     }
 
+    /**
+     * The chat's attachments as ACP prompt blocks: images as image blocks, text
+     * files as embedded resources. Anything else is refused before agy starts.
+     */
+    static List<AcpContent> agyAttachments(List<AttachmentInput> attachments) {
+        if (attachments == null || attachments.isEmpty()) return List.of();
+        List<AcpContent> blocks = new ArrayList<>(attachments.size());
+        for (AttachmentInput attachment : attachments) {
+            if (attachment.isImage() && attachment.base64Data() != null) {
+                String mime = attachment.mimeType() == null || attachment.mimeType().isBlank()
+                        ? "image/png" : attachment.mimeType();
+                blocks.add(new AcpContent.Image(mime, attachment.base64Data()));
+            } else if (attachment.textContent() != null) {
+                String uri = attachment.path() == null || attachment.path().isBlank()
+                        ? "attachment:text"
+                        : Path.of(attachment.path()).toAbsolutePath().toUri().toString();
+                blocks.add(new AcpContent.TextResource(uri, attachment.mimeType(), attachment.textContent()));
+            } else {
+                throw new IllegalArgumentException("The Antigravity CLI (agy) route takes images and"
+                        + " text files; '" + attachment.path() + "' is neither");
+            }
+        }
+        return blocks;
+    }
+
     /** Maps one agy turn's stream events to the chat's activity and usage surfaces. */
     private Consumer<PassthroughStreamParser.PassthroughEvent> agyEvents(
             StreamResult result, StringBuilder streamed) {
         int[] toolCounter = {0};
+        // Agy's settled tool calls carry the tool name, not a call id; pair them
+        // FIFO per raw step name with the ids the ACTIVE events already handed out
+        // (agy runs one tool at a time, so order is the pairing contract).
+        Map<String, ArrayDeque<String>> pendingToolCalls = new HashMap<>();
+        // Inner names of agy's call_mcp_tool bridge calls, paired the same way so
+        // the completion reports the tool the user actually sees running.
+        Map<String, ArrayDeque<String>> pendingBridgeNames = new HashMap<>();
         return event -> {
             if (event instanceof PassthroughStreamParser.TextChunk chunk) {
                 streamed.append(chunk.text());
@@ -2110,11 +2417,33 @@ public class DirectLlmClient implements AutoCloseable {
             }
             if (event instanceof PassthroughStreamParser.ToolUse toolUse) {
                 result.providerSideEffectsObserved = true;
+                String[] call = unwrapAgyMcpBridgeCall(toolUse.name(), toolUse.input());
+                String name = call[0];
+                String input = call[1];
                 ProviderActivityListener listener = providerActivityListener;
                 if (listener != null) {
                     String callId = "agy-tool-" + ++toolCounter[0];
-                    listener.onToolStart(callId, toolUse.name(), toolUse.input());
-                    listener.onActivity("agy: " + toolUse.name());
+                    String rawName = toolUse.name();
+                    pendingToolCalls.computeIfAbsent(rawName, key -> new ArrayDeque<>()).addLast(callId);
+                    if (!name.equals(rawName)) {
+                        pendingBridgeNames.computeIfAbsent(rawName, key -> new ArrayDeque<>()).addLast(name);
+                    }
+                    listener.onToolStart(callId, name, input);
+                    listener.onActivity("agy: " + name);
+                }
+                return;
+            }
+            if (event instanceof PassthroughStreamParser.ToolComplete done) {
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) {
+                    ArrayDeque<String> calls = pendingToolCalls.get(done.name());
+                    String callId = calls == null || calls.isEmpty()
+                            ? "agy-tool-" + ++toolCounter[0] : calls.pollFirst();
+                    ArrayDeque<String> innerNames = pendingBridgeNames.get(done.name());
+                    String name = innerNames == null || innerNames.isEmpty()
+                            ? done.name() : innerNames.pollFirst();
+                    listener.onToolComplete(callId, name, done.output(),
+                            done.exitCode(), done.error());
                 }
                 return;
             }
@@ -2135,6 +2464,37 @@ public class DirectLlmClient implements AutoCloseable {
         };
     }
 
+    /**
+     * Agy bridges every MCP server tool through one {@code call_mcp_tool} step
+     * ({@code ServerName}/{@code ToolName}/{@code Arguments}); the harness renders
+     * and tracks the inner tool, not the bridge. Identity when the call is not the
+     * bridge or its envelope cannot be read.
+     */
+    static String[] unwrapAgyMcpBridgeCall(String name, String input) {
+        if (name == null || !"call_mcp_tool".equalsIgnoreCase(name.trim())) {
+            return new String[]{name, input};
+        }
+        try {
+            JsonNode envelope = new ObjectMapper().readTree(
+                    input == null || input.isBlank() ? "{}" : input);
+            String inner = envelope.path("ToolName").asText("");
+            if (inner.isBlank()) {
+                inner = envelope.path("toolName").asText(envelope.path("tool_name").asText(""));
+            }
+            if (inner.isBlank()) {
+                return new String[]{name, input};
+            }
+            JsonNode args = envelope.path("Arguments");
+            if (args.isMissingNode() || args.isNull()) {
+                args = envelope.path("arguments");
+            }
+            String innerInput = args.isMissingNode() || args.isNull() ? "" : args.toString();
+            return new String[]{inner, innerInput};
+        } catch (Exception unparsable) {
+            return new String[]{name, input};
+        }
+    }
+
     private AgyCliClient agyClient() {
         AgyCliClient client = agyServeClient;
         if (client == null) {
@@ -2142,13 +2502,19 @@ public class DirectLlmClient implements AutoCloseable {
                 client = agyServeClient;
                 if (client == null) {
                     client = new AgyCliClient(workingDirectory.toString());
+                    client.setProcessPanel(claudeTaskProcesses);
                     client.setCancellationCheck(this::isCancelled);
                     client.setSubagentDepth(subagentDepth);
+                    client.setSubagentEnvironment(subagentEnvironment);
                     client.setSkipPermissions(true);
+                    client.setWorkerPreloadTools(workerPreloadTools);
                     try {
-                        // Antigravity reads the shared user-wide mcp_config.json;
-                        // a one-shot turn needs no per-launch config file.
-                        McpToolInjection.injectTools(workingDirectory, "agy");
+                        // Antigravity reads the shared user-wide mcp_config.json, a worker's
+                        // agy as well: over ACP it loads no workspace config. The entry is the
+                        // same for every session; this client's launch carries its identity.
+                        if (McpToolInjection.injectTools(workingDirectory, "agy") != null) {
+                            client.setMcpServerEnvironment(McpToolInjection.agyServerEnvironment(null));
+                        }
                     } catch (Exception injectionFailure) {
                         System.err.println("  [MCP] Antigravity tool injection failed: "
                                 + injectionFailure.getMessage());
@@ -2178,6 +2544,9 @@ public class DirectLlmClient implements AutoCloseable {
                 if (client == null) {
                     client = new ClaudeCliClient(workingDirectory, null, claudeBinaryOverride, claudeMode);
                     client.setSubagentDepth(subagentDepth);
+                    client.setSubagentEnvironment(subagentEnvironment);
+                    client.setWorkerPreloadTools(workerPreloadTools);
+                    client.setReplaceVendorPrompt(replaceWorkerVendorPrompt);
                     client.setSetupToken(config::resolveClaudeCodeToken);
                     client.setTaskProcesses(claudeTaskProcesses);
                     client.setFollowUpListener(followUpMarkers(claudeFollowUpListener));
@@ -2234,6 +2603,9 @@ public class DirectLlmClient implements AutoCloseable {
             conversationHistory.clear();
             toolEvidenceProjection.clear();
             toolResultArchive = null;
+            zaiLastRequestEstimateTokens = 0;
+            zaiRejectedEstimateTokens = 0;
+            zaiRejectedModel = null;
             resetOpenCodeClient();
             resetClaudeClient();
             resetAgyClient();
@@ -2252,6 +2624,11 @@ public class DirectLlmClient implements AutoCloseable {
             conversationHistory.clear();
             toolEvidenceProjection.clear();
             toolResultArchive = null;
+            // The zai size state deliberately survives this call: it also runs on
+            // the compaction rebuild that precedes an overflow retry, and zeroing
+            // the learned window there would make the retry measure itself against
+            // the catalog window again. The enforced limit is a property of the
+            // endpoint, not of the history.
             resetOpenCodeClient();
             claudeNeedsSeed = true;
             // Keeping the agy conversation alive mirrors Claude: the provider's
@@ -2299,8 +2676,8 @@ public class DirectLlmClient implements AutoCloseable {
                                           List<AttachmentInput> attachments) {
         if (protocol == null) return textRouteUserMessage(text, attachments);
         return switch (protocol) {
-            case KOMPILE_LOCAL -> kompileServingUserMessage(text, attachments);
-            case OPENAI_CHAT -> openAiUserMessage(text, attachments);
+            case KOMPILE_LOCAL, KOMPILE_PEER -> kompileServingUserMessage(text, attachments);
+            case OPENAI_CHAT, CODE_ASSIST -> openAiUserMessage(text, attachments);
             case ANTHROPIC_MESSAGES -> anthropicUserMessage(text, attachments);
             case OPENAI_RESPONSES -> createResponsesUserMessage(text, attachments);
             case PI_MESSAGES -> createPiUserMessage(text, attachments);
@@ -2450,7 +2827,7 @@ public class DirectLlmClient implements AutoCloseable {
     private RouteHistoryFormat routeHistoryFormat(String modelOverride) {
         try {
             return switch (resolveRoute(modelOverride).protocol()) {
-                case OPENAI_CHAT -> RouteHistoryFormat.OPENAI_CHAT_ENVELOPE;
+                case OPENAI_CHAT, CODE_ASSIST -> RouteHistoryFormat.OPENAI_CHAT_ENVELOPE;
                 case OPENAI_RESPONSES -> RouteHistoryFormat.RESPONSES_ENVELOPE;
                 case ANTHROPIC_MESSAGES -> RouteHistoryFormat.ANTHROPIC_ENVELOPE;
                 default -> RouteHistoryFormat.TEXT;
@@ -2463,7 +2840,10 @@ public class DirectLlmClient implements AutoCloseable {
     private JsonNode parseArgumentsOrEmpty(String argumentsJson) {
         if (argumentsJson != null && !argumentsJson.isBlank()) {
             try {
-                return objectMapper.readTree(argumentsJson);
+                JsonNode parsed = objectMapper.readTree(argumentsJson);
+                // A JSON scalar/null parses without exception but is still not a
+                // valid Anthropic tool_use input; only an object is accepted.
+                if (parsed.isObject()) return parsed;
             } catch (Exception ignored) {
                 // Fall through to the empty object below.
             }
@@ -2503,7 +2883,7 @@ public class DirectLlmClient implements AutoCloseable {
             // judge/summary network request is in flight. A fresh client also gives
             // provider-owned OpenCode a genuinely isolated native session.
             try (DirectLlmClient isolated = new DirectLlmClient(
-                    config, objectMapper, connectivityPolicy, workingDirectory)) {
+                    config, objectMapper, connectivityPolicy(), workingDirectory)) {
                 isolated.setCancelSignal(cancelSignal);
                 // A one-shot request answers from its prompt: no tools on any route.
                 isolated.claudeMode = oneShotClaudeMode();
@@ -2577,7 +2957,7 @@ public class DirectLlmClient implements AutoCloseable {
             return streamOneShot(prompt, systemPrompt, modelOverride);
         }
         try (DirectLlmClient isolated = new DirectLlmClient(
-                config, objectMapper, connectivityPolicy, workingDirectory)) {
+                config, objectMapper, connectivityPolicy(), workingDirectory)) {
             isolated.setCancelSignal(cancelSignal);
             isolated.claudeMode = oneShotClaudeMode();
             isolated.claudeBinaryOverride = claudeBinaryOverride;
@@ -2780,7 +3160,7 @@ public class DirectLlmClient implements AutoCloseable {
 
     /** Read-only diagnostic view of the effective connection/retry policy. */
     public ProviderConnectivityPolicy getConnectivityPolicy() {
-        return connectivityPolicy;
+        return connectivityPolicy();
     }
 
     /** Live chat configuration shared with the standard-chat REPL. */
@@ -2845,11 +3225,45 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     private boolean usesOpenAiResponses(String model) {
-        // Astra function calling requires Responses. Keep the same protocol on
-        // tool-free turns too, so replay and subsequent tool results agree.
+        // Astra and Sol function calling require Responses. Keep the same protocol
+        // on tool-free turns too, so replay and subsequent tool results agree.
         // Do not infer protocol support for third-party OpenAI-compatible APIs.
         return "openai".equals(config.getProvider()) && model != null
-                && (model.equals("gpt-6-astra") || model.startsWith("gpt-6-astra-"));
+                && (isOpenAiAstraModel(model) || isOpenAiSolModel(model));
+    }
+
+    /** gpt-6-astra and its dated/suffixed snapshots. */
+    private static boolean isOpenAiAstraModel(String model) {
+        return model.equals("gpt-6-astra") || model.startsWith("gpt-6-astra-");
+    }
+
+    /**
+     * GPT-6 Sol family (gpt-6-sol, gpt-6.1-sol, gpt-6.2-sol …) and their
+     * dated/suffixed snapshots. Chat Completions rejects these models whenever
+     * tools are combined with a reasoning effort other than none, and the API
+     * rejects reasoning effort "none" outright — so Responses is the only
+     * surface on which Sol can call tools. The optional version segment keeps
+     * a later point release on the same route without another code change.
+     */
+    static boolean isOpenAiSolModel(String model) {
+        if (!model.startsWith("gpt-6")) {
+            return false;
+        }
+        // Skip exactly the prefix checked above ("gpt-6"), then the optional
+        // ".<digits>" point release, then the family name.
+        String suffix = model.substring("gpt-6".length());
+        // Optional ".<digits>" point release, then the family name.
+        if (suffix.startsWith(".")) {
+            int end = 1;
+            while (end < suffix.length() && Character.isDigit(suffix.charAt(end))) {
+                end++;
+            }
+            if (end == 1) {
+                return false;
+            }
+            suffix = suffix.substring(end);
+        }
+        return suffix.equals("-sol") || suffix.startsWith("-sol-") || suffix.startsWith("-sol.");
     }
 
     private boolean usesGitHubOpenAiResponses(String model) {
@@ -2863,7 +3277,7 @@ public class DirectLlmClient implements AutoCloseable {
 
     private void applyReasoningEffort(ObjectNode request, boolean responsesFormat) {
         String effort = ProviderThinkingConfig.wireValue(
-                config.getProvider(), config.getThinking());
+                config.routeProvider(), config.getThinking());
         if (effort == null || effort.isBlank()) {
             return;
         }
@@ -2888,17 +3302,61 @@ public class DirectLlmClient implements AutoCloseable {
      * Z.AI GLM wire contract (docs.z.ai chat-completion): a reasoning on/off choice
      * rides as {@code thinking:{type:enabled|disabled}}; an effort tier rides as
      * {@code reasoning_effort} (GLM-5.2+; implies thinking, which is enabled by
-     * default on those models). Values arrive already wire-shaped from the catalog's
-     * {@code reasoning_options} or the documented fallback resource.
+     * default on those models). Values normally arrive wire-shaped from the
+     * catalog's {@code reasoning_options}, but a live-discovered tier bypasses the
+     * fallback resource, so the value is validated against the model's documented
+     * acceptance set (the {@code ProviderThinkingConfig} profile — the same
+     * capability floor that drives the thinking picker): an in-set toggle rides
+     * as {@code thinking.type}, an in-set effort as {@code reasoning_effort}, an
+     * off-set effort is clamped to the nearest documented tier, and a capability
+     * the model does not have (disabling thinking on GLM-5.3 / GLM-5.3-flash)
+     * is omitted rather than sent as a bare 1210 with the field unnamed. A model
+     * with no fallback profile keeps the documented passthrough — unknown models
+     * are not given invented restrictions.
      */
     static void applyZaiThinking(ObjectNode request, String value) {
         String normalized = value.toLowerCase(Locale.ROOT).trim();
-        if ("enabled".equals(normalized) || "disabled".equals(normalized)) {
-            ObjectNode thinking = request.putObject("thinking");
-            thinking.put("type", normalized);
+        List<String> accepted = ProviderThinkingConfig.load("zai")
+                .map(config -> config.resolve(new LiveModelDiscovery.Model(
+                        request.path("model").asText(""), List.of())))
+                .filter(ThinkingCapabilityProvider.ThinkingCapabilities::supported)
+                .map(capabilities -> capabilities.options().stream()
+                        .map(ThinkingCapabilityProvider.Option::value)
+                        .toList())
+                .orElse(List.of());
+        if (accepted.isEmpty()) {
+            if ("enabled".equals(normalized) || "disabled".equals(normalized)) {
+                ObjectNode thinking = request.putObject("thinking");
+                thinking.put("type", normalized);
+                return;
+            }
+            request.put("reasoning_effort", normalized);
             return;
         }
-        request.put("reasoning_effort", normalized);
+        if ("enabled".equals(normalized) || "disabled".equals(normalized)) {
+            if (accepted.contains(normalized)) {
+                ObjectNode thinking = request.putObject("thinking");
+                thinking.put("type", normalized);
+            }
+            // A family without a documented toggle (GLM-5.3 / flash): enabled is
+            // already the default and disabled is not a capability — omit both.
+            return;
+        }
+        if (accepted.contains(normalized)) {
+            request.put("reasoning_effort", normalized);
+            return;
+        }
+        // Off-set effort tier: apply GLM's documented cross-tier mappings
+        // (medium→high, xhigh→max, minimal→low), then omit when even the clamped
+        // tier is not accepted by the model's documented set.
+        switch (normalized) {
+            case "minimal" -> normalized = "low";
+            case "xhigh" -> normalized = "max";
+            default -> normalized = "high"; // medium and unknown future tiers
+        }
+        if (accepted.contains(normalized)) {
+            request.put("reasoning_effort", normalized);
+        }
     }
 
     /**
@@ -3074,6 +3532,17 @@ public class DirectLlmClient implements AutoCloseable {
                 ? null : promptCacheSessionId;
     }
 
+    /**
+     * Anthropic prompt caching is block-level: {@code cache_control} markers live
+     * on content blocks (system block, tool definitions, message blocks) and a
+     * marker on the request root is silently ignored — which historically left
+     * this route paying a full uncached prefill of the stable prefix (system
+     * prompt + tool schemas) on every turn while the Claude Code route cached
+     * incrementally. Apply the standard breakpoint layout in prefix order: the
+     * system block, the last tool definition, and the last message's final
+     * content block — the message marker is what makes the cache roll forward
+     * as the conversation grows.
+     */
     private void applyAnthropicPromptCacheControl(ObjectNode request) {
         ProviderPromptCacheCapabilities capabilities = config.promptCacheCapabilities();
         ProviderPromptCacheCapabilities.Retention retention = config.promptCacheRetention();
@@ -3082,10 +3551,71 @@ public class DirectLlmClient implements AutoCloseable {
                 || retention == ProviderPromptCacheCapabilities.Retention.NONE) {
             return;
         }
-        ObjectNode cacheControl = request.putObject("cache_control");
+        ObjectNode cacheControl = objectMapper.createObjectNode();
         cacheControl.put("type", "ephemeral");
         if (retention == ProviderPromptCacheCapabilities.Retention.LONG) {
             cacheControl.put("ttl", "1h");
+        }
+        JsonNode system = request.get("system");
+        if (system != null && system.isTextual() && !system.asText().isEmpty()) {
+            ObjectNode block = objectMapper.createObjectNode();
+            block.put("type", "text");
+            block.put("text", system.asText());
+            block.set("cache_control", cacheControl.deepCopy());
+            ArrayNode systemBlocks = objectMapper.createArrayNode();
+            systemBlocks.add(block);
+            request.set("system", systemBlocks);
+        } else if (system != null && system.isArray() && system.size() > 0) {
+            JsonNode lastBlock = system.get(system.size() - 1);
+            if (lastBlock.isObject() && "text".equals(lastBlock.path("type").asText())
+                    && !lastBlock.has("cache_control")) {
+                ((ObjectNode) lastBlock).set("cache_control", cacheControl.deepCopy());
+            }
+        }
+        JsonNode tools = request.get("tools");
+        if (tools != null && tools.isArray() && tools.size() > 0) {
+            JsonNode lastTool = tools.get(tools.size() - 1);
+            if (lastTool.isObject() && !lastTool.has("cache_control")) {
+                ((ObjectNode) lastTool).set("cache_control", cacheControl.deepCopy());
+            }
+        }
+        // Rolling breakpoint: mark the last message's final content block so the
+        // cache covers the conversation prefix through this turn and extends
+        // incrementally next turn. Without it only the system + tool prefix is
+        // cached and the entire message history is re-prefilled uncached. The
+        // request reuses the stored history nodes, so strip every message-level
+        // marker first — history accumulates one stale marker per turn otherwise
+        // and the Messages API caps breakpoints at four.
+        JsonNode messages = request.get("messages");
+        if (messages != null && messages.isArray() && messages.size() > 0) {
+            for (JsonNode message : messages) {
+                JsonNode content = message.path("content");
+                if (content.isArray()) {
+                    for (JsonNode block : content) {
+                        if (block.isObject() && block.has("cache_control")) {
+                            ((ObjectNode) block).remove("cache_control");
+                        }
+                    }
+                }
+            }
+            JsonNode lastMessage = messages.get(messages.size() - 1);
+            if (lastMessage.isObject()) {
+                JsonNode content = lastMessage.get("content");
+                if (content != null && content.isTextual() && !content.asText().isEmpty()) {
+                    ObjectNode block = objectMapper.createObjectNode();
+                    block.put("type", "text");
+                    block.put("text", content.asText());
+                    block.set("cache_control", cacheControl.deepCopy());
+                    ArrayNode contentBlocks = objectMapper.createArrayNode();
+                    contentBlocks.add(block);
+                    ((ObjectNode) lastMessage).set("content", contentBlocks);
+                } else if (content != null && content.isArray() && content.size() > 0) {
+                    JsonNode lastContent = content.get(content.size() - 1);
+                    if (lastContent.isObject()) {
+                        ((ObjectNode) lastContent).set("cache_control", cacheControl.deepCopy());
+                    }
+                }
+            }
         }
     }
 
@@ -3271,11 +3801,11 @@ public class DirectLlmClient implements AutoCloseable {
                     .POST(HttpRequest.BodyPublishers.ofString(
                             objectMapper.writeValueAsString(request),
                             StandardCharsets.UTF_8))
-                    .timeout(connectivityPolicy.requestTimeout());
+                    .timeout(connectivityPolicy().requestTimeout());
             applyBearerAuthentication(requestBuilder, auth);
             applyProviderRequestHeaders(requestBuilder, userMessage);
 
-            HttpResponse<java.io.InputStream> response = httpClient.send(
+            HttpResponse<java.io.InputStream> response = httpClient().send(
                     requestBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 if (response.statusCode() == 401) {
@@ -3818,6 +4348,7 @@ public class DirectLlmClient implements AutoCloseable {
         result.inputTokens = Math.max(0L, totalInput - result.cacheReadTokens - result.cacheCreationTokens);
         // output_tokens already includes reasoning: never add its detail twice.
         result.outputTokens = usageCount(usage, "output_tokens", result.outputTokens);
+        readReportedCharge(usage, result);
     }
 
     static void readOpenAiCompatibleUsage(JsonNode usage, StreamResult result) {
@@ -3842,6 +4373,29 @@ public class DirectLlmClient implements AutoCloseable {
                 usageCount(usage, "output_tokens", result.outputTokens));
         result.cacheReadTokens = cacheRead;
         result.cacheCreationTokens = cacheWrite;
+        readReportedCharge(usage, result);
+    }
+
+    /**
+     * What the provider says the request cost, beside its tokens: {@code usage.cost} in USD
+     * (OpenRouter's credits; OpenCode's balance charge, 0 inside a Go plan's limits) and OpenCode's
+     * {@code usage.opencode} {@code billing_source} (who paid) and {@code allowance} (Go: the dollars
+     * it counted against the plan's monthly limit). Snapshots repeat them; they are never added.
+     */
+    static void readReportedCharge(JsonNode usage, StreamResult result) {
+        if (usage == null || !usage.isObject()) return;
+        JsonNode cost = usage.path("cost");
+        if (cost.isNumber() && Double.isFinite(cost.asDouble()) && cost.asDouble() >= 0) {
+            result.vendorCostUsd = cost.asDouble();
+        }
+        JsonNode opencode = usage.path("opencode");
+        if (!opencode.isObject()) return;
+        String source = opencode.path("billing_source").asText("");
+        if (!source.isBlank()) result.billingSource = source;
+        JsonNode allowance = opencode.path("allowance");
+        if (allowance.isNumber() && Double.isFinite(allowance.asDouble()) && allowance.asDouble() >= 0) {
+            result.planAllowanceUsd = allowance.asDouble();
+        }
     }
 
     private static long usageCount(JsonNode usage, String field, long fallback) {
@@ -3963,10 +4517,10 @@ public class DirectLlmClient implements AutoCloseable {
                     .POST(HttpRequest.BodyPublishers.ofString(
                             objectMapper.writeValueAsString(request),
                             StandardCharsets.UTF_8))
-                    .timeout(connectivityPolicy.requestTimeout());
+                    .timeout(connectivityPolicy().requestTimeout());
             applyBearerAuthentication(requestBuilder, auth);
 
-            HttpResponse<java.io.InputStream> response = httpClient.send(
+            HttpResponse<java.io.InputStream> response = httpClient().send(
                     requestBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 if (response.statusCode() == 401) {
@@ -4006,6 +4560,121 @@ public class DirectLlmClient implements AutoCloseable {
         return result;
     }
 
+    /**
+     * One turn on Google Code Assist with the stored Google login: the OpenAI-shaped history
+     * goes out as a Gemini {@code generateContent} request ({@link CodeAssistClient}), and the
+     * answer, its function calls and usage come back into the same history.
+     */
+    private StreamResult streamCodeAssist(
+            String userMessage, String systemPrompt, ArrayNode toolDefs,
+            List<ToolCallResultInput> toolResults, String effectiveModel,
+            List<AttachmentInput> attachments, OAuthProviderFlow.RequestAuth retryAuth) {
+        StreamResult result = new StreamResult();
+        try {
+            OAuthProviderFlow.RequestAuth auth = retryAuth != null ? retryAuth : config.resolveRequestAuth();
+            if (auth == null) throw ChatConfig.missingCredential(config.routeProvider());
+            CodeAssistClient client = new CodeAssistClient(objectMapper, httpClient());
+            String loginKey = auth.credentialName();
+            String project = client.project(auth.token(), loginKey);
+            ArrayNode messages = buildOpenAiMessages(userMessage, systemPrompt, toolResults, attachments);
+            int maxOutput = wireMaxOutputTokens > 0 ? wireMaxTokens(wireMaxOutputTokens, contextWindowTokens,
+                    estimateRequestInputTokens(messages, toolDefs)) : 0;
+            ObjectNode request = client.request(effectiveModel, project, activePromptCacheSessionId(),
+                    messages, toolDefs, codeAssistSignatures, maxOutput);
+            HttpRequest.Builder builder = HttpRequest.newBuilder()
+                    .uri(URI.create(CodeAssistClient.url("streamGenerateContent", true)))
+                    .header("Accept", "text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                            objectMapper.writeValueAsString(request), StandardCharsets.UTF_8))
+                    .timeout(connectivityPolicy().requestTimeout());
+            applyBearerAuthentication(builder, auth);
+            HttpResponse<java.io.InputStream> response = httpClient().send(
+                    builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                if (response.statusCode() == 401) {
+                    recordUnauthorizedResponse(result, response.body(), auth);
+                    return result;
+                }
+                String body = readResponseBody(response.body());
+                // A project the API no longer accepts is looked up again on the next turn.
+                if (response.statusCode() == 403 || response.statusCode() == 404) CodeAssistClient.forgetProject(loginKey);
+                if (recordKnownProviderFailure(result, response.statusCode(), body, response.headers())) return result;
+                String finalMessage = "[Google Code Assist error " + response.statusCode() + ": "
+                        + CodeAssistClient.errorMessage(body)
+                        + ProviderResponseFailure.diagnostics(body, response.headers()) + "]";
+                if (isContextOverflowFailure(response.statusCode(), body)) {
+                    appendProviderFailure(result, response.statusCode(), body, finalMessage, true);
+                    return result;
+                }
+                if (recordHttpConnectivityFailure(result, response.statusCode(), response.headers(),
+                        "Google Code Assist HTTP " + response.statusCode() + ": "
+                                + CodeAssistClient.errorMessage(body), finalMessage)) {
+                    return result;
+                }
+                appendProviderFailure(result, response.statusCode(), body, finalMessage, true);
+                return result;
+            }
+            long[] usage = new long[4];
+            String[] streamError = new String[1];
+            boolean complete = client.read(guardResponseStream(response.body()), new CodeAssistClient.Sink() {
+                @Override public void text(String delta) {
+                    printStreamingChunk(delta);
+                    result.text += delta;
+                }
+
+                @Override public void thought(String delta) {
+                    printThinkingChunk(delta);
+                }
+
+                @Override public void toolCall(String id, String name, JsonNode arguments, String signature) {
+                    ToolCallOutput call = new ToolCallOutput();
+                    call.id = id;
+                    call.name = name;
+                    call.arguments = arguments;
+                    result.toolCalls.add(call);
+                    if (signature != null && !signature.isBlank()) codeAssistSignatures.put(id, signature);
+                }
+
+                @Override public void usage(long prompt, long cached, long candidates, long thoughts) {
+                    usage[0] = prompt;
+                    usage[1] = cached;
+                    usage[2] = candidates;
+                    usage[3] = thoughts;
+                }
+
+                @Override public void finish(String reason) {
+                    result.terminalEventSeen = true;
+                    if ("MAX_TOKENS".equals(reason)) result.truncatedDetected = true;
+                    if (CodeAssistClient.refusal(reason)) result.refusalDetected = true;
+                }
+
+                @Override public void error(String message) {
+                    streamError[0] = message;
+                }
+            }, this::isCancelled);
+            // Gemini counts cached prompt tokens inside the prompt; thoughts are billed as output.
+            result.inputTokens = Math.max(0L, usage[0] - usage[1]);
+            result.cacheReadTokens = usage[1];
+            result.outputTokens = usage[2] + usage[3];
+            if (!complete) {
+                result.cancelled = true;
+                return result;
+            }
+            if (streamError[0] != null) {
+                appendProtocolError(result, "Google Code Assist: " + streamError[0]);
+                return result;
+            }
+            if (!result.terminalEventSeen && result.text.isEmpty() && result.toolCalls.isEmpty()) {
+                result.silentStreamDrop = true;
+            }
+            commitOpenAiTurnHistory(result, toolResults, userMessage, attachments);
+        } catch (Exception e) {
+            recordStreamFailure(result, e, "[Error: ");
+        }
+        return result;
+    }
+
     private RadiusGatewayConfig loadRadiusGatewayConfig(
             String gateway,
             OAuthProviderFlow.RequestAuth auth) throws Exception {
@@ -4021,7 +4690,7 @@ public class DirectLlmClient implements AutoCloseable {
                 .GET()
                 .timeout(Duration.ofSeconds(30));
         applyBearerAuthentication(builder, auth);
-        HttpResponse<java.io.InputStream> response = httpClient.send(
+        HttpResponse<java.io.InputStream> response = httpClient().send(
                 builder.build(), HttpResponse.BodyHandlers.ofInputStream());
         if (response.statusCode() == 401) {
             throw new UnauthorizedRequestException(auth,
@@ -4409,7 +5078,7 @@ public class DirectLlmClient implements AutoCloseable {
         // than the human message, so classify against both.
         String classificationText = classificationDetail == null || classificationDetail.isBlank()
                 ? message : message + " " + classificationDetail;
-        if (connectivityPolicy.isRetryableFailure(new IOException(classificationText))) {
+        if (connectivityPolicy().isRetryableFailure(new IOException(classificationText))) {
             result.retryableConnectivityFailure = true;
             result.connectivityFailure = message;
             result.connectivityFinalMessage = formatted;
@@ -4483,21 +5152,44 @@ public class DirectLlmClient implements AutoCloseable {
                     wireMaxOutputTokens > 0 ? wireMaxOutputTokens : KOMPILE_SERVING_MAX_TOKENS,
                     contextWindowTokens, estimateRequestInputTokens(messages, tools)));
 
-            HttpResponse<String> response = sendKompileServing(request);
+            int statusCode;
+            String responseBody;
+            HttpHeaders responseHeaders = null;
+            if (config.isKompilePeerServing()) {
+                PeerModelClient.PeerModelSpec spec = PeerModelClient.parseSpec(
+                        config.getBaseUrl(), config.getModel());
+                if (spec == null) {
+                    throw new IllegalStateException(
+                            "Kompile peer route requires model '<peer>/<model>' or baseUrl 'peer://<peer>' with model set.");
+                }
+                PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chat(
+                        KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
+                        spec.peerName(),
+                        spec.modelId(),
+                        request,
+                        connectivityPolicy().requestTimeout());
+                statusCode = peerResponse.statusCode();
+                responseBody = peerResponse.body();
+            } else {
+                HttpResponse<String> response = sendKompileServing(request);
+                statusCode = response.statusCode();
+                responseBody = response.body();
+                responseHeaders = response.headers();
+            }
 
-            if (response.statusCode() != 200) {
-                String responseBody = response.body();
+            if (statusCode != 200) {
                 String error = extractErrorMessage(responseBody)
-                        + ProviderResponseFailure.diagnostics(responseBody, response.headers());
-                String detail = "Kompile serving HTTP " + response.statusCode() + ": " + error;
-                if (isContextOverflowFailure(response.statusCode(), responseBody)) {
+                        + (responseHeaders != null ? ProviderResponseFailure.diagnostics(responseBody, responseHeaders) : "");
+                String detail = (config.isKompilePeerServing() ? "Kompile peer serving HTTP " : "Kompile serving HTTP ")
+                        + statusCode + ": " + error;
+                if (isContextOverflowFailure(statusCode, responseBody)) {
                     appendProviderFailure(
-                            result, response.statusCode(), responseBody,
+                            result, statusCode, responseBody,
                             "[Error: " + detail + "]", true);
                     return result;
                 }
-                if (recordHttpConnectivityFailure(
-                        result, response.statusCode(), response.headers(), detail,
+                if (responseHeaders != null && recordHttpConnectivityFailure(
+                        result, statusCode, responseHeaders, detail,
                         "[Error: " + detail + "]")) {
                     return result;
                 }
@@ -4505,7 +5197,7 @@ public class DirectLlmClient implements AutoCloseable {
                 return result;
             }
 
-            JsonNode payload = objectMapper.readTree(response.body());
+            JsonNode payload = objectMapper.readTree(responseBody);
             String finishReason = payload.path("finishReason").asText("");
             if (finishReason.startsWith("error")) {
                 appendProtocolError(result, finishReason);
@@ -4610,9 +5302,9 @@ public class DirectLlmClient implements AutoCloseable {
                 .uri(URI.create(appendPath(baseUrl, "/api/llm/chat")))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(request)))
-                .timeout(connectivityPolicy.requestTimeout())
+                .timeout(connectivityPolicy().requestTimeout())
                 .build();
-        return httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+        return httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
     }
 
     /**
@@ -4759,6 +5451,7 @@ public class DirectLlmClient implements AutoCloseable {
         try {
             ArrayNode messages = buildOpenAiMessages(
                     userMessage, systemPrompt, toolResults, attachments);
+            ArrayNode baseMessages = messages.deepCopy();
 
             ObjectNode request = buildOpenAiWireRequest(
                     effectiveModel, messages, toolDefs);
@@ -4766,12 +5459,22 @@ public class DirectLlmClient implements AutoCloseable {
             OAuthProviderFlow.RequestAuth auth = retryAuth != null ? retryAuth : config.resolveRequestAuth();
             String baseUrl = config.resolveBaseUrl(auth);
             String url = appendPath(baseUrl, "/chat/completions");
+            boolean zaiProvider = "zai".equalsIgnoreCase(config.getProvider());
+            ProviderConnectivityPolicy policy = connectivityPolicy();
+            int maxResumePasses = zaiProvider
+                    ? Math.max(0, policy.maxAttempts() - 1)
+                    : Math.min(1, Math.max(0, policy.maxAttempts() - 1));
 
             for (int pass = 0; ; pass++) {
                 StreamResult passResult = (pass == 0)
                         ? result : new StreamResult();
                 try {
-                    openAiStreamOnce(url, request, auth, userMessage, toolDefs, passResult);
+                    ArrayNode currentMessages = request.get("messages") instanceof ArrayNode arr
+                            ? arr : messages;
+                    openAiStreamOnce(url, request, auth, userMessage, toolDefs, passResult,
+                            estimateRequestInputTokens(currentMessages, toolDefs));
+                } catch (Exception e) {
+                    recordStreamFailure(passResult, e, "[Error: ");
                 } finally {
                     if (pass > 0) {
                         // Preserve both requests' billed usage even if parsing the
@@ -4791,44 +5494,110 @@ public class DirectLlmClient implements AutoCloseable {
                         result.lastRequestInputTokens = passResult.contextInputTokens();
                     }
                 }
-                if (!isSilentStreamDrop(passResult, toolDefs) || pass >= 1) {
+                boolean hasPartialOutput = !result.text.isEmpty();
+                boolean silentDrop = isSilentStreamDrop(passResult);
+                // Z.AI mid-stream drops (idle timeout, TCP reset, EOF, finish_reason=network_error,
+                // or a transient 429/5xx/ConnectException on a continuation pass) recover via
+                // bounded continuation with exponential backoff instead of stopping the chat
+                // with "not replayed". Pre-output failures on pass 0 return to streamChat's
+                // outer retry loop for a clean from-scratch replay.
+                boolean retryableMidStreamDrop = zaiProvider
+                        && hasPartialOutput
+                        && result.toolCalls.isEmpty()
+                        && !passResult.cancelled
+                        && !isCancelled()
+                        && (silentDrop || passResult.retryableConnectivityFailure);
+                boolean shouldResume = silentDrop || retryableMidStreamDrop;
+                if (!shouldResume || pass >= maxResumePasses) {
                     if (pass > 0) {
                         result.failed = passResult.failed;
                         result.failureKind = passResult.failureKind;
                         result.failureStatusCode = passResult.failureStatusCode;
                         result.failureMessage = passResult.failureMessage;
+                        result.authenticationFailure = passResult.authenticationFailure;
+                        result.rejectedAuth = passResult.rejectedAuth;
                         result.cancelled |= passResult.cancelled;
                         if (passResult.silentStreamDrop) {
                             // Even the continuation died without a terminal event;
                             // surface it instead of presenting a silent cut as done.
                             result.failed = true;
+                            result.retryableConnectivityFailure = false;
                             result.failureKind = FailureKind.PROVIDER_ERROR;
                             result.failureMessage = "[Provider stream dropped again without "
-                                    + "a terminal event after the continuation attempt]";
+                                    + "a terminal event after " + pass + " resume attempt"
+                                    + (pass == 1 ? "" : "s") + "]";
+                        } else if (passResult.retryableConnectivityFailure) {
+                            result.failed = true;
+                            result.retryableConnectivityFailure = false;
+                            result.failureKind = FailureKind.PROVIDER_ERROR;
+                            String base = passResult.connectivityFinalMessage != null
+                                    && !passResult.connectivityFinalMessage.isBlank()
+                                    ? passResult.connectivityFinalMessage
+                                    : "[" + ChatProviderRegistry.label(config.getProvider())
+                                            + " connection error: " + passResult.connectivityFailure + "]";
+                            String exhaustion = base + "\n[Kept the partial response after "
+                                    + pass + " resume attempt" + (pass == 1 ? "" : "s") + ".]";
+                            result.failureMessage = exhaustion;
+                            String rendered = result.text.isEmpty() ? exhaustion : "\n" + exhaustion;
+                            result.text += rendered;
+                            if (!ai.kompile.cli.main.chat.ChatCompleter.showAlert(exhaustion)) {
+                                printStreamingChunk(rendered);
+                            }
                         }
+                    } else if (silentDrop) {
+                        // maxResumePasses == 0 (e.g. bounded single-attempt utility lane):
+                        // never present a silent mid-generation drop as a completed turn.
+                        result.failed = true;
+                        result.retryableConnectivityFailure = false;
+                        result.failureKind = FailureKind.PROVIDER_ERROR;
+                        result.failureMessage = "[Provider stream dropped without a terminal event]";
                     }
                     commitOpenAiTurnHistory(result, toolResults, userMessage, attachments);
                     return result;
                 }
                 // A failed continuation must not make the original, visibly started request replay-safe.
                 result.responseStarted |= !passResult.text.isEmpty() || !passResult.toolCalls.isEmpty();
-                // The provider silently dropped a thinking stream (observed on the
-                // Z.AI coding endpoint: generation stops mid-reasoning with no
-                // finish_reason and no [DONE], keepalives still flowing). Ask it to
-                // continue from where the visible answer stopped.
+                // Clear transient failure state from pass 0 before resuming with backoff.
+                result.failed = false;
+                result.retryableConnectivityFailure = false;
+                result.failureKind = FailureKind.NONE;
+                result.failureStatusCode = 0;
+                result.failureMessage = null;
+                result.connectivityFailure = null;
+                result.connectivityFinalMessage = null;
+                result.connectivityHeaders = null;
+                result.silentStreamDrop = false;
+
+                Duration delay = policy.retryDelay(pass + 1, passResult.connectivityHeaders);
+                String reason = silentDrop
+                        ? "provider dropped the stream mid-generation without a terminal "
+                                + "event; asking the model to continue"
+                        : (passResult.connectivityFailure != null
+                                && !passResult.connectivityFailure.isBlank()
+                                ? passResult.connectivityFailure + "; asking the model to continue"
+                                : "connection dropped mid-generation; asking the model to continue");
                 emitConnectivityEvent(new ConnectivityEvent(
-                        config.getProvider(), 1, 1, Duration.ZERO,
-                        "provider dropped the stream mid-generation without a terminal "
-                                + "event; asking the model to continue"));
-                JsonNode existingMessages = request.get("messages");
-                if (existingMessages instanceof ArrayNode messageArray) {
-                    ObjectNode continueMsg = messageArray.addObject();
-                    continueMsg.put("role", "user");
-                    continueMsg.put("content",
-                            "Your previous response was cut off before you finished. "
-                                    + "Continue exactly where you stopped without repeating "
-                                    + "any earlier text. If you had already finished, reply DONE.");
+                        config.getProvider(), pass + 2, maxResumePasses + 1, delay, reason));
+                if (!waitForRetry(delay)) {
+                    result.cancelled = true;
+                    result.failed = false;
+                    result.retryableConnectivityFailure = false;
+                    return result;
                 }
+                ArrayNode resumeMessages = baseMessages.deepCopy();
+                if (!result.text.isEmpty()) {
+                    ObjectNode partialAssistant = resumeMessages.addObject();
+                    partialAssistant.put("role", "assistant");
+                    partialAssistant.put("content", result.text);
+                }
+                ObjectNode continueMsg = resumeMessages.addObject();
+                continueMsg.put("role", "user");
+                continueMsg.put("content",
+                        "Your previous response was cut off by a connection drop before you finished. "
+                                + "Continue exactly where you stopped without repeating "
+                                + "any earlier text. If you had already finished, reply DONE.");
+                request.set("messages", zaiProvider
+                        ? normalizeZaiMessages(resumeMessages) : resumeMessages);
             }
         } catch (Exception e) {
             recordStreamFailure(result, e, "[Error: ");
@@ -4863,14 +5632,13 @@ public class DirectLlmClient implements AutoCloseable {
 
     /**
      * True when the stream died without any terminal event and there is something
-     * worth continuing: visible text already streamed, no tool calls mid-flight,
-     * and no provider-stated reason (refusal/length). Tool-bearing turns are never
-     * resumed here — a half-streamed tool_call envelope cannot be continued safely
-     * by re-asking, and the agentic loop owns its own retry surface.
+     * worth continuing: visible text already streamed, no finalized tool calls
+     * executed, and no provider-stated reason (refusal/length). Offering tool
+     * definitions on the turn does not block resume — normal CLI chat always
+     * sends tools, and an unfinalized/partial tool call was never executed.
      */
-    private static boolean isSilentStreamDrop(StreamResult result, ArrayNode toolDefs) {
+    private static boolean isSilentStreamDrop(StreamResult result) {
         if (result.cancelled || result.failed) return false;
-        if (toolDefs != null && toolDefs.size() > 0) return false;
         if (!result.toolCalls.isEmpty()) return false;
         if (result.silentStreamDrop) return true;
         // Terminal event seen (or parser state inconclusive with text) — no drop.
@@ -4880,17 +5648,19 @@ public class DirectLlmClient implements AutoCloseable {
     /** One HTTP pass of the OpenAI-compatible stream (send, parse, history commit). */
     private void openAiStreamOnce(String url, ObjectNode request,
                                   OAuthProviderFlow.RequestAuth auth, String userMessage,
-                                  ArrayNode toolDefs, StreamResult result) throws Exception {
+                                  ArrayNode toolDefs, StreamResult result,
+                                  long estimateTokens) throws Exception {
         HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(request)))
-                .timeout(connectivityPolicy.requestTimeout());
+                .timeout(connectivityPolicy().requestTimeout());
         applyBearerAuthentication(requestBuilder, auth);
         applyProviderRequestHeaders(requestBuilder, userMessage);
         HttpRequest httpRequest = requestBuilder.build();
+        zaiLastRequestEstimateTokens = estimateTokens;
 
-        try (OpenAiChatExchange exchange = OpenAiChatExchange.send(httpClient, httpRequest)) {
+        try (OpenAiChatExchange exchange = OpenAiChatExchange.send(httpClient(), httpRequest)) {
             HttpResponse<java.io.InputStream> response = exchange.response();
 
             if (response.statusCode() != 200) {
@@ -4899,7 +5669,18 @@ public class DirectLlmClient implements AutoCloseable {
                     return;
                 }
                 String body = readResponseBody(response.body());
+                dumpProviderFailure(response.statusCode(), body, request);
                 if (recordKnownProviderFailure(result, response.statusCode(), body, response.headers())) return;
+                if (isZaiDeclaredContextOverflow(response.statusCode(), body)) {
+                    recordZaiContextRejection(estimateTokens);
+                    appendProviderFailure(
+                            result, response.statusCode(), body,
+                            "[LLM API error " + response.statusCode()
+                                    + ": provider context limit reached"
+                                    + ProviderResponseFailure.diagnostics(body, response.headers()) + "]",
+                            false, FailureKind.CONTEXT_OVERFLOW);
+                    return;
+                }
                 String error = extractErrorMessage(body) + ProviderResponseFailure.diagnostics(body, response.headers());
                 String finalMessage = "[LLM API error " + response.statusCode()
                         + ": " + error + "]";
@@ -4913,6 +5694,20 @@ public class DirectLlmClient implements AutoCloseable {
                         ChatProviderRegistry.label(config.getProvider()) + " HTTP "
                                 + response.statusCode() + ": " + error,
                         finalMessage)) {
+                    return;
+                }
+                if ("zai".equalsIgnoreCase(config.getProvider())
+                        && response.statusCode() != 401 && response.statusCode() != 403
+                        && connectivityPolicy().isRetryableFailure(new IOException(body))) {
+                    result.failed = true;
+                    result.retryableConnectivityFailure = true;
+                    result.failureStatusCode = response.statusCode();
+                    result.failureKind = FailureKind.PROVIDER_ERROR;
+                    result.failureMessage = finalMessage;
+                    result.connectivityFailure = ChatProviderRegistry.label(config.getProvider())
+                            + " HTTP " + response.statusCode() + ": " + error;
+                    result.connectivityFinalMessage = finalMessage;
+                    result.connectivityHeaders = response.headers();
                     return;
                 }
                 appendProviderFailure(
@@ -4932,6 +5727,75 @@ public class DirectLlmClient implements AutoCloseable {
 
             if (!result.cancelled && (!result.failed || isGenerationStopped(result))) {
                 appendOpenAiToolResultHistory(null);
+            }
+        }
+    }
+
+    /** Failure dumps kept under ~/.kompile/logs/llm-failures before the oldest is pruned. */
+    private static final int PROVIDER_FAILURE_DUMP_LIMIT = 10;
+    private static final int PROVIDER_FAILURE_DUMP_MAX_REQUEST_CHARS = 1_000_000;
+    private static final int PROVIDER_FAILURE_DUMP_MAX_RESPONSE_CHARS = 64_000;
+
+    /**
+     * Keep the wire bytes of a rejected request. An opaque provider code (Z.AI's
+     * bare 1210 names no field) reaches the terminal as a 160-char allowlisted
+     * digest, so without this nothing can distinguish an oversized request from
+     * a tool-schema defect after the fact. Best-effort and bounded: a capped
+     * ring of dumps, and no failure here may replace the failure being reported.
+     */
+    private void dumpProviderFailure(int statusCode, String body, ObjectNode request) {
+        try {
+            Path dir = KompileHome.homeDirectory().toPath().resolve("logs").resolve("llm-failures");
+            java.nio.file.Files.createDirectories(dir);
+            ObjectNode dump = objectMapper.createObjectNode();
+            dump.put("timestamp", java.time.OffsetDateTime.now().toString());
+            dump.put("provider", String.valueOf(config.getProvider()));
+            dump.put("model", String.valueOf(getConfiguredModel()));
+            dump.put("statusCode", statusCode);
+            dump.put("estimatedInputTokens", zaiLastRequestEstimateTokens);
+            dump.put("learnedContextWindowTokens", learnedContextWindowTokens());
+            dump.put("contextWindowTokens", contextWindowTokens);
+            dump.put("responseBody", truncateForDump(body, PROVIDER_FAILURE_DUMP_MAX_RESPONSE_CHARS));
+            String requestJson = objectMapper.writeValueAsString(request);
+            if (requestJson.length() <= PROVIDER_FAILURE_DUMP_MAX_REQUEST_CHARS) {
+                // A tree, not an escaped string: the dump has to stay greppable.
+                dump.set("request", request.deepCopy());
+            } else {
+                dump.put("requestTruncated", truncateForDump(requestJson,
+                        PROVIDER_FAILURE_DUMP_MAX_REQUEST_CHARS));
+            }
+            String stamp = java.time.LocalDateTime.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"));
+            java.nio.file.Files.writeString(
+                    dir.resolve(stamp + "-" + config.getProvider() + "-" + statusCode + ".json"),
+                    objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(dump),
+                    StandardCharsets.UTF_8);
+            pruneProviderFailureDumps(dir);
+        } catch (RuntimeException | java.io.IOException ignored) {
+            // Diagnostics must never turn a provider failure into a different failure.
+        }
+    }
+
+    private static String truncateForDump(String value, int maxChars) {
+        if (value == null) return null;
+        return value.length() <= maxChars ? value : value.substring(0, maxChars)
+                + "...[truncated " + (value.length() - maxChars) + " chars]";
+    }
+
+    private static void pruneProviderFailureDumps(Path dir) throws java.io.IOException {
+        try (java.util.stream.Stream<Path> dumps = java.nio.file.Files.list(dir)) {
+            List<Path> stale = dumps
+                    .filter(java.nio.file.Files::isRegularFile)
+                    .sorted(java.util.Comparator
+                            .comparing((Path path) -> path.getFileName().toString()).reversed())
+                    .skip(PROVIDER_FAILURE_DUMP_LIMIT)
+                    .toList();
+            for (Path path : stale) {
+                try {
+                    java.nio.file.Files.deleteIfExists(path);
+                } catch (java.io.IOException ignored) {
+                    // An unprunable dump is not worth failing a turn over.
+                }
             }
         }
     }
@@ -5073,6 +5937,16 @@ public class DirectLlmClient implements AutoCloseable {
                 // Responses route (like the Codex client) keeps the MCP schema.
                 fn.set("parameters", OpenAiToolSchema.parameters(params));
                 fn.put("strict", false);
+            } else if ("zai".equalsIgnoreCase(config.getProvider())) {
+                // Z.AI's OpenAI-compatible endpoint 400-rejects the whole request
+                // with bare code 1210 ("Invalid API parameter") for the same root
+                // compositions Chat Completions refuses (anyOf/oneOf/allOf at the
+                // schema root, e.g. patch's alias branches). Tools ride EVERY
+                // request — compaction never touches them — so one schema defect
+                // 1210s every later turn of a session and survives a manual
+                // /compact. Project the same flat argument envelope OpenAI gets;
+                // no "strict" flag: an unknown field is itself a 1210 risk.
+                fn.set("parameters", OpenAiToolSchema.parameters(params));
             } else if (params != null && !params.isMissingNode()) {
                 fn.set("parameters", params);
             } else {
@@ -5232,8 +6106,10 @@ public class DirectLlmClient implements AutoCloseable {
                         @Override public void onFinish(String finishReason) {
                             syncOpenAiStreamFlags(state, result);
                             result.terminalEventSeen |= finishReason != null && !finishReason.isBlank();
-                            result.refusalDetected |= "content_filter".equals(finishReason);
-                            result.truncatedDetected |= "length".equals(finishReason);
+                            result.refusalDetected |= "content_filter".equals(finishReason)
+                                    || "sensitive".equals(finishReason);
+                            result.truncatedDetected |= "length".equals(finishReason)
+                                    || "model_context_window_exceeded".equals(finishReason);
                         }
 
                         @Override public void onTerminalChunk() {
@@ -5286,8 +6162,19 @@ public class DirectLlmClient implements AutoCloseable {
             OAuthProviderFlow.RequestAuth auth = retryAuth != null ? retryAuth : config.resolveRequestAuth();
             ObjectNode request = objectMapper.createObjectNode();
             request.put("model", effectiveModel);
-            request.put("max_tokens", utilityMaxOutputTokens > 0
-                    ? Math.min(8192, utilityMaxOutputTokens) : 8192);
+            // The main chat session resolves its real output ceiling from the model
+            // catalog (setWireMaxOutputTokens, refreshed with the compaction budget).
+            // Honor it the same way the OpenAI chat path does; the old static 8192
+            // clamp cut large tool_use blocks mid-arguments, so the outer replay loop
+            // regenerated the identical truncated response until its budget died.
+            // Anthropic requires max_tokens on every request, so an unknown model
+            // keeps the 8192 fallback rather than sending an unsized ceiling.
+            ArrayNode anthropicMessages = buildAnthropicMessages(userMessage, toolResults, attachments);
+            int anthropicOutputLimit = wireMaxOutputTokens > 0
+                    ? wireMaxTokens(wireMaxOutputTokens, contextWindowTokens,
+                            estimateRequestInputTokens(anthropicMessages, toolDefs))
+                    : 8192;
+            request.put("max_tokens", Math.max(1_024, anthropicOutputLimit));
             request.put("stream", true);
             boolean fastMode = config.useFastMode(effectiveModel);
             applyFastMode(request, effectiveModel);
@@ -5297,7 +6184,7 @@ public class DirectLlmClient implements AutoCloseable {
             String effectiveSystem = effectiveAnthropicSystemPrompt(auth, systemPrompt);
             if (!effectiveSystem.isBlank()) request.put("system", effectiveSystem);
 
-            ArrayNode messages = buildAnthropicMessages(userMessage, toolResults, attachments);
+            ArrayNode messages = anthropicMessages;
             request.set("messages", messages);
 
             if (toolDefs != null && toolDefs.size() > 0) {
@@ -5317,8 +6204,9 @@ public class DirectLlmClient implements AutoCloseable {
                     .uri(URI.create(baseUrl + "/v1/messages"))
                     .header("Content-Type", "application/json")
                     .header("anthropic-version", "2023-06-01")
-                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(request)))
-                    .timeout(connectivityPolicy.requestTimeout());
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                            objectMapper.writeValueAsString(sanitizeAnthropicRequest(request))))
+                    .timeout(connectivityPolicy().requestTimeout());
             applyAnthropicAuthentication(requestBuilder, auth, config.getProvider(),
                     "github-copilot".equals(config.getProvider()));
             if (!contextBeta.isEmpty() || fastMode) {
@@ -5335,7 +6223,7 @@ public class DirectLlmClient implements AutoCloseable {
             // silent-drop resume) instead of surfacing a failed turn.
             int resumePass = 0;
             while (true) {
-                HttpResponse<java.io.InputStream> response = httpClient.send(
+                HttpResponse<java.io.InputStream> response = httpClient().send(
                         httpRequest, HttpResponse.BodyHandlers.ofInputStream());
 
                 if (response.statusCode() != 200) {
@@ -5387,6 +6275,85 @@ public class DirectLlmClient implements AutoCloseable {
                 parseAnthropicStream(guardResponseStream(response.body()), result);
                 result.toolCalls.addAll(rescueTextEncodedToolCalls(result, toolDefs));
 
+                // A length cutoff (stop_reason max_tokens / context window) is not a
+                // connection failure: replaying the whole request truncates identically
+                // and burns a full generation each outer retry. Continue from the
+                // partial answer instead — the same local continuation contract as the
+                // mid-stream drop resume — as long as no incomplete tool call was
+                // discarded (those must be re-run from scratch) and the provider did
+                // not refuse (a policy refusal is terminal).
+                if (result.truncatedDetected && !result.refusalDetected
+                        && !result.truncatedWithIncompleteToolUse && !result.cancelled
+                        && !result.toolCalls.isEmpty()) {
+                    // The cut landed after complete tool_use blocks: those calls are
+                    // valid and executable. Hand them to the agentic loop — executing
+                    // them and letting the next request continue the turn IS the
+                    // retry. Replaying from scratch would discard the calls only to
+                    // truncate at the same output limit again.
+                    result.failed = false;
+                    result.failureKind = null;
+                    result.failureMessage = null;
+                    result.failureStatusCode = 0;
+                    result.truncatedDetected = false;
+                    break;
+                }
+                if (result.truncatedDetected && !result.refusalDetected
+                        && !result.truncatedWithIncompleteToolUse
+                        && !result.cancelled && result.toolCalls.isEmpty()
+                        && resumePass < ANTHROPIC_LENGTH_CUTOFF_RESUME_ATTEMPTS) {
+                    resumePass++;
+                    result.failed = false;
+                    result.failureKind = null;
+                    result.failureMessage = null;
+                    result.failureStatusCode = 0;
+                    result.truncatedDetected = false;
+                    emitConnectivityEvent(new ConnectivityEvent(
+                            config.getProvider(), resumePass,
+                            ANTHROPIC_LENGTH_CUTOFF_RESUME_ATTEMPTS, Duration.ofSeconds(1),
+                            "response hit the output length limit; asking the "
+                                    + "model to continue from where it stopped"));
+                    try {
+                        Thread.sleep(Math.min(1_000L, connectivityPolicy().initialBackoff().toMillis()));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    // The Messages API requires user-after-alternating-roles: the
+                    // continuation nudge must follow the partial answer as an
+                    // assistant turn.
+                    ObjectNode partialMsg = messages.addObject();
+                    partialMsg.put("role", "assistant");
+                    ArrayNode partialContent = partialMsg.putArray("content");
+                    ObjectNode partialText = partialContent.addObject();
+                    partialText.put("type", "text");
+                    partialText.put("text", result.text);
+                    ObjectNode continueMsg = messages.addObject();
+                    continueMsg.put("role", "user");
+                    continueMsg.put("content",
+                            "Your previous response hit the output length limit. Continue "
+                                    + "exactly where you stopped without repeating earlier text. "
+                                    + "If it was already complete, reply DONE.");
+                    request.set("messages", messages);
+                    requestBuilder = HttpRequest.newBuilder()
+                            .uri(URI.create(baseUrl + "/v1/messages"))
+                            .header("Content-Type", "application/json")
+                            .header("anthropic-version", "2023-06-01")
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                            objectMapper.writeValueAsString(sanitizeAnthropicRequest(request))))
+                    .timeout(connectivityPolicy().requestTimeout());
+            applyAnthropicAuthentication(requestBuilder, auth, config.getProvider(),
+                            "github-copilot".equals(config.getProvider()));
+                    if (!contextBeta.isEmpty() || fastMode) {
+                        String beta = contextBeta;
+                        if (fastMode) beta += (beta.isEmpty() ? "" : ",") + "fast-mode-2026-02-01";
+                        requestBuilder.setHeader("anthropic-beta",
+                                mergeHeaderValue(auth, "anthropic-beta", beta));
+                    }
+                    applyProviderRequestHeaders(requestBuilder, userMessage);
+                    httpRequest = requestBuilder.build();
+                    continue;
+                }
+
                 if (result.silentStreamDrop && !result.cancelled && !result.failed
                         && result.toolCalls.isEmpty()
                         && resumePass < ANTHROPIC_MID_STREAM_RESUME_ATTEMPTS) {
@@ -5397,7 +6364,7 @@ public class DirectLlmClient implements AutoCloseable {
                             "connection closed mid-answer with partial text; asking the "
                                     + "model to continue"));
                     try {
-                        Thread.sleep(Math.min(1_000L, connectivityPolicy.initialBackoff().toMillis()));
+                        Thread.sleep(Math.min(1_000L, connectivityPolicy().initialBackoff().toMillis()));
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         break;
@@ -5422,10 +6389,10 @@ public class DirectLlmClient implements AutoCloseable {
                             .uri(URI.create(baseUrl + "/v1/messages"))
                             .header("Content-Type", "application/json")
                             .header("anthropic-version", "2023-06-01")
-                            .POST(HttpRequest.BodyPublishers.ofString(
-                                    objectMapper.writeValueAsString(request)))
-                            .timeout(connectivityPolicy.requestTimeout());
-                    applyAnthropicAuthentication(requestBuilder, auth, config.getProvider(),
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                            objectMapper.writeValueAsString(sanitizeAnthropicRequest(request))))
+                    .timeout(connectivityPolicy().requestTimeout());
+            applyAnthropicAuthentication(requestBuilder, auth, config.getProvider(),
                             "github-copilot".equals(config.getProvider()));
                     if (!contextBeta.isEmpty() || fastMode) {
                         String beta = contextBeta;
@@ -5490,7 +6457,8 @@ public class DirectLlmClient implements AutoCloseable {
                     toolUseBlock.put("type", "tool_use");
                     toolUseBlock.put("id", tc.id);
                     toolUseBlock.put("name", tc.name);
-                    toolUseBlock.set("input", tc.arguments);
+                    toolUseBlock.set("input", tc.arguments != null && tc.arguments.isObject()
+                            ? tc.arguments : objectMapper.createObjectNode());
                     content.add(toolUseBlock);
                 }
                 assistantMsg.set("content", content);
@@ -5619,10 +6587,16 @@ public class DirectLlmClient implements AutoCloseable {
             List<AttachmentInput> attachments) {
         ArrayNode messages = objectMapper.createArrayNode();
 
-        // Previous history
+        // Previous history — copied, never mutated. The stored nodes back the
+        // restore/replay invariants ("a failed summary never changes history"),
+        // so the coercion and replay-shape normalization below must not write
+        // through to them; every send re-applies both to a fresh copy.
         for (ObjectNode msg : conversationHistory) {
-            messages.add(msg);
+            ObjectNode copy = msg.deepCopy();
+            coerceAnthropicToolInputs(copy);
+            messages.add(copy);
         }
+        normalizeAnthropicReplayShapes(messages);
 
         // Tool results
         ObjectNode toolResultMessage = createAnthropicToolResultMessage(toolResults);
@@ -5637,6 +6611,276 @@ public class DirectLlmClient implements AutoCloseable {
         // our duplicate receipt. Keep full evidence whenever native edits are armed.
         return nativeCompactionTriggerTokens > 0
                 ? MemoryContextProjection.project(messages) : projectRequestHistory(messages);
+    }
+
+    /**
+     * Anthropic requires every assistant {@code tool_use} content block's
+     * {@code input} to be a JSON object; anything else (a scalar or {@code null}
+     * recorded by an earlier version, a cross-route replay, or a text-encoded
+     * rescue) 400-rejects the whole request ("messages.N.content.M.tool_use.input:
+     * Input should be an object"). Restored/replayed history bypasses the live
+     * write sites, so the wire build coerces every message copy it projects.
+     */
+    private void coerceAnthropicToolInputs(ObjectNode message) {
+        if (!"assistant".equals(message.path("role").asText(""))) return;
+        JsonNode content = message.get("content");
+        if (content == null || !content.isArray()) return;
+        for (JsonNode block : content) {
+            if (!block.isObject() || !"tool_use".equals(block.path("type").asText(""))) continue;
+            JsonNode input = block.get("input");
+            if (input == null || !input.isObject()) ((ObjectNode) block).set("input", objectMapper.createObjectNode());
+        }
+    }
+
+    /**
+     * Replay-shaped history must serialize byte-identically to the live wire
+     * history, or the provider's prompt cache misses from the first divergent
+     * message and the entire conversation re-prefills as one cache write —
+     * measured at ~520K tokens on the first send after every resume, compaction
+     * and failure repair. The live write sites store every message as
+     * block-array content ({@link #anthropicUserMessage}, the assistant append)
+     * and emit one assistant message per turn carrying both the prose and its
+     * {@code tool_use} blocks, while the replay sites ({@link #addToHistory},
+     * {@link #addReplayedToolCalls}) store plain-string text and split an
+     * assistant turn into a text-only message plus a tool_use-only message.
+     * Normalize both here — at the single wire build every Anthropic send
+     * passes — so every replay entry point resends the live shape without each
+     * caller knowing the route.
+     */
+    private void normalizeAnthropicReplayShapes(ArrayNode messages) {
+        for (int i = 0; i < messages.size(); i++) {
+            JsonNode node = messages.get(i);
+            if (!node.isObject()) continue;
+            ObjectNode message = (ObjectNode) node;
+            JsonNode content = message.get("content");
+            if (content == null || !content.isTextual() || content.asText().isEmpty()) continue;
+            ObjectNode block = objectMapper.createObjectNode();
+            block.put("type", "text");
+            block.put("text", content.asText());
+            ArrayNode blocks = objectMapper.createArrayNode();
+            blocks.add(block);
+            message.set("content", blocks);
+        }
+        // One assistant turn per live write: merge adjacent assistant messages
+        // (replayed prose followed by its tool_use envelope) into a single
+        // content array, preserving block order. Live history never holds two
+        // consecutive assistant messages, so this only reshapes replay.
+        for (int i = 0; i < messages.size() - 1; ) {
+            JsonNode currentNode = messages.get(i);
+            JsonNode nextNode = messages.get(i + 1);
+            if (!currentNode.isObject() || !nextNode.isObject()
+                    || !"assistant".equals(currentNode.path("role").asText(""))
+                    || !"assistant".equals(nextNode.path("role").asText(""))) {
+                i++;
+                continue;
+            }
+            JsonNode currentContent = currentNode.get("content");
+            JsonNode nextContent = nextNode.get("content");
+            if (currentContent != null && currentContent.isArray()
+                    && nextContent != null && nextContent.isArray()) {
+                ((ArrayNode) currentContent).addAll((ArrayNode) nextContent);
+                messages.remove(i + 1);
+            } else {
+                i++;
+            }
+        }
+    }
+
+    /**
+     * The complete Messages API request validator, applied to the serialized
+     * request at every Anthropic send point. Covers every schema-level
+     * rejection the documented request grammar allows for what this client
+     * emits, so a single pass — not a per-field chase — owns conformance:
+     * <ul>
+     *   <li>{@code tool_use}: {@code input} coerced to an object; {@code id}
+     *       transliterated to the documented {@code ^[a-zA-Z0-9_-]+$} pattern
+     *       (the same mapping repairs every paired {@code tool_result}
+     *       {@code tool_use_id}); missing {@code name} filled.</li>
+     *   <li>{@code tool_result}: missing {@code content} becomes an empty
+     *       string; non-string scalar content is stringified.</li>
+     *   <li>{@code text}: empty or missing {@code text} is dropped (the API
+     *       requires minLength 1); a message left with an empty content array
+     *       and no tool blocks gets a placeholder text block so the array is
+     *       never serialized empty.</li>
+     *   <li>{@code thinking} blocks pass through untouched — the API requires
+     *       them returned unmodified with their signatures intact.</li>
+     * </ul>
+     * Message pairing: a {@code tool_use} whose result is missing from the
+     * immediately-next message — a turn that died after the model emitted the
+     * call (cancellation, provider error, crash) — is answered with a
+     * synthesized errored {@code tool_result} so the stored history stays
+     * replayable instead of poisoning every later request. Role alternation
+     * remains a semantic invariant the agentic loop owns; this method never
+     * removes messages.
+     */
+    ObjectNode sanitizeAnthropicRequest(ObjectNode request) {
+        JsonNode messages = request.get("messages");
+        if (messages == null || !messages.isArray()) return request;
+        Map<String, String> idRepairs = new HashMap<>();
+        for (JsonNode messageNode : messages) {
+            if (!messageNode.isObject()) continue;
+            ObjectNode message = (ObjectNode) messageNode;
+            JsonNode content = message.get("content");
+            if (content == null) continue;
+            if (content.isTextual()) continue;
+            if (!content.isArray()) continue;
+            ArrayNode blocks = (ArrayNode) content;
+            boolean hasToolBlock = false;
+            for (int i = 0; i < blocks.size(); i++) {
+                JsonNode blockNode = blocks.get(i);
+                if (!blockNode.isObject()) continue;
+                ObjectNode block = (ObjectNode) blockNode;
+                String type = block.path("type").asText("");
+                switch (type) {
+                    case "tool_use" -> {
+                        hasToolBlock = true;
+                        JsonNode input = block.get("input");
+                        if (input == null || !input.isObject()) {
+                            block.set("input", objectMapper.createObjectNode());
+                        }
+                        String id = block.path("id").asText("");
+                        if (!id.matches("[a-zA-Z0-9_-]+")) {
+                            String repaired = id.replaceAll("[^a-zA-Z0-9_-]", "_");
+                            if (repaired.isBlank()) repaired = "toolu_repaired_" + i;
+                            idRepairs.put(id, repaired);
+                            block.put("id", repaired);
+                        }
+                        if (!block.hasNonNull("name") || block.path("name").asText("").isBlank()) {
+                            block.put("name", "unknown_tool");
+                        }
+                    }
+                    case "tool_result" -> {
+                        hasToolBlock = true;
+                        String toolUseId = block.path("tool_use_id").asText("");
+                        if (!toolUseId.matches("[a-zA-Z0-9_-]+")) {
+                            String repaired = toolUseId.replaceAll("[^a-zA-Z0-9_-]", "_");
+                            if (repaired.isBlank()) repaired = "toolu_repaired_result_" + i;
+                            idRepairs.put(toolUseId, repaired);
+                            block.put("tool_use_id", repaired);
+                        }
+                        JsonNode resultContent = block.get("content");
+                        if (resultContent == null || resultContent.isNull()) {
+                            block.put("content", "");
+                        } else if (!resultContent.isTextual() && !resultContent.isArray()) {
+                            block.put("content", resultContent.asText(""));
+                        }
+                    }
+                    case "text" -> {
+                        JsonNode text = block.get("text");
+                        if (text == null || !text.isTextual() || text.asText("").isEmpty()) {
+                            blocks.remove(i);
+                            i--;
+                        }
+                    }
+                    default -> {
+                        // thinking, redacted_thinking, image, document and
+                        // server-tool blocks pass through unmodified.
+                    }
+                }
+            }
+            if (blocks.isEmpty() && !hasToolBlock) {
+                ObjectNode placeholder = blocks.addObject();
+                placeholder.put("type", "text");
+                placeholder.put("text", "(no content)");
+            }
+        }
+        for (Map.Entry<String, String> repair : idRepairs.entrySet()) {
+            for (JsonNode messageNode : messages) {
+                if (!messageNode.isObject()) continue;
+                JsonNode content = messageNode.get("content");
+                if (content == null || !content.isArray()) continue;
+                for (JsonNode blockNode : content) {
+                    if (!blockNode.isObject()) continue;
+                    ObjectNode block = (ObjectNode) blockNode;
+                    if ("tool_result".equals(block.path("type").asText(""))
+                            && repair.getKey().equals(block.path("tool_use_id").asText(""))) {
+                        block.put("tool_use_id", repair.getValue());
+                    }
+                }
+            }
+        }
+        answerOrphanedAnthropicToolUses((ArrayNode) messages);
+        return request;
+    }
+
+    /** Anthropic rejects a {@code tool_use} whose {@code tool_result} is not in
+     * the immediately-next message — the exact residue a turn leaves when it
+     * dies between emitting the call and executing it (cancellation, provider
+     * error, truncation replay). Rather than dropping history, answer every
+     * unanswered call with an errored {@code tool_result} carrying a stable
+     * "turn aborted" message: the provider sees a well-formed conversation and
+     * the model learns the call never ran. Runs on the sanitized wire copy, so
+     * the stored history and the prompt-cache prefix stay untouched. */
+    private void answerOrphanedAnthropicToolUses(ArrayNode messages) {
+        Set<String> answered = new HashSet<>();
+        for (int m = 0; m < messages.size(); m++) {
+            JsonNode messageNode = messages.get(m);
+            if (!messageNode.isObject()) continue;
+            JsonNode content = messageNode.path("content");
+            if (!content.isArray()) continue;
+            List<ObjectNode> unanswered = null;
+            for (JsonNode blockNode : content) {
+                if (!blockNode.isObject()) continue;
+                ObjectNode block = (ObjectNode) blockNode;
+                String type = block.path("type").asText("");
+                if ("tool_use".equals(type)) {
+                    String id = block.path("id").asText("");
+                    if (!id.isEmpty() && !answered.contains(id)) {
+                        if (unanswered == null) unanswered = new ArrayList<>();
+                        unanswered.add(block);
+                    }
+                } else if ("tool_result".equals(type)) {
+                    String toolUseId = block.path("tool_use_id").asText("");
+                    if (!toolUseId.isEmpty()) answered.add(toolUseId);
+                }
+            }
+            if (unanswered == null || m + 1 >= messages.size()) continue;
+            JsonNode nextNode = messages.get(m + 1);
+            if (!nextNode.isObject() || !"user".equals(nextNode.path("role").asText(""))) continue;
+            JsonNode nextContent = nextNode.path("content");
+            if (!nextContent.isArray()) continue;
+            // Anthropic requires every tool_result to precede any text in the
+            // answering user message: synthesized results go right after the
+            // message's existing leading results (which keep their positions)
+            // and ahead of the user's own text, in call order.
+            int insertAt = 0;
+            while (insertAt < nextContent.size()
+                    && "tool_result".equals(nextContent.get(insertAt).path("type").asText(""))) {
+                insertAt++;
+            }
+            for (ObjectNode toolUse : unanswered) {
+                boolean paired = false;
+                for (JsonNode nextBlock : nextContent) {
+                    if (nextBlock.isObject()
+                            && "tool_result".equals(nextBlock.path("type").asText(""))
+                            && toolUse.path("id").asText("")
+                                    .equals(nextBlock.path("tool_use_id").asText(""))) {
+                        paired = true;
+                        break;
+                    }
+                }
+                if (!paired) {
+                    ObjectNode synthesized = objectMapper.createObjectNode();
+                    synthesized.put("type", "tool_result");
+                    synthesized.put("tool_use_id", toolUse.path("id").asText(""));
+                    synthesized.put("content",
+                            "[tool execution was aborted before it ran: the owning turn did not complete]");
+                    synthesized.put("is_error", true);
+                    ((ArrayNode) nextContent).insert(insertAt++, synthesized);
+                }
+            }
+        }
+    }
+
+    /** Tool names must match the documented {@code ^[a-zA-Z0-9_-]{1,128}$}; MCP and
+     * dynamic registrations can ship anything else, and one bad name rejects the
+     * whole request. Transliteration keeps the name recognizable and stable. */
+    private static String sanitizeAnthropicToolName(String name, int index) {
+        if (name == null) name = "";
+        String repaired = name.replaceAll("[^a-zA-Z0-9_-]", "_");
+        if (repaired.length() > 128) repaired = repaired.substring(0, 128);
+        if (repaired.isBlank()) repaired = "tool_" + index;
+        return repaired;
     }
 
     private ObjectNode createAnthropicToolResultMessage(
@@ -5659,14 +6903,15 @@ public class DirectLlmClient implements AutoCloseable {
 
     private ArrayNode convertToolDefsToAnthropic(ArrayNode toolDefs) {
         ArrayNode anthropicTools = objectMapper.createArrayNode();
+        int toolIndex = 0;
         for (JsonNode tool : toolDefs) {
             ObjectNode at = objectMapper.createObjectNode();
-            at.put("name", tool.path("name").asText());
+            at.put("name", sanitizeAnthropicToolName(tool.path("name").asText(""), toolIndex++));
             at.put("description", tool.path("description").asText());
 
             JsonNode params = tool.path("inputSchema");
             if (params != null && !params.isMissingNode()) {
-                at.set("input_schema", params);
+                at.set("input_schema", sanitizeAnthropicInputSchema(params));
             } else {
                 ObjectNode emptySchema = objectMapper.createObjectNode();
                 emptySchema.put("type", "object");
@@ -5679,6 +6924,94 @@ public class DirectLlmClient implements AutoCloseable {
         return anthropicTools;
     }
 
+    /**
+     * Anthropic validates custom-tool input schemas strictly against JSON Schema
+     * draft 2020-12 and 400-rejects the whole request ("tools.N.custom.input_schema:
+     * JSON schema is invalid") when a tool carries an older dialect or a shape its
+     * validator refuses: a draft-07 {@code $schema}, draft-07 tuple validation
+     * (array-form {@code items}), draft-04 boolean exclusiveMinimum/Maximum, a
+     * schema object with {@code properties} but no {@code required}, duplicate
+     * entries in {@code required} (unique strings are a 2020-12 MUST), or {@code oneOf}
+     * where it documents only {@code anyOf}. Tool definitions come from CliTool
+     * implementations and MCP servers, so they are normalized here at the single
+     * Anthropic conversion point; the caller's schema is never mutated.
+     */
+    static JsonNode sanitizeAnthropicInputSchema(JsonNode schema) {
+        if (schema == null || !schema.isObject()) return schema;
+        return sanitizeSchemaNode(schema.deepCopy());
+    }
+
+    private static final String ANTHROPIC_SCHEMA_DIALECT =
+            "https://json-schema.org/draft/2020-12/schema";
+
+    private static JsonNode sanitizeSchemaNode(JsonNode node) {
+        if (node.isArray()) {
+            ArrayNode array = (ArrayNode) node;
+            for (int i = 0; i < array.size(); i++) {
+                array.set(i, sanitizeSchemaNode(array.get(i)));
+            }
+            return array;
+        }
+        if (!node.isObject()) return node;
+        ObjectNode schema = (ObjectNode) node;
+
+        // A non-2020-12 $schema makes the document the wrong dialect; removing it
+        // lets the 2020-12 default (the only dialect Anthropic supports) apply.
+        JsonNode dialect = schema.get("$schema");
+        if (dialect != null && dialect.isTextual()
+                && !ANTHROPIC_SCHEMA_DIALECT.equals(dialect.asText())) {
+            schema.remove("$schema");
+        }
+        // Draft-04 spelled exclusive bounds as booleans beside minimum/maximum;
+        // 2020-12 only accepts numeric bounds, so a stray boolean is dropped.
+        if (schema.hasNonNull("exclusiveMinimum") && !schema.get("exclusiveMinimum").isNumber()) {
+            schema.remove("exclusiveMinimum");
+        }
+        if (schema.hasNonNull("exclusiveMaximum") && !schema.get("exclusiveMaximum").isNumber()) {
+            schema.remove("exclusiveMaximum");
+        }
+        // Draft-07 tuple validation used array-form items; 2020-12 spells it prefixItems.
+        JsonNode items = schema.get("items");
+        if (items != null && items.isArray()) {
+            schema.remove("items");
+            schema.set("prefixItems", items);
+        }
+        // 2020-12 requires required entries to be unique strings; MCP and external
+        // tool sources have shipped duplicates that Anthropic 400-rejects wholesale.
+        JsonNode required = schema.get("required");
+        if (required != null && required.isArray() && required.size() > 0) {
+            ArrayNode entries = (ArrayNode) required;
+            Set<String> seen = new HashSet<>();
+            for (int i = entries.size() - 1; i >= 0; i--) {
+                JsonNode entry = entries.get(i);
+                if (!entry.isTextual() || !seen.add(entry.asText())) entries.remove(i);
+            }
+        }        // Anthropic documents anyOf for alternative parameter shapes, not oneOf.
+        JsonNode oneOf = schema.get("oneOf");
+        if (oneOf != null && oneOf.isArray()) {
+            schema.remove("oneOf");
+            schema.set("anyOf", oneOf);
+        }
+        // Known-rejected shapes: "properties" without "required", and property
+        // maps without "type": "object".
+        if (schema.has("properties") && !schema.has("required")) {
+            schema.putArray("required");
+        }
+        if (!schema.has("type") && schema.has("properties")) {
+            schema.put("type", "object");
+        }
+
+        List<String> childNames = new ArrayList<>();
+        schema.fieldNames().forEachRemaining(childNames::add);
+        for (String name : childNames) {
+            JsonNode child = schema.get(name);
+            if (child != null && (child.isObject() || child.isArray())) {
+                schema.set(name, sanitizeSchemaNode(child));
+            }
+        }
+        return schema;
+    }
+
     static void readAnthropicUsage(JsonNode usage, StreamResult result) {
         if (usage == null || !usage.isObject()) return;
         // Anthropic input is already exclusive of both cache categories. Delta
@@ -5687,6 +7020,14 @@ public class DirectLlmClient implements AutoCloseable {
         result.outputTokens = usageCount(usage, "output_tokens", result.outputTokens);
         result.cacheReadTokens = usageCount(usage, "cache_read_input_tokens", result.cacheReadTokens);
         result.cacheCreationTokens = usageCount(usage, "cache_creation_input_tokens", result.cacheCreationTokens);
+        // cache_creation splits the writes by lifetime; absent means no split was reported.
+        JsonNode lifetimes = usage.path("cache_creation");
+        if (lifetimes.isObject()) {
+            result.cacheWrite5mTokens = usageCount(lifetimes, "ephemeral_5m_input_tokens", result.cacheWrite5mTokens);
+            result.cacheWrite1hTokens = usageCount(lifetimes, "ephemeral_1h_input_tokens", result.cacheWrite1hTokens);
+        }
+        // OpenCode's Messages models (Claude, Qwen) report their charge in this usage too.
+        readReportedCharge(usage, result);
         JsonNode iterations = usage.path("iterations");
         if (!iterations.isArray()) return;
         // Anthropic excludes compaction iterations from top-level usage. The
@@ -5811,9 +7152,15 @@ public class DirectLlmClient implements AutoCloseable {
                             result.refusalDetected |= "refusal".equals(stopReason);
                             result.truncatedDetected |= "max_tokens".equals(stopReason)
                                     || "model_context_window_exceeded".equals(stopReason);
+                            result.truncatedWithIncompleteToolUse |=
+                                    result.truncatedDetected && currentToolName != null;
                             readAnthropicUsage(event.path("usage"), result);
                             if (result.refusalDetected || result.truncatedDetected) {
-                                finishGenerationOutcome(result);
+                                boolean preserve = result.truncatedDetected && !result.refusalDetected
+                                        && !result.truncatedWithIncompleteToolUse;
+                                recordTerminalOutcome(result,
+                                        result.refusalDetected ? FailureKind.REFUSAL : FailureKind.TRUNCATED,
+                                        200, preserve);
                                 return;
                             }
                             break;
@@ -6025,7 +7372,7 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     private java.io.InputStream guardResponseStream(java.io.InputStream stream) {
-        return new IdleTimeoutInputStream(stream, connectivityPolicy.streamIdleTimeout(), this::isCancelled);
+        return new IdleTimeoutInputStream(stream, connectivityPolicy().streamIdleTimeout(), this::isCancelled);
     }
 
     private String readResponseBody(java.io.InputStream stream) throws Exception {
@@ -6080,7 +7427,8 @@ public class DirectLlmClient implements AutoCloseable {
             if (blank.toolPartsPresent) {
                 // The turn's REST snapshot shows tool parts even when the SSE lane
                 // died: those tools ran provider-side, so the result must not be
-                // replayable and the failover ladder must not re-send the turn.
+                // replayable — the retry loop resumes the session with a
+                // continuation prompt instead of re-sending the turn.
                 result.providerSideEffectsObserved = true;
             }
             if (!result.providerSideEffectsObserved) {
@@ -6097,7 +7445,8 @@ public class DirectLlmClient implements AutoCloseable {
                 return;
             }
             // Tool activity (SSE-observed or in the snapshot) keeps the mid-turn
-            // semantics below: terminal, not retried.
+            // semantics below: not replayable, so the retry loop resumes the
+            // session with a continuation prompt instead of a replay.
         }
         if (failure instanceof AgyCliClient.TurnNotStartedException) {
             // Pre-turn agy failure (CLI missing, spawn refused): the provider never
@@ -6110,13 +7459,15 @@ public class DirectLlmClient implements AutoCloseable {
             result.connectivityFinalMessage = prefix + result.connectivityFailure + "]";
             return;
         }
-        if (connectivityPolicy.isRetryableFailure(failure)) {
+        if (connectivityPolicy().isRetryableFailure(failure)) {
             result.retryableConnectivityFailure = true;
             result.connectivityFailure = formatExceptionMessage(failure);
             result.connectivityFinalMessage = prefix + result.connectivityFailure + "]";
             return;
         }
         String detail = formatExceptionMessage(failure);
+        // Terminal provider shape: the unified retry loop still retries it within
+        // budget; this message surfaces when the budget is exhausted.
         appendProviderFailure(result, 0, detail, prefix + detail + "]", false);
     }
 
@@ -6186,17 +7537,27 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     private void recordTerminalOutcome(StreamResult result, FailureKind kind, int status) {
+        recordTerminalOutcome(result, kind, status, false);
+    }
+
+    /**
+     * @param preserveToolCalls keep completed tool calls on the result. A length
+     * cut that landed after complete tool_use blocks leaves valid, executable
+     * calls — the anthropic turn continues by executing them, and replaying the
+     * request would discard real work only to truncate at the same limit again.
+     */
+    private void recordTerminalOutcome(StreamResult result, FailureKind kind, int status,
+                                       boolean preserveToolCalls) {
         result.retryableConnectivityFailure = false;
         result.authenticationFailure = false;
         result.rejectedAuth = null;
         result.responseStarted |= !result.text.isEmpty() || !result.toolCalls.isEmpty();
-        result.toolCalls.clear();
+        if (!preserveToolCalls) result.toolCalls.clear();
         if (result.failed && result.failureKind == kind) return;
         result.failed = true;
         result.failureKind = kind;
         result.failureStatusCode = status;
         result.failureMessage = ProviderResponseFailure.message(kind);
-        result.toolCalls.clear();
         // The outer retry loop owns truncation recovery. Do not render a terminal
         // failure (or put it into model history) for an attempt that can recover.
         if (kind == FailureKind.TRUNCATED) return;
@@ -6206,6 +7567,8 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     private StreamResult finishTruncatedFailure(StreamResult result) {
+        // Terminal exhaustion: cutoff tools must never reach the agent loop.
+        result.toolCalls.clear();
         String rendered = (result.text.isEmpty() ? "" : "\n") + result.failureMessage;
         result.text += rendered;
         printStreamingChunk(rendered);
@@ -6226,16 +7589,92 @@ public class DirectLlmClient implements AutoCloseable {
                 ? rejectedAuth : null;
     }
 
+    /**
+     * This session's per-pass request estimate (messages + tool schemas,
+     * chars/4), captured by the chat-completions stream loop before sending.
+     */
+    private volatile long zaiLastRequestEstimateTokens;
+
+    /**
+     * The request estimate Z.AI rejected as too large for {@link #zaiRejectedModel}:
+     * an upper bound on the window that endpoint actually enforces. Learned from
+     * the first classified overflow, kept for the rest of the session (a limit is
+     * a property of the endpoint, not of the history), and invalidated by a model
+     * change. 0 = unknown.
+     */
+    private volatile long zaiRejectedEstimateTokens;
+    private volatile String zaiRejectedModel;
+
+    /** Record a request the provider rejected as too large; the smallest rejection bounds the window. */
+    private void recordZaiContextRejection(long estimateTokens) {
+        if (estimateTokens <= 0) return;
+        String model = getConfiguredModel();
+        if (!Objects.equals(model, zaiRejectedModel)) {
+            zaiRejectedModel = model;
+            zaiRejectedEstimateTokens = estimateTokens;
+            return;
+        }
+        zaiRejectedEstimateTokens = Math.min(zaiRejectedEstimateTokens, estimateTokens);
+    }
+
+    /** The enforced window learned from a rejection of the active model, or 0 when unknown. */
+    public long learnedContextWindowTokens() {
+        return Objects.equals(getConfiguredModel(), zaiRejectedModel)
+                ? zaiRejectedEstimateTokens : 0;
+    }
+
+    /** Estimate behind the last chat-completions request (recovery messaging, dumps). */
+    public long lastRequestEstimateTokens() {
+        return zaiLastRequestEstimateTokens;
+    }
+
+    /**
+     * Z.AI answers a genuinely oversized prompt with HTTP 400 business code
+     * <b>1261</b> "Prompt exceeds max length" (verified live 2026-11-24 against
+     * api.z.ai/api/coding/paas/v4, glm-5.3-flash and glm-5.4: a ~1.5M-token
+     * prompt returns 1261), which {@link #isContextOverflowFailure(int, String)}
+     * already matches on its wording. Code <b>1210</b> ("Invalid API parameter,
+     * please check the documentation.") is a PARAMETER rejection: the same live
+     * probe matrix accepted root and nested anyOf/oneOf/allOf tool schemas,
+     * $ref/deep/400KB schemas, 200 tools, orphaned/mismatched/null/duplicate
+     * tool_call ids, invalid arguments JSON, data-URL images, unknown top-level
+     * fields, thinking/reasoning_effort values outside the documented set, 321
+     * messages and 890k input tokens — and an out-of-range max_tokens returns
+     * 1210 WITH a descriptive tail naming the field and its range.
+     *
+     * <p>So only the provider's own over-length wording classifies a rejection as
+     * an overflow; the zai branch exists to keep that rejection off the terminal
+     * (replay-safe) and to learn the enforced window. A bare 1210 surfaces
+     * verbatim and {@link #dumpProviderFailure} keeps the wire bytes. Inferring
+     * "overflow" from session size alone — the retired 2026-11-18/11-20
+     * heuristics, which fired whenever the failing request was at least as large
+     * as an earlier accepted one, i.e. the normal growth case — mislabelled real
+     * parameter defects as "provider context limit reached" and burned a
+     * compaction hiding them.</p>
+     */
+    private boolean isZaiDeclaredContextOverflow(int statusCode, String body) {
+        return "zai".equalsIgnoreCase(config.getProvider())
+                && isContextOverflowFailure(statusCode, body);
+    }
+
     private void appendProviderFailure(
             StreamResult result, int statusCode, String classificationDetail,
             String finalMessage, boolean render) {
+        appendProviderFailure(result, statusCode, classificationDetail, finalMessage, render,
+                isContextOverflowFailure(statusCode, classificationDetail)
+                        ? FailureKind.CONTEXT_OVERFLOW : FailureKind.PROVIDER_ERROR);
+    }
+
+    /** Terminal provider failure with an explicitly derived classification. */
+    private void appendProviderFailure(
+            StreamResult result, int statusCode, String classificationDetail,
+            String finalMessage, boolean render, FailureKind kind) {
         boolean hadResponse = !result.text.isEmpty() || !result.toolCalls.isEmpty();
         result.responseStarted |= hadResponse;
         result.failed = true;
         result.failureStatusCode = statusCode;
         result.failureMessage = finalMessage;
-        result.failureKind = isContextOverflowFailure(statusCode, classificationDetail)
-                ? FailureKind.CONTEXT_OVERFLOW : FailureKind.PROVIDER_ERROR;
+        result.failureKind = kind;
         if (!result.text.isEmpty()) result.text += "\n";
         result.text += finalMessage;
         // Keep a replay-safe context rejection off the terminal. AgenticChatLoop
@@ -6314,7 +7753,7 @@ public class DirectLlmClient implements AutoCloseable {
     private boolean recordHttpConnectivityFailure(
             StreamResult result, int statusCode, HttpHeaders headers,
             String reason, String finalMessage) {
-        if (!connectivityPolicy.isRetryableStatus(statusCode)) return false;
+        if (!connectivityPolicy().isRetryableStatus(statusCode)) return false;
         result.failed = true;
         result.retryableConnectivityFailure = true;
         result.failureStatusCode = statusCode;
@@ -6344,6 +7783,55 @@ public class DirectLlmClient implements AutoCloseable {
         return result;
     }
 
+    /** Routes whose turn state lives in a durable provider-side session. */
+    private static boolean isNativeSessionRoute(ResolvedRoute route) {
+        return route.protocol() == WireProtocol.OPENCODE
+                || route.protocol() == WireProtocol.CLAUDE_CLI
+                || route.protocol() == WireProtocol.AGY_CLI;
+    }
+
+    private StreamResult finishTurnFailure(StreamResult result, boolean replaySafe) {
+        // A connectivity-shaped failure keeps the connection-error framing with the
+        // replay note; any other terminal shape already carries its classified
+        // provider message, so it surfaces unchanged.
+        if (result.connectivityFinalMessage != null && !result.connectivityFinalMessage.isBlank()) {
+            return finishConnectivityFailure(result, replaySafe);
+        }
+        return result;
+    }
+
+    /** The retry notice's reason: the failure detail plus the resume strategy. */
+    private String retryReason(StreamResult result, boolean truncated, boolean continuation) {
+        if (truncated) {
+            return "provider response was truncated; retrying the request (incomplete tool calls discarded)";
+        }
+        String detail = result.connectivityFailure != null && !result.connectivityFailure.isBlank()
+                ? result.connectivityFailure
+                : result.failureMessage != null && !result.failureMessage.isBlank()
+                        ? result.failureMessage : "provider failure";
+        return continuation
+                ? detail + "; resuming the session with a continuation prompt" : detail;
+    }
+
+    /**
+     * Continuation prompt for a native session whose turn ran and failed mid-answer:
+     * the session holds the partial state, so the nudge asks the provider to keep
+     * going instead of replaying the original request — the same move a manual
+     * "continue" performs. Mirrors the server lane's continuation prompt (partial
+     * tail rides with the nudge).
+     */
+    private static String continuationMessage(String partialText) {
+        StringBuilder prompt = new StringBuilder(
+                "Your previous reply was cut off by a connection drop. Continue exactly "
+                        + "where it stopped without repeating the part already delivered.");
+        if (partialText != null && !partialText.isBlank()) {
+            String tail = partialText.length() > 2000
+                    ? "…" + partialText.substring(partialText.length() - 2000) : partialText;
+            prompt.append("\n\nThe partial answer ended with:\n").append(tail);
+        }
+        return prompt.toString();
+    }
+
     private StreamResult finishAuthenticationFailure(StreamResult result) {
         String provider = config.getProvider() == null || config.getProvider().isBlank()
                 ? "provider" : config.getProvider().strip();
@@ -6353,7 +7841,8 @@ public class DirectLlmClient implements AutoCloseable {
                     + " authentication failed (HTTP " + result.failureStatusCode + ")]";
         }
         String guidance = "[Provider authentication was rejected. Check the selected credential and account access. "
-                + "If the credential is expired or revoked, use `kompile auth login " + provider
+                + "If the credential is expired or revoked, use `kompile auth login "
+                + ChatConfig.loginCommandTarget(config.isOpenAiCodexFormat() ? config.routeProvider() : provider)
                 + "`. Signing in will not fix permission or IP restrictions.]";
         String message = detail + "\n" + guidance;
         result.failureMessage = message;
@@ -6462,6 +7951,9 @@ public class DirectLlmClient implements AutoCloseable {
         public FailureKind failureKind = FailureKind.NONE;
         private boolean refusalDetected;
         private boolean truncatedDetected;
+        /** A length cut that interrupted a tool_use block mid-arguments: the call
+         * never completed, so the turn must be replayed, not continued. */
+        private boolean truncatedWithIncompleteToolUse;
         public int failureStatusCode;
         public String failureMessage;
         public boolean responseStarted;
@@ -6491,6 +7983,15 @@ public class DirectLlmClient implements AutoCloseable {
         public long outputTokens = 0;
         public long cacheReadTokens = 0;
         public long cacheCreationTokens = 0;
+        /** The top-level cache writes by the lifetime the provider reported; 0 when it reported no split. */
+        public long cacheWrite5mTokens = 0;
+        public long cacheWrite1hTokens = 0;
+        /** The cost the provider reported for this request in USD; negative when it reported none. */
+        public double vendorCostUsd = -1;
+        /** Who the provider said paid for this request (OpenCode's {@code billing_source}); null when unsaid. */
+        public String billingSource;
+        /** OpenCode Go: dollars this request counted against the plan's monthly limit; negative when unsaid. */
+        public double planAllowanceUsd = -1;
         /**
          * Input size of the last request, for routes whose token totals add up
          * several requests; negative when the totals describe a single request.
@@ -6513,6 +8014,9 @@ public class DirectLlmClient implements AutoCloseable {
 
         /** Provider stated a content refusal for this stream (finish_reason=content_filter). */
         public boolean isRefusalDetected() { return refusalDetected; }
+
+        /** True when the length cut interrupted a tool_use block mid-arguments. */
+        public boolean isTruncatedWithIncompleteToolUse() { return truncatedWithIncompleteToolUse; }
 
         /** True when a terminal stream event (finish_reason / [DONE] / response.completed) arrived. */
         public boolean isTerminalEventSeen() { return terminalEventSeen; }

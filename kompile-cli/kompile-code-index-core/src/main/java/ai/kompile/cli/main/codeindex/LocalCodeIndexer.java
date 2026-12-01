@@ -190,13 +190,31 @@ public class LocalCodeIndexer {
         this.objectMapper = JsonUtils.standardMapper();
     }
 
+    /** Optional progress callback invoked during indexing passes ({@code processed}, {@code total}). */
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(int processed, int total);
+    }
+
+    /**
+     * Per-file JSON shards under {@code files/*.json} are legacy and unused by readers;
+     * SQLite {@code index.db} is authoritative. Opt-in via {@code -Dkompile.codeIndex.writeShards=true}.
+     */
+    static boolean writeShardsEnabled() {
+        return Boolean.getBoolean("kompile.codeIndex.writeShards");
+    }
+
+    static int maxInFlightParseFiles(int parallelism) {
+        return Math.min(32, Math.max(4, parallelism * 2));
+    }
+
     /**
      * Index a directory incrementally. Only re-parses files that have changed
      * since the last index run. Use {@code forceReindex=true} to re-parse everything.
      */
     public IndexResult index(Path rootDir, String projectId, String includes,
                              String excludes, PrintStream out) throws IOException {
-        return index(rootDir, projectId, includes, excludes, false, out);
+        return index(rootDir, projectId, includes, excludes, false, out, null);
     }
 
     /**
@@ -206,7 +224,16 @@ public class LocalCodeIndexer {
     public IndexResult index(Path rootDir, String projectId, String includes,
                              String excludes, boolean forceReindex,
                              PrintStream out) throws IOException {
-        return index(rootDir, projectId, includes, excludes, forceReindex, false, out);
+        return index(rootDir, projectId, includes, excludes, forceReindex, false, out, null);
+    }
+
+    /**
+     * Index a directory with optional force re-index and live file-progress callbacks.
+     */
+    public IndexResult index(Path rootDir, String projectId, String includes,
+                             String excludes, boolean forceReindex,
+                             PrintStream out, ProgressListener progress) throws IOException {
+        return index(rootDir, projectId, includes, excludes, forceReindex, false, out, progress);
     }
 
     /**
@@ -218,12 +245,296 @@ public class LocalCodeIndexer {
      */
     public IndexResult refreshRecordedScope(Path rootDir, String projectId,
                                             PrintStream out) throws IOException {
-        return index(rootDir, projectId, null, null, false, true, out);
+        return index(rootDir, projectId, null, null, false, true, out, null);
+    }
+
+    /**
+     * Fast targeted incremental update for a specific set of changed or deleted paths.
+     * Consults SQLite {@code file_status} directly (no full directory walk, no
+     * {@code fingerprints.json} load/rewrite, no dead JSON shard writes).
+     * Falls back to {@link #refreshRecordedScope} if the index is missing, torn,
+     * out-of-date schema/relation version, or a directory may have been removed.
+     */
+    public IndexResult indexChangedFiles(Path rootDir, String projectId,
+                                         Collection<Path> changedPaths,
+                                         PrintStream out) throws IOException {
+        if (changedPaths == null || changedPaths.isEmpty()) {
+            return refreshRecordedScope(rootDir, projectId, out);
+        }
+        Path absRoot = rootDir.toAbsolutePath().normalize();
+        if (!Files.isDirectory(absRoot)) {
+            throw new IOException("Not a directory: " + absRoot);
+        }
+        Path indexDir = getIndexDir(projectId);
+        IndexFileStore store = new IndexFileStore(indexDir, objectMapper);
+        if (!Files.isRegularFile(indexDir.resolve("index.db")) || store.hasPendingUpdate()) {
+            return refreshRecordedScope(absRoot, projectId, out);
+        }
+
+        boolean needsFullRefresh = false;
+        try (IndexLockManager.LockToken ignored = IndexLockManager.acquireWriteLock(projectId, indexDir)) {
+            if (isRemoved(projectId)) {
+                throw new IOException("Code index was removed for '" + projectId
+                        + "'. Use local_code_index action=index explicitly to restore it.");
+            }
+            if (store.hasLegacyIndex() || store.hasPendingUpdate()
+                    || !Files.isRegularFile(indexDir.resolve("index.db"))) {
+                needsFullRefresh = true;
+            } else {
+                Map<String, Object> priorMetadata;
+                try {
+                    priorMetadata = store.loadMetadata();
+                } catch (IndexFileStore.UnreadableIndexStateException torn) {
+                    priorMetadata = Map.of();
+                }
+                if (priorMetadata.isEmpty()
+                        || !Integer.valueOf(RELATION_EXTRACTION_VERSION)
+                                .equals(priorMetadata.get("relationExtractionVersion"))) {
+                    needsFullRefresh = true;
+                } else {
+                    String scopeIncludes = stringMetadata(priorMetadata.get("includePatterns"));
+                    String scopeExcludes = stringMetadata(priorMetadata.get("excludePatterns"));
+                    PathPatterns includeScope = PathPatterns.parse(scopeIncludes);
+                    PathPatterns excludeScope = PathPatterns.parse(scopeExcludes);
+                    SourceTreeFilter tree = new SourceTreeFilter(absRoot);
+
+                    Map<String, Path> candidates = new LinkedHashMap<>();
+                    for (Path raw : changedPaths) {
+                        if (raw == null) continue;
+                        Path abs = raw.isAbsolute()
+                                ? raw.toAbsolutePath().normalize()
+                                : absRoot.resolve(raw).toAbsolutePath().normalize();
+                        if (!abs.startsWith(absRoot) || abs.equals(absRoot)) continue;
+                        if (Files.isDirectory(abs)) {
+                            needsFullRefresh = true;
+                            break;
+                        }
+                        if (isUnderSkippedDirectory(absRoot, abs, tree, excludeScope)) continue;
+                        Path rel = absRoot.relativize(abs);
+                        String relStr = rel.toString();
+                        String normalized = normalizeRelativePath(rel);
+                        if (!Files.exists(abs)) {
+                            Path fileName = abs.getFileName();
+                            if (fileName != null && fileName.toString().indexOf('.') < 0) {
+                                needsFullRefresh = true;
+                                break;
+                            }
+                            if (detectLanguage(abs) == null) continue;
+                            candidates.put(relStr, abs);
+                            continue;
+                        }
+                        if (!Files.isRegularFile(abs)) continue;
+                        if (detectLanguage(abs) == null) continue;
+                        if ("kompile.project.json".equals(abs.getFileName().toString())) continue;
+                        if (!includeScope.isEmpty() && !includeScope.matchesFile(normalized)) continue;
+                        if (excludeScope.matchesFile(normalized)) continue;
+                        candidates.put(relStr, abs);
+                    }
+
+                    if (!needsFullRefresh) {
+                        if (candidates.isEmpty()) {
+                            return noChangeResult(projectId, absRoot, priorMetadata);
+                        }
+                        return applyTargetedChangesLocked(
+                                absRoot, projectId, indexDir, store, priorMetadata,
+                                scopeIncludes, scopeExcludes, candidates, out);
+                    }
+                }
+            }
+        }
+        return refreshRecordedScope(absRoot, projectId, out);
+    }
+
+    private boolean isUnderSkippedDirectory(Path root, Path file, SourceTreeFilter tree,
+                                            PathPatterns excludeScope) {
+        for (Path dir = file.getParent(); dir != null && !dir.equals(root) && dir.startsWith(root);
+             dir = dir.getParent()) {
+            if (tree.skipsDirectory(dir)) return true;
+            String relative = normalizeRelativePath(root.relativize(dir));
+            if (excludeScope.matchesDirectory(relative)) return true;
+        }
+        return false;
+    }
+
+    private IndexResult noChangeResult(String projectId, Path absRoot, Map<String, Object> priorMeta) {
+        Map<String, Integer> storedLangCounts = new TreeMap<>();
+        if (priorMeta.get("languageCounts") instanceof Map<?, ?> lc) {
+            for (Map.Entry<?, ?> e : lc.entrySet()) {
+                if (e.getValue() instanceof Number n) {
+                    storedLangCounts.put(String.valueOf(e.getKey()), n.intValue());
+                }
+            }
+        }
+        int knownFiles = priorMeta.get("filesProcessed") instanceof Number n ? n.intValue() : 0;
+        int knownEntities = priorMeta.get("entitiesFound") instanceof Number n ? n.intValue() : 0;
+        return new IndexResult(projectId, absRoot.toString(), knownFiles, knownEntities,
+                0, storedLangCounts, knownFiles, 0);
+    }
+
+    private IndexResult applyTargetedChangesLocked(Path absRoot, String projectId, Path indexDir,
+                                                   IndexFileStore store, Map<String, Object> priorMetadata,
+                                                   String scopeIncludes, String scopeExcludes,
+                                                   Map<String, Path> candidates,
+                                                   PrintStream out) throws IOException {
+        boolean writeShards = writeShardsEnabled();
+        String indexTimestamp = Instant.now().toString();
+        List<SourceFile> toReparse = new ArrayList<>();
+        Map<String, String> precomputedSha = new HashMap<>();
+        Map<String, IndexFileStore.FileFingerprint> driftOnly = new LinkedHashMap<>();
+        List<String> deleted = new ArrayList<>();
+        int skipped = 0;
+
+        try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+            Map<String, IndexFileStore.FileFingerprint> existing =
+                    db.getFileFingerprints(candidates.keySet());
+            for (Map.Entry<String, Path> entry : candidates.entrySet()) {
+                String relPath = entry.getKey();
+                Path file = entry.getValue();
+                IndexFileStore.FileFingerprint old = existing.get(relPath);
+                if (!Files.exists(file)) {
+                    if (old != null) deleted.add(relPath);
+                    continue;
+                }
+                BasicFileAttributes attrs;
+                try {
+                    attrs = Files.readAttributes(file, BasicFileAttributes.class);
+                } catch (IOException e) {
+                    if (old != null) deleted.add(relPath);
+                    continue;
+                }
+                if (attrs.size() > 1_000_000) {
+                    if (old != null) deleted.add(relPath);
+                    continue;
+                }
+                long mtime = attrs.lastModifiedTime().toMillis();
+                long size = attrs.size();
+                if (old != null && old.lastModified() == mtime && old.size() == size) {
+                    skipped++;
+                    continue;
+                }
+                if (old != null) {
+                    String sha = IndexFileStore.sha256File(file);
+                    if (sha.equals(old.sha256())) {
+                        driftOnly.put(relPath, new IndexFileStore.FileFingerprint(mtime, size, sha));
+                        skipped++;
+                        continue;
+                    }
+                    precomputedSha.put(relPath, sha);
+                }
+                toReparse.add(new SourceFile(file, relPath, mtime, size));
+            }
+
+            if (toReparse.isEmpty() && deleted.isEmpty()) {
+                if (!driftOnly.isEmpty()) {
+                    db.beginTransaction();
+                    try {
+                        for (Map.Entry<String, IndexFileStore.FileFingerprint> e : driftOnly.entrySet()) {
+                            db.upsertFile(e.getKey(), IndexFileStore.shardName(e.getKey()), e.getValue());
+                        }
+                        db.commit();
+                    } catch (Exception e) {
+                        db.rollback();
+                    }
+                }
+                return noChangeResult(projectId, absRoot, priorMetadata);
+            }
+
+            if (writeShards) store.ensureFilesDir();
+            AtomicInteger errorCount = new AtomicInteger(0);
+            List<String> writtenPaths = new ArrayList<>(toReparse.size());
+            store.markUpdatePending(indexTimestamp);
+            db.beginTransaction();
+            try {
+                if (!deleted.isEmpty()) {
+                    db.deleteFiles(deleted);
+                    if (writeShards) {
+                        for (String delPath : deleted) store.deleteFileShard(delPath);
+                    }
+                }
+                for (Map.Entry<String, IndexFileStore.FileFingerprint> e : driftOnly.entrySet()) {
+                    db.upsertFile(e.getKey(), IndexFileStore.shardName(e.getKey()), e.getValue());
+                }
+                for (SourceFile file : toReparse) {
+                    try {
+                        String lang = detectLanguage(file.path());
+                        if (lang == null) continue;
+                        String content = Files.readString(file.path());
+                        String[] lines = content.split("\n", -1);
+                        List<Map<String, Object>> fileEntities = new ArrayList<>();
+                        Map<String, Object> fileEntity = new LinkedHashMap<>();
+                        fileEntity.put("projectId", projectId);
+                        fileEntity.put("entityType", "FILE");
+                        fileEntity.put("name", file.path().getFileName().toString());
+                        fileEntity.put("fullyQualifiedName", file.relPath());
+                        fileEntity.put("filePath", file.relPath());
+                        fileEntity.put("language", lang);
+                        fileEntity.put("startLine", 1);
+                        fileEntity.put("endLine", lines.length);
+                        fileEntity.put("indexedAt", indexTimestamp);
+                        fileEntities.add(fileEntity);
+                        fileEntities.addAll(parseEntities(lines, file.relPath(), projectId, lang));
+                        List<Map<String, Object>> relations = LocalRelationExtractor.extract(
+                                file.relPath(), projectId, fileEntities, lines, lang);
+                        String sha = precomputedSha.get(file.relPath());
+                        if (sha == null) sha = IndexFileStore.sha256File(file.path());
+                        IndexFileStore.FileFingerprint fp = new IndexFileStore.FileFingerprint(
+                                file.mtime(), file.size(), sha);
+
+                        db.deleteFile(file.relPath());
+                        db.insertEntities(file.relPath(), fileEntities);
+                        db.insertRelations(file.relPath(), relations);
+                        db.upsertFile(file.relPath(), IndexFileStore.shardName(file.relPath()), fp);
+                        if (writeShards) store.writeFileShard(file.relPath(), fp, fileEntities);
+                        writtenPaths.add(file.relPath());
+                    } catch (Exception e) {
+                        int n = errorCount.incrementAndGet();
+                        if (n <= 5) out.println(formatIndexingError(file, e));
+                    }
+                }
+                if (!writtenPaths.isEmpty() || !deleted.isEmpty()) {
+                    db.ensureConnectivity(writtenPaths);
+                    db.setIndexGeneration(indexTimestamp);
+                }
+                db.commit();
+                int totalFiles = db.getFileCount();
+                int totalEntities = db.getEntityCount();
+                Map<String, Integer> langCounts = db.getLanguageCounts();
+
+                Map<String, Object> metadata = new LinkedHashMap<>();
+                metadata.put("projectId", projectId);
+                metadata.put("rootPath", absRoot.toString());
+                Object priorGen = priorMetadata.get("indexedAt");
+                String committedGeneration = !writtenPaths.isEmpty() || !deleted.isEmpty()
+                        ? indexTimestamp : (priorGen == null ? null : priorGen.toString());
+                if (committedGeneration != null) metadata.put("indexedAt", committedGeneration);
+                metadata.put("filesProcessed", totalFiles);
+                metadata.put("entitiesFound", totalEntities);
+                metadata.put("errors", errorCount.get());
+                metadata.put("languageCounts", langCounts);
+                metadata.put("filesSkipped", Math.max(0, totalFiles - writtenPaths.size()));
+                metadata.put("filesDeleted", deleted.size());
+                metadata.put("filesReindexed", writtenPaths.size());
+                metadata.put("relationExtractionVersion", RELATION_EXTRACTION_VERSION);
+                if (scopeIncludes != null && !scopeIncludes.isBlank()) metadata.put("includePatterns", scopeIncludes);
+                if (scopeExcludes != null && !scopeExcludes.isBlank()) metadata.put("excludePatterns", scopeExcludes);
+                store.saveMetadata(metadata);
+                store.clearUpdatePending();
+                return new IndexResult(projectId, absRoot.toString(), totalFiles, totalEntities,
+                        errorCount.get(), langCounts, Math.max(0, totalFiles - writtenPaths.size()), deleted.size());
+            } catch (Exception e) {
+                db.rollback();
+                IndexMaintenance.invalidate(indexDir);
+                throw new IOException("Targeted index update failed: " + e.getMessage(), e);
+            }
+        } catch (java.sql.SQLException e) {
+            IndexMaintenance.invalidate(indexDir);
+            throw new IOException("Database error: " + e.getMessage(), e);
+        }
     }
 
     private IndexResult index(Path rootDir, String projectId, String includes,
                               String excludes, boolean forceReindex, boolean recordedScope,
-                              PrintStream out) throws IOException {
+                              PrintStream out, ProgressListener progress) throws IOException {
         Path absRoot = rootDir.toAbsolutePath().normalize();
         if (!Files.isDirectory(absRoot)) {
             throw new IOException("Not a directory: " + absRoot);
@@ -275,6 +586,18 @@ public class LocalCodeIndexer {
             // Unchanged file fingerprints cannot validate relationships produced by an older parser.
             forceReindex |= !Integer.valueOf(RELATION_EXTRACTION_VERSION)
                     .equals(priorMetadata.get("relationExtractionVersion"));
+            // Targeted incremental updates write directly to SQLite file_status without rewriting
+            // fingerprints.json; read authoritative fingerprints from SQLite when healthy.
+            if (!forceReindex && unreadableState.isEmpty() && Files.isRegularFile(indexDir.resolve("index.db"))) {
+                try (IndexDatabase ro = IndexDatabase.openReadOnly(indexDir)) {
+                    Map<String, IndexFileStore.FileFingerprint> dbFingerprints = ro.getAllFileFingerprints();
+                    if (!dbFingerprints.isEmpty()) {
+                        oldFingerprints = dbFingerprints;
+                    }
+                } catch (java.sql.SQLException ignoredDb) {
+                    // Fall back to fingerprints.json if read-only open fails.
+                }
+            }
 
             out.println("Indexing: " + absRoot + (forceReindex ? " (full re-index)" : " (incremental)"));
             out.println("Project: " + projectId);
@@ -393,7 +716,8 @@ public class LocalCodeIndexer {
 
             // Parse workers only read and extract entities/relations. The writer publishes
             // shards under the project lock, so cancelled workers cannot overwrite a newer run.
-            store.ensureFilesDir();
+            boolean writeShards = writeShardsEnabled();
+            if (writeShards) store.ensureFilesDir();
             java.util.function.Function<SourceFile, ParsedFile> parseOne = file -> {
                 try {
                     String lang = detectLanguage(file.path());
@@ -461,19 +785,25 @@ public class LocalCodeIndexer {
                     if (forceReindex) db.clearIndex();
                     else db.deleteFiles(deleted);
                     for (String delPath : deleted) {
-                        store.deleteFileShard(delPath);
+                        if (writeShards) store.deleteFileShard(delPath);
                         newFingerprints.remove(delPath);
                     }
+
+                    if (progress != null) progress.onProgress(0, toReparse.size());
 
                     Iterator<ParsedFile> results;
                     if (parallel) {
                         CompletionService<ParsedFile> completion =
                                 new ExecutorCompletionService<>(parsePool);
-                        for (SourceFile file : toReparse) {
+                        int total = toReparse.size();
+                        int maxInFlight = maxInFlightParseFiles(parallelism);
+                        int initialSubmit = Math.min(total, maxInFlight);
+                        for (int i = 0; i < initialSubmit; i++) {
+                            SourceFile file = toReparse.get(i);
                             completion.submit(() -> parseOne.apply(file));
                         }
-                        int total = toReparse.size();
                         results = new Iterator<>() {
+                            private int submitted = initialSubmit;
                             private int received = 0;
 
                             @Override
@@ -485,13 +815,22 @@ public class LocalCodeIndexer {
                             public ParsedFile next() {
                                 received++;
                                 try {
-                                    return completion.take().get();
+                                    ParsedFile pf = completion.take().get();
+                                    if (submitted < total) {
+                                        SourceFile nextFile = toReparse.get(submitted++);
+                                        completion.submit(() -> parseOne.apply(nextFile));
+                                    }
+                                    return pf;
                                 } catch (InterruptedException e) {
                                     Thread.currentThread().interrupt();
                                     throw new RuntimeException(e);
                                 } catch (ExecutionException e) {
                                     // parseOne handles its own errors; belt and braces
                                     errorCount.incrementAndGet();
+                                    if (submitted < total) {
+                                        SourceFile nextFile = toReparse.get(submitted++);
+                                        completion.submit(() -> parseOne.apply(nextFile));
+                                    }
                                     return null;
                                 }
                             }
@@ -513,11 +852,16 @@ public class LocalCodeIndexer {
                             db.upsertFile(pf.relPath(), IndexFileStore.shardName(pf.relPath()),
                                     pf.fingerprint());
 
-                            store.writeFileShard(pf.relPath(), pf.fingerprint(), pf.entities());
+                            if (writeShards) {
+                                store.writeFileShard(pf.relPath(), pf.fingerprint(), pf.entities());
+                            }
                             newFingerprints.put(pf.relPath(), pf.fingerprint());
                             writtenPaths.add(pf.relPath());
 
                             processed++;
+                            if (progress != null && (processed % 25 == 0 || processed == toReparse.size())) {
+                                progress.onProgress(processed, toReparse.size());
+                            }
                             if (processed % 200 == 0) {
                                 out.print("  Indexed " + processed + "/" + toReparse.size() + " files\r");
                                 out.flush();

@@ -47,9 +47,7 @@ public class GraphSimulateTool implements CliTool {
     public GraphSimulateTool(String baseUrl, ObjectMapper objectMapper) {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
     }
 
     @Override
@@ -57,9 +55,9 @@ public class GraphSimulateTool implements CliTool {
 
     @Override
     public String description() {
-        return "Local simulation is not supported and returns an error without changing graph state. " +
-                "Managed backends sandbox graph scenarios: create isolated simulation runs, reason over them, " +
-                "compare against ground truth, and promote the best results into the current folder's graph. " +
+        return "Sandbox graph scenarios locally in-process or on a managed backend: create isolated simulation runs, " +
+                "step through them, run reasoning over them, compare against planted ground truth, and promote " +
+                "the best results into the current folder's graph. " +
                 "Actions: " +
                 "'scenarios' (list available simulation scenarios with IDs and descriptions), " +
                 "'create_run' (start a new isolated simulation from a scenario), " +
@@ -77,8 +75,8 @@ public class GraphSimulateTool implements CliTool {
 
     @Override
     public String compactHint() {
-        return "Local simulation is not supported. Managed backends sandbox graph scenarios: list scenarios, then create_run {scenario_id}; " +
-                "step/play/reason; compare ground_truth; promote to make it real or delete to discard. " +
+        return "Sandbox graph scenarios (local or managed): list scenarios, create_run {scenario_id}; " +
+                "step/play/reason; compare ground_truth; promote to merge into graph or delete to discard. " +
                 "run_id comes from create_run or runs.";
     }
 

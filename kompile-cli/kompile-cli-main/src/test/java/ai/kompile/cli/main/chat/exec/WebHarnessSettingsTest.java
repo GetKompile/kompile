@@ -3,6 +3,8 @@ package ai.kompile.cli.main.chat.exec;
 import ai.kompile.cli.main.chat.ChatCommandCatalog;
 import ai.kompile.cli.main.chat.SessionModelLadder;
 import ai.kompile.cli.main.chat.config.SubagentConfig;
+import ai.kompile.cli.main.chat.config.SubagentHarnessConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -118,6 +120,66 @@ class WebHarnessSettingsTest {
             assertFalse(snapshot.data().toString().contains("not-for-the-browser"));
         } finally {
             WebModelCatalog.useDiscovery(null);
+        }
+    }
+
+    private static final String POLICY = "\"maxConcurrent\":2,\"bannedModels\":[],\"failoverEnabled\":false,\"failoverRungs\":[]";
+    private static final String HARNESS = "{\"defaultTokenBudget\":5000000,\"defaultContextCeilingTok\":120000,"
+            + "\"defaultWallClockMinutes\":0,\"workerAutoResume\":false,\"workerResumeGraceSeconds\":45}";
+
+    @Test void menuShowsTheHarnessLimitsAndRoutesDispatchApplies() throws Exception {
+        var menu = resolve("/subagent-config").data();
+        assertEquals(SubagentHarnessConfig.DEFAULT_TOKEN_BUDGET, menu.path("harness").path("defaultTokenBudget").asLong());
+        assertEquals(SubagentHarnessConfig.DEFAULT_WALL_CLOCK_MINUTES, menu.path("harness").path("defaultWallClockMinutes").asLong());
+        assertTrue(menu.path("harness").path("workerAutoResume").asBoolean());
+        assertTrue(menu.path("routes").path("default").isNull());
+        assertTrue(menu.path("routes").path("roles").isEmpty());
+
+        var saved = resolve("/subagent-config save {" + POLICY + ",\"harness\":" + HARNESS + ",\"routes\":{"
+                + "\"default\":{\"provider\":\"openai\",\"authenticationMethod\":\"oauth\",\"credentialName\":\"team-login\"},"
+                + "\"roles\":{\"Reviewer\":{\"provider\":\"anthropic\",\"model\":\"claude-review\",\"authenticationMethod\":\"api-key\","
+                + "\"credentialName\":\"review-key\"}}}}");
+        assertEquals(COMPLETED, saved.status(), saved.text());
+        SubagentHarnessConfig harness = SubagentHarnessConfig.load();
+        assertEquals(5_000_000L, harness.defaultTokenBudget());
+        assertEquals(120_000L, harness.defaultContextCeilingTok());
+        assertEquals(0L, harness.defaultWallClockMinutes());
+        assertFalse(harness.workerAutoResume());
+        assertEquals(45, harness.workerResumeGraceSeconds());
+        SubagentRoutes routes = SubagentRoutes.load();
+        assertEquals("team-login", routes.routeFor("anything").credentialName());
+        assertEquals("review-key", routes.routeFor("reviewer").credentialName());
+        assertEquals(2, SubagentConfig.load().maxConcurrent(), "one save keeps every part of the shared file");
+        // The menu reads back what dispatch now applies.
+        var reread = resolve("/subagent-config").data();
+        assertEquals(45, reread.path("harness").path("workerResumeGraceSeconds").asInt());
+        assertEquals("team-login", reread.path("routes").path("default").path("credentialName").asText());
+        assertEquals("claude-review", reread.path("routes").path("roles").path("reviewer").path("model").asText());
+
+        // A save without harness/routes leaves them alone.
+        assertEquals(COMPLETED, resolve("/subagent-config save {" + POLICY + "}").status());
+        assertEquals(45, SubagentHarnessConfig.load().workerResumeGraceSeconds());
+        assertEquals("review-key", SubagentRoutes.load().routeFor("reviewer").credentialName());
+    }
+
+    @Test void invalidHarnessOrRouteChangesNothing() throws Exception {
+        assertEquals(COMPLETED, resolve("/subagent-config save {" + POLICY + ",\"harness\":" + HARNESS + "}").status());
+        String original = Files.readString(SubagentConfig.path());
+        for (String part : List.of(
+                ",\"harness\":{\"defaultTokenBudget\":-1,\"defaultContextCeilingTok\":1,\"defaultWallClockMinutes\":1,\"workerAutoResume\":true,\"workerResumeGraceSeconds\":1}",
+                ",\"harness\":{\"defaultTokenBudget\":1}",
+                ",\"harness\":{\"defaultTokenBudget\":1.5,\"defaultContextCeilingTok\":1,\"defaultWallClockMinutes\":1,\"workerAutoResume\":true,\"workerResumeGraceSeconds\":1}",
+                ",\"routes\":{\"default\":{\"provider\":\"no-such-vendor\"}}",
+                ",\"routes\":{\"default\":{\"provider\":\"openai\",\"apiKey\":\"secret-test-key\"}}",
+                ",\"routes\":{\"default\":{\"provider\":\"openai\",\"authenticationMethod\":\"password\"}}",
+                ",\"routes\":{\"default\":{}}",
+                ",\"routes\":{\"roles\":{\"bad role!\":{\"provider\":\"openai\"}}}",
+                ",\"routes\":{\"roles\":{\"coder\":null}}")) {
+            var result = resolve("/subagent-config save {\"maxConcurrent\":7,\"bannedModels\":[],\"failoverEnabled\":false,\"failoverRungs\":[]"
+                    + part + "}");
+            assertEquals(INVALID, result.status(), part);
+            assertFalse(result.text().contains("secret-test-key"));
+            assertEquals(original, Files.readString(SubagentConfig.path()), part);
         }
     }
 

@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.project;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.core.loaders.DocumentLoader;
 import ai.kompile.core.loaders.DocumentSourceDescriptor;
@@ -231,8 +232,8 @@ public final class LocalDocumentLoaderRegistry {
      */
     static byte[] runPoppler(Path file, long timeout, TimeUnit unit, String... command) throws IOException {
         String tool = command[0];
-        Path stdoutFile = Files.createTempFile("kompile-" + tool + "-out-", ".bin");
-        Path stderrFile = Files.createTempFile("kompile-" + tool + "-err-", ".txt");
+        Path stdoutFile = SessionTmpPaths.createTempFile("kompile-" + tool + "-out-", ".bin");
+        Path stderrFile = SessionTmpPaths.createTempFile("kompile-" + tool + "-err-", ".txt");
         try {
             Process process;
             try {

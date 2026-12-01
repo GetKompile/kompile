@@ -1,5 +1,7 @@
 package ai.kompile.cli.main.codeindex;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -13,7 +15,7 @@ public final class GitCommandOutput {
 
     public static List<String> readLines(ProcessBuilder builder, long lifetimeMs)
             throws IOException, InterruptedException {
-        Path output = Files.createTempFile("kompile-index-git-", ".log");
+        Path output = SessionTmpPaths.createTempFile("kompile-index-git-", ".log");
         try {
             builder.redirectOutput(output.toFile());
             builder.redirectError(ProcessBuilder.Redirect.DISCARD);

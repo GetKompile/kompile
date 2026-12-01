@@ -5,6 +5,13 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.sync.PeerModelClient;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -28,6 +35,14 @@ final class ProviderModelDiscoveryStrategies {
 
     static ModelDiscovery.Strategy kompileLocal() {
         return context -> {
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.UNAVAILABLE,
+                        "Local model serving is unavailable (local runtime not installed). "
+                                + "Run `kompile install local-runtime` (or pull `runtime` from a peer) "
+                                + "to enable local models, or use `kompile-peer` / a remote provider.",
+                        List.of("local:kompile-local"));
+            }
             List<LiveModelDiscovery.Model> models = KompileLocalModels.discover();
             if (models.isEmpty()) {
                 return ModelDiscovery.Result.failure(
@@ -37,6 +52,28 @@ final class ProviderModelDiscoveryStrategies {
                         List.of("local:kompile-local"));
             }
             return ModelDiscovery.Result.success(models, List.of("local:kompile-local"));
+        };
+    }
+
+    static ModelDiscovery.Strategy kompilePeer() {
+        return context -> {
+            ObjectNode discovered = PeerModelClient.discoverAllPeerModels(
+                    KompileHome.homeDirectory().toPath().toAbsolutePath().normalize());
+            List<LiveModelDiscovery.Model> models = new ArrayList<>();
+            for (JsonNode m : discovered.path("models")) {
+                String qid = m.path("qualifiedId").asText("").trim();
+                if (!qid.isEmpty()) {
+                    models.add(new LiveModelDiscovery.Model(qid, List.of()));
+                }
+            }
+            if (models.isEmpty()) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.SUCCESS_EMPTY,
+                        "No paired peers are currently exposing local models. "
+                                + "Start a peer listener with `kompile peer listen --allow-models --yes` on a host with local-runtime.",
+                        List.of("peer:kompile-peer"));
+            }
+            return ModelDiscovery.Result.success(models, List.of("peer:kompile-peer"));
         };
     }
 

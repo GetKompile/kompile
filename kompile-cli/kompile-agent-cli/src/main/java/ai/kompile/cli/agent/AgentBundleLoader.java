@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.agent;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -194,7 +195,7 @@ public final class AgentBundleLoader {
         /** Copy the bundle into an isolated workspace and materialize context and MCP config. */
         public Path materialize() throws IOException {
             if (temporary && root != null) return root;
-            Path workspace = Files.createTempDirectory("kompile-agent-");
+            Path workspace = SessionTmpPaths.createTempDirectory("kompile-agent-");
             try {
                 if (archive) {
                     try (ZipFile zip = new ZipFile(source.toFile())) {

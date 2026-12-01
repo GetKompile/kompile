@@ -104,7 +104,15 @@ final class ClaudeTaskBridge {
      * it is found through the session id rather than derived again here.
      */
     static Function<String, Path> claudeTaskOutputs(Supplier<String> sessionId) {
-        return taskId -> findTaskOutput(claudeTempFolders(), sessionId.get(), taskId);
+        return claudeTaskOutputs(sessionId, null);
+    }
+
+    /**
+     * As above, searching {@code agentTmp} first: the {@code TMPDIR} Kompile launched Claude
+     * Code with ({@link ClaudeCliClient#withKompileTmp}), which differs from this process's own.
+     */
+    static Function<String, Path> claudeTaskOutputs(Supplier<String> sessionId, Path agentTmp) {
+        return taskId -> findTaskOutput(claudeTempFolders(agentTmp), sessionId.get(), taskId);
     }
 
     /** The task's log under one of Claude Code's temp folders, or null. */
@@ -126,11 +134,12 @@ final class ClaudeTaskBridge {
         return null;
     }
 
-    private static List<Path> claudeTempFolders() {
+    private static List<Path> claudeTempFolders(Path agentTmp) {
         Set<Path> bases = new LinkedHashSet<>();
         List<Path> folders = new ArrayList<>();
         String claudeTmp = System.getenv("CLAUDE_CODE_TMPDIR");
-        for (String base : new String[] {claudeTmp, System.getenv("TMPDIR"),
+        for (String base : new String[] {claudeTmp, agentTmp == null ? null : agentTmp.toString(),
+                System.getenv("TMPDIR"),
                 System.getProperty("java.io.tmpdir"), "/tmp"}) {
             if (base == null || base.isBlank()) continue;
             Path path = Path.of(base).toAbsolutePath().normalize();

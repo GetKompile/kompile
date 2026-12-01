@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * LLM client that delegates to an external CLI agent (claude, codex, gemini, etc.)
@@ -53,6 +54,9 @@ import java.util.concurrent.TimeUnit;
  * after the first message. This avoids the need for a persistent PTY-wrapped
  * subprocess (which produces TUI noise) while keeping the conversation state
  * across turns.
+ * <p>
+ * agy (Antigravity) is the exception: its turns ride the chat's agy transport,
+ * {@link AgyCliClient} on agy's ACP server, which yields the same events.
  * <p>
  * Extends {@link DirectLlmClient} so it plugs directly into {@code AgenticChatLoop}.
  */
@@ -69,6 +73,9 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
 
     // Active subprocess for cancellation
     private volatile Process activeProcess;
+
+    /** agy's ACP transport; created on the first agy turn. */
+    private volatile AgyCliClient agyClient;
 
     // Real-time monitor for enforcement, scoring, and auto-reprompt
     private volatile ScoringRealtimeMonitor realtimeMonitor;
@@ -248,6 +255,9 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
             result.text = "Agent '" + agentName + "' not found on PATH";
             return result;
         }
+        if (SubprocessAgentRunner.runsOnAcp(agentName)) {
+            return runAgyAttempt(message, monitor);
+        }
 
         List<String> cmd = buildCommand(message);
 
@@ -273,9 +283,9 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
 
             // Read and parse stdout, streaming text to terminal
             StringBuilder fullText = new StringBuilder();
-            // Accumulate token usage across assistant messages in this turn
-            long turnInputTokens = 0, turnOutputTokens = 0;
-            long turnCacheRead = 0, turnCacheCreate = 0;
+            // Accumulate token usage across assistant messages in this turn:
+            // input, output, cache read, cache creation.
+            long[] tokens = new long[4];
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -286,128 +296,12 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
                         break;
                     }
 
-                    List<PassthroughEvent> events = parseAgentLineMulti(line);
-
-                    for (PassthroughEvent event : events) {
-                        if (event instanceof PassthroughStreamParser.ThinkingChunk tc) {
-                            // Stream model reasoning into the transcript, dimmed —
-                            // never into the captured response text.
-                            if (!quiet && tc.text() != null && !tc.text().isEmpty()) {
-                                printThinkingChunk(tc.text());
-                            }
-                            continue;
-                        }
-                        if (event instanceof TextChunk tc) {
-                            // Check monitor before rendering
-                            if (monitor != null) {
-                                fullText.append(tc.text());
-                                SubprocessAgentRunner.MonitorDecision decision =
-                                        monitor.onTextChunk(tc.text(), fullText.toString());
-                                if (decision.interrupt()) {
-                                    result.monitorInterrupted = true;
-                                    result.correctionPrompt = decision.correctionPrompt();
-                                    result.text = fullText.toString();
-                                    process.destroyForcibly();
-                                    activeProcess = null;
-                                    firstMessageSent = true;
-                                    return result;
-                                }
-                                printStreamingChunk(tc.text());
-                            } else {
-                                printStreamingChunk(tc.text());
-                                fullText.append(tc.text());
-                            }
-                        } else if (event instanceof TokenUsage tu) {
-                            // Accumulate per-message token usage
-                            turnInputTokens += tu.inputTokens();
-                            turnOutputTokens += tu.outputTokens();
-                            turnCacheRead += tu.cacheReadTokens();
-                            turnCacheCreate += tu.cacheCreationTokens();
-                            // Display inline token stats
-                            if (!quiet) {
-                                System.out.println("\n" + formatTokenStats(
-                                        tu.inputTokens(), tu.outputTokens(),
-                                        tu.cacheReadTokens(), tu.cacheCreationTokens()));
-                                System.out.flush();
-                            }
-                        } else if (event instanceof ToolUse toolUse) {
-                            // Check monitor for tool calls
-                            if (monitor != null) {
-                                SubprocessAgentRunner.MonitorDecision decision =
-                                        monitor.onToolUse(toolUse.name(), toolUse.input());
-                                if (decision.interrupt()) {
-                                    result.monitorInterrupted = true;
-                                    result.correctionPrompt = decision.correctionPrompt();
-                                    result.text = fullText.toString();
-                                    process.destroyForcibly();
-                                    activeProcess = null;
-                                    firstMessageSent = true;
-                                    return result;
-                                }
-                            }
-                            if (!quiet) {
-                                // Same start row the interactive runner prints
-                                // (SubprocessAgentRunner.renderToolCallStart): prettified
-                                // name + action summary, never the raw wire name.
-                                System.out.println();
-                                System.out.println(renderer.renderToolCallStart(toolUse.name(), toolUse.input()));
-                                System.out.flush();
-                            }
-                        } else if (event instanceof ToolOutput toolOutput) {
-                            if (!quiet) printToolOutput(toolOutput.output());
-                        } else if (event instanceof ToolComplete toolComplete) {
-                            if (!quiet) printToolOutput(toolComplete.output());
-                            if (!quiet) {
-                                // Same completion row the interactive runner prints
-                                // (renderToolCallSummary). The body above was streamed
-                                // live, so mark it streamed to suppress a repeated preview.
-                                Map<String, Object> streamed = Map.of(
-                                        ToolResult.OUTPUT_STREAMED_METADATA, true);
-                                ToolResult rowResult = toolComplete.error()
-                                        ? new ToolResult("error", toolComplete.output(), streamed, true)
-                                        : new ToolResult("", toolComplete.output(), streamed);
-                                System.out.println(renderer.renderToolCallSummary(
-                                        toolComplete.name(), "", rowResult));
-                                System.out.flush();
-                            }
-                        } else if (event instanceof TurnComplete tc) {
-                            // Use result-level tokens if available, otherwise use accumulated
-                            if (tc.inputTokens() > 0 || tc.outputTokens() > 0
-                                    || tc.cacheReadTokens() > 0 || tc.cacheCreationTokens() > 0) {
-                                turnInputTokens = tc.inputTokens();
-                                turnOutputTokens = tc.outputTokens();
-                                turnCacheRead = tc.cacheReadTokens();
-                                turnCacheCreate = tc.cacheCreationTokens();
-                            }
-                            // Stats line with tokens
-                            StringBuilder stats = new StringBuilder();
-                            if (tc.durationMs() > 0) {
-                                stats.append(String.format("%.1fs", tc.durationMs() / 1000.0));
-                            }
-                            if (tc.costUsd() > 0) {
-                                if (stats.length() > 0) stats.append(" · ");
-                                stats.append(String.format("$%.4f", tc.costUsd()));
-                            }
-                            if (turnInputTokens > 0 || turnOutputTokens > 0
-                                    || turnCacheRead > 0 || turnCacheCreate > 0) {
-                                if (stats.length() > 0) stats.append(" · ");
-                                stats.append(FormatUtils.formatNumber(turnInputTokens)).append(" in / ")
-                                     .append(FormatUtils.formatNumber(turnOutputTokens)).append(" out");
-                                if (turnCacheRead > 0) {
-                                    stats.append(" · ").append(FormatUtils.formatNumber(turnCacheRead)).append(" cached");
-                                }
-                                if (turnCacheCreate > 0) {
-                                    stats.append(" · ").append(FormatUtils.formatNumber(turnCacheCreate)).append(" cache new");
-                                }
-                            }
-                            if (!quiet && stats.length() > 0) {
-                                System.out.println("\n  \033[2m[" + stats + "]\033[0m");
-                                System.out.flush();
-                            }
-                        } else if (event instanceof PassthroughStreamParser.SessionInit si) {
-                            if (si.sessionId() != null) {
-                                sessionId = si.sessionId();
-                            }
+                    for (PassthroughEvent event : parseAgentLineMulti(line)) {
+                        if (handleEvent(event, fullText, tokens, result, monitor)) {
+                            process.destroyForcibly();
+                            activeProcess = null;
+                            firstMessageSent = true;
+                            return result;
                         }
                     }
                 }
@@ -424,18 +318,187 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
             activeProcess = null;
             firstMessageSent = true;
             result.text = fullText.toString();
-
-            // Populate token fields so AgenticChatLoop records them to sessionMetrics
-            result.inputTokens = turnInputTokens;
-            result.outputTokens = turnOutputTokens;
-            result.cacheReadTokens = turnCacheRead;
-            result.cacheCreationTokens = turnCacheCreate;
+            settleTokens(result, tokens);
 
         } catch (IOException e) {
             result.text = "Error running agent: " + e.getMessage();
         }
 
         return result;
+    }
+
+    /**
+     * One agy attempt on {@link AgyCliClient}: the same event handling, the same monitor
+     * interrupt (a monitor stop cancels the ACP turn), the conversation kept across turns.
+     */
+    private StreamResult runAgyAttempt(String message, ScoringRealtimeMonitor monitor) {
+        StreamResult result = new StreamResult();
+        AgyCliClient client = agyClient;
+        if (client == null) {
+            client = new AgyCliClient(workingDir.getPath());
+            client.setSkipPermissions(true);
+            agyClient = client;
+        }
+        AtomicBoolean interrupted = new AtomicBoolean();
+        client.setCancellationCheck(() -> isCancelled() || interrupted.get());
+        StringBuilder fullText = new StringBuilder();
+        long[] tokens = new long[4];
+        try {
+            client.send(null, message, event -> {
+                if (!interrupted.get() && handleEvent(event, fullText, tokens, result, monitor)) {
+                    interrupted.set(true);
+                }
+            });
+        } catch (AgyCliClient.TurnNotStartedException | AgyCliClient.TurnFailedException e) {
+            if (interrupted.get()) {
+                // The monitor stopped the turn; its correction becomes the next message.
+                firstMessageSent = true;
+                return result;
+            }
+            if (isCancelled()) {
+                result.cancelled = true;
+            } else {
+                result.text = "Error running agent: " + e.getMessage();
+                return result;
+            }
+        }
+        sessionId = client.nativeSessionId();
+        firstMessageSent = true;
+        result.text = fullText.toString();
+        settleTokens(result, tokens);
+        return result;
+    }
+
+    /** Populate token fields so AgenticChatLoop records them to sessionMetrics. */
+    private static void settleTokens(StreamResult result, long[] tokens) {
+        result.inputTokens = tokens[0];
+        result.outputTokens = tokens[1];
+        result.cacheReadTokens = tokens[2];
+        result.cacheCreationTokens = tokens[3];
+    }
+
+    /**
+     * Render one agent event and feed the monitor. True when the monitor interrupts the
+     * turn: {@code result} then carries the correction and the text so far.
+     *
+     * @param tokens this turn's input, output, cache-read and cache-creation tokens
+     */
+    private boolean handleEvent(PassthroughEvent event, StringBuilder fullText, long[] tokens,
+                                StreamResult result, ScoringRealtimeMonitor monitor) {
+        if (event instanceof PassthroughStreamParser.ThinkingChunk tc) {
+            // Stream model reasoning into the transcript, dimmed —
+            // never into the captured response text.
+            if (!quiet && tc.text() != null && !tc.text().isEmpty()) {
+                printThinkingChunk(tc.text());
+            }
+            return false;
+        }
+        if (event instanceof TextChunk tc) {
+            // Check monitor before rendering
+            if (monitor != null) {
+                fullText.append(tc.text());
+                SubprocessAgentRunner.MonitorDecision decision =
+                        monitor.onTextChunk(tc.text(), fullText.toString());
+                if (decision.interrupt()) {
+                    result.monitorInterrupted = true;
+                    result.correctionPrompt = decision.correctionPrompt();
+                    result.text = fullText.toString();
+                    return true;
+                }
+                printStreamingChunk(tc.text());
+            } else {
+                printStreamingChunk(tc.text());
+                fullText.append(tc.text());
+            }
+        } else if (event instanceof TokenUsage tu) {
+            // Accumulate per-message token usage
+            tokens[0] += tu.inputTokens();
+            tokens[1] += tu.outputTokens();
+            tokens[2] += tu.cacheReadTokens();
+            tokens[3] += tu.cacheCreationTokens();
+            // Display inline token stats
+            if (!quiet) {
+                System.out.println("\n" + formatTokenStats(
+                        tu.inputTokens(), tu.outputTokens(),
+                        tu.cacheReadTokens(), tu.cacheCreationTokens()));
+                System.out.flush();
+            }
+        } else if (event instanceof ToolUse toolUse) {
+            // Check monitor for tool calls
+            if (monitor != null) {
+                SubprocessAgentRunner.MonitorDecision decision =
+                        monitor.onToolUse(toolUse.name(), toolUse.input());
+                if (decision.interrupt()) {
+                    result.monitorInterrupted = true;
+                    result.correctionPrompt = decision.correctionPrompt();
+                    result.text = fullText.toString();
+                    return true;
+                }
+            }
+            if (!quiet) {
+                // Same start row the interactive runner prints
+                // (SubprocessAgentRunner.renderToolCallStart): prettified
+                // name + action summary, never the raw wire name.
+                System.out.println();
+                System.out.println(renderer.renderToolCallStart(toolUse.name(), toolUse.input()));
+                System.out.flush();
+            }
+        } else if (event instanceof ToolOutput toolOutput) {
+            if (!quiet) printToolOutput(toolOutput.output());
+        } else if (event instanceof ToolComplete toolComplete) {
+            if (!quiet) printToolOutput(toolComplete.output());
+            if (!quiet) {
+                // Same completion row the interactive runner prints
+                // (renderToolCallSummary). The body above was streamed
+                // live, so mark it streamed to suppress a repeated preview.
+                Map<String, Object> streamed = Map.of(
+                        ToolResult.OUTPUT_STREAMED_METADATA, true);
+                ToolResult rowResult = toolComplete.error()
+                        ? new ToolResult("error", toolComplete.output(), streamed, true)
+                        : new ToolResult("", toolComplete.output(), streamed);
+                System.out.println(renderer.renderToolCallSummary(
+                        toolComplete.name(), "", rowResult));
+                System.out.flush();
+            }
+        } else if (event instanceof TurnComplete tc) {
+            // Use result-level tokens if available, otherwise use accumulated
+            if (tc.inputTokens() > 0 || tc.outputTokens() > 0
+                    || tc.cacheReadTokens() > 0 || tc.cacheCreationTokens() > 0) {
+                tokens[0] = tc.inputTokens();
+                tokens[1] = tc.outputTokens();
+                tokens[2] = tc.cacheReadTokens();
+                tokens[3] = tc.cacheCreationTokens();
+            }
+            // Stats line with tokens
+            StringBuilder stats = new StringBuilder();
+            if (tc.durationMs() > 0) {
+                stats.append(String.format("%.1fs", tc.durationMs() / 1000.0));
+            }
+            if (tc.costUsd() > 0) {
+                if (stats.length() > 0) stats.append(" · ");
+                stats.append(String.format("$%.4f", tc.costUsd()));
+            }
+            if (tokens[0] > 0 || tokens[1] > 0 || tokens[2] > 0 || tokens[3] > 0) {
+                if (stats.length() > 0) stats.append(" · ");
+                stats.append(FormatUtils.formatNumber(tokens[0])).append(" in / ")
+                     .append(FormatUtils.formatNumber(tokens[1])).append(" out");
+                if (tokens[2] > 0) {
+                    stats.append(" · ").append(FormatUtils.formatNumber(tokens[2])).append(" cached");
+                }
+                if (tokens[3] > 0) {
+                    stats.append(" · ").append(FormatUtils.formatNumber(tokens[3])).append(" cache new");
+                }
+            }
+            if (!quiet && stats.length() > 0) {
+                System.out.println("\n  \033[2m[" + stats + "]\033[0m");
+                System.out.flush();
+            }
+        } else if (event instanceof PassthroughStreamParser.SessionInit si) {
+            if (si.sessionId() != null) {
+                sessionId = si.sessionId();
+            }
+        }
+        return false;
     }
 
     private static void printToolOutput(String output) {
@@ -468,6 +531,7 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
     /**
      * Build the command for a message. Uses stdin for the message body (no -p flag).
      * Claude reads stdin when it detects piped input. Uses --continue for multi-turn.
+     * agy has no per-turn command: its turns ride {@link AgyCliClient}.
      */
     protected List<String> buildCommand(String message) {
         List<String> cmd = new ArrayList<>();
@@ -475,16 +539,7 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
 
         String name = agentName.toLowerCase();
 
-        if (name.contains("agy") || name.contains("antigravity")) {
-            // Antigravity print mode: prompts arrive on stdin, events stream as NDJSON.
-            // Resume a continuing conversation by its conversation_id (captured from init).
-            cmd.add("--output-format");
-            cmd.add("stream-json");
-            if (firstMessageSent && sessionId != null) {
-                cmd.add("--conversation");
-                cmd.add(sessionId);
-            }
-        } else if (name.contains("claude")) {
+        if (name.contains("claude")) {
             cmd.add("--output-format");
             cmd.add("stream-json");
             cmd.add("--verbose");
@@ -536,9 +591,6 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
 
     private List<PassthroughEvent> parseAgentLineMulti(String line) {
         String name = agentName.toLowerCase();
-        if (name.contains("agy") || name.contains("antigravity")) {
-            return parser.parseAgyLineMulti(line);
-        }
         if (name.contains("claude")) {
             return parser.parseClaudeLineMulti(line);
         }
@@ -572,6 +624,11 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
 
     @Override
     public void close() {
+        AgyCliClient agy = agyClient;
+        agyClient = null;
+        if (agy != null) {
+            agy.close();
+        }
         Process p = activeProcess;
         if (p != null && p.isAlive()) {
             p.destroy();

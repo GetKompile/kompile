@@ -40,4 +40,31 @@ class ToolInvocationDetailsTest {
         Files.createSymbolicLink(temp.resolve("details/session"), temp);
         assertThrows(IllegalArgumentException.class, () -> store.read("session", "inv-one"));
     }
+
+    @Test void compressLegacyAndReadHandlePayloadsOverDefaultJacksonStringLimit() throws Exception {
+        ToolInvocationDetails store = new ToolInvocationDetails(temp);
+        Path legacyDir = temp.resolve("details/session-large/inv-large");
+        Files.createDirectories(legacyDir);
+        Files.writeString(legacyDir.resolve("context.json"),
+                "{\"invocationId\":\"inv-large\",\"sessionId\":\"session-large\",\"toolName\":\"bash\"}");
+        Files.writeString(legacyDir.resolve("arguments.txt"), "{\"command\":\"big\"}");
+        Files.writeString(legacyDir.resolve("output.txt"), "summary");
+        String marker = "TAIL-MARKER";
+        int prefixLen = 20_000_100;
+        String largePayload = "a".repeat(prefixLen) + marker;
+        Files.writeString(legacyDir.resolve("rawOutput.txt"), largePayload);
+
+        ToolInvocationDetails.CompressionResult result = store.compressLegacy(false);
+        assertTrue(result.failures().isEmpty(), () -> "Unexpected failures: " + result.failures());
+        assertEquals(1, result.migrated());
+        assertFalse(Files.exists(legacyDir));
+        assertTrue(Files.isRegularFile(temp.resolve("details/session-large/inv-large.json.gz")));
+
+        var detail = store.read("session-large", "inv-large");
+        assertTrue(detail.path("available").asBoolean());
+        var tail = store.page("session-large", "inv-large", "rawOutput", prefixLen);
+        assertTrue(tail.path("available").asBoolean());
+        assertEquals(marker, tail.path("text").asText());
+        assertFalse(tail.path("hasMore").asBoolean());
+    }
 }

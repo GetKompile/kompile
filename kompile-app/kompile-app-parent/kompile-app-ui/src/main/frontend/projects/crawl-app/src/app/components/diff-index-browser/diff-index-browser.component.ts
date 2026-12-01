@@ -212,6 +212,9 @@ export class DiffIndexBrowserComponent implements OnInit {
       case 'edit': return 'edit';
       case 'write': return 'note_add';
       case 'patch': return 'difference';
+      case 'draft': return 'drafts';
+      case 'draft-apply': return 'publish';
+      case 'draft-revert': return 'undo';
       default: return 'code';
     }
   }
@@ -221,6 +224,9 @@ export class DiffIndexBrowserComponent implements OnInit {
       case 'edit': return '#ff9800';
       case 'write': return '#4caf50';
       case 'patch': return '#2196f3';
+      case 'draft': return '#9c27b0';
+      case 'draft-apply': return '#3f51b5';
+      case 'draft-revert': return '#f44336';
       default: return '#9e9e9e';
     }
   }

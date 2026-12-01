@@ -185,7 +185,10 @@ public class CodeSearchTool implements CliTool {
                         .prepareForRead(new LocalCodeIndexer(), projectId, context.getWorkingDirectory());
             }
             ToolResult result = executeLocal(action, params, projectId, cwd, context);
-            return withBackend(result, "folder-local", refreshNote);
+            BackgroundIndexService.getInstance().noteIndexUsed(context.getWorkingDirectory(), projectId);
+            CodeIndexState indexState = BackgroundIndexService.getInstance()
+                    .stateForProject(projectId, context.getWorkingDirectory());
+            return withBackend(result, "folder-local", refreshNote, indexState);
         }
 
         try {
@@ -213,8 +216,16 @@ public class CodeSearchTool implements CliTool {
     }
 
     private ToolResult withBackend(ToolResult result, String backendName, String refreshNote) {
+        return withBackend(result, backendName, refreshNote, null);
+    }
+
+    private ToolResult withBackend(ToolResult result, String backendName, String refreshNote,
+                                   CodeIndexState indexState) {
         Map<String, Object> metadata = new LinkedHashMap<>(result.getMetadata());
         metadata.put("backend", backendName);
+        if (indexState != null) {
+            metadata.putAll(indexState.metadataMap());
+        }
         String output = "[backend: " + backendName + "]\n" + result.getOutput();
         if (refreshNote != null && !refreshNote.isBlank()) {
             output += "\n" + refreshNote;
@@ -466,6 +477,17 @@ public class CodeSearchTool implements CliTool {
                 case "search" -> {
                     String query = params.path("query").asText("");
                     if (query.isEmpty()) yield ToolResult.error("query is required for search");
+                    CodeIndexState preState = BackgroundIndexService.getInstance()
+                            .stateForProject(projectId, context.getWorkingDirectory());
+                    if (preState.phase() == CodeIndexState.Phase.INDEXING) {
+                        yield ToolResult.error("Code index is currently building in the background ("
+                                + preState.compactBadge() + ") for project '" + projectId
+                                + "'. Use grep/glob/read until indexing finishes.");
+                    }
+                    if (preState.phase() == CodeIndexState.Phase.UNINDEXED) {
+                        yield ToolResult.error("Project '" + projectId + "' is not indexed yet. "
+                                + "Use grep/glob/read until an index is built.");
+                    }
                     String entityType = params.path("entity_type").asText("");
                     int maxResults = params.path("max_results").asInt(10);
                     java.util.List<Map<String, Object>> results =
@@ -473,7 +495,7 @@ public class CodeSearchTool implements CliTool {
                                     entityType.isEmpty() ? null : entityType, maxResults);
                     if (results.isEmpty()) {
                         yield ToolResult.success("No results found for: " + query +
-                                " (project: " + projectId + "). Try 'kompile code-index' to index first.");
+                                " (project: " + projectId + ").");
                     }
                     StringBuilder sb = new StringBuilder();
                     sb.append("Local search results for \"").append(query).append("\" (")

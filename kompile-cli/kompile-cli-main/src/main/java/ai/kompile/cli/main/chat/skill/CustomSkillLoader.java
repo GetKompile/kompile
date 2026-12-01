@@ -128,8 +128,11 @@ public class CustomSkillLoader {
                     .forEach(file -> {
                         try {
                             SkillConfig skill = parseSkillFile(file);
-                            if (skill == null || !SkillRegistry.isInvokableName(skill.getName())) {
+                            if (skill == null || !SkillRegistry.isValidName(skill.getName())) {
                                 log.warn("Skipping skill with invalid name from {}", file);
+                            } else if (!SkillRegistry.isInvokableName(skill.getName())) {
+                                log.warn("Skipping skill '{}' from {}: /{} is a built-in chat command",
+                                        skill.getName(), file, skill.getName());
                             } else {
                                 String key = skill.getName().toLowerCase(Locale.ROOT);
                                 if (overwrite) {

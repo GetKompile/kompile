@@ -207,8 +207,9 @@ public class ToolResultReferenceCache {
         return storeAndSummarize(ownerSession, toolName, title, output, metadata, false);
     }
 
-    private ToolResult storeAndSummarize(String ownerSession, String toolName, String title,
-                                         String output, Map<String, Object> metadata, boolean error) {
+    /** As above, preserving a failed tool's error status in both the summary text and the result. */
+    public ToolResult storeAndSummarize(String ownerSession, String toolName, String title,
+                                        String output, Map<String, Object> metadata, boolean error) {
         return storeAndSummarize(ownerSession, toolName, title, output, metadata, error, MAX_FETCH_CHARS);
     }
 

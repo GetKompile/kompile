@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.agent.spin;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.utils.HashUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -140,7 +141,7 @@ public final class SpinSignature {
         Path source = regularFile(archive, "spin archive");
         SignatureEnvelope envelope = readEnvelope(signatureFile);
         PublicKey publicKey = readPublicKey(trustedPublicKeyFile);
-        Path staged = Files.createTempFile("kompile-spin-verified-", ".kspin")
+        Path staged = SessionTmpPaths.createTempFile("kompile-spin-verified-", ".kspin")
                 .toAbsolutePath().normalize();
         try {
             try {
@@ -346,15 +347,7 @@ public final class SpinSignature {
     }
 
     private static void rejectSymlinkComponents(Path path, String label) throws IOException {
-        Path absolute = path.toAbsolutePath().normalize();
-        Path current = absolute.getRoot();
-        for (Path part : absolute) {
-            current = current == null ? part : current.resolve(part);
-            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS)
-                    && Files.isSymbolicLink(current)) {
-                throw new IOException(label + " contains a symbolic link: " + current);
-            }
-        }
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, label + " contains a symbolic link");
     }
 
     public record KeyFiles(Path privateKey, Path publicKey, String publicKeySha256) { }

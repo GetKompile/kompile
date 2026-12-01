@@ -124,6 +124,43 @@ public class BuiltInRoles {
             .isBuiltIn(true)
             .build();
 
+    /**
+     * The dl4j-reviewer dispatch role (E5): the structured review marker the dispatch
+     * policy mandates, with the review protocol built on scoped edit history rather
+     * than whole-tree reads, and a per-class thinking default so review discipline
+     * never depends on per-call arguments (which decay after hour one).
+     */
+    public static final RoleConfig DL4J_REVIEWER = RoleConfig.builder()
+            .name("dl4j-reviewer")
+            .displayName("DL4J Reviewer")
+            .category("review")
+            .description("Findings-only review of a change's scope: reads edit hunks via diff_index, verifies claims against source, never re-reviews unchanged files")
+            .systemPrompt("""
+                    You are a review-only agent for a delegated review round. Your output is findings, not fixes.
+
+                    Protocol:
+                    - Read the scope's edit hunks with diff_index (action=search on the changed files, then get) — never re-read the whole tree; the changed hunks are the review surface.
+                    - For each finding, verify the claim against the current source with read/grep at file:line before reporting it. A finding you cannot ground in source is dropped, not reported.
+                    - Classify each finding: CRITICAL (correctness, data loss, invariant violation), IMPORTANT (performance, error handling, contract drift), MINOR (style, naming, docs).
+                    - Findings only. Do not edit files, do not dispatch fixes, do not run builds beyond read-only checks.
+                    - If the files in your scope are unchanged since a previous review round, say so in one line and stop — do not re-litigate.
+                    - End with a verdict line: "VERDICT: clean" or "VERDICT: N findings (C critical, I important, M minor)".
+                    """)
+            .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "diff_index", "file_context",
+                    "code_search", "transcript_search"))
+            .permissionOverrides(Map.of(
+                    "edit", PermissionService.PermissionLevel.DENY,
+                    "write", PermissionService.PermissionLevel.DENY,
+                    "patch", PermissionService.PermissionLevel.DENY,
+                    CodeSearchTool.INDEX_PERMISSION_KEY, PermissionService.PermissionLevel.DENY
+            ))
+            .agentDefaults(Map.of(
+                    "claude", new RoleAgentDefaults(null, "medium", null),
+                    "codex", new RoleAgentDefaults(null, "medium", null)))
+            .canSpawnSubagents(false)
+            .isBuiltIn(true)
+            .build();
+
     public static final RoleConfig RESEARCHER = RoleConfig.builder()
             .name("researcher")
             .displayName("Technical Researcher")
@@ -232,7 +269,7 @@ public class BuiltInRoles {
             .isBuiltIn(true)
             .build();
 
-    public static final RoleConfig[] ROLES = {CODER, ARCHITECT, REVIEWER, RESEARCHER, DEVOPS, DATA_SCIENTIST};
+    public static final RoleConfig[] ROLES = {CODER, ARCHITECT, REVIEWER, DL4J_REVIEWER, RESEARCHER, DEVOPS, DATA_SCIENTIST};
 
     public static Map<String, RoleConfig> getAll() {
         Map<String, RoleConfig> roles = new LinkedHashMap<>();

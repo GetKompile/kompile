@@ -1,7 +1,20 @@
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.agent.SubagentSessionTally;
+import ai.kompile.cli.main.chat.config.SubagentHarnessConfig;
+import ai.kompile.cli.main.chat.tools.CliTool;
+import ai.kompile.cli.main.chat.tools.ToolContext;
+import ai.kompile.cli.main.chat.tools.ToolExecutionException;
+import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.mcp.stdio.TaskLineage;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -119,6 +132,78 @@ public final class DashboardCommands {
             question = "tokens " + question;
         }
         return new Request(topic, null, question.trim(), selectors.get("session"));
+    }
+
+    /** A rendered report plus the owner call that produced it (the terminal's dashboard panel records it). */
+    public record Report(String text, ObjectNode args, ToolResult result) { }
+
+    /** The read-only owner a topic's report comes from. */
+    public static String ownerTool(Request request) {
+        return request.topic().equals("tasks") ? "todoread" : "insights";
+    }
+
+    /**
+     * Every {@code /dashboard} topic except timeline, processes and the panel controls, shared by
+     * the terminal and the web chat: the discovery line for summary, the project token totals for
+     * tokens, then {@code tool}'s answer ({@link #ownerTool}), which checks permission and scoping.
+     */
+    public static Report report(Request request, String arguments, CliTool tool, ToolContext context,
+                                Path conversationsRoot) throws ToolExecutionException {
+        StringBuilder text = new StringBuilder();
+        if (request.topic().equals("summary")) text.append(DISCOVERY).append('\n');
+        if (request.topic().equals("tokens")) {
+            context.checkPermission("read", "Read project token usage");
+            text.append(projectTokenTotals(conversationsRoot, context.getWorkingDirectory(), arguments,
+                    request.sessionId(), context.getSessionId())).append('\n').append("Tool breakdown\n");
+        }
+        ObjectNode args = request.topic().equals("tasks") ? JsonUtils.standardMapper().createObjectNode()
+                : request.insightsArguments(JsonUtils.standardMapper());
+        if (request.topic().equals("tasks") && request.sessionId() != null) args.put("session_id", request.sessionId());
+        ToolResult result = tool.execute(args, context);
+        if (request.topic().equals("tasks")) {
+            // Subagent work never enters the todo list: list the runs this chat launched.
+            String runs = SubagentRunsReport.render(TaskLineage.registry(context.getWorkingDirectory()).listAll(),
+                    request.sessionId() != null ? request.sessionId() : context.getSessionId(), Instant.now());
+            text.append(tasksReport(request, result, runs));
+        } else {
+            text.append(present(request, (result.isError() ? "Report unavailable: " : "") + result.getOutput()));
+        }
+        return new Report(text.toString(), args, result);
+    }
+
+    /**
+     * Every chat journaled for {@code project} over the "last N unit" window in {@code arguments}
+     * (default last 7 days), or with {@code sessionFilter} that chat and the subagents it launched,
+     * then that session's (else {@code chatSessionId}'s) subagent session total against its limit.
+     */
+    static String projectTokenTotals(Path conversationsRoot, Path project, String arguments,
+                                     String sessionFilter, String chatSessionId) {
+        Instant to = Instant.now();
+        Instant from = DashboardTimelineCommands.relativeWindow(arguments == null ? "" : arguments.strip()).from();
+        if (from == null) from = to.minus(Duration.ofDays(7));
+        String projectPath = project.toAbsolutePath().normalize().toString();
+        TokenUsageJournal.Scan scan = TokenUsageJournal.read(conversationsRoot, projectPath, from, to);
+        String tallySession = sessionFilter != null ? sessionFilter : chatSessionId;
+        return TokenUsageTimelineReport.projectTotals(scan, projectPath, from, to, ZoneId.systemDefault(), sessionFilter)
+                + TokenUsageTimelineReport.subagentSessionTotal(tallySession,
+                SubagentSessionTally.billedFor(tallySession),
+                SubagentHarnessConfig.load().defaultSessionTokenBudget());
+    }
+
+    /**
+     * The {@code /dashboard-tasks} body shared by the terminal and the web chat: the owner's
+     * counts, the todoread page, then the runs the chat launched ({@link SubagentRunsReport}
+     * output, empty when none), since subagent work never enters the todo list.
+     */
+    public static String tasksReport(Request request, ToolResult result, String runs) {
+        Map<String, Object> meta = result.getMetadata();
+        String coverage = meta != null && meta.containsKey("total")
+                ? "Coverage: " + meta.get("total") + " tasks; pending " + meta.get("pending")
+                        + ", in progress " + meta.get("inProgress") + ", completed " + meta.get("completed")
+                        + " (owner counts, before display limits).\n"
+                : "";
+        String body = present(request, coverage + (result.isError() ? "Report unavailable: " : "") + result.getOutput());
+        return runs == null || runs.isEmpty() ? body : body + "\n" + runs;
     }
 
     /** Put scope/coverage before detail, and explicitly disclose every presenter cut. */

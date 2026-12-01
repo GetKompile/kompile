@@ -183,14 +183,25 @@ public class ChatTranscriptRetention {
                 initialBytes, protectedCount, List.copyOf(failures));
     }
 
+    private static final List<String> SESSION_SIDECAR_SUFFIXES = List.of(
+            ".context.json", ".context", ".native-session.json", ".attachments",
+            ".metrics.json", ".token-usage.jsonl", ".title", ".todos.json", ".activity",
+            ".ledger.jsonl", ".subagent.json", ".subagent-total.json", ".progress.jsonl",
+            ".chat-config.json", ".chat-ui-config.json", ".model-ladder.json",
+            ".web-permissions.json", ".workflow", ".bounded-loops.json",
+            ".loops.json", ".broadcast-loops.json", ".reminders.json",
+            ".policies.json", ".policy-enforce.json");
+
     private static List<Path> artifacts(Path root, String id) throws IOException {
         List<Path> paths = new ArrayList<>();
-        for (String suffix : List.of(".context.json", ".context", ".native-session.json", ".attachments",
-                ".metrics.json", ".token-usage.jsonl", ".title", ".todos.json", ".activity", "")) {
+        for (String suffix : SESSION_SIDECAR_SUFFIXES) {
             Path path = root.resolve(id + suffix);
             safe(path);
             if (Files.exists(path, NOFOLLOW_LINKS)) paths.add(path);
         }
+        Path sessionDir = root.resolve(id);
+        safe(sessionDir);
+        if (Files.exists(sessionDir, NOFOLLOW_LINKS)) paths.add(sessionDir);
         Path activity = root.resolve("kompile__" + id + ".activity");
         safe(activity);
         if (Files.exists(activity, NOFOLLOW_LINKS)) paths.add(activity);
@@ -207,11 +218,10 @@ public class ChatTranscriptRetention {
     }
 
     private static boolean ownedPath(String id, String name) {
-        if (name.equals(id) || name.equals("kompile__" + id + ".activity")
+        if (name.equals(id) || name.equals(id + ".txt") || name.equals("kompile__" + id + ".activity")
                 || name.equals(Path.of("tool-calls", id + ".jsonl").toString())
                 || name.equals(Path.of("tool-calls", "details", id).toString())) return true;
-        for (String suffix : List.of(".txt", ".context.json", ".context", ".native-session.json", ".attachments",
-                ".metrics.json", ".token-usage.jsonl", ".title", ".todos.json", ".activity"))
+        for (String suffix : SESSION_SIDECAR_SUFFIXES)
             if (name.equals(id + suffix)) return true;
         return false;
     }
@@ -793,8 +803,7 @@ public class ChatTranscriptRetention {
     }
 
     private static void safe(Path path) throws IOException {
-        for (Path p = path.toAbsolutePath(); p != null; p = p.getParent())
-            if (Files.isSymbolicLink(p)) throw new IOException("Symlinked retention path: " + p);
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlinked retention path");
     }
 
     private static long size(Path path) throws IOException {

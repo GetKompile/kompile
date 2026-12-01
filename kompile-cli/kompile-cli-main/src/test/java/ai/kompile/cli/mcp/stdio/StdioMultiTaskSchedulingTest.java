@@ -1,6 +1,7 @@
 package ai.kompile.cli.mcp.stdio;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.agent.SubagentBudget;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolResult;
@@ -42,6 +43,24 @@ class StdioMultiTaskSchedulingTest {
         assertEquals(4, result.getMetadata().get("succeeded"));
         assertEquals(4, factory.forks.get());
         assertEquals(0, factory.factoryCancels.get());
+    }
+
+    /** A child its runner stopped at the active-runtime limit is reported TIMED_OUT, not completed. */
+    @Test
+    void aChildStoppedAtTheActiveRuntimeLimitIsReportedAsTimedOut() {
+        var budget = new SubagentBudget(0, 0,
+                SubagentBudget.Components.BILLED_EQUIVALENT)
+                .withActiveTimeLimitMinutes(1);
+        budget.recordActiveTime(60_000L);
+        assertTrue(StdioMultiTaskTool.stoppedAtRuntimeLimit("partial work\n\n" + budget.resultMarker(true)));
+        assertTrue(StdioMultiTaskTool.stoppedAtRuntimeLimit("partial work\n\n" + budget.resultMarker(false)));
+        var tokens = new SubagentBudget(1_000, 0,
+                SubagentBudget.Components.BILLED_EQUIVALENT);
+        tokens.recordUsage(2_000, 0, 0, 0);
+        assertFalse(StdioMultiTaskTool.stoppedAtRuntimeLimit("done\n\n" + tokens.resultMarker(true)),
+                "a token-budget stop is not a timeout");
+        assertFalse(StdioMultiTaskTool.stoppedAtRuntimeLimit("mentions TIME_LIMIT in prose"));
+        assertFalse(StdioMultiTaskTool.stoppedAtRuntimeLimit(null));
     }
 
     @Test

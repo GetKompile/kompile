@@ -87,7 +87,8 @@ public class DiffIndexTool implements CliTool {
     @Override
     public String description() {
         return "Search historical file edits mined from Claude, Codex, OpenCode, Gemini, "
-                + "and other coding-agent transcripts. Unlike grep (current file content) and "
+                + "and other coding-agent transcripts, plus draft revisions, applies and reverts "
+                + "(source kompile-draft, with the model that made them). Unlike grep (current file content) and "
                 + "file_activity (path-level notifications), this queries old text, new text, "
                 + "and unified diffs. Local mode uses the current directory project and stores its "
                 + "index under that project; pass scope='global' only for cross-project history. "
@@ -130,7 +131,7 @@ public class DiffIndexTool implements CliTool {
         prop(props, "agent", "string",
                 "search: exact coding-agent name (for example codex or claude-code)");
         prop(props, "source", "string",
-                "search: exact transcript source name");
+                "search: exact transcript source name, or kompile-draft for draft revisions/applies/reverts");
         prop(props, "since", "string",
                 "search: inclusive ISO timestamp/date lower bound");
         prop(props, "until", "string",
@@ -345,6 +346,9 @@ public class DiffIndexTool implements CliTool {
                 appendDetail(out, "timestamp", entry.path("timestamp").asText(null));
                 appendDetail(out, "tool", entry.path("toolName").asText(null));
                 appendDetail(out, "type", entry.path("diffType").asText(null));
+                appendDetail(out, "model", entry.path("model").asText(null));
+                appendDetail(out, "draft", entry.path("draftId").asText(null));
+                appendDetail(out, "draft commit", entry.path("commitId").asText(null));
                 out.append("lines: +").append(entry.path("linesAdded").asInt(0))
                         .append(" / -").append(entry.path("linesRemoved").asInt(0)).append("\n");
 
@@ -500,24 +504,33 @@ public class DiffIndexTool implements CliTool {
 
     /** In-process adapter over the same persisted diff index used by the application UI. */
     static final class LocalBackendGateway implements BackendGateway {
+        static final Duration DEFAULT_IDLE_EVICT = Duration.ofMinutes(10);
+
         private final ObjectMapper mapper;
         private final Function<RequestScope, DiffIndexService> serviceFactory;
+        private final long idleEvictNanos;
+        private final java.util.function.LongSupplier nanoClock;
         private final Map<String, ServiceState> services = new ConcurrentHashMap<>();
 
         LocalBackendGateway(ObjectMapper mapper) {
             this(mapper, scope -> scope.isGlobal()
                     ? new DiffIndexService()
-                    : new DiffIndexService(scope.projectRoot().resolve(LOCAL_INDEX_PATH)));
+                    : new DiffIndexService(scope.projectRoot().resolve(LOCAL_INDEX_PATH)),
+                    DEFAULT_IDLE_EVICT, System::nanoTime);
         }
 
         LocalBackendGateway(ObjectMapper mapper, DiffIndexService service) {
-            this(mapper, ignored -> service);
+            this(mapper, ignored -> service, DEFAULT_IDLE_EVICT, System::nanoTime);
         }
 
-        private LocalBackendGateway(ObjectMapper mapper,
-                                    Function<RequestScope, DiffIndexService> serviceFactory) {
+        LocalBackendGateway(ObjectMapper mapper,
+                            Function<RequestScope, DiffIndexService> serviceFactory,
+                            Duration idleEvict,
+                            java.util.function.LongSupplier nanoClock) {
             this.mapper = Objects.requireNonNull(mapper, "mapper");
             this.serviceFactory = Objects.requireNonNull(serviceFactory, "serviceFactory");
+            this.idleEvictNanos = Math.max(0L, Objects.requireNonNull(idleEvict, "idleEvict").toNanos());
+            this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
         }
 
         @Override
@@ -530,11 +543,36 @@ public class DiffIndexTool implements CliTool {
             return true;
         }
 
+        synchronized int evictIdle() {
+            if (idleEvictNanos <= 0L || services.isEmpty()) {
+                return 0;
+            }
+            long now = nanoClock.getAsLong();
+            int evicted = 0;
+            var it = services.entrySet().iterator();
+            while (it.hasNext()) {
+                ServiceState state = it.next().getValue();
+                if (!state.refreshing && !state.service.isIndexing()
+                        && now - state.lastAccessNanos >= idleEvictNanos) {
+                    it.remove();
+                    evicted++;
+                }
+            }
+            return evicted;
+        }
+
+        int cachedScopeCount() {
+            return services.size();
+        }
+
         @Override
         public synchronized BackendResponse get(String path, Duration timeout, RequestScope scope) {
             try {
+                evictIdle();
+                long now = nanoClock.getAsLong();
                 ServiceState state = services.computeIfAbsent(scope.cacheKey(),
-                        ignored -> new ServiceState(serviceFactory.apply(scope)));
+                        ignored -> new ServiceState(serviceFactory.apply(scope), now));
+                state.lastAccessNanos = now;
                 URI uri = URI.create("http://stdio.local" + path);
                 String route = uri.getRawPath();
                 ensureIndexed(state, scope, (API_ROOT + "/refresh").equals(route));
@@ -571,10 +609,21 @@ public class DiffIndexTool implements CliTool {
                     value = Map.of("error", "Unknown local diff-index route: " + route);
                     status = 404;
                 }
+                state.lastAccessNanos = nanoClock.getAsLong();
+                scheduleIdleSweep();
                 return new BackendResponse(status, mapper.writeValueAsString(value), null);
             } catch (Exception e) {
                 return BackendResponse.error("Local diff-index request failed: " + e.getMessage());
             }
+        }
+
+        private void scheduleIdleSweep() {
+            if (idleEvictNanos <= 0L) {
+                return;
+            }
+            java.util.concurrent.CompletableFuture
+                    .delayedExecutor(idleEvictNanos, java.util.concurrent.TimeUnit.NANOSECONDS)
+                    .execute(this::evictIdle);
         }
 
         private void ensureIndexed(ServiceState state, RequestScope scope, boolean force) {
@@ -582,7 +631,7 @@ public class DiffIndexTool implements CliTool {
                 state.service.init();
                 state.initialized = true;
             }
-            long now = System.nanoTime();
+            long now = nanoClock.getAsLong();
             if (state.refreshing || (!force && state.lastRefresh != 0
                     && now - state.lastRefresh < Duration.ofSeconds(30).toNanos())) return;
             state.lastRefresh = now;
@@ -592,7 +641,7 @@ public class DiffIndexTool implements CliTool {
                     if (scope.isGlobal()) state.service.reindexAll();
                     else state.service.reindexAll(scope.projectRoot());
                 } finally {
-                    state.lastRefresh = System.nanoTime();
+                    state.lastRefresh = nanoClock.getAsLong();
                     state.refreshing = false;
                 }
             }, "kompile-diff-index-refresh-" + scope.cacheKey().replaceAll("[^A-Za-z0-9._-]", "-"));
@@ -627,9 +676,11 @@ public class DiffIndexTool implements CliTool {
             private boolean initialized;
             private volatile long lastRefresh;
             private volatile boolean refreshing;
+            private volatile long lastAccessNanos;
 
-            private ServiceState(DiffIndexService service) {
+            private ServiceState(DiffIndexService service, long lastAccessNanos) {
                 this.service = Objects.requireNonNull(service, "service");
+                this.lastAccessNanos = lastAccessNanos;
             }
         }
     }

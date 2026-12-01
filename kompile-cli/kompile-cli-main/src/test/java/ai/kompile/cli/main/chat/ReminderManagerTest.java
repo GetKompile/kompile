@@ -294,4 +294,27 @@ class ReminderManagerTest {
                 .contains("will not be injected"));
         assertEquals("quiet", reloaded.decorateUserTurn("quiet"));
     }
+
+    @Test
+    void anAcpTurnLeadsWithTheUsersTextAndCarriesTheRemindersAfterIt() throws Exception {
+        Path sessionFile = tempDir.resolve("acp-session.reminders.json");
+        Path projectFile = tempDir.resolve("acp-project.json");
+        ReminderManager manager = ReminderManager.forStorage(
+                JsonUtils.standardMapper(), sessionFile, projectFile);
+        manager.handleCommand(ReminderManager.Scope.PROJECT, "add Plan before editing");
+        String decorated = manager.decorateUserTurn("fix the build");
+
+        String moved = ReminderManager.moveReminderBlockToEnd(decorated);
+        assertTrue(moved.startsWith("fix the build\n\n<kompile_reminders>"), moved);
+        assertTrue(moved.endsWith("</kompile_reminders>"), moved);
+        assertTrue(moved.contains("1. [project] Plan before editing"), moved);
+        assertEquals("fix the build", ReminderManager.stripReminderBlock(decorated));
+        assertEquals(ReminderManager.reminderBlockContent(decorated), ReminderManager.reminderBlockContent(moved));
+
+        assertEquals("no reminders here", ReminderManager.moveReminderBlockToEnd("no reminders here"));
+        assertNull(ReminderManager.moveReminderBlockToEnd(null));
+        String unterminated = "<kompile_reminders>\n1. [project] x\nfix it";
+        assertEquals(unterminated, ReminderManager.moveReminderBlockToEnd(unterminated),
+                "an unterminated block is left alone rather than guessed at");
+    }
 }

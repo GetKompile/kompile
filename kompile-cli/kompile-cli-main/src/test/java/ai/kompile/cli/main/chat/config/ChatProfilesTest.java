@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -11,6 +12,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@TemporaryUserHome
 class ChatProfilesTest {
     @TempDir Path project;
 
@@ -31,7 +33,7 @@ class ChatProfilesTest {
                 .path("standard").has("work"));
         assertEquals(profile, ChatProfiles.list(project, "standard").get(0));
         ChatConfig restored = ChatProfiles.list(project, "standard").get(0).toConfig();
-        assertEquals("openai-codex", restored.getProvider());
+        assertEquals("openai", restored.getProvider());
         assertEquals("oauth", restored.getAuthenticationMethod());
         assertEquals("gpt-5.6-sol", restored.getModel());
         assertEquals("max", restored.getThinking());
@@ -41,7 +43,7 @@ class ChatProfilesTest {
     }
 
     @Test
-    void namesAreIsolatedByProjectVendorAndMode() throws Exception {
+    void namesAreSharedAcrossProjectsAndIsolatedByVendorAndMode() throws Exception {
         ChatProfiles.save(project, ChatProfiles.capture("work", new ChatConfig("openai", null, "gpt", null)), false);
         ChatProfiles.save(project, ChatProfiles.capture("work", new ChatConfig("anthropic", null, "claude", null)), false);
         ChatConfig nativeConfig = nativeConfig(true);
@@ -51,7 +53,8 @@ class ChatProfilesTest {
         assertEquals(2, ChatProfiles.list(project, "standard").size());
         assertEquals(2, ChatProfiles.list(project, "passthrough").size());
         assertEquals(1, ChatProfiles.list(project, "passthrough-direct").size());
-        assertTrue(ChatProfiles.list(project.resolve("other-project"), "standard").isEmpty());
+        assertEquals(2, ChatProfiles.list(project.resolve("other-project"), "standard").size());
+        assertFalse(Files.exists(ChatProfiles.legacyProjectPath(project)));
         assertTrue(ChatProfiles.list(project, "resume").isEmpty());
         assertTrue(ChatProfiles.list(project, "resume-all").isEmpty());
     }
@@ -108,7 +111,7 @@ class ChatProfilesTest {
         assertThrows(IllegalArgumentException.class, () -> ChatProfiles.capture("\n", nativeConfig(true)));
     }
 
-    @Test void judgeProfilesShareStoreButNotChatModeOrOtherProjects() throws Exception {
+    @Test void judgeProfilesShareStoreAcrossProjectsButNotChatMode() throws Exception {
         var chat = ChatProfiles.capture("work", nativeConfig(true));
         var judge = ChatProfiles.captureJudge("work", "codex-cli", "judge-model", "minimal");
         ChatProfiles.save(project, chat, false);
@@ -122,14 +125,26 @@ class ChatProfilesTest {
         assertEquals(judge, ChatProfiles.activeJudge(project, "openai-codex"));
         assertEquals("openai-codex", judge.provider());
         assertEquals("claude-judge", ChatProfiles.activeJudge(project, "claude").model());
-        assertNull(ChatProfiles.activeJudge(project.resolve("other"), "openai"));
+        assertEquals(judge, ChatProfiles.activeJudge(project.resolve("other"), "openai"));
         assertThrows(IllegalStateException.class, judge::toConfig);
         assertNull(judge.baseUrl());
         assertNull(judge.authenticationMethod());
         assertNull(judge.agent());
-        String json = Files.readString(ChatProfiles.path(project));
+        String json = Files.readString(ChatProfiles.path());
         assertFalse(json.contains("apiKey"));
         assertFalse(json.contains("accessToken"));
+    }
+
+    @Test void legacyProjectProfilesServeAsFallbackUntilGlobalStoreExists() throws Exception {
+        Path legacy = ChatProfiles.legacyProjectPath(project);
+        Files.createDirectories(legacy.getParent());
+        Files.writeString(legacy, """
+                {"vendors":{"openai":{"standard":{"legacy":{"name":"legacy","vendor":"openai","mode":"standard","provider":"openai","model":"gpt-legacy","fastMode":false,"ultracode":false}}}}}
+                """);
+        assertEquals("gpt-legacy", ChatProfiles.list(project, "standard").get(0).model());
+        ChatProfiles.save(project, ChatProfiles.capture("global", new ChatConfig("openai", null, "gpt-global", null)), false);
+        assertTrue(Files.isRegularFile(ChatProfiles.path()));
+        assertEquals(2, ChatProfiles.list(project.resolve("other"), "standard").size());
     }
 
     @Test void judgeReplacementAndDeletionPreserveOtherSelections() throws Exception {

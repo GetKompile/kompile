@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat.agent;
 
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
@@ -13,6 +14,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -57,6 +59,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class DirectSubagentRunnerCompactionTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    @BeforeEach void subagentLogin() throws IOException {
+        SubagentTestLogins.install("custom");
+    }
 
     private static final String SUMMARY_PHRASE =
             "Transcript to summarize:";

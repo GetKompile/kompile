@@ -155,29 +155,50 @@ public final class ModelDiscoveryHttp {
     static final String AGY_CLI_ENDPOINT = "native:agy";
 
     /**
-     * Discover models through the user's Antigravity CLI (agy) Google Code Assist
-     * login — `agy models` runs on whatever keyring profile the CLI already
-     * cached; no Kompile-stored token rides with it.
+     * Discover models as {@code route}'s agy process runs: `agy models` on the route's
+     * stored Gemini credential ({@link ChatConfig#resolveAgyLogin()}), else on agy's own login.
      */
     public static ModelDiscovery.Result discoverAgyCliResult(ChatConfig route) {
         if (route != null && !route.isAgyCliNative()) {
             throw new IllegalArgumentException(
                     "The Antigravity CLI route serves the Gemini OAuth/native authentication route");
         }
-        return agyCliResult(LiveModelDiscovery.discoverNative("agy"));
+        ChatConfig.AgyLogin login;
+        try {
+            login = route == null ? null : route.resolveAgyLogin();
+        } catch (ChatConfig.AuthenticationException error) {
+            return ModelDiscovery.Result.failure(credentialStatus(error.failure()), error.getMessage(),
+                    List.of(AGY_CLI_ENDPOINT));
+        }
+        return agyCliResult(LiveModelDiscovery.listNative("agy",
+                environment -> AgyCliClient.applyLogin(environment, login)), login);
     }
 
     static ModelDiscovery.Result agyCliResult(List<LiveModelDiscovery.Model> models) {
-        if (models == null || models.isEmpty()) {
-            return ModelDiscovery.Result.failure(
-                    ModelDiscovery.Status.UNAVAILABLE,
-                    "Antigravity's model list could not be read (`agy models` failed or returned"
-                            + " nothing). Ensure the 'agy' CLI is installed, on PATH, and signed in —"
-                            + " run `kompile auth login agy` (or launch `agy` and complete its Google"
-                            + " Code Assist sign-in) — then retry discovery, or enter a model id manually.",
-                    List.of(AGY_CLI_ENDPOINT));
+        return agyCliResult(new LiveModelDiscovery.NativeListing(models, null), null);
+    }
+
+    /**
+     * The agy listing as a discovery result. A failure says which login agy ran on and what
+     * agy printed: a stored credential that lists nothing is that credential's limit, not a
+     * missing agy sign-in, so the agy-login hint is given only when agy ran on its own login.
+     */
+    static ModelDiscovery.Result agyCliResult(LiveModelDiscovery.NativeListing listing, ChatConfig.AgyLogin login) {
+        if (!listing.models().isEmpty()) {
+            return ModelDiscovery.Result.success(listing.models(), List.of(AGY_CLI_ENDPOINT));
         }
-        return ModelDiscovery.Result.success(models, List.of(AGY_CLI_ENDPOINT));
+        String why = listing.problem() == null ? "`agy models` listed no models" : listing.problem();
+        String message;
+        if (login == null) {
+            message = "Antigravity's model list could not be read on agy's own login (" + why + ")."
+                    + " Ensure the 'agy' CLI is installed, on PATH, and signed in — run `kompile auth login agy`"
+                    + " — then retry discovery, or enter a model id manually.";
+        } else {
+            message = "agy could not list models on the stored Gemini API key '" + login.credentialName()
+                    + "' (" + why + "). Check the key in Google AI Studio, or sign in with Google"
+                    + " (agy's own login) on the Gemini OAuth credential page.";
+        }
+        return ModelDiscovery.Result.failure(ModelDiscovery.Status.UNAVAILABLE, message, List.of(AGY_CLI_ENDPOINT));
     }
 
     public static void clearCache() {
@@ -191,11 +212,12 @@ public final class ModelDiscoveryHttp {
             return CACHE.knownModel(config.getProvider(), "native:" + config.getProvider(), "", model);
         }
         OAuthProviderFlow.RequestAuth auth = config.resolveRequestAuth();
-        ChatProvider descriptor = ChatProviderRegistry.find(config.getProvider());
+        String route = config.routeProvider();
+        ChatProvider descriptor = ChatProviderRegistry.find(route);
         String base = descriptor != null && !descriptor.modelDiscoveryRequiresBaseUrl()
-                ? auth != null && auth.baseUrl() != null ? auth.baseUrl() : "provider-runtime:" + config.getProvider()
+                ? auth != null && auth.baseUrl() != null ? auth.baseUrl() : "provider-runtime:" + route
                 : config.resolveBaseUrl(auth);
-        return CACHE.knownModel(config.getProvider(), base,
+        return CACHE.knownModel(route, base,
                 authIdentity(auth == null ? config.getApiKey() : null, auth), model);
     }
 
@@ -204,7 +226,7 @@ public final class ModelDiscoveryHttp {
         if (config == null || config.isClaudeCliNative() || "kompile-local".equals(config.getProvider())
                 || ("none".equalsIgnoreCase(config.getAuthenticationMethod()) && !config.isOpenCodeNative())
                 || (config.getContextWindowTokens() > 0 && config.getMaxOutputTokens() > 0)) return;
-        discoverResultWithAuth(config.getProvider(), config.resolveRequestAuth(), config.getBaseUrl());
+        discoverResultWithAuth(config.routeProvider(), config.resolveRequestAuth(), config.getBaseUrl());
     }
 
     private static ModelDiscovery.Result discoverResult(

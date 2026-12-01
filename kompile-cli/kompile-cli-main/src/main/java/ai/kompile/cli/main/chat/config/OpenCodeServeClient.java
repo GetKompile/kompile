@@ -15,6 +15,7 @@ import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -34,6 +35,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -76,6 +78,10 @@ final class OpenCodeServeClient implements AutoCloseable {
          * loop (its {@code step-start} parts); calls add up.
          */
         default void onSteps(int steps) { }
+        /** The cost OpenCode reported for the usage {@link #onTokenUsage} reports next, in USD. */
+        default void onVendorCost(double usd) { }
+        /** The {@code provider/model} OpenCode ran the request {@link #onTokenUsage} reports next on. */
+        default void onServedModel(String model) { }
 
         /**
          * Reasoning/thinking deltas stream to their own lane, mirroring Claude's
@@ -133,6 +139,25 @@ final class OpenCodeServeClient implements AutoCloseable {
         }
     }
 
+    /**
+     * The provider named a terminal failure while the turn was still running —
+     * read from the live {@code session.status} retry stream rather than the
+     * finished message, so a quota/limit exhaustion surfaces as a proper fail
+     * signal immediately instead of parking the turn until its hard timeout.
+     * The turn DID run (the provider saw the prompt and may hold partial
+     * history), so this is never replay-safe; {@link #retryAfterSeconds} carries
+     * opencode's own reset hint when the status provided one.
+     */
+    static final class ProviderRetryExhaustedException extends IllegalStateException {
+        /** opencode's own reset hint in seconds; empty when the status carried none. */
+        final Long retryAfterSeconds;
+
+        ProviderRetryExhaustedException(String message, Long retryAfterSeconds) {
+            super(message);
+            this.retryAfterSeconds = retryAfterSeconds;
+        }
+    }
+
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration STARTUP_TIMEOUT = Duration.ofSeconds(30);
     /** Session creation runs right after server boot; give it boot-scale patience. */
@@ -140,6 +165,8 @@ final class OpenCodeServeClient implements AutoCloseable {
     private static final Duration TURN_TIMEOUT = Duration.ofMinutes(30);
     /** Bounds the abort request and the wait for the aborted turn to end. */
     private static final Duration ABORT_TIMEOUT = Duration.ofSeconds(5);
+    /** How often a turn parked on a question with a dead event bus re-checks the question API. */
+    private static final Duration QUESTION_POLL_INTERVAL = Duration.ofSeconds(3);
     /** Per-launch opencode config payload; see {@link McpToolInjection}. */
     private static final String OPENCODE_CONFIG_CONTENT_ENV = "OPENCODE_CONFIG_CONTENT";
 
@@ -151,6 +178,9 @@ final class OpenCodeServeClient implements AutoCloseable {
     private final StringBuilder serverOutput = new StringBuilder();
     /** Memory files and skills this session used, re-delivered after OpenCode compacts it. */
     private final NativeCompactionReload compactionReload;
+    /** The memory mandate's tool gate the guard plugin reads; null until a server is wired. */
+    private volatile Path memoryGateFile;
+    private volatile boolean memoryGateClosed;
 
     private Process serverProcess;
     private volatile CompletableFuture<HttpResponse<String>> activeTurnRequest;
@@ -165,6 +195,8 @@ final class OpenCodeServeClient implements AutoCloseable {
     private volatile BackgroundProcessManager processPanel;
     /** KOMPILE_SUBAGENT_DEPTH of the agent this client serves; 0 for a top-level chat. */
     private volatile int subagentDepth;
+    /** The delegating runner's run identity for a subagent's server (ProgressTool.subagentEnvironment). */
+    private volatile Map<String, String> subagentEnvironment = Map.of();
     /** This chat's configuration; null or the native route injects no provider options. */
     private final ChatConfig chatConfig;
 
@@ -228,6 +260,11 @@ final class OpenCodeServeClient implements AutoCloseable {
      */
     void setSubagentDepth(int depth) {
         this.subagentDepth = Math.max(0, depth);
+    }
+
+    /** The subagent run identity a server booted afterwards (and its Kompile MCP server) carries. */
+    void setSubagentEnvironment(Map<String, String> environment) {
+        this.subagentEnvironment = environment == null ? Map.of() : Map.copyOf(environment);
     }
 
     void setProcessPanel(BackgroundProcessManager panel) {
@@ -297,8 +334,11 @@ final class OpenCodeServeClient implements AutoCloseable {
         listener.start();
 
         ObjectNode body = objectMapper.createObjectNode();
-        body.put("providerID", modelReference.providerId());
-        body.put("modelID", modelReference.modelId());
+        // session.prompt takes the model as an object; top-level providerID/modelID (the
+        // summarize route's shape) are ignored here and the turn runs OpenCode's default model.
+        body.putObject("model")
+                .put("providerID", modelReference.providerId())
+                .put("modelID", modelReference.modelId());
         if (variant != null && !variant.isBlank()) {
             body.put("variant", variant.trim());
         }
@@ -346,14 +386,33 @@ final class OpenCodeServeClient implements AutoCloseable {
                     throw new IllegalStateException(stall
                             + ": permission was rejected but the provider asked again");
                 }
-                long now = System.nanoTime();
-                if (!listener.isDegraded() && now - listener.lastActivityNanos()
-                        >= connectivityPolicy.subprocessIdleTimeout().toNanos()) {
+                // A terminal provider failure seen on the retry stream ends the
+                // turn now, with the quota message, instead of waiting out the
+                // server's retry loop against a provider that cannot recover.
+                OpenCodeServeClient.ProviderRetryExhaustedException terminal =
+                        listener.terminalRetryFailure();
+                if (terminal != null) {
                     abortTurn(activeTurnRequest);
-                    throw new IllegalStateException("OpenCode provider connection was idle for "
-                            + connectivityPolicy.subprocessIdleTimeout().toMinutes() + " minutes");
+                    throw terminal;
                 }
-                listener.checkOutputStall(now, connectivityPolicy.subprocessIdleTimeout());
+                long now = System.nanoTime();
+                if (listener.hasPendingQuestion()) {
+                    // The turn is parked on the agent's question and the user
+                    // is answering it: this is the wait, not silence. Only the
+                    // absolute deadline bounds it; with a dead event bus the
+                    // question API is polled so a lost ask still surfaces.
+                    if (listener.isDegraded()) {
+                        listener.pollPendingQuestions(now);
+                    }
+                } else {
+                    if (!listener.isDegraded() && now - listener.lastActivityNanos()
+                            >= connectivityPolicy.subprocessIdleTimeout().toNanos()) {
+                        abortTurn(activeTurnRequest);
+                        throw new IllegalStateException("OpenCode provider connection was idle for "
+                                + connectivityPolicy.subprocessIdleTimeout().toMinutes() + " minutes");
+                    }
+                    listener.checkOutputStall(now, connectivityPolicy.subprocessIdleTimeout());
+                }
                 if (now >= turnDeadline) {
                     abortTurn(activeTurnRequest);
                     throw new IllegalStateException("OpenCode turn timed out");
@@ -492,6 +551,8 @@ final class OpenCodeServeClient implements AutoCloseable {
         private final Set<String> completedCalls = new HashSet<>();
         private final Set<String> startedSteps = new HashSet<>();
         private final Map<String, long[]> reportedUsage = new HashMap<>();
+        /** The cost already reported per assistant message: OpenCode's {@code cost} is cumulative too. */
+        private final Map<String, Double> reportedCost = new HashMap<>();
         /**
          * Delta events carry only {@code partID} and {@code field}, never the
          * part type, and both reasoning and answer text stream as
@@ -501,8 +562,28 @@ final class OpenCodeServeClient implements AutoCloseable {
         private final Map<String, String> partTypes = new HashMap<>();
         private final Set<String> rejectedPermissions = new HashSet<>();
         private volatile String permissionStall;
+        /**
+         * The agent's native question requests this turn is parked on. While
+         * one is pending the parked turn POST is the wait, not silence: the
+         * connection-idle and output-stall watchdogs skip their checks so a
+         * user who takes their time answering is not aborted mid-thought.
+         */
+        private final Set<String> pendingQuestionIds = new HashSet<>();
+        private long lastQuestionPollNanos;
         private String latestUsageMessage;
         private long latestUsageCreated;
+        /** Highest retry attempt the server reported for this turn's current step. */
+        private int highestRetryAttempt;
+        /**
+         * True once a {@code session.status} frame whose message classifies as a
+         * terminal provider failure (quota/usage-limit) was seen: the server's
+         * remaining retries cannot succeed, so the turn is failed fast instead of
+         * burning its deadline. OpenCode itself retries quota errors 5 times
+         * (~2-32s backoff) before answering, so a notice fires on the first frame
+         * and the abort waits for the server's own loop to give up.
+         */
+        private volatile boolean retryTerminalFailure;
+        private volatile long retryTerminalAfterEpochSecond;
         private final AtomicBoolean degraded = new AtomicBoolean(false);
         private volatile InputStream eventStream;
         private volatile boolean stopped;
@@ -521,6 +602,17 @@ final class OpenCodeServeClient implements AutoCloseable {
 
         synchronized void stop() {
             stopped = true;
+            // The turn ended (completed, aborted or the transport closed): any
+            // question still presented for it can no longer be answered, so
+            // drop the presentation and reject the server-side request.
+            List<String> stranded;
+            synchronized (this) {
+                stranded = new ArrayList<>(pendingQuestionIds);
+                pendingQuestionIds.clear();
+            }
+            for (String requestId : stranded) {
+                OpenCodeAgentQuestions.cancel(requestId);
+            }
             try {
                 InputStream stream = eventStream;
                 if (stream != null) stream.close();
@@ -620,8 +712,23 @@ final class OpenCodeServeClient implements AutoCloseable {
                 // OpenCode compacts on overflow mid-turn too; the next prompt re-delivers.
                 case "session.compacted" -> compactionReload.compacted();
                 case "permission.asked" -> handlePermissionAsk(properties);
+                // The served agent asked its native question tool: present the
+                // ask in the chat and answer it from the user's next line, or
+                // reject it when nothing can answer. OpenCode parks the turn on
+                // this tool until one of those happens.
+                case "question.asked" -> handleQuestionAsk(properties);
+                // Settled from elsewhere (another client answered or the turn
+                // aborted): drop any pending presentation without re-rejecting.
+                case "question.replied", "question.rejected" ->
+                        handleQuestionSettled(properties);
+                // The server's own retry loop (provider 429/5xx/quota) publishes a
+                // status frame per attempt: {type:"retry", attempt, message,
+                // action:{reason,title,message,label,link?}, next}. Ignored, these
+                // frames leave the turn parked on the POST with no fail signal until
+                // the hard deadline — the "silent timeout" quota shape.
+                case "session.status" -> handleStatus(properties.path("status"));
                 default -> {
-                    // session.updated / session.status / session.idle and friends
+                    // session.updated / session.idle and friends
                     // carry no turn payload; their arrival already refreshed the
                     // liveness timestamp.
                 }
@@ -724,6 +831,158 @@ final class OpenCodeServeClient implements AutoCloseable {
         }
 
         /**
+         * The served agent called its native {@code question} tool and the turn
+         * parks until a client answers. The ask rides the event bus as
+         * {@code question.asked} with the request id, the session id and the
+         * prompts; present it through the chat's question registry, whose
+         * reply callback answers it over the question API and whose reject
+         * callback dismisses it. Without an interactive presenter (headless
+         * capture lanes, the web chat) the ask is rejected immediately so the
+         * tool fails with "the user dismissed this question" instead of
+         * parking the turn for its deadline.
+         */
+        private synchronized void handleQuestionAsk(JsonNode properties) {
+            lastOutputNanos.set(System.nanoTime());
+            String requestId = properties.path("id").asText("");
+            if (requestId.isEmpty() || !pendingQuestionIds.add(requestId)) return;
+            List<OpenCodeAgentQuestions.Prompt> prompts = new ArrayList<>();
+            for (JsonNode prompt : properties.path("questions")) {
+                String question = prompt.path("question").asText("").strip();
+                if (question.isEmpty()) continue;
+                List<OpenCodeAgentQuestions.QuestionOption> options = new ArrayList<>();
+                for (JsonNode option : prompt.path("options")) {
+                    String label = option.path("label").asText("").strip();
+                    if (!label.isEmpty()) {
+                        options.add(new OpenCodeAgentQuestions.QuestionOption(label,
+                                option.path("description").asText("").strip()));
+                    }
+                }
+                prompts.add(new OpenCodeAgentQuestions.Prompt(question,
+                        prompt.path("header").asText("").strip(), options,
+                        prompt.path("multiple").asBoolean(false),
+                        prompt.path("custom").asBoolean(true)));
+            }
+            if (prompts.isEmpty()) {
+                // Nothing presentable: the tool call carried no questions, so
+                // fail it now instead of parking the turn on an empty ask.
+                pendingQuestionIds.remove(requestId);
+                rejectQuestionRequest(requestId);
+                return;
+            }
+            OpenCodeAgentQuestions.AgentQuestion ask = new OpenCodeAgentQuestions.AgentQuestion(
+                    requestId, sessionId, List.copyOf(prompts));
+            OpenCodeAgentQuestions.present(ask,
+                    answers -> {
+                        synchronized (this) {
+                            pendingQuestionIds.remove(requestId);
+                        }
+                        replyQuestionRequest(requestId, answers);
+                    },
+                    () -> {
+                        synchronized (this) {
+                            pendingQuestionIds.remove(requestId);
+                        }
+                        rejectQuestionRequest(requestId);
+                    });
+        }
+
+        /**
+         * The ask settled without this client's answer: another client replied
+         * or rejected it, or the turn aborted server-side. Drop any pending
+         * presentation so the chat stops waiting for input for it.
+         */
+        private synchronized void handleQuestionSettled(JsonNode properties) {
+            String requestId = properties.path("requestID").asText("");
+            if (!requestId.isEmpty()) {
+                pendingQuestionIds.remove(requestId);
+                OpenCodeAgentQuestions.drop(requestId);
+            }
+        }
+
+        /**
+         * Answer the parked question request. Runs on the chat's input thread,
+         * so the POST is asynchronous; a failure only notifies, leaving the
+         * watchdogs (active again once the pending id is cleared) to bound the
+         * turn.
+         */
+        private void replyQuestionRequest(String requestId, List<List<String>> answers) {
+            if (requestId.isEmpty()) return;
+            ObjectNode body = objectMapper.createObjectNode();
+            ArrayNode answerNodes = body.putArray("answers");
+            for (List<String> answer : answers) {
+                ArrayNode entry = answerNodes.addArray();
+                answer.forEach(entry::add);
+            }
+            postQuestionDecision("/question/" + requestId + "/reply", body.toString(),
+                    "deliver the question answer");
+        }
+
+        /** Dismiss the parked question request; same non-blocking shape as the reply. */
+        private void rejectQuestionRequest(String requestId) {
+            if (requestId.isEmpty()) return;
+            postQuestionDecision("/question/" + requestId + "/reject", "{}",
+                    "dismiss the question");
+        }
+
+        private void postQuestionDecision(String path, String body, String action) {
+            try {
+                HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                        .header("content-type", "application/json")
+                        .timeout(ABORT_TIMEOUT)
+                        .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                        .build();
+                httpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+                        .completeOnTimeout(null, ABORT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                        .whenComplete((response, error) -> {
+                            boolean failed = error != null || response == null
+                                    || response.statusCode() / 100 != 2;
+                            if (failed && activity != null) {
+                                activity.onNotice("[OpenCode] could not " + action
+                                        + "; the turn keeps waiting and ends at its deadline.");
+                            }
+                        });
+            } catch (RuntimeException ignored) {
+                // Best effort: the watchdogs still bound the turn.
+            }
+        }
+
+        /** True while the turn is parked on at least one unanswered agent question. */
+        synchronized boolean hasPendingQuestion() {
+            return !pendingQuestionIds.isEmpty();
+        }
+
+        /**
+         * Recover asks the dead event stream can no longer announce: while the
+         * turn parks on a question with no live bus, poll the question API
+         * directly every few seconds so a missed or lost ask still reaches the
+         * chat.
+         */
+        synchronized void pollPendingQuestions(long now) {
+            if (now - lastQuestionPollNanos < QUESTION_POLL_INTERVAL.toNanos()) return;
+            lastQuestionPollNanos = now;
+            try {
+                HttpResponse<String> response = httpClient.send(
+                        HttpRequest.newBuilder(URI.create(baseUrl + "/question"))
+                                .timeout(ABORT_TIMEOUT)
+                                .GET()
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (response.statusCode() / 100 != 2) return;
+                JsonNode root = objectMapper.readTree(response.body());
+                JsonNode data = root.path("data").isArray() ? root.path("data") : root;
+                if (!data.isArray()) return;
+                for (JsonNode request : data) {
+                    if (!sessionId.equals(request.path("sessionID").asText(""))) continue;
+                    handleQuestionAsk(request);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException | RuntimeException ignored) {
+                // The next poll retries; the turn deadline still bounds the wait.
+            }
+        }
+
+        /**
          * Called every watch-loop tick: when the event bus still flows but no
          * visible output (text or reasoning deltas, part updates, tool or token
          * progress) crossed for the idle timeout, tell the caller once. Silence
@@ -748,6 +1007,80 @@ final class OpenCodeServeClient implements AutoCloseable {
             }
         }
 
+        /**
+         * A {@code session.status} frame. {@code retry} frames are the server's
+         * provider-retry loop announcing itself: the provider asked the server to
+         * come back later (429/rate-limit/quota/5xx). Retries are legitimate for
+         * transient failures, so each one notifies and refreshes the output clock;
+         * a retry whose evidence names a terminal provider failure (quota/usage
+         * limit — see {@link #isTerminalRetry}) never succeeds however often the
+         * server retries it, so the turn is failed instead of silently parking
+         * until the turn deadline.
+         */
+        private void handleStatus(JsonNode status) {
+            if (stopped || !"retry".equals(status.path("type").asText(""))) return;
+            int attempt = status.path("attempt").asInt(0);
+            String message = status.path("message").asText("");
+            JsonNode action = status.path("action");
+            long next = status.path("next").asLong(0);
+            // Retry frames are provider interaction, not silence: they keep the
+            // output-stall watchdog honest while the server waits out its backoff.
+            lastOutputNanos.set(System.nanoTime());
+            if (activity != null && attempt > highestRetryAttempt) {
+                highestRetryAttempt = attempt;
+                String detail = message.isBlank()
+                        ? (action.isMissingNode() || action.isNull()
+                                ? "provider asked to retry" : action.path("title").asText(""))
+                        : message;
+                activity.onNotice("[OpenCode] provider retry attempt " + attempt
+                        + (detail.isBlank() ? "" : ": " + trimForError(detail))
+                        + (next > 0 ? "; next attempt at " + java.time.Instant.ofEpochMilli(next) : ""));
+            }
+            if (!retryTerminalFailure && isTerminalRetry(message, action)) {
+                retryTerminalFailure = true;
+                retryTerminalAfterEpochSecond = next > 0 ? Math.floorDiv(next, 1000L) : 0L;
+            }
+        }
+
+        /**
+         * True when this retry frame's evidence names a failure the server's
+         * remaining retries cannot fix — quota/usage limits and billing, the
+         * same signal other providers surface as a quota message. Transient
+         * shapes (rate limit, overload, 5xx) stay notifications: the retry may
+         * legitimately recover. Structured signals only, never model prose.
+         */
+        private static boolean isTerminalRetry(String message, JsonNode action) {
+            String reason = action == null || action.isMissingNode() || action.isNull()
+                    ? "" : action.path("reason").asText("");
+            if ("free_tier_limit".equals(reason) || "account_rate_limit".equals(reason)) {
+                return true;
+            }
+            FailureKind kind = ProviderResponseFailure.classifyNativeError(message);
+            return kind == FailureKind.QUOTA_EXHAUSTED;
+        }
+
+        /**
+         * The terminal-failure fail signal read from the live retry stream, or
+         * null while the turn has none. The reset hint rides the message so the
+         * caller's usage-limit scheduler can arm on opencode's own reset time.
+         */
+        synchronized ProviderRetryExhaustedException terminalRetryFailure() {
+            if (!retryTerminalFailure) return null;
+            long waitSeconds = Math.max(0, retryTerminalAfterEpochSecond
+                    - java.time.Instant.now().getEpochSecond());
+            String resetHint = retryTerminalAfterEpochSecond > 0
+                    ? " (resets at " + java.time.Instant.ofEpochSecond(retryTerminalAfterEpochSecond) + ")"
+                    : "";
+            return new ProviderRetryExhaustedException(
+                    "OpenCode provider quota or usage limit reached"
+                            + (highestRetryAttempt > 0
+                                    ? " after " + highestRetryAttempt + " provider "
+                                        + (highestRetryAttempt == 1 ? "retry" : "retries")
+                                    : "")
+                            + resetHint,
+                    retryTerminalAfterEpochSecond > 0 ? waitSeconds : null);
+        }
+
         private synchronized void handleTokens(JsonNode info) {
             if (stopped || activity == null || !"assistant".equals(info.path("role").asText(""))) return;
             String infoSession = info.path("sessionID").asText(sessionId);
@@ -757,10 +1090,13 @@ final class OpenCodeServeClient implements AutoCloseable {
             // OpenCode has already normalized cache buckets. Message updates are
             // cumulative snapshots, not increments. REST and SSE share this lock
             // so a late/repeated/stale update cannot count the same usage twice.
+            // OpenCode counts reasoning apart from output; the provider bills both as output.
+            // Reasoning keeps its own counter so a frame that omits one of them is not a drop.
             long[] current = {Math.max(0, tokens.path("input").asLong(0)),
                     Math.max(0, tokens.path("output").asLong(0)),
                     Math.max(0, tokens.path("cache").path("read").asLong(0)),
-                    Math.max(0, tokens.path("cache").path("write").asLong(0))};
+                    Math.max(0, tokens.path("cache").path("write").asLong(0)),
+                    Math.max(0, tokens.path("reasoning").asLong(0))};
             String messageId = info.path("id").asText("");
             // Legacy frames without identity cannot safely be merged with another request.
             boolean newMessage = !messageId.isBlank() && !reportedUsage.containsKey(messageId);
@@ -769,9 +1105,9 @@ final class OpenCodeServeClient implements AutoCloseable {
                 latestUsageMessage = messageId;
                 latestUsageCreated = created;
             }
-            long[] previous = messageId.isBlank() ? new long[4]
-                    : reportedUsage.computeIfAbsent(messageId, key -> new long[4]);
-            long[] delta = new long[4];
+            long[] previous = messageId.isBlank() ? new long[current.length]
+                    : reportedUsage.computeIfAbsent(messageId, key -> new long[current.length]);
+            long[] delta = new long[current.length];
             boolean changed = false;
             for (int i = 0; i < current.length; i++) {
                 delta[i] = Math.max(0, current[i] - previous[i]);
@@ -782,7 +1118,22 @@ final class OpenCodeServeClient implements AutoCloseable {
                 // Grown token counters are generation progress even when no
                 // delta frames stream (reasoning bursts often arrive this way).
                 lastOutputNanos.set(System.nanoTime());
-                activity.onTokenUsage(delta[0], delta[1], delta[2], delta[3]);
+                // The model OpenCode actually ran, which the journal records over the one asked for.
+                String servedProvider = info.path("providerID").asText("");
+                String servedModel = info.path("modelID").asText("");
+                if (!servedProvider.isBlank() && !servedModel.isBlank()) {
+                    activity.onServedModel(servedProvider + "/" + servedModel);
+                }
+                // The message's charge so far (0 inside an OpenCode Go allowance); its growth
+                // belongs to these tokens. A cost that grows without new tokens waits for them.
+                JsonNode cost = info.path("cost");
+                if (cost.isNumber() && Double.isFinite(cost.asDouble())) {
+                    double now = Math.max(0, cost.asDouble());
+                    double before = messageId.isBlank() ? 0 : reportedCost.getOrDefault(messageId, 0.0);
+                    activity.onVendorCost(Math.max(0, now - before));
+                    if (!messageId.isBlank()) reportedCost.put(messageId, Math.max(before, now));
+                }
+                activity.onTokenUsage(delta[0], delta[1] + delta[4], delta[2], delta[3]);
             }
             if (messageId.isBlank() || messageId.equals(latestUsageMessage)) {
                 long input = previous[0];
@@ -1115,13 +1466,17 @@ final class OpenCodeServeClient implements AutoCloseable {
                 .redirectErrorStream(true);
         // OpenCode starts its MCP servers with its own environment, as Claude Code does.
         ClaudeCliClient.withParentSession(builder, processPanel);
+        // Its native shell commands write temp files to the chat's Kompile scratch dir, not /tmp.
+        ClaudeCliClient.withKompileTmp(builder, processPanel);
         injectKompileTools(builder);
         applyPermissionGrants(builder.environment());
-        denyNativeQuestionTool(builder.environment());
         applyProviderApiKey(builder.environment());
+        // After the grants: a worker's wildcard deny replaces the launch's wildcard allow.
+        applyWorkerToolSurface(builder.environment());
         int depth = subagentDepth;
         if (depth > 0) {
             builder.environment().put(SubagentDelegationGuard.DEPTH_ENV, Integer.toString(depth));
+            builder.environment().putAll(subagentEnvironment);
             try {
                 // Last: the task deny must follow every permission rule set above.
                 SubagentContainment.applyLaunchEnvironment("opencode", builder.environment(), workingDirectory);
@@ -1182,6 +1537,10 @@ final class OpenCodeServeClient implements AutoCloseable {
             }
             McpToolInjection.applyLaunchEnvironment(builder.environment(), tools);
             injectedTools = tools;
+            Path gate = memoryGateFile(tools);
+            writeMemoryGate(gate, memoryGateClosed);
+            memoryGateFile = gate;
+            builder.environment().put(MemoryResponseMandate.TOOL_GATE_STATE_ENV, gate.toString());
             if (compactionReload.enabled()) {
                 // The guard plugin hands this file to OpenCode's summarizer when it compacts.
                 Path reload = compactionReloadFile(tools);
@@ -1199,6 +1558,13 @@ final class OpenCodeServeClient implements AutoCloseable {
         injectedTools = null;
         if (tools != null) {
             McpToolInjection.removeTools(tools);
+            memoryGateFile = null;
+            try {
+                Files.deleteIfExists(memoryGateFile(tools));
+            } catch (IOException e) {
+                McpDiagnostics.log("[MCP] Warning: could not delete the OpenCode memory gate: "
+                        + e.getMessage());
+            }
             compactionReload.mirrorTo(null);
             try {
                 Files.deleteIfExists(compactionReloadFile(tools));
@@ -1210,46 +1576,35 @@ final class OpenCodeServeClient implements AutoCloseable {
     }
 
     /**
-     * Deny OpenCode's native {@code question} tool on this server: it parks the
-     * turn until an interactive client answers, and this transport has none —
-     * the turn then hangs with nothing displayed. Kompile's own {@code question}
-     * MCP tool (routed to the chat through the wake bridge) presents the same
-     * question in the chat UI, so the denial tells the model where to ask.
-     */
-    private void denyNativeQuestionTool(Map<String, String> environment) {
-        try {
-            McpToolInjection.denyOpenCodeTools(environment, Set.of("question"));
-        } catch (IOException e) {
-            McpDiagnostics.log("[MCP] Warning: Could not deny the OpenCode question tool: "
-                    + e.getMessage());
-        }
-        try {
-            // Belt and braces: the documented per-tool disable, which works even
-            // where opencode does not consult a permission rule for the tool.
-            // An existing tools object from earlier wiring is extended, not replaced.
-            ObjectNode content = objectMapper.createObjectNode();
-            String current = environment.get(OPENCODE_CONFIG_CONTENT_ENV);
-            if (current != null && !current.isBlank()) {
-                JsonNode parsed = objectMapper.readTree(current);
-                if (parsed != null && parsed.isObject()) {
-                    content = (ObjectNode) parsed;
-                }
-            }
-            JsonNode tools = content.get("tools");
-            ObjectNode toolsNode = tools != null && tools.isObject()
-                    ? (ObjectNode) tools : content.putObject("tools");
-            toolsNode.put("question", false);
-            environment.put(OPENCODE_CONFIG_CONTENT_ENV, objectMapper.writeValueAsString(content));
-        } catch (IOException e) {
-            McpDiagnostics.log("[MCP] Warning: Could not disable the OpenCode question tool: "
-                    + e.getMessage());
-        }
-    }
-
-    /**
      * The launch config's sibling: its name keeps the config's owner pid, so the launch
      * sweep deletes it with the config when this process dies without closing.
      */
+    /** Close or open the guard plugin's memory gate for the running and any later server. */
+    void setMemoryToolGate(boolean closed) {
+        memoryGateClosed = closed;
+        Path gate = memoryGateFile;
+        if (gate == null) return;
+        try {
+            writeMemoryGate(gate, closed);
+        } catch (IOException e) {
+            McpDiagnostics.log("[MCP] Warning: could not update the OpenCode memory gate: " + e.getMessage());
+        }
+    }
+
+    /** Written whole and moved into place, so the plugin never reads half a file. */
+    static void writeMemoryGate(Path gate, boolean closed) throws IOException {
+        Path temp = gate.resolveSibling(gate.getFileName() + ".tmp");
+        Files.writeString(temp, "{\"gate\":" + closed + "}");
+        Files.move(temp, gate, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** Beside the launch config, like {@link #compactionReloadFile}, so the launch sweep removes it. */
+    static Path memoryGateFile(Path launchConfig) {
+        String name = launchConfig.getFileName().toString();
+        String base = name.endsWith(".json") ? name.substring(0, name.length() - 5) : name;
+        return launchConfig.resolveSibling(base + "-memory-gate.json");
+    }
+
     static Path compactionReloadFile(Path launchConfig) {
         String name = launchConfig.getFileName().toString();
         String base = name.endsWith(".json") ? name.substring(0, name.length() - 5) : name;
@@ -1312,6 +1667,83 @@ final class OpenCodeServeClient implements AutoCloseable {
         int slash = model.indexOf('/');
         return slash > 0 ? model.substring(0, slash) : "opencode";
     }
+
+    /**
+     * The Kompile tools a Kompile worker this client serves has loaded from its first
+     * request; null when it serves no Kompile worker.
+     */
+    private volatile List<String> workerPreloadTools;
+
+    void setWorkerPreloadTools(List<String> tools) {
+        workerPreloadTools = tools == null ? null : List.copyOf(tools);
+    }
+
+    /**
+     * Whether a Kompile worker this client serves runs without OpenCode's own system prompt
+     * (≈8.4k characters): the build agent's {@code prompt} replaces it (verified against
+     * 1.18.26), and Kompile's instructions still arrive with the first message. See
+     * WorkerVendorPrompt.
+     */
+    private volatile boolean replaceVendorPrompt;
+
+    void setReplaceVendorPrompt(boolean replace) {
+        replaceVendorPrompt = replace;
+    }
+
+    /** The agent OpenCode's session API runs when a prompt names none. */
+    static final String DEFAULT_AGENT = "build";
+    /** What stands in for OpenCode's own prompt on a worker. */
+    static final String WORKER_AGENT_PROMPT = "You are a Kompile worker agent. Your instructions are the "
+            + "Kompile Chat system instructions at the start of your first message; follow them, and use "
+            + "only the tools you are given.";
+
+    /**
+     * A Kompile worker loads no OpenCode tool: every tool is denied but Kompile's
+     * ({@code kompile_*}), which OpenCode then drops from the model's list (verified against
+     * 1.18.26). OpenCode has no deferred loading, so the Kompile server it starts (with this
+     * environment) lists only the preload plus activate_tools and announces each activation
+     * with {@code tools/list_changed}, which OpenCode re-reads.
+     */
+    void applyWorkerToolSurface(Map<String, String> environment) {
+        List<String> preload = workerPreloadTools;
+        if (preload == null) return;
+        WorkerToolSurface.applyEnvironment(environment, preload, WorkerToolSurface.Loader.ACTIVATE);
+        try {
+            ObjectNode content = null;
+            String current = environment.get(OPENCODE_CONFIG_CONTENT_ENV);
+            if (current != null && !current.isBlank()) {
+                JsonNode parsed = objectMapper.readTree(current);
+                if (parsed != null && parsed.isObject()) content = (ObjectNode) parsed;
+            }
+            if (content == null) content = objectMapper.createObjectNode();
+            // OpenCode's last matching rule wins: the wildcard deny first, Kompile's tools
+            // after it, then the narrower denies the launch already carried. A narrower allow
+            // is dropped: it would hand an OpenCode tool back to the worker.
+            ObjectNode rules = objectMapper.createObjectNode();
+            rules.put("*", "deny");
+            rules.put(KOMPILE_TOOL_PATTERN, "allow");
+            JsonNode existing = content.get("permission");
+            if (existing != null && existing.isObject()) {
+                existing.fields().forEachRemaining(rule -> {
+                    if (!"*".equals(rule.getKey()) && !KOMPILE_TOOL_PATTERN.equals(rule.getKey())
+                            && "deny".equals(rule.getValue().asText(""))) {
+                        rules.set(rule.getKey(), rule.getValue());
+                    }
+                });
+            }
+            content.set("permission", rules);
+            if (replaceVendorPrompt) {
+                content.withObject("/agent/" + DEFAULT_AGENT).put("prompt", WORKER_AGENT_PROMPT);
+            }
+            environment.put(OPENCODE_CONFIG_CONTENT_ENV, objectMapper.writeValueAsString(content));
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not restrict the OpenCode worker to Kompile's tools: "
+                    + e.getMessage(), e);
+        }
+    }
+
+    /** OpenCode's name pattern for the Kompile MCP server's tools. */
+    static final String KOMPILE_TOOL_PATTERN = "kompile_*";
 
     void applyPermissionGrants(Map<String, String> environment) {
         try {

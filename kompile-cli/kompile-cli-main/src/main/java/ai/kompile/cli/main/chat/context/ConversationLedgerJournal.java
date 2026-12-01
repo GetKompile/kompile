@@ -124,12 +124,19 @@ final class ConversationLedgerJournal {
 
     /** expectedVersion concerns conversation state; revision also orders native bindings. */
     void append(long expectedVersion, long newVersion, String kind, Object payload) throws IOException {
-        // An interrupted writing thread makes every FileChannel operation fail with a
-        // message-less ClosedByInterruptException (turn cancellation leaves the flag set).
-        // Refuse before touching the journal: no bytes are written, the state is never
-        // poisoned, and the interruption signal stays available to the caller.
-        if (Thread.currentThread().isInterrupted())
-            throw new IOException("Conversation journal append skipped: the writing thread is interrupted");
+        // A set interrupt flag makes every FileChannel operation fail with a
+        // message-less ClosedByInterruptException (turn cancellation leaves the
+        // flag set; the restart handoff leaves it set on the first append after
+        // a resume). Refusing here kept the journal unpoisoned but DROPPED the
+        // record: the persisted ledger diverged from the wire history, and
+        // every later replay (resume, interruption repair) missed the
+        // provider's prompt cache and re-prefilled the whole conversation as
+        // one cache write. Clear the flag for the append instead, write
+        // interrupt-free, and restore the signal afterwards — the same
+        // contract {@link #rollbackRecovery(long, IOException, IOException)}
+        // already applies to its recovery I/O. An interrupt arriving mid-write
+        // still closes the channel and is handled by the rollback below.
+        boolean pendingInterrupt = Thread.interrupted();
         try {
             locked(() -> {
                 installPending();
@@ -174,6 +181,8 @@ final class ConversationLedgerJournal {
             // warning must still name what failed instead of printing "null".
             throw new IOException("Conversation journal append failed: "
                     + failure.getClass().getSimpleName(), failure);
+        } finally {
+            if (pendingInterrupt) Thread.currentThread().interrupt();
         }
     }
 
@@ -547,8 +556,7 @@ final class ConversationLedgerJournal {
     }
 
     private static void safe(Path path) throws IOException {
-        for (Path current = path.toAbsolutePath(); current != null; current = current.getParent())
-            if (Files.isSymbolicLink(current)) throw new IOException("Symlinked conversation path: " + current);
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlinked conversation path");
     }
 
     private static void writeFully(FileChannel channel, byte[] bytes) throws IOException {

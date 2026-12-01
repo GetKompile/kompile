@@ -8,7 +8,7 @@ Scope: `kompile-cli/kompile-cli-main`, package `ai.kompile.cli.main.chat`.
 - `/model failover` (alias `/model ladder`) opens the chat fallback wizard; `/model ladder status` inspects it without opening a wizard.
 - `/subagent-config failover` opens the independent child fallback wizard. The bare `/subagent-config` wizard also offers failover configuration; `/subagent-config status` includes it.
 - Both editors stage add/remove/reorder/enable changes until Save. Cancel changes nothing. Each route selects provider, authentication route, an existing named credential (or native login), model and supported thinking effort. Add credentials with `/auth` first. Fallback files store references, never credential values.
-- Chat uses the existing global → project → session ladder precedence. Child defaults live in `~/.kompile/config/subagent-config.json`; runtime cooldowns/history are isolated under each child's durable session id.
+- Chat uses global (`~/.kompile/model-ladder.json`) → session (`~/.kompile/conversations/<id>.model-ladder.json`) ladder precedence (with read-only fallback to a legacy project ladder only when no global ladder exists yet). Child defaults live in `~/.kompile/config/subagent-config.json`; runtime cooldowns/history are isolated under each child's durable session id.
 
 ## Continuation and safety
 
@@ -100,11 +100,12 @@ The ladder therefore owns its own layered file (`SessionModelLadder`,
 | Layer | Path | Purpose |
 |---|---|---|
 | global | `~/.kompile/model-ladder.json` | default ladder for every session |
-| project | `<project>/.kompile/model-ladder.json` | project default |
 | session | `~/.kompile/conversations/<id>.model-ladder.json` | per-session override + runtime state |
 
-Later layers override earlier ones, and the most specific readable layer owns
-persistence, so an edit lands where the user's intent lives. Runtime failover
+Later layers override earlier ones, and edits always land in the explicitly chosen
+most specific layer (`session` inside a chat, else `global`). A legacy
+`<project>/.kompile/model-ladder.json` is consulted only as a read-only fallback when
+no global ladder exists yet, and is never written to. Runtime failover
 state (active rung, cooldowns, swap history) lives in the same file as the
 session layer and is never merged upward from a broader layer.
 

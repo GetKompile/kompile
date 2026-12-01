@@ -145,6 +145,32 @@ class SystemPressureMonitorTest {
         }
     }
 
+    @Test void idleEmptyTargetsRespectsPollIntervalInsteadOfScanningEveryTick() {
+        var targetPolls = new java.util.concurrent.atomic.AtomicInteger();
+        var now = new java.util.concurrent.atomic.AtomicLong(10_000L);
+        var settings = new SystemPressureConfig.Settings(true, 5_000L, 3, 30_000L, 10, 1, 0.5, Map.of("ram", 90.0));
+        try (var monitor = new SystemPressureMonitor(
+                () -> settings,
+                () -> Map.of(),
+                s -> {
+                    targetPolls.incrementAndGet();
+                    return List.of();
+                },
+                (id, reason) -> false,
+                now::get)) {
+            monitor.check();
+            assertEquals(1, targetPolls.get());
+            now.addAndGet(1_000L);
+            monitor.check();
+            now.addAndGet(1_000L);
+            monitor.check();
+            assertEquals(1, targetPolls.get(), "empty targets must still obey intervalMs");
+            now.addAndGet(3_000L);
+            monitor.check();
+            assertEquals(2, targetPolls.get(), "next poll runs once intervalMs elapses");
+        }
+    }
+
     @Test void nonfiniteReadingsAndLongSamplingGapsDoNotCarryHistory() {
         try (Fixture f = new Fixture()) {
             f.sample(95); f.sample(95); f.sample(Double.NaN); f.sample(95); f.sample(95);

@@ -10,7 +10,9 @@
 #
 # Variants:
 #   cli-only      — CLI plus optional backend-bearing local serving JARs
+#   cli-harness   — slim backend-agnostic CLI + slim chat webapp; zero ND4J/Hibernate/Anserini
 #   cli-remote    — model-free remote request CLI + JVM wrapper; no chat, no backend
+#   local-runtime — downloadable backend-coupled local runtime companion (ND4J/embeddings/graph)
 #   local         — CLI + native local execution workers; no staging/web/batch server
 #   full          — CLI native + all service exec JARs + bundled Java runtime
 #   hosted        — CLI + app-main + staging (for API-key/hosted LLM users)
@@ -137,7 +139,7 @@ fi
 if [ -z "${VARIANT}" ]; then
     echo "Usage: $0 <variant> [options]"
     echo ""
-    echo "Variants: cli-only, cli-remote, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+    echo "Variants: cli-only, cli-harness, cli-remote, local-runtime, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
     exit 1
 fi
 
@@ -168,7 +170,16 @@ case "$(uname -m)" in
     aarch64|arm64)  ARCH="arm64" ;;
     *)              ARCH="$(uname -m)" ;;
 esac
-PLATFORM="${PLATFORM_OVERRIDE:-${OS}-${ARCH}}"
+# cli-harness --jars-only is pure JVM and backend-agnostic; default to platform-neutral 'any'
+# unless a release lane explicitly pins --platform <os-arch>. Native cli-harness (without
+# --jars-only) produces platform-specific GraalVM native images plus JVM JAR fallbacks.
+if [ -n "${PLATFORM_OVERRIDE}" ]; then
+    PLATFORM="${PLATFORM_OVERRIDE}"
+elif [ "${VARIANT}" = "cli-harness" ] && [ "${JARS_ONLY}" = true ]; then
+    PLATFORM="any"
+else
+    PLATFORM="${OS}-${ARCH}"
+fi
 EXE_SUFFIX=""
 case "${PLATFORM}" in
     windows-*) EXE_SUFFIX=".exe" ;;
@@ -198,6 +209,10 @@ BUNDLE_RUNTIME=true        # jlink runtime for JVM fallback/product services
 INCLUDE_CLI_JAR=true       # shaded CLI/JBang fallback
 INCLUDE_PRODUCT_EXTRAS=true # web personas, SDK server, C/Python bindings, app config
 CHAT_JAR=false             # lib/kompile-chat.jar only (CLI web handoff; no native, no runtime)
+HARNESS_CLI=false          # lib/kompile-cli.jar from slim kompile-cli-harness (no ND4J/Spring/Graph)
+CHAT_HARNESS_JAR=false     # lib/kompile-chat-harness.jar (slim Angular chat webapp; no ND4J/Hibernate)
+CHAT_HARNESS_NATIVE=false  # bin/kompile-chat GraalVM native image from kompile-app-chat-harness
+LOCAL_RUNTIME_COMPANION=false # lib/kompile-local-runtime.jar companion overlay archive
 ND4J_BACKEND=""            # Java backend artifact; empty = no local models
 KOMPILE_BACKEND_PROFILE="" # exact root-POM profile matching the DL4J classifier matrix
 CUDA_FLAG=""               # -Dkompile.cuda: true = NVIDIA (CPU fallback + NVIDIA redists), zluda = AMD (CPU fallback only)
@@ -215,6 +230,49 @@ case "${VARIANT}" in
         # carries the chat exec JAR. Server personas (app-main, crawl-manager),
         # the chat native image, and the bundled runtime stay excluded.
         CHAT_JAR=true
+        ;;
+    cli-harness)
+        # Slim, backend-agnostic CLI harness + slim chat webapp (Angular chat SPA).
+        # Zero ND4J, DL4J, JavaCPP, Anserini/Lucene, Spring/Hibernate/H2, or local
+        # graph/ingest engines. Pair with local-runtime on demand for local models.
+        # With --jars-only: portable 'any' ZIP (zero-JDK JBang fallback launchers).
+        # Without --jars-only: dual-form GraalVM native binaries + JVM JAR fallback.
+        if [ "${JARS_ONLY}" = true ]; then
+            CLI_NATIVE=false
+            CHAT_HARNESS_NATIVE=false
+        elif [ "${SKIP_NATIVE}" = true ] \
+                && [ ! -f "kompile-cli/kompile-cli-harness/target/kompile-cli-harness${EXE_SUFFIX}" ] \
+                && [ ! -f "kompile-app/kompile-app-parent/kompile-app-chat-harness/target/kompile-chat${EXE_SUFFIX}" ]; then
+            JARS_ONLY=true
+            CLI_NATIVE=false
+            CHAT_HARNESS_NATIVE=false
+        else
+            CLI_NATIVE=true
+            CHAT_HARNESS_NATIVE=true
+        fi
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=true
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        HARNESS_CLI=true
+        CHAT_HARNESS_JAR=true
+        ;;
+    local-runtime)
+        # Downloadable backend-coupled companion overlay for slim cli-harness installs:
+        # supplies lib/kompile-local-runtime.jar plus optional serving workers.
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        LOCAL_RUNTIME_COMPANION=true
+        ND4J_BACKEND="nd4j-native"
+        KOMPILE_BACKEND_PROFILE="cpu"
         ;;
     cli-remote)
         # Model-free remote request CLI only. No chat handoff, no backend, no
@@ -284,7 +342,7 @@ case "${VARIANT}" in
         ;;
     *)
         echo "Unknown variant: ${VARIANT}" >&2
-        echo "Valid: cli-only, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
+        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
         exit 1
         ;;
 esac
@@ -327,7 +385,9 @@ fi
 if [ "${JARS_ONLY}" = true ]; then
     CLI_NATIVE=false
     SERVER_JARS_ONLY=true
-    INCLUDE_CLI_JAR=true
+    if [ "${LOCAL_RUNTIME_COMPANION}" != true ]; then
+        INCLUDE_CLI_JAR=true
+    fi
 fi
 
 if [ -n "${SDK_CLASSIFIER_OVERRIDE}" ]; then
@@ -483,6 +543,16 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             if [ "${CHAT_JAR}" = true ]; then
                 JAVA_BUILD_MODULES+=",:kompile-app-chat"
             fi
+            JAVA_BUILD_ALSO_MAKE=true
+            ;;
+        cli-harness)
+            # Slim backend-agnostic CLI harness + slim Angular chat webapp.
+            JAVA_BUILD_MODULES=":kompile-cli-harness,:kompile-app-chat-harness,:kompile-cli-remote"
+            JAVA_BUILD_ALSO_MAKE=true
+            ;;
+        local-runtime)
+            # Backend-coupled local runtime companion + optional serving workers.
+            JAVA_BUILD_MODULES=":kompile-local-runtime,:kompile-app-subprocess-serving,:kompile-pipeline-serving"
             JAVA_BUILD_ALSO_MAKE=true
             ;;
         cli-remote)
@@ -695,8 +765,22 @@ if [ "${SKIP_NATIVE}" = false ]; then
         fi
     }
 
-    # CLI native (always)
-    if [ "${CLI_NATIVE}" = true ]; then
+    # CLI native (always when CLI_NATIVE=true; slim harness builds kompile-cli-harness)
+    if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = true ]; then
+        HARNESS_CLI_TARGET="kompile-cli/kompile-cli-harness/target/kompile-cli-harness${EXE_SUFFIX}"
+        if [ -f "${HARNESS_CLI_TARGET}" ] && [ "${SKIP_JAVA_BUILD}" = true ]; then
+            echo "  kompile-cli-harness: using existing binary"
+        else
+            echo "  kompile-cli-harness: building native image..."
+            (
+                cd kompile-cli/kompile-cli-harness
+                "${MVN}" package "${NATIVE_BUILD_FLAG}" -DskipTests "${MAVEN_BUILD_ARGS[@]}" \
+                    2>&1 | tee /tmp/kompile-cli-harness-native.log
+            ) &
+            PIDS+=($!)
+            throttle_native_build
+        fi
+    elif [ "${CLI_NATIVE}" = true ]; then
         CLI_TARGET="kompile-cli/kompile-cli-main/target/kompile-cli-main${EXE_SUFFIX}"
         if [ -f "${CLI_TARGET}" ] && [ "${SKIP_JAVA_BUILD}" = true ]; then
             echo "  kompile-cli: using existing binary"
@@ -712,9 +796,26 @@ if [ "${SKIP_NATIVE}" = false ]; then
         fi
     fi
 
+    # Slim chat harness native image (kompile-app-chat-harness -> bin/kompile-chat)
+    if [ "${CHAT_HARNESS_NATIVE}" = true ] && [ "${JARS_ONLY}" = false ]; then
+        CHAT_HARNESS_TARGET="kompile-app/kompile-app-parent/kompile-app-chat-harness/target/kompile-chat${EXE_SUFFIX}"
+        if [ -f "${CHAT_HARNESS_TARGET}" ] && [ "${SKIP_JAVA_BUILD}" = true ]; then
+            echo "  kompile-app-chat-harness: using existing binary"
+        else
+            echo "  kompile-app-chat-harness: building native image..."
+            (
+                cd kompile-app/kompile-app-parent/kompile-app-chat-harness
+                "${MVN}" package "${NATIVE_BUILD_FLAG}" -DskipTests "${MAVEN_BUILD_ARGS[@]}" \
+                    2>&1 | tee /tmp/kompile-app-chat-harness-native.log
+            ) &
+            PIDS+=($!)
+            throttle_native_build
+        fi
+    fi
+
     # Standalone model CLI native. The main CLI delegates model operations to this
     # sibling process; a native parent must have the native child in the same distro.
-    if [ "${CLI_NATIVE}" = true ]; then
+    if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ]; then
         MODEL_CLI_TARGET="kompile-cli/kompile-model-cli/target/kompile-model${EXE_SUFFIX}"
         if [ -f "${MODEL_CLI_TARGET}" ] && [ "${SKIP_JAVA_BUILD}" = true ]; then
             echo "  kompile-model: using existing binary"
@@ -732,7 +833,7 @@ if [ "${SKIP_NATIVE}" = false ]; then
 
     # Standalone model-free remote request CLI native. Same sibling-image contract:
     # the exec jar is the jar-fallback form; native dists prefer bin/kompile-remote.
-    if [ "${CLI_NATIVE}" = true ]; then
+    if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ]; then
         REMOTE_CLI_TARGET="kompile-cli/kompile-cli-remote/target/kompile-remote${EXE_SUFFIX}"
         if [ -f "${REMOTE_CLI_TARGET}" ] && [ "${SKIP_JAVA_BUILD}" = true ]; then
             echo "  kompile-remote: using existing binary"
@@ -751,7 +852,7 @@ if [ "${SKIP_NATIVE}" = false ]; then
     # Every native CLI distribution carries kompile-agent: `kompile spin` and
     # `kompile agent` delegate to it even in cli-only/local variants. Product
     # distributions additionally carry the app/component CLIs.
-    if [ "${CLI_NATIVE}" = true ]; then
+    if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ]; then
         DELEGATED_CLIS=("kompile-cli/kompile-agent-cli:kompile-agent")
         if [ "${INCLUDE_PRODUCT_EXTRAS}" = true ]; then
             DELEGATED_CLIS+=(
@@ -993,7 +1094,11 @@ fi
 
 # Copy the native CLI when the native tier is selected (canonical name: bin/kompile;
 # back-compat symlink: bin/kompile-cli).
-CLI_BIN="kompile-cli/kompile-cli-main/target/kompile-cli-main${EXE_SUFFIX}"
+if [ "${HARNESS_CLI}" = true ]; then
+    CLI_BIN="kompile-cli/kompile-cli-harness/target/kompile-cli-harness${EXE_SUFFIX}"
+else
+    CLI_BIN="kompile-cli/kompile-cli-main/target/kompile-cli-main${EXE_SUFFIX}"
+fi
 if [ "${CLI_NATIVE}" = true ] && [ -f "${CLI_BIN}" ]; then
     cp "${CLI_BIN}" "${DIST_DIR}/bin/kompile${EXE_SUFFIX}"
     chmod +x "${DIST_DIR}/bin/kompile${EXE_SUFFIX}"
@@ -1005,6 +1110,24 @@ if [ "${CLI_NATIVE}" = true ] && [ -f "${CLI_BIN}" ]; then
         ln -sf kompile "${DIST_DIR}/bin/kompile-cli"
         echo "  bin/kompile ($(du -h "${CLI_BIN}" | cut -f1)) + bin/kompile-cli symlink"
     fi
+    if [ "${HARNESS_CLI}" = true ]; then
+        HARNESS_LIB_COUNT=0
+        for hlib in kompile-cli/kompile-cli-harness/target/lib/* kompile-cli/kompile-cli-harness/target/lib*.so; do
+            [ -f "${hlib}" ] || continue
+            cp -an "${hlib}" "${DIST_DIR}/lib/" 2>/dev/null || true
+            HARNESS_LIB_COUNT=$((HARNESS_LIB_COUNT + 1))
+        done
+        if [ "${HARNESS_LIB_COUNT}" -gt 0 ]; then
+            echo "  lib/ (+${HARNESS_LIB_COUNT} slim CLI native runtime/shim libraries)"
+        fi
+        # Keep JVM fallback wrappers beside native bin/kompile so local-runtime overlays and
+        # KOMPILE_FORCE_JVM=1 work seamlessly without overwriting bin/kompile.
+        cp "kompile-dist/src/main/scripts/kompile.sh" "${DIST_DIR}/bin/kompile.sh"
+        chmod +x "${DIST_DIR}/bin/kompile.sh"
+        if [ -f "kompile-dist/src/main/scripts/kompile.cmd" ]; then
+            cp "kompile-dist/src/main/scripts/kompile.cmd" "${DIST_DIR}/bin/kompile.cmd"
+        fi
+    fi
 fi
 if [ "${CLI_NATIVE}" = true ] && [ ! -x "${DIST_DIR}/bin/kompile${EXE_SUFFIX}" ]; then
     echo "  ERROR: required CLI native binary is missing: ${CLI_BIN}" >&2
@@ -1013,15 +1136,15 @@ fi
 
 # The model CLI is a sibling native image, not a classpath entry. Native
 # distributions must ship it beside the main CLI for model commands and MCP conversion
-# to stay on the native child-process ABI.
+# to stay on the native child-process ABI. Slim cli-harness omits it.
 MODEL_CLI_BIN="kompile-cli/kompile-model-cli/target/kompile-model${EXE_SUFFIX}"
-if [ "${CLI_NATIVE}" = true ] && [ -f "${MODEL_CLI_BIN}" ]; then
+if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ] && [ -f "${MODEL_CLI_BIN}" ]; then
     cp "${MODEL_CLI_BIN}" "${DIST_DIR}/bin/kompile-model${EXE_SUFFIX}"
     chmod +x "${DIST_DIR}/bin/kompile-model${EXE_SUFFIX}"
     normalize_elf_portability "${DIST_DIR}/bin/kompile-model${EXE_SUFFIX}"
     echo "  bin/kompile-model${EXE_SUFFIX} ($(du -h "${MODEL_CLI_BIN}" | cut -f1))"
 fi
-if [ "${CLI_NATIVE}" = true ] && [ ! -x "${DIST_DIR}/bin/kompile-model${EXE_SUFFIX}" ]; then
+if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ] && [ ! -x "${DIST_DIR}/bin/kompile-model${EXE_SUFFIX}" ]; then
     echo "  ERROR: required model CLI native binary is missing: ${MODEL_CLI_BIN}" >&2
     exit 1
 fi
@@ -1029,7 +1152,7 @@ fi
 # The remote request CLI is the same sibling-image contract: native preferred,
 # exec jar fallback (lib/kompile-remote.jar is copied below with the other jars).
 REMOTE_CLI_BIN="kompile-cli/kompile-cli-remote/target/kompile-remote${EXE_SUFFIX}"
-if [ "${CLI_NATIVE}" = true ] && [ -f "${REMOTE_CLI_BIN}" ]; then
+if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ] && [ -f "${REMOTE_CLI_BIN}" ]; then
     cp "${REMOTE_CLI_BIN}" "${DIST_DIR}/bin/kompile-remote${EXE_SUFFIX}"
     chmod +x "${DIST_DIR}/bin/kompile-remote${EXE_SUFFIX}"
     normalize_elf_portability "${DIST_DIR}/bin/kompile-remote${EXE_SUFFIX}"
@@ -1038,8 +1161,21 @@ fi
 
 # Copy the shaded CLI uber JAR into lib/ for the JVM/JBang tier (and for the
 # existing native distributions that expose a JVM fallback). The cli-remote
-# variant is remote-only and must not carry the backend-bearing main CLI.
-if [ "${INCLUDE_CLI_JAR}" = true ] && [ "${VARIANT}" != "cli-remote" ]; then
+# variant is remote-only and local-runtime is a companion overlay.
+if [ "${HARNESS_CLI}" = true ]; then
+    HARNESS_SHADED_JAR="kompile-cli/kompile-cli-harness/target/kompile-cli-harness-${VERSION}-shaded.jar"
+    if [ ! -f "${HARNESS_SHADED_JAR}" ]; then
+        HARNESS_SHADED_JAR=$(find kompile-cli/kompile-cli-harness/target -maxdepth 1 \
+            -name '*-shaded.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${HARNESS_SHADED_JAR}" ] && [ -f "${HARNESS_SHADED_JAR}" ]; then
+        cp "${HARNESS_SHADED_JAR}" "${DIST_DIR}/lib/kompile-cli.jar"
+        echo "  lib/kompile-cli.jar ← slim harness ($(du -h "${HARNESS_SHADED_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: cli-harness distribution requires kompile-cli-harness-*-shaded.jar" >&2
+        exit 1
+    fi
+elif [ "${INCLUDE_CLI_JAR}" = true ] && [ "${VARIANT}" != "cli-remote" ]; then
     CLI_SHADED_JAR="kompile-cli/kompile-cli-main/target/kompile-cli-main-${VERSION}-shaded.jar"
     if [ -f "${CLI_SHADED_JAR}" ]; then
         cp "${CLI_SHADED_JAR}" "${DIST_DIR}/lib/kompile-cli.jar"
@@ -1055,7 +1191,21 @@ if [ "${INCLUDE_CLI_JAR}" = true ] && [ "${VARIANT}" != "cli-remote" ]; then
         fi
     fi
 fi
-if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
+if [ "${LOCAL_RUNTIME_COMPANION}" = true ]; then
+    LOCAL_RT_JAR="kompile-cli/kompile-local-runtime/target/kompile-local-runtime-${VERSION}-shaded.jar"
+    if [ ! -f "${LOCAL_RT_JAR}" ]; then
+        LOCAL_RT_JAR=$(find kompile-cli/kompile-local-runtime/target -maxdepth 1 \
+            -name '*-shaded.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${LOCAL_RT_JAR}" ] && [ -f "${LOCAL_RT_JAR}" ]; then
+        cp "${LOCAL_RT_JAR}" "${DIST_DIR}/lib/kompile-local-runtime.jar"
+        echo "  lib/kompile-local-runtime.jar ($(du -h "${LOCAL_RT_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: local-runtime companion requires kompile-local-runtime-*-shaded.jar" >&2
+        exit 1
+    fi
+fi
+if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
     echo "  ERROR: JVM distribution requires lib/kompile-cli.jar" >&2
     exit 1
 fi
@@ -1094,7 +1244,7 @@ fi
 # The JBang wrapper is also installed as bin/kompile so a jars-only archive
 # keeps the canonical command name without shadowing native bin/kompile. In a
 # cli-remote archive it resolves lib/kompile-remote.jar (see kompile.sh).
-if [ "${JARS_ONLY}" = true ]; then
+if [ "${JARS_ONLY}" = true ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ]; then
     CLI_WRAPPER_SRC="kompile-dist/src/main/scripts/kompile.sh"
     if [ ! -f "${CLI_WRAPPER_SRC}" ]; then
         echo "  ERROR: missing JBang CLI wrapper: ${CLI_WRAPPER_SRC}" >&2
@@ -1103,7 +1253,12 @@ if [ "${JARS_ONLY}" = true ]; then
     cp "${CLI_WRAPPER_SRC}" "${DIST_DIR}/bin/kompile.sh"
     cp "${CLI_WRAPPER_SRC}" "${DIST_DIR}/bin/kompile"
     chmod +x "${DIST_DIR}/bin/kompile.sh" "${DIST_DIR}/bin/kompile"
-    echo "  bin/kompile + bin/kompile.sh (JBang/JVM wrapper)"
+    if [ -f "kompile-dist/src/main/scripts/kompile.cmd" ]; then
+        cp "kompile-dist/src/main/scripts/kompile.cmd" "${DIST_DIR}/bin/kompile.cmd"
+        echo "  bin/kompile + bin/kompile.sh + bin/kompile.cmd (cross-platform JVM wrapper)"
+    else
+        echo "  bin/kompile + bin/kompile.sh (JBang/JVM wrapper)"
+    fi
 fi
 
 # Copy app-main (native binary: bin/kompile-server; back-compat symlink: bin/kompile-app-main)
@@ -1238,8 +1393,12 @@ if [ "${LOCAL_RUNTIME}" = true ]; then
         fi
 
         if [ "${RUNTIME_SHIPPED}" = false ]; then
-            echo "  ERROR: ${RUNTIME_ARTIFACT} worker is missing in the selected form" >&2
-            exit 1
+            if [ "${LOCAL_RUNTIME_COMPANION}" = true ]; then
+                echo "  NOTE: ${RUNTIME_ARTIFACT} exec jar not built — optional in local-runtime companion"
+            else
+                echo "  ERROR: ${RUNTIME_ARTIFACT} worker is missing in the selected form" >&2
+                exit 1
+            fi
         fi
     done
 fi
@@ -1304,6 +1463,41 @@ if [ "${APP_NATIVE}" = true ]; then
     done
 fi
 
+# Ship the slim chat harness native binary (when built) and exec JAR for cli-harness
+# (zero ND4J/Hibernate/Anserini).
+if [ "${CHAT_HARNESS_NATIVE}" = true ] && [ "${JARS_ONLY}" = false ]; then
+    CHAT_HARNESS_BIN="kompile-app/kompile-app-parent/kompile-app-chat-harness/target/kompile-chat${EXE_SUFFIX}"
+    if [ -f "${CHAT_HARNESS_BIN}" ]; then
+        cp "${CHAT_HARNESS_BIN}" "${DIST_DIR}/bin/kompile-chat${EXE_SUFFIX}"
+        chmod +x "${DIST_DIR}/bin/kompile-chat${EXE_SUFFIX}"
+        normalize_elf_portability "${DIST_DIR}/bin/kompile-chat${EXE_SUFFIX}"
+        echo "  bin/kompile-chat${EXE_SUFFIX} ← slim chat harness ($(du -h "${CHAT_HARNESS_BIN}" | cut -f1))"
+        CHAT_HARNESS_SHIMS=0
+        for shim in kompile-app/kompile-app-parent/kompile-app-chat-harness/target/lib*.so; do
+            [ -f "${shim}" ] || continue
+            cp -an "${shim}" "${DIST_DIR}/lib/" 2>/dev/null || true
+            CHAT_HARNESS_SHIMS=$((CHAT_HARNESS_SHIMS + 1))
+        done
+        if [ "${CHAT_HARNESS_SHIMS}" -gt 0 ]; then
+            echo "  lib/ (+${CHAT_HARNESS_SHIMS} GraalVM JDK shim libraries from kompile-app-chat-harness)"
+        fi
+    else
+        echo "  ERROR: slim chat harness native binary is missing: ${CHAT_HARNESS_BIN}" >&2
+        exit 1
+    fi
+fi
+if [ "${CHAT_HARNESS_JAR}" = true ]; then
+    CHAT_HARNESS_EXEC_JAR=$(ls kompile-app/kompile-app-parent/kompile-app-chat-harness/target/*-exec.jar 2>/dev/null | head -1 || true)
+    if [ -n "${CHAT_HARNESS_EXEC_JAR}" ] && [ -f "${CHAT_HARNESS_EXEC_JAR}" ]; then
+        cp "${CHAT_HARNESS_EXEC_JAR}" "${DIST_DIR}/lib/kompile-chat-harness.jar"
+        echo "  lib/kompile-chat-harness.jar ($(du -h "${CHAT_HARNESS_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: slim chat harness JAR is missing; cli-harness requires lib/kompile-chat-harness.jar" >&2
+        echo "  Build :kompile-app-chat-harness first or drop --skip-java-build." >&2
+        exit 1
+    fi
+fi
+
 # Ship the chat handoff JAR for jar-only variants (cli-only). Resolution order
 # in ComponentRegistry is bin/<alias> first, lib/<alias>.jar second — with no
 # bin/kompile-chat present the CLI's web handoff finds exactly this JAR.
@@ -1353,9 +1547,12 @@ require_native_component() {
     fi
 }
 
-if [ "${CLI_NATIVE}" = true ]; then
+if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ]; then
     require_native_component "model CLI" "kompile-model${EXE_SUFFIX}"
     require_native_component "remote CLI" "kompile-remote${EXE_SUFFIX}"
+fi
+if [ "${CHAT_HARNESS_NATIVE}" = true ] && [ "${JARS_ONLY}" = false ]; then
+    require_component_forms "chat-harness" "kompile-chat${EXE_SUFFIX}" "kompile-chat-harness.jar"
 fi
 if [ "${APP_NATIVE}" = true ]; then
     require_component_forms "server" "kompile-server" "kompile-server.jar"
@@ -1374,7 +1571,7 @@ if [ "${STAGING_NATIVE}" = true ]; then
         require_native_component "model-staging" "kompile-model-staging"
     fi
 fi
-if [ "${LOCAL_RUNTIME}" = true ]; then
+if [ "${LOCAL_RUNTIME}" = true ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ]; then
     if [ "${JARS_ONLY}" = true ] || [ "${SERVER_JARS_ONLY}" = true ]; then
         require_component_forms "model-serving" "kompile-model-serving" "kompile-model-serving.jar"
         require_component_forms "pipeline-serving" "kompile-pipeline-serving" "kompile-pipeline-serving.jar"
@@ -1391,9 +1588,19 @@ if [ -d "${SCRIPTS_SRC}" ]; then
     if [ "${INCLUDE_PRODUCT_EXTRAS}" = true ]; then
         cp "${SCRIPTS_SRC}"/*.sh "${DIST_DIR}/bin/"
         chmod +x "${DIST_DIR}/bin/"*.sh
+        for cmd_script in "${SCRIPTS_SRC}"/*.cmd; do
+            [ -f "${cmd_script}" ] || continue
+            cp "${cmd_script}" "${DIST_DIR}/bin/"
+        done
     elif [ "${STAGING_NATIVE}" = true ]; then
         cp "${SCRIPTS_SRC}/kompile-model-staging.sh" "${DIST_DIR}/bin/"
         chmod +x "${DIST_DIR}/bin/kompile-model-staging.sh"
+    elif [ "${CHAT_HARNESS_JAR}" = true ] || [ "${CHAT_JAR}" = true ]; then
+        cp "${SCRIPTS_SRC}/kompile-chat.sh" "${DIST_DIR}/bin/"
+        chmod +x "${DIST_DIR}/bin/kompile-chat.sh"
+        if [ -f "${SCRIPTS_SRC}/kompile-chat.cmd" ]; then
+            cp "${SCRIPTS_SRC}/kompile-chat.cmd" "${DIST_DIR}/bin/"
+        fi
     fi
     LAUNCHER_COUNT=$(ls "${DIST_DIR}/bin/"*.sh 2>/dev/null | wc -l || true)
     if [ "${LAUNCHER_COUNT}" -gt 0 ]; then
@@ -1401,10 +1608,14 @@ if [ -d "${SCRIPTS_SRC}" ]; then
     fi
 fi
 
-# JBang belongs to the JVM fallback tier. A jars-only CLI archive includes
+# JBang belongs to the JVM fallback tier. A jars-only or cli-harness archive includes
 # the catalog/docs even when product extras are otherwise disabled.
-if [ "${INCLUDE_PRODUCT_EXTRAS}" = true ] || [ "${JARS_ONLY}" = true ]; then
-    JBANG_CATALOG_SRC="kompile-dist/src/main/resources/jbang-catalog.json"
+if [ "${INCLUDE_PRODUCT_EXTRAS}" = true ] || [ "${JARS_ONLY}" = true ] || [ "${HARNESS_CLI}" = true ]; then
+    if [ "${HARNESS_CLI}" = true ] && [ -f "kompile-dist/src/main/resources/jbang-catalog-cli-harness.json" ]; then
+        JBANG_CATALOG_SRC="kompile-dist/src/main/resources/jbang-catalog-cli-harness.json"
+    else
+        JBANG_CATALOG_SRC="kompile-dist/src/main/resources/jbang-catalog.json"
+    fi
     JBANG_MD_SRC="kompile-dist/src/main/resources/JBANG.md"
     if [ -f "${JBANG_CATALOG_SRC}" ]; then
         cp "${JBANG_CATALOG_SRC}" "${DIST_DIR}/jbang-catalog.json"
@@ -1525,10 +1736,10 @@ mkdir -p "${DIST_DIR}/lib/skills"
 cp -R skills/. "${DIST_DIR}/lib/skills/"
 echo "  lib/skills/ (first-party skill packages)"
 
-# The agent CLI is part of the CLI contract, not a product extra. Keep it in
-# native cli-only/local archives as well as full product distributions.
+# The agent CLI is part of the full CLI contract, not a product extra. Keep it in
+# native cli-only/local archives as well as full product distributions. Slim cli-harness omits it.
 if [ "${JARS_ONLY}" = false ] && [ "${SERVER_JARS_ONLY}" = false ] \
-        && [ "${CLI_NATIVE}" = true ]; then
+        && [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ]; then
     AGENT_CLI_BIN="kompile-cli/kompile-agent-cli/target/kompile-agent${EXE_SUFFIX}"
     if [ -f "${AGENT_CLI_BIN}" ]; then
         cp "${AGENT_CLI_BIN}" "${DIST_DIR}/bin/kompile-agent${EXE_SUFFIX}"
@@ -1543,7 +1754,7 @@ fi
 # main CLI uber JAR. MainCommand resolves these exact names through lib/.
 # The cli-remote variant ships only the remote request CLI — no delegated
 # children, no Lite app, no backend-bearing artifacts.
-if [ "${JARS_ONLY}" = true ] && [ "${VARIANT}" != "cli-remote" ]; then
+if [ "${JARS_ONLY}" = true ] && [ "${VARIANT}" != "cli-remote" ] && [ "${VARIANT}" != "cli-harness" ] && [ "${VARIANT}" != "local-runtime" ]; then
     for CLI_CHILD in \
         "kompile-cli/kompile-agent-cli/target:kompile-agent.jar" \
         "kompile-cli/kompile-app-cli/target:kompile-app-cli.jar" \
@@ -1587,7 +1798,11 @@ fi
 # strict, though: flattening every platform into lib/ lets foreign libraries and
 # stale CPU flavors overwrite the requested target by basename.
 APP_NATIVE_LIBS="kompile-app/kompile-app-parent/kompile-app-main/target/native-libs"
-CLI_NATIVE_LIBS="kompile-cli/kompile-cli-main/target/native-libs"
+if [ "${HARNESS_CLI}" = true ]; then
+    CLI_NATIVE_LIBS="kompile-cli/kompile-cli-harness/target/native-libs"
+else
+    CLI_NATIVE_LIBS="kompile-cli/kompile-cli-main/target/native-libs"
+fi
 
 NATIVE_STAGER="${SCRIPT_DIR}/kompile-dist/src/main/build/stage-native-libs.sh"
 # CUDA artifacts keep their producer manifest under the base platform classifier.
@@ -1725,6 +1940,14 @@ component_forms() {
         "${present}" "${binary_present}" "${jar_present}"
 }
 
+if [ "${CHAT_HARNESS_JAR}" = true ]; then
+    CHAT_COMPONENT_JSON='{ "present": false, "native": false, "jar": false }'
+    CHAT_HARNESS_COMPONENT_JSON="$(component_forms kompile-chat kompile-chat-harness.jar)"
+else
+    CHAT_COMPONENT_JSON="$(component_forms kompile-chat kompile-chat.jar)"
+    CHAT_HARNESS_COMPONENT_JSON="$(component_forms kompile-chat-harness kompile-chat-harness.jar)"
+fi
+
 # Variant metadata
 cat > "${DIST_DIR}/.dist-info.json" << EOF
 {
@@ -1737,6 +1960,7 @@ cat > "${DIST_DIR}/.dist-info.json" << EOF
   "buildDate": "$(date -Iseconds)",
   "components": {
     "cli": $(component_forms kompile kompile-cli.jar),
+    "local-runtime": $(component_forms kompile-local-runtime kompile-local-runtime.jar),
     "remote-cli": $(component_forms kompile-remote kompile-remote.jar),
     "agent-cli": $(component_forms kompile-agent kompile-agent.jar),
     "model-cli": $(component_forms kompile-model kompile-model.jar),
@@ -1744,7 +1968,8 @@ cat > "${DIST_DIR}/.dist-info.json" << EOF
     "model-staging": $(component_forms kompile-model-staging kompile-model-staging.jar),
     "model-serving": $(component_forms kompile-model-serving kompile-model-serving.jar),
     "pipeline-serving": $(component_forms kompile-pipeline-serving kompile-pipeline-serving.jar),
-    "chat": $(component_forms kompile-chat kompile-chat.jar),
+    "chat": ${CHAT_COMPONENT_JSON},
+    "chat-harness": ${CHAT_HARNESS_COMPONENT_JSON},
     "crawl-manager": $(component_forms kompile-crawl-manager kompile-crawl-manager.jar),
     "scripting-worker": $(component_forms kompile-scripting-worker kompile-scripting-worker.jar),
     "bundled-runtime": { "present": $([ -d "${DIST_DIR}/runtime" ] && echo true || echo false) },

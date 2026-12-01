@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedDeque;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -45,6 +46,8 @@ class ChatRedrawCommandTest {
             ReflectionTestUtils.setField(repl, "activityPanel", panel);
             ReflectionTestUtils.setField(repl, "permissionService", permissions);
             ReflectionTestUtils.setField(repl, "commandRouter", router);
+            // A CALLS_REAL_METHODS mock skips field initializers: no host question is pending.
+            ReflectionTestUtils.setField(repl, "pendingHostQuestions", new ConcurrentLinkedDeque<>());
             when(tui.isImagePreviewView()).thenReturn(true);
             when(panel.viewedSubagentId()).thenReturn("");
             when(panel.isViewingMain()).thenReturn(mainSelected);

@@ -817,6 +817,15 @@ public final class LocalSubprocessWatchdog {
         return 0L;
     }
 
+    /** Resident memory of {@code root} and every process below it, in MB. */
+    public static long treeRssMb(ProcessHandle root) {
+        long total = readRssMb(root.pid());
+        for (ProcessHandle child : root.descendants().toList()) {
+            total += readRssMb(child.pid());
+        }
+        return total;
+    }
+
     static boolean isLinux() {
         return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
     }
@@ -869,6 +878,31 @@ public final class LocalSubprocessWatchdog {
                 || admissionMaxGpuUsedFraction() > 0
                 ? probeNvidiaGpuMemory()
                 : new GpuProbeResult(List.of(), "disabled");
+        return new HardwareCapacitySnapshot(totalRamMb, availableRamMb, ramUsedFraction,
+                gpu.gpus(), gpu.source(), Instant.now());
+    }
+
+    /**
+     * Host RAM and every NVIDIA device, regardless of crawl-admission settings. Resource-policy
+     * budget defaults (80% of RAM, 90% of each GPU) derive from this.
+     */
+    /** Host MemTotal in MB, or -1 when unreadable. */
+    public static long hostTotalRamMb() {
+        return systemTotalRamMb();
+    }
+
+    /** Host MemAvailable in MB, or -1 when unreadable. */
+    public static long hostAvailableRamMb() {
+        return systemAvailableRamMb();
+    }
+
+    public static HardwareCapacitySnapshot hostSnapshot() throws InterruptedException {
+        long totalRamMb = systemTotalRamMb();
+        long availableRamMb = systemAvailableRamMb();
+        double ramUsedFraction = totalRamMb > 0 && availableRamMb >= 0
+                ? Math.max(0.0, Math.min(1.0, (double) (totalRamMb - availableRamMb) / totalRamMb))
+                : -1.0;
+        GpuProbeResult gpu = probeNvidiaGpuMemory();
         return new HardwareCapacitySnapshot(totalRamMb, availableRamMb, ramUsedFraction,
                 gpu.gpus(), gpu.source(), Instant.now());
     }

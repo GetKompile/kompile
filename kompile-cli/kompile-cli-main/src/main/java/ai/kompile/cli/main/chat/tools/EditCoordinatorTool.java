@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.ToDoubleFunction;
 
 /**
  * Agent message-passing and coordination framework. The historical tool id remains
@@ -126,7 +127,12 @@ public class EditCoordinatorTool implements CliTool {
                 + "send_message/broadcast_message/read_messages/ack_message (durable project-local bus; "
                 + "pending mail refuses your other tool calls until read and acknowledged, and a message "
                 + "marked 'reply expected' until you answer it with send_message reply_to=<id>; "
-                + "send_message is retried 3 times and its sender woken when unacknowledged or unanswered), "
+                + "send_message is retried 3 times and its sender woken when unacknowledged or unanswered; "
+                + "send_message expects a reply only when you set expect_reply=true; "
+                + "broadcast_message topic=<t> reaches only peers that subscribed with subscribe_topics, "
+                + "and requires_ack=false delivers it as informational mail the recipient's model is "
+                + "never interrupted for; read_messages ack=true acknowledges what it returns and "
+                + "preview=true lists first lines only), "
                 + "message_status (whether a message you sent is still pending, was taken by its "
                 + "recipient, or expired — an expiry.notice is mailed to you when it expires), "
                 + "query_activities/release_activity (system-wide high-memory reservations), "
@@ -145,7 +151,7 @@ public class EditCoordinatorTool implements CliTool {
         action.put("description",
                 "Action to perform: register_edit, release_edit, register_edits, release_edits, "
                         + "query_edits, query_processes, "
-                        + "register_agent, query_agents, send_message, broadcast_message, "
+                        + "register_agent, query_agents, send_message, broadcast_message, subscribe_topics, "
                         + "read_messages, ack_message, ack_all, message_status, "
                         + "monitor_edit, unmonitor_edit, query_edit_monitors, "
                         + "preflight_activity, watch_activity, wait_for_activity, query_activity_waits, cancel_activity_wait, "
@@ -157,7 +163,7 @@ public class EditCoordinatorTool implements CliTool {
                 .add("register_edits").add("release_edits")
                 .add("query_edits").add("query_processes")
                 .add("register_agent").add("query_agents")
-                .add("send_message").add("broadcast_message")
+                .add("send_message").add("broadcast_message").add("subscribe_topics")
                 .add("read_messages").add("ack_message").add("ack_all").add("message_status")
                 .add("monitor_edit").add("unmonitor_edit").add("query_edit_monitors")
                 .add("preflight_activity").add("query_activities").add("release_activity")
@@ -259,8 +265,9 @@ public class EditCoordinatorTool implements CliTool {
 
         ObjectNode expectReply = props.putObject("expect_reply");
         expectReply.put("type", "boolean");
-        expectReply.put("description", "send_message: whether the recipient must answer (default true; "
-                + "false for an FYI, and for a reply unless you set it)");
+        expectReply.put("description", "send_message: whether the recipient must answer (default false; "
+                + "set true only when you need an answer — the recipient's other tool calls stay "
+                + "refused until it replies, and you are woken if no reply comes within 10 minutes)");
 
         ObjectNode messageId = props.putObject("message_id");
         messageId.put("type", "string");
@@ -270,6 +277,34 @@ public class EditCoordinatorTool implements CliTool {
         ObjectNode maxResults = props.putObject("max_results");
         maxResults.put("type", "integer");
         maxResults.put("description", "Maximum pending messages returned by read_messages (default 20, maximum 100)");
+
+        ObjectNode ackRead = props.putObject("ack");
+        ackRead.put("type", "boolean");
+        ackRead.put("description", "read_messages: acknowledge every message returned in the same call — "
+                + "reads and acks in one round trip; messages marked REPLY EXPECTED still owe a reply");
+
+        ObjectNode preview = props.putObject("preview");
+        preview.put("type", "boolean");
+        preview.put("description", "read_messages: list id/from/kind plus only the first line of each "
+                + "message, to triage before pulling full text");
+
+        ObjectNode topic = props.putObject("topic");
+        topic.put("type", "string");
+        topic.put("description", "broadcast_message: deliver only to active peers that subscribed to this "
+                + "topic with subscribe_topics (letters, digits, '.', '_' or '-'); without a topic every "
+                + "active peer receives the broadcast");
+
+        ObjectNode requiresAck = props.putObject("requires_ack");
+        requiresAck.put("type", "boolean");
+        requiresAck.put("description", "broadcast_message: false delivers the broadcast as informational "
+                + "mail — shown and acknowledged without a model turn, its full text never reaching the "
+                + "recipient's model. Default true (queued into each recipient like today)");
+
+        ObjectNode topics = props.putObject("topics");
+        topics.put("type", "array");
+        topics.putObject("items").put("type", "string");
+        topics.put("description", "subscribe_topics: topic names to subscribe this mailbox to (replaces the "
+                + "previous set; at most 16; an empty array unsubscribes all)");
 
         ObjectNode activityId = props.putObject("activity_id");
         activityId.put("type", "string");
@@ -379,6 +414,8 @@ public class EditCoordinatorTool implements CliTool {
                 return executeSendMessage(params, context);
             case "broadcast_message":
                 return executeBroadcastMessage(params, context);
+            case "subscribe_topics":
+                return executeSubscribeTopics(params, context);
             case "read_messages":
                 return executeReadMessages(params, context);
             case "ack_message":
@@ -417,7 +454,7 @@ public class EditCoordinatorTool implements CliTool {
                         + ". Valid: register_edit, release_edit, register_edits, release_edits, "
                         + "query_edits, query_processes, "
                         + "monitor_edit, unmonitor_edit, query_edit_monitors, "
-                        + "register_agent, query_agents, send_message, broadcast_message, "
+                        + "register_agent, query_agents, send_message, broadcast_message, subscribe_topics, "
                         + "read_messages, ack_message, ack_all, message_status, "
                         + "preflight_activity, watch_activity, wait_for_activity, query_activity_waits, cancel_activity_wait, "
                         + "query_activities, release_activity, "
@@ -956,8 +993,10 @@ public class EditCoordinatorTool implements CliTool {
         }
         String kind = params.path("message_kind").asText("message");
         String replyTo = params.path("reply_to").asText(null);
-        // A reply answers; it does not open another obligation unless the sender asks for one.
-        boolean expectReply = params.path("expect_reply").asBoolean(replyTo == null || replyTo.isBlank());
+        // Replies are opt-in: an obliged recipient pays a blocked-until-reply turn and its
+        // sender a 10-minute no-reply wake, so plain mail carries no obligation unless the
+        // sender asks for one.
+        boolean expectReply = params.path("expect_reply").asBoolean(false);
         try {
             // Listings print truncated ids, and a tool host cannot interrupt its own model: the
             // coordinator resolves the id to the one active session it names, then to the mailbox
@@ -1042,25 +1081,91 @@ public class EditCoordinatorTool implements CliTool {
         if (message.isBlank()) {
             return ToolResult.error("message is required for broadcast_message");
         }
-        String kind = params.path("message_kind").asText("notice");
         String replyTo = params.path("reply_to").asText(null);
-        List<CoordinationMessage> delivered = coordinator.broadcastMessageAs(
-                senderOf(coordinator, context), kind, message, replyTo);
+        // Cheap mode: informational mail is shown and acknowledged without queueing a model
+        // turn, so peers the broadcast is not meant for never pay for it. Every other case
+        // keeps the historic delivery: queued into each recipient like a user message.
+        boolean requiresAck = params.path("requires_ack").asBoolean(true);
+        String kind = params.path("message_kind").asText(
+                requiresAck ? "notice" : CoordinationMessage.BROADCAST_INFO_KIND);
+        String topic = params.path("topic").asText("").trim();
+        boolean informational = CoordinationMessage.BROADCAST_INFO_KIND.equals(kind);
+        List<CoordinationMessage> delivered = topic.isEmpty()
+                ? coordinator.broadcastMessageAs(senderOf(coordinator, context), kind, message, replyTo)
+                : coordinator.broadcastToTopic(senderOf(coordinator, context), topic, kind, message, replyTo);
+        String summary = topic.isEmpty()
+                ? "Broadcast queued for " + delivered.size() + " active peer(s). "
+                : "Broadcast on topic '" + topic + "' queued for " + delivered.size()
+                        + " subscribed peer(s)" + (delivered.isEmpty()
+                        ? " — nobody active is subscribed yet; they subscribe with subscribe_topics"
+                        : "") + ". ";
         return ToolResult.success("message broadcast",
-                "Broadcast queued for " + delivered.size() + " active peer(s). "
-                        + "Delivery is durable but does not interrupt externally owned turns.",
+                summary + (informational
+                        ? "Delivered as informational mail: shown and acknowledged without a model turn."
+                        : "Delivery is durable but does not interrupt externally owned turns."),
                 Map.of("delivered", delivered.size(), "kind", kind,
+                        "topic", topic,
+                        "informational", informational,
                         "messageIds", delivered.stream()
                                 .map(CoordinationMessage::getMessageId).toList()));
     }
 
+    private ToolResult executeSubscribeTopics(JsonNode params, ToolContext context) {
+        JsonNode topicsNode = params.path("topics");
+        if (topicsNode.isMissingNode() || topicsNode.isNull()) {
+            return ToolResult.error("topics is required for subscribe_topics "
+                    + "(a JSON array of topic names; an empty array unsubscribes all)");
+        }
+        List<String> requested = new ArrayList<>();
+        if (topicsNode.isArray()) {
+            topicsNode.forEach(topic -> {
+                if (topic.isTextual() && !topic.asText().isBlank()) {
+                    requested.add(topic.asText().trim());
+                }
+            });
+        } else if (topicsNode.isTextual() && !topicsNode.asText().isBlank()) {
+            requested.add(topicsNode.asText().trim());
+        } else if (!topicsNode.isEmpty()) {
+            return ToolResult.error("topics must be an array of topic names");
+        }
+        try {
+            List<String> subscribed = coordinator.subscribeTopics(
+                    mailboxOf(coordinator, context), requested);
+            return ToolResult.success("subscriptions updated",
+                    subscribed.isEmpty()
+                            ? "All broadcast topic subscriptions cleared; only topic-less broadcasts "
+                            + "and direct mail reach this mailbox."
+                            : "Subscribed to " + subscribed.size() + " topic(s): "
+                            + String.join(", ", subscribed)
+                            + ". Only broadcast_message calls with topic=<one of these> reach this "
+                            + "mailbox now.",
+                    Map.of("topics", subscribed));
+        } catch (Exception e) {
+            return ToolResult.error("Could not update broadcast subscriptions: " + e.getMessage());
+        }
+    }
+
     private ToolResult executeReadMessages(JsonNode params, ToolContext context) {
         int maxResults = params.path("max_results").asInt(20);
+        boolean ack = params.path("ack").asBoolean(false);
+        boolean preview = params.path("preview").asBoolean(false);
         String mailbox = mailboxOf(coordinator, context);
         List<CoordinationMessage> messages = coordinator.readMessages(mailbox, maxResults);
         List<OwedReply> owed = coordinator.owedReplies(mailbox);
         if (messages.isEmpty() && owed.isEmpty()) {
             return ToolResult.success("No pending coordination messages");
+        }
+        int acknowledged = 0;
+        if (ack) {
+            for (CoordinationMessage message : messages) {
+                try {
+                    if (coordinator.acknowledgeMessage(mailbox, message.getMessageId())) {
+                        acknowledged++;
+                    }
+                } catch (IllegalArgumentException vanished) {
+                    // already acknowledged or expired elsewhere; the listing still shows what was read
+                }
+            }
         }
         StringBuilder sb = new StringBuilder();
         if (!messages.isEmpty()) {
@@ -1076,7 +1181,7 @@ public class EditCoordinatorTool implements CliTool {
             if (message.getReplyTo() != null) {
                 sb.append("    reply_to: ").append(message.getReplyTo()).append("\n");
             }
-            sb.append("    ").append(message.getMessage().replace("\n", "\n    ")).append("\n\n");
+            sb.append("    ").append(body(message, preview).replace("\n", "\n    ")).append("\n\n");
         }
         if (!owed.isEmpty()) {
             sb.append("Acknowledged but not answered yet (your tool calls stay refused until you reply):\n\n");
@@ -1089,7 +1194,17 @@ public class EditCoordinatorTool implements CliTool {
             }
         }
         return ToolResult.success("coordination messages", sb.toString().stripTrailing(),
-                Map.of("count", messages.size(), "owedReplies", owed.size()));
+                Map.of("count", messages.size(), "owedReplies", owed.size(),
+                        "acknowledged", acknowledged));
+    }
+
+    /** preview=true triages with the first line only, at most 120 characters. */
+    private static String body(CoordinationMessage message, boolean preview) {
+        String text = message.getMessage() == null ? "" : message.getMessage();
+        if (!preview) return text;
+        int newline = text.indexOf('\n');
+        String firstLine = newline >= 0 ? text.substring(0, newline) : text;
+        return firstLine.length() > 120 ? firstLine.substring(0, 117) + "..." : firstLine;
     }
 
     private ToolResult executeAckMessage(JsonNode params, ToolContext context) {
@@ -1187,14 +1302,30 @@ public class EditCoordinatorTool implements CliTool {
         if (activities.isEmpty() && waiters.isEmpty()) {
             return ToolResult.success("No active high-memory activities");
         }
+        Instant now = Instant.now();
         StringBuilder output = new StringBuilder("System-wide high-memory activities:\n");
         if (activities.isEmpty()) output.append("  (lane is free)\n");
+        List<Map<String, Object>> holders = new ArrayList<>();
         for (CoordinationActivity activity : activities) {
+            Long rssMb = treeRssMb(activity);
             output.append("  - ").append(activity.getActivityId())
                     .append(" ").append(activity.getKind())
                     .append(" by ").append(firstNonBlank(activity.getAgentName(), activity.getSessionId()))
                     .append(" via ").append(activity.getToolName())
-                    .append(" — ").append(activity.getDescription()).append('\n');
+                    .append(" — ").append(activity.getDescription())
+                    .append(holderDetail(activity, rssMb, now)).append('\n');
+            holders.add(holderMetadata(activity, rssMb, now));
+        }
+        Map<String, Object> budget = new LinkedHashMap<>();
+        try {
+            ResourceBudget total = ResourcePolicy.budget(coordinator.getProjectRoot());
+            output.append(budgetLine(total, activities)).append('\n');
+            budget.putAll(budgetMetadata(total, activities));
+        } catch (Exception unavailable) {
+            String message = firstNonBlank(unavailable.getMessage(), unavailable.getClass().getSimpleName());
+            output.append("budget: unavailable (").append(message).append(")\n");
+            budget.put("available", false);
+            budget.put("error", message);
         }
         if (!waiters.isEmpty()) output.append("Waiting for the lane, in order:\n");
         for (int position = 0; position < waiters.size(); position++) {
@@ -1203,10 +1334,119 @@ public class EditCoordinatorTool implements CliTool {
                     .append(" ").append(waiter.kind())
                     .append(" in ").append(waiter.projectRoot())
                     .append(" since ").append(waiter.queuedAt())
-                    .append(" — ").append(waiter.description()).append('\n');
+                    .append(" — ").append(waiter.description())
+                    .append(waiterDetail(waiter, now)).append('\n');
         }
-        return ToolResult.success("high-memory activities", output.toString().stripTrailing(),
-                Map.of("count", activities.size(), "waiting", waiters.size()));
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("count", activities.size());
+        metadata.put("waiting", waiters.size());
+        metadata.put("budget", budget);
+        metadata.put("holders", holders);
+        return ToolResult.success("high-memory activities", output.toString().stripTrailing(), metadata);
+    }
+
+    /** Measured RSS of the holder's process tree in MB, or null when it has no live process. */
+    private static Long treeRssMb(CoordinationActivity activity) {
+        if (activity.getProcessPid() <= 0) return null;
+        return ProcessHandle.of(activity.getProcessPid()).map(LocalSubprocessWatchdog::treeRssMb).orElse(null);
+    }
+
+    private static long minutesSince(Instant then, Instant now) {
+        return Math.max(0, Duration.between(then, now).toMinutes());
+    }
+
+    private static String lanesText(List<String> lanes) {
+        return lanes.isEmpty() ? "none" : String.join(",", lanes);
+    }
+
+    private static String holderDetail(CoordinationActivity activity, Long rssMb, Instant now) {
+        StringBuilder detail = new StringBuilder(" [lanes ").append(lanesText(activity.getLanes()));
+        if (activity.getWeights() != null) detail.append("; ").append(activity.getWeights().describe());
+        if (rssMb != null) detail.append("; tree RSS ").append(rssMb).append(" MB");
+        if (activity.getStartedAt() != null) {
+            detail.append("; age ").append(minutesSince(activity.getStartedAt(), now)).append(" min");
+        }
+        return detail.append(']').toString();
+    }
+
+    private static String waiterDetail(SystemActivityCoordinator.Waiter waiter, Instant now) {
+        StringBuilder detail = new StringBuilder(" [lanes ").append(lanesText(waiter.lanes()));
+        if (!waiter.weights().isNone()) detail.append("; ").append(waiter.weights().describe());
+        return detail.append("; waiting ").append(minutesSince(waiter.queuedAt(), now)).append(" min]").toString();
+    }
+
+    private static Map<String, Object> holderMetadata(CoordinationActivity activity, Long rssMb, Instant now) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("activityId", activity.getActivityId());
+        entry.put("lanes", activity.getLanes());
+        entry.put("weights", weightsMetadata(activity.getWeights()));
+        entry.put("treeRssMb", rssMb);
+        entry.put("ageMinutes", activity.getStartedAt() == null ? null : minutesSince(activity.getStartedAt(), now));
+        return entry;
+    }
+
+    private static Map<String, Object> weightsMetadata(ResourceWeights weights) {
+        if (weights == null) return null;
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("cores", weights.cores());
+        entry.put("ramGb", weights.ramGb());
+        entry.put("gpuDevice", weights.gpuDevice());
+        entry.put("gpuMemGb", weights.gpuMemGb());
+        entry.put("gpuExclusive", weights.gpuExclusive());
+        return entry;
+    }
+
+    /** Declared weights of the holders, summed by {@code amount}; holders without weights count nothing. */
+    private static double used(List<CoordinationActivity> activities, ToDoubleFunction<ResourceWeights> amount) {
+        double used = 0;
+        for (CoordinationActivity activity : activities) {
+            if (activity.getWeights() != null) used += amount.applyAsDouble(activity.getWeights());
+        }
+        return used;
+    }
+
+    private static double gpuUse(ResourceWeights weights, String device) {
+        return device.equals(weights.gpuDevice()) ? weights.gpuMemGb() : 0;
+    }
+
+    private static String budgetLine(ResourceBudget total, List<CoordinationActivity> activities) {
+        StringBuilder line = new StringBuilder("budget: cores ")
+                .append(number(used(activities, ResourceWeights::cores))).append('/').append(number(total.cores()))
+                .append(", ram ").append(number(used(activities, ResourceWeights::ramGb))).append('/')
+                .append(number(total.ramGb())).append(" GB");
+        for (ResourceBudget.Gpu gpu : total.gpus()) {
+            line.append(", gpu").append(gpu.device()).append(' ')
+                    .append(number(used(activities, weights -> gpuUse(weights, gpu.device())))).append('/')
+                    .append(number(gpu.memGb())).append(" GB");
+        }
+        return line.toString();
+    }
+
+    private static Map<String, Object> budgetMetadata(ResourceBudget total, List<CoordinationActivity> activities) {
+        Map<String, Object> budget = new LinkedHashMap<>();
+        budget.put("available", true);
+        budget.put("cores", usage(used(activities, ResourceWeights::cores), total.cores()));
+        budget.put("ramGb", usage(used(activities, ResourceWeights::ramGb), total.ramGb()));
+        List<Map<String, Object>> gpus = new ArrayList<>();
+        for (ResourceBudget.Gpu gpu : total.gpus()) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("device", gpu.device());
+            entry.putAll(usage(used(activities, weights -> gpuUse(weights, gpu.device())), gpu.memGb()));
+            gpus.add(entry);
+        }
+        budget.put("gpus", gpus);
+        return budget;
+    }
+
+    private static Map<String, Object> usage(double used, double total) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("used", used);
+        entry.put("total", total);
+        return entry;
+    }
+
+    private static String number(double value) {
+        return value == Math.rint(value) ? Long.toString((long) value) : String.format(Locale.ROOT, "%.1f", value);
     }
 
     // ── Named locks ───────────────────────────────────────────────────────

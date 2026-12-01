@@ -200,9 +200,10 @@ public final class CrawlCommand implements Callable<Integer> {
                     serverAgent, memory, null, true)) {
                 CrawlRunStore store = new CrawlRunStore(sessionId, client.getObjectMapper());
                 AgentRunController.Snapshot prior = resumeId == null ? null : store.latestCheckpoint();
+                // Restore first: configureCrawlControl starts applying requested controls, which restore would overwrite.
+                if (prior != null) controller.restore(prior);
                 repl.configureCrawlControl(controller, store);
                 if (prior != null) {
-                    controller.restore(prior);
                     store.event("resumed", "checkpoint");
                     store.checkpoint(controller, "resumed");
                 }
@@ -253,16 +254,17 @@ public final class CrawlCommand implements Callable<Integer> {
         System.out.println("Mode: " + controller.mode().name().toLowerCase(Locale.ROOT));
 
         Path workDir = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
-        ChatConfig config = ChatConfig.loadOrFromEnv(workDir);
-        if (config == null) {
-            return offlineFailure(controller, store,
-                    "No project chat configuration found. Run `kompile chat --setup` first.");
-        }
-        String modelOverride = blankToNull(model);
-        if (modelOverride != null) config.setModel(modelOverride);
-        HeadlessAgentRunner.Options options = offlineOptions(
-                initialMessage, workerAgent, workerCrawlUrl, controller, workDir, config);
         try {
+            // Everything after open sits in this try, so any failure closes the run (offlineFailure).
+            ChatConfig config = ChatConfig.loadOrFromEnv(workDir);
+            if (config == null) {
+                return offlineFailure(controller, store,
+                        "No project chat configuration found. Run `kompile chat --setup` first.");
+            }
+            String modelOverride = blankToNull(model);
+            if (modelOverride != null) config.setModel(modelOverride);
+            HeadlessAgentRunner.Options options = offlineOptions(
+                    initialMessage, workerAgent, workerCrawlUrl, controller, workDir, config);
             HeadlessAgentRunner.Result result;
             if (config.isKompileLocalServing()) {
                 int startupTimeout = timeoutSeconds > 0
@@ -281,6 +283,7 @@ public final class CrawlCommand implements Callable<Integer> {
             result = new HeadlessAgentRunner().run(options);
             store.event("offline_worker_completed", "exitCode=" + result.exitCode());
             store.checkpoint(controller, "offline_worker_closed");
+            store.close();
             return result.exitCode();
         } catch (KompileLocalServingBootstrap.BootstrapException | IOException | RuntimeException e) {
             return offlineFailure(controller, store, String.valueOf(e.getMessage()));
@@ -308,6 +311,7 @@ public final class CrawlCommand implements Callable<Integer> {
             String status = result.isError() ? "error" : "success";
             store.event("direct_worker_completed", status);
             store.checkpoint(controller, "direct_worker_closed");
+            store.close();
             return result.isError() ? 1 : 0;
         } catch (Exception e) {
             return offlineFailure(controller, store, String.valueOf(e.getMessage()));
@@ -354,6 +358,7 @@ public final class CrawlCommand implements Callable<Integer> {
         controller.stop();
         store.event("offline_worker_failed", message);
         store.checkpoint(controller, "offline_worker_failed");
+        store.close();
         System.err.println("Offline crawl worker failed: " + message);
         return 1;
     }

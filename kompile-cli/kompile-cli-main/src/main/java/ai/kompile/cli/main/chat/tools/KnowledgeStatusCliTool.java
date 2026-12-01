@@ -43,9 +43,7 @@ public class KnowledgeStatusCliTool implements CliTool {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
         this.localBackend = new LocalProjectCrawlBackend(objectMapper);
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
     }
 
     @Override

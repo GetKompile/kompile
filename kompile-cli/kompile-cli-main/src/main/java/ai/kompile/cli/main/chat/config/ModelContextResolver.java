@@ -100,7 +100,7 @@ public class ModelContextResolver {
         String model = effectiveModel(config, modelOverride);
         LiveModelDiscovery.Model metadata = ModelDiscoveryHttp.knownModel(config, model).orElse(null);
         return resolveLimits(
-                config != null ? config.getProvider() : null,
+                config != null ? config.routeProvider() : null,
                 model,
                 config != null ? config.resolveBaseUrl() : null,
                 config != null && config.getContextWindowTokens() > 0 ? config.getContextWindowTokens()
@@ -133,8 +133,8 @@ public class ModelContextResolver {
             return false;
         }
         String baseUrl = config.resolveBaseUrl();
-        return !servedStatusDecides(config.getProvider(), model, baseUrl)
-                || probeLocal(baseUrl, config.getProvider(), model)
+        return !servedStatusDecides(config.routeProvider(), model, baseUrl)
+                || probeLocal(baseUrl, config.routeProvider(), model)
                         .filter(served -> served.limits().contextWindow() > 0).isEmpty();
     }
 
@@ -176,7 +176,7 @@ public class ModelContextResolver {
      */
     public Optional<Boolean> resolveImageInput(ChatConfig config, String modelOverride) {
         if (config == null) return Optional.empty();
-        String provider = config.getProvider();
+        String provider = config.routeProvider();
         String model = effectiveModel(config, modelOverride);
         String baseUrl = config.resolveBaseUrl();
         if (servedStatusDecides(provider, model, baseUrl)) {
@@ -281,10 +281,8 @@ public class ModelContextResolver {
     }
 
     private static Function<URI, Optional<JsonNode>> defaultStatusFetcher() {
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(PROBE_TIMEOUT)
-                .build();
-        ObjectMapper mapper = new ObjectMapper();
+        HttpClient client = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(PROBE_TIMEOUT);
+        ObjectMapper mapper = ai.kompile.cli.common.util.JsonUtils.standardMapper();
         return uri -> {
             try {
                 HttpRequest request = HttpRequest.newBuilder(uri)

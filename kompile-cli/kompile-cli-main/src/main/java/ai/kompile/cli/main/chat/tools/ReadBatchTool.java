@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.codeindex.FileContextService;
+import ai.kompile.cli.main.coordination.SharedReadLedger;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -251,6 +252,13 @@ public class ReadBatchTool implements CliTool {
 
             context.recordFileRead(path);
 
+            // E9: cross-session read coverage, same whole-file rule as the read tool.
+            int otherReaders = request.offset <= 1 && !truncated
+                    ? SharedReadLedger.record(context.getWorkingDirectory(),
+                            context.getSessionId(), path,
+                            ReadTool.SharedReadLedgerHasher.hashOf(body.toString()))
+                    : -1;
+
             FileContextService.ContextSnapshot fileContext = request.includeContext
                     ? fileContextService.lookup(path, context.getWorkingDirectory()) : null;
 
@@ -262,6 +270,9 @@ public class ReadBatchTool implements CliTool {
                         + (truncated ? ", more follow" : " of " + totalLines);
             } else {
                 note = totalLines + " lines";
+            }
+            if (SharedReadLedger.worthAnnotation(otherReaders)) {
+                note = SharedReadLedger.annotation(otherReaders, path) + "\n" + note;
             }
             return Section.ok(note, body.toString(), fileContext);
         } catch (IOException e) {

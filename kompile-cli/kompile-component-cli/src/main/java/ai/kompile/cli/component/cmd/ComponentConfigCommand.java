@@ -111,9 +111,10 @@ public class ComponentConfigCommand implements Callable<Integer> {
         runtime.put("healthEndpoint", "/actuator/health");
         
         if (includePaths && installPath != null) {
-            runtime.put("workDirectory", System.getProperty("user.home") + "/.kompile/work/" + id);
-            runtime.put("logDirectory", System.getProperty("user.home") + "/.kompile/logs/" + id);
-            runtime.put("configDirectory", System.getProperty("user.home") + "/.kompile/config/" + id);
+            File kompileHome = KompileHome.homeDirectory();
+            runtime.put("workDirectory", new File(new File(kompileHome, "work"), id).getAbsolutePath());
+            runtime.put("logDirectory", new File(new File(kompileHome, "logs"), id).getAbsolutePath());
+            runtime.put("configDirectory", new File(new File(kompileHome, "config"), id).getAbsolutePath());
         }
         
         config.put("runtime", runtime);
@@ -163,10 +164,11 @@ public class ComponentConfigCommand implements Callable<Integer> {
         global.put("defaultMavenRepo", "https://repo1.maven.org/maven2/");
         
         if (includePaths) {
-            global.put("workDirectory", System.getProperty("user.home") + "/.kompile/work");
-            global.put("logDirectory", System.getProperty("user.home") + "/.kompile/logs");
-            global.put("configDirectory", System.getProperty("user.home") + "/.kompile/config");
-            global.put("modelsDirectory", System.getProperty("user.home") + "/.kompile/models");
+            File kompileHome = KompileHome.homeDirectory();
+            global.put("workDirectory", new File(kompileHome, "work").getAbsolutePath());
+            global.put("logDirectory", new File(kompileHome, "logs").getAbsolutePath());
+            global.put("configDirectory", new File(kompileHome, "config").getAbsolutePath());
+            global.put("modelsDirectory", new File(kompileHome, "models").getAbsolutePath());
         }
         
         return global;

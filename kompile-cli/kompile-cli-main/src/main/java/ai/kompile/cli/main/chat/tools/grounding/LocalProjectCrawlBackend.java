@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.chat.tools.grounding;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.CliProcessLauncher;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ProductManagedWorkTracker;
@@ -882,15 +883,19 @@ public final class LocalProjectCrawlBackend {
             List<Map<String, Object>> nativeSelections = graphBackend.preflightNativeChat(
                     project(context.getWorkingDirectory()).root(), request);
             String title = firstNonBlank(text(params, "title"), path, url, "inline knowledge");
+            String pipelineId = text(params, "pipelineId");
+            request.remove("pipelineId");
             if (params.hasNonNull("factSheetId")) {
                 request.putObject("knowledgeBase").put("id", params.path("factSheetId").asInt());
             }
             if (path != null) {
-                request.putArray("documents").addObject().put("path", path).put("label", title);
+                ObjectNode doc = request.putArray("documents").addObject().put("path", path).put("label", title);
+                if (pipelineId != null) doc.put("pipelineId", pipelineId);
                 return crawlDocuments(request, context);
             }
             if (url != null) {
-                request.putArray("documents").addObject().put("url", url).put("label", title);
+                ObjectNode doc = request.putArray("documents").addObject().put("url", url).put("label", title);
+                if (pipelineId != null) doc.put("pipelineId", pipelineId);
                 return crawlDocuments(request, context);
             }
             if (inline == null) {
@@ -919,9 +924,10 @@ public final class LocalProjectCrawlBackend {
             Path source = sourceDirectory.resolve(fileName);
             String markdown = "# " + title + "\n\n" + inline.strip() + "\n";
             Files.writeString(source, markdown, StandardCharsets.UTF_8);
-            request.putArray("documents").addObject()
+            ObjectNode inlineDoc = request.putArray("documents").addObject()
                     .put("path", source.toString())
                     .put("label", title);
+            if (pipelineId != null) inlineDoc.put("pipelineId", pipelineId);
             return crawlDocuments(request, context);
         } catch (Exception e) {
             return ToolResult.error("Project-local crawl_source failed: " + message(e));
@@ -1068,6 +1074,10 @@ public final class LocalProjectCrawlBackend {
                 List<Map<String, Object>> modelInventory =
                         LocalProjectModelBootstrap.inventory(project.root());
                 catalog.set("models", mapper.valueToTree(modelInventory));
+                catalog.set("sharedModels", mapper.valueToTree(
+                        ai.kompile.cli.main.chat.config.KompileLocalModels.discover().stream()
+                                .map(ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model::id)
+                                .toList()));
                 catalog.set("pipelineModelReadiness",
                         projectPipelineModelReadiness(project, modelInventory));
                 boolean nativeChildren = CliProcessLauncher.requiresNativeChildren();
@@ -1341,8 +1351,7 @@ public final class LocalProjectCrawlBackend {
         Path root = context.getWorkingDirectory().toAbsolutePath().normalize();
         if (!store.findProjectRoot(root).orElse(root).equals(root)) throw new IOException("Foreign project root");
         Path directory = root.resolve("data/crawls").resolve(knowledgeBase);
-        for (Path path = directory; path != null; path = path.getParent())
-            if (Files.isSymbolicLink(path)) throw new IOException("Symbolic-link knowledge root");
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(directory, "Symbolic-link knowledge root");
         Path corpus = ai.kompile.cli.main.project.LocalCorpusPublication.resolveReadDirectory(root, knowledgeBase);
         for (String name : List.of("crawl-result.json", "chunks.jsonl")) {
             Path file = corpus.resolve(name);
@@ -2064,7 +2073,7 @@ public final class LocalProjectCrawlBackend {
             KnowledgeBaseRef knowledgeBase,
             boolean temporary) throws Exception {
         if (temporary) {
-            return Files.createTempDirectory("kompile-local-source-");
+            return SessionTmpPaths.createTempDirectory("kompile-local-source-");
         }
         Map<String, Object> scope = document.path("properties").isObject()
                 ? mapper.convertValue(document.path("properties"),
@@ -2544,7 +2553,7 @@ public final class LocalProjectCrawlBackend {
         String suffix = remoteSuffix(finalUri, response.headers().firstValue("Content-Type").orElse(""));
         Path destination;
         if (temporary) {
-            destination = Files.createTempFile("kompile-url-crawl-", suffix);
+            destination = SessionTmpPaths.createTempFile("kompile-url-crawl-", suffix);
         } else {
             Path sourceDirectory = project.root().resolve("data/knowledge-sources")
                     .resolve(knowledgeBase.id()).normalize();

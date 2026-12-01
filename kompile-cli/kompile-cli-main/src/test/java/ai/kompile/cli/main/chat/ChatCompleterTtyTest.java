@@ -634,10 +634,12 @@ class ChatCompleterTtyTest {
             Thread.sleep(75);
             terminalOutput.reset();
 
-            // SGR Button1 press, drag, and release across the first two transcript rows.
-            keyboardPipe.write("\033[<0;1;4M".getBytes(StandardCharsets.UTF_8));
-            keyboardPipe.write("\033[<32;5;5M".getBytes(StandardCharsets.UTF_8));
-            keyboardPipe.write("\033[<0;5;5m".getBytes(StandardCharsets.UTF_8));
+            // SGR Button1 press, drag, and release across the first two transcript rows
+            // (scrollTop() is the first transcript row, 1-based, whatever the top bar's height).
+            int first = tui.scrollTop();
+            keyboardPipe.write(String.format(Locale.ROOT, "\033[<0;1;%dM", first).getBytes(StandardCharsets.UTF_8));
+            keyboardPipe.write(String.format(Locale.ROOT, "\033[<32;5;%dM", first + 1).getBytes(StandardCharsets.UTF_8));
+            keyboardPipe.write(String.format(Locale.ROOT, "\033[<0;5;%dm", first + 1).getBytes(StandardCharsets.UTF_8));
             keyboardPipe.flush();
 
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
@@ -655,7 +657,7 @@ class ChatCompleterTtyTest {
                     () -> "second selected row must use inverse video\n" + selectedFrame.screenDump());
 
             // Button3 on the transcript copies the retained selection.
-            keyboardPipe.write("\033[<2;1;4M\033[<2;1;4m"
+            keyboardPipe.write(String.format(Locale.ROOT, "\033[<2;1;%dM\033[<2;1;%dm", first, first)
                     .getBytes(StandardCharsets.UTF_8));
             keyboardPipe.flush();
             deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
@@ -680,14 +682,14 @@ class ChatCompleterTtyTest {
             // Copying must not turn off wheel scrolling in the same prompt.
             for (int i = 0; i < 80; i++) tui.recordInScrollRegion("history " + i);
             assertEquals(0, tui.getContentScrollOffset());
-            keyboardPipe.write("\033[<64;1;4M".getBytes(StandardCharsets.UTF_8));
+            keyboardPipe.write(String.format(Locale.ROOT, "\033[<64;1;%dM", first).getBytes(StandardCharsets.UTF_8));
             keyboardPipe.flush();
             deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
             while (tui.getContentScrollOffset() == 0 && System.nanoTime() < deadline) {
                 Thread.sleep(10);
             }
             assertEquals(3, tui.getContentScrollOffset(), "wheel up must scroll after copying");
-            keyboardPipe.write("\033[<65;1;4M".getBytes(StandardCharsets.UTF_8));
+            keyboardPipe.write(String.format(Locale.ROOT, "\033[<65;1;%dM", first).getBytes(StandardCharsets.UTF_8));
             keyboardPipe.flush();
             deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
             while (tui.getContentScrollOffset() != 0 && System.nanoTime() < deadline) {

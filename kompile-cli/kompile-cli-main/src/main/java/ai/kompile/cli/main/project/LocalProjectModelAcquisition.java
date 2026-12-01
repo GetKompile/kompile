@@ -4,9 +4,13 @@
  */
 package ai.kompile.cli.main.project;
 
+import ai.kompile.cli.main.chat.config.KompileLocalModels;
+import ai.kompile.modelmanager.KompileModelManager;
 import ai.kompile.modelmanager.ManagedModelArtifactCatalog;
 import ai.kompile.modelmanager.ManagedModelArtifactDownloader;
 import ai.kompile.modelmanager.ManagedModelRuntimeRegistrar;
+import ai.kompile.modelmanager.ModelConstants;
+import ai.kompile.modelmanager.ModelDescriptor;
 import ai.kompile.modelmanager.registry.ModelEntry;
 import ai.kompile.project.KompileProjectInitRequest;
 import ai.kompile.project.KompileProjectModel;
@@ -23,6 +27,12 @@ import java.util.stream.Stream;
 /** Direct folder-local model acquisition. This path never launches scale-out staging. */
 public final class LocalProjectModelAcquisition {
 
+    public record DefinitionMetadata(
+            String repository,
+            String revision,
+            String format) {
+    }
+
     public record Result(
             String modelId,
             Path modelPath,
@@ -30,7 +40,7 @@ public final class LocalProjectModelAcquisition {
             boolean downloaded,
             boolean dryRun,
             String disposition,
-            ManagedModelArtifactCatalog.Definition definition) {
+            DefinitionMetadata definition) {
     }
 
     private LocalProjectModelAcquisition() {
@@ -74,26 +84,192 @@ public final class LocalProjectModelAcquisition {
             return new Result(effectiveId, effectivePath, tokenizer, false, dryRun,
                     "local", null);
         }
+        String requestedRepository = string(values, "repository");
+        if (modelId == null && requestedRepository != null) {
+            modelId = requestedRepository;
+        }
         if (modelId == null) {
             throw new IOException("Direct model acquisition requires modelId");
         }
 
         ManagedModelArtifactCatalog.Definition catalog = ManagedModelArtifactCatalog.find(modelId)
-                .orElseThrow(() -> new IOException(
-                        "No managed component manifest is registered for model '" + modelId + "'"));
-        ManagedModelArtifactCatalog.Definition definition = applyOverrides(catalog, values);
-        Path target = root.resolve("data/models").resolve(modelId).normalize();
-        ManagedModelArtifactDownloader.Acquisition acquisition =
-                new ManagedModelArtifactDownloader().acquire(definition, target, force, dryRun);
-        Path modelPath = acquisition.primaryModel();
-        Path tokenizerPath = acquisition.tokenizer();
+                .orElse(null);
+        if (catalog != null) {
+            ManagedModelArtifactCatalog.Definition definition = applyOverrides(catalog, values);
+            Path target = root.resolve("data/models").resolve(modelId).normalize();
+            String hfToken = KompileLocalModels.resolveHuggingFaceToken(null, null);
+            ManagedModelArtifactDownloader.Acquisition acquisition =
+                    new ManagedModelArtifactDownloader().acquire(definition, target, force, dryRun, hfToken);
+            Path modelPath = acquisition.primaryModel();
+            Path tokenizerPath = acquisition.tokenizer();
 
-        if (!dryRun) {
-            register(root, definition, modelPath, "SOURCE");
+            if (!dryRun) {
+                register(root, definition, modelPath, "SOURCE");
+            }
+            String disposition = dryRun ? "preview" : acquisition.downloaded() ? "downloaded" : "cached";
+            return new Result(modelId, modelPath, tokenizerPath, acquisition.downloaded(), dryRun,
+                    disposition,
+                    new DefinitionMetadata(definition.repository(), definition.revision(), definition.format()));
         }
-        String disposition = dryRun ? "preview" : acquisition.downloaded() ? "downloaded" : "cached";
-        return new Result(modelId, modelPath, tokenizerPath, acquisition.downloaded(), dryRun,
-                disposition, definition);
+
+        // Standard HuggingFace repository acquisition (e.g., Qwen/Qwen2.5-0.5B-Instruct-GGUF,
+        // or explicit source=HUGGINGFACE + repository=owner/model, or catalog SameDiff LLM repo).
+        String hfRepo = resolveHuggingFaceRepository(modelId, requestedRepository, string(values, "source"));
+        if (hfRepo != null) {
+            return acquireHuggingFaceRepository(root, modelId, hfRepo, string(values, "revision"), force, dryRun);
+        }
+
+        // Known ModelConstants encoders and cross-encoders (e.g., bge-base-en-v1.5, arctic-embed-l).
+        ModelDescriptor encoderDescriptor = ModelConstants.getAnseriniEncoderModelDescriptor(modelId);
+        if (encoderDescriptor != null) {
+            return acquireCatalogEncoder(root, modelId, encoderDescriptor, dryRun, false);
+        }
+        ModelDescriptor crossEncoderDescriptor = ModelConstants.getCrossEncoderModelDescriptor(modelId);
+        if (crossEncoderDescriptor != null) {
+            return acquireCatalogEncoder(root, modelId, crossEncoderDescriptor, dryRun, true);
+        }
+
+        throw new IOException("No managed component manifest, HuggingFace repository, or catalog descriptor is "
+                + "registered for model '" + modelId + "'. Pass a HuggingFace repository id (owner/model), "
+                + "a localPath, or a registered catalog model id.");
+    }
+
+    private static String resolveHuggingFaceRepository(String modelId, String repository, String source) {
+        if (repository != null && KompileLocalModels.isHuggingFaceRepoId(repository)) {
+            return repository;
+        }
+        if (KompileLocalModels.isHuggingFaceRepoId(modelId)) {
+            return modelId;
+        }
+        if (source != null && "HUGGINGFACE".equalsIgnoreCase(source) && repository != null && !repository.isBlank()) {
+            return repository.trim();
+        }
+        ModelConstants.SameDiffLLMModelDescriptor llm = ModelConstants.getSameDiffLLMModelDescriptor(modelId);
+        if (llm != null && llm.getMetadata() != null) {
+            Object repo = llm.getMetadata().get("huggingface_repo");
+            if (repo != null && KompileLocalModels.isHuggingFaceRepoId(String.valueOf(repo))) {
+                return String.valueOf(repo).trim();
+            }
+        }
+        return null;
+    }
+
+    private static Result acquireHuggingFaceRepository(
+            Path root, String modelId, String repository, String revision, boolean force, boolean dryRun)
+            throws IOException {
+        KompileModelManager manager = new KompileModelManager();
+        Path cacheDir = manager.getPipelineModelDirectory(repository);
+        boolean alreadyCached = !force && manager.isPipelineModelCached(repository);
+        if (dryRun) {
+            Path previewPath = alreadyCached ? firstNonNull(localRuntimeArtifact(cacheDir), firstModelArtifact(cacheDir), cacheDir) : cacheDir;
+            Path tokenizer = existing(cacheDir.resolve("tokenizer.json"));
+            return new Result(modelId, previewPath, tokenizer, false, true,
+                    alreadyCached ? "cached" : "preview", null);
+        }
+        if (force && manager.isPipelineModelCached(repository)) {
+            manager.deleteCachedPipelineModel(repository);
+            alreadyCached = false;
+        }
+        boolean downloaded = false;
+        Path downloadedDir;
+        if (alreadyCached) {
+            downloadedDir = cacheDir;
+        } else {
+            String hfToken = KompileLocalModels.resolveHuggingFaceToken(null, null);
+            downloadedDir = manager.downloadPipelineModel(repository, revision, hfToken, null);
+            downloaded = true;
+        }
+        Path runtimeArtifact = localRuntimeArtifact(downloadedDir);
+        Path effectivePath = runtimeArtifact != null ? runtimeArtifact
+                : firstNonNull(firstModelArtifact(downloadedDir), downloadedDir);
+        Path tokenizer = firstNonNull(
+                existing(downloadedDir.resolve("tokenizer.json")),
+                existing(downloadedDir.resolve("vocab.txt")));
+        if (runtimeArtifact != null) {
+            registerLocalRuntime(root, modelId, runtimeArtifact, tokenizer);
+        } else {
+            registerLocalSource(root, modelId, effectivePath, tokenizer);
+        }
+        return new Result(modelId, effectivePath, tokenizer, downloaded, false,
+                downloaded ? "downloaded" : "cached", null);
+    }
+
+    private static Result acquireCatalogEncoder(
+            Path root, String modelId, ModelDescriptor descriptor, boolean dryRun, boolean crossEncoder)
+            throws IOException {
+        Path modelsRoot = root.resolve("data/models").toAbsolutePath().normalize();
+        Path expectedPath = modelsRoot.resolve(descriptor.getExpectedCacheSubpath()).normalize();
+        if (dryRun) {
+            boolean cached = Files.isRegularFile(expectedPath);
+            Path vocab = existing(expectedPath.resolveSibling("vocab.txt"));
+            return new Result(modelId, expectedPath, vocab, false, true,
+                    cached ? "cached" : "preview", null);
+        }
+        KompileModelManager manager = new KompileModelManager(modelsRoot);
+        boolean alreadyPresent = Files.isRegularFile(expectedPath);
+        Path modelPath;
+        Path vocabPath;
+        if (crossEncoder) {
+            KompileModelManager.CrossEncoderBundle bundle = manager.ensureCrossEncoderModelAvailable(modelId);
+            modelPath = bundle.getModelPath();
+            vocabPath = bundle.getVocabularyPath();
+        } else {
+            KompileModelManager.ModelBundle bundle = manager.ensureEncoderModelBundle(modelId);
+            modelPath = bundle.getModelPath();
+            vocabPath = bundle.getVocabularyPath();
+        }
+        registerCatalogRuntime(root, modelId, modelPath, vocabPath, crossEncoder ? "RERANKER" : "ENCODER",
+                crossEncoder ? "cross_encoder" : "dense_encoder");
+        return new Result(modelId, modelPath, vocabPath, !alreadyPresent, false,
+                alreadyPresent ? "cached" : "downloaded", null);
+    }
+
+    private static void registerCatalogRuntime(
+            Path root, String modelId, Path modelPath, Path vocabPath, String role, String registryType) {
+        KompileProjectStore store = new KompileProjectStore();
+        ensureProject(store, root);
+        KompileProjectModel model = new KompileProjectModel();
+        model.setId(modelId);
+        model.setModelId(modelId);
+        model.setRegistryModelId(modelId);
+        model.setRole(role);
+        model.setSource("CATALOG");
+        Path absolute = modelPath.toAbsolutePath().normalize();
+        model.setPath(absolute.startsWith(root) ? root.relativize(absolute).toString() : absolute.toString());
+        Map<String, String> metadata = new LinkedHashMap<>();
+        metadata.put("acquisition", "direct");
+        metadata.put("artifact.stage", "RUNTIME");
+        metadata.put("runtime.ready", "true");
+        metadata.put("format", "SAMEDIFF");
+        metadata.put("registry.type", registryType);
+        metadata.put("registry.modelFile", modelPath.getFileName().toString());
+        if (vocabPath != null) {
+            metadata.put("tokenizer", vocabPath.toString());
+            metadata.put("registry.vocabFile", vocabPath.getFileName().toString());
+        }
+        model.setMetadata(metadata);
+        store.registerModel(root, model);
+    }
+
+    private static Path firstModelArtifact(Path directory) throws IOException {
+        if (!Files.isDirectory(directory)) return null;
+        try (Stream<Path> files = Files.walk(directory, 2)) {
+            return files.filter(Files::isRegularFile)
+                    .filter(path -> {
+                        String name = path.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                        return name.endsWith(".gguf") || name.endsWith(".sdz") || name.endsWith(".onnx")
+                                || name.endsWith(".safetensors") || name.endsWith(".bin");
+                    })
+                    .sorted(Comparator.comparing(path -> path.getFileName().toString()))
+                    .findFirst().map(path -> path.toAbsolutePath().normalize()).orElse(null);
+        }
+    }
+
+    private static Path firstNonNull(Path... paths) {
+        for (Path p : paths) {
+            if (p != null) return p;
+        }
+        return null;
     }
 
     /** Register a converted managed artifact with both project inventory and the runtime registry. */

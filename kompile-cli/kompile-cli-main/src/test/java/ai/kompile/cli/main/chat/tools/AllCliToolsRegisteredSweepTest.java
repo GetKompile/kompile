@@ -267,7 +267,7 @@ class AllCliToolsRegisteredSweepTest {
                     "config_archive", "project_config", "enforcer_config", "policy_enforce",
                     "test_milestone", "code_search", "code_graph",
                     "local_code_index", "tool_call_catalog", "insights", "server_mode",
-                    "skill_manager", "resume", "role_manager");
+                    "skill_manager", "resume", "role_manager", "draft");
             assertTrue(registry.ids().containsAll(expected),
                     "Live chat registry is missing bundled tools: "
                             + expected.stream().filter(id -> !registry.ids().contains(id)).toList());

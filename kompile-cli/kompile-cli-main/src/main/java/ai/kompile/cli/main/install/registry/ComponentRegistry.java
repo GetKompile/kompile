@@ -37,19 +37,22 @@ import java.util.*;
 public class ComponentRegistry {
 
     // Default repository configuration
-    private static final String DEFAULT_GITHUB_REPO = "KonduitAI/kompile";
+    private static final String DEFAULT_GITHUB_REPO = "GetKompile/kompile";
     private static final String GITHUB_RELEASES_BASE = "https://github.com/%s/releases/download/";
     private static final String MAVEN_CENTRAL_BASE = "https://repo1.maven.org/maven2/";
     
     // Component identifiers
     public static final String KOMPILE_APP_MAIN = "kompile-app-main";
     public static final String KOMPILE_APP_CHAT = "kompile-app-chat";
+    public static final String KOMPILE_APP_CHAT_HARNESS = "kompile-app-chat-harness";
     public static final String KOMPILE_APP_CRAWL_MANAGER = "kompile-app-crawl-manager";
     public static final String KOMPILE_MODEL_STAGING = "kompile-model-staging";
     public static final String KOMPILE_MODEL_SERVING = "kompile-model-serving";
     public static final String KOMPILE_PIPELINE_SERVING = "kompile-pipeline-serving";
     public static final String KOMPILE_GRAPH_SERVICE = "kompile-graph-service";
     public static final String KOMPILE_CLI = "kompile-cli";
+    public static final String KOMPILE_CLI_HARNESS = "kompile-cli-harness";
+    public static final String KOMPILE_LOCAL_RUNTIME = "kompile-local-runtime";
     public static final String KOMPILE_AGENT = "kompile-agent";
     public static final String KOMPILE_REMOTE = "kompile-remote";
     public static final String KOMPILE_LITE = "kompile-lite";
@@ -62,16 +65,19 @@ public class ComponentRegistry {
      * app as {@code kompile-server} (bin/kompile-server, lib/kompile-server.jar)
      * while the component id stays {@code kompile-app-main}.
      */
-    private static final Map<String, List<String>> BINARY_ALIASES = Map.of(
-            KOMPILE_APP_MAIN, List.of("kompile-app-main", "kompile-server"),
-            KOMPILE_APP_CHAT, List.of("kompile-app-chat", "kompile-chat"),
-            KOMPILE_APP_CRAWL_MANAGER, List.of("kompile-app-crawl-manager", "kompile-crawl-manager"),
-            KOMPILE_MODEL_STAGING, List.of("kompile-model-staging"),
-            KOMPILE_MODEL_SERVING, List.of("kompile-model-serving", "kompile-serving", "kompile-app-subprocess-serving"),
-            KOMPILE_PIPELINE_SERVING, List.of("kompile-pipeline-serving"),
-            KOMPILE_GRAPH_SERVICE, List.of("kompile-graph-service"),
-            KOMPILE_CLI, List.of("kompile-cli", "kompile"),
-            KOMPILE_REMOTE, List.of("kompile-remote"));
+    private static final Map<String, List<String>> BINARY_ALIASES = Map.ofEntries(
+            Map.entry(KOMPILE_APP_MAIN, List.of("kompile-app-main", "kompile-server")),
+            Map.entry(KOMPILE_APP_CHAT, List.of("kompile-app-chat", "kompile-chat", "kompile-app-chat-harness", "kompile-chat-harness")),
+            Map.entry(KOMPILE_APP_CHAT_HARNESS, List.of("kompile-app-chat-harness", "kompile-chat-harness")),
+            Map.entry(KOMPILE_APP_CRAWL_MANAGER, List.of("kompile-app-crawl-manager", "kompile-crawl-manager")),
+            Map.entry(KOMPILE_MODEL_STAGING, List.of("kompile-model-staging")),
+            Map.entry(KOMPILE_MODEL_SERVING, List.of("kompile-model-serving", "kompile-serving", "kompile-app-subprocess-serving")),
+            Map.entry(KOMPILE_PIPELINE_SERVING, List.of("kompile-pipeline-serving")),
+            Map.entry(KOMPILE_GRAPH_SERVICE, List.of("kompile-graph-service")),
+            Map.entry(KOMPILE_CLI, List.of("kompile-cli", "kompile", "kompile-cli-harness")),
+            Map.entry(KOMPILE_CLI_HARNESS, List.of("kompile-cli-harness", "kompile-cli")),
+            Map.entry(KOMPILE_LOCAL_RUNTIME, List.of("kompile-local-runtime", "local-runtime")),
+            Map.entry(KOMPILE_REMOTE, List.of("kompile-remote")));
 
     private static List<String> aliasesFor(String componentId) {
         return BINARY_ALIASES.getOrDefault(componentId, List.of(componentId));
@@ -101,6 +107,29 @@ public class ComponentRegistry {
                 .mainClass("ai.kompile.app.chat.ChatApplication")
                 .artifactId("kompile-app-chat")
                 .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        COMPONENTS.put(KOMPILE_APP_CHAT_HARNESS, ComponentDescriptor.builder()
+                .id(KOMPILE_APP_CHAT_HARNESS)
+                .name("Kompile Chat Harness (Slim)")
+                .description("Lightweight backend-agnostic chat webapp serving the Angular SPA over the CLI harness")
+                .type("app")
+                .defaultPort(8081)
+                .mainClass("ai.kompile.app.chat.harness.HarnessChatApplication")
+                .artifactId("kompile-app-chat-harness")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        COMPONENTS.put(KOMPILE_LOCAL_RUNTIME, ComponentDescriptor.builder()
+                .id(KOMPILE_LOCAL_RUNTIME)
+                .name("Kompile Local Runtime Companion")
+                .description("Local ML, ND4J backend, dense embeddings, knowledge graph reasoning, and local crawl runtime companion for slim CLI installs")
+                .type("runtime")
+                .defaultPort(0)
+                .artifactId("kompile-local-runtime")
+                .artifactClassifier("shaded")
                 .groupId("ai.kompile")
                 .build());
 

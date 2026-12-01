@@ -14,22 +14,23 @@
   ~ limitations under the License.
   -->
 
-<!-- Index Status Banner - shown when no indices are loaded -->
-<app-index-status-banner (navigateToTab)="handleBannerNavigation($event)"></app-index-status-banner>
+<!-- Index Status Banner - shown when no indices are loaded (full backend only) -->
+<app-index-status-banner *ngIf="!harnessMode" (navigateToTab)="handleBannerNavigation($event)"></app-index-status-banner>
 
-<div class="app-container">
+<div class="app-container" [class.has-mobile-nav]="hasMobileBottomNav">
   <header>
     <!-- Modular, white-labelable branding (logo + name). See BrandingComponent. -->
     <app-branding></app-branding>
 
-    <!-- Model Status Indicator -->
+    <!-- Model Status Indicator (full backend only) -->
     <app-model-status-indicator
+      *ngIf="!harnessMode"
       [persona]="persona"
       (openStaging)="openModelStaging()">
     </app-model-status-indicator>
 
-    <!-- Fact Sheet Selector -->
-    <div class="fact-sheet-selector">
+    <!-- Fact Sheet Selector (full backend only) -->
+    <div class="fact-sheet-selector" *ngIf="!harnessMode">
       <button mat-button [matMenuTriggerFor]="factSheetMenu" class="fact-sheet-button">
         <mat-icon [style.color]="activeFactSheet?.color || '#1976d2'">{{ activeFactSheet?.icon || 'folder' }}</mat-icon>
         <span class="fact-sheet-name">{{ activeFactSheet?.name || 'No Fact Sheet' }}</span>
@@ -78,7 +79,7 @@
     </button>
   </header>
 
-  <nav mat-tab-nav-bar [tabPanel]="tabPanel" backgroundColor="primary">
+  <nav mat-tab-nav-bar [tabPanel]="tabPanel" backgroundColor="primary" [class.desktop-nav-bar]="hasMobileBottomNav">
     <a *ngFor="let item of navItems"
        mat-tab-link
        [routerLink]="item.route"
@@ -105,5 +106,20 @@
       <router-outlet></router-outlet>
     </main>
   </div>
+
+  <!-- Mobile bottom navigation bar (shown at <= 768px when navItems supply icons) -->
+  <nav *ngIf="hasMobileBottomNav" class="mobile-bottom-nav" aria-label="Mobile navigation" data-testid="mobile-bottom-nav">
+    <a *ngFor="let item of navItems"
+       class="mobile-bottom-link"
+       [routerLink]="item.route"
+       routerLinkActive="active"
+       [routerLinkActiveOptions]="item.exact ? exactMatch : prefixMatch">
+      <span class="mobile-nav-icon-wrap">
+        <mat-icon>{{ item.icon || 'tab' }}</mat-icon>
+        <span class="mobile-nav-badge" *ngIf="item.activeJobsBadge && activeJobsCount > 0">{{ activeJobsCount }}</span>
+      </span>
+      <span class="mobile-nav-label">{{ item.shortLabel || item.label }}</span>
+    </a>
+  </nav>
 
 </div>

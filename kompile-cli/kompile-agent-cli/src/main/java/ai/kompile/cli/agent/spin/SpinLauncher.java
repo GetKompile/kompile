@@ -382,7 +382,7 @@ public final class SpinLauncher {
             if (found != null) return found;
         }
 
-        Path defaultRoot = Path.of(System.getProperty("user.home"), ".kompile")
+        Path defaultRoot = ai.kompile.cli.common.KompileHome.homeDirectory().toPath()
                 .toAbsolutePath().normalize();
         found = executableResolution(defaultRoot, "kompile");
         if (found == null) found = jarResolution(defaultRoot);

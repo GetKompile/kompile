@@ -17,6 +17,16 @@ describe('harness process view', () => {
     expect(harnessAgentDetails(child)).toContain({ label: 'Authentication', value: 'oauth' });
     expect(harnessAgentDetails(child)).toContain({ label: 'Cache read tokens', value: '0' });
     expect(harnessAgentDetails(child)).toContain({ label: 'Last input tokens', value: '200' });
+    // Model-turn time and budget keys render in readable units, never as raw counters.
+    const budgeted = { ...child, details: { input_tokens: '1200', output_tokens: '80', active_ms: '187000',
+      budget_pct: '45', time_limit_min: '30', budget_state: 'NORMAL' } };
+    expect(harnessAgentUsage(budgeted)).toBe('↑1200 in · ↓80 out · model time 3m7s');
+    expect(harnessAgentDetails(budgeted)).toContain({ label: 'Model time', value: '3m7s' });
+    expect(harnessAgentDetails(budgeted)).toContain({ label: 'Budget used', value: '45%' });
+    expect(harnessAgentDetails(budgeted)).toContain({ label: 'Model time limit', value: '30 min' });
+    expect(harnessAgentDetails(budgeted)).toContain({ label: 'Budget state', value: 'NORMAL' });
+    expect(harnessAgentUsage({ ...child, details: { input_tokens: '1', output_tokens: '1', active_ms: '0' } }))
+      .toBe('↑1 in · ↓1 out');
     expect(harnessAgentIdentity({ ...child, details: {} })).toBe('? / ?');
     expect(isHarnessAgent({ ...child, details: {} })).toBeFalse();
   });

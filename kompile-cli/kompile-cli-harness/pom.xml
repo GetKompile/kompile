@@ -1,0 +1,270 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ~ Copyright 2026 Kompile Inc.
+  ~
+  ~ Licensed under the Apache License, Version 2.0 (the "License");
+  ~ you may not use this file except in compliance with the License.
+  ~ You may obtain a copy of the License at
+  ~
+  ~ http://www.apache.org/licenses/LICENSE-2.0
+  -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>ai.kompile</groupId>
+        <artifactId>kompile-cli</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>kompile-cli-harness</artifactId>
+    <packaging>jar</packaging>
+    <name>Kompile CLI - Slim Harness</name>
+    <description>
+        Backend-agnostic, model-free Kompile CLI harness shaded JAR for slim "cli" installs.
+        Carries the full remote LLM chat loop, MCP stdio server (logging, accounting, enforcers,
+        hooks, permissions, coordination, subagents, result refs, dynamic tools), LSP, structural
+        code search, TF-IDF semantic memory, and kompile sync — with ZERO ND4J, DL4J, JavaCPP,
+        Anserini/Lucene, Spring, Hibernate, Graph Reasoning, or local document-loader payloads.
+        Pair with kompile-local-runtime.jar at runtime to enable local models, dense embeddings,
+        knowledge graphs, and local crawls with zero UX change.
+    </description>
+
+    <dependencies>
+        <!-- Thin classes from kompile-cli-main; heavy transitives are excluded explicitly so
+             both standalone and reactor builds stay strictly model-free and backend-agnostic. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-main</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+
+        <!-- Explicit, audited lightweight runtime closure for the slim CLI harness -->
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-utils</artifactId></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-agent-catalog</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-plugin-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-tool-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-chat-contract</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-remote-transport</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-common</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-code-index-core</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-insights</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-channel-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-project-store</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-diff-core</artifactId><version>${project.version}</version></dependency>
+
+        <dependency>
+            <groupId>io.modelcontextprotocol.sdk</groupId>
+            <artifactId>mcp</artifactId>
+            <version>0.10.0</version>
+        </dependency>
+        <dependency><groupId>info.picocli</groupId><artifactId>picocli</artifactId></dependency>
+        <dependency><groupId>ch.qos.logback</groupId><artifactId>logback-classic</artifactId></dependency>
+        <dependency><groupId>org.eclipse.jgit</groupId><artifactId>org.eclipse.jgit</artifactId><version>${jgit.version}</version></dependency>
+        <dependency><groupId>org.jsoup</groupId><artifactId>jsoup</artifactId><version>${jsoup.version}</version></dependency>
+        <dependency>
+            <groupId>me.tongfei</groupId>
+            <artifactId>progressbar</artifactId>
+            <version>${progressbar.version}</version>
+            <exclusions>
+                <exclusion><groupId>org.jline</groupId><artifactId>jline</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>org.zeroturnaround</groupId><artifactId>zt-process-killer</artifactId><version>${ztprocesskiller.version}</version></dependency>
+        <dependency><groupId>org.zeroturnaround</groupId><artifactId>zt-exec</artifactId><version>${ztexec.version}</version></dependency>
+        <dependency><groupId>org.apache.maven.shared</groupId><artifactId>maven-invoker</artifactId><version>3.3.0</version></dependency>
+        <dependency><groupId>org.apache.maven</groupId><artifactId>maven-model</artifactId><version>3.9.6</version></dependency>
+        <dependency><groupId>org.apache.maven</groupId><artifactId>plexus-utils</artifactId><version>4.0.0-alpha-5</version></dependency>
+        <dependency><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId><version>${sqlite.jdbc.version}</version></dependency>
+        <dependency>
+            <groupId>org.eclipse.lsp4j</groupId>
+            <artifactId>org.eclipse.lsp4j</artifactId>
+            <version>0.23.1</version>
+            <exclusions>
+                <exclusion><groupId>com.google.errorprone</groupId><artifactId>error_prone_annotations</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>commons-io</groupId><artifactId>commons-io</artifactId></dependency>
+        <dependency>
+            <groupId>org.jline</groupId>
+            <artifactId>jline</artifactId>
+            <version>${jline.version}</version>
+            <classifier>jdk11</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.jetbrains.kotlin</groupId>
+            <artifactId>kotlin-stdlib</artifactId>
+            <version>${kotlin.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-api</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-engine</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <profiles>
+        <profile>
+            <id>native</id>
+            <activation>
+                <property>
+                    <name>kompile.dist</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>unpack-native-payloads</id>
+                                <phase>prepare-package</phase>
+                                <goals>
+                                    <goal>unpack-dependencies</goal>
+                                </goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.directory}/native-libs</outputDirectory>
+                                    <includeTypes>jar</includeTypes>
+                                    <includes>**/*.so,**/*.so.*,**/*.dylib,**/*.dll</includes>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.5.0</version>
+                        <executions>
+                            <execution>
+                                <id>stage-native-payloads</id>
+                                <phase>prepare-package</phase>
+                                <goals>
+                                    <goal>exec</goal>
+                                </goals>
+                                <configuration>
+                                    <executable>bash</executable>
+                                    <arguments>
+                                        <argument>${project.basedir}/../../kompile-dist/src/main/build/stage-native-libs.sh</argument>
+                                        <argument>${project.build.directory}/native-libs</argument>
+                                        <argument>${project.build.directory}/lib</argument>
+                                        <argument>${javacpp.platform}</argument>
+                                        <argument>${javacpp.platform.extension}</argument>
+                                        <argument>none</argument>
+                                    </arguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.graalvm.buildtools</groupId>
+                        <artifactId>native-maven-plugin</artifactId>
+                        <extensions>true</extensions>
+                        <executions>
+                            <execution>
+                                <id>build-native</id>
+                                <goals>
+                                    <goal>compile-no-fork</goal>
+                                </goals>
+                                <phase>package</phase>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <mainClass>ai.kompile.cli.main.MainCommand</mainClass>
+                            <imageName>${project.artifactId}</imageName>
+                            <buildArgs combine.children="append">
+                                <buildArg>-J-Xmx12g</buildArg>
+                                <buildArg>--verbose</buildArg>
+                                <buildArg>--no-fallback</buildArg>
+                                <buildArg>--allow-incomplete-classpath</buildArg>
+                                <buildArg>-H:+ReportExceptionStackTraces</buildArg>
+                                <buildArg>-H:DeadlockWatchdogInterval=30</buildArg>
+                                <buildArg>-H:+DeadlockWatchdogExitOnTimeout</buildArg>
+                                <buildArg>--enable-url-protocols=https,http</buildArg>
+                                <buildArg>--initialize-at-run-time=io.netty.channel.epoll.Epoll</buildArg>
+                                <buildArg>--initialize-at-run-time=com.sun.jna.Native</buildArg>
+                                <buildArg>--initialize-at-run-time=org.jline</buildArg>
+                                <buildArg>--initialize-at-build-time=org.sqlite.util.ProcessRunner</buildArg>
+                                <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
+                                <buildArg>-H:IncludeResources=cli-agents\.json</buildArg>
+                                <buildArg>-H:IncludeResources=version\.properties</buildArg>
+                                <buildArg>-H:IncludeResources=kompile-cli-versions\.properties</buildArg>
+                                <buildArg>-H:IncludeResources=installer/install\.sh</buildArg>
+                                <buildArg>-H:IncludeResources=META-INF/native-image/.*\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/.*\.schema\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/chat/providers/.*\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/chat/model-catalogs\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/chat/context-metadata\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/chat/model-prices\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/usage/.*\.json</buildArg>
+                                <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
+                                <buildArg>-H:IncludeResources=org/jline/.*</buildArg>
+                                <buildArg>-H:IncludeResources=META-INF/services/org/jline/.*</buildArg>
+                                <buildArg>-H:IncludeResources=build-scripts/.*\.sh</buildArg>
+                                <buildArg>-H:+AddAllCharsets</buildArg>
+                                <buildArg>--features=ai.kompile.cli.main.lsp.graal.Lsp4jFeature</buildArg>
+                            </buildArgs>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <configuration>
+                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                    <filters>
+                        <filter>
+                            <artifact>*:*</artifact>
+                            <excludes>
+                                <exclude>org/datanucleus/**</exclude>
+                                <exclude>pi-mcp-adapter/**</exclude>
+                                <exclude>lib/arm64-v8a/**</exclude>
+                                <exclude>lib/x86_64/**</exclude>
+                                <exclude>META-INF/*.SF</exclude>
+                                <exclude>META-INF/*.DSA</exclude>
+                                <exclude>META-INF/*.RSA</exclude>
+                            </excludes>
+                        </filter>
+                    </filters>
+                </configuration>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
+                                    <resource>reference.conf</resource>
+                                </transformer>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>ai.kompile.cli.main.MainCommand</mainClass>
+                                </transformer>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

@@ -19,9 +19,13 @@ package ai.kompile.cli.common.gc;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -75,6 +79,52 @@ class SessionTmpPathsTest {
 
     @Test void shellRewriteWithoutSessionIsANoOp() {
         assertEquals("cp a /tmp/b", SessionTmpPaths.rewriteCommand(null, "cp a /tmp/b"));
+    }
+
+    @Test void childEnvironmentsGetTheKompileScratchAsTheirTempDirectory() {
+        String previousHome = System.getProperty("user.home");
+        System.setProperty("user.home", home.toString());
+        try {
+            Map<String, String> env = new HashMap<>(Map.of("TMPDIR", "/tmp", "PATH", "/usr/bin"));
+            Path session = SessionTmpPaths.applyTmpEnvironment(env, "s1");
+            Path expected = home.resolve(".kompile/conversations/s1/tmp");
+            assertEquals(expected, session);
+            assertTrue(Files.isDirectory(expected), "created before any child can use it");
+            for (String key : SessionTmpPaths.TMP_ENV_VARS) {
+                assertEquals(expected.toString(), env.get(key), key);
+            }
+            assertEquals("/usr/bin", env.get("PATH"));
+
+            // No usable session: Kompile's shared tmp, never the system one.
+            Map<String, String> sessionless = SessionTmpPaths.tmpEnvironment("../escape");
+            assertEquals(home.resolve(".kompile/tmp").toString(), sessionless.get("TMPDIR"));
+        } finally {
+            System.setProperty("user.home", previousHome);
+        }
+    }
+
+    @Test void kompileTempFilesLandInTheKompileTmpNotTheSystemOne() throws Exception {
+        String previousHome = System.getProperty("user.home");
+        System.setProperty("user.home", home.toString());
+        try {
+            Path root = home.resolve(".kompile/tmp");
+            Path file = SessionTmpPaths.createTempFile("kompile-patch-", ".diff");
+            Path dir = SessionTmpPaths.createTempDirectory("kompile-local-source-");
+            assertEquals(root, file.getParent());
+            assertTrue(file.getFileName().toString().startsWith("kompile-patch-"));
+            assertTrue(Files.isRegularFile(file));
+            assertEquals(root, dir.getParent());
+            assertTrue(Files.isDirectory(dir));
+        } finally {
+            System.setProperty("user.home", previousHome);
+        }
+    }
+
+    @Test void osTmpPathsIncludeTheRootItself() {
+        assertTrue(SessionTmpPaths.isOsTmpPath(Path.of("/tmp")));
+        assertTrue(SessionTmpPaths.isOsTmpPath(Path.of("/tmp/a/b")));
+        assertFalse(SessionTmpPaths.isOsTmpPath(Path.of("/var/tmp/a")));
+        assertFalse(SessionTmpPaths.isOsTmpPath(Path.of("/tmpfs/a")));
     }
 
     @Test void projectPathsInsideAWorkdirUnderOsTmpStayUntouched() {

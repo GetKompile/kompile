@@ -144,8 +144,10 @@ class KompileTuiContentViewTest {
                 String painted = output.toString(java.nio.charset.StandardCharsets.UTF_8);
                 assertTrue(containsContentRowErase(tui, painted),
                         "the recovery draw repaints the region it just invalidated");
+                // A character offset into the decoded output (output.size() counts bytes, and the
+                // bars' box-drawing and separator glyphs are several bytes each).
                 java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(
-                        output.size());
+                        output.toString(java.nio.charset.StandardCharsets.UTF_8).length());
 
                 // The hot loop while subagents stream: redraws whose transcript
                 // rows are unchanged must not touch a single transcript row.
@@ -192,8 +194,8 @@ class KompileTuiContentViewTest {
             }
             Thread.sleep(10);
         } while (System.nanoTime() < deadline);
-        fail("frame was not produced:\n" + output.toString(java.nio.charset.StandardCharsets.UTF_8)
-                .substring(Math.min(cursor.get(), output.size())));
+        String all = output.toString(java.nio.charset.StandardCharsets.UTF_8);
+        fail("frame was not produced:\n" + all.substring(Math.min(cursor.get(), all.length())));
         return "";
     }
 
@@ -366,10 +368,14 @@ class KompileTuiContentViewTest {
         assertEquals(0, KompileTui.dashboardRowsForTerminal(16));
         assertEquals(8, KompileTui.dashboardRowsForTerminal(24));
         assertEquals(9, KompileTui.dashboardRowsForTerminal(80));
-        assertEquals(0, KompileTui.dashboardRowsForLayout(16, 3, 2),
+        assertEquals(0, KompileTui.dashboardRowsForLayout(16, 4, 3, 2),
                 "small terminals must retain usable transcript/input rows");
-        assertEquals(5, KompileTui.dashboardRowsForLayout(24, 3, 3),
+        // 24 rows, status bar, 3 reserved and 3 queue rows: the transcript's floor is a third (8);
+        // the dashboard gets what a 3-row top bar leaves (5), one fewer under a 4-row one.
+        assertEquals(5, KompileTui.dashboardRowsForLayout(24, 3, 3, 3),
                 "dashboard must leave a third of the terminal for the transcript");
+        assertEquals(4, KompileTui.dashboardRowsForLayout(24, 4, 3, 3),
+                "a taller top bar comes out of the dashboard, never the transcript");
 
         BackgroundProcessManager processes =
                 new BackgroundProcessManager("tui-dashboard-test");

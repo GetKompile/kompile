@@ -52,7 +52,9 @@ public final class ScriptManagerTool implements CliTool {
                 + "Each script declares a supported interpreter (bash|sh|python|python3|node|perl|ruby|php|lua|Rscript|julia|java), "
                 + "a description, and an optional timeout; the source is stored in ~/.kompile/scripts/<name>/ (user scope, create default) "
                 + "or <project>/.kompile/scripts/<name>/ (project_scope=true). Run registered scripts with the `script` tool — "
-                + "shell interpreters are banned by the script enforcer, so reusable work MUST go through here.";
+                + "shell interpreters are banned by the script enforcer, so reusable work MUST go through here. "
+                + "Pure verification scripts can declare cache_results=true so identical green runs "
+                + "(same args, unchanged file inputs, within TTL) answer from the verification cache.";
     }
 
     @Override
@@ -84,6 +86,10 @@ public final class ScriptManagerTool implements CliTool {
                 .put("description", "Default run timeout (seconds); default 120");
         props.putObject("project_scope").put("type", "boolean")
                 .put("description", "true stores in <project>/.kompile/scripts; default stores in ~/.kompile/scripts (create only)");
+        props.putObject("cache_results").put("type", "boolean")
+                .put("description", "Mark this script as a PURE verification check whose green runs may be "
+                        + "served from the verification cache (same source, args, unchanged file inputs, within TTL). "
+                        + "Only for checks with no side effects — never builds, benchmarks, or anything that mutates state.");
         schema.putArray("required").add("action");
         return schema;
     }
@@ -179,7 +185,9 @@ public final class ScriptManagerTool implements CliTool {
         }
         ScriptConfig config = new ScriptConfig(name, description, interpreter,
                 params.has("timeout_seconds") && params.path("timeout_seconds").isInt()
-                        ? params.path("timeout_seconds").asInt() : null);
+                        ? params.path("timeout_seconds").asInt() : null,
+                params.has("cache_results") && params.path("cache_results").isBoolean()
+                        ? params.path("cache_results").asBoolean() : null);
         try {
             ScriptRegistry.ScriptRef ref = registry.create(config, content, params.path("project_scope").asBoolean(false));
             return ToolResult.success("script_manager: created " + name,
@@ -203,7 +211,9 @@ public final class ScriptManagerTool implements CliTool {
                 params.path("description").asText(""),
                 params.path("interpreter").asText(""),
                 params.has("timeout_seconds") && params.path("timeout_seconds").isInt()
-                        ? params.path("timeout_seconds").asInt() : null);
+                        ? params.path("timeout_seconds").asInt() : null,
+                params.has("cache_results") && params.path("cache_results").isBoolean()
+                        ? params.path("cache_results").asBoolean() : null);
         String content = params.has("content") && !params.path("content").isNull()
                 ? params.path("content").asText("") : null;
         try {

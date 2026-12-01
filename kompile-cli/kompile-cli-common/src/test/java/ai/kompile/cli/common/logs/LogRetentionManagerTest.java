@@ -77,7 +77,7 @@ class LogRetentionManagerTest {
                 "aged run removed from hot tree");
         YearMonth ym = YearMonth.from(Instant.ofEpochMilli(oldMtime).atZone(ZoneOffset.UTC));
         File archived = new File(new LogArchiver().destinationRoot("agents"),
-                String.format("%04d-%02d/proc-1.log", ym.getYear(), ym.getMonthValue()));
+                String.format("%04d-%02d/proc-1.log.gz", ym.getYear(), ym.getMonthValue()));
         assertTrue(archived.isFile(), "aged run present in the archive tree at " + archived);
     }
 
@@ -125,7 +125,7 @@ class LogRetentionManagerTest {
 
         YearMonth ym = YearMonth.from(Instant.ofEpochMilli(oldMtime).atZone(ZoneOffset.UTC));
         File archived = new File(new LogArchiver().destinationRoot("misc"),
-                String.format("%04d-%02d/mcp-activity.log", ym.getYear(), ym.getMonthValue()));
+                String.format("%04d-%02d/mcp-activity.log.gz", ym.getYear(), ym.getMonthValue()));
         assertTrue(archived.isFile(), "aged root log present under archive/misc");
     }
 }

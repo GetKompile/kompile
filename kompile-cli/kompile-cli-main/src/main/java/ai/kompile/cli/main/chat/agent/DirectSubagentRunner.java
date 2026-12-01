@@ -16,16 +16,19 @@
 
 package ai.kompile.cli.main.chat.agent;
 
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.metrics.ModelUsageScope;
 import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.main.chat.TokenUsageJournal;
 import ai.kompile.cli.main.chat.ChatSessionContext;
 import ai.kompile.cli.main.chat.ModelFailoverController;
 import ai.kompile.cli.main.chat.SessionModelLadder;
-import ai.kompile.cli.main.auth.CredentialMenu;
-import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.usage.QuotaSampler;
 import ai.kompile.cli.main.chat.config.AttachmentInput;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
 import ai.kompile.cli.main.chat.config.FailureKind;
+import ai.kompile.cli.main.chat.config.ModelPriceCatalog;
 import ai.kompile.cli.main.chat.config.ProviderActivityListener;
 import ai.kompile.cli.main.chat.config.ReplayedToolCallInput;
 import ai.kompile.cli.main.chat.config.TokenCountResult;
@@ -53,10 +56,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -64,6 +75,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import ai.kompile.cli.main.chat.config.SubagentChatConfig;
 import ai.kompile.cli.main.chat.config.SubagentConfig;
+import ai.kompile.cli.main.chat.config.SubagentHarnessConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.utils.StringUtils;
 
 /**
@@ -132,23 +145,69 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         private final ConcurrentLinkedQueue<String> followUps = new ConcurrentLinkedQueue<>();
         /** Exit gate: whether this run posted a progress report, and how often it was asked to. */
         private volatile boolean reportPosted;
+        /** When the current run started: only reports posted since then are its own. */
+        volatile Instant runStartedAt;
         private int reportReminders;
         private boolean reportToolOffered;
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final AtomicBoolean cancelled;
         private final AtomicBoolean terminalClaimed = new AtomicBoolean(false);
         private volatile Thread ownerThread;
+        /** Parent chat session id: the per-session admission key for follow-up turns. */
+        private volatile String parentSessionId;
         private SubagentAdmission.Lease admission;
         private String provider;
         private volatile ToolContext activeToolContext;
         private volatile long lastTouched = System.currentTimeMillis();
         /** Transcript-only stream boundary; reasoning never enters the returned answer. */
         private String streamKind = "";
+        /** Set once the cost budget has been reported as unenforceable on this run's route. */
+        private boolean unpricedCostNoticed;
         /** Same typed parts the main chat renders; the parent panel projects them directly. */
         private final ai.kompile.cli.main.chat.render.SubagentTranscript transcript =
                 new ai.kompile.cli.main.chat.render.SubagentTranscript();
         private final ai.kompile.cli.main.chat.SubagentTelemetry telemetry =
                 new ai.kompile.cli.main.chat.SubagentTelemetry();
+        /** E1: budget + context ceiling for this run; null when the run carries no limits. */
+        volatile SubagentBudget budget;
+        volatile boolean budgetCheckpointAnnounced;
+        volatile boolean budgetWarnAnnounced;
+        /** Usage scope of the tool invocation running this conversation; null outside an instrumented call. */
+        volatile ModelUsageScope.Handle usageScope;
+        /** A progress report posted after the checkpoint was announced: the run then ends cleanly. */
+        volatile boolean reportPostedSinceCheckpoint;
+        /** Start of the model request in flight (System.nanoTime), 0 between requests. */
+        volatile long requestStartNanos;
+        /** This run's entries in the project token journal (dashboards); created on first usage. */
+        volatile SubagentUsageJournal usageJournal;
+        /** The route the last quota reading was taken for; a failover to another route takes one more. */
+        volatile String quotaSampledRoute;
+        /** When this worker last asked the quota sampler for a reading, so long runs sample periodically. */
+        volatile Instant quotaSampledAt;
+        /** The model the provider last said served a request (Claude Code's stream); null until it names one. */
+        volatile String reportedModel;
+        /** Model-turn time a resume restored: already journaled by the earlier runs. */
+        volatile long journalBaselineMillis;
+        /** The cache writes' reported lifetimes for the usage about to settle (onCacheWriteTtl sets, onTokenUsage takes). */
+        volatile long pendingCacheWrite5m;
+        volatile long pendingCacheWrite1h;
+        /** The cost the provider reported for the usage about to settle (onVendorCost sets, onTokenUsage takes). */
+        volatile Double pendingVendorCost;
+        /** Who paid for the usage about to settle and its plan charge (onPlanCharge sets, onTokenUsage takes). */
+        volatile TokenUsageJournal.PlanCharge pendingPlanCharge;
+        /**
+         * Mid-turn limit stop: set when a limit trips inside a provider-run turn (Claude Code,
+         * OpenCode), where one call runs many requests and tools. The cancellation check polls
+         * it; the interrupted turn's work is kept and the child gets its report-only turn.
+         */
+        volatile boolean budgetInterruptRequested;
+        /** The route's startup-overhead key; a fresh run records its first request under it. */
+        volatile String overheadRouteKey;
+        volatile boolean overheadPending;
+        /** Tools loaded from the first request: the dispatcher's choice or the configured default, with progress. */
+        volatile List<String> preloadTools = List.of(SubagentToolPreload.REPORT_TOOL);
+        /** This worker's own tool surface (HTTP routes); built on its first request. */
+        volatile DynamicToolManager toolSurface;
 
         private DirectSession(String id, AgentConfig agent, ToolContext parentContext,
                               DirectLlmClient client, String systemPrompt,
@@ -180,7 +239,13 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             this.workflow = workflow;
             this.label = label;
             this.ledger = ledger;
+            this.breakdown = new SubagentBreakdown(id);
         }
+
+        /** Where this worker's tokens came from; saved per request for /subagent-breakdown. */
+        volatile SubagentBreakdown breakdown;
+        /** Whether the HTTP route's first tool definitions were counted as a startup section. */
+        volatile boolean toolDefinitionsCounted;
     }
 
     public DirectSubagentRunner(ChatConfig chatConfig, ObjectMapper objectMapper,
@@ -250,7 +315,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 : agent.getName() + "-" + UUID.randomUUID();
         SubagentLedger ledger = null;
         if (resumable) {
-            java.nio.file.Path conversationsDir = ai.kompile.cli.common.KompileHome.homeDirectory()
+            Path conversationsDir = KompileHome.homeDirectory()
                     .toPath().resolve("conversations");
             ledger = new SubagentLedger(
                     SubagentLedger.fileFor(conversationsDir, subagentId), objectMapper);
@@ -265,10 +330,12 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 : workflow.team().participant(workflow.callerParticipant()).model();
         String label = displayName(agent, workflow == null ? null : workflow.callerParticipant(), binding);
         ChatConfig childConfig = WorkflowLaunch.configFor(chatConfig, binding);
-        childConfig = SubagentChatConfig.configure(childConfig,
+        childConfig = SubagentChatConfig.forSubagent(childConfig,
+                SubagentRoutes.load().routeFor(routeKey(agent, workflow == null ? null : workflow.callerParticipant())),
                 binding != null ? binding.provider() : agent.getProviderOverride(),
                 agent.getModelOverride(), agent.getThinkingOverride(),
-                binding != null ? binding.authenticationMethod() : agent.getAuthenticationMethodOverride());
+                binding != null ? binding.authenticationMethod() : agent.getAuthenticationMethodOverride(),
+                agent.getCredentialOverride());
         if (binding != null && !childConfig.isValid()) {
             throw new IllegalArgumentException("Workflow participant '" + workflow.callerParticipant()
                     + "' runs on " + binding.label() + ", which is not usable here (no stored credential "
@@ -283,9 +350,24 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         if (agent.getThinkingOverride() != null && !agent.getThinkingOverride().isBlank()) {
             childConfig.setThinking(agent.getThinkingOverride());
         }
-        try (SubagentAdmission.Lease admission = SubagentAdmission.acquire(childConfig.getProvider(), model)) {
+        try (SubagentAdmission.Lease admission = SubagentAdmission.acquire(childConfig.getProvider(), model,
+                parentContext.getSessionId())) {
+        SubagentBudget budget = SubagentBudget.of(agent.getTokenBudget(), agent.getContextCeilingTok(),
+                agent.getBudgetComponents(), agent.getCostBudgetUsd()).withSessionTally(admission.sessionTally());
+        // A run whose fixed startup overhead alone reaches its budget could only end over
+        // budget, before its report: refuse it before anything is spent.
+        String overheadRoute = SubagentOverheadFloor.routeKey(childConfig, model);
+        String overheadRefusal = SubagentOverheadFloor.shared().refusal(overheadRoute, budget);
+        if (overheadRefusal != null) throw new IllegalArgumentException(overheadRefusal);
         DirectLlmClient subClient = createClient(childConfig, parentContext);
-        subClient.runAsSubagent(childDepth());
+        // A provider CLI's own Kompile tools post as this run, like the in-process ones.
+        subClient.runAsSubagent(childDepth(), ProgressTool.subagentEnvironment(
+                ProgressTool.reportSessionFor(parentContext), subagentId, label));
+        // Kompile's tools only, the dispatcher's preload loaded up front (SubagentToolPreload).
+        List<String> preloadTools = SubagentToolPreload.resolve(agent.getPreloadTools());
+        subClient.serveKompileWorker(preloadTools);
+        boolean replaceVendorPrompt = WorkerVendorPrompt.replaces(WorkerAgentsMd.runtime(childConfig));
+        subClient.replaceWorkerVendorPrompt(replaceVendorPrompt);
         subClient.setPromptCacheSessionId(subagentId);
         AtomicBoolean subagentCancelled = new AtomicBoolean(false);
         subClient.setCancellationCheck(
@@ -294,10 +376,15 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         compactor.configure(childConfig, model);
         subClient.setContextWindowTokens(compactor.contextWindowTokens());
         subClient.setWireMaxOutputTokens(compactor.wireMaxOutputTokens());
+        // Unless the user set a smaller one, the ceiling is this model's own window.
+        budget.withModelContextWindow(compactor.contextWindowTokens());
         String systemPrompt = agent.getSystemPrompt();
         if (systemPrompt == null) systemPrompt = "";
         ProjectChatContext projectContext = ProjectChatContext.load(parentContext.getWorkingDirectory());
-        String projectPrompt = projectContext.renderSystemPrompt();
+        // AGENTS.md per agent runtime: a runtime that loads it itself is not sent a second copy.
+        String runtime = WorkerAgentsMd.runtime(childConfig);
+        String agentsMdMode = WorkerAgentsMd.configuredMode(runtime);
+        String projectPrompt = projectContext.renderWorkerSystemPrompt(runtime, agentsMdMode);
         if (!projectPrompt.isBlank()) {
             systemPrompt = systemPrompt.isBlank()
                     ? projectPrompt : systemPrompt.strip() + "\n\n" + projectPrompt;
@@ -347,14 +434,43 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 }
                 ledger = null;
             }
+            // The prompt cache keys on the exact prefix: a resume must send this same system
+            // prompt, not one rebuilt from memory/project state that changed since.
+            if (ledger != null) saveSystemPrompt(ledger.file(), systemPrompt);
         }
         DirectSession session = new DirectSession(
                 subagentId, agent, parentContext, subClient,
                 systemPrompt, model, childConfig, subagentCancelled,
                 new DirectSubagentSupervision(contract, toolRegistry, objectMapper), compactor, workflow, label,
                 ledger);
+        session.parentSessionId = parentContext.getSessionId();
         session.admission = admission;
         session.provider = childConfig.getProvider();
+        session.budget = budget;
+        session.overheadRouteKey = overheadRoute;
+        session.overheadPending = true;
+        session.preloadTools = preloadTools;
+        // Startup context, section by section, with where each was loaded from.
+        session.breakdown.describe(label, overheadRoute, model, preloadTools);
+        if (childConfig.isAgyCliNative()) session.breakdown.usagePerTurn();
+        if (replaceVendorPrompt) session.breakdown.vendorPromptReplaced();
+        session.breakdown.parentSession(parentContext.getSessionId());
+        session.breakdown.workingDirectory(parentContext.getWorkingDirectory());
+        session.breakdown.addSection("agent/role prompt", agent.getRoleName() == null
+                ? "agent " + agent.getName() : "role " + agent.getRoleName(), agent.getSystemPrompt());
+        for (SubagentBreakdown.Section section : projectContext.promptSections(runtime, agentsMdMode)) {
+            session.breakdown.addSection(section.name(), section.source(), section.chars());
+        }
+        for (SubagentBreakdown.Section section : projectContext.runtimeLoadedSections(runtime, agentsMdMode)) {
+            session.breakdown.addRuntimeLoaded(section.name(), section.source(), section.chars());
+        }
+        session.breakdown.addSection("memory brief", "MemoryTool.subagentMemoryBrief", memoryBrief);
+        if (workflow != null) {
+            session.breakdown.addSection("workflow brief", "participant " + workflow.callerParticipant(),
+                    workflow.participantBrief());
+        }
+        session.breakdown.addSection("task message", "dispatch prompt", prompt);
+        session.breakdown.save();
         wireTranscript(session, childConfig);
         sessions.put(subagentId, session);
         trimSessions();
@@ -380,10 +496,13 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             }
             notifyStatus(subagentId, "starting");
             String result = TaskLineage.callAs(subagentId, () -> runConversation(session, prompt, startTime));
+            recordLineageUsage(lineage, session);
             lineage.completed(result);
             return result;
         } catch (Exception e) {
+            recordLineageUsage(lineage, session);
             endLineage(lineage, e, subagentCancelled);
+            recordFailure(session, e);
             notifyStatus(subagentId, "failed · " + e.getClass().getSimpleName());
             emitActivity(subagentId, "failed · " + e.getClass().getSimpleName(),
                     renderer.renderSubagentError(label, e.getMessage()), parentContext);
@@ -392,6 +511,14 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             finishRun(session);
         }
         }
+    }
+
+    /** A run that ended on an error keeps that error as its breakdown's stop reason. */
+    private static void recordFailure(DirectSession session, Exception failure) {
+        String message = failure.getMessage() == null || failure.getMessage().isBlank()
+                ? failure.getClass().getSimpleName() : failure.getMessage().strip();
+        session.breakdown.stopped("failed: " + StringUtils.truncate(message, 400));
+        session.breakdown.save();
     }
 
     /** Record the run so {@code task_transcript} finds it, and its delegations, by its id. */
@@ -405,7 +532,26 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 .description(label)
                 .promptSummary(prompt)
                 .sessionId(id)
+                .parentSessionId(parentContext.getSessionId())
                 .build());
+    }
+
+    /**
+     * Persist the run's final usage (tokens, model-turn time) onto its task record before the
+     * record ends, so {@code /dashboard-tasks} and {@code task_transcript} show what it spent.
+     */
+    private void recordLineageUsage(TaskLineage.Handle lineage, DirectSession session) {
+        Map<String, String> usage = new LinkedHashMap<>(session.telemetry.snapshot());
+        if (session.budget != null && session.budget.activeMillis() > 0) {
+            usage.put("active_ms", Long.toString(session.budget.activeMillis()));
+        }
+        if (!usage.containsKey("input_tokens") && !usage.containsKey("active_ms")) return;
+        try {
+            String json = objectMapper.writeValueAsString(usage);
+            lineage.update(record -> record.setUsageSnapshot(json));
+        } catch (Exception bestEffort) {
+            // Usage display is best effort; never break the run's terminal transition.
+        }
     }
 
     private static void endLineage(TaskLineage.Handle lineage, Exception failure, AtomicBoolean cancelled) {
@@ -448,7 +594,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 || ai.kompile.cli.main.chat.workflow.WorkflowSessionContext.enforcementFor(parentContext) != null) {
             throw new IllegalArgumentException("Durable subagent resume cannot enter a turn-scoped workflow team");
         }
-        java.nio.file.Path conversationsDir = ai.kompile.cli.common.KompileHome.homeDirectory()
+        Path conversationsDir = KompileHome.homeDirectory()
                 .toPath().resolve("conversations");
         SubagentResumeService service = new SubagentResumeService(objectMapper);
         SubagentResumeMetadata metadata = service.metadataFor(sessionId);
@@ -474,21 +620,17 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         // A new target owns its whole route, never a mix with the saved agent's auth/model.
         boolean targetRoute = agent.getProviderOverride() != null
                 || agent.getModelOverride() != null || agent.getAuthenticationMethodOverride() != null;
-        ChatConfig childConfig = SubagentChatConfig.configure(chatConfig,
+        // A resumed child keeps its own saved login (never the resuming caller's); a new
+        // target resolves its login like a new child, from the dispatch or configured route.
+        ChatConfig childConfig = SubagentChatConfig.forSubagent(chatConfig,
+                targetRoute ? SubagentRoutes.load().routeFor(routeKey(agent, null)) : null,
                 targetRoute ? agent.getProviderOverride() : metadata.provider(),
                 targetRoute ? agent.getModelOverride() : metadata.model(),
                 agent.getThinkingOverride() != null ? agent.getThinkingOverride()
                         : targetRoute ? null : metadata.thinking(),
-                targetRoute ? agent.getAuthenticationMethodOverride() : metadata.authenticationMethod());
-        if (!targetRoute && (metadata.credentialName() != null
-                || "native".equalsIgnoreCase(metadata.authenticationMethod())
-                || "none".equalsIgnoreCase(metadata.authenticationMethod()))) {
-            // A saved account reference must not be shadowed by the resuming
-            // caller's inline key, even when the provider did not change.
-            childConfig.setApiKey(null);
-            childConfig.setAuthenticationScope("session");
-            childConfig.setCredentialName(metadata.credentialName());
-        }
+                targetRoute ? agent.getAuthenticationMethodOverride() : metadata.authenticationMethod(),
+                agent.getCredentialOverride() != null || targetRoute
+                        ? agent.getCredentialOverride() : metadata.credentialName());
         if (!targetRoute && agent.getThinkingOverride() == null) {
             childConfig.setThinking(metadata.thinking());
         }
@@ -500,9 +642,14 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         if (agent.getThinkingOverride() != null && !agent.getThinkingOverride().isBlank()) {
             childConfig.setThinking(agent.getThinkingOverride());
         }
-        try (SubagentAdmission.Lease admission = SubagentAdmission.acquire(childConfig.getProvider(), model)) {
+        try (SubagentAdmission.Lease admission = SubagentAdmission.acquire(childConfig.getProvider(), model,
+                parentContext.getSessionId())) {
         DirectLlmClient subClient = createClient(childConfig, parentContext);
-        subClient.runAsSubagent(childDepth());
+        subClient.runAsSubagent(childDepth(), ProgressTool.subagentEnvironment(
+                ProgressTool.reportSessionFor(parentContext), sessionId, label));
+        List<String> preloadTools = SubagentToolPreload.resolve(agent.getPreloadTools());
+        subClient.serveKompileWorker(preloadTools);
+        subClient.replaceWorkerVendorPrompt(WorkerVendorPrompt.replaces(WorkerAgentsMd.runtime(childConfig)));
         subClient.setPromptCacheSessionId(sessionId);
         AtomicBoolean subagentCancelled = new AtomicBoolean(false);
         subClient.setCancellationCheck(
@@ -511,19 +658,26 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         compactor.configure(childConfig, model);
         subClient.setContextWindowTokens(compactor.contextWindowTokens());
         subClient.setWireMaxOutputTokens(compactor.wireMaxOutputTokens());
-        String systemPrompt = agent.getSystemPrompt();
-        if (systemPrompt == null) systemPrompt = "";
         ProjectChatContext projectContext = ProjectChatContext.load(parentContext.getWorkingDirectory());
-        String projectPrompt = projectContext.renderSystemPrompt();
-        if (!projectPrompt.isBlank()) {
-            systemPrompt = systemPrompt.isBlank()
-                    ? projectPrompt : systemPrompt.strip() + "\n\n" + projectPrompt;
-        }
-        // The parent's memory rides the system prompt, which compaction never summarizes.
-        String memoryBrief = MemoryTool.subagentMemoryBrief(parentContext.getWorkingDirectory());
-        if (!memoryBrief.isBlank()) {
-            systemPrompt = systemPrompt.isBlank()
-                    ? memoryBrief : systemPrompt.strip() + "\n\n" + memoryBrief;
+        // Warm-cache resume: reuse the exact system prompt the child was launched with. The
+        // memory brief carries the newest memories, so a rebuilt prompt differs after any
+        // memory save and the provider re-prefills the whole conversation as a cache write.
+        String systemPrompt = loadSystemPrompt(SubagentLedger.fileFor(conversationsDir, sessionId));
+        if (systemPrompt == null) {
+            systemPrompt = agent.getSystemPrompt();
+            if (systemPrompt == null) systemPrompt = "";
+            String runtime = WorkerAgentsMd.runtime(childConfig);
+            String projectPrompt = projectContext.renderWorkerSystemPrompt(runtime, WorkerAgentsMd.configuredMode(runtime));
+            if (!projectPrompt.isBlank()) {
+                systemPrompt = systemPrompt.isBlank()
+                        ? projectPrompt : systemPrompt.strip() + "\n\n" + projectPrompt;
+            }
+            // The parent's memory rides the system prompt, which compaction never summarizes.
+            String memoryBrief = MemoryTool.subagentMemoryBrief(parentContext.getWorkingDirectory());
+            if (!memoryBrief.isBlank()) {
+                systemPrompt = systemPrompt.isBlank()
+                        ? memoryBrief : systemPrompt.strip() + "\n\n" + memoryBrief;
+            }
         }
         DirectSubagentSupervision.Contract contract = parentContext.getSubagentSupervision();
         if (contract == null) {
@@ -564,6 +718,17 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 new DirectSubagentSupervision(contract, toolRegistry, objectMapper), compactor, null, label,
                 finalLedger);
         session.ledgerFlushed = restored.size();
+        session.preloadTools = preloadTools;
+        // A resume keeps adding to the run's breakdown.
+        try {
+            SubagentBreakdown saved = SubagentBreakdown.load(sessionId);
+            if (saved != null) session.breakdown = saved;
+        } catch (IOException | RuntimeException unreadable) {
+            // A fresh record still shows this continuation.
+        }
+        session.breakdown.describe(label, SubagentOverheadFloor.routeKey(childConfig, model), model, preloadTools);
+        if (childConfig.isAgyCliNative()) session.breakdown.usagePerTurn();
+        if (WorkerVendorPrompt.replaces(WorkerAgentsMd.runtime(childConfig))) session.breakdown.vendorPromptReplaced();
 
         // Adopting parent: the resuming caller owns this run's continuation.
         try {
@@ -576,6 +741,16 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
 
         session.admission = admission;
         session.provider = childConfig.getProvider();
+        // A resumed session always keeps its running totals — tokens and active runtime
+        // (E1.3): a resume never buys a fresh budget or fresh time. Only the user grants
+        // one, with /subagent-config refresh <id>, which clears the persisted totals.
+        session.budget = SubagentBudget.of(agent.getTokenBudget(), agent.getContextCeilingTok(),
+                agent.getBudgetComponents(), agent.getCostBudgetUsd())
+                .withModelContextWindow(compactor.contextWindowTokens());
+        session.budget.restoreUsage(loadBudgetUsage(objectMapper, finalLedger.file()));
+        // The restored runtime was journaled by the runs that spent it.
+        session.journalBaselineMillis = session.budget.activeMillis();
+        session.budget.withSessionTally(admission.sessionTally());
         wireTranscript(session, childConfig);
         sessions.put(sessionId, session);
         trimSessions();
@@ -595,10 +770,13 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                     parentContext);
             notifyStatus(sessionId, "starting");
             String result = TaskLineage.callAs(sessionId, () -> runConversation(session, prompt, startTime));
+            recordLineageUsage(lineage, session);
             lineage.completed(result);
             return result;
         } catch (Exception e) {
+            recordLineageUsage(lineage, session);
             endLineage(lineage, e, subagentCancelled);
+            recordFailure(session, e);
             notifyStatus(sessionId, "failed · " + e.getClass().getSimpleName());
             emitActivity(sessionId, "failed · " + e.getClass().getSimpleName(),
                     renderer.renderSubagentError(label, e.getMessage()), parentContext);
@@ -635,38 +813,11 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         session.ledgerFlushed = count;
     }
 
-    /**
-     * The same model on every other login its route can use, so a child whose
-     * account is exhausted or rejected continues on the user's next one: the
-     * route's other stored credentials and, on the Claude Code route, Claude
-     * Code's own login. The ladder tries these before configured model changes.
-     */
-    static List<SessionModelLadder.ModelRung> credentialRungs(ChatConfig route) {
-        String provider = route.getProvider();
-        String model = route.getModel();
-        String store = route.credentialProvider();
-        if (store == null || model == null || model.isBlank()) return List.of();
-        String current;
-        List<CredentialStore.CredentialInfo> stored;
-        try {
-            current = route.effectiveCredentialName();
-            stored = CredentialMenu.unexpired(CredentialStore.create().list(store));
-        } catch (IOException | RuntimeException unreadable) {
-            return List.of();
-        }
-        boolean claudeCode = route.isClaudeCliNative();
-        List<SessionModelLadder.ModelRung> rungs = new ArrayList<>();
-        for (CredentialStore.CredentialInfo info : stored) {
-            if (info.credentialName().equals(current)) continue;
-            rungs.add(new SessionModelLadder.ModelRung(provider, model, info.credentialName(),
-                    info.credentialName(), route.getThinking(),
-                    claudeCode ? "oauth" : route.getAuthenticationMethod()));
-        }
-        if (claudeCode && current != null) {
-            rungs.add(new SessionModelLadder.ModelRung(provider, model, null,
-                    ChatConfig.CLAUDE_CODE_OWN_LOGIN, route.getThinking(), "native"));
-        }
-        return rungs;
+    /** The {@link SubagentRoutes} role a child is configured under: participant, else role, else agent name. */
+    public static String routeKey(AgentConfig agent, String participant) {
+        if (participant != null && !participant.isBlank()) return participant;
+        if (agent.getRoleName() != null && !agent.getRoleName().isBlank()) return agent.getRoleName();
+        return agent.getName();
     }
 
     /** Switch only the child's transport after current policy admits the route. */
@@ -674,6 +825,8 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         if (session.cancelled.get() || session.parentContext.isAborted()
                 || Thread.currentThread().isInterrupted()) return false;
         if (!session.agent.isModelAllowed(candidate.getModel())) return false;
+        // A fallback onto another Kompile-billed provider must name its own credential too.
+        if (candidate.usesKompileCredential() && candidate.getCredentialName() == null) return false;
         try {
             SubagentAdmission.validateRoute(candidate.getProvider(), candidate.getModel());
         } catch (IOException | IllegalStateException refused) {
@@ -706,14 +859,19 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
     }
 
     private String runConversation(DirectSession session, String prompt, long startTime) throws Exception {
+        // The tool invocation that started this run owns its model usage; provider callbacks
+        // may arrive on reader threads, so they capture into this explicit scope.
+        session.usageScope = ModelUsageScope.current();
         session.loopDetector.reset();
         // Each run (including a resume) owes its own report.
         session.reportPosted = false;
+        session.runStartedAt = Instant.now();
         session.reportReminders = 0;
         session.transcript.message("user", prompt);
         var previousCancellationCheck = session.client.getCancellationCheck();
         session.client.setCancellationCheck(() -> session.loopDetector.isTerminated()
                 || session.cancelled.get() || session.parentContext.isAborted()
+                || session.budgetInterruptRequested || activeTimeTrippedInFlight(session)
                 || (previousCancellationCheck != null && previousCancellationCheck.getAsBoolean()));
         try {
             session.supervision.begin(prompt, session.id);
@@ -727,18 +885,98 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         }
     }
 
+    /**
+     * The checkpoint notice the child reads. A provider-run child reaches {@code progress}
+     * through the provider's deferred MCP tools: without being told its tool loader is allowed
+     * it reads "all tools except write/edit/progress are denied" and gives up on the report.
+     */
+    private static String checkpointMessage(DirectSession session) {
+        String notice = session.budget.checkpointNotice();
+        return providerRunsTurn(session)
+                ? notice + " If the `progress` tool is not loaded yet, load it with ToolSearch first; that is"
+                        + " allowed. Then post your report with it."
+                : notice;
+    }
+
+    /** Provider-run turns (Claude Code, OpenCode) execute many requests and tools inside one call. */
+    private static boolean providerRunsTurn(DirectSession session) {
+        return session.config != null && (session.config.isClaudeCliNative() || session.config.isOpenCodeNative());
+    }
+
+    /**
+     * Mid-turn limit check for provider-run turns. The loop's between-turn check would see this
+     * usage only after the whole turn (every tool call and the answer) had already happened, so a
+     * tripped limit interrupts the turn here instead. Not during the report-only turn: that turn
+     * exists to write the report.
+     */
+    private static void interruptIfBudgetTripped(DirectSession session) {
+        SubagentBudget budget = session.budget;
+        if (budget == null || !budget.hasLimits() || !providerRunsTurn(session)
+                || session.requestStartNanos == 0 || session.budgetCheckpointAnnounced) return;
+        if (budget.enforce(session.reportPosted).ordinal() >= SubagentBudget.State.CHECKPOINT.ordinal()) {
+            session.budgetInterruptRequested = true;
+        }
+    }
+
+    /** The active-runtime limit, counted with the provider-run turn still in flight. */
+    private static boolean activeTimeTrippedInFlight(DirectSession session) {
+        SubagentBudget budget = session.budget;
+        long started = session.requestStartNanos;
+        if (budget == null || started == 0 || !providerRunsTurn(session) || session.budgetCheckpointAnnounced) {
+            return false;
+        }
+        long limit = budget.activeTimeLimitMillis();
+        if (limit <= 0 || budget.activeMillis() + (System.nanoTime() - started) / 1_000_000L < limit) return false;
+        session.budgetInterruptRequested = true;
+        return true;
+    }
+
+    /**
+     * The report-only turn of a provider-run child: its tools are the provider's, so the
+     * checkpoint's tool filter cannot reach them. Any tool other than the report tools (and the
+     * provider's tool loaders, which it needs to reach them) interrupts the turn.
+     */
+    private static void interruptIfNotReportTool(DirectSession session, String toolName) {
+        if (!session.budgetCheckpointAnnounced || !providerRunsTurn(session) || session.requestStartNanos == 0) return;
+        if (!isReportTurnTool(toolName)) session.budgetInterruptRequested = true;
+    }
+
+    /**
+     * A {@code progress} post the provider ran itself (Claude Code: {@code mcp__kompile__progress};
+     * OpenCode: {@code kompile_progress}). Without this a provider-run child that did report would
+     * still be held at the exit gate and stopped as unreported at its limit.
+     */
+    private boolean isProviderReportPost(String toolName, String input) {
+        if (toolName == null || input == null || input.isBlank()) return false;
+        try {
+            // Antigravity: mcp_kompile_progress when preloaded, call_mcp_tool{ToolName=progress} when lazy.
+            SubagentToolPreload.Call call = SubagentToolPreload.unwrap(toolName, objectMapper.readTree(input));
+            return SubagentReportGate.isReportPost(call.tool(), call.arguments());
+        } catch (Exception unparsable) {
+            return false;
+        }
+    }
+
+    /**
+     * Claude Code names MCP tools {@code mcp__<server>__<tool>}, OpenCode {@code kompile_<tool>},
+     * Antigravity {@code mcp_kompile_<tool>} (its lazy loader {@code call_mcp_tool} counts: the
+     * report may be reached through it).
+     */
+    static boolean isReportTurnTool(String providerToolName) {
+        if (providerToolName == null) return false;
+        String lower = SubagentToolPreload.bareToolId(providerToolName);
+        return SubagentBudget.isCheckpointTool(lower) || "toolsearch".equals(lower) || "activate_tools".equals(lower)
+                || SubagentToolPreload.AGY_MCP_LOADER.equals(lower);
+    }
+
     private String runSupervisedConversation(DirectSession session, String prompt, long startTime) throws Exception {
         StringBuilder fullResponse = new StringBuilder();
+        boolean budgetStopped = false;
         LoopDetector loopDetector = session.loopDetector;
         SubagentConfig policy = SubagentConfig.load();
-        // Configured fallback routes are the user's explicit order; without any, a
-        // child fails over to its route's other logins.
+        // Configured fallback routes only: a child never fails over onto the user's other
+        // stored logins, which would bill accounts nobody configured for subagents.
         List<SessionModelLadder.ModelRung> rungs = new ArrayList<>(policy.failoverRungs());
-        if (rungs.isEmpty()) {
-            ChatConfig route = session.config.copy();
-            route.setModel(session.modelOverride);
-            rungs.addAll(credentialRungs(route));
-        }
         ModelFailoverController failover = new ModelFailoverController(
                 SessionModelLadder.forSubagent(session.id, session.parentContext.getWorkingDirectory(),
                         rungs, policy.failoverEnabled()),
@@ -751,7 +989,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 notice -> emitActivity(session.id, "failover",
                         renderer.renderSubagentStatus(session.label, notice), session.parentContext));
 
-        String currentMessage = prompt;
+        String currentMessage = MemoryTool.withTaskMemory(session.parentContext.getWorkingDirectory(), prompt);
         List<ToolCallResultInput> pendingToolResults = null;
 
         // Direct subagents run until they finish or their shared abort signal
@@ -767,11 +1005,87 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
 
             notifyStatus(session.id, "thinking");
 
+            // E1 budget state machine, evaluated between turns: WARN prepends a finalize
+            // reminder, CHECKPOINT filters tools to the report-finalizing allowlist, and
+            // HARD_STOP terminates the session even without a posted report.
+            SubagentBudget.State budgetState = null;
+            if (session.budget != null && session.budget.hasLimits()) {
+                // A provider-run child's own Kompile server tags its posts with this run, so
+                // the log counts even when the stream never showed the call.
+                if (!session.reportPosted && session.runStartedAt != null && ProgressTool.hasRunReport(
+                        ProgressTool.reportSessionFor(session.parentContext), session.id, session.runStartedAt)) {
+                    session.reportPosted = true;
+                    if (session.budgetCheckpointAnnounced) session.reportPostedSinceCheckpoint = true;
+                }
+                budgetState = session.budget.enforce(session.reportPosted);
+                if (budgetState == SubagentBudget.State.HARD_STOP && !session.budgetCheckpointAnnounced) {
+                    // Never stop a child that was never told it hit its limit: one request, or a
+                    // whole provider-run turn, can jump past the margin at once. It first gets the
+                    // checkpoint notice and a report-only turn; the hard stop applies after that.
+                    budgetState = SubagentBudget.State.CHECKPOINT;
+                }
+                if (budgetState == SubagentBudget.State.HARD_STOP) {
+                    budgetStopped = true;
+                    emitActivity(session.id, "budget stop",
+                            renderer.renderSubagentStatus(session.label,
+                                    "limit exceeded without a progress report; stopping"),
+                            session.parentContext);
+                    break;
+                }
+                if (budgetState.ordinal() < SubagentBudget.State.CHECKPOINT.ordinal()) {
+                    // A compaction relaxed a ceiling checkpoint: a later one is a new checkpoint.
+                    session.budgetCheckpointAnnounced = false;
+                    session.reportPostedSinceCheckpoint = false;
+                }
+                // E1.2 CHECKPOINT end: the final report was posted after the checkpoint, so
+                // the session stops cleanly (BUDGET_EXHAUSTED marker) instead of continuing
+                // with write/edit/progress until a hard stop.
+                if (budgetState.ordinal() >= SubagentBudget.State.CHECKPOINT.ordinal()
+                        && session.budgetCheckpointAnnounced && session.reportPostedSinceCheckpoint) {
+                    emitActivity(session.id, "budget checkpoint",
+                            renderer.renderSubagentStatus(session.label,
+                                    "final progress report posted at the limit; stopping"),
+                            session.parentContext);
+                    break;
+                }
+                if (budgetState == SubagentBudget.State.WARN && !session.budgetWarnAnnounced) {
+                    session.budgetWarnAnnounced = true;
+                    emitActivity(session.id, "budget warning",
+                            renderer.renderSubagentStatus(session.label, session.budget.warnNotice()),
+                            session.parentContext);
+                    currentMessage = currentMessage == null
+                            ? session.budget.warnNotice()
+                            : currentMessage + "\n\n" + session.budget.warnNotice();
+                }
+                if (budgetState.ordinal() >= SubagentBudget.State.CHECKPOINT.ordinal()
+                        && !session.budgetCheckpointAnnounced) {
+                    session.budgetCheckpointAnnounced = true;
+                    session.reportPostedSinceCheckpoint = false;
+                    emitActivity(session.id, "budget checkpoint",
+                            renderer.renderSubagentStatus(session.label, session.budget.checkpointNotice()),
+                            session.parentContext);
+                    currentMessage = currentMessage == null
+                            ? checkpointMessage(session)
+                            : currentMessage + "\n\n" + checkpointMessage(session);
+                }
+            }
+            boolean budgetCheckpoint = budgetState != null
+                    && budgetState.ordinal() >= SubagentBudget.State.CHECKPOINT.ordinal();
+
             // Rebuild on every iteration so an activate_tools call immediately exposes
             // its selected capability group to the subagent's next request.
-            ArrayNode toolDefinitions = directToolDefinitionsFor(session.agent);
+            ArrayNode toolDefinitions = directToolDefinitionsFor(session);
+            if (!session.toolDefinitionsCounted && !providerRunsTurn(session)
+                    && (session.config == null || !session.config.isAgyCliNative())) {
+                // HTTP routes send Kompile's tool definitions themselves: count the first set.
+                session.toolDefinitionsCounted = true;
+                session.breakdown.addSection("tool definitions", toolDefinitions.size() + " tools (preload + activate_tools)",
+                        toolDefinitions.toString().length());
+            }
             for (int i = toolDefinitions.size() - 1; i >= 0; i--) {
-                if (!session.supervision.permitsTool(toolDefinitions.get(i).path("name").asText()))
+                String offeredName = toolDefinitions.get(i).path("name").asText();
+                if (!session.supervision.permitsTool(offeredName)
+                        || (budgetCheckpoint && !SubagentBudget.isCheckpointTool(offeredName)))
                     toolDefinitions.remove(i);
             }
             session.reportToolOffered = false;
@@ -791,6 +1105,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                     ? currentMessage : reminderManager.prependTo(currentMessage);
             if (session.compactor.preventiveNeeded(outboundMessage)) {
                 int shrunkBodies = session.compactor.shrinkInPlace(session.client);
+                if (session.budget != null) session.budget.relaxAfterContextReset();
                 if (session.ledger != null && session.ledger.usable()) {
                     session.ledger.rewrite(session.compactor.committedProjection());
                     session.ledgerFlushed = session.compactor.committedProjection().size();
@@ -807,6 +1122,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                                     session.modelOverride,
                                     "Free context before the next subagent step");
                     if (committed.committed()) {
+                        if (session.budget != null) session.budget.relaxAfterContextReset();
                         if (session.ledger != null && session.ledger.usable()) {
                             session.ledger.rewrite(session.compactor.committedProjection());
                             session.ledgerFlushed =
@@ -825,16 +1141,64 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             int requestStart = session.compactor.markRequestStart();
             session.compactor.appendUser(outboundMessage);
             session.telemetry.beginRequest();
-            DirectLlmClient.StreamResult result = session.client.streamChat(
-                    outboundMessage, session.systemPrompt + "\n\n" + session.supervision.systemPrompt()
-                            + (session.reportToolOffered ? "\n\n" + SubagentReportGate.GUIDANCE : ""),
-                    toolDefinitions,
-                    pendingToolResults, session.modelOverride);
+            long requestStartNanos = System.nanoTime();
+            // A limit that tripped in the previous turn was handled above; this turn starts clean.
+            session.budgetInterruptRequested = false;
+            session.requestStartNanos = requestStartNanos;
+            DirectLlmClient.StreamResult result;
+            try {
+                result = session.client.streamChat(
+                        outboundMessage, session.systemPrompt + "\n\n" + session.supervision.systemPrompt()
+                                + (session.reportToolOffered ? "\n\n" + SubagentReportGate.GUIDANCE : ""),
+                        toolDefinitions,
+                        pendingToolResults, session.modelOverride);
+            } finally {
+                session.requestStartNanos = 0;
+            }
+            // Active runtime = model-turn time only: tools run after streamChat returns, so
+            // their execution (and any idle wait for follow-ups) is never charged here.
+            if (session.budget != null) {
+                session.budget.recordActiveTime((System.nanoTime() - requestStartNanos) / 1_000_000L);
+                // Persist per turn, not only at run end: a crashed run must not hand its
+                // resume a lower total than it actually spent.
+                if (session.ledger != null) saveBudgetUsage(objectMapper, session.ledger.file(), session.budget);
+            }
             session.compactor.recordReportedTokens(result.contextInputTokens());
+            // E1 context ceiling: HTTP routes (Anthropic, chat completions, Responses, Pi)
+            // never fire onContextUsage, so the settled request context feeds the budget here
+            // for every route. Context = input + cache reads + cache writes of the last request.
+            long requestContext = result.contextInputTokens();
+            if (session.budget != null && requestContext > 0) session.budget.recordContext(requestContext);
             if (loopDetector.isTerminated() && !session.cancelled.get()
                     && !session.parentContext.isAborted()) {
                 session.compactor.appendAssistant(result.text);
                 throw stopLoop(session, loopDetector);
+            }
+            if (result.cancelled && session.budgetInterruptRequested
+                    && !session.cancelled.get() && !session.parentContext.isAborted()) {
+                // Stopped at a limit mid-turn, not aborted: the provider session already holds
+                // what the turn did, so the projection keeps it too, and the loop top hands the
+                // child its checkpoint notice and report-only turn.
+                session.budgetInterruptRequested = false;
+                session.compactor.appendAssistant(result.text);
+                session.compactor.commitThroughPendingOutbound();
+                flushLedger(session);
+                if (result.text != null && !result.text.isEmpty()) {
+                    if (fullResponse.length() > 0) fullResponse.append('\n');
+                    fullResponse.append(result.text);
+                }
+                emitActivity(session.id, "budget checkpoint",
+                        renderer.renderSubagentStatus(session.label, !session.budgetCheckpointAnnounced
+                                ? "limit reached mid-turn; interrupted, asking for the final report"
+                                : session.reportPostedSinceCheckpoint
+                                ? "final progress report posted; ending the turn before its closing answer"
+                                : "report turn used a non-report tool; interrupted"),
+                        session.parentContext);
+                pendingToolResults = null;
+                currentMessage = session.budgetCheckpointAnnounced
+                        || session.budget.state().ordinal() < SubagentBudget.State.CHECKPOINT.ordinal()
+                        ? checkpointMessage(session) : null;
+                continue;
             }
             if (result.cancelled || session.cancelled.get()
                     || session.parentContext.isAborted()) {
@@ -985,6 +1349,18 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 String callSummary = TerminalRenderer.summarizeToolCall(tc.name, rawInput, 88);
                 emitActivity(session.id, callSummary + " …",
                         renderer.renderToolCallStart(tc.name, rawInput), session.parentContext);
+                if (budgetCheckpoint && !SubagentBudget.isCheckpointTool(tc.name)) {
+                    String refusal = "Not executed: budget checkpoint active — only write/edit/progress "
+                            + "are permitted until the final progress report is posted. "
+                            + session.budget.checkpointNotice();
+                    session.compactor.appendToolResult(tc.name, tc.id, refusal);
+                    session.transcript.toolComplete(tc.id, refusal, true);
+                    toolResults.add(new ToolCallResultInput(tc.id, tc.name, refusal, true));
+                    emitActivity(session.id, callSummary + " ✗ budget checkpoint",
+                            renderer.renderSubagentToolCall(tc.name, rawInput, ToolResult.error(refusal)),
+                            session.parentContext);
+                    continue;
+                }
                 String mailRefusal = mailboxMandate(session.id, tc.name, rawInput);
                 if (mailRefusal != null) {
                     session.compactor.appendToolResult(tc.name, tc.id, mailRefusal);
@@ -1003,6 +1379,8 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                         toolRegistry
                 );
                 subContext.markSupervisedChild();
+                // activate_tools acts on this worker's own surface, never the parent's.
+                subContext.setToolSurface(session.toolSurface);
                 subContext.bindWorkflow(session.workflow);
                 // Sibling subagents share the parent's coordination session; their own id
                 // scopes edit-lock ownership so they arbitrate against each other.
@@ -1025,8 +1403,11 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                             });
                     loopDetector.afterToolResult(tc.name, executedArguments.get(),
                             toolResult.getOutput(), toolResult.isError());
+                    session.breakdown.recordTool(tc.name, String.valueOf(executedArguments.get()),
+                            toolResult.getOutput(), toolResult.isError());
                     if (!toolResult.isError() && SubagentReportGate.isReportPost(tc.name, executedArguments.get())) {
                         session.reportPosted = true;
+                        if (session.budgetCheckpointAnnounced) session.reportPostedSinceCheckpoint = true;
                     }
                     String outcome = TerminalRenderer.summarizeToolResult(toolResult, 72);
                     emitActivity(session.id,
@@ -1053,6 +1434,8 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                     throw failure;
                 } catch (ToolExecutionException e) {
                     loopDetector.afterToolResult(tc.name, executedArguments.get(), "Error: " + e.getMessage(), true);
+                    session.breakdown.recordTool(tc.name, String.valueOf(executedArguments.get()),
+                            "Error: " + e.getMessage(), true);
                     String output = childExecutionOutput(tc.arguments, executedArguments.get(), "Error: " + e.getMessage());
                     session.compactor.appendToolResult(tc.name, tc.id, output);
                     session.transcript.toolComplete(tc.id, output, true);
@@ -1103,6 +1486,23 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 session.parentContext);
 
         String reported = finalResult.isEmpty() ? "(subagent returned empty response)" : finalResult;
+        // E1 termination markers: the orchestrator learns the session ended at its budget
+        // and whether a report is available to continue from.
+        if (budgetStopped) {
+            String marker = session.budget.resultMarker(false, session.breakdown.lastEvent());
+            session.breakdown.stopped(marker);
+            session.breakdown.save();
+            return reported + "\n\n" + marker;
+        }
+        if (session.budget != null
+                && session.budget.state().ordinal() >= SubagentBudget.State.CHECKPOINT.ordinal()
+                && session.reportPosted) {
+            String marker = session.budget.resultMarker(true, session.breakdown.lastEvent());
+            session.breakdown.stopped(marker);
+            session.breakdown.save();
+            return reported + "\n\n" + marker;
+        }
+        session.breakdown.save();
         // Kept despite a failed review, but never passed off as a reviewed answer.
         String unreviewed = session.supervision.unreviewedReason();
         if (unreviewed == null) return reported;
@@ -1225,6 +1625,10 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
     private void finishRun(DirectSession session) {
         session.lastTouched = System.currentTimeMillis();
         session.ownerThread = null;
+        // E1.3: a resumable run's running total outlives the run, so a resume carries it.
+        if (session.ledger != null && session.budget != null) {
+            saveBudgetUsage(objectMapper, session.ledger.file(), session.budget);
+        }
         if (session.ledger != null) session.ledger.close();
         if (session.cancelled.get()) Thread.interrupted();
         // The run is over (completed, failed or cancelled): free every edit lock it took
@@ -1235,6 +1639,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         CoordinationStateManager coordinator = EditCoordinatorTool.coordinatorOf(toolRegistry);
         if (coordinator != null) coordinator.deregisterHostedAgent(session.id);
         try {
+            sampleSubagentQuota(session, session.usageJournal, true);
             finishStream(session);
             session.transcript.finish();
             if (lifecycleListener != null) lifecycleListener.onSubagentEnd(session.id);
@@ -1279,12 +1684,16 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 || !session.running.compareAndSet(false, true)) return;
         session.terminalClaimed.set(false);
         String first = session.followUps.poll();
-        Thread worker = new Thread(sessionContext.wrap(() -> {
+        // The invocation that queued the follow-up (a send_message call, or the run that just
+        // ended) owns its model usage; the worker thread would otherwise see no scope.
+        ModelUsageScope.Handle usageScope = ModelUsageScope.current();
+        Thread worker = new Thread(ModelUsageScope.bind(usageScope, sessionContext.wrap(() -> {
             session.ownerThread = Thread.currentThread();
             joinCoordination(session, first);
             try {
                 String result;
-                try (SubagentAdmission.Lease admission = SubagentAdmission.acquire(session.provider, session.modelOverride)) {
+                try (SubagentAdmission.Lease admission = SubagentAdmission.acquire(session.provider, session.modelOverride,
+                        session.parentSessionId)) {
                     session.admission = admission;
                     if (lifecycleListener != null) {
                         lifecycleListener.onSubagentStart(session.id, session.label, "Interactive follow-up");
@@ -1296,7 +1705,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                         var restored = SubagentLedger.read(session.ledger.file(), objectMapper);
                         if (restored.isEmpty()) throw new IllegalStateException("Subagent history is no longer available: " + session.id);
                         session.compactor.restore(session.client, session.modelOverride, restored);
-                        session.ledgerFlushed = restored.size();
+        session.ledgerFlushed = restored.size();
                     }
                     result = runConversation(session, first, System.currentTimeMillis());
                 } catch (Exception e) {
@@ -1314,7 +1723,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             } finally {
                 finishRun(session);
             }
-        }), "subagent-followup-" + session.id);
+        })), "subagent-followup-" + session.id);
         worker.setDaemon(true);
         worker.start();
     }
@@ -1354,6 +1763,19 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 required, config == null ? 3 : config.getMaxCorrections()).withCeiling(parent);
     }
 
+    /**
+     * A worker's tools for its next request: the dispatcher's preload set (plus
+     * activate_tools) and whatever groups the worker activated since, from the session's own
+     * surface so the parent chat's tools never change. Every other tool costs nothing until
+     * the worker loads it.
+     */
+    ArrayNode directToolDefinitionsFor(DirectSession session) {
+        if (session.toolSurface == null) {
+            session.toolSurface = toolRegistry.newWorkerToolSurface(session.agent, session.preloadTools);
+        }
+        return toolRegistry.buildProgressiveDirectToolDefinitions(session.agent, session.toolSurface);
+    }
+
     /** Provider-neutral schema consumed by every DirectLlmClient adapter. */
     ArrayNode directToolDefinitionsFor(AgentConfig agent) {
         // Provider adapters translate this top-level name/inputSchema shape to Responses,
@@ -1391,8 +1813,222 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
     }
 
     private void publishMetadata(DirectSession session) {
+        if (session.budget != null && session.budget.hasLimits()) {
+            session.telemetry.put("budget_state", session.budget.state().name());
+            session.telemetry.put("budget_pct", Integer.toString(session.budget.budgetPercent()));
+            if (session.budget.activeTimeLimitMillis() > 0) {
+                session.telemetry.put("time_limit_min",
+                        Long.toString(session.budget.activeTimeLimitMillis() / 60_000L));
+            }
+        }
+        // Model-turn time is shown whether or not a time limit is set.
+        if (session.budget != null && session.budget.activeMillis() > 0) {
+            session.telemetry.put("active_ms", Long.toString(session.budget.activeMillis()));
+        }
         LifecycleListener listener = lifecycleListener;
         if (listener != null) listener.onSubagentMetadata(session.id, session.telemetry.snapshot());
+    }
+
+    /**
+     * The run's project token journal, opened on its first usage report so the parent session
+     * and route are known. Its runtime clock is the budget's model-turn time plus the request
+     * in flight (usage arrives before the request is charged to the budget).
+     */
+    private static SubagentUsageJournal usageJournal(DirectSession session) {
+        SubagentUsageJournal journal = session.usageJournal;
+        if (journal == null) {
+            synchronized (DirectSubagentRunner.class) {
+                journal = session.usageJournal;
+                if (journal == null) {
+                    Path project = session.parentContext == null ? null : session.parentContext.getWorkingDirectory();
+                    // An MCP task's worker rolls up under the chat that asked for the task.
+                    String usageParent = session.parentContext == null
+                            || session.parentContext.getUsageParentSessionId() == null
+                            ? session.parentSessionId : session.parentContext.getUsageParentSessionId();
+                    journal = SubagentUsageJournal.open(session.id, usageParent, project,
+                            session.agent.getName(), session.provider, servedModel(session),
+                            () -> activeMillisNow(session), session.journalBaselineMillis);
+                    session.usageJournal = journal;
+                }
+            }
+        }
+        if (journal != null) {
+            journal.route(session.provider, servedModel(session));
+            journal.requested(requestedModel(session));
+            sampleSubagentQuota(session, journal, false);
+        }
+        return journal;
+    }
+
+    /**
+     * Samples the subagent's quota route at first usage, on any route/credential switch, periodically
+     * during long runs ({@link QuotaSampler#SPACING}), and when the run completes. {@link QuotaSampler}
+     * enforces per-vendor and per-account cross-process spacing and 429 backoff.
+     */
+    private static void sampleSubagentQuota(DirectSession session, SubagentUsageJournal journal, boolean onComplete) {
+        ChatConfig config = session.config;
+        if (config == null || journal == null) return;
+        String credential;
+        try {
+            credential = java.util.Objects.toString(config.effectiveCredentialName(), "");
+        } catch (RuntimeException unresolved) {
+            credential = "";
+        }
+        String route = session.provider + "|" + config.getAuthenticationMethod() + "|" + credential
+                + "|" + requestedModel(session);
+        Instant now = Instant.now();
+        boolean routeChanged = !route.equals(session.quotaSampledRoute);
+        Instant last = session.quotaSampledAt;
+        if (!routeChanged && last != null && now.isBefore(last.plus(QuotaSampler.SPACING))) return;
+        if (onComplete && !routeChanged && last == null) return;
+        session.quotaSampledRoute = route;
+        session.quotaSampledAt = now;
+        QuotaSampler.sample(config, journal::account);
+    }
+
+    /**
+     * The model serving the child: the one the provider says served its last request, else the one
+     * asked for. A requested alias (Claude Code's {@code default}) is not a model to price or fit.
+     */
+    private static String servedModel(DirectSession session) {
+        String reported = session.reportedModel;
+        return reported != null && !reported.isBlank() ? reported : requestedModel(session);
+    }
+
+    /** The model the child was asked to run on: its override, else its own (isolated) config's model. */
+    private static String requestedModel(DirectSession session) {
+        String override = session.modelOverride;
+        if (override != null && !override.isBlank()) return override;
+        return session.config == null ? null : session.config.getModel();
+    }
+
+    /**
+     * Prices one request on its route into the run's cost budget. A route the catalog cannot
+     * price never moves the cost limit, so a run with a cost budget there is told once that the
+     * cap cannot bind on this route. Only priced requests count toward the cost; a cost the
+     * provider reported prices a request the catalog has no rule for.
+     */
+    private void priceForCostBudget(DirectSession session, long input, long output, long read, long creation,
+                                    long write5m, long write1h, String source, Double vendorCost) {
+        SubagentBudget budget = session.budget;
+        String model = servedModel(session);
+        Optional<ModelPriceCatalog.Cost> cost = ModelPriceCatalog.shared().price(session.provider, model, source,
+                input, output, read, write5m, write1h, Math.max(0, creation - write5m - write1h));
+        if (cost.isPresent()) {
+            budget.recordRequestCost(cost.get().totalUsd());
+        } else if (vendorCost != null) {
+            budget.recordRequestCost(vendorCost);
+        } else if (budget.costBudgetUsd() > 0 && !session.unpricedCostNoticed) {
+            session.unpricedCostNoticed = true;
+            emitActivity(session.id, "cost budget not enforced",
+                    String.format(Locale.ROOT, "No price in the catalog for %s / %s (%s), so the $%.2f cost budget "
+                            + "cannot be enforced on this route.", session.provider, model, source,
+                            budget.costBudgetUsd()),
+                    session.parentContext);
+        }
+    }
+
+    /** Model-turn time so far, including the request still streaming. */
+    static long activeMillisNow(DirectSession session) {
+        SubagentBudget budget = session.budget;
+        long settled = budget == null ? 0 : budget.activeMillis();
+        long start = session.requestStartNanos;
+        return settled + (start == 0 ? 0 : Math.max(0, (System.nanoTime() - start) / 1_000_000L));
+    }
+
+    /** The running-total sidecar beside a resumable run's ledger. */
+    static Path budgetUsageFile(Path ledgerFile) {
+        return ledgerFile.resolveSibling(ledgerFile.getFileName() + ".budget.json");
+    }
+
+    static void saveBudgetUsage(ObjectMapper objectMapper, Path ledgerFile, SubagentBudget budget) {
+        if (ledgerFile == null) return;
+        long[] usage = budget.usageSnapshot();
+        Path target = budgetUsageFile(ledgerFile);
+        try {
+            Files.createDirectories(target.getParent());
+            Path temp = Files.createTempFile(target.getParent(), "budget-", ".tmp");
+            try {
+                objectMapper.writeValue(temp.toFile(), Map.of("input", usage[0], "output", usage[1],
+                        "cacheRead", usage[2], "cacheCreation", usage[3], "activeMillis", usage[4],
+                        "costMicroUsd", usage[5]));
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } catch (IOException | RuntimeException unwritable) {
+            System.err.println("Warning: Subagent budget total not persisted: " + unwritable.getMessage());
+        }
+    }
+
+    /** The persisted running total for a resumable run, or {@code null} when none was recorded. */
+    static long[] loadBudgetUsage(ObjectMapper objectMapper, Path ledgerFile) {
+        if (ledgerFile == null) return null;
+        Path file = budgetUsageFile(ledgerFile);
+        if (!Files.isRegularFile(file)) return null;
+        try {
+            JsonNode node = objectMapper.readTree(file.toFile());
+            return new long[]{node.path("input").asLong(0), node.path("output").asLong(0),
+                    node.path("cacheRead").asLong(0), node.path("cacheCreation").asLong(0),
+                    node.path("activeMillis").asLong(0), node.path("costMicroUsd").asLong(0)};
+        } catch (IOException | RuntimeException unreadable) {
+            System.err.println("Warning: Subagent budget total unreadable: " + unreadable.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * User-only budget grant ({@code /subagent-config refresh <id>}): drop the persisted
+     * running totals so the subagent's next resume starts with a fresh token budget and
+     * runtime. Returns whether totals were recorded. No dispatch parameter reaches this.
+     */
+    public static boolean grantFreshBudget(String sessionId) throws IOException {
+        if (sessionId == null || !sessionId.strip().matches("subagent-[A-Za-z0-9_-]+")) {
+            throw new IllegalArgumentException("Not a subagent id: " + sessionId
+                    + " (expected subagent-…; see subagent_resume action=list)");
+        }
+        Path conversationsDir = KompileHome.homeDirectory()
+                .toPath().resolve("conversations");
+        return Files.deleteIfExists(
+                budgetUsageFile(SubagentLedger.fileFor(conversationsDir, sessionId.strip())));
+    }
+
+    /** The launch-time system prompt sidecar beside a resumable run's ledger. */
+    static Path systemPromptFile(Path ledgerFile) {
+        return ledgerFile.resolveSibling(ledgerFile.getFileName() + ".system.txt");
+    }
+
+    static void saveSystemPrompt(Path ledgerFile, String systemPrompt) {
+        if (ledgerFile == null || systemPrompt == null) return;
+        Path target = systemPromptFile(ledgerFile);
+        try {
+            Files.createDirectories(target.getParent());
+            Path temp = Files.createTempFile(target.getParent(), "system-", ".tmp");
+            try {
+                Files.writeString(temp, systemPrompt, StandardCharsets.UTF_8);
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } catch (IOException | RuntimeException unwritable) {
+            // The resume then rebuilds the prompt: correct, only colder on the provider cache.
+            System.err.println("Warning: Subagent system prompt not persisted: " + unwritable.getMessage());
+        }
+    }
+
+    /** The launch-time system prompt for a resumable run, or {@code null} when none was saved. */
+    static String loadSystemPrompt(Path ledgerFile) {
+        if (ledgerFile == null) return null;
+        Path file = systemPromptFile(ledgerFile);
+        if (!Files.isRegularFile(file)) return null;
+        try {
+            return Files.readString(file, StandardCharsets.UTF_8);
+        } catch (IOException | RuntimeException unreadable) {
+            System.err.println("Warning: Subagent system prompt unreadable: " + unreadable.getMessage());
+            return null;
+        }
     }
 
     private void wireTranscript(DirectSession session, ChatConfig config) {
@@ -1405,6 +2041,7 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             @Override
             public void onToolStart(String callId, String name, String input) {
                 if (callId != null && input != null) inputs.put(callId, input);
+                interruptIfNotReportTool(session, name);
                 session.telemetry.tool();
                 publishMetadata(session);
             }
@@ -1415,6 +2052,19 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
             @Override
             public void onToolComplete(String callId, String name, String output, int exitCode, boolean error) {
                 String input = callId == null ? null : inputs.remove(callId);
+                session.breakdown.recordTool(name, input, output, error);
+                // The provider ran this tool itself, so the local post detection never sees it.
+                if (!error && isProviderReportPost(name, input)) {
+                    session.reportPosted = true;
+                    if (session.budgetCheckpointAnnounced) {
+                        session.reportPostedSinceCheckpoint = true;
+                        // The report is the report-only turn's whole point: end the turn here
+                        // rather than pay one more full-context request for a closing answer.
+                        if (providerRunsTurn(session) && session.requestStartNanos != 0) {
+                            session.budgetInterruptRequested = true;
+                        }
+                    }
+                }
                 LoopDetector.Verdict verdict = session.loopDetector.afterProviderToolResult(name, input, output, error);
                 if (verdict.action() == LoopDetector.Action.WARN) {
                     emitActivity(session.id, "loop warning", verdict.notice(), session.parentContext);
@@ -1426,13 +2076,70 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                 publishMetadata(session);
             }
             @Override
+            public void onCacheWriteTtl(long cacheWrite5m, long cacheWrite1h) {
+                session.pendingCacheWrite5m = Math.max(0, cacheWrite5m);
+                session.pendingCacheWrite1h = Math.max(0, cacheWrite1h);
+            }
+            @Override
+            public void onVendorCost(double usd) {
+                if (Double.isFinite(usd) && usd >= 0) session.pendingVendorCost = usd;
+            }
+            @Override
+            public void onPlanCharge(String billingSource, Double planAllowanceUsd) {
+                session.pendingPlanCharge = TokenUsageJournal.PlanCharge.of(billingSource, planAllowanceUsd);
+            }
+            @Override
+            public void onUsageAccount(String account) {
+                SubagentUsageJournal journal = usageJournal(session);
+                if (journal != null) journal.account(account);
+            }
+            @Override
+            public void onServedModel(String model) {
+                if (model != null && !model.isBlank()) session.reportedModel = model.strip();
+            }
+            @Override
             public void onTokenUsage(long input, long output, long read, long creation) {
+                // The lifetimes the provider reported for this usage: taken once, by this usage.
+                long write5m = session.pendingCacheWrite5m, write1h = session.pendingCacheWrite1h;
+                session.pendingCacheWrite5m = 0;
+                session.pendingCacheWrite1h = 0;
+                Double vendorCost = session.pendingVendorCost;
+                session.pendingVendorCost = null;
+                TokenUsageJournal.PlanCharge planCharge = session.pendingPlanCharge;
+                session.pendingPlanCharge = null;
+                // Claude Code's route prices and journals as claude-code; every other route as kompile.
+                String source = session.config != null && session.config.isClaudeCliNative()
+                        ? "claude-code" : TokenUsageJournal.Detail.SOURCE_KOMPILE;
                 session.telemetry.usage(input, output, read, creation);
+                // Every direct route reports per request, which lets the budget project the
+                // next request and stop before the one that would leave no room for the report.
+                if (session.budget != null) {
+                    session.budget.recordRequestUsage(input, output, read, creation);
+                    priceForCostBudget(session, input, output, read, creation, write5m, write1h, source, vendorCost);
+                }
+                session.breakdown.recordRequest(input, output, read, creation, session.budget != null
+                        ? session.budget.billedFor(input, output, read, creation)
+                        : input + output + creation + 0.1 * read,
+                        write5m, write1h, session.provider, servedModel(session), source);
+                session.breakdown.save();
+                if (session.overheadPending) {
+                    // A fresh run's first request is the route's fixed startup overhead.
+                    session.overheadPending = false;
+                    SubagentOverheadFloor.shared().record(session.overheadRouteKey, input, output, read, creation);
+                }
+                interruptIfBudgetTripped(session);
+                ModelUsageScope.capture(session.usageScope, session.provider, session.modelOverride,
+                        input, output, read, creation);
+                SubagentUsageJournal journal = usageJournal(session);
+                if (journal != null) {
+                    journal.record(input, output, read, creation, write5m, write1h, source, vendorCost, planCharge);
+                }
                 publishMetadata(session);
             }
             @Override
             public void onContextUsage(long inputTokens) {
                 session.telemetry.put("context_tokens", Long.toString(inputTokens));
+                if (session.budget != null) session.budget.recordContext(inputTokens);
                 publishMetadata(session);
             }
         });

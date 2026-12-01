@@ -42,6 +42,10 @@ public final class GcConfig {
     public static final long DEFAULT_CHAT_MAX_AGE_DAYS = 30;
     public static final long DEFAULT_TRASH_GRACE_DAYS = 7;
     public static final long DEFAULT_SESSION_TMP_MAX_IDLE_DAYS = 7;
+    public static final long DEFAULT_PROCESS_OUTPUT_MAX_IDLE_DAYS = 7;
+    public static final long DEFAULT_AUX_MAX_AGE_DAYS = 30;
+    public static final int DEFAULT_MEMORY_BACKUPS_KEEP = 5;
+    public static final int DEFAULT_LIB_BACKUPS_KEEP = 2;
 
     private static final Logger log = LoggerFactory.getLogger(GcConfig.class);
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
@@ -52,6 +56,16 @@ public final class GcConfig {
     public long trashGraceDays = DEFAULT_TRASH_GRACE_DAYS;
     /** Per-session scratch ({@code conversations/<id>/tmp}) idle longer than this is swept; 0 disables. */
     public long sessionTmpMaxIdleDays = DEFAULT_SESSION_TMP_MAX_IDLE_DAYS;
+    /** Exited sessions' background process logs idle longer than this are swept; 0 disables. */
+    public long processOutputMaxIdleDays = DEFAULT_PROCESS_OUTPUT_MAX_IDLE_DAYS;
+    /** Auxiliary state (queues, stale session dirs, breakdowns, web state, enforcer archive) max age; 0 disables. */
+    public long auxMaxAgeDays = DEFAULT_AUX_MAX_AGE_DAYS;
+    /** Number of newest memory-compaction backup snapshots to retain per scope; 0 disables pruning. */
+    public int memoryBackupsKeep = DEFAULT_MEMORY_BACKUPS_KEEP;
+    /** Number of newest deploy jar backups to retain per artifact in {@code backups/lib/}; 0 disables pruning. */
+    public int libBackupsKeep = DEFAULT_LIB_BACKUPS_KEEP;
+    /** Whether CLI startup runs a 24h rate-limited reversible archive+pack pass for idle unpinned chats. */
+    public boolean autoArchiveAtStartup = true;
 
     public GcOptions toOptions(Path kompileHome, Path workingDirectory) {
         return GcOptions.builder()
@@ -62,6 +76,10 @@ public final class GcConfig {
                 .chatMaxPerSource(chatMaxPerSource)
                 .trashGraceDays(trashGraceDays)
                 .sessionTmpMaxIdleDays(sessionTmpMaxIdleDays)
+                .processOutputMaxIdleDays(processOutputMaxIdleDays)
+                .auxMaxAgeDays(auxMaxAgeDays)
+                .memoryBackupsKeep(memoryBackupsKeep)
+                .libBackupsKeep(libBackupsKeep)
                 .build();
     }
 

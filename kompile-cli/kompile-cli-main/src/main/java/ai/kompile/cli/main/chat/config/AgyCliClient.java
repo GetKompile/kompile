@@ -4,15 +4,22 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.agent.acp.AcpContent;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
+import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
+import ai.kompile.cli.main.chat.TranscriptLogScope;
+import ai.kompile.cli.main.chat.agent.AgyAcpEvents;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubagentContainment;
 import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.main.chat.mcp.McpToolInjection;
+import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -20,7 +27,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -28,25 +36,24 @@ import java.util.function.Consumer;
 /**
  * The chat's transport for Gemini turns that run on the Antigravity CLI (agy).
  * <p>
- * agy has no serve mode: each headless turn is one {@code agy -p <message>
- * --output-format stream-json} process, whose stream-json envelopes the shared
- * {@link PassthroughStreamParser} already understands ({@code init} carries the
- * conversation id, {@code step_update.agent_response.text_delta} streams text,
- * {@code result} settles the turn's cumulative usage). A new session seeds the
- * earlier conversation as text ahead of the message; later turns resume with
- * {@code --conversation <id>} and restore nothing. The CLI owns the Google
- * Code Assist login, its own tool loop, and its own compaction — exactly the
- * ownership split the Claude Code route has with {@code claude -p}.
+ * Turns ride agy's Agent Client Protocol server ({@code agy acp}, {@link AgyAcpSession}):
+ * one long-lived process per client holds the conversation, each turn is one
+ * {@code session/prompt}, and the server's {@code session/update} stream arrives as the
+ * {@link PassthroughStreamParser} events the chat already renders. A new conversation seeds
+ * the earlier one as text ahead of the message; later turns stay in the same ACP session,
+ * and a restarted server resumes it with {@code session/resume}. The server runs on the
+ * login the chat chose ({@link #setLogin}: a stored Gemini credential, else agy's own
+ * sign-in); a different login restarts it on the same conversation. agy owns its tool loop
+ * and its compaction — the ownership split the Claude Code route has with {@code claude -p}.
  * <p>
- * The MCP config comes from the injection the owner runs once per client
- * (Antigravity reads the shared user-wide {@code ~/.gemini/config/mcp_config.json}),
- * so no per-launch config file rides the command.
+ * The MCP config comes from the injection the owner runs once per client: Antigravity reads
+ * the shared user-wide {@code ~/.gemini/config/mcp_config.json}, whose Kompile entry is the
+ * same for every session. agy starts that server in its own working directory and environment,
+ * so the server's transcript and workflow identity ride this client's launch environment
+ * ({@link #setMcpServerEnvironment}). A Kompile worker adds its {@code tools: []} agent
+ * ({@link McpToolInjection#agyWorkerWorkspace}).
  */
 final class AgyCliClient implements AutoCloseable {
-
-    private static final long TURN_TIMEOUT_MS = 10 * 60_000L;
-    private static final long MAX_STREAM_FRAME_CHARS = 1_048_576L;
-    private static final long MAX_DIAGNOSTIC_CHARS = 4096L;
 
     static final class TurnNotStartedException extends Exception {
         TurnNotStartedException(String message) { super(message); }
@@ -57,19 +64,22 @@ final class AgyCliClient implements AutoCloseable {
     }
 
     private final String workingDirectory;
-    private final PassthroughStreamParser parser = new PassthroughStreamParser();
+    private final AgyAcpSession acp = new AgyAcpSession();
     /** Memory files and skills this conversation used, re-delivered after agy compacts it. */
     private final NativeCompactionReload compactionReload;
 
-    /** The agy conversation this client keeps; null until agy's init envelope lands. */
+    /** The agy conversation this client keeps; null until a session is open. */
     private volatile String nativeSessionId;
     private volatile boolean firstMessageSent;
     private volatile boolean skipPermissions = true;
     /** KOMPILE_SUBAGENT_DEPTH of the agent this client serves; 0 for a top-level chat. */
     private volatile int subagentDepth;
+    /** The delegating runner's run identity for a subagent's turns (ProgressTool.subagentEnvironment). */
+    private volatile Map<String, String> subagentEnvironment = Map.of();
     private volatile BooleanSupplier cancellationCheck = () -> false;
-    private volatile Process activeProcess;
-    private final Object lifecycleLock = new Object();
+    /** Tool calls this turn has observed, for the blank-turn report. */
+    private final AtomicLong turnToolCalls = new AtomicLong();
+    private volatile String lastToolName;
 
     AgyCliClient(String workingDirectory) {
         this.workingDirectory = workingDirectory == null || workingDirectory.isBlank()
@@ -104,12 +114,143 @@ final class AgyCliClient implements AutoCloseable {
     }
 
     /**
-     * Serve a Kompile subagent: each agy turn carries the depth into its environment (and so
-     * into the kompile MCP server it starts), adds the sub-agent guard workspace, and stops
-     * when its stream shows a sub-agent tool anyway ({@link SubagentContainment}).
+     * Serve a Kompile subagent: the server carries the depth into its environment (and so
+     * into the kompile MCP server it starts), adds the sub-agent guard workspace, and the
+     * turn stops when its stream shows a sub-agent tool anyway ({@link SubagentContainment}).
      */
     void setSubagentDepth(int depth) {
         this.subagentDepth = Math.max(0, depth);
+    }
+
+    /** The subagent run identity the server (and the Kompile MCP server it starts) carries. */
+    void setSubagentEnvironment(Map<String, String> environment) {
+        this.subagentEnvironment = environment == null ? Map.of() : Map.copyOf(environment);
+    }
+
+    /**
+     * The Kompile tools a Kompile worker this client serves has loaded from its first request;
+     * null when it serves no Kompile worker. A worker runs as {@link McpToolInjection#AGY_WORKER_AGENT}
+     * ({@link McpToolInjection#agyWorkerWorkspace}): no Antigravity tool, on the shared Kompile
+     * server, whose redirect targets are eager and every other tool lazy behind {@code call_mcp_tool}.
+     */
+    private volatile List<String> workerPreloadTools;
+
+    void setWorkerPreloadTools(List<String> tools) {
+        workerPreloadTools = tools == null ? null : List.copyOf(tools);
+    }
+
+    boolean servesKompileWorker() {
+        return workerPreloadTools != null;
+    }
+
+    /**
+     * The chat's process panel; its session id rides into agy's environment as
+     * {@link ChatConfig#PARENT_SESSION_ENV} so the Kompile MCP server agy launches registers as a
+     * child of that chat and routes edit-coordinator mail, wakes, and monitored processes back to it.
+     */
+    private volatile BackgroundProcessManager processPanel;
+
+    void setProcessPanel(BackgroundProcessManager panel) {
+        this.processPanel = panel;
+    }
+
+    BackgroundProcessManager processPanel() {
+        return processPanel;
+    }
+
+    static String parentSessionId(BackgroundProcessManager panel) {
+        String parent = panel == null ? null : panel.getSessionId();
+        return parent == null || parent.isBlank() ? null : parent.trim();
+    }
+
+    /**
+     * agy starts Kompile's MCP server with its own environment, so setting
+     * {@code KOMPILE_PARENT_SESSION_ID} here lets the server register under the owning chat.
+     * Mail addressed to the tool host and wakes it raises then reach the chat's mailbox bridge.
+     */
+    static void applyParentSession(Map<String, String> environment, String parentSession) {
+        if (parentSession != null && !parentSession.isBlank()) {
+            environment.put(ChatConfig.PARENT_SESSION_ENV, parentSession.trim());
+        }
+    }
+
+    static void populateLaunchEnvironment(Map<String, String> environment,
+                                          ChatConfig.AgyLogin selected,
+                                          String parentSession,
+                                          int depth,
+                                          Map<String, String> runEnvironment,
+                                          Map<String, String> serverEnvironment) {
+        environment.put("GEMINI_CLI_TRUST_WORKSPACE", "true");
+        applyLogin(environment, selected);
+        applyParentSession(environment, parentSession);
+        if (parentSession != null) {
+            SessionTmpPaths.applyTmpEnvironment(environment, parentSession);
+        }
+        if (depth > 0) {
+            environment.put(SubagentDelegationGuard.DEPTH_ENV, Integer.toString(depth));
+            environment.putAll(runEnvironment);
+        }
+        McpToolInjection.applyAgyServerEnvironment(environment, serverEnvironment);
+        // Ensure agy's Kompile MCP server registers toolSessionId == parentSessionId
+        // even when no TranscriptLogScope was active when the client was created.
+        if (parentSession != null) {
+            environment.putIfAbsent(TranscriptLogScope.TRANSCRIPT_ID_ENV, parentSession);
+        }
+    }
+
+    /**
+     * The identity of the Kompile server agy starts from the shared config
+     * ({@link McpToolInjection#agyServerEnvironment}); null when no Kompile server was injected.
+     * With one, a new server's first prompt waits until agy holds Kompile's tools.
+     */
+    private volatile Map<String, String> mcpServerEnvironment;
+
+    void setMcpServerEnvironment(Map<String, String> environment) {
+        this.mcpServerEnvironment = environment == null ? null : Map.copyOf(environment);
+    }
+
+    /** The stored Gemini API key the server runs on; null runs agy on its own sign-in. */
+    private volatile ChatConfig.AgyLogin login;
+
+    void setLogin(ChatConfig.AgyLogin login) {
+        this.login = login;
+    }
+
+    /**
+     * Text a new or resumed session appends to agy's own system prompt (ACP
+     * {@code _meta.antigravity.systemPrompt.append}); null appends nothing. Only a session on a
+     * login Google allows a harness on carries Kompile's instructions this way.
+     */
+    private volatile String systemPromptAppend;
+
+    void setSystemPromptAppend(String systemPromptAppend) {
+        this.systemPromptAppend = systemPromptAppend == null || systemPromptAppend.isBlank()
+                ? null : systemPromptAppend.strip();
+    }
+
+    /** Variables through which agy would take a credential other than the one this chat chose. */
+    static final List<String> CREDENTIAL_ENVIRONMENT = List.of(
+            "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH");
+
+    /**
+     * Point agy's environment at exactly the chat's login: an inherited key or ADC switch
+     * never decides it. No login keeps agy on its own sign-in; an API key rides as
+     * {@code GEMINI_API_KEY}.
+     */
+    static void applyLogin(Map<String, String> environment, ChatConfig.AgyLogin login) {
+        CREDENTIAL_ENVIRONMENT.forEach(environment::remove);
+        if (login != null && login.geminiApiKey() != null) {
+            environment.put("GEMINI_API_KEY", login.geminiApiKey());
+        }
+    }
+
+    /**
+     * Which login a server runs on, for reuse decisions only: the credential name plus a
+     * fingerprint of the key, so a changed key restarts the server. Never logged.
+     */
+    static String loginIdentity(ChatConfig.AgyLogin login) {
+        if (login == null) return "agy-own-login";
+        return login.credentialName() + "#" + Integer.toHexString(("key:" + login.geminiApiKey()).hashCode());
     }
 
     void setCancellationCheck(BooleanSupplier check) {
@@ -128,32 +269,73 @@ final class AgyCliClient implements AutoCloseable {
     void startNewSession() {
         nativeSessionId = null;
         firstMessageSent = false;
+        acp.forgetSession();
     }
 
     @Override
     public void close() {
-        cancelActiveRun();
+        acp.close();
     }
 
+    /** Ask agy to stop the running turn; the server and conversation stay usable. */
     void cancelActiveRun() {
-        Process process = activeProcess;
-        if (process != null) {
-            process.toHandle().descendants().forEach(ProcessHandle::destroy);
-            process.destroy();
+        acp.cancel();
+    }
+
+    /**
+     * The {@code agy acp} arguments for this client: permission bypass, the native-tool guard
+     * (agy's file, shell, search and web tools redirected to Kompile's), the subagent guard
+     * workspace for a subagent, and the worker agent with its workspace for a Kompile worker.
+     */
+    List<String> launchArguments() throws TurnNotStartedException {
+        List<String> arguments = new ArrayList<>(List.of("acp"));
+        if (skipPermissions) arguments.add("--dangerously-skip-permissions");
+        try {
+            arguments.addAll(AgyNativeToolGuard.launchArguments());
+        } catch (IOException e) {
+            throw new TurnNotStartedException("BLOCKED: could not prepare the guard that keeps agy on Kompile's "
+                    + "tools, so agy is not launched: " + e.getMessage());
         }
+        if (subagentDepth > 0) {
+            try {
+                arguments.addAll(SubagentContainment.launchArguments("agy"));
+            } catch (IOException e) {
+                throw new TurnNotStartedException("BLOCKED: could not prepare the agy subagent guard, "
+                        + "so the subagent is not launched: " + e.getMessage());
+            }
+        }
+        List<String> preload = workerPreloadTools;
+        if (preload != null) {
+            try {
+                Path workspace = McpToolInjection.agyWorkerWorkspace();
+                arguments.addAll(List.of("--agent", McpToolInjection.AGY_WORKER_AGENT,
+                        "--add-dir", workspace.toString()));
+            } catch (IOException e) {
+                throw new TurnNotStartedException("BLOCKED: could not prepare the agy worker's Kompile tools, "
+                        + "so the worker is not launched: " + e.getMessage());
+            }
+        }
+        return arguments;
     }
 
     /**
      * Run one agy turn. Returns the settled turn text. The conversation id stays
      * in this client; per-event observations surface through {@code onEvent}.
-     * Failure kinds shape replayability: pre-turn spawn problems are replayable
-     * ({@link TurnNotStartedException}); anything after process start is not
+     * Failure kinds shape replayability: problems before the turn reaches agy are
+     * replayable ({@link TurnNotStartedException}); anything after is not
      * ({@link TurnFailedException}).
      *
-     * @param model  the model id agy receives as {@code --model}, or null for its default
+     * @param model  the model id agy runs the turn on, or null for the session's current one
      * @param prompt the full turn prompt (system instructions, restored seed, user message)
      */
     String send(String model, String prompt, Consumer<PassthroughStreamParser.PassthroughEvent> onEvent)
+            throws TurnNotStartedException, TurnFailedException {
+        return send(model, prompt, List.of(), onEvent);
+    }
+
+    /** {@link #send(String, String, Consumer)} with images or files after the prompt text. */
+    String send(String model, String prompt, List<AcpContent> attachments,
+                Consumer<PassthroughStreamParser.PassthroughEvent> onEvent)
             throws TurnNotStartedException, TurnFailedException {
         if (prompt == null || prompt.isBlank()) {
             throw new TurnFailedException("The agy turn prompt is empty");
@@ -163,221 +345,103 @@ final class AgyCliClient implements AutoCloseable {
         }
         String binary = SubprocessAgentRunner.resolveAgentBinary("agy");
         if (binary == null) {
+            binary = HarnessInstaller.ensureInstalled("agy", System.out::println);
+        }
+        if (binary == null) {
             throw new TurnNotStartedException("The 'agy' CLI is not installed or not on PATH;"
-                    + " install Antigravity and run `kompile auth login agy` once");
+                    + " install Antigravity with `/install agy` and run `kompile auth login agy` once");
         }
-
-        List<String> managed = SubprocessAgentRunner.buildManagedCommand(
-                "agy", binary, prompt, firstMessageSent, nativeSessionId,
-                skipPermissions, Path.of(workingDirectory), null, model, null);
-        int depth = subagentDepth;
-        if (depth > 0) {
-            try {
-                managed = SubprocessAgentRunner.prependGlobalOptions(managed,
-                        SubagentContainment.launchArguments("agy"));
-            } catch (IOException e) {
-                throw new TurnNotStartedException("BLOCKED: could not prepare the agy subagent guard, "
-                        + "so the subagent is not launched: " + e.getMessage());
-            }
-        }
-        AtomicReference<String> failure = new AtomicReference<>();
-        AtomicReference<PassthroughStreamParser.TurnError> failedEnvelope = new AtomicReference<>();
-        StringBuilder text = new StringBuilder();
-        Map<String, ArrayDeque<String>> toolInputs = new HashMap<>();
-        Process process = null;
-        try {
-            ProcessBuilder builder = new ProcessBuilder(new ArrayList<>(managed));
-            builder.directory(Path.of(workingDirectory).toFile());
-            builder.redirectErrorStream(false);
-            builder.environment().put("GEMINI_CLI_TRUST_WORKSPACE", "true");
-            if (depth > 0) {
-                builder.environment().put(SubagentDelegationGuard.DEPTH_ENV, Integer.toString(depth));
-            }
-            synchronized (lifecycleLock) {
-                if (cancellationCheck.getAsBoolean()) {
-                    throw new TurnFailedException("Native run cancelled");
-                }
-                process = builder.start();
-                activeProcess = process;
-            }
-            Process child = process;
-            // agy's stream input would block the one-shot transport; close it.
-            child.getOutputStream().close();
-            StringBuilder diagnostics = new StringBuilder();
-
-            Thread events = new Thread(() -> {
-                try {
-                    readBoundedLines(child.getInputStream(), line -> {
-                        String delegated = depth > 0 ? SubagentContainment.violationInLine("agy", line) : null;
-                        if (delegated != null) {
-                            failure.compareAndSet(null, "agy " + delegated);
-                            destroyTree(child);
-                            return;
-                        }
-                        for (PassthroughStreamParser.PassthroughEvent event
-                                : parser.parseAgyLineMulti(line)) {
-                            if (event instanceof PassthroughStreamParser.SessionInit init) {
-                                if (firstMessageSent && !Objects.equals(nativeSessionId, init.sessionId())) {
-                                    throw new IllegalStateException(
-                                            "agy changed the exact resumed conversation id");
-                                }
-                                nativeSessionId = init.sessionId();
-                                continue;
-                            }
-                            if (event instanceof PassthroughStreamParser.TextChunk chunk) {
-                                text.append(chunk.text());
-                            }
-                            if (event instanceof PassthroughStreamParser.TurnError turnError) {
-                                failedEnvelope.set(turnError);
-                            }
-                            if (depth > 0 && event instanceof PassthroughStreamParser.ToolUse use) {
-                                String violation = SubagentContainment.violation("agy", use.name());
-                                if (violation != null) {
-                                    failure.compareAndSet(null, "agy " + violation);
-                                    destroyTree(child);
-                                    return;
-                                }
-                            }
-                            observeForReload(event, toolInputs);
-                            onEvent.accept(event);
-                        }
-                    });
-                } catch (Exception streamFailure) {
-                    failure.compareAndSet(null, streamFailure.getMessage() == null
-                            ? streamFailure.getClass().getSimpleName() : streamFailure.getMessage());
-                }
-            }, "agy-turn-events");
-            Thread diagnosticsThread = new Thread(() -> {
-                try {
-                    readBoundedLines(child.getErrorStream(), line -> {
-                        synchronized (diagnostics) {
-                            if (diagnostics.length() < MAX_DIAGNOSTIC_CHARS) diagnostics.append(line, 0,
-                                    Math.min(line.length(),
-                                            (int) (MAX_DIAGNOSTIC_CHARS - diagnostics.length()))).append('\n');
-                        }
-                    });
-                } catch (Exception streamFailure) {
-                    failure.compareAndSet(null, streamFailure.getMessage() == null
-                            ? streamFailure.getClass().getSimpleName() : streamFailure.getMessage());
-                }
-            }, "agy-turn-diagnostics");
-            events.setDaemon(true);
-            diagnosticsThread.setDaemon(true);
-            events.start();
-            diagnosticsThread.start();
-
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TURN_TIMEOUT_MS);
-            while (!child.waitFor(200, TimeUnit.MILLISECONDS)) {
-                if (cancellationCheck.getAsBoolean()) {
-                    destroyTree(child);
-                    child.waitFor(2, TimeUnit.SECONDS);
-                    throw new TurnFailedException("Native run cancelled");
-                }
-                if (System.nanoTime() >= deadline) {
-                    destroyTree(child);
-                    child.waitFor(2, TimeUnit.SECONDS);
-                    throw new TurnFailedException("agy did not finish within "
-                            + (TURN_TIMEOUT_MS / 60_000L) + " minutes");
-                }
-            }
-            events.join(2000);
-            diagnosticsThread.join(2000);
-            if (events.isAlive() || diagnosticsThread.isAlive()) {
-                if (failure.get() == null) failure.set("agy's stream did not close");
-            }
-            if (failure.get() != null) {
-                throw new TurnFailedException(failure.get());
-            }
-            int exit = child.exitValue();
-            // A failed turn settles with a status/error envelope (e.g. the Code
-            // Assist quota exhaustion) — surface that message, never the raw stream.
-            PassthroughStreamParser.TurnError failedTurn = failedEnvelope.get();
-            if (failedTurn != null && !failedTurn.message().isBlank()) {
-                throw new TurnFailedException("agy turn failed"
-                        + (failedTurn.status().isBlank() ? "" : " (" + failedTurn.status() + ")")
-                        + ": " + failedTurn.message());
-            }
-            if (exit != 0) {
-                String stderrTail = humanStderr(diagnostics);
-                throw new TurnFailedException("agy failed (exit " + exit + ")"
-                        + (stderrTail.isEmpty()
-                                ? " with no result envelope or stderr; the turn error is recorded"
-                                        + " in agy's own log (~/.gemini/antigravity-cli/log)"
-                                : ": " + stderrTail));
-            }
-            firstMessageSent = true;
-            return text.toString();
-        } catch (TurnFailedException reference) {
-            throw reference;
-        } catch (IOException e) {
-            throw new TurnNotStartedException("Could not start the agy CLI: "
-                    + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        if (cancellationCheck.getAsBoolean()) {
             throw new TurnFailedException("Native run cancelled");
+        }
+        int depth = subagentDepth;
+        Map<String, String> runEnvironment = depth > 0 ? subagentEnvironment : Map.of();
+        ChatConfig.AgyLogin selected = login;
+        String instructions = systemPromptAppend;
+        Map<String, String> serverEnvironment = mcpServerEnvironment;
+        String parentSession = parentSessionId(processPanel);
+        List<String> arguments = launchArguments();
+        String identity = String.join("\u0000", arguments) + "|" + loginIdentity(selected)
+                + "|parent=" + (parentSession == null ? "" : parentSession)
+                + "|depth=" + depth + "|" + new TreeMap<>(runEnvironment)
+                + "|" + (serverEnvironment == null ? "no-kompile-server" : new TreeMap<>(serverEnvironment));
+        AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, Path.of(workingDirectory),
+                environment -> {
+                    populateLaunchEnvironment(environment, selected, parentSession, depth,
+                            runEnvironment, serverEnvironment);
+                    return List.of();
+                }, identity, skipPermissions, List.of(), instructions);
+        if (serverEnvironment != null) launch = launch.awaitingKompileTools();
+
+        String sessionId;
+        try {
+            sessionId = acp.open(launch, firstMessageSent ? nativeSessionId : null);
+            acp.selectOption("model", model);
+        } catch (AgyAcpSession.NotStartedException e) {
+            throw new TurnNotStartedException(e.getMessage());
+        }
+        if (instructions != null && !acp.appendsSystemPrompt()) {
+            // An agy without the system-prompt append takes the instructions ahead of the turn.
+            prompt = "[Instructions]\n" + instructions + "\n\n" + prompt;
+        }
+        if (firstMessageSent && !Objects.equals(nativeSessionId, sessionId)) {
+            throw new TurnFailedException("agy changed the exact resumed conversation id");
+        }
+        nativeSessionId = sessionId;
+
+        AtomicReference<String> failure = new AtomicReference<>();
+        Map<String, ArrayDeque<String>> toolInputs = new HashMap<>();
+        turnToolCalls.set(0);
+        lastToolName = null;
+        acp.setRawLineObserver(depth <= 0 ? null : line -> {
+            String delegated = SubagentContainment.violationInLine("agy", line);
+            if (delegated != null) failure.compareAndSet(null, "agy " + delegated);
+        });
+        Consumer<PassthroughStreamParser.PassthroughEvent> events = event -> {
+            if (failure.get() != null) return;
+            if (event instanceof PassthroughStreamParser.ToolUse use) {
+                turnToolCalls.incrementAndGet();
+                lastToolName = use.name();
+                if (depth > 0) {
+                    String violation = SubagentContainment.violation("agy", use.name());
+                    if (violation != null) {
+                        failure.compareAndSet(null, "agy " + violation);
+                        return;
+                    }
+                }
+            }
+            observeForReload(event, toolInputs);
+            onEvent.accept(event);
+        };
+        AgyAcpSession.TurnResult result;
+        try {
+            // No time limit: a turn ends when agy ends it, the user cancels, or agy exits.
+            result = acp.prompt(prompt, attachments, AgyAcpEvents.forwardingTo(events),
+                    () -> cancellationCheck.getAsBoolean() || failure.get() != null, 0L);
+        } catch (AgyAcpSession.NotStartedException e) {
+            throw new TurnNotStartedException(e.getMessage());
+        } catch (AgyAcpSession.TurnFailedException e) {
+            if (failure.get() != null) throw new TurnFailedException(failure.get());
+            throw new TurnFailedException(e.getMessage());
         } finally {
-            cancelActiveRun();
-            synchronized (lifecycleLock) {
-                if (process != null) {
-                    try {
-                        process.getInputStream().close();
-                    } catch (IOException ignored) {
-                    }
-                    try {
-                        process.getErrorStream().close();
-                    } catch (IOException ignored) {
-                    }
-                }
-                activeProcess = null;
-            }
+            acp.setRawLineObserver(null);
         }
-    }
-
-    /** Human-only stderr tail: agy may still print operational JSON to stderr. */
-    private static String humanStderr(StringBuilder diagnostics) {
-        StringBuilder human = new StringBuilder();
-        synchronized (diagnostics) {
-            for (String line : diagnostics.toString().split("\n")) {
-                String trimmed = line.trim();
-                if (trimmed.isEmpty() || trimmed.startsWith("{")
-                        || trimmed.startsWith("jetski:")
-                        || trimmed.startsWith("YOLO mode is enabled")) {
-                    continue;
-                }
-                human.append(human.length() > 0 ? " " : "").append(trimmed);
-                if (human.length() >= 400) {
-                    break;
-                }
-            }
+        if (failure.get() != null) {
+            throw new TurnFailedException(failure.get());
         }
-        return human.length() > 400 ? human.substring(0, 400) : human.toString();
-    }
-
-    private static void destroyTree(Process process) {
-        process.toHandle().descendants().forEach(ProcessHandle::destroy);
-        process.destroy();
-    }
-
-    /** A native stream frame is bounded independently of the turn's answer length. */
-    private static void readBoundedLines(InputStream input, Consumer<String> lines) throws IOException {
-        try (java.io.Reader reader = new java.io.InputStreamReader(input, StandardCharsets.UTF_8)) {
-            StringBuilder line = new StringBuilder();
-            char[] buffer = new char[4096];
-            int count;
-            while ((count = reader.read(buffer)) != -1) {
-                for (int i = 0; i < count; i++) {
-                    if (buffer[i] == '\n') {
-                        lines.accept(line.toString());
-                        line.setLength(0);
-                    } else {
-                        if (line.length() >= MAX_STREAM_FRAME_CHARS) {
-                            throw new IOException("agy stream frame exceeds 1 MiB");
-                        }
-                        line.append(buffer[i]);
-                    }
-                }
-            }
-            if (!line.isEmpty()) lines.accept(line.toString());
+        // A settled turn with no response text is not a quiet success: it is the CLI
+        // admitting it produced nothing (e.g. a silent quota cutoff). Surface it instead
+        // of letting the chat render an empty answer.
+        if (result.text().isBlank()) {
+            long tools = turnToolCalls.get();
+            throw new TurnFailedException("agy settled the turn with no response text"
+                    + (result.stopReason().isBlank() || "end_turn".equals(result.stopReason())
+                            ? "" : " (stop reason " + result.stopReason() + ")")
+                    + (tools == 0 ? ""
+                            : " after " + tools + " tool call" + (tools == 1 ? "" : "s")
+                            + " (last: " + lastToolName + ")"));
         }
+        firstMessageSent = true;
+        return result.text();
     }
 }

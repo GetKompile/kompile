@@ -53,47 +53,76 @@ final class ClaudeCliStreamParser {
      */
     record ToolInputDelta(String delta) implements Event { }
     /**
+     * The main thread's model finished a response with {@code stop_reason=end_turn}: it
+     * tried to end the turn. A blocking {@code Stop} hook keeps the turn going after it.
+     */
+    record ModelEndedTurn() implements Event { }
+    /**
      * Tokens by category. The API counts input without the cache reads and
      * writes, so the categories are disjoint. A negative count reads as 0.
      */
-    record TokenCounts(long input, long output, long cacheRead, long cacheCreation) {
+    record TokenCounts(long input, long output, long cacheRead, long cacheCreation,
+                       long cacheWrite5m, long cacheWrite1h) {
         static final TokenCounts ZERO = new TokenCounts(0, 0, 0, 0);
+
+        /** Counts whose cache writes carry no lifetime split. */
+        TokenCounts(long input, long output, long cacheRead, long cacheCreation) {
+            this(input, output, cacheRead, cacheCreation, 0, 0);
+        }
 
         TokenCounts {
             input = Math.max(0L, input);
             output = Math.max(0L, output);
             cacheRead = Math.max(0L, cacheRead);
             cacheCreation = Math.max(0L, cacheCreation);
+            cacheWrite5m = Math.max(0L, cacheWrite5m);
+            cacheWrite1h = Math.max(0L, cacheWrite1h);
         }
 
-        /** The counts of an API {@code usage} object; a missing or null count is 0. */
+        /**
+         * The counts of an API {@code usage} object; a missing or null count is 0. The cache
+         * writes' lifetimes come from {@code cache_creation.ephemeral_5m_input_tokens} and
+         * {@code ephemeral_1h_input_tokens}, both 0 when the provider reports no split.
+         */
         static TokenCounts of(JsonNode usage) {
+            JsonNode lifetimes = usage.path("cache_creation");
             return new TokenCounts(usage.path("input_tokens").asLong(0L),
                     usage.path("output_tokens").asLong(0L),
                     usage.path("cache_read_input_tokens").asLong(0L),
-                    usage.path("cache_creation_input_tokens").asLong(0L));
+                    usage.path("cache_creation_input_tokens").asLong(0L),
+                    lifetimes.path("ephemeral_5m_input_tokens").asLong(0L),
+                    lifetimes.path("ephemeral_1h_input_tokens").asLong(0L));
         }
 
         boolean isZero() {
-            return input == 0 && output == 0 && cacheRead == 0 && cacheCreation == 0;
+            return input == 0 && output == 0 && cacheRead == 0 && cacheCreation == 0
+                    && cacheWrite5m == 0 && cacheWrite1h == 0;
+        }
+
+        /** True when the provider reported how the cache writes split by lifetime. */
+        boolean lifetimeSplit() {
+            return cacheWrite5m > 0 || cacheWrite1h > 0;
         }
 
         TokenCounts plus(TokenCounts other) {
             return new TokenCounts(input + other.input, output + other.output,
-                    cacheRead + other.cacheRead, cacheCreation + other.cacheCreation);
+                    cacheRead + other.cacheRead, cacheCreation + other.cacheCreation,
+                    cacheWrite5m + other.cacheWrite5m, cacheWrite1h + other.cacheWrite1h);
         }
 
         /** Per category, how far these counts exceed {@code other}'s; 0 where they do not. */
         TokenCounts above(TokenCounts other) {
             return new TokenCounts(input - other.input, output - other.output,
-                    cacheRead - other.cacheRead, cacheCreation - other.cacheCreation);
+                    cacheRead - other.cacheRead, cacheCreation - other.cacheCreation,
+                    cacheWrite5m - other.cacheWrite5m, cacheWrite1h - other.cacheWrite1h);
         }
 
         /** The higher count of each category. */
         TokenCounts max(TokenCounts other) {
             return new TokenCounts(Math.max(input, other.input), Math.max(output, other.output),
                     Math.max(cacheRead, other.cacheRead),
-                    Math.max(cacheCreation, other.cacheCreation));
+                    Math.max(cacheCreation, other.cacheCreation),
+                    Math.max(cacheWrite5m, other.cacheWrite5m), Math.max(cacheWrite1h, other.cacheWrite1h));
         }
 
         /** True when no category is below {@code other}'s. */
@@ -103,7 +132,7 @@ final class ClaudeCliStreamParser {
         }
 
         TokenCounts withoutOutput() {
-            return new TokenCounts(input, 0, cacheRead, cacheCreation);
+            return new TokenCounts(input, 0, cacheRead, cacheCreation, cacheWrite5m, cacheWrite1h);
         }
     }
     /**
@@ -112,10 +141,17 @@ final class ClaudeCliStreamParser {
      * cumulatively; each message aggregate repeats what was known when its block
      * ended. A subagent's requests report only through their aggregates, so their
      * output is the count at the request's start. {@code sequence} is the event's
-     * position in the process's output.
+     * position in the process's output. {@code model} is the model that served the
+     * request as its message names it (the session's model when a main-thread frame
+     * names none), empty when unknown: a requested alias such as {@code default} is
+     * never what served it.
      */
     record RequestUsage(long sequence, String requestId, boolean mainThread,
-                        TokenCounts usage) implements Event { }
+                        TokenCounts usage, String model) implements Event {
+        RequestUsage(long sequence, String requestId, boolean mainThread, TokenCounts usage) {
+            this(sequence, requestId, mainThread, usage, "");
+        }
+    }
     record Notice(String text) implements Event { }
     /**
      * Claude Code reported a failed API request ("Prompt is too long", an overload
@@ -186,12 +222,14 @@ final class ClaudeCliStreamParser {
     record TurnComplete(String result, boolean error, String errorMessage, boolean started,
                         long inputTokens, long outputTokens,
                         long cacheReadTokens, long cacheCreationTokens,
+                        long cacheWrite5mTokens, long cacheWrite1hTokens,
                         long contextTokens, int contextWindow, int maxOutputTokens,
                         int requests, TokenCounts totals, long sequence) implements Event {
 
         /** The usage of the turn's main-thread requests. */
         TokenCounts usage() {
-            return new TokenCounts(inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens);
+            return new TokenCounts(inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens,
+                    cacheWrite5mTokens, cacheWrite1hTokens);
         }
     }
 
@@ -207,6 +245,8 @@ final class ClaudeCliStreamParser {
     private final Set<String> completedInputs = new HashSet<>();
     private final Map<String, String> toolNames = new HashMap<>();
     private String messageId = "";
+    // The model the main-thread request in flight names at its start; its later deltas name none.
+    private String messageModel = "";
     // The session's model as init reports it; the result keys modelUsage by model.
     private String mainModel = "";
     // Input size of the latest main-thread request; a compaction resets it.
@@ -313,7 +353,7 @@ final class ClaudeCliStreamParser {
         // Preserve the existing usage ledger: only child aggregates report usage
         // to the parent, never their stream counters or context size.
         if ("assistant".equals(node.path("type").asText())) {
-            events.addAll(requestUsage(message.path("id").asText(""), false, message.path("usage")));
+            events.addAll(requestUsage(message.path("id").asText(""), false, message.path("usage"), model));
         }
         if ("user".equals(node.path("type").asText())) {
             JsonNode content = node.path("message").path("content");
@@ -515,14 +555,19 @@ final class ClaudeCliStreamParser {
             String startedMessageId = message.path("id").asText("");
             if (!startedMessageId.isBlank() && !startedMessageId.equals(messageId)) turnRequests++;
             messageId = startedMessageId;
+            messageModel = message.path("model").asText("");
             blocks.clear();
             streamedText.clear();
             streamedThinking.clear();
-            return requestUsage(startedMessageId, true, message.path("usage"));
+            return requestUsage(startedMessageId, true, message.path("usage"), messageModel);
         }
         if ("message_delta".equals(type)) {
             // The request's final output count.
-            return requestUsage(messageId, true, event.path("usage"));
+            List<Event> usage = requestUsage(messageId, true, event.path("usage"), messageModel);
+            if (!"end_turn".equals(event.path("delta").path("stop_reason").asText(""))) return usage;
+            List<Event> ended = new ArrayList<>(usage);
+            ended.add(new ModelEndedTurn());
+            return ended;
         }
         if ("content_block_start".equals(type)) {
             int index = event.path("index").asInt(0);
@@ -593,7 +638,7 @@ final class ClaudeCliStreamParser {
         String aggregateMessageId = message.path("id").asText("");
         // A subagent's requests report their usage only through its aggregates.
         List<Event> events = new ArrayList<>(
-                requestUsage(aggregateMessageId, mainThread, message.path("usage")));
+                requestUsage(aggregateMessageId, mainThread, message.path("usage"), message.path("model").asText("")));
         if (!mainThread) return events;
         if (!aggregateMessageId.isBlank() && !aggregateMessageId.equals(messageId)) {
             // Older CLI versions may emit aggregate messages without stream events.
@@ -678,6 +723,9 @@ final class ClaudeCliStreamParser {
         long input = Math.max(0, usage.path("input_tokens").asLong(0));
         long cacheRead = usage.path("cache_read_input_tokens").asLong(0);
         long cacheCreation = usage.path("cache_creation_input_tokens").asLong(0);
+        JsonNode lifetimes = usage.path("cache_creation");
+        long cacheWrite5m = lifetimes.path("ephemeral_5m_input_tokens").asLong(0);
+        long cacheWrite1h = lifetimes.path("ephemeral_1h_input_tokens").asLong(0);
         String subtype = node.path("subtype").asText("");
         boolean error = node.path("is_error").asBoolean(false) || subtype.startsWith("error");
         String errorMessage = error
@@ -691,7 +739,7 @@ final class ClaudeCliStreamParser {
         int requests = turnRequests;
         turnRequests = 0;
         return List.of(new TurnComplete(result, error, errorMessage, started, input,
-                usage.path("output_tokens").asLong(0), cacheRead, cacheCreation,
+                usage.path("output_tokens").asLong(0), cacheRead, cacheCreation, cacheWrite5m, cacheWrite1h,
                 requestContextTokens, limits.path("contextWindow").asInt(0),
                 limits.path("maxOutputTokens").asInt(0), requests,
                 totals(modelUsage), sequences.incrementAndGet()));
@@ -711,10 +759,12 @@ final class ClaudeCliStreamParser {
     }
 
     /** A request's usage as an event; none without counts or a request id to tell repeats by. */
-    private List<Event> requestUsage(String requestId, boolean mainThread, JsonNode usage) {
+    private List<Event> requestUsage(String requestId, boolean mainThread, JsonNode usage, String model) {
         TokenCounts counts = TokenCounts.of(usage);
         if (requestId.isBlank() || counts.isZero()) return List.of();
-        return List.of(new RequestUsage(sequences.incrementAndGet(), requestId, mainThread, counts));
+        String served = model == null || "<synthetic>".equals(model) ? "" : model.strip();
+        if (served.isEmpty() && mainThread) served = mainModel;
+        return List.of(new RequestUsage(sequences.incrementAndGet(), requestId, mainThread, counts, served));
     }
 
     /**

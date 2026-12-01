@@ -381,6 +381,8 @@ public class EvalRunner {
                     agentRegistry, workDir, directClient, processManager);
             loop.configureConversationSession(sessionId);
             loop.setCoordinationManager(coordinationManager);
+            // Eval cases score the task, not a user conversation: no memory-call mandate.
+            loop.setMemoryMandateAllowed(false);
 
             // Execute with timeout
             ExecutorService executor = Executors.newSingleThreadExecutor();

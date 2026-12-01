@@ -2,6 +2,7 @@ package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.auth.CredentialStore;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
 import org.junit.jupiter.api.Test;
@@ -21,6 +22,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@TemporaryUserHome
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class JudgeDefaultsWizardTest {
     @TempDir Path project;
@@ -51,12 +53,14 @@ class JudgeDefaultsWizardTest {
             assertEquals(new JudgeDefaults.Selection("native-judge-model", "minimal", "openai-codex"),
                     JudgeDefaults.configured("openai-codex", project));
             assertEquals("quick", ChatProfiles.activeJudge(project, "openai-codex").name());
-            assertFalse(Files.exists(ChatProfiles.path(project.resolve("home"))));
+            assertTrue(Files.exists(ChatProfiles.path()));
+            assertFalse(Files.exists(ChatProfiles.legacyProjectPath(project)));
             assertFalse(Files.exists(JudgeDefaults.configPath(ChatConfig.Scope.GLOBAL, project)));
             assertEquals(1, Files.readAllLines(launches(project)).size(),
                     "reuse discovery metadata for thinking instead of fetching again");
             assertFalse(Files.readString(ChatProfiles.path(project)).contains("fixture-access-token"));
-            assertEquals("openai-codex", chat.getProvider());
+            assertEquals("openai", chat.getProvider());
+            assertTrue(chat.isOpenAiCodexFormat());
             assertEquals("main-model", chat.getModel());
             assertEquals("high", chat.getThinking());
             assertNull(chat.getBaseUrl());

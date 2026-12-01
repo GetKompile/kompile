@@ -112,7 +112,8 @@ class OAuthProviderFlowsTest {
                 json(200, """
                         {"token":"tid=x;proxy-ep=proxy.enterprise.example.test;exp=y",
                          "expires_at":%d}
-                        """.formatted(expiresAt)));
+                        """.formatted(expiresAt)),
+                githubUser());
         TestInteraction interaction = new TestInteraction(null);
         GitHubCopilotOAuthFlow flow = new GitHubCopilotOAuthFlow(transport, immediatePoller(), "test-client");
 
@@ -129,6 +130,12 @@ class OAuthProviderFlowsTest {
         assertTrue(transport.requests.get(1).body().contains("client_id=test-client"));
         assertEquals("https://api.github.example.test/copilot_internal/v2/token",
                 transport.requests.get(3).uri().toString());
+        // The sign-in records the GitHub account it belongs to: the numeric id stays the
+        // same across the half-hourly Copilot token re-issues; the login is for display.
+        assertEquals("https://api.github.example.test/user", transport.requests.get(4).uri().toString());
+        assertEquals("Bearer github-access", transport.requests.get(4).headers().get("Authorization"));
+        assertEquals("583231", credential.getMetadata("accountId"));
+        assertEquals("octocat", credential.getMetadata("login"));
     }
 
     @Test
@@ -167,8 +174,12 @@ class OAuthProviderFlowsTest {
                 Map.of("accountId", "old-account")));
         assertEquals("old-openai-refresh", openAiRefreshed.getRefresh());
 
+        // A credential stored before it named its account looks the account up once, on refresh.
         QueueTransport radiusTransport = new QueueTransport(json(200, """
                 {"access_token":"new-radius-access","expires_in":3600}
+                """), json(200, """
+                {"ok":true,"actor":{"principal_id":"prn_7","principal_kind":"user","features":[]},
+                 "organization":{"id":"org_42","name":"Acme","slug":null,"role":"owner"},"scopes":[]}
                 """));
         RadiusOAuthFlow radius = new RadiusOAuthFlow(radiusTransport, immediatePoller(), "test-client");
         ManagedCredential radiusRefreshed = radius.refresh(ManagedCredential.oauth(
@@ -178,6 +189,18 @@ class OAuthProviderFlowsTest {
                 Map.of("gateway", "https://radius.test")));
         assertEquals("old-radius-refresh", radiusRefreshed.getRefresh());
         assertEquals("https://radius.test", radiusRefreshed.getMetadata("gateway"));
+        assertEquals("https://radius.test/v1/context", radiusTransport.requests.get(1).uri().toString());
+        assertEquals("Bearer new-radius-access", radiusTransport.requests.get(1).headers().get("Authorization"));
+        assertEquals("org_42", radiusRefreshed.getMetadata("accountId"));
+        assertEquals("prn_7", radiusRefreshed.getMetadata("subject"));
+        // Once it names one, a refresh keeps it: one token request, no lookup.
+        QueueTransport second = new QueueTransport(json(200, """
+                {"access_token":"newer-radius-access","expires_in":3600}
+                """));
+        ManagedCredential again = new RadiusOAuthFlow(second, immediatePoller(), "test-client").refresh(radiusRefreshed);
+        assertEquals(1, second.requests.size());
+        assertEquals("org_42", again.getMetadata("accountId"));
+        assertEquals("prn_7", again.getMetadata("subject"));
     }
 
     @Test
@@ -206,6 +229,10 @@ class OAuthProviderFlowsTest {
                 json(200, """
                         {"access_token":"radius-access","refresh_token":"radius-refresh",
                          "expires_in":3600,"scope":"gateway offline_access"}
+                        """),
+                // The context lookup is best effort: a failure leaves the login unattributed, not failed.
+                json(403, """
+                        {"ok":false,"error":"forbidden"}
                         """));
         TestInteraction interaction = new TestInteraction("radius-code");
         RadiusOAuthFlow flow = new RadiusOAuthFlow(transport, immediatePoller(), "test-client");
@@ -216,6 +243,7 @@ class OAuthProviderFlowsTest {
                 interaction);
 
         assertEquals("https://radius.test", credential.getMetadata("gateway"));
+        assertNull(credential.getMetadata("accountId"));
         assertTrue(interaction.authorizationUri.toString().startsWith(
                 "https://login.radius.test/authorize"));
         assertEquals("https://radius.test", flow.toRequestAuth(credential).baseUrl());
@@ -345,6 +373,10 @@ class OAuthProviderFlowsTest {
                 json(200, """
                         {"access_token":"radius-access","refresh_token":"radius-refresh",
                          "expires_in":3600}
+                        """),
+                json(200, """
+                        {"ok":true,"actor":{"principal_id":"prn_svc","principal_kind":"service_account","features":[]},
+                         "organization":{"id":"org_9","name":"Ops","slug":"ops","role":"member"},"scopes":[]}
                         """));
         TestInteraction interaction = new TestInteraction(null);
         RadiusOAuthFlow flow = new RadiusOAuthFlow(transport, immediatePoller(), "test-client");
@@ -356,7 +388,9 @@ class OAuthProviderFlowsTest {
 
         assertEquals("radius-access", credential.getAccess());
         assertEquals("RADIUS-CODE", interaction.deviceUserCode);
-        assertEquals(3, transport.requests.size());
+        assertEquals(4, transport.requests.size());
+        assertEquals("org_9", credential.getMetadata("accountId"));
+        assertEquals("prn_svc", credential.getMetadata("subject"));
     }
 
     @Test
@@ -506,7 +540,7 @@ class OAuthProviderFlowsTest {
                     json(200, deviceJson("PROBE")),
                     json(200, deviceJson("COPILOT-CODE")),
                     json(200, "{\"access_token\":\"gh-token\",\"refresh_token\":\"gh-refresh\"}"),
-                    json(200, copilotExchange()));
+                    json(200, copilotExchange()), githubUser());
             GitHubCopilotOAuthFlow flow = new GitHubCopilotOAuthFlow(transport, immediatePoller(), null);
 
             flow.login(new OAuthProviderFlow.LoginOptions("device", false, null, null),
@@ -528,7 +562,7 @@ class OAuthProviderFlowsTest {
                     json(200, deviceJson("PROBE-2")),
                     json(200, deviceJson("COPILOT-2")),
                     json(200, "{\"access_token\":\"gh-token2\"}"),
-                    json(200, copilotExchange()));
+                    json(200, copilotExchange()), githubUser());
             GitHubCopilotOAuthFlow secondFlow = new GitHubCopilotOAuthFlow(second, immediatePoller(), null);
             secondFlow.login(new OAuthProviderFlow.LoginOptions("device", false, null, null),
                     new TestInteraction(null));
@@ -553,7 +587,7 @@ class OAuthProviderFlowsTest {
                     json(200, deviceJson("PROBE-TYPED")),    // prompted id validated
                     json(200, deviceJson("COPILOT-CODE")),   // pairing
                     json(200, "{\"access_token\":\"gh-token\"}"),
-                    json(200, copilotExchange()));
+                    json(200, copilotExchange()), githubUser());
             GitHubCopilotOAuthFlow flow = new GitHubCopilotOAuthFlow(transport, immediatePoller(), null);
 
             flow.login(new OAuthProviderFlow.LoginOptions("device", false, null, null),
@@ -606,7 +640,7 @@ class OAuthProviderFlowsTest {
                     json(200, deviceJson("PROBE")),
                     json(200, deviceJson("COPILOT-CODE")),
                     json(200, "{\"access_token\":\"gh-token\"}"),
-                    json(200, copilotExchange()));
+                    json(200, copilotExchange()), githubUser());
             GitHubCopilotOAuthFlow flow = new GitHubCopilotOAuthFlow(transport, immediatePoller(), null);
 
             flow.login(new OAuthProviderFlow.LoginOptions("device", false, null, null),
@@ -635,7 +669,7 @@ class OAuthProviderFlowsTest {
                     json(200, deviceJson("PROBE-FRESH")),
                     json(200, deviceJson("COPILOT-CODE")),
                     json(200, "{\"access_token\":\"gh-token\"}"),
-                    json(200, copilotExchange()));
+                    json(200, copilotExchange()), githubUser());
             GitHubCopilotOAuthFlow flow = new GitHubCopilotOAuthFlow(transport, immediatePoller(), null);
 
             flow.login(new OAuthProviderFlow.LoginOptions("device", false, null, null),
@@ -664,7 +698,7 @@ class OAuthProviderFlowsTest {
                     json(200, deviceJson("PROBE-FALLBACK")), // documented default still valid
                     json(200, deviceJson("COPILOT-CODE")),
                     json(200, "{\"access_token\":\"gh-token\"}"),
-                    json(200, copilotExchange()));
+                    json(200, copilotExchange()), githubUser());
             GitHubCopilotOAuthFlow flow = new GitHubCopilotOAuthFlow(transport, immediatePoller(), null);
 
             flow.login(new OAuthProviderFlow.LoginOptions("device", false, null, null),
@@ -781,6 +815,11 @@ class OAuthProviderFlowsTest {
         return "{\"token\":\"copilot-session\",\"expires_at\":9999999999,\"tracking_id\":\"track\"}";
     }
 
+    /** GitHub's {@code GET /user} for the signed-in account. */
+    private static OAuthSupport.Response githubUser() {
+        return json(200, "{\"id\":583231,\"login\":\"octocat\",\"type\":\"User\"}");
+    }
+
     @Test
     void legacyCodexAccessTokenRejectedWhenExpiredWithActionableMessage() throws Exception {
         long expired = System.currentTimeMillis() / 1000L - 3600L;
@@ -790,7 +829,7 @@ class OAuthProviderFlowsTest {
                 () -> OpenAiCodexOAuthFlow.toRequestAuthFromAccessToken(token));
 
         assertTrue(error.getMessage().contains("expired"));
-        assertTrue(error.getMessage().contains("kompile auth login openai-codex"));
+        assertTrue(error.getMessage().contains("kompile auth login openai --oauth"));
         // Shape detection is unchanged: the credential picker keeps labeling legacy tokens.
         assertTrue(OpenAiCodexOAuthFlow.isLegacyAccessToken(token));
     }

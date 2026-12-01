@@ -696,14 +696,7 @@ public class ChatHistory {
             Path indexFile = KompileHome.homeDirectory().toPath()
                     .resolve("conversations").resolve("index.properties");
             if (Files.exists(indexFile)) {
-                java.util.Properties props = new java.util.Properties();
-                try (Reader r = new FileReader(indexFile.toFile(), StandardCharsets.UTF_8)) {
-                    props.load(r);
-                }
-                props.setProperty(sessionId + ".agent", agentName);
-                try (Writer w = new FileWriter(indexFile.toFile(), StandardCharsets.UTF_8)) {
-                    props.store(w, "Kompile chat conversation index");
-                }
+                updateIndexPropertiesLocked(indexFile, props -> props.setProperty(sessionId + ".agent", agentName));
             }
         } catch (IOException e) {
             // Best effort — a failed agent annotation must never break the resume.
@@ -713,20 +706,45 @@ public class ChatHistory {
     private void updateIndex(String sessionId, String serverUrl, String agentName) {
         try {
             Path indexFile = conversationsDir.resolve("index.properties");
+            updateIndexPropertiesLocked(indexFile, props -> {
+                props.setProperty(sessionId + ".created", TIMESTAMP_FMT.format(Instant.now()));
+                props.setProperty(sessionId + ".server", serverUrl != null ? serverUrl : "local");
+                props.setProperty(sessionId + ".agent", agentName != null ? agentName : "unknown");
+            });
+        } catch (IOException e) {
+            // Best effort
+        }
+    }
+
+    private static void updateIndexPropertiesLocked(Path indexFile,
+                                                    java.util.function.Consumer<Properties> mutator) throws IOException {
+        Path parent = indexFile.getParent();
+        if (parent != null) Files.createDirectories(parent);
+        Path lockFile = indexFile.resolveSibling(".index.properties.lock");
+        try (java.nio.channels.FileChannel lockChannel = java.nio.channels.FileChannel.open(
+                lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             java.nio.channels.FileLock ignored = lockChannel.lock()) {
             Properties props = new Properties();
-            if (Files.exists(indexFile)) {
-                try (Reader r = new FileReader(indexFile.toFile(), StandardCharsets.UTF_8)) {
+            if (Files.isRegularFile(indexFile)) {
+                try (Reader r = Files.newBufferedReader(indexFile, StandardCharsets.UTF_8)) {
                     props.load(r);
                 }
             }
-            props.setProperty(sessionId + ".created", TIMESTAMP_FMT.format(Instant.now()));
-            props.setProperty(sessionId + ".server", serverUrl != null ? serverUrl : "local");
-            props.setProperty(sessionId + ".agent", agentName != null ? agentName : "unknown");
-            try (Writer w = new FileWriter(indexFile.toFile(), StandardCharsets.UTF_8)) {
-                props.store(w, "Kompile chat conversation index");
+            mutator.accept(props);
+            Path temp = Files.createTempFile(parent, ".index-", ".tmp");
+            try {
+                try (Writer w = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                    props.store(w, "Kompile chat conversation index");
+                }
+                try {
+                    Files.move(temp, indexFile, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temp, indexFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
             }
-        } catch (IOException e) {
-            // Best effort
         }
     }
 

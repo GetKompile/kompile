@@ -601,6 +601,49 @@ public class TodoWriteTool implements CliTool {
         return loadTodos(sessionKey(workingDirectory, normalizeSessionId(sessionId)));
     }
 
+    /** Outcome of {@link #userEdit}: {@code applied=false} carries the usage line or the refusal. */
+    public record UserEdit(boolean applied, String text) { }
+
+    private static final Map<String, String> USER_EDITS = Map.of("done", "completed", "complete", "completed",
+            "cancel", "cancelled", "reopen", "pending", "start", "in_progress");
+
+    /**
+     * {@code /todos done|cancel|reopen|start <task-id>}, shared by the terminal and the web chat: a
+     * user's status change made through this tool's normal update path, so the todowrite permission,
+     * validation and change history apply exactly as they do to a model's edit.
+     */
+    public static UserEdit userEdit(String arguments, ToolContext context) {
+        String[] parts = (arguments == null ? "" : arguments.strip()).split("\\s+");
+        String verb = parts[0].toLowerCase(java.util.Locale.ROOT);
+        if (parts.length != 2 || !USER_EDITS.containsKey(verb)) {
+            return new UserEdit(false, "Usage: /todos [done|cancel|reopen|start <task-id>]");
+        }
+        ObjectNode params = OM.createObjectNode().put("action", "update").put("task_id", parts[1])
+                .put("status", USER_EDITS.get(verb));
+        try {
+            ToolResult result = new TodoWriteTool().execute(params, context);
+            return new UserEdit(!result.isError(), result.getOutput());
+        } catch (ToolExecutionException failure) {
+            return new UserEdit(false, (failure.isPermissionDenied() ? "Permission denied: " : "Task not changed: ")
+                    + failure.getMessage());
+        }
+    }
+
+    /**
+     * The {@code /todos} views shared by the terminal and the web chat: "ongoing" is open work
+     * (pending + in_progress), "completed" and "canceled" map to those statuses, anything else
+     * is the whole list.
+     */
+    public static List<TodoItem> view(List<TodoItem> todos, String filter) {
+        return switch (filter == null ? "" : filter) {
+            case "ongoing" -> todos.stream()
+                    .filter(t -> "pending".equals(t.status) || "in_progress".equals(t.status)).toList();
+            case "completed" -> todos.stream().filter(t -> "completed".equals(t.status)).toList();
+            case "canceled" -> todos.stream().filter(t -> "cancelled".equals(t.status)).toList();
+            default -> todos;
+        };
+    }
+
     /**
      * Harness-originated task change, applied with the same locking and validation as a model
      * write but without a permission prompt. The current turn cannot be auto-started while

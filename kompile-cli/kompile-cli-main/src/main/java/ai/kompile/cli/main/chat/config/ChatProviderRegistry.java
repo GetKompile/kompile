@@ -20,6 +20,7 @@ import java.util.ServiceLoader;
 public final class ChatProviderRegistry {
     private static final ChatProvider OPENAI_CODEX_ALIAS = new OpenAiCodexChatProvider();
     private static final ChatProvider KOMPILE_LOCAL_ALIAS = new KompileLocalChatProvider();
+    private static final ChatProvider KOMPILE_PEER_ALIAS = new KompilePeerChatProvider();
 
     private ChatProviderRegistry() {
     }
@@ -54,7 +55,9 @@ public final class ChatProviderRegistry {
     }
 
     public static List<ChatProvider> directProviders() {
-        return all().stream().filter(provider -> !provider.localOnly()).toList();
+        // A vendor's extra routes are chosen under that vendor, not listed beside it.
+        return all().stream().filter(provider -> !provider.localOnly())
+                .filter(provider -> provider.id().equalsIgnoreCase(provider.vendorId())).toList();
     }
 
     public static List<ChatProvider> localProviders() {
@@ -71,6 +74,9 @@ public final class ChatProviderRegistry {
         }
         if ("kompile-local".equals(normalized)) {
             return KOMPILE_LOCAL_ALIAS;
+        }
+        if ("kompile-peer".equals(normalized)) {
+            return KOMPILE_PEER_ALIAS;
         }
         return all().stream()
                 .filter(provider -> normalized.equals(normalize(provider.id())))

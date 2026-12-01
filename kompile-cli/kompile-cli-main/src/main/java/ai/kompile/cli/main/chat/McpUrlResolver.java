@@ -43,10 +43,9 @@ import java.time.Duration;
  */
 public class McpUrlResolver {
 
-    /** Shared HttpClient for probing (not closed individually, reused across probes). */
-    private static final HttpClient PROBE_HTTP_CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofMillis(500))
-            .build();
+    /** Shared HttpClient for probing (reused across probes). */
+    private static final HttpClient PROBE_HTTP_CLIENT =
+            ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(Duration.ofMillis(500));
 
     /** ANSI reset code for terminal output. */
     private static final String RESET = "\033[0m";

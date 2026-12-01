@@ -64,10 +64,14 @@ class LogArchiverTest {
 
         assertFalse(logFile.exists(), "original log moved out of the hot tree");
         assertFalse(metaFile.exists(), "sidecar moved with the log");
-        File archivedLog = new File(archiver.destinationRoot("agents"), "2020-03/proc-1.log");
+        File archivedLog = new File(archiver.destinationRoot("agents"), "2020-03/proc-1.log.gz");
         File archivedMeta = new File(archiver.destinationRoot("agents"), "2020-03/proc-1.meta.json");
-        assertTrue(archivedLog.isFile(), "log present under archive/agents/2020-03");
+        assertTrue(archivedLog.isFile(), "gzipped log present under archive/agents/2020-03");
         assertTrue(archivedMeta.isFile(), "sidecar present under archive/agents/2020-03");
+        try (var gz = new java.util.zip.GZIPInputStream(Files.newInputStream(archivedLog.toPath()))) {
+            String content = new String(gz.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(content.equals("{\"line\":\"hello\"}\n"), "decompressed content matches");
+        }
     }
 
     @Test

@@ -20,11 +20,13 @@ import ai.kompile.cli.main.chat.config.ReplayedToolCallInput;
 import ai.kompile.cli.main.chat.config.TokenCountResult;
 import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -51,6 +53,18 @@ import static org.mockito.Mockito.*;
 class HeadlessAgentRunnerFailoverTest {
     private static final ObjectMapper JSON = JsonUtils.standardMapper();
     @TempDir Path project;
+
+    /**
+     * These tests pin exact provider request sequences for failover; the scripted models never
+     * call memory, so the (default-on) memory mandate's corrections would add requests. The
+     * mandate itself is covered by AgenticChatLoopMemoryMandateTest.
+     */
+    @BeforeEach
+    void optOutOfMemoryMandate() throws Exception {
+        EnforcerConfig config = new EnforcerConfig();
+        config.setMemoryBeforeResponse(false);
+        config.save(project);
+    }
 
     @Test
     void rejectedRequestRetainsCompletedToolsAndChosenRouteOnNextWebTurn() throws Exception {
@@ -91,8 +105,8 @@ class HeadlessAgentRunnerFailoverTest {
         try {
             String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
             ChatConfig primary = config(endpoint);
-            primary.saveProject(project);
-            String chosenPrimary = Files.readString(ChatConfig.projectConfigPath(project));
+            primary.saveGlobal();
+            String chosenPrimary = Files.readString(ChatConfig.globalConfigPath());
             HeadlessAgentRunner.Options first = options(session, primary, events);
             HeadlessAgentRunner.Result result = new HeadlessAgentRunner().run(first);
             assertEquals(0, result.exitCode(), events.toString());
@@ -103,7 +117,7 @@ class HeadlessAgentRunnerFailoverTest {
             JsonNode retry = requests.get(2);
             assertEquals(1, countMessage(retry, "tool", "READ_COMPLETED_ONCE"), retry.toString());
             assertEquals(1, countMessage(retry, "user", "read the fixture"), retry.toString());
-            assertEquals(chosenPrimary, Files.readString(ChatConfig.projectConfigPath(project)));
+            assertEquals(chosenPrimary, Files.readString(ChatConfig.globalConfigPath()));
 
             List<HeadlessRunEvent> nextEvents = new CopyOnWriteArrayList<>();
             HeadlessAgentRunner.Result next = new HeadlessAgentRunner().run(options(session, config(endpoint), nextEvents));
@@ -111,7 +125,7 @@ class HeadlessAgentRunnerFailoverTest {
             assertEquals(List.of("primary", "primary", "backup", "backup"), models(requests));
             assertEquals("backup", nextEvents.get(0).toolName());
             assertEquals("high", nextEvents.get(0).metadata().get("thinking"));
-            assertEquals(chosenPrimary, Files.readString(ChatConfig.projectConfigPath(project)));
+            assertEquals(chosenPrimary, Files.readString(ChatConfig.globalConfigPath()));
         } finally { server.stop(0); }
     }
 

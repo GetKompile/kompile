@@ -57,21 +57,68 @@ class TopBarTest {
     }
 
     @Test
+    void buildLaneIndicatorRendersRightAlignedOnTheRowBelowSessionTokens() {
+        var bar = new TopBar(new Object());
+        bar.setTokenSummary("↑10 ↓5 Σ15");
+        bar.setBuildActivitySummary("build qwen-coder(mvn -pl :cli) · +2 queued");
+        String row2 = tokenRow(bar, 80);
+        assertTrue(row2.contains("session tokens: ↑10 ↓5 Σ15"), row2);
+        String row3 = rowByNumber(bar, 80, 3);
+        assertTrue(row3.contains("⚒"), row3);
+        assertTrue(row3.contains("build qwen-coder(mvn -pl :cli) · +2 queued"), row3);
+        assertTrue(row3.startsWith(" "), row3);
+        assertEquals(79, row3.length(), row3);
+        // Idle: the row reserves its space but shows nothing.
+        bar.setBuildActivitySummary("");
+        assertEquals(79, rowByNumber(bar, 80, 3).length());
+        assertTrue(rowByNumber(bar, 80, 3).isBlank());
+    }
+
+    @Test
+    void longBuildActivitySummaryIsClippedWithinOneRow() {
+        var bar = new TopBar(new Object());
+        bar.setBuildActivitySummary(("agent-" + "x".repeat(60) + "(mvn package) · ").repeat(4));
+        for (int width : new int[] {1, 20, 60, 80}) {
+            String row = rowByNumber(bar, width, 3);
+            assertTrue(new org.jline.utils.AttributedString(row).columnLength() <= Math.max(1, width - 1), row);
+            assertTrue(row.chars().noneMatch(Character::isISOControl), row);
+            if (width > 4) assertTrue(row.contains("⚒"), row);
+        }
+    }
+
+    @Test
     void wrapsFullTitleAndAllowsScrollingWithoutTakingOverTheChat() {
         var title = new java.util.concurrent.atomic.AtomicReference<>("x".repeat(240) + " THE END");
         var bar = new TopBar(new Object());
         bar.setChatTitleSupplier(title::get);
         String full = AnsiConstants.stripAnsi(bar.render(40));
         assertTrue(full.contains("THE END"), full);
-        assertTrue(bar.getHeight(40) > TopBar.TOP_HEIGHT + 1);
+        int chrome = TopBar.BASE_ROWS + 1; // base rows plus the lane row a standalone bar draws
+        assertTrue(bar.getHeight(40) > chrome + 1);
         bar.setMaxTitleRows(2);
-        assertEquals(TopBar.TOP_HEIGHT + 2, bar.getHeight(40));
+        assertEquals(chrome + 2, bar.getHeight(40));
         assertTrue(bar.scrollTitle(1000, 40));
         assertTrue(AnsiConstants.stripAnsi(bar.render(40)).contains("THE END"));
         title.set("Renamed chat");
-        assertEquals(TopBar.TOP_HEIGHT + 1, bar.getHeight(40));
+        assertEquals(chrome + 1, bar.getHeight(40));
         assertTrue(AnsiConstants.stripAnsi(bar.render(40)).contains("Chat: Renamed chat"));
         assertFalse(bar.scrollTitle(1, 40));
+    }
+
+    @Test
+    void aDroppedLaneRowGivesItsRowBackAndTheTitleMovesUpIntoIt() {
+        var bar = new TopBar(new Object());
+        bar.setChatTitleSupplier(() -> "Short chat");
+        bar.setBuildActivitySummary("build coder(mvn package)");
+        assertEquals(TopBar.BASE_ROWS + 2, bar.getHeight(80));
+        assertTrue(rowByNumber(bar, 80, 3).contains("⚒"));
+
+        bar.setActivityRowShown(false);
+        assertEquals(TopBar.BASE_ROWS + 1, bar.getHeight(80));
+        assertEquals(bar.getHeight(80), bar.heightWithoutActivityRow(80));
+        assertEquals(TopBar.BASE_ROWS, bar.firstTitleRow());
+        assertTrue(rowByNumber(bar, 80, 3).contains("Chat: Short chat"), rowByNumber(bar, 80, 3));
+        assertFalse(AnsiConstants.stripAnsi(bar.render(80)).contains("⚒"), "a dropped lane row draws nothing");
     }
 
     @Test
@@ -86,9 +133,18 @@ class TopBarTest {
     }
 
     private static String tokenRow(TopBar bar, int width) {
+        return rowByNumber(bar, width, 2);
+    }
+
+    private static String rowByNumber(TopBar bar, int width, int row) {
         String frame = bar.render(width);
-        int start = frame.indexOf("\u001b[2;1H") + "\u001b[2;1H".length();
-        int end = frame.indexOf("\u001b[3;1H", start);
-        return AnsiConstants.stripAnsi(frame.substring(start, end));
+        java.util.regex.Matcher start = java.util.regex.Pattern
+                .compile("\\x1b\\[" + row + ";1H").matcher(frame);
+        if (!start.find()) return "";
+        String rest = frame.substring(start.end());
+        java.util.regex.Matcher next = java.util.regex.Pattern
+                .compile("\\x1b\\[[0-9]+;1H").matcher(rest);
+        String slice = next.find() ? rest.substring(0, next.start()) : rest;
+        return AnsiConstants.stripAnsi(slice);
     }
 }

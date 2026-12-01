@@ -43,7 +43,7 @@ public class KnowledgeSearchCliTool implements CliTool {
 
     public KnowledgeSearchCliTool(String baseUrl, ObjectMapper objectMapper) {
         this(baseUrl, objectMapper, new LocalProjectCrawlBackend(objectMapper),
-                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build());
+                KompileBackendClient.sharedHttpClient());
     }
 
     KnowledgeSearchCliTool(String baseUrl, ObjectMapper objectMapper,

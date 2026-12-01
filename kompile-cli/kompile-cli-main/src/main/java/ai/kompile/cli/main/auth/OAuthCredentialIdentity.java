@@ -104,7 +104,7 @@ public final class OAuthCredentialIdentity {
     }
 
     public static String label(ManagedCredential credential) {
-        for (String key : List.of("email", "subject", "accountId")) {
+        for (String key : List.of("email", "login", "subject", "accountId")) {
             String value = credential.getMetadata(key);
             if (nonBlank(value)) {
                 // Provider-controlled display data must not inject terminal controls.

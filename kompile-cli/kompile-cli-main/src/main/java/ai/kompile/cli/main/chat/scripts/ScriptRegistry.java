@@ -140,7 +140,8 @@ public final class ScriptRegistry {
                 existing.config().name(),
                 newConfig != null && newConfig.description() != null ? newConfig.description() : existing.config().description(),
                 newConfig != null && newConfig.interpreter() != null ? newConfig.interpreter() : existing.config().interpreter(),
-                newConfig != null ? newConfig.timeoutSeconds() : existing.config().timeoutSeconds());
+                newConfig != null ? newConfig.timeoutSeconds() : existing.config().timeoutSeconds(),
+                newConfig != null && newConfig.cacheResults() != null ? newConfig.cacheResults() : existing.config().cacheResults());
         validate(config);
         if (content == null) {
             content = Files.readString(existing.scriptFile());

@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -72,6 +73,23 @@ final class ProviderThinkingConfig {
 
     static void clearCacheForTests() {
         CACHE.clear();
+    }
+
+    /**
+     * Documented input modalities for a model from the provider's fallback
+     * resource: {@code "text"} and, for vision-capable lines, {@code "image"}.
+     * Empty is UNKNOWN, never a negative — a provider with no resource, a model
+     * matching no profile, or a profile that declares no modalities keeps the
+     * current send-and-see behavior instead of inventing a restriction.
+     */
+    static Set<String> modalities(String providerId, String modelId) {
+        String normalized = normalizeProvider(providerId);
+        if (normalized.isBlank() || modelId == null || modelId.isBlank()) {
+            return Set.of();
+        }
+        return load(normalized)
+                .map(config -> config.modalities(modelId))
+                .orElseGet(Set::of);
     }
 
     private static Optional<Config> read(String providerId) {
@@ -190,6 +208,21 @@ final class ProviderThinkingConfig {
         if (!defaultValue.isBlank() && !values.contains(defaultValue)) {
             throw new IllegalArgumentException("defaultValue must name a configured option");
         }
+        List<String> modalities = new ArrayList<>();
+        JsonNode modalitiesNode = node.path("modalities");
+        if (!modalitiesNode.isMissingNode() && !modalitiesNode.isNull()) {
+            if (!modalitiesNode.isArray() || modalitiesNode.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "modalities must be a non-empty array when present");
+            }
+            for (JsonNode modalityNode : modalitiesNode) {
+                String modality = modalityNode.asText("").trim();
+                if (modality.isBlank() || !modalities.add(modality)) {
+                    throw new IllegalArgumentException(
+                            "Modalities must be non-blank and unique");
+                }
+            }
+        }
         Source source = node.has("source")
                 ? parseSource(node.path("source"), inheritedSource)
                 : inheritedSource;
@@ -198,7 +231,8 @@ final class ProviderThinkingConfig {
                 List.copyOf(options),
                 defaultValue,
                 node.path("mandatory").asBoolean(false),
-                source);
+                source,
+                List.copyOf(modalities));
     }
 
     private static Source parseSource(JsonNode node, Source inherited) {
@@ -274,6 +308,15 @@ final class ProviderThinkingConfig {
                             profile.mandatory()))
                     .orElseGet(ThinkingCapabilityProvider.ThinkingCapabilities::none);
         }
+
+        /** First matching profile's modalities; no match is an empty UNKNOWN. */
+        Set<String> modalities(String modelId) {
+            return profiles.stream()
+                    .filter(profile -> profile.matches(modelId))
+                    .findFirst()
+                    .map(profile -> Set.copyOf(profile.modalities()))
+                    .orElseGet(Set::of);
+        }
     }
 
     record Source(String label, String url, String verifiedAt, String notice) {
@@ -284,11 +327,13 @@ final class ProviderThinkingConfig {
             List<ThinkingCapabilityProvider.Option> options,
             String defaultValue,
             boolean mandatory,
-            Source source) {
+            Source source,
+            List<String> modalities) {
         Profile {
             modelPatterns = modelPatterns == null ? List.of() : List.copyOf(modelPatterns);
             options = options == null ? List.of() : List.copyOf(options);
             defaultValue = defaultValue == null ? "" : defaultValue;
+            modalities = modalities == null ? List.of() : List.copyOf(modalities);
         }
 
         boolean matches(String modelId) {

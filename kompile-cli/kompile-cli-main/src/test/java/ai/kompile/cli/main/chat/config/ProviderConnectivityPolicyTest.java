@@ -2,9 +2,16 @@ package ai.kompile.cli.main.chat.config;
 
 import org.junit.jupiter.api.Test;
 
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLHandshakeException;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.http.HttpHeaders;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.UnresolvedAddressException;
+import java.security.cert.CertificateException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -171,5 +178,74 @@ class ProviderConnectivityPolicyTest {
                 Map.of("Retry-After", List.of("5")), (name, value) -> true);
         assertEquals(Duration.ofSeconds(2), policy.retryDelay(1, longDelay),
                 "provider Retry-After must remain bounded by the CLI retry budget");
+    }
+
+    @Test
+    void zaiGetsDedicatedRetryBudgetAndExponentialBackoffWindow() {
+        ProviderConnectivityPolicy zai = ProviderConnectivityPolicy.forProvider("zai");
+
+        assertEquals(6, zai.maxAttempts());
+        assertEquals(Duration.ofSeconds(20), zai.connectTimeout());
+        assertEquals(Duration.ofSeconds(180), zai.streamIdleTimeout());
+        assertEquals(Duration.ofSeconds(1), zai.retryDelay(1, null));
+        assertEquals(Duration.ofSeconds(2), zai.retryDelay(2, null));
+        assertEquals(Duration.ofSeconds(4), zai.retryDelay(3, null));
+        assertEquals(Duration.ofSeconds(8), zai.retryDelay(4, null));
+        assertEquals(Duration.ofSeconds(16), zai.retryDelay(5, null));
+        assertEquals(Duration.ofSeconds(16), zai.retryDelay(6, null));
+    }
+
+    @Test
+    void retriesTransportDropsEdgeStatusesAndZaiTransientCodesWithoutRetryingPermanentErrors() {
+        ProviderConnectivityPolicy zai = ProviderConnectivityPolicy.forProvider("zai");
+
+        for (int status : new int[]{520, 521, 522, 523, 524, 525, 526, 530}) {
+            assertTrue(zai.isRetryableStatus(status), "edge status " + status + " must retry");
+        }
+        assertTrue(zai.isRetryableFailure(new SocketTimeoutException("Read timed out")));
+        assertTrue(zai.isRetryableFailure(new ClosedChannelException()));
+        assertTrue(zai.isRetryableFailure(new UnresolvedAddressException()));
+        assertTrue(zai.isRetryableFailure(new SSLException("Read timed out")));
+        assertTrue(zai.isRetryableFailure(new SSLHandshakeException("Remote host terminated the handshake")));
+        SSLHandshakeException eofHandshake = new SSLHandshakeException("handshake aborted");
+        eofHandshake.initCause(new EOFException("peer reset"));
+        assertTrue(zai.isRetryableFailure(eofHandshake));
+
+        assertFalse(zai.isRetryableFailure(new SSLHandshakeException("PKIX path building failed")));
+        SSLHandshakeException certHandshake = new SSLHandshakeException("bad cert");
+        certHandshake.initCause(new CertificateException("untrusted"));
+        assertFalse(zai.isRetryableFailure(certHandshake));
+        assertFalse(zai.isRetryableFailure(new InterruptedException("cancelled")));
+
+        for (String ioMsg : List.of(
+                "EOF reached while reading",
+                "early EOF",
+                "RST_STREAM received",
+                "REFUSED_STREAM",
+                "too many concurrent streams",
+                "Broken pipe",
+                "Network is unreachable",
+                "Socket closed",
+                "Read timed out")) {
+            assertTrue(zai.isRetryableFailure(new IOException(ioMsg)), ioMsg);
+        }
+
+        for (String zaiEnvelope : List.of(
+                "{\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}",
+                "{\"error\":{\"code\":\"1303\",\"message\":\"High concurrency usage\"}}",
+                "{\"error\":{\"code\":\"1305\",\"message\":\"Service busy\"}}",
+                "{\"error\":{\"code\":\"1234\",\"message\":\"Network error, please try again later\"}}",
+                "{\"error\":{\"code\":\"1200\",\"message\":\"API Call Error\"}}",
+                "{\"error\":{\"code\":\"1230\",\"message\":\"API call process error\"}}",
+                "{\"type\":\"network_error\",\"message\":\"Provider stream terminated with network_error\"}")) {
+            assertTrue(zai.isRetryableFailure(new IOException(zaiEnvelope)), zaiEnvelope);
+        }
+
+        assertFalse(zai.isRetryableFailure(new IOException(
+                "{\"error\":{\"code\":\"1210\",\"message\":\"Invalid API parameter, please check the documentation.\"}}")));
+        assertFalse(zai.isRetryableFailure(new IOException(
+                "{\"error\":{\"code\":\"1113\",\"message\":\"Insufficient balance or no resource package.\"}}")));
+        assertFalse(zai.isRetryableFailure(new IOException(
+                "{\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour.\"}}")));
     }
 }

@@ -1,9 +1,12 @@
 package ai.kompile.cli.main.extensions;
 
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.install.ArtifactSourceCatalog;
 import ai.kompile.cli.plugin.api.CliExtension;
 import ai.kompile.cli.plugin.api.CliExtensionCatalog;
 import ai.kompile.cli.main.extensions.process.ProcessCliExtension;
 import ai.kompile.cli.main.extensions.process.ProcessExtensionManifest;
+import ai.kompile.cli.main.extensions.process.ProcessExtensionSourceResolver;
 import ai.kompile.cli.main.extensions.process.ProcessExtensionStore;
 import ai.kompile.cli.plugin.api.CliExtensionDescriptor;
 import ai.kompile.cli.plugin.api.CliToolDescriptor;
@@ -89,44 +92,74 @@ public final class ExtensionCommand implements Callable<Integer> {
     }
 
     @CommandLine.Command(name = "install", mixinStandardHelpOptions = true,
-            description = "Trust and install a local process-extension directory. No code runs during installation.")
+            description = "Trust and install a process-extension directory, .zip archive, https:// URL, or packaged extension from --from-source. No code runs during installation.")
     static final class Install implements Callable<Integer> {
         @CommandLine.ParentCommand private ExtensionCommand parent;
-        @CommandLine.Parameters(index = "0", paramLabel = "DIRECTORY") private Path source;
+        @CommandLine.Parameters(index = "0", arity = "0..1", paramLabel = "SOURCE",
+                description = "Local directory, .zip archive, https:// / file:// URL, or artifact id/name when --from-source is set.")
+        private String source;
+        @CommandLine.Option(names = "--from-source", paramLabel = "NAME",
+                description = "Configured Kompile source name (blob-store/S3, github-releases, or local-dir) to download & verify the extension from.")
+        private String fromSource;
         @CommandLine.Option(names = "--replace", description = "Select a new immutable version of an already installed id.")
         private boolean replace;
+        @CommandLine.Option(names = "--sha256", paramLabel = "HEX",
+                description = "Expected SHA-256 hex digest when installing from a .zip file or URL.")
+        private String sha256;
 
         @Override public Integer call() throws Exception {
-            Path manifestPath = source.toAbsolutePath().normalize().resolve("extension.json");
-            if (!Files.isRegularFile(manifestPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                    || Files.size(manifestPath) > 1_048_576) {
-                throw new IllegalArgumentException("A regular extension.json of at most 1 MiB is required");
+            if (fromSource != null && !fromSource.isBlank()) {
+                ObjectNode res = ArtifactSourceCatalog.installFromSource(
+                        KompileHome.homeDirectory().toPath(),
+                        KompileHome.installDirectory().toPath(),
+                        fromSource.trim(),
+                        source,
+                        ArtifactSourceCatalog.KIND_EXTENSION,
+                        null,
+                        replace,
+                        false);
+                parent.spec.commandLine().getOut().println(res.path("message").asText(
+                        "Installed trusted process extension from source " + fromSource.trim() + "; available in new sessions."));
+                return 0;
             }
-            ProcessExtensionManifest manifest;
-            try (var input = Files.newInputStream(manifestPath)) {
-                manifest = ProcessExtensionManifest.parse(new ObjectMapper().readTree(input));
+            if (source == null || source.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Provide a local directory, .zip archive, https:// URL, or --from-source <source-name> [extension-id].");
             }
-            ProcessExtensionStore store = parent.storeSupplier.get();
-            List<CliExtension> compiled = CliExtensionDiscovery.providers();
-            List<CliExtension> selected = new ArrayList<>(compiled);
-            for (var installed : store.installed()) {
-                if (!installed.manifest().id().equals(manifest.id())) selected.add(new ProcessCliExtension(installed));
+            try (ProcessExtensionSourceResolver.ResolvedPackage resolved =
+                         ProcessExtensionSourceResolver.resolve(source, sha256)) {
+                Path packageDir = resolved.directory();
+                Path manifestPath = packageDir.toAbsolutePath().normalize().resolve("extension.json");
+                if (!Files.isRegularFile(manifestPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        || Files.size(manifestPath) > 1_048_576) {
+                    throw new IllegalArgumentException("A regular extension.json of at most 1 MiB is required");
+                }
+                ProcessExtensionManifest manifest;
+                try (var input = Files.newInputStream(manifestPath)) {
+                    manifest = ProcessExtensionManifest.parse(new ObjectMapper().readTree(input));
+                }
+                ProcessExtensionStore store = parent.storeSupplier.get();
+                List<CliExtension> compiled = CliExtensionDiscovery.providers();
+                List<CliExtension> selected = new ArrayList<>(compiled);
+                for (var installed : store.installed()) {
+                    if (!installed.manifest().id().equals(manifest.id())) selected.add(new ProcessCliExtension(installed));
+                }
+                selected.add(new ProcessCliExtension(new ProcessExtensionStore.InstalledExtension(
+                        manifest, packageDir.toAbsolutePath().normalize())));
+                // Preflight identity/capability and cross-package command ownership without launching code.
+                CliExtensionCatalog proposed = new CliExtensionCatalog(selected, Set.of());
+                CommandLine root = parent.spec.commandLine().getParent();
+                Set<String> reserved = root == null ? Set.of("extension") : root.getSubcommands().keySet();
+                for (String name : manifest.commands().keySet()) {
+                    if (reserved.contains(name)) throw new IllegalArgumentException("Extension command conflicts with host command: " + name);
+                }
+                var installed = store.install(packageDir, replace,
+                        compiled.stream().map(proposed::descriptorOf).toList(), Set.copyOf(reserved));
+                parent.spec.commandLine().getOut().println("Installed trusted process extension "
+                        + installed.manifest().id() + " " + installed.manifest().version()
+                        + "; available in new sessions.");
+                return 0;
             }
-            selected.add(new ProcessCliExtension(new ProcessExtensionStore.InstalledExtension(
-                    manifest, source.toAbsolutePath().normalize())));
-            // Preflight identity/capability and cross-package command ownership without launching code.
-            CliExtensionCatalog proposed = new CliExtensionCatalog(selected, Set.of());
-            CommandLine root = parent.spec.commandLine().getParent();
-            Set<String> reserved = root == null ? Set.of("extension") : root.getSubcommands().keySet();
-            for (String name : manifest.commands().keySet()) {
-                if (reserved.contains(name)) throw new IllegalArgumentException("Extension command conflicts with host command: " + name);
-            }
-            var installed = store.install(source, replace,
-                    compiled.stream().map(proposed::descriptorOf).toList(), Set.copyOf(reserved));
-            parent.spec.commandLine().getOut().println("Installed trusted process extension "
-                    + installed.manifest().id() + " " + installed.manifest().version()
-                    + "; available in new sessions.");
-            return 0;
         }
     }
 

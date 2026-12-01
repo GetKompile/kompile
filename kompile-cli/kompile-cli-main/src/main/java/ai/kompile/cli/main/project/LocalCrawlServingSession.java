@@ -99,8 +99,28 @@ public final class LocalCrawlServingSession implements LocalServingBackend, Auto
             String modelId,
             Map<String, Object> runtimeOptions,
             int timeoutSeconds) throws Exception {
-        LocalProjectModelBootstrap.ResolvedProjectModel model =
-                LocalProjectModelBootstrap.ensure(projectRoot, modelId, runtimeOptions, false);
+        LocalProjectModelBootstrap.ResolvedProjectModel model;
+        try {
+            model = LocalProjectModelBootstrap.ensure(projectRoot, modelId, runtimeOptions, false);
+        } catch (IOException projectUnavailable) {
+            String fallbackSelection = modelId;
+            if (fallbackSelection == null || fallbackSelection.isBlank()) {
+                ChatConfig active = ChatConfig.loadEffective(projectRoot);
+                if (active != null && active.isKompileLocalServing()
+                        && active.getModel() != null && !active.getModel().isBlank()) {
+                    fallbackSelection = active.getModel().trim();
+                }
+            }
+            try {
+                KompileLocalServingBootstrap.ResolvedModel resolved =
+                        KompileLocalServingBootstrap.resolveModel(
+                                fallbackSelection, null, null, System.getenv());
+                model = new LocalProjectModelBootstrap.ResolvedProjectModel(
+                        resolved.modelId(), resolved.modelPath(), resolved.tokenizerPath(), "shared");
+            } catch (IOException ignored) {
+                throw projectUnavailable;
+            }
+        }
         try (LocalServingRuntimePool.Lease runtime =
                      LocalServingRuntimePool.acquire(
                              model.modelId(),

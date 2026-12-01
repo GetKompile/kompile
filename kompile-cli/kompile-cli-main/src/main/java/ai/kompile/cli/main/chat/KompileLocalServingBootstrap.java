@@ -17,6 +17,7 @@ package ai.kompile.cli.main.chat;
 
 import ai.kompile.utils.HashUtils;
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.logs.AgentLogRecord;
 import ai.kompile.cli.common.logs.SubprocessLogWriter;
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
@@ -89,7 +90,7 @@ public final class KompileLocalServingBootstrap {
     private KompileLocalServingBootstrap() {
     }
 
-    record ResolvedModel(String modelId, Path modelPath, Path tokenizerPath) {
+    public record ResolvedModel(String modelId, Path modelPath, Path tokenizerPath) {
     }
 
     public record LauncherArtifact(Path path, boolean nativeExecutable) {
@@ -175,7 +176,7 @@ public final class KompileLocalServingBootstrap {
         return ensureReady(config, timeoutSeconds, Map.of());
     }
 
-    static StartupResult ensureReady(
+    public static StartupResult ensureReady(
             ChatConfig config, int timeoutSeconds, Map<String, Object> runtimeOptions)
             throws BootstrapException {
         requireLocalProvider(config);
@@ -541,25 +542,35 @@ public final class KompileLocalServingBootstrap {
             }
             argsFile = writeServingArgs(servingModel, port, runtimeOptions);
 
+            boolean detached = Boolean.TRUE.equals(runtimeOptions.get("detached"));
             List<String> command = buildCommand(launcher, argsFile, properties);
             ProcessBuilder processBuilder = new ProcessBuilder(command);
             processBuilder.redirectErrorStream(true);
             processBuilder.environment().putAll(childEnvironment);
+            Path detachedLogFile = null;
+            if (detached) {
+                Path logDir = KompileHome.homeDirectory().toPath().resolve("logs").resolve("subprocesses");
+                Files.createDirectories(logDir);
+                detachedLogFile = logDir.resolve("model-serving-" + subprocessRunId + ".log");
+                processBuilder.redirectOutput(ProcessBuilder.Redirect.appendTo(detachedLogFile.toFile()));
+            }
             process = processBuilder.start();
             String projectRoot = stringOption(runtimeOptions, "projectRoot", null);
-            // A pooled model runtime can serve several projects. Keep the process log global and
-            // link each project/job through request-level trace events.
-            logWriter = new SubprocessLogWriter("model-serving", subprocessRunId);
-            logWriter.putMetadata("processType", "model-serving");
-            logWriter.putMetadata("modelId", model.modelId());
-            logWriter.putMetadata("modelPath", servingModel.modelPath().toString());
-            logWriter.putMetadata("launcher", launcher.path().toString());
-            logWriter.putMetadata("streamMode", "COMBINED");
-            logWriter.putMetadata("initialProjectRoot", projectRoot);
-            logWriter.writeStart(new SubprocessLogWriter.SubprocessRunContext(
-                    model.modelId(), command, projectRoot, process.pid(),
-                    property(properties, HEAP_PROPERTY)));
-            outputReader = drainOutput(process, outputTail, logWriter);
+            if (!detached) {
+                // A pooled model runtime can serve several projects. Keep the process log global and
+                // link each project/job through request-level trace events.
+                logWriter = new SubprocessLogWriter("model-serving", subprocessRunId);
+                logWriter.putMetadata("processType", "model-serving");
+                logWriter.putMetadata("modelId", model.modelId());
+                logWriter.putMetadata("modelPath", servingModel.modelPath().toString());
+                logWriter.putMetadata("launcher", launcher.path().toString());
+                logWriter.putMetadata("streamMode", "COMBINED");
+                logWriter.putMetadata("initialProjectRoot", projectRoot);
+                logWriter.writeStart(new SubprocessLogWriter.SubprocessRunContext(
+                        model.modelId(), command, projectRoot, process.pid(),
+                        property(properties, HEAP_PROPERTY)));
+                outputReader = drainOutput(process, outputTail, logWriter);
+            }
 
             waitForReady(
                     process, baseUrl, servingModel.modelId(), Math.max(1, timeoutSeconds), outputTail);
@@ -574,17 +585,20 @@ public final class KompileLocalServingBootstrap {
                 System.err.println("  Tokenizer: model-owned / GGUF embedded");
             }
 
-            String watchdogId = "serving-" + subprocessRunId;
-            LocalSubprocessWatchdog.get().register(
-                    watchdogId, process.pid(), "model-serving",
-                    "serving child for model " + servingModel.modelId());
+            String watchdogId = null;
+            if (!detached) {
+                watchdogId = "serving-" + subprocessRunId;
+                LocalSubprocessWatchdog.get().register(
+                        watchdogId, process.pid(), "model-serving",
+                        "serving child for model " + servingModel.modelId());
+            }
 
             return new StartupResult(
                     servingModel.modelId(), servingModel.modelPath(), servingModel.tokenizerPath(), baseUrl,
                     launcher, process, argsFile, outputReader,
                     subprocessRunId,
-                    logWriter.getLogFile().toPath(),
-                    logWriter.getMetaFile().toPath(),
+                    detached ? detachedLogFile : logWriter.getLogFile().toPath(),
+                    detached ? null : logWriter.getMetaFile().toPath(),
                     logWriter,
                     watchdogId);
         } catch (InterruptedException e) {
@@ -726,9 +740,10 @@ public final class KompileLocalServingBootstrap {
 
         throw new IOException(
                 "The installed Kompile distribution does not contain its model-serving runtime. "
-                        + "Expected kompile-model-serving or the standalone serving executable JAR. "
-                        + "Install a full Kompile distribution, or set "
-                        + SERVING_EXECUTABLE_ENV + " / " + SERVING_JAR_ENV + ".");
+                        + "Expected bin/kompile-model-serving or lib/kompile-model-serving.jar. "
+                        + "Install the local-runtime overlay (`kompile install local-runtime --from-source <source>`), "
+                        + "pull `runtime` / `serving` from a paired peer (`kompile peer sync <peer> --artifacts runtime --artifacts-only --direction pull --apply --yes`), "
+                        + "or set " + SERVING_EXECUTABLE_ENV + " / " + SERVING_JAR_ENV + ".");
     }
 
     static List<String> buildCommand(
@@ -864,7 +879,7 @@ public final class KompileLocalServingBootstrap {
         // config file never reached the serving child.
         root.put("nd4jConfigJson", managedNd4jConfigJson(options));
 
-        Path argsFile = Files.createTempFile("kompile-chat-serving-", ".json");
+        Path argsFile = SessionTmpPaths.createTempFile("kompile-chat-serving-", ".json");
         MAPPER.writeValue(argsFile.toFile(), root);
         return argsFile;
     }
@@ -1201,7 +1216,7 @@ public final class KompileLocalServingBootstrap {
         return null;
     }
 
-    static ResolvedModel resolveModel(String selection,
+    public static ResolvedModel resolveModel(String selection,
                                       Path installHome,
                                       Path kompileHome,
                                       Map<String, String> environment)
@@ -1415,7 +1430,7 @@ public final class KompileLocalServingBootstrap {
             Path kompileHome,
             Map<String, String> environment) throws IOException {
         return resolveHuggingFaceModel(
-                repository, installHome, kompileHome, environment, new KompileModelManager());
+                repository, installHome, kompileHome, environment, modelManagerSupplier.get());
     }
 
     /** Overload injecting the model manager so tests can pin a temp cache root. */
@@ -1425,13 +1440,7 @@ public final class KompileLocalServingBootstrap {
             Path kompileHome,
             Map<String, String> environment,
             KompileModelManager manager) throws IOException {
-        String effectiveToken = firstNonBlank(
-                environment == null ? null : environment.get("HF_TOKEN"),
-                environment == null ? null : environment.get("HUGGING_FACE_HUB_TOKEN"));
-        if (effectiveToken == null) {
-            effectiveToken = firstNonBlank(
-                    System.getenv("HF_TOKEN"), System.getenv("HUGGING_FACE_HUB_TOKEN"));
-        }
+        String effectiveToken = KompileLocalModels.resolveHuggingFaceToken(null, environment);
         if (!manager.isPipelineModelCached(repository)) {
             System.err.println("  Downloading " + repository + " from HuggingFace…");
             manager.downloadPipelineModel(repository, null, effectiveToken,

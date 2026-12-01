@@ -270,7 +270,7 @@ class DirectLlmClientPortableSeedTest {
     }
 
     @Test
-    void acceptedFailedTurnDoesNotRestoreTheSameHistoryAgain() throws Exception {
+    void failedTurnRecoversByContinuationWithoutRestoringTheSameHistoryAgain() throws Exception {
         try (DirectLlmClient client = client()) {
             client.addToHistory("user", "EARLIER_QUESTION");
             client.addToHistory("assistant", "EARLIER_ANSWER");
@@ -286,12 +286,21 @@ class DirectLlmClientPortableSeedTest {
                       fi
                     }
                     """);
+            // The unified retry loop resumes the native session with a continuation
+            // prompt instead of surfacing a mid-turn failure the manual "continue"
+            // would recover: send 1 fails after streaming partial text, send 2
+            // finishes the answer inside the same session.
             DirectLlmClient.StreamResult first = client.streamChat("first", "system rules", null, null);
-            assertTrue(first.failed, "the accepted turn must report its failure");
-            assertNotNull(first.claudeNativeSession, "the failed turn still created a resumable session");
+            assertFalse(first.failed,
+                    "the mid-turn failure retries as a continuation: " + first.failureMessage);
+            assertEquals("done", first.text, "the continuation's answer is the turn's answer");
+            assertNotNull(first.claudeNativeSession, "the turn kept a resumable session");
             assertTurn(client.streamChat("second", "system rules", null, null));
         }
         assertTrue(prompt(1).contains(RESTORED_HEADER + "[user]\nEARLIER_QUESTION"), prompt(1));
+        // The continuation send carries the nudge alone: the session already holds
+        // the seed, so no history is restored again and no partial text repeats.
+        assertTrue(prompt(2).contains("cut off by a connection drop"), prompt(2));
         assertFalse(prompt(2).contains(RESTORED_HEADER), prompt(2));
         assertFalse(prompt(2).contains("EARLIER_ANSWER"), prompt(2));
         assertEquals(1, fake.argv().size(), "the accepted session is reused");

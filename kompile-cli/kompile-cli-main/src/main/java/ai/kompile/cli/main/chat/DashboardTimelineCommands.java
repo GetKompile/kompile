@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.main.chat.activity.*;
+import ai.kompile.utils.FormatUtils;
 
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -232,13 +233,29 @@ public final class DashboardTimelineCommands implements AutoCloseable {
     private static String row(ActivityEvent event) {
         String at = event.timestamp().equals(Instant.EPOCH) ? "time unknown" : event.timestamp().toString();
         String detail = event.attributes().getOrDefault("outcome", "unknown");
-        for (String key : List.of("tool", "module", "state", "phase", "durationMs", "totalTests", "passed", "failed",
-                "action", "before", "after", "processId", "exitCode", "exitCodeKnown")) {
+        for (String key : List.of("tool", "module", "state", "kind", "phase", "durationMs", "totalTests", "passed",
+                "failed", "action", "before", "after", "processId", "exitCode", "exitCodeKnown")) {
             String value = event.attributes().get(key);
             if (value != null && !value.isBlank()) detail += " · " + key + "=" + clean(value, 60);
         }
+        String ran = ranFor(event.attributes());
+        if (ran != null) detail += " · ran=" + ran;
         return clean(at, 40) + " · " + clean(event.actorId(), 60) + " · " + clean(event.eventType(), 80)
                 + " · " + clean(detail, 360) + " · id:" + clean(event.eventId(), 160);
+    }
+
+    /** How long a process or subagent row ran, from its recorded start and end; null when either is missing. */
+    static String ranFor(Map<String, String> attributes) {
+        if (attributes.containsKey("durationMs")) return null;
+        String start = attributes.get("startTime");
+        String end = attributes.get("endTime");
+        if (start == null || end == null) return null;
+        try {
+            Duration ran = Duration.between(Instant.parse(start), Instant.parse(end));
+            return ran.isNegative() ? null : FormatUtils.formatDuration(ran);
+        } catch (RuntimeException unparsable) {
+            return null;
+        }
     }
 
     private synchronized void followTick() {
@@ -273,6 +290,28 @@ public final class DashboardTimelineCommands implements AutoCloseable {
     }
 
     public synchronized boolean isFollowing() { return followTask != null; }
+
+    /**
+     * The continuation of the last rendered page, or null when that page reached the oldest
+     * retained event. Web input saves it between requests, which hold no view of their own.
+     */
+    public synchronized SessionTimelineCursor cursor() { return cursor; }
+
+    /**
+     * The page {@code continuation} points at: {@code next} for a caller that saved the cursor
+     * instead of keeping this view open. A cursor from an older journal generation resets to the
+     * recent page, as {@code next} does here.
+     */
+    public synchronized String resume(SessionTimelineCursor continuation) {
+        if (closed) return "Timeline view is closed.";
+        try {
+            stopFollow();
+            query = continuation.query();
+            return render(query, continuation, false);
+        } catch (Exception failure) {
+            return "Timeline unavailable: " + clean(failure.getMessage(), 200) + "\n" + USAGE;
+        }
+    }
 
     private void stopFollow() {
         if (followTask != null) followTask.cancel(false);

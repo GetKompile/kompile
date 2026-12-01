@@ -30,12 +30,15 @@ import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.harness.JudgeBackend;
 import com.fasterxml.jackson.databind.JsonNode;
 
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * A headless supervisory chat REPL that lives in the same JVM as the main
@@ -88,6 +91,7 @@ public final class AuxiliaryChatRepl implements JudgeBackend {
 
     private final Kind kind;
     private final String backendDescription;
+    private final String authRouteDescription;
     private final TurnRunner turnRunner;
     private final TurnRunner verdictRunner;
     private final StructuredTurnRunner structuredVerdictRunner;
@@ -113,13 +117,14 @@ public final class AuxiliaryChatRepl implements JudgeBackend {
             StructuredTurnRunner structuredVerdictRunner,
             AutoCloseable ownedResource,
             String initialStatus) {
-        this(kind, backendDescription, turnRunner, verdictRunner, structuredVerdictRunner,
+        this(kind, backendDescription, "none", turnRunner, verdictRunner, structuredVerdictRunner,
                 ownedResource, initialStatus, null);
     }
 
     private AuxiliaryChatRepl(
             Kind kind,
             String backendDescription,
+            String authRouteDescription,
             TurnRunner turnRunner,
             TurnRunner verdictRunner,
             StructuredTurnRunner structuredVerdictRunner,
@@ -129,6 +134,8 @@ public final class AuxiliaryChatRepl implements JudgeBackend {
         this.kind = kind;
         this.backendDescription = backendDescription == null || backendDescription.isBlank()
                 ? "in-process" : backendDescription;
+        this.authRouteDescription = authRouteDescription == null || authRouteDescription.isBlank()
+                ? "auto" : authRouteDescription;
         this.turnRunner = turnRunner;
         this.verdictRunner = verdictRunner;
         this.structuredVerdictRunner = structuredVerdictRunner;
@@ -159,10 +166,12 @@ public final class AuxiliaryChatRepl implements JudgeBackend {
         // Make that interruption visible to every direct-provider stream parser.
         client.setCancellationCheck(() -> Thread.currentThread().isInterrupted());
         // Track this supervisory session's own token usage so judge cost is visible.
-        ChatSessionMetrics replMetrics = new ChatSessionMetrics(kind.id() + "-" + java.util.UUID.randomUUID());
-        replMetrics.setAgentName(kind.displayName());
+        ChatSessionMetrics replMetrics = new ChatSessionMetrics(kind.id() + "-" + UUID.randomUUID());
+        replMetrics.setAgentName("Judge (" + kind.id() + ")");
         replMetrics.setProvider(provider);
         replMetrics.setModel(model);
+        replMetrics.setUsageSource(client.getChatConfig().isClaudeCliNative() ? "claude-code" : "kompile");
+        String authRoute = client.getChatConfig().describeAuthRoute();
         // One call can report usage several times (Claude Code reports each request
         // as it runs); it is one judge call. Each runner starts a call, and runs are
         // serialized.
@@ -177,6 +186,21 @@ public final class AuxiliaryChatRepl implements JudgeBackend {
             public void onToolComplete(String callId, String name, String output,
                                        int exitCode, boolean error) {
                 // Judge clients do not run tools; nothing to track.
+            }
+
+            @Override
+            public void onCacheWriteTtl(long cacheWrite5m, long cacheWrite1h) {
+                replMetrics.recordCacheWriteTtl(cacheWrite5m, cacheWrite1h);
+            }
+
+            @Override
+            public void onVendorCost(double usd) {
+                replMetrics.recordVendorCost(usd);
+            }
+
+            @Override
+            public void onUsageAccount(String account) {
+                replMetrics.setUsageAccount(account);
             }
 
             @Override
@@ -239,8 +263,32 @@ public final class AuxiliaryChatRepl implements JudgeBackend {
                     }
                 };
         return new AuxiliaryChatRepl(
-                kind, description, conversationalRunner, statelessVerdictRunner,
+                kind, description, authRoute, conversationalRunner, statelessVerdictRunner,
                 structuredRunner, client, "ready", replMetrics);
+    }
+
+    /** Non-secret summary of the credential route this supervisory REPL authenticates with. */
+    public String authRoute() {
+        return authRouteDescription;
+    }
+
+    /**
+     * Bind this supervisory REPL's metrics to a per-session judge usage journal so every verdict and
+     * judge-chat call appears in {@code /judge cost}, {@code /cost judge}, and {@code /cost}.
+     */
+    public void bindUsageJournal(Path conversationsDir,
+                                 Path projectDirectory,
+                                 String parentSessionId,
+                                 Supplier<ChatSessionMetrics.UsageTurn> turnSupplier) {
+        if (metrics == null || conversationsDir == null || parentSessionId == null || parentSessionId.isBlank()) {
+            return;
+        }
+        metrics.enableChildUsageJournal(
+                TokenUsageJournal.judgePathFor(conversationsDir, parentSessionId),
+                projectDirectory,
+                parentSessionId,
+                TokenUsageJournal.Detail.QUERY_SOURCE_JUDGE + ":" + kind.id(),
+                turnSupplier);
     }
 
     /** Create an in-process transcript/control REPL without an LLM backend. */

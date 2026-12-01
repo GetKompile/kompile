@@ -19,6 +19,9 @@ package ai.kompile.cli.main.chat;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.agent.AgentFlagOverrides;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
+import ai.kompile.core.agent.AgentProvider;
+import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.activity.ActivityIdentity;
 import ai.kompile.cli.main.chat.activity.ConversationActivityDetail;
@@ -60,14 +63,17 @@ import ai.kompile.cli.main.chat.terminal.TerminalQueryStripResult;
 import ai.kompile.cli.main.chat.terminal.TerminalQueryStripper;
 import ai.kompile.cli.main.chat.terminal.TurnIdleDetector;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.tools.NativeResumeCoordinator;
 import ai.kompile.cli.main.chat.tui.AgentTuiDecoder;
 import ai.kompile.cli.main.chat.tui.KompileTui;
 import ai.kompile.cli.main.chat.tui.MirrorRenderer;
 import ai.kompile.cli.main.chat.tui.StatusBar;
 import ai.kompile.cli.main.chat.tui.VirtualTerminal;
+import ai.kompile.cli.main.chat.workflow.WorkflowController;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeamCommand;
 import ai.kompile.cli.main.chat.workflow.WorkflowWizard;
+import ai.kompile.cli.main.usage.QuotaSampler;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -224,6 +230,8 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     private volatile SubprocessAgentRunner isolatedConversationRunner;
     private volatile Thread providerDispatchThread;
     private volatile Thread isolatedDispatchThread;
+    private volatile Instant quotaSampledAt;
+    private volatile String quotaSampledAgent;
     private SignalHandler sigintHandler; // re-installed before each subprocess
 
     // Interactive prompt handling — agent stdin is kept open so we can write responses
@@ -587,13 +595,18 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             }
             final SignalHandler savedHandler = previousHandler;
 
-            // Resolve agent binary
+            // Resolve agent binary (downloads in-harness on first use when a managed installer exists)
             String agentBinary = resolveAgent(agent);
+            if (agentBinary == null) {
+                agentBinary = HarnessInstaller.ensureInstalled(agent, System.out::println);
+            }
             if (agentBinary == null) {
                 System.err.println("Agent '" + agent + "' not found on PATH.");
                 System.err.println("Supported agents: " + String.join(", ",
                         ChatConfig.getPassthroughAgentOrder()));
-                System.err.println("Install the agent and make sure it is on your PATH.");
+                System.err.println(HarnessInstaller.canInstall(agent)
+                        ? "Install it manually with /install " + agent + " from kompile chat, or put it on your PATH."
+                        : "Install the agent and make sure it is on your PATH.");
                 return 1;
             }
 
@@ -631,6 +644,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 metrics.enableUsageJournal(TokenUsageJournal.pathFor(
                         history.getTranscriptFile().getParent(), sessionId), activityProjectRoot);
             }
+            metrics.setUsageRecordedListener(() -> samplePassthroughQuota(metrics, true));
             registerManagedSession(sessionId);
             restoreResumedSessionTitle(history);
 
@@ -1885,7 +1899,9 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         String latest = logs.isEmpty()
                 ? (md != null && md.get("backend") != null ? md.get("backend") : "")
                 : logs.get(logs.size() - 1);
-        boolean killable = !entry.isVirtual() && entry.isRunning();
+        // Same ownership rule as the standard chat's Delete: a real process, a virtual
+        // entry with a stop handler (a subagent), or a mirror whose owner can be asked.
+        boolean killable = entry.isKillable();
         return new ActivityMenuItem(entry.getId(), entry.getKind().label(),
                 truncatePlain(entry.getDescription(), 80), status,
                 latest, logs, entry.getOutputFile() == null ? "" : entry.getOutputFile().toString(),
@@ -2080,8 +2096,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         if (target.owner == ActivityOwner.PROCESS_MANAGER) {
             BackgroundProcessManager.ProcessEntry managed = bgProcMgr == null
                     ? null : bgProcMgr.get(wanted);
-            return managed != null && managed.isRunning() && !managed.isVirtual()
-                    && bgProcMgr.kill(wanted);
+            return managed != null && managed.isKillable() && bgProcMgr.kill(wanted);
         }
         if (target.owner == ActivityOwner.TASK_REGISTRY) {
             try {
@@ -3951,23 +3966,112 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         }
     }
 
+    private static final String RESUME_LOADING_BLOCK_KEY = "__emulated_resume_loading__";
+
+    private record LoadingPlaceholder(int startIndex, List<String> lines) {}
+
+    private static List<String> wrapForScrollback(String text, int width) {
+        List<String> lines = new ArrayList<>();
+        int cols = KompileTui.transcriptColumns(width);
+        for (String line : (text == null ? "" : text).split("\\R", -1)) {
+            List<AttributedString> rows = AttributedString.fromAnsi(line).columnSplitLength(cols);
+            if (rows.isEmpty()) {
+                lines.add("");
+            } else {
+                for (AttributedString row : rows) {
+                    lines.add(row.toAnsi());
+                }
+            }
+        }
+        return lines;
+    }
+
+    private LoadingPlaceholder showResumeLoadingPlaceholder(String text) {
+        LineReader reader = activeLineReader;
+        boolean restoreActivePrompt = reader != null && !busyInputActive;
+        synchronized (drawLock) {
+            int width = terminal != null && terminal.getWidth() > 0 ? terminal.getWidth() : 120;
+            List<String> wrapped = wrapForScrollback(text, width);
+            int startIndex = scrollbackLines.size();
+            scrollbackLines.addAll(wrapped);
+            if (tui != null) {
+                tui.recordMainTranscriptBlock(RESUME_LOADING_BLOCK_KEY, wrapped);
+            }
+            if (scrollViewportOffset > 0) {
+                scrollViewportOffset += wrapped.size();
+            }
+            paintScrollbackFrameLocked(reader, restoreActivePrompt);
+            return new LoadingPlaceholder(startIndex, List.copyOf(wrapped));
+        }
+    }
+
+    private void replaceResumeLoadingPlaceholder(LoadingPlaceholder placeholder, List<String> rawLines) {
+        LineReader reader = activeLineReader;
+        boolean restoreActivePrompt = reader != null && !busyInputActive;
+        synchronized (drawLock) {
+            int width = terminal != null && terminal.getWidth() > 0 ? terminal.getWidth() : 120;
+            List<String> wrapped = new ArrayList<>();
+            if (rawLines != null) {
+                for (String raw : rawLines) {
+                    wrapped.addAll(wrapForScrollback(raw, width));
+                }
+            }
+            int removedCount = 0;
+            int insertIndex = scrollbackLines.size();
+            if (placeholder != null && !placeholder.lines().isEmpty()) {
+                int start = placeholder.startIndex();
+                int end = start + placeholder.lines().size();
+                if (start >= 0 && end <= scrollbackLines.size()
+                        && scrollbackLines.subList(start, end).equals(placeholder.lines())) {
+                    scrollbackLines.subList(start, end).clear();
+                    removedCount = placeholder.lines().size();
+                    insertIndex = start;
+                }
+            }
+            if (!wrapped.isEmpty()) {
+                scrollbackLines.addAll(insertIndex, wrapped);
+            }
+            if (tui != null) {
+                tui.replaceMainTranscriptBlockRecorded(RESUME_LOADING_BLOCK_KEY, wrapped);
+            }
+            if (scrollViewportOffset > 0) {
+                scrollViewportOffset = Math.max(0, scrollViewportOffset + wrapped.size() - removedCount);
+            }
+            paintScrollbackFrameLocked(reader, restoreActivePrompt);
+        }
+    }
+
+    private void paintScrollbackFrameLocked(LineReader reader, boolean restoreActivePrompt) {
+        boolean keepCursorInInput = busyInputActive;
+        if (restoreActivePrompt) {
+            hideCursor();
+        } else if (!keepCursorInInput) {
+            saveCursor();
+        }
+        if (tui != null) {
+            tui.reestablishScrollRegion();
+            scrollBottom = tui.scrollBottom();
+        }
+        clampScrollViewportOffsetLocked();
+        redrawScrollViewportContentLocked();
+        if (restoreActivePrompt) {
+            drawFixedInputChrome();
+            drawActivePromptLine(reader, false);
+        } else {
+            drawFixedInputBox(keepCursorInInput);
+            if (!keepCursorInInput) {
+                restoreCursor();
+            }
+        }
+        System.out.flush();
+    }
+
     private void safePrintln(String text) {
         LineReader reader = activeLineReader;
         boolean restoreActivePrompt = reader != null && !busyInputActive;
         synchronized (drawLock) {
             int width = terminal != null && terminal.getWidth() > 0 ? terminal.getWidth() : 120;
-            List<String> lines = new ArrayList<>();
-            for (String line : (text == null ? "" : text).split("\\R", -1)) {
-                List<AttributedString> rows = AttributedString.fromAnsi(line)
-                        .columnSplitLength(KompileTui.transcriptColumns(width));
-                if (rows.isEmpty()) {
-                    lines.add("");
-                } else {
-                    for (AttributedString row : rows) {
-                        lines.add(row.toAnsi());
-                    }
-                }
-            }
+            List<String> lines = wrapForScrollback(text, width);
             // The viewport addresses retained entries as physical terminal rows. Never retain
             // embedded newlines or rely on terminal autowrap, which can spill into the input box.
             for (String line : lines) {
@@ -4057,51 +4161,59 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
      * Replays prior conversation turns into the scroll region so the user
      * can see the conversation history before continuing.
      * <p>
-     * Shows "Loading..." while reading turns, then renders ALL turns into a
-     * buffer and flushes everything at once so the screen doesn't stream a
-     * wall of text line by line. The terminal naturally ends scrolled to
-     * the bottom — the user can scroll up to see earlier turns.
+     * Shows "Loading..." while reading and rendering all turns into a buffer,
+     * then replaces the placeholder with the complete transcript in a single
+     * repaint so the screen never streams intermediate lines. The terminal
+     * naturally ends scrolled to the bottom — the user can scroll up to see
+     * earlier turns.
      */
     private void replayConversationHistory(String sessionId, ChatHistory history) {
-        safePrintln(DIM + "  Loading..." + RESET);
-
-        boolean loadedStoredTranscript = false;
-        List<ChatHistory.Turn> turns = null;
-
-        // Try kompile's own session store first
+        LoadingPlaceholder loading = showResumeLoadingPlaceholder(DIM + "  Loading..." + RESET);
+        boolean replaced = false;
         try {
-            turns = ConversationReader.readKompileSession(sessionId);
-            loadedStoredTranscript = turns != null && !turns.isEmpty();
-        } catch (Exception e) {
-            // Fall through to external sources
-        }
+            boolean loadedStoredTranscript = false;
+            List<ChatHistory.Turn> turns = null;
 
-        // Try external agent sources
-        if (turns == null || turns.isEmpty()) {
-            for (String source : List.of("claude-code", "codex", "qwen", "opencode", "gemini")) {
-                try {
-                    turns = ConversationReader.readExternalSession(source, sessionId);
-                    if (turns != null && !turns.isEmpty()) break;
-                } catch (Exception ignored) {}
+            // Try kompile's own session store first
+            try {
+                turns = ConversationReader.readKompileSession(sessionId);
+                loadedStoredTranscript = turns != null && !turns.isEmpty();
+            } catch (Exception e) {
+                // Fall through to external sources
             }
-        }
 
-        if (turns == null || turns.isEmpty()) {
-            safePrintln(DIM + "  (No prior turns found for session " + sessionId + ")" + RESET);
-            safePrintln();
-            return;
-        }
+            // Try external agent sources
+            if (turns == null || turns.isEmpty()) {
+                for (String source : List.of("claude-code", "codex", "qwen", "opencode", "gemini")) {
+                    try {
+                        turns = ConversationReader.readExternalSession(source, sessionId);
+                        if (turns != null && !turns.isEmpty()) break;
+                    } catch (Exception ignored) {}
+                }
+            }
 
-        // Existing Kompile transcripts already contain these turns. Re-rendering
-        // them must not append a second copy on every resume. For an external
-        // native transcript, retain the established behavior of importing the
-        // replayed text into the newly-created Kompile transcript.
-        ChatHistory importTarget = loadedStoredTranscript ? null : history;
-        List<String> buf = renderResumedConversation(turns, importTarget);
+            if (turns == null || turns.isEmpty()) {
+                replaceResumeLoadingPlaceholder(loading, List.of(
+                        DIM + "  (No prior turns found for session " + sessionId + ")" + RESET,
+                        ""));
+                replaced = true;
+                return;
+            }
 
-        // Flush the entire buffer at once
-        for (String line : buf) {
-            safePrintln(line);
+            // Existing Kompile transcripts already contain these turns. Re-rendering
+            // them must not append a second copy on every resume. For an external
+            // native transcript, retain the established behavior of importing the
+            // replayed text into the newly-created Kompile transcript.
+            ChatHistory importTarget = loadedStoredTranscript ? null : history;
+            List<String> buf = renderResumedConversation(turns, importTarget);
+
+            // Replace "Loading..." with the complete transcript in one single repaint.
+            replaceResumeLoadingPlaceholder(loading, buf);
+            replaced = true;
+        } finally {
+            if (!replaced) {
+                replaceResumeLoadingPlaceholder(loading, List.of());
+            }
         }
     }
 
@@ -4267,6 +4379,15 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                         .stripLeading();
                 remindersRendered = true;
             }
+            // Per-turn context (the memory mandate's directive) is for the agent, not the replay.
+            if (displayContent.startsWith("<memory_context>")) {
+                int end = displayContent.indexOf("</memory_context>");
+                if (end >= 0) {
+                    displayContent = displayContent.substring(end + "</memory_context>".length())
+                            .stripLeading();
+                    remindersRendered = true;
+                }
+            }
             if (remindersRendered) {
                 if (displayContent.isBlank()) {
                     return;
@@ -4331,7 +4452,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     private String sendToAgent(String message, ChatHistory history, ChatSessionMetrics metrics) {
         SubprocessAgentRunner isolated = isolatedConversationRunner;
         if (isolated != null) {
-            return withCurrentLaunchConfig(isolated).runMessage(message, history, metrics);
+            return withCurrentLaunchConfig(isolated).runMessage(withHostMemory(message), history, metrics);
         }
         return sendToTuiAgent(message, history, metrics);
     }
@@ -4348,7 +4469,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         if (shutdownSignal.get()) return "";
         String agentBinary = resolveAgent(agent);
         if (agentBinary == null) {
-            safePrintln(renderer.red("  Agent '" + agent + "' not found on PATH."));
+            safePrintln(renderer.red("  Agent '" + agent + "' not found on PATH." + installHint(agent)));
             safePrintln(renderer.dim("  Supported agents: " + String.join(", ",
                     ChatConfig.getPassthroughAgentOrder())));
             return "";
@@ -6334,15 +6455,17 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 if (!rest.isBlank()) {
                     safePrintln("Usage: /usage (current native provider's account allowance)");
                 } else {
-                    var usageConfig = new ai.kompile.cli.main.chat.config.ChatConfig();
-                    usageConfig.setChatMode("passthrough");
-                    usageConfig.setPassthroughAgent(agent);
-                    String usage = new ai.kompile.cli.main.chat.config.VendorUsageService().fetch(usageConfig).text();
+                    var report = QuotaSampler.usageReport(passthroughUsageConfig());
+                    if (metrics != null && report.reading() != null) {
+                        metrics.setQuotaReading(report.reading());
+                    }
+                    String usage = report.text();
                     for (String line : usage.split("\\n", -1)) safePrintln(line);
                 }
             }
             case "/redraw" -> fullRepaint();
             case "/agent" -> switchAgent(rest.isBlank() ? null : rest.trim(), lineReader);
+            case "/install" -> installHarness(rest, lineReader);
             case "/status" -> printStatus(metrics);
             case "/title" -> handleTitle(rest, history);
             case "/copy" -> copyLatestResponse(rest, history);
@@ -6428,6 +6551,9 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             case "/process-output" -> handleActivitySlash("logs " + rest.trim());
             case "/process-kill" -> handleActivitySlash("kill " + rest.trim());
             case "/process-status" -> handleActivitySlash(rest.isBlank() ? "" : "status " + rest.trim());
+            // The native agent launches through the kompile MCP server's own session, so only the
+            // global limits reach it.
+            case "/process-config" -> safePrintln(ai.kompile.cli.main.chat.tools.ProcessLimitsConfig.command(rest.trim(), null));
             case "/jobs" -> handleActivitySlash(rest.isBlank() ? "" : rest.trim());
             case "/jobs-remove" -> handleActivitySlash("remove " + rest.trim());
             case "/jobs-clear" -> handleActivitySlash("clear");
@@ -6451,7 +6577,8 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 // an untrusted dir, blocks on the startup trust prompt.
                 String agentBinary = resolveAgent(agent);
                 if (agentBinary == null) {
-                    safePrintln(renderer.dim("  Unknown command: " + cmd + " (agent '" + agent + "' not found on PATH)"));
+                    safePrintln(renderer.dim("  Unknown command: " + cmd + " (agent '" + agent + "' not found on PATH)"
+                            + installHint(agent)));
                 } else {
                     synchronized (dispatchAdmissionLock) {
                         if (providerDispatchUnavailable()) {
@@ -6523,10 +6650,32 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     }
 
     String preparePromptForAgent(String message) {
+        if (message == null || message.stripLeading().startsWith("/")) return message;
+        return reminderManager().decorateUserTurn(withHostMemory(message));
+    }
+
+    private String withHostMemory(String message) {
         if (message == null || message.stripLeading().startsWith("/")) {
             return message;
         }
-        return reminderManager().decorateUserTurn(message);
+        Path project = Path.of(workingDir == null || workingDir.isBlank() ? "." : workingDir)
+                .toAbsolutePath().normalize();
+        String context = WorkflowController.requiredMemorySection(WorkflowController.requiredMemoryContext(project));
+        boolean recallEnabled = MemoryResponseMandate.Settings.load(project).enabled()
+                && !message.startsWith(MemoryResponseMandate.MARKER);
+        if (recallEnabled) {
+            // The PTY cannot verify a tool result. Retrieve in the host before the vendor sees the request.
+            var recall = MemoryTool.retrieveTaskMemory(project, ReminderManager.stripReminderBlock(message));
+            context += recall.context();
+            if (!recall.successful()) {
+                safePrintln(renderer.yellow("[memory] Host recall " + recall.status().name().toLowerCase(Locale.ROOT)
+                        + "; vendor recall cannot be verified on this route."));
+            }
+        }
+        String decorated = MemoryTool.prependMemoryContext(message, context);
+        // Claude Code can still verify its own tool result in its transcript hook.
+        return recallEnabled && "claude".equalsIgnoreCase(agent) && !SubagentDelegationGuard.isSubagent()
+                ? MemoryResponseMandate.withTurnDirective(decorated) : decorated;
     }
 
     private void enqueueMessage(String content, ChatSessionMetrics metrics) {
@@ -7067,6 +7216,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
 
                 Slash commands:
                   /agent [name]      Switch to a different agent
+                  /install [agent]   Install an agent CLI (claude, codex, opencode, agy)
                   /queue <message>   Queue a message for the next turn
                   /queues            List queued messages
                   /queue-send [id]   Send next queued message, or a specific id
@@ -7163,9 +7313,32 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         return current == null ? "kompile [" + agent + "]" : current;
     }
 
+    /** {@code /install [agent] [--force]}: install an agent harness CLI with its vendor installer. */
+    private void installHarness(String args, LineReader lineReader) {
+        if (providerLifecycleBusy()) {
+            safePrintln(renderer.yellow("  Finish or cancel the current response before installing an agent."));
+            return;
+        }
+        String result = HarnessInstaller.run(args, this::safePrintln, lineReader == null ? null
+                : (lines, question) -> {
+                    lines.forEach(line -> safePrintln("  " + line));
+                    positionAtPrompt();
+                    return lineReader.readLine(question);
+                });
+        for (String line : result.split("\n")) {
+            safePrintln("  " + line);
+        }
+    }
+
+    /** The not-on-PATH notice, pointing at /install when Kompile can install the agent. */
+    private static String installHint(String agentName) {
+        return HarnessInstaller.canInstall(agentName) ? " Install it manually with /install " + agentName + "." : "";
+    }
+
     private void switchAgent(String newAgent, LineReader lineReader) {
         if (newAgent == null) {
-            safePrintln("  Available: claude, codex, qwen, opencode, gemini (or any binary on PATH)");
+            safePrintln("  Available: " + String.join(", ", ChatConfig.getPassthroughAgentOrder())
+                    + " (or any binary on PATH)");
             try {
                 positionAtPrompt();
                 String agentInput = lineReader.readLine(CYAN + "  agent> " + RESET);
@@ -7179,16 +7352,19 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             }
         }
 
-        String binary = resolveAgent(newAgent);
-        if (binary == null) {
-            safePrintln(renderer.yellow("  Agent '" + newAgent + "' not found on PATH."));
-            safePrintln(renderer.dim("  Supported agents: " + String.join(", ",
-                    ChatConfig.getPassthroughAgentOrder())));
+        if (providerLifecycleBusy()) {
+            safePrintln(renderer.yellow("  Cannot switch agents while a response is active or backgrounded."));
             return;
         }
 
-        if (providerLifecycleBusy()) {
-            safePrintln(renderer.yellow("  Cannot switch agents while a response is active or backgrounded."));
+        String binary = resolveAgent(newAgent);
+        if (binary == null) {
+            binary = HarnessInstaller.ensureInstalled(newAgent, line -> safePrintln("  " + line));
+        }
+        if (binary == null) {
+            safePrintln(renderer.yellow("  Agent '" + newAgent + "' not found on PATH." + installHint(newAgent)));
+            safePrintln(renderer.dim("  Supported agents: " + String.join(", ",
+                    ChatConfig.getPassthroughAgentOrder())));
             return;
         }
 
@@ -7846,6 +8022,28 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         return sb.toString();
     }
 
+    private ChatConfig passthroughUsageConfig() {
+        ChatConfig usageConfig = new ChatConfig();
+        usageConfig.setChatMode("passthrough");
+        usageConfig.setPassthroughAgent(agent);
+        return usageConfig;
+    }
+
+    private void samplePassthroughQuota(ChatSessionMetrics metrics, boolean midTurn) {
+        if (metrics == null || agent == null || agent.isBlank()) return;
+        Instant now = Instant.now();
+        boolean agentChanged = !agent.equals(quotaSampledAgent);
+        Instant last = quotaSampledAt;
+        if (midTurn && !agentChanged && (last == null || now.isBefore(last.plus(QuotaSampler.SPACING)))) return;
+        if (agentChanged && quotaSampledAgent != null) {
+            metrics.setUsageAccount(null);
+            metrics.setQuotaReading(null);
+        }
+        quotaSampledAgent = agent;
+        quotaSampledAt = now;
+        QuotaSampler.sample(passthroughUsageConfig(), metrics::setUsageAccount, metrics::setQuotaReading);
+    }
+
     /**
      * Dispatches a message to the agent synchronously.
      * When enforcer is configured, wraps the call with enforcement (retry on violations).
@@ -7860,6 +8058,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             startTitleGeneration(message, history);
         }
         agentBusy = true;
+        samplePassthroughQuota(metrics, false);
         beginForegroundTurn();
         synchronized (dispatchAdmissionLock) {
             providerTurnBackgroundable = true;
@@ -7873,7 +8072,8 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 SubprocessAgentRunner turnRunner = isolatedConversationRunner;
                 EnforcerService.AgentTurnExecutor executor = turnRunner == null
                         ? prompt -> sendToTuiAgent(prompt, history, metrics)
-                        : prompt -> withCurrentLaunchConfig(turnRunner).runMessage(prompt, history, metrics);
+                        : prompt -> withCurrentLaunchConfig(turnRunner).runMessage(
+                                withHostMemory(prompt), history, metrics);
                 dispatchEnforced(message, history, metrics, executor);
                 completeDeferredDetachedTask();
             } else {
@@ -7885,6 +8085,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 providerTurnBackgroundable = false;
             }
             agentBusy = false;
+            samplePassthroughQuota(metrics, true);
             if (!detachedProviderBusy.get()) {
                 agentAwaitingInput = false;
                 exitMirrorForDialog();
@@ -8042,7 +8243,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                     renderer.setReadyTerminalTitle(sessionTitle.get());
                     startTitleGeneration(message, history);
                 }
-                withCurrentLaunchConfig(runner).runMessage(message, history, metrics);
+                withCurrentLaunchConfig(runner).runMessage(withHostMemory(message), history, metrics);
             } catch (Exception e) {
                 safePrintln(renderer.red("  Agent error: " + e.getMessage()));
             } finally {

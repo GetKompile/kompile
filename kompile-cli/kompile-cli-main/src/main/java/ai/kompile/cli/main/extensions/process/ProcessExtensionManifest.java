@@ -174,12 +174,7 @@ public final class ProcessExtensionManifest {
     }
 
     static void noSymlinks(Path path) throws IOException {
-        Path absolute = path.toAbsolutePath().normalize();
-        Path current = absolute.getRoot();
-        for (Path part : absolute) {
-            current = current.resolve(part);
-            if (Files.isSymbolicLink(current)) throw new IOException("Symlink is not allowed: " + current);
-        }
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlink is not allowed");
     }
 
     private static Launch launch(JsonNode node) {

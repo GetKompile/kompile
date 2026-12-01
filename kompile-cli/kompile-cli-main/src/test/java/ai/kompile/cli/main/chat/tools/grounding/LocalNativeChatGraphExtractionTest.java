@@ -340,6 +340,41 @@ class LocalNativeChatGraphExtractionTest {
         assertEquals(before, snapshot());
     }
 
+    @Test
+    void directRemoteProvidersWorkWithoutChatPrefixAndOmittedProviderUsesConfiguredKompileAuth() throws Exception {
+        LocalProjectGraphBackend backend = new LocalProjectGraphBackend(mapper);
+
+        // Bare direct remote providers (not legacy CLI aliases) route directly to CHAT_MODEL.
+        ProcessingRouteConfig openrouterRoute = backend.configuredProcessingRoute(
+                root, mapper.createObjectNode(),
+                GraphExtractionConfig.builder().llmProvider("openrouter").modelName("anthropic/claude-sonnet-4").build());
+        assertNotNull(openrouterRoute);
+        assertEquals(ProcessingBackendType.CHAT_MODEL, openrouterRoute.getBackends().get(0).getType());
+        assertEquals("openrouter", openrouterRoute.getBackends().get(0).getProvider());
+        assertTrue(LocalProjectGraphBackend.usesNativeChat(
+                mapper.createObjectNode().put("provider", "openrouter")));
+
+        // Credential-less API_AGENT backend referencing a direct remote provider uses Kompile's host auth.
+        ObjectNode apiRouteReq = mapper.createObjectNode();
+        apiRouteReq.putObject("processingRoute").putArray("backends").addObject()
+                .put("id", "openrouter-api").put("type", "API_AGENT").put("modelName", "anthropic/claude-sonnet-4");
+        ProcessingRouteConfig promoted = backend.configuredProcessingRoute(
+                root, apiRouteReq, GraphExtractionConfig.builder().build());
+        assertEquals(ProcessingBackendType.CHAT_MODEL, promoted.getBackends().get(0).getType());
+        assertEquals("openrouter", promoted.getBackends().get(0).getProvider());
+
+        // With no Kompile chat config present and no llmProvider, route stays null.
+        assertNull(backend.configuredProcessingRoute(
+                root, mapper.createObjectNode(), GraphExtractionConfig.builder().build()));
+
+        // Once Kompile chat auth is configured, omitted llmProvider automatically uses it.
+        saveChat("http://127.0.0.1:1/v1");
+        ProcessingRouteConfig defaulted = backend.configuredProcessingRoute(
+                root, mapper.createObjectNode(), GraphExtractionConfig.builder().build());
+        assertNotNull(defaulted, "Omitted llmProvider should automatically use configured Kompile chat auth");
+        assertEquals(ProcessingBackendType.CHAT_MODEL, defaulted.getBackends().get(0).getType());
+    }
+
     private ObjectNode nativeRoute() {
         ObjectNode request = mapper.createObjectNode();
         request.putObject("processingRoute").put("fallbackEnabled", false).putArray("backends").addObject()

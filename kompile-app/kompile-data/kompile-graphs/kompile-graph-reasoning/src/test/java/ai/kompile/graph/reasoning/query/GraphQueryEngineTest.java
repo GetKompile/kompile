@@ -46,8 +46,8 @@ class GraphQueryEngineTest {
         assertEquals(GraphQueryEngine.Status.OK, result.status());
         assertEquals(List.of("CAPABILITIES", "OVERVIEW", "SCHEMA", "SEARCH", "RELATIONS",
                         "DESCRIBE", "NEIGHBORS", "PATH", "TIMELINE", "FACTS", "SIMILAR",
-                        "VERIFY", "WHY", "WHY_NOT", "RANK", "ASSETS", "ARTIFACT",
-                        "MODELS", "CALCULATE", "SCENARIO", "SOLVE_TARGET"),
+                        "VERIFY", "WHY", "WHY_NOT", "RANK", "SUBGRAPH", "COMMUNITIES",
+                        "ASSETS", "ARTIFACT", "MODELS", "CALCULATE", "SCENARIO", "SOLVE_TARGET"),
                 result.capabilities().stream().map(GraphQueryEngine.Capability::intent).toList());
         assertEquals(GraphQueryEngine.capabilityContract(), result.capabilities());
         assertEquals(List.of("entityId", "targetId"),

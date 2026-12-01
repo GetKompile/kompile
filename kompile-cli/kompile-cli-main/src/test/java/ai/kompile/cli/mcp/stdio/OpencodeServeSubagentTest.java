@@ -98,8 +98,9 @@ class OpencodeServeSubagentTest {
                 "Reply with exactly this single line and nothing else: OPENCODE_OK");
 
         assertNotNull(result);
-        assertTrue(result.contains("Subagent 'opencode' completed in"),
-                "result must carry the standard completion header, got:\n" + result);
+        // opencode runs on its chat route (OpenCode serve client) like a normal agent.
+        assertTrue(result.contains("mode=kompile-native") && result.contains("provider=opencode"),
+                "result must carry the native dispatch header, got:\n" + result);
         assertTrue(result.contains("OPENCODE_OK"),
                 "the model's reply must be in the result, got:\n" + result);
     }

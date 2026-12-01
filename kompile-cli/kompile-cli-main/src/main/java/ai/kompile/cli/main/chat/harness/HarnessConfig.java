@@ -42,6 +42,7 @@ public class HarnessConfig {
     @JsonProperty private boolean judgeGlobalEnabled = true;
     @JsonProperty private String judgeModel = null;
     @JsonProperty private String judgeProvider = null;   // null = same as chat provider
+    @JsonProperty private String judgeCredentialName = null; // optional named credential in auth.json for dedicated judgeProvider
     @JsonProperty private String judgeApiKey = null;     // null = same as chat API key
     @JsonProperty private String judgeBaseUrl = null;    // null = default for judgeProvider
     @JsonProperty private float swapThresholdScore = 2.5f;
@@ -71,12 +72,12 @@ public class HarnessConfig {
     @JsonProperty private int judgeServerPort = 0;           // 0 = default for server type
 
     // ── Judge call robustness ─────────────────────────────────────
-    @JsonProperty private int judgeDeadlineMs = 15_000;      // hard per-judge-call deadline (0 = none)
+    @JsonProperty private int judgeDeadlineMs = 45_000;      // hard per-judge-call deadline (0 = none)
     /**
      * Per-verdict deadline for a judge that starts a provider CLI process for each verdict
-     * (Claude Code, OpenCode): the process start counts against it. 0 = {@link #judgeDeadlineMs}.
+     * (Claude Code, OpenCode, agy): the process start counts against it. 0 = {@link #judgeDeadlineMs}.
      */
-    @JsonProperty private int judgeProcessDeadlineMs = 45_000;
+    @JsonProperty private int judgeProcessDeadlineMs = 60_000;
     /**
      * Reasoning effort a verdict asks for when neither the judge profile nor the vendor default
      * sets one and the judge's route offers this level; blank = the route's own default.
@@ -143,6 +144,18 @@ public class HarnessConfig {
      * it for one process, {@code on|true|1} forces it on.
      */
     @JsonProperty private boolean laneEnforcerEnabled = true;
+
+    /**
+     * Draft enforcer: ban on improvised out-of-tree drafts — shadow copies of project files
+     * ("overlays"), backup trees, hunk/draft markdown and sha256 manifests in scratch
+     * directories, copying project files out of the tree, {@code diff3} merges, and writes
+     * into the managed draft repository — pushing that work into the version-controlled,
+     * audited {@code draft} tool. Default on; enforced by
+     * {@link ai.kompile.cli.main.chat.enforcer.DraftEnforcerPolicy} inside the static shell
+     * mandate. The environment variable {@code KOMPILE_DRAFT_ENFORCER=off|false|0} disables
+     * it for one process, {@code on|true|1} forces it on.
+     */
+    @JsonProperty private boolean draftEnforcerEnabled = true;
 
     /**
      * Load config from disk, or return defaults if file doesn't exist.

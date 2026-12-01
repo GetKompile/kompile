@@ -17,8 +17,11 @@
 package ai.kompile.cli.model;
 
 import ai.kompile.cli.common.http.KompileHttpClient;
+import ai.kompile.modelmanager.KompileModelManager;
 import ai.kompile.modelmanager.ManagedModelArtifactCatalog;
 import ai.kompile.modelmanager.ManagedModelArtifactDownloader;
+import ai.kompile.modelmanager.ModelConstants;
+import ai.kompile.modelmanager.ModelDescriptor;
 import picocli.CommandLine;
 
 import java.nio.file.Path;
@@ -80,38 +83,111 @@ public class ModelDownloadCommand implements Callable<Integer> {
 
     private Integer directDownload() {
         try {
-            if (modelId == null || modelId.isBlank()) {
-                throw new IllegalArgumentException("Direct download requires --model-id");
+            String effectiveModelId = (modelId == null || modelId.isBlank()) ? null : modelId.trim();
+            String effectiveRepo = (repo == null || repo.isBlank()) ? null : repo.trim();
+            if (effectiveModelId == null && effectiveRepo == null) {
+                throw new IllegalArgumentException("Direct download requires --model-id or --repo");
             }
-            ManagedModelArtifactCatalog.Definition definition = ManagedModelArtifactCatalog.find(modelId)
-                    .orElseThrow(() -> new IllegalArgumentException(
-                            "No pinned managed component manifest is registered for model '" + modelId + "'"));
-            if (repo != null && !repo.isBlank() && !definition.repository().equals(repo.trim())) {
-                throw new IllegalArgumentException("Model '" + modelId + "' is pinned to repository "
-                        + definition.repository());
+            ManagedModelArtifactCatalog.Definition definition = effectiveModelId == null
+                    ? null : ManagedModelArtifactCatalog.find(effectiveModelId).orElse(null);
+            if (definition != null) {
+                if (effectiveRepo != null && !definition.repository().equals(effectiveRepo)) {
+                    throw new IllegalArgumentException("Model '" + effectiveModelId + "' is pinned to repository "
+                            + definition.repository());
+                }
+                if (revision != null && !revision.isBlank()
+                        && !definition.revision().equals(revision.trim())) {
+                    throw new IllegalArgumentException("Model '" + effectiveModelId + "' is pinned to revision "
+                            + definition.revision());
+                }
+                Path destination = output == null
+                        ? Path.of("data/models").resolve(effectiveModelId)
+                        : output;
+                ManagedModelArtifactDownloader.Acquisition acquired =
+                        new ManagedModelArtifactDownloader().acquire(
+                                definition, destination.toAbsolutePath().normalize(), force, dryRun);
+                System.out.println((dryRun ? "Direct download preview" : "Direct download complete")
+                        + ": modelId=" + effectiveModelId
+                        + ", repository=" + definition.repository()
+                        + ", revision=" + definition.revision()
+                        + ", modelPath=" + acquired.primaryModel()
+                        + ", tokenizerPath=" + acquired.tokenizer()
+                        + ", downloaded=" + acquired.downloaded());
+                return 0;
             }
-            if (revision != null && !revision.isBlank()
-                    && !definition.revision().equals(revision.trim())) {
-                throw new IllegalArgumentException("Model '" + modelId + "' is pinned to revision "
-                        + definition.revision());
+
+            String hfRepo = isHuggingFaceRepoId(effectiveRepo) ? effectiveRepo
+                    : isHuggingFaceRepoId(effectiveModelId) ? effectiveModelId : null;
+            if (hfRepo == null && effectiveModelId != null) {
+                ModelConstants.SameDiffLLMModelDescriptor llm =
+                        ModelConstants.getSameDiffLLMModelDescriptor(effectiveModelId);
+                if (llm != null && llm.getMetadata() != null) {
+                    Object repoMeta = llm.getMetadata().get("huggingface_repo");
+                    if (repoMeta != null && isHuggingFaceRepoId(String.valueOf(repoMeta))) {
+                        hfRepo = String.valueOf(repoMeta).trim();
+                    }
+                }
             }
-            Path destination = output == null
-                    ? Path.of("data/models").resolve(modelId)
-                    : output;
-            ManagedModelArtifactDownloader.Acquisition acquired =
-                    new ManagedModelArtifactDownloader().acquire(
-                            definition, destination.toAbsolutePath().normalize(), force, dryRun);
-            System.out.println((dryRun ? "Direct download preview" : "Direct download complete")
-                    + ": modelId=" + modelId
-                    + ", repository=" + definition.repository()
-                    + ", revision=" + definition.revision()
-                    + ", modelPath=" + acquired.primaryModel()
-                    + ", tokenizerPath=" + acquired.tokenizer()
-                    + ", downloaded=" + acquired.downloaded());
-            return 0;
+            if (hfRepo != null) {
+                KompileModelManager manager = output == null
+                        ? new KompileModelManager()
+                        : new KompileModelManager(output.toAbsolutePath().normalize());
+                Path expectedDir = manager.getPipelineModelDirectory(hfRepo);
+                if (dryRun) {
+                    System.out.println("Direct download preview: repository=" + hfRepo
+                            + ", revision=" + (revision == null || revision.isBlank() ? "main" : revision.trim())
+                            + ", destination=" + expectedDir);
+                    return 0;
+                }
+                if (force && manager.isPipelineModelCached(hfRepo)) {
+                    manager.deleteCachedPipelineModel(hfRepo);
+                }
+                String token = System.getenv("HF_TOKEN");
+                if (token == null || token.isBlank()) {
+                    token = System.getenv("HUGGING_FACE_HUB_TOKEN");
+                }
+                Path downloadedDir = manager.downloadPipelineModel(
+                        hfRepo, revision, token, System.out::println);
+                System.out.println("Direct download complete: repository=" + hfRepo
+                        + ", directory=" + downloadedDir);
+                return 0;
+            }
+
+            if (effectiveModelId != null) {
+                ModelDescriptor encoder = ModelConstants.getAnseriniEncoderModelDescriptor(effectiveModelId);
+                ModelDescriptor crossEncoder = encoder == null
+                        ? ModelConstants.getCrossEncoderModelDescriptor(effectiveModelId) : null;
+                ModelDescriptor descriptor = encoder != null ? encoder : crossEncoder;
+                if (descriptor != null) {
+                    Path baseDir = output == null
+                            ? ModelConstants.resolveBaseModelCacheDir()
+                            : output.toAbsolutePath().normalize();
+                    Path expected = baseDir.resolve(descriptor.getExpectedCacheSubpath());
+                    if (dryRun) {
+                        System.out.println("Direct download preview: modelId=" + effectiveModelId
+                                + ", modelPath=" + expected);
+                        return 0;
+                    }
+                    KompileModelManager manager = new KompileModelManager(baseDir);
+                    Path modelPath = encoder != null
+                            ? manager.ensureEncoderModelBundle(effectiveModelId).getModelPath()
+                            : manager.ensureCrossEncoderModelAvailable(effectiveModelId).getModelPath();
+                    System.out.println("Direct download complete: modelId=" + effectiveModelId
+                            + ", modelPath=" + modelPath);
+                    return 0;
+                }
+            }
+
+            throw new IllegalArgumentException(
+                    "No pinned managed component manifest, HuggingFace repository, or catalog descriptor is "
+                            + "registered for model '" + (effectiveModelId != null ? effectiveModelId : effectiveRepo) + "'");
         } catch (Exception e) {
             System.err.println("Direct download failed: " + e.getMessage());
             return 1;
         }
+    }
+
+    private static boolean isHuggingFaceRepoId(String value) {
+        return value != null && value.trim().matches("[A-Za-z0-9._-]+/[A-Za-z0-9._-]+");
     }
 }

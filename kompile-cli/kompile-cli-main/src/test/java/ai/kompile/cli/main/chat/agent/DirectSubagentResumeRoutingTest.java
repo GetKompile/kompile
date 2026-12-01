@@ -15,10 +15,12 @@ import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.render.CompactionService;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -30,6 +32,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @TemporaryUserHome
 class DirectSubagentResumeRoutingTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    @BeforeEach void subagentLogin() throws Exception { SubagentTestLogins.install("openai"); }
     private static class Captured extends RuntimeException { }
 
     @ParameterizedTest

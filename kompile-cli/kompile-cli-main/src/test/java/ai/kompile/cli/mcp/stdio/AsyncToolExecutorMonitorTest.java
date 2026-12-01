@@ -43,6 +43,62 @@ class AsyncToolExecutorMonitorTest {
     }
 
     @Test
+    void heldBatchWaitReturnsEachMemberOnceAsItEndsThenTheCombinedResult() throws Exception {
+        AsyncToolExecutor executor = new AsyncToolExecutor(null);
+        CountDownLatch slowRelease = new CountDownLatch(1);
+        try {
+            String id = executor.submit("multi_task", () -> {
+                String batch = DelegationMemberListener.backgroundBatchId();
+                executor.memberStarted(batch, "fast");
+                executor.memberStarted(batch, "slow");
+                executor.memberFinished(batch, "fast", true, "/tmp/fast.log", "fast result");
+                slowRelease.await();
+                executor.memberFinished(batch, "slow", false, null, "slow failure");
+                return ToolResult.success("multi", "combined", Map.of());
+            });
+
+            var first = executor.awaitCompletionOrMember(id, 3000);
+            assertEquals("running", first.status().status(), "the batch is still held on 'slow'");
+            assertEquals(1, first.members().size());
+            assertEquals("fast", first.members().get(0).member());
+            assertTrue(first.members().get(0).success());
+            assertEquals("fast result", first.members().get(0).output());
+            assertEquals("/tmp/fast.log", first.members().get(0).outputFile());
+            assertEquals(List.of("slow"), first.running());
+
+            var idle = executor.awaitCompletionOrMember(id, 1);
+            assertEquals("running", idle.status().status());
+            assertTrue(idle.members().isEmpty(), "a member is reported once");
+            assertEquals(List.of("slow"), idle.running());
+
+            slowRelease.countDown();
+            var next = executor.awaitCompletionOrMember(id, 3000);
+            if (!next.members().isEmpty()) {
+                assertEquals("slow", next.members().get(0).member());
+                assertFalse(next.members().get(0).success());
+                next = executor.awaitCompletionOrMember(id, 3000);
+            }
+            assertEquals("completed", next.status().status());
+            assertEquals("combined", next.status().result().getOutput());
+            assertTrue(next.members().isEmpty(), "the final status supersedes member reports");
+        } finally {
+            slowRelease.countDown();
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    void heldBatchWaitOnAnUnknownTaskIsNull() throws Exception {
+        AsyncToolExecutor executor = new AsyncToolExecutor(null);
+        try {
+            assertNull(executor.awaitCompletionOrMember("bg-missing", 1));
+            executor.memberFinished("bg-missing", "x", true, null, "ignored");
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    @Test
     void failuresAndWorkerErrorsNotifyAndRetainTheirFinalErrorResult() throws Exception {
         AsyncToolExecutor executor = new AsyncToolExecutor(null);
         CountDownLatch notified = new CountDownLatch(3);

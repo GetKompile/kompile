@@ -23,9 +23,9 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.function.Consumer;
 
-/** Recent edit calls from this session's journal; never queries or builds an index. */
-final class ChatDiffsCommand {
-    static final String USAGE = "Usage: /diffs [count] — recent session diffs, newest first (default 20; 1–100).";
+/** Recent edit calls from this session's journal; never queries or builds an index. Web input shares it. */
+public final class ChatDiffsCommand {
+    public static final String USAGE = "Usage: /diffs [count] — recent session diffs, newest first (default 20; 1–100).";
     static final int MAX_TAIL_BYTES = 8 * 1024 * 1024;
     private static final Set<String> EDIT_TOOLS = Set.of(
             "edit", "write", "patch", "apply_patch", "apply_diff", "edit_batch", "edit_patch", "write_batch",
@@ -35,7 +35,7 @@ final class ChatDiffsCommand {
     private final int maxTailBytes;
     private final TerminalRenderer renderer;
 
-    ChatDiffsCommand(TerminalRenderer renderer) {
+    public ChatDiffsCommand(TerminalRenderer renderer) {
         this(KompileHome.homeDirectory().toPath().resolve("conversations/tool-calls"), MAX_TAIL_BYTES, renderer);
     }
 
@@ -46,7 +46,7 @@ final class ChatDiffsCommand {
         this.renderer = renderer;
     }
 
-    void show(String arguments, String sessionId, Consumer<String> output) {
+    public void show(String arguments, String sessionId, Consumer<String> output) {
         String value = arguments == null ? "" : arguments.trim();
         int count = 20;
         if (!value.isEmpty()) {

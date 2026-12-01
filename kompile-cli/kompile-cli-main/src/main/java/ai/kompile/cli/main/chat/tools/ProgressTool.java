@@ -35,8 +35,10 @@ import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Predicate;
 
 /**
@@ -60,6 +62,8 @@ public class ProgressTool implements CliTool {
     /** A managed child's own task id (it records its delegations under it). */
     private static final String SUBAGENT_RUN_ENV = "KOMPILE_PARENT_TASK_ID";
     private static final String SUBAGENT_NAME_ENV = "KOMPILE_AGENT_NAME";
+    /** The orchestrator log a managed child's reports go to, when its launcher named one. */
+    private static final String SUBAGENT_REPORT_SESSION_ENV = "KOMPILE_PROGRESS_SESSION_ID";
     private static final String SESSION_PROGRESS_SUFFIX = ".progress.jsonl";
     private static final Object PROCESS_LOCK = new Object();
     private static final ObjectMapper OM = JsonUtils.standardMapper();
@@ -207,9 +211,28 @@ public class ProgressTool implements CliTool {
         String runId = SessionEnvironment.get(SUBAGENT_RUN_ENV);
         if (subagentDepth() > 0 && runId != null && !runId.isBlank()) {
             String agent = SessionEnvironment.getOrDefault(SUBAGENT_NAME_ENV, "");
-            return new Origin(sessionId, SOURCE_SUBAGENT, runId.trim(), agent);
+            String reportSession = SessionEnvironment.get(SUBAGENT_REPORT_SESSION_ENV);
+            return new Origin(reportSession != null && !reportSession.isBlank() ? reportSession.trim() : sessionId,
+                    SOURCE_SUBAGENT, runId.trim(), agent);
         }
         return new Origin(sessionId, SOURCE_AGENT, "", "");
+    }
+
+    /**
+     * The launch environment that makes a provider-run child's own Kompile tools (the MCP server
+     * Claude Code, OpenCode or agy starts with its environment) post as subagent run
+     * {@code runId} into {@code reportSessionId}'s log, where the runner's exit gate and
+     * {@code source=subagent} reads look. In-process tools get the same binding through
+     * {@link ToolContext#bindProgressReport}.
+     */
+    public static Map<String, String> subagentEnvironment(String reportSessionId, String runId, String agentName) {
+        Map<String, String> env = new LinkedHashMap<>();
+        if (runId != null && !runId.isBlank()) env.put(SUBAGENT_RUN_ENV, runId.strip());
+        if (agentName != null && !agentName.isBlank()) env.put(SUBAGENT_NAME_ENV, agentName.strip());
+        if (reportSessionId != null && !reportSessionId.isBlank()) {
+            env.put(SUBAGENT_REPORT_SESSION_ENV, reportSessionId.strip());
+        }
+        return env;
     }
 
     private static int subagentDepth() {
@@ -272,8 +295,50 @@ public class ProgressTool implements CliTool {
 
     /** Whether subagent run {@code runId} has posted a report into this session's log. */
     public static boolean hasRunReport(String sessionId, String runId) {
+        return hasRunReport(sessionId, runId, null);
+    }
+
+    /** {@link #hasRunReport(String, String)} counting only reports posted at or after {@code since}. */
+    public static boolean hasRunReport(String sessionId, String runId, Instant since) {
         if (runId == null || runId.isBlank()) return false;
-        return !latest(sessionId, 1, report -> report.fromSubagent() && runId.equals(report.runId())).isEmpty();
+        return !latest(sessionId, 1, report -> report.fromSubagent() && runId.equals(report.runId())
+                && (since == null || !postedAt(report).isBefore(since))).isEmpty();
+    }
+
+    private static Instant postedAt(Report report) {
+        try {
+            return Instant.parse(report.at());
+        } catch (RuntimeException unparsable) {
+            return Instant.EPOCH;
+        }
+    }
+
+    /** Outcome of {@link #command}: {@code valid=false} carries the usage line for a bad count. */
+    public record CommandResult(boolean valid, String text) { }
+
+    /**
+     * {@code /progress-reports [n]} and {@code /progress-reports-subagents [n]}, shared by the
+     * terminal and the web chat: the newest {@code n} (default 1) reports of the session, or only
+     * those posted by task subagents.
+     */
+    public static CommandResult command(String arguments, String sessionId, boolean subagentsOnly) {
+        String command = subagentsOnly ? "/progress-reports-subagents" : "/progress-reports";
+        String arg = arguments == null ? "" : arguments.strip();
+        int n = 1;
+        if (!arg.isEmpty()) {
+            try {
+                n = Integer.parseInt(arg);
+            } catch (NumberFormatException e) {
+                n = 0;
+            }
+            if (n < 1) return new CommandResult(false, "Usage: " + command + " [n]  (n >= 1, default 1)");
+        }
+        List<Report> reports = subagentsOnly ? latestSubagent(sessionId, n) : latest(sessionId, n);
+        if (reports.isEmpty()) {
+            return new CommandResult(true, subagentsOnly ? "No subagent progress reports in the current session."
+                    : "No progress reports in the current session.");
+        }
+        return new CommandResult(true, format(reports));
     }
 
     /** Plain-text rendering shared by the tool and {@code /progress-reports}. */

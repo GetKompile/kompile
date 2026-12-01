@@ -1048,6 +1048,248 @@ class DirectLlmClientConnectivityTest {
         }
     }
 
+    @Test
+    void anthropicLengthCutoffContinuesFromThePartialAnswerOnTheSameProvider() throws Exception {
+        List<com.fasterxml.jackson.databind.JsonNode> requests = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        TestServer fixture = startServer("/", exchange -> {
+            requests.add(mapper.readTree(exchange.getRequestBody()));
+            if (requests.size() == 1) {
+                // Pure-text answer cut by the output length limit — no tool_use
+                // block was in flight, so replaying would truncate identically.
+                respondSse(exchange, "data: {\"type\":\"content_block_delta\","
+                        + "\"delta\":{\"type\":\"text_delta\",\"text\":\"partial answer\"}}\n\n"
+                        + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n");
+            } else {
+                respondSse(exchange, protocolCompletion("anthropic", " and the rest"));
+            }
+        });
+        try (fixture; DirectLlmClient client = protocolClient("anthropic", fixture, FAST_POLICY)) {
+            StringBuilder output = new StringBuilder();
+            List<ConnectivityEvent> events = new ArrayList<>();
+            client.setOutputConsumer(output::append);
+            client.setConnectivityEventConsumer(events::add);
+            var result = client.streamChat("hello", "system", null, null);
+
+            assertFalse(result.failed, "a text-only length cutoff must continue, not fail");
+            assertEquals("partial answer and the rest", result.text);
+            assertEquals(2, requests.size(), "the continuation rides one extra request");
+            String continuationInput = requests.get(1).path("messages").toString();
+            assertTrue(continuationInput.contains("partial answer"),
+                    "the partial answer must precede the nudge as an assistant turn");
+            assertTrue(continuationInput.contains("output length limit"),
+                    "the continuation must ask the model to continue from where it stopped");
+            assertEquals(1, events.size(), "one connectivity notice for the continuation");
+            assertTrue(events.get(0).reason().contains("output length limit"));
+            assertTrue(output.toString().contains("partial answer and the rest"));
+        }
+    }
+
+    @Test
+    void anthropicLengthCutoffAfterCompleteToolCallsHandsThemToTheTurnLoop() throws Exception {
+        List<com.fasterxml.jackson.databind.JsonNode> requests = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        TestServer fixture = startServer("/", exchange -> {
+            requests.add(mapper.readTree(exchange.getRequestBody()));
+            respondSse(exchange,
+                    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\","
+                            + "\"text\":\"working on it\"}}\n\n"
+                    + "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\","
+                            + "\"id\":\"cut-call\",\"name\":\"lookup\"}}\n\n"
+                    + "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\","
+                            + "\"partial_json\":\"{\\\"q\\\":\\\"x\\\"}\"}}\n\n"
+                    + "data: {\"type\":\"content_block_stop\"}\n\n"
+                    + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n");
+        });
+        try (fixture; DirectLlmClient client = protocolClient("anthropic", fixture, FAST_POLICY)) {
+            StringBuilder output = new StringBuilder();
+            client.setOutputConsumer(output::append);
+            var result = client.streamChat("hello", "system", null, null);
+
+            assertFalse(result.failed, "a cut after complete tool_use blocks must not fail the turn");
+            assertFalse(result.isTruncatedDetected());
+            assertEquals(1, result.toolCalls.size(),
+                    "the turn continues by executing the completed calls — that IS the retry");
+            assertEquals("lookup", result.toolCalls.get(0).name);
+            assertEquals("cut-call", result.toolCalls.get(0).id);
+            assertEquals(1, requests.size(),
+                    "executing the calls continues the turn; no from-scratch replay or continuation");
+            assertTrue(output.toString().contains("working on it"));
+            assertFalse(output.toString().contains("No incomplete tool calls were executed"));
+        }
+    }
+
+    @Test
+    void anthropicLengthCutoffMidToolArgumentsStillReplaysFromScratch() throws Exception {
+        List<com.fasterxml.jackson.databind.JsonNode> requests = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        TestServer fixture = startServer("/", exchange -> {
+            requests.add(mapper.readTree(exchange.getRequestBody()));
+            if (requests.size() == 1) {
+                respondSse(exchange,
+                        "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\","
+                                + "\"id\":\"done-call\",\"name\":\"lookup\"}}\n\n"
+                        + "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\","
+                                + "\"partial_json\":\"{}\"}}\n\n"
+                        + "data: {\"type\":\"content_block_stop\"}\n\n"
+                        + "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\","
+                                + "\"id\":\"cut-call\",\"name\":\"lookup\"}}\n\n"
+                        + "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\","
+                                + "\"partial_json\":\"{\"}}\n\n"
+                        + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n");
+            } else {
+                respondSse(exchange, protocolCompletion("anthropic", "recovered"));
+            }
+        });
+        try (fixture; DirectLlmClient client = protocolClient("anthropic", fixture, FAST_POLICY)) {
+            client.setOutputConsumer(ignored -> { });
+            var result = client.streamChat("hello", "system", null, null);
+
+            assertFalse(result.failed, result.text);
+            assertEquals("recovered", result.text);
+            assertTrue(result.toolCalls.isEmpty(),
+                    "the discarded attempt's calls must never reach the agent loop");
+            assertEquals(2, requests.size(), "an incomplete tool_use cut replays from scratch");
+        }
+    }
+
+    @Test
+    void zaiRetriesRateLimitEdgeErrorTransientBodyAndNetworkErrorFinishWithBackoff() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        TestServer fixture = startServer("/chat/completions", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            switch (calls.incrementAndGet()) {
+                case 1 -> respond(exchange, 429,
+                        "{\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}");
+                case 2 -> respond(exchange, 522, "Origin connection timed out");
+                case 3 -> respond(exchange, 400,
+                        "{\"error\":{\"code\":\"1234\",\"message\":\"Network error, please try again later\"}}");
+                case 4 -> respondSse(exchange,
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"network_error\"}]}\n\n");
+                default -> respondSse(exchange, completion("zai-recovered"));
+            }
+        });
+        ProviderConnectivityPolicy zaiFastPolicy = new ProviderConnectivityPolicy(
+                Duration.ofSeconds(1), Duration.ofSeconds(3), Duration.ofMillis(120),
+                Duration.ofSeconds(1), 6, Duration.ofMillis(1), Duration.ofMillis(16));
+        try (fixture; DirectLlmClient client = protocolClient("zai", fixture, zaiFastPolicy)) {
+            List<ConnectivityEvent> events = new ArrayList<>();
+            StringBuilder output = new StringBuilder();
+            client.setConnectivityEventConsumer(events::add);
+            client.setOutputConsumer(output::append);
+
+            var result = client.streamChat("hello", "system", null, null);
+
+            assertFalse(result.failed, result.text);
+            assertEquals("zai-recovered", result.text);
+            assertEquals("zai-recovered", output.toString());
+            assertEquals(5, calls.get());
+            assertEquals(4, events.size());
+            assertEquals(Duration.ofMillis(1), events.get(0).delay());
+            assertEquals(Duration.ofMillis(2), events.get(1).delay());
+            assertEquals(Duration.ofMillis(4), events.get(2).delay());
+            assertEquals(Duration.ofMillis(8), events.get(3).delay());
+        }
+    }
+
+    @Test
+    void zaiMidAnswerIdleTimeoutWithToolsResumesWithBackoffAndPartialAssistantContext() throws Exception {
+        List<com.fasterxml.jackson.databind.JsonNode> requests = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        com.fasterxml.jackson.databind.node.ArrayNode tools = mapper.createArrayNode();
+        tools.addObject().put("name", "read_file").put("description", "read")
+                .putObject("inputSchema").put("type", "object");
+        TestServer fixture = startServer("/chat/completions", exchange -> {
+            requests.add(mapper.readTree(exchange.getRequestBody()));
+            if (requests.size() == 1) {
+                exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+                exchange.sendResponseHeaders(200, 0);
+                exchange.getResponseBody().write(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"partial zai\"}}]}\n\n"
+                                .getBytes(StandardCharsets.UTF_8));
+                exchange.getResponseBody().flush();
+                sleep(5_000);
+                exchange.close();
+            } else {
+                respondSse(exchange, completion(" finished"));
+            }
+        });
+        ProviderConnectivityPolicy zaiFastPolicy = new ProviderConnectivityPolicy(
+                Duration.ofSeconds(1), Duration.ofSeconds(3), Duration.ofMillis(100),
+                Duration.ofSeconds(1), 4, Duration.ofMillis(2), Duration.ofMillis(16));
+        try (fixture; DirectLlmClient client = protocolClient("zai", fixture, zaiFastPolicy)) {
+            List<ConnectivityEvent> events = new ArrayList<>();
+            StringBuilder output = new StringBuilder();
+            client.setConnectivityEventConsumer(events::add);
+            client.setOutputConsumer(output::append);
+
+            var result = client.streamChat("hello", "system", tools, null);
+
+            assertFalse(result.failed, result.text);
+            assertEquals("partial zai finished", result.text);
+            assertEquals(2, requests.size());
+            assertEquals(1, events.size());
+            assertTrue(events.get(0).delay().toMillis() >= 2);
+            String resumed = requests.get(1).path("messages").toString();
+            assertTrue(resumed.contains("\"role\":\"assistant\",\"content\":\"partial zai\""),
+                    "continuation must include the partial assistant output before the continue prompt: " + resumed);
+            assertTrue(resumed.contains("Continue exactly where you stopped"), resumed);
+        }
+    }
+
+    @Test
+    void zaiSilentDropWithToolsAndTransientContinuation429RetriesWithBackoffWithoutDuplicatingNudge()
+            throws Exception {
+        List<com.fasterxml.jackson.databind.JsonNode> requests = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        com.fasterxml.jackson.databind.node.ArrayNode tools = mapper.createArrayNode();
+        tools.addObject().put("name", "read_file").put("description", "read")
+                .putObject("inputSchema").put("type", "object");
+        TestServer fixture = startServer("/chat/completions", exchange -> {
+            requests.add(mapper.readTree(exchange.getRequestBody()));
+            switch (requests.size()) {
+                case 1 -> respondSse(exchange,
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"first half\"}}]}\n\n");
+                case 2 -> respond(exchange, 429,
+                        "{\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}");
+                default -> respondSse(exchange, completion(" second half"));
+            }
+        });
+        ProviderConnectivityPolicy zaiFastPolicy = new ProviderConnectivityPolicy(
+                Duration.ofSeconds(1), Duration.ofSeconds(3), Duration.ofMillis(150),
+                Duration.ofSeconds(1), 5, Duration.ofMillis(1), Duration.ofMillis(16));
+        try (fixture; DirectLlmClient client = protocolClient("zai", fixture, zaiFastPolicy)) {
+            List<ConnectivityEvent> events = new ArrayList<>();
+            client.setConnectivityEventConsumer(events::add);
+            client.setOutputConsumer(ignored -> { });
+
+            var result = client.streamChat("hello", "system", tools, null);
+
+            assertFalse(result.failed, result.text);
+            assertEquals("first half second half", result.text);
+            assertEquals(3, requests.size());
+            assertEquals(2, events.size());
+            assertEquals(Duration.ofMillis(1), events.get(0).delay());
+            assertEquals(Duration.ofMillis(2), events.get(1).delay());
+            assertEquals(requests.get(1).path("messages"), requests.get(2).path("messages"),
+                    "retrying a failed continuation must not duplicate the continuation prompt");
+        }
+    }
+
+    @Test
+    void switchingProviderOnExistingClientUpdatesConnectivityPolicyForZai() {
+        ChatConfig liveConfig = new ChatConfig("kompile-local", "", "local-model", "http://127.0.0.1:1");
+        try (DirectLlmClient client = new DirectLlmClient(liveConfig, new ObjectMapper())) {
+            assertEquals(ProviderConnectivityPolicy.forProvider("kompile-local"),
+                    client.getConnectivityPolicy());
+            ChatConfig zaiConfig = new ChatConfig("zai", "key", "glm-5.4", ZaiChatProvider.SUBSCRIPTION_BASE_URL);
+            liveConfig.applyLlmSettingsFrom(zaiConfig);
+            assertEquals(ProviderConnectivityPolicy.forProvider("zai"),
+                    client.getConnectivityPolicy());
+            assertEquals(6, client.getConnectivityPolicy().maxAttempts());
+        }
+    }
+
     private static DirectLlmClient protocolClient(String provider, TestServer server,
                                                   ProviderConnectivityPolicy policy) {
         return new DirectLlmClient(new ChatConfig(

@@ -67,7 +67,6 @@ class JudgeBackendFactoryTest {
         JudgeDefaults.save(ChatConfig.Scope.PROJECT, project, "openai",
                 new JudgeDefaults.Selection("gpt-5.6-sol", "high"));
         ChatConfig main = new ChatConfig("openai-codex", "test-key", "gpt-6-astra", "http://unused.invalid");
-        main.setAuthenticationMethod("api-key");
         main.setThinking("max");
         try (var judge = JudgeBackendFactory.createDirectJudgeClient(
                 main, null, null, null, null, new ObjectMapper(), project)) {
@@ -116,8 +115,10 @@ class JudgeBackendFactoryTest {
     @Test
     void mainChatFactoryUsesOwningProjectRatherThanProcessDirectory() throws Exception {
         Path owner = project.resolve("other-project");
-        selectProfile(project, "custom", "ambient-model", null);
-        selectProfile(owner, "custom", "owner-model", "minimal");
+        JudgeDefaults.save(ChatConfig.Scope.PROJECT, project, "custom",
+                new JudgeDefaults.Selection("ambient-model", null));
+        JudgeDefaults.save(ChatConfig.Scope.PROJECT, owner, "custom",
+                new JudgeDefaults.Selection("owner-model", "minimal"));
         ChatConfig main = new ChatConfig("custom", null, "main-model", "http://unused.invalid");
         main.setThinking("high");
         HarnessConfig config = new HarnessConfig();
@@ -140,9 +141,8 @@ class JudgeBackendFactoryTest {
     }
 
     @Test
-    void headlessFactoryUsesProjectProfileForDedicatedAndInheritedRoutes() throws Exception {
+    void headlessFactoryUsesSharedProfileForDedicatedAndInheritedRoutes() throws Exception {
         Path owner = project.resolve("other-project");
-        selectProfile(project, "custom", "ambient-model", null);
         selectProfile(owner, "custom", "owner-model", "minimal");
         HarnessConfig config = new HarnessConfig();
         config.setJudgeMode("remote");
@@ -165,7 +165,7 @@ class JudgeBackendFactoryTest {
         } finally {
             backend.close();
         }
-        new ChatConfig("custom", null, "main-model", "http://project-route.invalid").saveProject(owner);
+        new ChatConfig("custom", null, "main-model", "http://project-route.invalid").saveGlobal();
         config.setJudgeProvider(null);
         config.setJudgeBaseUrl(null);
         config.setJudgeModel(null);
@@ -181,8 +181,10 @@ class JudgeBackendFactoryTest {
     @Test
     void cliAndServerFactoriesRetainProjectScopeWithoutLaunchingAnything() throws Exception {
         Path owner = project.resolve("other-project");
-        selectProfile(project, "kompile", "ambient-model", null);
-        selectProfile(owner, "kompile", "owner-model", null);
+        JudgeDefaults.save(ChatConfig.Scope.PROJECT, project, "kompile",
+                new JudgeDefaults.Selection("ambient-model", null));
+        JudgeDefaults.save(ChatConfig.Scope.PROJECT, owner, "kompile",
+                new JudgeDefaults.Selection("owner-model", null));
         selectProfile(owner, "codex", "o3", null);
         HarnessConfig config = new HarnessConfig();
         config.setJudgeMode("auto-server");
@@ -272,7 +274,6 @@ class JudgeBackendFactoryTest {
     void directJudgeClientIsIsolatedLowLatencyAndDoesNotMutateMainChatConfig() {
         ChatConfig main = new ChatConfig(
                 "openai-codex", "test-token", "gpt-6-astra", "http://unused.invalid");
-        main.setAuthenticationMethod("api-key");
         main.setThinking("ultra");
 
         try (DirectLlmClient judge = JudgeBackendFactory.createDirectJudgeClient(

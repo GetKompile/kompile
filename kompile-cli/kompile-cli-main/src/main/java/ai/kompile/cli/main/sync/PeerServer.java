@@ -19,13 +19,21 @@ public final class PeerServer implements AutoCloseable {
     private final ThreadPoolExecutor worker;
     private final Set<SSLSocket> clients = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
+    private final Supplier<ObjectNode> discoveryPayload;
     public PeerServer(String bind, int port, SSLContext context, String token,
                       Supplier<Function<JsonNode, ObjectNode>> handlers) throws IOException {
+        this(bind, port, context, token, handlers, null);
+    }
+    public PeerServer(String bind, int port, SSLContext context, String token,
+                      Supplier<Function<JsonNode, ObjectNode>> handlers,
+                      Supplier<ObjectNode> discoveryPayload) throws IOException {
         if (token == null || !token.matches("[A-Fa-f0-9]{64}")) throw new IllegalArgumentException("Invalid listener token.");
+        this.discoveryPayload = discoveryPayload;
         server = (SSLServerSocket) context.getServerSocketFactory().createServerSocket();
+        server.setReuseAddress(true);
         server.setEnabledProtocols(new String[]{"TLSv1.3", "TLSv1.2"});
-        server.bind(new InetSocketAddress(bind, port), 8);
-        worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8), runnable -> {
+        server.bind(new InetSocketAddress(bind, port), 16);
+        worker = new ThreadPoolExecutor(2, 8, 60L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16), runnable -> {
             Thread thread = new Thread(runnable, "peer-session"); thread.setDaemon(true); return thread;
         });
         byte[] secret = token.getBytes(StandardCharsets.UTF_8);
@@ -50,19 +58,36 @@ public final class PeerServer implements AutoCloseable {
             String first = PeerConnection.readLine(input, 4096);
             if (first == null) return;
             JsonNode auth = SyncProtocol.mapper().readTree(first);
+            if (auth != null && "discover".equals(auth.path("op").asText()) && auth.path("id").asInt(-1) == 0) {
+                if (discoveryPayload == null) {
+                    send(output, SyncProtocol.error(0,
+                            "Auto-discovery is disabled on this peer listener. Pass --fingerprint and --token-file explicitly, or restart listener with broadcast enabled."));
+                } else {
+                    ObjectNode payload = discoveryPayload.get();
+                    payload.put("ok", true).put("id", 0);
+                    send(output, payload);
+                }
+                return;
+            }
             boolean allowed = auth != null && "auth".equals(auth.path("op").asText()) && auth.path("id").asInt(-1) == 0
                     && auth.path("token").isTextual()
                     && MessageDigest.isEqual(secret, auth.path("token").asText().getBytes(StandardCharsets.UTF_8));
             send(output, allowed ? SyncProtocol.ok(0) : SyncProtocol.error(0, "Authentication rejected."));
             if (!allowed) return;
-            socket.setSoTimeout(60_000);
+            socket.setSoTimeout(300_000);
             // No inventory scans/handler construction until authentication has succeeded.
             Function<JsonNode, ObjectNode> handler = handlers.get();
-            for (int count = 0; count < 10_000; count++) {
-                String line = PeerConnection.readLine(input); if (line == null) return;
-                JsonNode request = SyncProtocol.mapper().readTree(line);
-                if (request == null || !request.isObject() || !request.path("id").isIntegralNumber() || !request.path("id").canConvertToInt()) return;
-                send(output, handler.apply(request));
+            try {
+                for (int count = 0; count < 10_000; count++) {
+                    String line = PeerConnection.readLine(input); if (line == null) return;
+                    JsonNode request = SyncProtocol.mapper().readTree(line);
+                    if (request == null || !request.isObject() || !request.path("id").isIntegralNumber() || !request.path("id").canConvertToInt()) return;
+                    send(output, handler.apply(request));
+                }
+            } finally {
+                if (handler instanceof AutoCloseable closeable) {
+                    try { closeable.close(); } catch (Exception ignored) { }
+                }
             }
         } catch (Exception ignored) {
             // Never log credentials, payloads, or backend output on a network parsing failure.

@@ -52,6 +52,26 @@ class ContinueDetectorTest {
     }
 
     @Test
+    void promiseThatWaitsOnAnOutsideEventIsNotAStall() {
+        // Real closings that drew five auto-replies in a row during a 6-minute redeploy.
+        for (String waiting : new String[]{
+                "The redeploy is running as `proc-004`. It usually takes 4-6 minutes, and I'll be woken when it exits.",
+                "Nothing is pending.\n\nWhen it finishes I'll report the jar swaps and the doctor result.",
+                "No errors so far. Past runs took 4-6 minutes in total, and I'll report the result as soon as it exits.",
+                "The log is quiet while the jar is written. When the redeploy exits, I'll post the result.",
+                "Past redeploys took 4-6 minutes. If this one goes well beyond that, I'll take a thread dump and find out why.",
+                "Tests are running in proc-007. I'll summarize once the build completes."}) {
+            assertNull(ContinueDetector.promisedAction(waiting), waiting);
+        }
+
+        // A promise of work the agent could do now is still a stall, conditions elsewhere or not.
+        assertNotNull(ContinueDetector.promisedAction("The build finished. Now I'll fix the failing test."));
+        assertNotNull(ContinueDetector.promisedAction("Let me run the build after I fix the import."));
+        assertNotNull(ContinueDetector.promisedAction("If needed I said I would check. Let me check the logs."),
+                "only the closing sentence decides");
+    }
+
+    @Test
     void closingQuestionBelongsToTheKeywordLane() {
         assertNull(ContinueDetector.promisedAction("I can fix this. Shall I proceed?"),
                 "asking for input is not a silent stop");

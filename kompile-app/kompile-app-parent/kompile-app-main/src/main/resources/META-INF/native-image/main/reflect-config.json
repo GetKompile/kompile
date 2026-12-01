@@ -8274,6 +8274,13 @@
   "methods":[{"name":"<init>","parameterTypes":[] }]
 },
 {
+  "name":"ai.kompile.core.agent.CliAgentRegistry$InstallDef",
+  "allDeclaredFields":true,
+  "queryAllDeclaredMethods":true,
+  "queryAllDeclaredConstructors":true,
+  "methods":[{"name":"<init>","parameterTypes":[] }]
+},
+{
   "name":"ai.kompile.core.agent.CliAgentRunner",
   "queryAllDeclaredMethods":true,
   "queryAllPublicMethods":true

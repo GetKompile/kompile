@@ -321,7 +321,8 @@ public final class WebModelCatalog {
         candidate.setProvider(wireProvider);
         candidate.setModel(model);
         candidate.setThinking(null);
-        boolean sameProvider = config != null && wireProvider.equalsIgnoreCase(config.getProvider());
+        boolean sameProvider = config != null && (wireProvider.equalsIgnoreCase(config.getProvider())
+                || wireProvider.equalsIgnoreCase(config.routeProvider()));
         candidate.setFastMode(sameProvider && config.isFastMode() && candidate.supportsFastMode());
         if (!sameProvider) {
             candidate.setApiKey(null);

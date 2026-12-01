@@ -4,6 +4,7 @@ import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -30,6 +31,13 @@ import static org.junit.jupiter.api.Assertions.*;
 class ExecJsonEventsTest {
 
     private final ObjectMapper mapper = new ObjectMapper();
+
+    /** These runs check the event stream; the memory mandate's corrections are tested elsewhere. */
+    private static void optOutOfMemoryMandate() throws Exception {
+        EnforcerConfig optOut = new EnforcerConfig();
+        optOut.setMemoryBeforeResponse(false);
+        optOut.saveUser();
+    }
 
     @Test
     void session_hasTypeAndFields() throws Exception {
@@ -222,6 +230,7 @@ class ExecJsonEventsTest {
             throws Exception {
         String previousHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.resolve("home").toString());
+        optOutOfMemoryMandate();
         AtomicReference<JsonNode> requestBody = new AtomicReference<>();
         HttpServer server = startSseServer(requestBody, """
                 event: start
@@ -287,6 +296,7 @@ class ExecJsonEventsTest {
     void headlessServerErrorIsTerminalFailure(@TempDir Path tempDir) throws Exception {
         String previousHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.resolve("home").toString());
+        optOutOfMemoryMandate();
         HttpServer server = startSseServer(new AtomicReference<>(), """
                 event: error
                 data: {"message":"agent unavailable"}
@@ -318,6 +328,7 @@ class ExecJsonEventsTest {
             throws Exception {
         String previousHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.resolve("home").toString());
+        optOutOfMemoryMandate();
         AtomicReference<Map<String, List<String>>> headers = new AtomicReference<>();
         AtomicReference<JsonNode> requestBody = new AtomicReference<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -361,7 +372,7 @@ class ExecJsonEventsTest {
             assertEquals("Bearer codex-access", firstHeader(headers.get(), "Authorization"));
             assertEquals("account-123", firstHeader(headers.get(), "chatgpt-account-id"));
             assertEquals("gpt-5.6-terra", requestBody.get().path("model").asText());
-            assertEquals("openai-codex", events.get(0).metadata().get("provider"));
+            assertEquals("openai", events.get(0).metadata().get("provider"));
             assertEquals("oauth", events.get(0).metadata().get("auth"));
             assertEquals(HeadlessRunEvent.Type.RUN_COMPLETED,
                     events.get(events.size() - 1).type());
@@ -386,6 +397,7 @@ class ExecJsonEventsTest {
             throws Exception {
         String previousHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.resolve("home").toString());
+        optOutOfMemoryMandate();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/chat/completions", exchange -> {
             byte[] response = "{\"error\":{\"message\":\"bad credential\"}}"
@@ -424,6 +436,7 @@ class ExecJsonEventsTest {
             throws Exception {
         String previousHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.resolve("home").toString());
+        optOutOfMemoryMandate();
         Files.writeString(tempDir.resolve(".mcp.json"), """
                 {"mcpServers":{"required":{"command":"/missing/required-mcp","required":true}}}
                 """);
@@ -456,6 +469,7 @@ class ExecJsonEventsTest {
         PrintStream previousOut = System.out;
         PrintStream previousErr = System.err;
         System.setProperty("user.home", tempDir.resolve("home").toString());
+        optOutOfMemoryMandate();
         HttpServer server = startSseServer(new AtomicReference<>(), """
                 event: chunk
                 data: "machine readable"
@@ -500,6 +514,7 @@ class ExecJsonEventsTest {
             throws Exception {
         String previousHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.resolve("home").toString());
+        optOutOfMemoryMandate();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/agents/chat/stream", exchange -> {
             exchange.getRequestBody().readAllBytes();

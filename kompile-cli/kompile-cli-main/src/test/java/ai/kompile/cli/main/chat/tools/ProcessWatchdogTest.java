@@ -35,6 +35,56 @@ class ProcessWatchdogTest {
         return new ProcessLeaseRegistry(leases, leases.resolve("process-watchdog.log"));
     }
 
+    private static ProcessLeaseRegistry.Candidate candidate(String id, long rssMb, long declaredMb, Instant started) {
+        ProcessLeaseRegistry.Lease lease = new ProcessLeaseRegistry.Lease(Path.of(id + ".json"), 1, null, "s", id,
+                2, started, id, null, declaredMb);
+        return new ProcessLeaseRegistry.Candidate(lease, ProcessHandle.current(), rssMb);
+    }
+
+    @Test
+    void pressureKillsOverDeclaredFirstThenUndeclaredThenNewestDeclared() {
+        Instant base = Instant.parse("2026-11-25T00:00:00Z");
+        var oldBuild = candidate("old-build", 30_000, 40_000, base);
+        var newBatch = candidate("new-batch", 6_000, 8_000, base.plusSeconds(600));
+        var bigUndeclared = candidate("big-undeclared", 9_000, 0, base);
+        var smallUndeclared = candidate("small-undeclared", 2_000, 0, base);
+        var overBy2 = candidate("over-by-2g", 10_000, 8_000, base);
+        var overBy5 = candidate("over-by-5g", 13_000, 8_000, base);
+
+        var order = ProcessLeaseRegistry.orderForKill(List.of(
+                oldBuild, newBatch, bigUndeclared, smallUndeclared, overBy2, overBy5));
+
+        assertEquals(List.of("over-by-5g", "over-by-2g", "big-undeclared", "small-undeclared",
+                        "new-batch", "old-build"),
+                order.stream().map(c -> c.lease().processId()).toList(),
+                "a long build within its declaration is the last resort, not the first");
+    }
+
+    @Test
+    void killNoticeNamesTheDeclaration() {
+        Instant now = Instant.now();
+        assertEquals("it used 13000 MB against a declared 8000 MB",
+                ProcessLeaseRegistry.victimReason(candidate("a", 13_000, 8_000, now)));
+        assertEquals("it was the largest undeclared background command tree (9000 MB)",
+                ProcessLeaseRegistry.victimReason(candidate("b", 9_000, 0, now)));
+        assertEquals("it was the most recently started tree (6000 MB, declared 8000 MB)",
+                ProcessLeaseRegistry.victimReason(candidate("c", 6_000, 8_000, now)));
+    }
+
+    @Test
+    void leaseRoundTripsItsDeclaredRam() throws Exception {
+        ProcessLeaseRegistry registry = registry();
+        Process sleeper = new ProcessBuilder("sleep", "30").start();
+        try {
+            Instant start = sleeper.info().startInstant().orElseThrow();
+            registry.register("s", "proc-1", sleeper.toHandle(), start, "sleep 30", null, 8192);
+            ProcessLeaseRegistry fresh = registry();
+            assertEquals(8192, fresh.list().get(0).declaredRamMb());
+        } finally {
+            sleeper.destroyForcibly();
+        }
+    }
+
     private static void await(BooleanSupplier condition, String what) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (!condition.getAsBoolean()) {
@@ -88,7 +138,7 @@ class ProcessWatchdogTest {
             assertEquals(BackgroundProcessManager.ProcessState.KILLED, build.getState());
             assertTrue(build.getTerminationReason().startsWith("System resource pressure: ram 95.00%"),
                     build.getTerminationReason());
-            assertTrue(reasons.get(0).contains("largest background command tree"), reasons.get(0));
+            assertTrue(reasons.get(0).contains("largest undeclared background command tree"), reasons.get(0));
             await(() -> tree.stream().noneMatch(ProcessHandle::isAlive), "the whole tree to die");
             assertTrue(Files.readString(build.getOutputFile()).contains(ProcessLeaseRegistry.LOG_PREFIX + "killed: System resource pressure"));
             assertEquals(1, notices.size(), "the killing session's user hears about it too");

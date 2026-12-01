@@ -112,4 +112,17 @@ public class JudgementRecord {
 
     /** Raw judge response text (JUDGE_* phases); truncated. This is the LLM judge transcript. */
     private String judgeRawResponse;
+
+    /** Optional per-verdict token usage & cost metadata for cost breakdowns. */
+    private Long inputTokens;
+    private Long outputTokens;
+    private Long cacheReadTokens;
+    private Long cacheWriteTokens;
+    private Double costUsd;
+
+    /** Non-secret credential route used for this verdict (e.g. {@code oauth:work}, {@code native}). */
+    private String authSource;
+
+    /** Optional error classification when the judge failed: TIMEOUT | AUTH | RATE_LIMIT | ERROR. */
+    private String errorKind;
 }

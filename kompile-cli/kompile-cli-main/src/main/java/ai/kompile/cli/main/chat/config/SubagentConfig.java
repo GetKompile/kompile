@@ -4,6 +4,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.chat.SessionModelLadder.ModelRung;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -14,12 +15,13 @@ import java.util.List;
 import java.util.regex.Pattern;
 
 /** User-wide admission policy, reloaded for each new child run. Existing runs are not killed. */
-public record SubagentConfig(int maxConcurrent, List<String> bannedModels,
+public record SubagentConfig(int maxConcurrent, int maxConcurrentPerSession, List<String> bannedModels,
                              boolean failoverEnabled, List<ModelRung> failoverRungs) {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     public SubagentConfig {
         if (maxConcurrent < -1) throw new IllegalArgumentException("maxConcurrent must be -1 (unlimited), 0 (disabled), or a positive integer");
+        if (maxConcurrentPerSession < -1) throw new IllegalArgumentException("maxConcurrentPerSession must be -1 (unlimited), 0 (disabled), or a positive integer");
         if (bannedModels == null) throw new IllegalArgumentException("bannedModels must be an array of glob patterns");
         bannedModels = bannedModels.stream().map(pattern -> {
             if (pattern == null || pattern.isBlank()) throw new IllegalArgumentException("Model ban patterns cannot be blank");
@@ -33,7 +35,17 @@ public record SubagentConfig(int maxConcurrent, List<String> bannedModels,
     }
 
     public SubagentConfig(int maxConcurrent, List<String> bannedModels) {
-        this(maxConcurrent, bannedModels, true, List.of());
+        this(maxConcurrent, -1, bannedModels, true, List.of());
+    }
+
+    public SubagentConfig(int maxConcurrent, int maxConcurrentPerSession, List<String> bannedModels) {
+        this(maxConcurrent, maxConcurrentPerSession, bannedModels, true, List.of());
+    }
+
+    /** Compat: legacy 4-field construction keeps per-session accounting unlimited. */
+    public SubagentConfig(int maxConcurrent, List<String> bannedModels,
+                          boolean failoverEnabled, List<ModelRung> failoverRungs) {
+        this(maxConcurrent, -1, bannedModels, failoverEnabled, failoverRungs);
     }
 
     public static SubagentConfig defaults() { return new SubagentConfig(-1, List.of()); }
@@ -50,6 +62,12 @@ public record SubagentConfig(int maxConcurrent, List<String> bannedModels,
                 var value = root.get("maxConcurrent");
                 if (!value.isIntegralNumber() || !value.canConvertToInt()) throw new IllegalArgumentException("maxConcurrent must be an integer");
                 max = value.intValue();
+            }
+            int perSession = -1;
+            if (root.has("maxConcurrentPerSession")) {
+                var value = root.get("maxConcurrentPerSession");
+                if (!value.isIntegralNumber() || !value.canConvertToInt()) throw new IllegalArgumentException("maxConcurrentPerSession must be an integer");
+                perSession = value.intValue();
             }
             var patterns = new java.util.ArrayList<String>();
             if (root.has("bannedModels")) {
@@ -74,7 +92,7 @@ public record SubagentConfig(int maxConcurrent, List<String> bannedModels,
                             text(rung, "authenticationMethod")));
                 }
             }
-            return new SubagentConfig(max, patterns, enabled, rungs);
+            return new SubagentConfig(max, perSession, patterns, enabled, rungs);
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid subagent configuration at " + path + ": " + e.getMessage(), e);
         }
@@ -90,24 +108,41 @@ public record SubagentConfig(int maxConcurrent, List<String> bannedModels,
     public void save(Path path) throws IOException {
         Path target = path.toAbsolutePath();
         Files.createDirectories(target.getParent());
+        // Preserve keys this record does not model (harness policy: defaultTokenBudget,
+        // defaultContextCeilingTok, defaultWallClockMinutes, workerAutoResume,
+        // workerResumeGraceSeconds) — a settings rewrite must never silently drop the
+        // subagent budget/wall-clock/resume configuration.
+        ObjectNode root = null;
+        if (Files.exists(target)) {
+            try {
+                JsonNode existing = JSON.readTree(target.toFile());
+                if (existing != null && existing.isObject()) root = (ObjectNode) existing;
+            } catch (Exception ignored) {
+                // An unreadable previous file is replaced below.
+            }
+        }
+        if (root == null) root = JSON.createObjectNode();
+        // Tree serialization also works in the native CLI without registering this record for reflection.
         Path temp = Files.createTempFile(target.getParent(), "subagent-config-", ".tmp");
         try {
-            // Tree serialization also works in the native CLI without registering this record for reflection.
-            var root = JSON.createObjectNode().put("maxConcurrent", maxConcurrent);
-            var patterns = root.putArray("bannedModels");
-            bannedModels.forEach(patterns::add);
-            root.put("failoverEnabled", failoverEnabled);
-            var rungs = root.putArray("failoverRungs");
-            for (ModelRung rung : failoverRungs) {
-                // Explicit allowlist: references only, never credential values or reflective serialization.
-                var entry = rungs.addObject().put("model", rung.model());
-                if (rung.provider() != null) entry.put("provider", rung.provider());
-                if (rung.credentialName() != null) entry.put("credentialName", rung.credentialName());
-                if (rung.label() != null) entry.put("label", rung.label());
-                if (rung.thinking() != null) entry.put("thinking", rung.thinking());
-                if (rung.authenticationMethod() != null) entry.put("authenticationMethod", rung.authenticationMethod());
-            }
-            JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), root);
+        root.put("maxConcurrent", maxConcurrent);
+        root.put("maxConcurrentPerSession", maxConcurrentPerSession);
+        var patterns = root.withArray("bannedModels");
+        patterns.removeAll();
+        bannedModels.forEach(patterns::add);
+        root.put("failoverEnabled", failoverEnabled);
+        var rungs = root.withArray("failoverRungs");
+        rungs.removeAll();
+        for (ModelRung rung : failoverRungs) {
+            // Explicit allowlist: references only, never credential values or reflective serialization.
+            var entry = rungs.addObject().put("model", rung.model());
+            if (rung.provider() != null) entry.put("provider", rung.provider());
+            if (rung.credentialName() != null) entry.put("credentialName", rung.credentialName());
+            if (rung.label() != null) entry.put("label", rung.label());
+            if (rung.thinking() != null) entry.put("thinking", rung.thinking());
+            if (rung.authenticationMethod() != null) entry.put("authenticationMethod", rung.authenticationMethod());
+        }
+        JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), root);
             try { Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
             catch (AtomicMoveNotSupportedException e) { Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING); }
         } finally { Files.deleteIfExists(temp); }

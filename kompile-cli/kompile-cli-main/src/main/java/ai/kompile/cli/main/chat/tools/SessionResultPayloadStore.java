@@ -43,8 +43,7 @@ final class SessionResultPayloadStore {
     }
 
     static void safe(Path file) throws IOException {
-        for (Path p = file.toAbsolutePath(); p != null; p = p.getParent())
-            if (Files.isSymbolicLink(p)) throw new IOException("Symlinked payload path: " + p);
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(file, "Symlinked payload path");
     }
 
     private static MessageDigest digest() {

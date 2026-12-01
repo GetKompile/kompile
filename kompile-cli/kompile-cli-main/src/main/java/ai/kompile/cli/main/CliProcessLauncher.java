@@ -126,8 +126,8 @@ public final class CliProcessLauncher {
         return new Launcher(JavaRuntimeLocator.javaExecutable(), args);
     }
 
-    /** The default heap cap: min(8 GiB, 25% of RAM), as in kompile.sh. */
-    private static final long DEFAULT_MAX_HEAP_MB = 8192;
+    /** The default heap cap: min(2 GiB, 25% of RAM), as in kompile.sh. */
+    private static final long DEFAULT_MAX_HEAP_MB = 2048;
 
     /** Keep in sync with kompile-dist/src/main/scripts/kompile.sh; native children are untouched. */
     static List<String> jvmMemoryArguments(Map<String, String> environment) {
@@ -138,10 +138,35 @@ public final class CliProcessLauncher {
         List<String> args = new ArrayList<>();
         args.add("-Xms" + firstNonBlank(environment.get("KOMPILE_CLI_INITIAL_HEAP"), "64m"));
         args.add("-XX:G1PeriodicGCInterval=" + firstNonBlank(environment.get("KOMPILE_CLI_IDLE_GC_MS"), "60000"));
+        // Tighter heap-free ratios let periodic idle GC actually uncommit unused G1 regions.
+        args.add("-XX:MinHeapFreeRatio=15");
+        args.add("-XX:MaxHeapFreeRatio=30");
+        // Cap ergonomic GC and JIT threads so CLI/MCP JVMs on high-core hosts do not spawn
+        // dozens of background threads and per-thread glibc malloc arenas.
+        String gcThreads = firstNonBlank(environment.get("KOMPILE_CLI_GC_THREADS"), "2");
+        if (!"off".equals(gcThreads)) {
+            args.add("-XX:ParallelGCThreads=" + gcThreads);
+            args.add("-XX:ConcGCThreads=1");
+            args.add("-XX:G1ConcRefinementThreads=" + gcThreads);
+            args.add("-XX:CICompilerCount=2");
+        }
         String maxHeap = firstNonBlank(environment.get("KOMPILE_CLI_MAX_HEAP"));
         if (maxHeap == null && totalRamMb > 0) maxHeap = Math.min(DEFAULT_MAX_HEAP_MB, totalRamMb / 4) + "m";
         if (maxHeap != null && !maxHeap.equals("off")) args.add("-Xmx" + maxHeap);
         return List.copyOf(args);
+    }
+
+    /** Apply glibc arena and trim defaults to a child JVM process environment when unset. */
+    public static void applyChildMemoryEnvironment(Map<String, String> environment) {
+        if (environment == null) return;
+        String arenaMax = firstNonBlank(environment.get("KOMPILE_CLI_MALLOC_ARENA_MAX"), "2");
+        if (!"off".equals(arenaMax)) {
+            environment.putIfAbsent("MALLOC_ARENA_MAX", arenaMax);
+        }
+        String trimThreshold = firstNonBlank(environment.get("KOMPILE_CLI_MALLOC_TRIM_THRESHOLD"), "131072");
+        if (!"off".equals(trimThreshold)) {
+            environment.putIfAbsent("MALLOC_TRIM_THRESHOLD_", trimThreshold);
+        }
     }
 
     private static long totalRamMb() {

@@ -62,7 +62,7 @@ public final class ModelRouteCatalog {
         ChatConfig current = configuration.get();
         Map<String, ChatProvider> providers = new LinkedHashMap<>();
         ChatProviderRegistry.all().forEach(p -> providers.put(p.id(), p));
-        for (String alias : List.of("openai-codex", "kompile-local")) {
+        for (String alias : List.of("kompile-local")) {
             ChatProvider p = ChatProviderRegistry.find(alias);
             if (p != null) providers.putIfAbsent(p.id(), p);
         }
@@ -79,7 +79,9 @@ public final class ModelRouteCatalog {
 
     /** The explicit auth routes a provider offers; empty when it has only its default login. */
     public static List<String> authenticationMethods(String provider) {
-        return ChatConfig.isClaudeCliNativeProvider(provider) ? List.of("oauth", "native", "api-key") : List.of();
+        if (ChatConfig.isClaudeCliNativeProvider(provider)) return List.of("oauth", "native", "api-key");
+        // OpenAI: the API key by default, oauth for the ChatGPT login (Codex Responses route).
+        return "openai".equalsIgnoreCase(provider) ? List.of("api-key", "oauth") : List.of();
     }
 
     /**
@@ -91,6 +93,10 @@ public final class ModelRouteCatalog {
      */
     public Models models(String provider, String authenticationMethod, String query) throws DiscoveryException {
         String providerId = provider == null ? "" : provider.strip().toLowerCase(Locale.ROOT);
+        if (ChatConfig.isLegacyOpenAiSubscriptionProvider(providerId)) {
+            providerId = "openai";
+            if (authenticationMethod == null || authenticationMethod.isBlank()) authenticationMethod = "oauth";
+        }
         if (providerId.isEmpty()) {
             throw new IllegalArgumentException("provider is required for action=models; call action=providers to list ids");
         }
@@ -115,7 +121,7 @@ public final class ModelRouteCatalog {
     /** The same discovery delegation performs for the route. */
     public static ModelDiscovery.Result discover(ChatConfig route) {
         if (route.isClaudeCliNative()) return ModelDiscoveryHttp.discoverClaudeCliResult(route);
-        return ModelDiscoveryHttp.discoverResultWithAuth(route.getProvider(), route.resolveRequestAuth(), route.getBaseUrl());
+        return ModelDiscoveryHttp.discoverResultWithAuth(route.routeProvider(), route.resolveRequestAuth(), route.getBaseUrl());
     }
 
     private static ChatConfig route(ChatConfig current, String provider, String auth) {

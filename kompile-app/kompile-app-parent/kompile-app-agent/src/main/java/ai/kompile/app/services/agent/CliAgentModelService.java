@@ -16,6 +16,7 @@
 package ai.kompile.app.services.agent;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentModelDiscovery;
@@ -971,12 +972,36 @@ public class CliAgentModelService {
         }
     }
 
+    /** {@link #probeOneModel} for agy: the tiny prompt as one ACP turn on {@code model}. */
+    private ModelOutcome probeOverAcp(AgentProvider agent, String model) {
+        String raw;
+        try {
+            raw = subprocessExecutor.runAcpTurn(agent, model, "Reply with the single token OK.", true, false, null,
+                    PROBE_TIMEOUT_SECONDS, "probe-acp-" + UUID.randomUUID(), new ConcurrentHashMap<>(),
+                    event -> { }).text();
+        } catch (AgyAcpSession.TurnFailedException e) {
+            raw = e.kind() == AgyAcpSession.TurnFailedException.Kind.TIMED_OUT
+                    ? "timed out after " + PROBE_TIMEOUT_SECONDS + "s" : "Error: " + e.getMessage();
+        } catch (AgyAcpSession.NotStartedException e) {
+            raw = "Error: " + e.getMessage();
+        }
+        return classifyOutcome(raw, raw == null || raw.trim().isEmpty());
+    }
+
     /**
      * Probe a single model with a tiny prompt and classify the raw output. Bounds itself with a
      * wall-clock timeout and force-kills the subprocess on timeout so a hung model can't block the
      * pre-flight. Never throws — returns {@link ModelOutcome#ERROR} on any failure.
      */
     private ModelOutcome probeOneModel(AgentProvider agent, String model) {
+        String googleRefusal = subprocessExecutor.automatedGoogleLoginRefusal(agent, "Kompile's model probe");
+        if (googleRefusal != null) {
+            log.warn("probeOneModel: not probing '{}': {}", model, googleRefusal);
+            return ModelOutcome.UNAUTHORIZED;
+        }
+        if (subprocessExecutor.runsOnAcp(agent)) {
+            return probeOverAcp(agent, model);
+        }
         Process proc = null;
         ExecutorService reader = null;
         try {

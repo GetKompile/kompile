@@ -64,6 +64,8 @@ public final class FakeClaudeCode {
             #!/usr/bin/env bash
             DIR='@DIR@'
             printf '%s\\n' "$*" >> "$DIR/argv.log"
+            printf '%s\\n' "${CLAUDE_CODE_DISABLE_AUTO_MEMORY:-unset}" >> "$DIR/auto-memory.log"
+            printf '%s\\n' "${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-unset}" >> "$DIR/advisor.log"
             SESSION=
             RESUMED=
             INSTRUCTIONS=
@@ -73,7 +75,7 @@ public final class FakeClaudeCode {
               case "${args[i]}" in
                 --session-id) SESSION="${args[i+1]}" ;;
                 --resume) SESSION="${args[i+1]}"; RESUMED=1 ;;
-                --append-system-prompt-file) INSTRUCTIONS="${args[i+1]}" ;;
+                --append-system-prompt-file|--system-prompt-file) INSTRUCTIONS="${args[i+1]}" ;;
               esac
             done
             emit() { printf '%s\\n' "$1"; }
@@ -213,6 +215,16 @@ public final class FakeClaudeCode {
     /** One line per process started: its arguments. */
     public List<String> argv() throws IOException {
         return lines("argv.log");
+    }
+
+    /** One line per process started: its CLAUDE_CODE_DISABLE_AUTO_MEMORY value, or {@code unset}. */
+    public List<String> autoMemoryDisabled() throws IOException {
+        return lines("auto-memory.log");
+    }
+
+    /** One line per process started: its CLAUDE_CODE_DISABLE_ADVISOR_TOOL value, or {@code unset}. */
+    public List<String> advisorDisabled() throws IOException {
+        return lines("advisor.log");
     }
 
     /** Every line written to the processes' input, parsed. */

@@ -33,6 +33,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -85,6 +86,7 @@ class SubagentEditLockReleaseTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        SubagentTestLogins.install("custom");
         project = Files.createDirectories(directory.resolve("project"));
         coordinator = new CoordinationStateManager(project, SESSION, mapper, directory.resolve("system-activity"));
         tools.register(new EditCoordinatorTool(coordinator));

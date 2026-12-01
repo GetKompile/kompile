@@ -25,7 +25,7 @@ import java.util.concurrent.Callable;
 @CommandLine.Command(name = "kompile-components",mixinStandardHelpOptions = false)
 public class InstallKompileComponents implements Callable<Integer> {
     @CommandLine.Option(names = {"--kompileGitUrl"},description = "The git URL to use for kompile",required = false)
-    private String kompileGitUrl = "https://github.com/KonduitAI/kompile";
+    private String kompileGitUrl = "https://github.com/GetKompile/kompile";
 
     @CommandLine.Option(names = {"--kompileLocation"},description = "The path to clone the kompile repository to",required = false)
     private String kompileLocation = "";

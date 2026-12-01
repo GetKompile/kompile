@@ -17,7 +17,10 @@
 package ai.kompile.cli.main.chat.mcp;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.TranscriptLogScope;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.mcp.PlatformHooksInstaller;
 import com.fasterxml.jackson.core.JsonParser;
@@ -50,6 +53,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -259,6 +263,12 @@ public class McpToolInjection {
             // connected there would delegate outside the team's rules.
             sseUrl = null;
         }
+        boolean agy = agent.contains("agy") || agent.contains("antigravity");
+        if (agy) {
+            // Antigravity reaches a remote server over Streamable HTTP only, and kompile-app's
+            // endpoint is SSE: agy always gets the stdio server.
+            sseUrl = null;
+        }
         String mode = (sseUrl != null && !sseUrl.isBlank()) ? "sse" : "stdio";
 
         // For stdio mode, resolve the CLI launcher. Codex also requires this
@@ -278,8 +288,8 @@ public class McpToolInjection {
             return injectForClaudeLaunch(normalizedWd, launcher, sseUrl);
         } else if (agent.contains("codex")) {
             return injectForCodexLaunch(normalizedWd, launcher);
-        } else if (agent.contains("agy") || agent.contains("antigravity")) {
-            return injectForAgy(normalizedWd, launcher, sseUrl);
+        } else if (agy) {
+            return injectForAgy(launcher);
         } else if (agent.contains("gemini")) {
             return injectForGeminiLaunch(normalizedWd, launcher, sseUrl);
         } else if (agent.contains("opencode")) {
@@ -374,12 +384,18 @@ public class McpToolInjection {
      * rules (native {@code bash} denied) go with it, and {@link #OPENCODE_SHELL_GATE_ENV} arms
      * the guard plugin's shell lockout. Gemini CLI: make the
      * launch's config its system settings ({@link #applyGeminiLaunchEnvironment}). Any other
-     * file leaves {@code environment} alone.
+     * file leaves {@code environment} alone, apart from the temp-directory variables every
+     * launch gets ({@link #applyKompileTmp}).
      *
      * @param environment the environment the agent will be launched with
      */
     public static void applyLaunchEnvironment(Map<String, String> environment, Path injectedSettingsFile) {
         if (environment == null) {
+            return;
+        }
+        applyKompileTmp(environment);
+        if (isAgyMcpConfig(injectedSettingsFile)) {
+            applyAgyServerEnvironment(environment, agyServerEnvironment(null));
             return;
         }
         String prefix = launchConfigPrefix(injectedSettingsFile);
@@ -408,6 +424,30 @@ public class McpToolInjection {
                     + injectedSettingsFile + ": " + e.getMessage());
         }
     }
+
+    /**
+     * Point an agent launch's temp-directory variables at Kompile's tmp, so the commands its
+     * native shell tool runs ({@code mktemp}, {@code tempfile}, {@code ${TMPDIR:-/tmp}} scripts)
+     * never write to {@code /tmp}. The scratch dir is the parent chat's session tmp when the
+     * launch carries {@code KOMPILE_PARENT_SESSION_ID}, else {@code ~/.kompile/tmp}. A launch
+     * whose {@code TMPDIR} already lies in the Kompile home keeps it.
+     */
+    static void applyKompileTmp(Map<String, String> environment) {
+        String current = environment.get("TMPDIR");
+        if (current != null && !current.isBlank()) {
+            try {
+                Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+                if (Path.of(current).toAbsolutePath().normalize().startsWith(home)) return;
+            } catch (RuntimeException invalid) {
+                // Replaced below.
+            }
+        }
+        String session = environment.get(PARENT_SESSION_ENV);
+        if (session == null || session.isBlank()) session = System.getenv(PARENT_SESSION_ENV);
+        SessionTmpPaths.applyTmpEnvironment(environment, session);
+    }
+
+    private static final String PARENT_SESSION_ENV = "KOMPILE_PARENT_SESSION_ID";
 
     /** The launch's {@code OPENCODE_CONFIG_CONTENT} object; a new one when it holds none. */
     private static ObjectNode openCodeConfigContent(Map<String, String> environment) {
@@ -921,6 +961,7 @@ public class McpToolInjection {
                 if (hooks != null && hooks.isObject()) {
                     removeKompileMatchersFromArray((ObjectNode) hooks, "PreToolUse");
                     removeKompileMatchersFromArray((ObjectNode) hooks, "PostToolUse");
+                    removeKompileMatchersFromArray((ObjectNode) hooks, "Stop");
                 }
             } else {
                 settings = OM.createObjectNode();
@@ -976,6 +1017,22 @@ public class McpToolInjection {
             mandateMatcher.put("matcher", ".*");
             mandateMatcher.putArray("hooks").addObject().put("type", "command")
                     .put("command", gateShell + " || exit 2").put("timeout", 30);
+
+            // Memory mandate: Claude Code asks this hook before ending a turn; exit 2 keeps the
+            // turn open until the agent has called memory. The hook reads the project's
+            // enforcer config itself, so /enforcer memory off takes effect without a relaunch.
+            // Any other failure exit lets the turn end (fail open), unlike the pre-tool gate.
+            List<String> memoryHookCommand = launcher == null
+                    ? List.of("kompile", ai.kompile.cli.main.chat.enforcer.MemoryResponseHook.ARGUMENT)
+                    : launcher.withArgs(List.of(ai.kompile.cli.main.chat.enforcer.MemoryResponseHook.ARGUMENT));
+            ArrayNode stopArray = hooks.has("Stop") && hooks.get("Stop").isArray()
+                    ? (ArrayNode) hooks.get("Stop")
+                    : hooks.putArray("Stop");
+            stopArray.addObject().putArray("hooks").addObject().put("type", "command")
+                    .put("command", memoryHookCommand.stream()
+                            .map(arg -> "'" + arg.replace("'", "'\"'\"'") + "'")
+                            .collect(java.util.stream.Collectors.joining(" ")))
+                    .put("timeout", 30);
 
             ArrayNode postArray = hooks.has("PostToolUse") && hooks.get("PostToolUse").isArray()
                     ? (ArrayNode) hooks.get("PostToolUse")
@@ -1098,11 +1155,11 @@ public class McpToolInjection {
         ArrayNode array = (ArrayNode) arr;
         for (int i = array.size() - 1; i >= 0; i--) {
             JsonNode entry = array.get(i);
-            if (entry.isObject() && entry.has("matcher")) {
-                String matcher = entry.get("matcher").asText("");
-                if (matcher.contains("kompile") || hasKompileHookCommand(entry)) {
-                    array.remove(i);
-                }
+            if (!entry.isObject()) continue;
+            // Stop hooks carry no matcher; they are recognised by their command alone.
+            String matcher = entry.path("matcher").asText("");
+            if (matcher.contains("kompile") || hasKompileHookCommand(entry)) {
+                array.remove(i);
             }
         }
     }
@@ -1115,7 +1172,8 @@ public class McpToolInjection {
         for (JsonNode hook : hooks) {
             String command = hook.path("command").asText("");
             if (command.contains("[kompile]") || command.contains("Kompile MCP")
-                    || command.contains(ai.kompile.cli.main.chat.enforcer.ShellMandateHook.ARGUMENT)) {
+                    || command.contains(ai.kompile.cli.main.chat.enforcer.ShellMandateHook.ARGUMENT)
+                    || command.contains(ai.kompile.cli.main.chat.enforcer.MemoryResponseHook.ARGUMENT)) {
                 return true;
             }
         }
@@ -1342,7 +1400,7 @@ public class McpToolInjection {
     public static String probeOutput(Duration timeout, String... command) {
         Path output = null;
         try {
-            output = Files.createTempFile("kompile-agent-probe-", ".txt");
+            output = SessionTmpPaths.createTempFile("kompile-agent-probe-", ".txt");
             Process process = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(output.toFile())
@@ -1474,34 +1532,119 @@ public class McpToolInjection {
 
     /**
      * Antigravity reads its MCP servers from the user-wide
-     * {@code ~/.gemini/config/mcp_config.json}, which every project shares.
+     * {@code ~/.gemini/config/mcp_config.json}, which every project and every live agy shares:
+     * over ACP it reads no {@code .agents/mcp_config.json} of its working directory or of an
+     * added one (agy 1.5.18, verified live). So the Kompile server written there is the same for
+     * every session ({@link #writeAgyConfig}), and each agy launch makes it its own: agy starts
+     * a stdio server in agy's working directory with agy's environment, where the launch puts
+     * the transcript and workflow identity ({@link #agyServerEnvironment}).
      */
-    private static Path injectForAgy(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
-                                     String sseUrl) throws IOException {
-        return acquireSharedSettings(agyMcpConfig(),
-                settingsFile -> writeAgyConfig(settingsFile, workingDir, launcher, sseUrl));
+    private static Path injectForAgy(McpToolInjectionSupport.CliLauncher launcher) throws IOException {
+        return acquireSharedSettings(agyMcpConfig(), settingsFile -> writeAgyConfig(settingsFile, launcher));
+    }
+
+    /**
+     * The environment an agy launch carries for the Kompile server agy starts from the shared
+     * config: the transcript this process is writing and the workflow identity
+     * ({@code workflowEnvironment}, else this process's own). The entry names neither, so two
+     * sessions sharing the file never trade identities.
+     */
+    public static Map<String, String> agyServerEnvironment(Map<String, String> workflowEnvironment) {
+        Map<String, String> environment = new LinkedHashMap<>(workflowEnvironment != null
+                ? workflowEnvironment : WorkflowSessionContext.inheritableEnvironment());
+        String transcriptId = TranscriptLogScope.currentTranscriptId();
+        if (transcriptId != null && !transcriptId.isBlank()) {
+            environment.put(TranscriptLogScope.TRANSCRIPT_ID_ENV, transcriptId.trim());
+        }
+        return environment;
+    }
+
+    /**
+     * Give an agy launch its Kompile server's identity ({@link #agyServerEnvironment}): the
+     * transcript replaces an inherited one, while a workflow identity the launch already
+     * carries (a delegate's) is kept.
+     */
+    public static void applyAgyServerEnvironment(Map<String, String> environment,
+                                                 Map<String, String> serverEnvironment) {
+        if (environment == null || serverEnvironment == null) return;
+        serverEnvironment.forEach((name, value) -> {
+            if (TranscriptLogScope.TRANSCRIPT_ID_ENV.equals(name)) environment.put(name, value);
+            else environment.putIfAbsent(name, value);
+        });
     }
 
     static Path agyMcpConfig() {
         return Path.of(System.getProperty("user.home"), ".gemini", "config", "mcp_config.json");
     }
 
-    /** Antigravity's entry for a server it reaches over SSE names the endpoint {@code serverUrl}. */
-    private static Path writeAgyConfig(Path settingsFile, Path workingDir,
-                                       McpToolInjectionSupport.CliLauncher launcher,
-                                       String sseUrl) throws IOException {
+    private static boolean isAgyMcpConfig(Path settingsFile) {
+        return settingsFile != null && settingsFile.toAbsolutePath().normalize()
+                .equals(agyMcpConfig().toAbsolutePath().normalize());
+    }
+
+    /** The custom agent a Kompile worker runs as on Antigravity: no Antigravity tool, only Kompile's. */
+    public static final String AGY_WORKER_AGENT = "kompile-worker";
+
+    /**
+     * The Kompile-owned workspace an Antigravity worker launches with ({@code --agent
+     * kompile-worker --add-dir <workspace>}): {@code .agents/agents/kompile-worker.md} with
+     * {@code tools: []}, so agy declares none of its own tools to the model (its
+     * {@code manage_task} stays; it cannot be removed). Verified over ACP against agy 1.5.18.
+     * <p>
+     * The worker's Kompile server is the shared one ({@link #injectForAgy}): agy loads an added
+     * directory's custom agent over ACP but not its {@code .agents/mcp_config.json}.
+     */
+    public static Path agyWorkerWorkspace() throws IOException {
+        Path workspace = KompileHome.homeDirectory().toPath().resolve("guards").resolve("agy-worker");
+        Path agents = workspace.resolve(".agents");
+        Files.createDirectories(agents.resolve("agents"));
+        writeIfDifferent(agents.resolve("agents").resolve(AGY_WORKER_AGENT + ".md"), """
+                ---
+                name: kompile-worker
+                description: A Kompile worker. Its tools are the Kompile MCP server's.
+                tools: []
+                mainAgent: true
+                subagent: false
+                ---
+
+                # System Prompt
+                You are a Kompile worker. Your tools are Kompile's MCP tools: the ones named
+                mcp_kompile_<tool> are loaded; call any other Kompile tool listed for the kompile
+                server through call_mcp_tool with ServerName "kompile".
+                """);
+        return workspace;
+    }
+
+    private static void writeIfDifferent(Path file, String content) throws IOException {
+        if (Files.isRegularFile(file) && content.equals(Files.readString(file))) return;
+        Path temp = Files.createTempFile(file.getParent(), file.getFileName().toString(), ".tmp");
+        try {
+            Files.writeString(temp, content);
+            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    /**
+     * Antigravity's Kompile entry, the same for every session: the stdio server with no working
+     * directory, transcript or workflow identity of its own ({@link #injectForAgy}). The tools
+     * agy's denied built-ins redirect to are declared up front ({@code mcp_kompile_<tool>}); the
+     * rest of Kompile's stay lazy behind {@code call_mcp_tool}.
+     */
+    private static Path writeAgyConfig(Path settingsFile, McpToolInjectionSupport.CliLauncher launcher)
+            throws IOException {
         ObjectNode root = loadSettingsForInjection(settingsFile);
         ObjectNode servers = root.has("mcpServers") && root.get("mcpServers").isObject()
                 ? (ObjectNode) root.get("mcpServers") : root.putObject("mcpServers");
-        String mode;
-        if (sseUrl != null && !sseUrl.isBlank()) {
-            servers.putObject("kompile").put("serverUrl", sseUrl);
-            mode = "sse";
-        } else {
-            mode = putServerEntry(servers, workingDir, launcher, null);
-        }
+        ObjectNode kompile = servers.putObject("kompile");
+        kompile.put("command", launcher.command());
+        ArrayNode args = kompile.putArray("args");
+        launcher.serverArgs().forEach(args::add);
+        ObjectNode eager = kompile.putObject("tools");
+        for (String tool : AgyNativeToolGuard.kompileTools()) eager.putObject(tool).put("eager", true);
         Files.writeString(settingsFile, OM.writerWithDefaultPrettyPrinter().writeValueAsString(root));
-        McpDiagnostics.log("[MCP] Injected kompile MCP tools (" + mode + ") into Antigravity config " + settingsFile);
+        McpDiagnostics.log("[MCP] Injected kompile MCP tools (stdio) into Antigravity config " + settingsFile);
         return settingsFile;
     }
 

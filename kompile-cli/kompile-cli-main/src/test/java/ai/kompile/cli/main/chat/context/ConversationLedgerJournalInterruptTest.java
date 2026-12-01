@@ -21,7 +21,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Turn cancellation leaves the writing thread's interrupt flag set while the chat
  * loop keeps appending (INC-a925609eb468). Every FileChannel operation then fails
  * with a message-less {@link java.nio.channels.ClosedByInterruptException}, and a
- * mid-write interrupt used to poison the journal until process restart.
+ * mid-write interrupt used to poison the journal until process restart. The
+ * restart handoff leaves the same stale flag on the first append after a resume,
+ * where refusing the append DROPPED the record: the persisted ledger diverged
+ * from the wire history and every later replay missed the provider's prompt
+ * cache and re-prefilled the whole conversation as one cache write. Appends now
+ * run interrupt-free with the signal restored afterwards; only an interrupt
+ * landing mid-write still fails, via the rollback path.
  */
 @TemporaryUserHome
 class ConversationLedgerJournalInterruptTest {
@@ -37,19 +43,18 @@ class ConversationLedgerJournalInterruptTest {
     }
 
     @Test
-    void anInterruptedThreadFailsWithADescribedErrorAndNeverPoisonsTheJournal() throws Exception {
+    void anInterruptedThreadPersistsTheRecordAndRestoresTheFlag() throws Exception {
         ConversationLedgerJournal journal = journal("interrupt-" + UUID.randomUUID());
         journal.open();
 
         Thread.currentThread().interrupt();
-        IOException refused = assertThrows(IOException.class,
-                () -> journal.append(0, 1, "event", event(1)));
-        assertNotNull(refused.getMessage(), "the surfaced failure must explain itself");
-        assertTrue(refused.getMessage().contains("interrupted"), refused.getMessage());
-
-        Thread.interrupted();
-        assertDoesNotThrow(() -> journal.append(0, 1, "event", event(1)),
-                "the same-version retry must succeed once the flag is cleared");
+        try {
+            assertDoesNotThrow(() -> journal.append(0, 1, "event", event(1)),
+                    "a stale interrupt flag must not drop the record: a skipped append "
+                    + "leaves a hole that the next replay diverges from");
+        } finally {
+            assertTrue(Thread.interrupted(), "the interrupt signal must be restored after the append");
+        }
         assertDoesNotThrow(() -> journal.append(1, 2, "event", event(2)),
                 "no poisoning: later versions still commit");
     }
@@ -77,21 +82,14 @@ class ConversationLedgerJournalInterruptTest {
     }
 
     @Test
-    void theLedgerSurfacesTheUnderlyingPersistFailure() {
+    void theLedgerPersistsThroughAStaleInterruptAndKeepsTheSignal() {
         ConversationLedger ledger = new ConversationLedger(JsonUtils.standardMapper());
         ledger.configureSession("ledger-interrupt-" + UUID.randomUUID());
 
         Thread.currentThread().interrupt();
-        IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> ledger.append(CompactionService.ConversationEntry.user("hello")));
-        assertTrue(failure.getMessage().contains("durably append"), failure.getMessage());
-        assertNotNull(failure.getCause(), "the surfaced error must chain the underlying cause");
-        assertTrue(String.valueOf(failure.getCause().getMessage()).contains("interrupted"),
-                String.valueOf(failure.getCause().getMessage()));
-
-        Thread.interrupted();
         assertDoesNotThrow(() -> ledger.append(CompactionService.ConversationEntry.user("hello")),
-                "the retry after the flag clears must persist and clear the failure");
+                "a stale interrupt must not drop the durable append");
+        assertTrue(Thread.interrupted(), "the interrupt signal must survive the append");
         assertTrue(ledger.snapshot().activeEntries().stream()
                 .anyMatch(entry -> "hello".equals(entry.content)));
     }

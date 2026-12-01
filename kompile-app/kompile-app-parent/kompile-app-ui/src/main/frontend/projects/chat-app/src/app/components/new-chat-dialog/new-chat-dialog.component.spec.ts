@@ -1,13 +1,18 @@
-import { Component, Input } from '@angular/core';
+import { Component, EventEmitter, Input, Output } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { NewChatDialogComponent, ChatSetupCatalog } from './new-chat-dialog.component';
-import { CliTerminalConsoleComponent } from '../cli-terminal-console/cli-terminal-console.component';
+import { CliTerminalConsoleComponent, CliTerminalLaunchRequest, CliTerminalView } from '../cli-terminal-console/cli-terminal-console.component';
 
 @Component({selector: 'app-cli-terminal-console', standalone: true, template: '<p>Complete CLI wizard</p>'})
-class TerminalStub { @Input() workingDirectory = ''; @Input() visible = true; }
+class TerminalStub {
+  @Input() workingDirectory = '';
+  @Input() visible = true;
+  @Input() launchRequest?: CliTerminalLaunchRequest | null;
+  @Output() commandExited = new EventEmitter<CliTerminalView>();
+}
 
 describe('NewChatDialogComponent', () => {
   let fixture: ComponentFixture<NewChatDialogComponent>;

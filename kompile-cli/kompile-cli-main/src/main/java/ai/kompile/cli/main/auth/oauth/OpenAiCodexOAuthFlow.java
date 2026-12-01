@@ -375,10 +375,10 @@ public final class OpenAiCodexOAuthFlow implements OAuthProviderFlow {
         long expiresAtSeconds = exp.asLong();
         long nowSeconds = System.currentTimeMillis() / 1000L;
         if (expiresAtSeconds <= nowSeconds + TOKEN_EXPIRY_SKEW_SECONDS) {
-            String message = "The stored OpenAI Codex access token expired on "
+            String message = "The stored OpenAI ChatGPT access token expired on "
                     + (expiresAtSeconds >= 0 && expiresAtSeconds <= Long.MAX_VALUE / 1000L
                     ? Instant.ofEpochMilli(expiresAtSeconds * 1000L) : "an invalid date")
-                    + "; run 'kompile auth login openai-codex' to sign in again";
+                    + "; run 'kompile auth login openai --oauth' to sign in again";
             if (expiresAtSeconds <= nowSeconds) {
                 throw new OAuthCredentialLifecycle.ReauthenticationRequiredException(message);
             }

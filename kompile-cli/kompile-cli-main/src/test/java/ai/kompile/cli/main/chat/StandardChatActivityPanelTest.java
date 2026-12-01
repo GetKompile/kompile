@@ -1841,6 +1841,44 @@ class StandardChatActivityPanelTest {
         }
     }
 
+    @Test
+    void deleteOnARunningMcpShellCallRowStopsTheCall(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path workspace) throws Exception {
+        BackgroundTaskManager tasks = new BackgroundTaskManager();
+        try (BackgroundProcessManager processes = new BackgroundProcessManager("chat-session", workspace)) {
+            StatusBar bar = new StatusBar(tasks, processes, null, new TerminalRenderer(false));
+            StandardChatActivityPanel panel = new StandardChatActivityPanel(tasks, processes, bar, () -> 6);
+            String input = "{\"command\":\"mvn -q install\",\"description\":\"install\"}";
+            panel.recordToolStart("toolu_build", "mcp__kompile__build", input);
+            var log = workspace.resolve("toolcall.log");
+            java.nio.file.Files.writeString(log, "[INFO] Building\n");
+            var callLog = processes.upsertShared("shared-mcp-1-toolcall-9", "mvn -q install", "build: install", -1,
+                    java.time.Instant.now(), BackgroundProcessManager.ProcessState.RUNNING, null, null, log,
+                    Map.of("sharedProcessId", "toolcall-9", "parentSessionId", "chat-session",
+                            "kind", StandardChatActivityPanel.TOOL_CALL_PROCESS_KIND));
+
+            var inspectOnly = toolItem(panel, "tool:toolu_build");
+            assertNotNull(inspectOnly);
+            assertFalse(inspectOnly.killable(), "without an owner to ask, the row cannot promise a stop");
+            assertTrue(panel.killByKey("tool:toolu_build").contains("Esc"),
+                    "a running call nobody can stop points at the turn interrupt");
+
+            List<String> stopped = new java.util.concurrent.CopyOnWriteArrayList<>();
+            processes.setSharedCanceller(callLog.getId(), entry -> stopped.add(entry.getId()));
+            var row = toolItem(panel, "tool:toolu_build");
+            assertTrue(row.killable(), "the running call's row is Delete-targetable: " + row);
+
+            String result = panel.killByKey("tool:toolu_build");
+            assertEquals(List.of(callLog.getId()), stopped, "Delete must ask the owning server to stop the call");
+            assertTrue(result.contains("stop requested for toolcall-9"), result);
+
+            panel.recordToolComplete("toolu_build", "mcp__kompile__build", input,
+                    ToolResult.error("aborted"));
+            var ended = toolItem(panel, "tool:toolu_build");
+            assertTrue(ended == null || !ended.killable(), "an ended call has nothing left to stop: " + ended);
+        }
+    }
+
     private static StandardChatActivityPanel.ActivityItem toolItem(StandardChatActivityPanel panel, String key) {
         return panel.activityItems().stream().filter(item -> item.key().equals(key)).findFirst().orElse(null);
     }

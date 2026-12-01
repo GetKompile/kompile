@@ -199,6 +199,9 @@ public class DiffIndexTool {
         m.put("filePath", entry.getFilePath());
         m.put("toolName", entry.getToolName());
         m.put("diffType", entry.getDiffType());
+        if (entry.getModel() != null) m.put("model", entry.getModel());
+        if (entry.getDraftId() != null) m.put("draftId", entry.getDraftId());
+        if (entry.getCommitId() != null) m.put("commitId", entry.getCommitId());
         m.put("linesAdded", entry.getLinesAdded());
         m.put("linesRemoved", entry.getLinesRemoved());
         m.put("timestamp", entry.getTimestamp());

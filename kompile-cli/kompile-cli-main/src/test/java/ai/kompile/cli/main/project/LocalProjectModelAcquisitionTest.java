@@ -1,10 +1,12 @@
 /* Copyright 2025 Kompile Inc. Licensed under Apache-2.0. */
 package ai.kompile.cli.main.project;
 
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.modelmanager.registry.RegistryService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -14,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@TemporaryUserHome
 class LocalProjectModelAcquisitionTest {
 
     @TempDir
@@ -88,5 +91,57 @@ class LocalProjectModelAcquisitionTest {
         assertEquals("RUNTIME", inventory.get("artifactStage"));
         assertEquals("NOT_PROBED", inventory.get("runtimeStatus"));
         assertEquals(true, inventory.get("ready"));
+    }
+
+    @Test
+    void huggingFaceAndCatalogEncoderDryRunsResolveWithoutProjectMutation() throws Exception {
+        LocalProjectModelAcquisition.Result hfPreview = LocalProjectModelAcquisition.acquire(
+                tempDir, "Qwen/Qwen2.5-0.5B-Instruct-GGUF", Map.of(), false, true);
+        assertEquals("preview", hfPreview.disposition());
+        assertTrue(hfPreview.dryRun());
+        assertFalse(hfPreview.downloaded());
+        assertFalse(Files.exists(tempDir.resolve("kompile.project.json")));
+
+        LocalProjectModelAcquisition.Result catalogPreview = LocalProjectModelAcquisition.acquire(
+                tempDir, "bge-base-en-v1.5", Map.of(), false, true);
+        assertEquals("preview", catalogPreview.disposition());
+        assertTrue(catalogPreview.modelPath().toString().contains("bge-base-en-v1.5"));
+        assertFalse(Files.exists(tempDir.resolve("kompile.project.json")));
+    }
+
+    @Test
+    void bootstrapResolvesInstalledSharedModelsAndExternalRegisteredLocalArtifacts() throws Exception {
+        Path sharedChatDir = Files.createDirectories(
+                Path.of(System.getProperty("user.home")).resolve(".kompile/models/chat/sample-qwen"));
+        Path sharedGguf = Files.writeString(sharedChatDir.resolve("sample-qwen.gguf"), "weights");
+        Files.writeString(sharedChatDir.resolve("tokenizer.json"), "{}");
+
+        // No kompile.project.json in tempDir: shared installed model must resolve normally!
+        LocalProjectModelBootstrap.ResolvedProjectModel shared =
+                LocalProjectModelBootstrap.ensure(tempDir, "sample-qwen", Map.of(), false);
+        assertEquals("shared", shared.disposition());
+        assertEquals(sharedGguf.toAbsolutePath().normalize(), shared.modelPath());
+        assertFalse(Files.exists(tempDir.resolve("kompile.project.json")));
+
+        // An unknown unregistered model must still fail with model_runtime guidance.
+        IOException missing = assertThrows(IOException.class, () ->
+                LocalProjectModelBootstrap.ensure(tempDir, "nonexistent-local-model", Map.of(), false));
+        assertTrue(missing.getMessage().contains("model_runtime"), missing.getMessage());
+
+        // External absolute localPath imported into project must also resolve back through inventory/ensure.
+        Path externalDir = Files.createTempDirectory("external-gguf-");
+        try {
+            Path externalGguf = Files.writeString(externalDir.resolve("external.gguf"), "weights");
+            Files.writeString(externalDir.resolve("tokenizer.json"), "{}");
+            LocalProjectModelAcquisition.acquire(
+                    tempDir, "ext-model", Map.of("localPath", externalDir.toString()), false, false);
+            LocalProjectModelBootstrap.ResolvedProjectModel resolvedExt =
+                    LocalProjectModelBootstrap.ensure(tempDir, "ext-model", Map.of(), false);
+            assertEquals(externalGguf.toAbsolutePath().normalize(), resolvedExt.modelPath());
+        } finally {
+            Files.deleteIfExists(externalDir.resolve("external.gguf"));
+            Files.deleteIfExists(externalDir.resolve("tokenizer.json"));
+            Files.deleteIfExists(externalDir);
+        }
     }
 }

@@ -385,7 +385,8 @@ public final class SubagentResumeService {
         String error = tryLock(sessionId);
         if (error != null) return "Subagent " + sessionId + " is live or unavailable; cancel it before pruning: " + error;
         try {
-            for (String suffix : List.of(".txt", ".ledger.jsonl", ".subagent.json", ".runs.json")) {
+            for (String suffix : List.of(".txt", ".ledger.jsonl", ".ledger.jsonl.budget.json", ".ledger.jsonl.system.txt",
+                    ".subagent.json", ".runs.json")) {
                 try {
                     Files.deleteIfExists(conversationsDir.resolve(sessionId + suffix));
                 } catch (IOException e) {

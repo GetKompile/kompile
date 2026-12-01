@@ -95,6 +95,14 @@ export interface SessionConfigSnapshot {
   failover?: CommandEventData;
 }
 
+/** One event of a timeline follow (the terminal's /timeline follow): a journal page, or the end and why. */
+export interface TimelineFollowEvent {
+  type: 'timeline' | 'timeline_end';
+  text?: string;
+  reason?: string;
+  at?: string;
+}
+
 /**
  * The session's insight rows from GET /agents/chat/session-insights: the rows the terminal's
  * dashboard area shows (judge flags, tool counts and latency, the last test milestone, crawl
@@ -129,6 +137,15 @@ export interface InsightsTopicReport {
   chart?: ToolCallChart;
   /** Local tool measurements, never combined with the provider/model execution ledger. */
   usage?: ToolUsageReport;
+}
+
+/** Result of a read-only CLI report query (/cost, /usage, /dashboard) from /agents/chat/insights/*. */
+export interface HarnessReportCommandResult {
+  ok: boolean;
+  command: string;
+  status: string;
+  text: string;
+  data?: any;
 }
 
 export interface ToolTokenMeasurement {
@@ -2282,6 +2299,33 @@ export class LocalAgentChatService extends BaseService {
   }
 
   /**
+   * Follows the chat's activity journal, as /timeline follow does in the terminal: a page each time
+   * the journal changes, between runs too, then the end. Unsubscribing closes the stream, which ends
+   * the server's journal reader. A dropped stream errors instead of reconnecting: each connection
+   * starts a CLI process, so the caller decides whether to follow again.
+   */
+  followTimeline(sessionId: string, workingDirectory?: string): Observable<TimelineFollowEvent> {
+    return new Observable<TimelineFollowEvent>(subscriber => {
+      const params = new URLSearchParams({ sessionId });
+      if (workingDirectory) params.set('workingDirectory', workingDirectory);
+      const source = new EventSource(`${this.backendUrl}/agents/chat/timeline/stream?${params.toString()}`);
+      const relay = (type: TimelineFollowEvent['type']) => (event: MessageEvent) => {
+        let data: Record<string, unknown>;
+        try { data = JSON.parse(event.data); } catch { return; }
+        subscriber.next({ type,
+          text: typeof data['text'] === 'string' ? data['text'] as string : undefined,
+          reason: typeof data['reason'] === 'string' ? data['reason'] as string : undefined,
+          at: typeof data['at'] === 'string' ? data['at'] as string : undefined });
+        if (type === 'timeline_end') { source.close(); subscriber.complete(); }
+      };
+      source.addEventListener('timeline', relay('timeline') as EventListener);
+      source.addEventListener('timeline_end', relay('timeline_end') as EventListener);
+      source.onerror = () => { source.close(); subscriber.error(new Error('Timeline follow disconnected')); };
+      return () => source.close();
+    });
+  }
+
+  /**
    * One topic's report over every chat session; no topic means the overview. The question
    * narrows it, with a window ("last 30 days") or a subject ("flags for bash"). The insights
    * page shows a failed read itself, so failures skip the global error snackbar.
@@ -2315,6 +2359,38 @@ export class LocalAgentChatService extends BaseService {
     return this.http.put<InsightsSettingsView>(
       `${this.backendUrl}/agents/chat/insights/config`, changes,
       { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) });
+  }
+
+  /** Runs CLI /cost [args] headlessly for the web Cost & Usage query tab. */
+  getCostReport(args?: string, sessionId?: string, workingDirectory?: string): Observable<HarnessReportCommandResult> {
+    const params: { [key: string]: string } = {};
+    if (args) params['args'] = args;
+    if (sessionId) params['sessionId'] = sessionId;
+    if (workingDirectory) params['workingDirectory'] = workingDirectory;
+    return this.http.get<HarnessReportCommandResult>(
+      `${this.backendUrl}/agents/chat/insights/cost`,
+      { params, context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) });
+  }
+
+  /** Runs CLI /usage headlessly to read active vendor account allowance windows and reset times. */
+  getUsageReport(workingDirectory?: string): Observable<HarnessReportCommandResult> {
+    const params: { [key: string]: string } = {};
+    if (workingDirectory) params['workingDirectory'] = workingDirectory;
+    return this.http.get<HarnessReportCommandResult>(
+      `${this.backendUrl}/agents/chat/insights/usage`,
+      { params, context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) });
+  }
+
+  /** Runs CLI /dashboard <topic> [args] headlessly for any CLI dashboard topic. */
+  getDashboardReport(topic?: string, args?: string, sessionId?: string, workingDirectory?: string): Observable<HarnessReportCommandResult> {
+    const params: { [key: string]: string } = {};
+    if (topic) params['topic'] = topic;
+    if (args) params['args'] = args;
+    if (sessionId) params['sessionId'] = sessionId;
+    if (workingDirectory) params['workingDirectory'] = workingDirectory;
+    return this.http.get<HarnessReportCommandResult>(
+      `${this.backendUrl}/agents/chat/insights/dashboard`,
+      { params, context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) });
   }
 
   // Synchronous getters

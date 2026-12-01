@@ -16,8 +16,11 @@
 
 package ai.kompile.cli.main.chat.agent;
 
+import ai.kompile.cli.main.chat.ChatHistory;
+import ai.kompile.cli.main.chat.ChatSessionMetrics;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
+import ai.kompile.cli.main.chat.render.SubagentTranscript;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Test;
@@ -89,6 +92,43 @@ class SubprocessAgentRunnerStreamingTest {
             assertEquals(List.of("Hello world", "", "Second paragraph"), lines());
             assertEquals("Hello world\n\nSecond paragraph", fullText.toString());
         } finally {
+            runner.cleanup();
+        }
+    }
+
+    /**
+     * A vendor CLI child's process view renders its typed transcript through the main
+     * chat projection; without one it fell back to the plain log ("▸ Grep …" lines).
+     */
+    @Test
+    void parsedEventsFeedTheTypedChildTranscript() {
+        SubprocessAgentRunner runner = runner();
+        SubagentTranscript transcript = new SubagentTranscript();
+        AtomicBoolean changed = new AtomicBoolean();
+        runner.setTranscript(transcript, () -> changed.set(true));
+        ChatSessionMetrics metrics = new ChatSessionMetrics("transcript-test");
+        ChatHistory history = new ChatHistory("transcript-test");
+        try {
+            for (PassthroughStreamParser.PassthroughEvent event : List.of(
+                    new PassthroughStreamParser.ThinkingChunk("weighing options"),
+                    new PassthroughStreamParser.TextChunk("Looking at **the** code.\n"),
+                    new PassthroughStreamParser.ToolUse("Read", "{\"file_path\":\"a.java\"}"),
+                    new PassthroughStreamParser.ToolUse("Grep", "{\"pattern\":\"x\"}"),
+                    // Results pair with the open call of the same name, not the newest one.
+                    new PassthroughStreamParser.ToolComplete("Read", "class A {}", 0, false),
+                    new PassthroughStreamParser.ToolComplete("Grep", "no matches", 1, true))) {
+                runner.processEvent(event, fullText, new ArrayList<>(), metrics, history,
+                        spinner, spinnerStopped, pending);
+            }
+            assertTrue(changed.get());
+            String text = transcript.plainText();
+            assertTrue(text.contains("weighing options"), text);
+            assertTrue(text.contains("Looking at **the** code."), text);
+            assertTrue(text.contains("[tool Read] {\"file_path\":\"a.java\"}\nclass A {}"), text);
+            assertTrue(text.contains("[tool Grep failed] {\"pattern\":\"x\"}\nno matches"), text);
+            assertEquals(4, transcript.blocks(renderer).size());
+        } finally {
+            history.close();
             runner.cleanup();
         }
     }

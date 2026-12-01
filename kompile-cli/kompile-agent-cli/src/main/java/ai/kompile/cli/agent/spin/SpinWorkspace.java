@@ -612,15 +612,7 @@ public final class SpinWorkspace {
     }
 
     private static void rejectSymlinkComponents(Path path, String label) throws IOException {
-        Path absolute = path.toAbsolutePath().normalize();
-        Path current = absolute.getRoot();
-        for (Path part : absolute) {
-            current = current == null ? part : current.resolve(part);
-            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS)
-                    && Files.isSymbolicLink(current)) {
-                throw new IOException(label + " contains a symbolic link: " + current);
-            }
-        }
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, label + " contains a symbolic link");
     }
 
     private static String safeLine(String value) {

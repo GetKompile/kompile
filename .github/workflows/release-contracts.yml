@@ -66,3 +66,7 @@ jobs:
         working-directory: release/aws
         shell: bash
         run: python3 -m unittest -v test_release
+
+      - name: Test zero-JDK JBang launcher fallback
+        shell: bash
+        run: bash kompile-dist/src/test/scripts/jbang-zero-jdk-launcher-test.sh

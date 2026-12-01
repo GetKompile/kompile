@@ -86,6 +86,19 @@ public final class ContinueDetector {
             "\\b(?:let me know|let me hear|let(?:'s| us) leave it"
                     + "|(?:i'll|i will) let you know|(?:i'll|i will) leave it)\\b");
 
+    /**
+     * A promise that waits on something outside the turn: a process or build finishing
+     * (the harness wakes the agent when it does), or a condition ({@code "If it runs
+     * long, I'll ..."}). The agent is waiting, not stalling, and a reply would only push
+     * it to poll.
+     */
+    private static final Pattern DEFERRED = Pattern.compile(
+            "^if\\b"
+                    + "|\\b(?:when|once|as soon as|after|until)\\b[^.?!\\n]{0,80}?"
+                    + "\\b(?:exits?|exited|finish(?:es|ed)?|completes?|completed|is done|are done"
+                    + "|ends|ended|lands|returns|comes back|arrives|is ready|wakes)\\b"
+                    + "|\\b(?:be woken|woken up|wakes? me)\\b");
+
     /** Markers that file outstanding work as the turn's closing state. */
     private static final Pattern GAP_MARKER = Pattern.compile(
             "\\b(?:remaining gaps?|remaining work|outstanding gaps?|still not verified"
@@ -158,6 +171,13 @@ public final class ContinueDetector {
         String sentence = firstSentence(promiseText);
         // Anything after the promise sentence means the agent kept going.
         if (!promiseText.substring(sentence.length()).isBlank()) return null;
+        // Judge the whole closing sentence, so a leading "When the build finishes, " or
+        // "If it runs long, " is seen along with the promise it conditions.
+        int sentenceStart = 0;
+        Matcher before = TERMINATOR.matcher(lower);
+        while (before.find() && before.end() <= start) sentenceStart = before.end();
+        String closing = lower.substring(sentenceStart).strip().replaceFirst("^[^a-z]+", "");
+        if (DEFERRED.matcher(closing).find()) return null;
         return new Hit(Kind.PROMISED_ACTION, evidence(sentence));
     }
 
