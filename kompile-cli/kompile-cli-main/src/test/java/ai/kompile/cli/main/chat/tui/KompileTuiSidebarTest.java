@@ -150,7 +150,8 @@ class KompileTuiSidebarTest {
                     screen.feed(bars);
                     assertTrue(screen.getRow(23).startsWith("TRANS"), screen::screenDump);
                     assertTrue(screen.getRow(24).startsWith("INPUT"), screen::screenDump);
-                    assertEquals(width - 1, screen.getRow(2).stripTrailing().length());
+                    // The separator is the top bar's last row, wherever the layout put it.
+                    assertEquals(width - 1, screen.getRow(tui.getTopBar().getHeight(width) - 1).stripTrailing().length());
                 }
             } finally { tui.stop(); }
         }
@@ -247,6 +248,9 @@ class KompileTuiSidebarTest {
                         else tui.clearDashboard();
                         int transcriptRows = tui.transcriptBottom() - tui.scrollTop() + 1;
                         assertTrue(transcriptRows >= Math.min(4, height / 3), "height=" + height);
+                        // The lane row is optional chrome: dropped when the transcript needs the row.
+                        assertEquals(height >= 20, tui.getTopBar().isActivityRowShown(), "height=" + height);
+                        assertEquals(tui.getTopBar().getHeight(120) + tui.getDashboardRegionRows() + 1, tui.scrollTop());
                         if (height >= 20) assertTrue(transcriptRows >= height / 3, "height=" + height);
                         assertTrue(tui.transcriptBottom() < tui.inputTop());
                         assertTrue(tui.scrollBottom() < tui.queueTop());

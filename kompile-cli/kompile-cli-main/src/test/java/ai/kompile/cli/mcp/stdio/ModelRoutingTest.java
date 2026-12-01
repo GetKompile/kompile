@@ -24,7 +24,7 @@ class ModelRoutingTest {
         assertEquals("zai", ModelRouting.familyOwner("glm-5.3-flash"));
         assertEquals("deepseek", ModelRouting.familyOwner("deepseek-v4"));
         assertEquals("groq", ModelRouting.familyOwner("llama-4-scout"));
-        assertEquals("openai-codex", ModelRouting.familyOwner("codex-mini-latest"));
+        assertEquals("openai", ModelRouting.familyOwner("codex-mini-latest"));
         assertNull(ModelRouting.familyOwner("my-local-finetune"));
         assertNull(ModelRouting.familyOwner(null));
         assertNull(ModelRouting.familyOwner(""));

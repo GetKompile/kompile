@@ -131,12 +131,13 @@ public final class ProductChatPolicy {
     }
 
     private static Path noSymlinks(Path path) throws IOException {
-        Path cursor = path;
-        while (cursor != null) {
-            if (Files.isSymbolicLink(cursor)) throw invalid("symbolic link");
-            cursor = cursor.getParent();
+        Path checked;
+        try {
+            checked = SafePaths.requireNoUntrustedSymlinks(path, "symbolic link");
+        } catch (IOException e) {
+            throw invalid("symbolic link");
         }
-        return path.toRealPath(LinkOption.NOFOLLOW_LINKS);
+        return checked.toRealPath(LinkOption.NOFOLLOW_LINKS);
     }
 
     private static String decode(byte[] bytes) throws IOException {

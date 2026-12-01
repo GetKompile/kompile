@@ -124,7 +124,8 @@ public final class SyncProtocol {
                     entries.add(SyncEntry.deletion(component, path, unitId(component, path)));
                 } else {
                     entries.add(SyncEntry.file(component, path,
-                            e.path("sha256").asText(), e.path("size").asLong(), unitId(component, path)));
+                            e.path("sha256").asText(), e.path("size").asLong(), unitId(component, path),
+                            e.path("executable").asBoolean(false)));
                 }
             }
             inventory.put(component, entries);
@@ -153,6 +154,9 @@ public final class SyncProtocol {
                 } else {
                     node.put("sha256", e.sha256());
                     node.put("size", e.size());
+                    if (e.executable()) {
+                        node.put("executable", true);
+                    }
                 }
                 if (e.unitId() != null) {
                     node.put("unitId", e.unitId());

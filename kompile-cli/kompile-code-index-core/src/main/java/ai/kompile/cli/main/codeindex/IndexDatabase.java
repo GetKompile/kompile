@@ -82,6 +82,16 @@ public class IndexDatabase implements AutoCloseable {
         this.conn = conn;
     }
 
+    /** Default mmap cap (64 MB); avoids reserving 1 GB per open connection in CLI JVMs. */
+    private static final long DEFAULT_MMAP_SIZE_BYTES = 64L * 1024L * 1024L;
+    private static final int MAX_PATH_ID_CACHE = 8_192;
+    private static final int MAX_FQN_ID_CACHE = 16_384;
+
+    private static long mmapSizeBytes() {
+        long configured = Long.getLong("kompile.codeIndex.mmapSizeBytes", DEFAULT_MMAP_SIZE_BYTES);
+        return Math.max(0L, configured);
+    }
+
     /**
      * Open (or create) the index database for a project.
      */
@@ -96,8 +106,8 @@ public class IndexDatabase implements AutoCloseable {
                 stmt.execute("PRAGMA synchronous=NORMAL");
                 stmt.execute("PRAGMA cache_size=-8000"); // 8MB cache
                 stmt.execute("PRAGMA temp_store=MEMORY");
-                // Share pages through the OS cache across open-per-operation connections.
-                stmt.execute("PRAGMA mmap_size=1073741824"); // 1GB
+                // Bounded OS page-cache mapping across open-per-operation connections.
+                stmt.execute("PRAGMA mmap_size=" + mmapSizeBytes());
             }
             IndexDatabase db = new IndexDatabase(conn);
             if (db.schemaVersion() != SCHEMA_VERSION) {
@@ -552,6 +562,7 @@ public class IndexDatabase implements AutoCloseable {
                     throw new SQLException("paths row vanished for: " + path);
                 }
                 long id = rs.getLong(1);
+                if (pathIdCache.size() >= MAX_PATH_ID_CACHE) pathIdCache.clear();
                 pathIdCache.put(path, id);
                 return id;
             }
@@ -599,6 +610,7 @@ public class IndexDatabase implements AutoCloseable {
                     throw new SQLException("fqns row vanished for: " + fqn);
                 }
                 long id = rs.getLong(1);
+                if (fqnIdCache.size() >= MAX_FQN_ID_CACHE) fqnIdCache.clear();
                 fqnIdCache.put(fqn, id);
                 return id;
             }
@@ -765,6 +777,52 @@ public class IndexDatabase implements AutoCloseable {
             while (rs.next()) paths.add(rs.getString(1));
         }
         return paths;
+    }
+
+    /**
+     * Load stored file fingerprints for a specific set of relative paths directly
+     * from SQLite {@code file_status}, avoiding full-tree {@code fingerprints.json} I/O.
+     */
+    public Map<String, IndexFileStore.FileFingerprint> getFileFingerprints(Collection<String> relPaths)
+            throws SQLException {
+        Map<String, IndexFileStore.FileFingerprint> out = new LinkedHashMap<>();
+        if (relPaths == null || relPaths.isEmpty()) return out;
+        List<String> paths = List.copyOf(relPaths);
+        int batchSize = 500;
+        for (int start = 0; start < paths.size(); start += batchSize) {
+            List<String> batch = paths.subList(start, Math.min(start + batchSize, paths.size()));
+            String placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
+            String sql = "SELECT rel_path, last_modified, file_size, sha256 FROM file_status "
+                    + "WHERE rel_path IN (" + placeholders + ")";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                for (int i = 0; i < batch.size(); i++) {
+                    ps.setString(i + 1, batch.get(i));
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        out.put(rs.getString(1), new IndexFileStore.FileFingerprint(
+                                rs.getLong(2), rs.getLong(3), rs.getString(4)));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Load all file fingerprints stored in SQLite {@code file_status}.
+     */
+    public Map<String, IndexFileStore.FileFingerprint> getAllFileFingerprints() throws SQLException {
+        Map<String, IndexFileStore.FileFingerprint> out = new LinkedHashMap<>();
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT rel_path, last_modified, file_size, sha256 FROM file_status")) {
+            while (rs.next()) {
+                out.put(rs.getString(1), new IndexFileStore.FileFingerprint(
+                        rs.getLong(2), rs.getLong(3), rs.getString(4)));
+            }
+        }
+        return out;
     }
 
     // -----------------------------------------------------------------------

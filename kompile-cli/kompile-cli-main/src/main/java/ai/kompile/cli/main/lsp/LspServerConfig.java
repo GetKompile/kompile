@@ -18,6 +18,7 @@ package ai.kompile.cli.main.lsp;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,11 +31,18 @@ import java.util.Set;
  * {@link #languageIds} maps an extension to the LSP {@code languageId} the server
  * expects (e.g. {@code .cu} → {@code cuda-cpp}); extensions absent from that map
  * fall back to {@link #language}.</p>
+ *
+ * <p>{@link #alternatives} are fallback launch commands for the same language (e.g.
+ * {@code basedpyright-langserver} when {@code pyright-langserver} is absent); the first one
+ * whose binary is installed wins. {@link #filenames} match extension-less files such as
+ * {@code Dockerfile} or {@code CMakeLists.txt} by exact name.</p>
  */
 public record LspServerConfig(
         String language,
         List<String> command,
+        List<List<String>> alternatives,
         Set<String> extensions,
+        Set<String> filenames,
         Map<String, String> languageIds,
         List<String> rootMarkers,
         boolean enabled,
@@ -50,7 +58,10 @@ public record LspServerConfig(
 
     public LspServerConfig {
         command = command == null ? List.of() : List.copyOf(command);
+        alternatives = alternatives == null ? List.of()
+                : alternatives.stream().map(List::copyOf).toList();
         extensions = extensions == null ? Set.of() : Set.copyOf(extensions);
+        filenames = filenames == null ? Set.of() : Set.copyOf(filenames);
         languageIds = languageIds == null ? Map.of() : Map.copyOf(languageIds);
         rootMarkers = rootMarkers == null ? List.of() : List.copyOf(rootMarkers);
         env = env == null ? Map.of() : Map.copyOf(env);
@@ -68,6 +79,21 @@ public record LspServerConfig(
         return command.stream().anyMatch(arg -> arg.contains(DATA_DIR_PLACEHOLDER));
     }
 
+    /** The primary command followed by every alternative, in preference order. */
+    public List<List<String>> commandCandidates() {
+        List<List<String>> out = new ArrayList<>(1 + alternatives.size());
+        if (!command.isEmpty()) {
+            out.add(command);
+        }
+        out.addAll(alternatives);
+        return out;
+    }
+
+    /** A copy launched with {@code launch} instead of the configured command (no alternatives). */
+    public LspServerConfig withCommand(List<String> launch) {
+        return toBuilder().command(launch).alternatives(List.of()).build();
+    }
+
     public static Builder builder(String language) {
         return new Builder().language(language);
     }
@@ -76,7 +102,9 @@ public record LspServerConfig(
         return new Builder()
                 .language(language)
                 .command(command)
+                .alternatives(alternatives)
                 .extensions(extensions)
+                .filenames(filenames)
                 .languageIds(languageIds)
                 .rootMarkers(rootMarkers)
                 .enabled(enabled)
@@ -91,7 +119,9 @@ public record LspServerConfig(
     public static final class Builder {
         private String language;
         private List<String> command = List.of();
+        private List<List<String>> alternatives = List.of();
         private Set<String> extensions = Set.of();
+        private Set<String> filenames = Set.of();
         private Map<String, String> languageIds = Map.of();
         private List<String> rootMarkers = List.of();
         private boolean enabled = true;
@@ -103,7 +133,9 @@ public record LspServerConfig(
 
         public Builder language(String v) { this.language = v; return this; }
         public Builder command(List<String> v) { this.command = v; return this; }
+        public Builder alternatives(List<List<String>> v) { this.alternatives = v; return this; }
         public Builder extensions(Set<String> v) { this.extensions = v; return this; }
+        public Builder filenames(Set<String> v) { this.filenames = v; return this; }
         public Builder languageIds(Map<String, String> v) { this.languageIds = v; return this; }
         public Builder rootMarkers(List<String> v) { this.rootMarkers = v; return this; }
         public Builder enabled(boolean v) { this.enabled = v; return this; }
@@ -114,7 +146,7 @@ public record LspServerConfig(
         public Builder installHint(String v) { this.installHint = v; return this; }
 
         public LspServerConfig build() {
-            return new LspServerConfig(language, command, extensions, languageIds, rootMarkers,
+            return new LspServerConfig(language, command, alternatives, extensions, filenames, languageIds, rootMarkers,
                     enabled, startupTimeoutMs, requestTimeoutMs, env, initializationOptions, installHint);
         }
     }

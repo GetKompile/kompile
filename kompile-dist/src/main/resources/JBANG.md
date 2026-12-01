@@ -1,9 +1,14 @@
 # Running Kompile via JBang (JAR fallback)
 
-The normal distribution can use native binaries in `bin/`, while a `--jars-only`
-distribution uses the shaded CLI and executable service JARs in `lib/`. The
-`bin/kompile` wrapper prefers JBang and falls back to the bundled/system Java runtime.
-The dedicated document-model/VLM worker remains native-only and is omitted from the JAR tier.
+The normal distribution can use GraalVM native binaries in `bin/`, while a `--jars-only`
+(or portable `cli-harness-any.zip`) distribution uses the shaded CLI and executable service JARs
+in `lib/`.
+
+When no system or bundled Java runtime is present, `bin/kompile`, `bin/kompile.cmd`,
+`bin/kompile-chat.sh`, and `bin/kompile-chat.cmd` automatically fall back to JBang — reusing any
+cached JBang JDK or auto-bootstrapping Java 21 into `~/.kompile/runtime/jbang` on first run
+(set `KOMPILE_NO_AUTO_JAVA=1` to disable automatic download). The dedicated document-model/VLM
+worker remains native-only and is omitted from the JAR tier.
 
 ## Install JBang
 

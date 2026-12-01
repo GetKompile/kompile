@@ -123,8 +123,7 @@ public final class ConversationSearchIndex {
     }
 
     private static void safePath(Path path) throws IOException {
-        for (Path current = path.toAbsolutePath(); current != null; current = current.getParent())
-            if (Files.isSymbolicLink(current)) throw new IOException("Symlinked conversation index path: " + current);
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlinked conversation index path");
     }
 
     private void syncRetired(Connection c) throws SQLException, IOException {

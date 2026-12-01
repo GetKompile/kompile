@@ -43,6 +43,8 @@ class CodeSearchEngineReplaceTest {
     void replacementReindexesAndProjectsTheRecordedScope() throws Exception {
         String projectId = "replace-scope-test-" + System.nanoTime();
         Path root = Files.createTempDirectory("replace-scope-root").toAbsolutePath().normalize();
+        String prevAutoProject = System.getProperty("KOMPILE_CODE_INDEX_AUTO_PROJECT");
+        System.setProperty("KOMPILE_CODE_INDEX_AUTO_PROJECT", "true");
         try {
             Files.writeString(root.resolve("Alpha.java"), "final class Alpha {}\n");
             Files.writeString(root.resolve("kestrel.py"), "class Kestrel:\n    pass\n");
@@ -62,6 +64,8 @@ class CodeSearchEngineReplaceTest {
             assertEquals("*.java", new KompileProjectStore().load(root).getCodingProjects().get(0)
                     .getMetadata().get("codeProjectionIncludes"));
         } finally {
+            if (prevAutoProject == null) System.clearProperty("KOMPILE_CODE_INDEX_AUTO_PROJECT");
+            else System.setProperty("KOMPILE_CODE_INDEX_AUTO_PROJECT", prevAutoProject);
             deleteRecursively(LocalCodeIndexer.getIndexDir(projectId));
             deleteRecursively(root);
         }

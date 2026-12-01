@@ -24,12 +24,14 @@ import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.tools.TaskTool;
 import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.ToolRegistry;
+import ai.kompile.cli.main.chat.tui.KompileTui;
 
 import ai.kompile.cli.main.chat.tools.ResumeTool;
 
 import java.io.InputStream;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -146,6 +148,8 @@ public class SessionLifecycleManager {
     // Session restore
     // ========================================================================
 
+    private static final String RESUME_LOADING_BLOCK_KEY = "__session_restore_loading__";
+
     /**
      * Restore a previous conversation session by replaying transcript turns
      * into the DirectLlmClient history (local mode) or printing the transcript (server mode).
@@ -155,19 +159,53 @@ public class SessionLifecycleManager {
     }
 
     /**
+     * Restore a previous conversation into the managed TUI: show a single
+     * {@code Loading...} indicator while reading/rendering turns and restoring
+     * model context, then replace it with the complete transcript in one paint
+     * instead of streaming intermediate frames line by line.
+     */
+    public void restoreSession(KompileTui tui) {
+        if (tui == null) {
+            restoreSession(System.out::println);
+            return;
+        }
+        if (!ChatHistory.exists(sessionId)) return;
+
+        tui.showTransientTranscriptStatus(RESUME_LOADING_BLOCK_KEY, renderer.dim("  Loading..."));
+        List<String> lines = new ArrayList<>();
+        boolean committed = false;
+        try {
+            if (collectRestoredSessionLines(lines)) {
+                tui.replaceMainTranscriptBlockWithLines(RESUME_LOADING_BLOCK_KEY, lines);
+                committed = true;
+            }
+        } finally {
+            if (!committed) {
+                tui.removeMainTranscriptBlock(RESUME_LOADING_BLOCK_KEY);
+            }
+        }
+    }
+
+    /**
      * Restore a previous conversation and send every display line through the
-     * supplied output sink. Standard chat passes the active TUI scroll-region
-     * writer here so restored output is not erased by the TUI's initial clear.
+     * supplied output sink.
      */
     public void restoreSession(Consumer<String> output) {
         if (!ChatHistory.exists(sessionId)) return;
 
         Consumer<String> sink = output != null ? output : ignored -> { };
+        List<String> lines = new ArrayList<>();
+        if (collectRestoredSessionLines(lines)) {
+            lines.forEach(sink);
+        }
+    }
+
+    private boolean collectRestoredSessionLines(List<String> out) {
         try {
             ChatHistory history = new ChatHistory(sessionId);
             List<ChatHistory.Turn> turns = history.readTurns();
 
-            if (turns.isEmpty()) return;
+            if (turns.isEmpty()) return false;
 
             // A non-empty transcript means this is a continuation in a fresh CLI runtime.
             // Make that process boundary visible to the model on the first outbound turn;
@@ -180,19 +218,20 @@ public class SessionLifecycleManager {
             // The file contains role prefixes and metadata for persistence; displaying
             // those raw lines makes resumed markdown look like literal inline code and
             // bypasses the TUI's normal role/markdown presentation.
-            renderRestoredTurns(turns, sink);
+            renderRestoredTurns(turns, out::add);
 
             // In local mode, replay turns into the DirectLlmClient
             if (localMode && agenticLoop != null) {
                 agenticLoop.restoreHistory(turns);
-                sink.accept(renderer.dim("  Restored " + turns.size() + " turns to context."));
+                out.add(renderer.dim("  Restored " + turns.size() + " turns to context."));
             }
 
             // Validate and report subagent availability on resume
-            validateAndReportSubagentAvailability(sink);
-
+            validateAndReportSubagentAvailability(out::add);
+            return true;
         } catch (Exception e) {
             System.err.println("Warning: Could not restore session: " + e.getMessage());
+            return false;
         }
     }
 
@@ -526,11 +565,49 @@ public class SessionLifecycleManager {
         }
     }
 
+    record MidSessionResumeRequest(String sessionId, Path workingDirectory, List<String> commandArgs) {
+        MidSessionResumeRequest {
+            commandArgs = List.copyOf(commandArgs);
+        }
+    }
+
     /**
      * Launch resume tool from within the chat REPL.
-     * Delegates to ResumeTool for browsing and resuming conversations.
+     * With no arguments, opens the interactive ResumeTool browser.
+     * With a session ID or CLI resume command (e.g. {@code <id>},
+     * {@code <id> --mode standard}, or {@code kompile chat --resume <id> --mode standard}),
+     * hands off cleanly in-place in the current terminal via {@link SessionRestartLauncher}.
      */
     public void launchResumeTool(String args) {
+        String trimmed = args == null ? "" : args.trim();
+        if (!trimmed.isEmpty()) {
+            if ("help".equalsIgnoreCase(trimmed) || "--help".equalsIgnoreCase(trimmed)
+                    || "-h".equalsIgnoreCase(trimmed)) {
+                printResumeUsage();
+                return;
+            }
+            try {
+                MidSessionResumeRequest request = parseMidSessionResumeRequest(
+                        trimmed, repl.getWorkingDirectory());
+                SessionRestartLauncher.LaunchResult result = SessionRestartLauncher.resumeSessionInPlace(
+                        request.sessionId(), request.workingDirectory(), request.commandArgs());
+                if (!result.started()) {
+                    System.out.println(renderer.red("  Could not resume session " + request.sessionId()
+                            + ": " + result.error()));
+                    return;
+                }
+                chatHistory.logSystem("Mid-session resume requested for " + request.sessionId()
+                        + "; handing off in place.");
+                System.out.println(renderer.cyan("  Resuming session " + request.sessionId()
+                        + " in the current terminal..."));
+                return;
+            } catch (IllegalArgumentException invalid) {
+                System.out.println(renderer.yellow("  " + invalid.getMessage()));
+                printResumeUsage();
+                return;
+            }
+        }
+
         try {
             System.out.println();
             System.out.println(renderer.dim("  Launching resume tool..."));
@@ -541,7 +618,7 @@ public class SessionLifecycleManager {
             // Create and execute ResumeTool
             ResumeTool resumeTool = new ResumeTool();
 
-            // Launch interactive browser (args are handled within the tool)
+            // Launch interactive browser
             resumeTool.runInteractiveBrowser();
 
             // Clean up terminal state after resume tool returns
@@ -560,6 +637,202 @@ public class SessionLifecycleManager {
             System.err.println("Error launching resume tool: " + e.getMessage());
             chatHistory.logSystem("Failed to launch resume tool: " + e.getMessage());
         }
+    }
+
+    private void printResumeUsage() {
+        System.out.println(renderer.dim("  Usage: /resume                                        Browse past sessions"));
+        System.out.println(renderer.dim("         /resume <session-id> [--mode standard ...]     Resume a session in place"));
+        System.out.println(renderer.dim("         /resume --resume <session-id> --mode standard  Same flags as `kompile chat --resume`"));
+    }
+
+    /**
+     * Parse mid-session {@code /resume <args>} into a Kompile CLI subcommand suitable
+     * for {@link SessionRestartLauncher#resumeSessionInPlace}.
+     */
+    static MidSessionResumeRequest parseMidSessionResumeRequest(String rawArgs, Path defaultWorkingDirectory) {
+        List<String> tokens = tokenizeResumeArguments(rawArgs);
+        if (tokens.isEmpty()) {
+            throw new IllegalArgumentException("Session ID is required.");
+        }
+
+        int index = 0;
+        if ("kompile".equalsIgnoreCase(tokens.get(index))) {
+            index++;
+        }
+        String explicitSubcommand = null;
+        if (index < tokens.size() && ("chat".equalsIgnoreCase(tokens.get(index))
+                || "resume".equalsIgnoreCase(tokens.get(index)))) {
+            explicitSubcommand = tokens.get(index).toLowerCase(Locale.ROOT);
+            index++;
+        }
+
+        List<String> remaining = new ArrayList<>();
+        String targetSessionId = null;
+        boolean sawResumeFlag = false;
+        boolean sawSessionIdFlag = false;
+        Path workingDirectory = defaultWorkingDirectory;
+
+        for (int i = index; i < tokens.size(); i++) {
+            String token = tokens.get(i);
+            if (token.startsWith(SessionRestartLauncher.PARENT_PID_ARGUMENT)
+                    || token.startsWith(SessionRestartLauncher.SUPERVISOR_ARGUMENT)) {
+                throw new IllegalArgumentException("Internal restart flags cannot be passed to /resume.");
+            }
+            if ("--resume".equals(token) || "-r".equals(token)) {
+                if (i + 1 >= tokens.size() || tokens.get(i + 1).startsWith("-")) {
+                    throw new IllegalArgumentException("Missing session ID after " + token + ".");
+                }
+                targetSessionId = tokens.get(++i);
+                sawResumeFlag = true;
+                remaining.add("--resume");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if (token.startsWith("--resume=")) {
+                targetSessionId = token.substring("--resume=".length()).trim();
+                if (targetSessionId.isEmpty()) {
+                    throw new IllegalArgumentException("Missing session ID after --resume=.");
+                }
+                sawResumeFlag = true;
+                remaining.add("--resume");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if ("--session-id".equals(token) || "-s".equals(token)) {
+                if (i + 1 >= tokens.size() || tokens.get(i + 1).startsWith("-")) {
+                    throw new IllegalArgumentException("Missing session ID after " + token + ".");
+                }
+                targetSessionId = tokens.get(++i);
+                sawSessionIdFlag = true;
+                remaining.add("--session-id");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if (token.startsWith("--session-id=")) {
+                targetSessionId = token.substring("--session-id=".length()).trim();
+                if (targetSessionId.isEmpty()) {
+                    throw new IllegalArgumentException("Missing session ID after --session-id=.");
+                }
+                sawSessionIdFlag = true;
+                remaining.add("--session-id");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if ("--working-dir".equals(token)) {
+                if (i + 1 >= tokens.size() || tokens.get(i + 1).startsWith("-")) {
+                    throw new IllegalArgumentException("Missing path after --working-dir.");
+                }
+                String dirArg = tokens.get(++i);
+                workingDirectory = resolveResumeWorkingDir(dirArg, defaultWorkingDirectory);
+                remaining.add("--working-dir");
+                remaining.add(workingDirectory.toString());
+                continue;
+            }
+            if (token.startsWith("--working-dir=")) {
+                String dirArg = token.substring("--working-dir=".length()).trim();
+                if (dirArg.isEmpty()) {
+                    throw new IllegalArgumentException("Missing path after --working-dir=.");
+                }
+                workingDirectory = resolveResumeWorkingDir(dirArg, defaultWorkingDirectory);
+                remaining.add("--working-dir");
+                remaining.add(workingDirectory.toString());
+                continue;
+            }
+            if (i == index && targetSessionId == null && !token.startsWith("-")) {
+                targetSessionId = token;
+                continue;
+            }
+            remaining.add(token);
+        }
+
+        if (targetSessionId == null || targetSessionId.isBlank()) {
+            throw new IllegalArgumentException("Session ID is required to resume.");
+        }
+
+        boolean useChatSubcommand;
+        if ("chat".equals(explicitSubcommand)) {
+            useChatSubcommand = true;
+        } else if ("resume".equals(explicitSubcommand) || sawSessionIdFlag) {
+            useChatSubcommand = false;
+        } else {
+            useChatSubcommand = sawResumeFlag || !remaining.isEmpty();
+        }
+
+        List<String> commandArgs = new ArrayList<>();
+        if (useChatSubcommand) {
+            commandArgs.add("chat");
+            if (!sawResumeFlag) {
+                commandArgs.add("--resume");
+                commandArgs.add(targetSessionId);
+            }
+            commandArgs.addAll(remaining);
+        } else {
+            commandArgs.add("resume");
+            if (!sawSessionIdFlag) {
+                commandArgs.add("--session-id");
+                commandArgs.add(targetSessionId);
+            }
+            commandArgs.addAll(remaining);
+        }
+        return new MidSessionResumeRequest(targetSessionId, workingDirectory, commandArgs);
+    }
+
+    private static Path resolveResumeWorkingDir(String rawPath, Path baseDirectory) {
+        try {
+            Path parsed = Path.of(rawPath);
+            if (!parsed.isAbsolute() && baseDirectory != null) {
+                parsed = baseDirectory.resolve(parsed);
+            }
+            return parsed.toAbsolutePath().normalize();
+        } catch (RuntimeException invalidPath) {
+            throw new IllegalArgumentException("Invalid --working-dir path: " + rawPath, invalidPath);
+        }
+    }
+
+    private static List<String> tokenizeResumeArguments(String raw) {
+        List<String> tokens = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        char quote = 0;
+        boolean escaping = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (escaping) {
+                current.append(ch);
+                escaping = false;
+                continue;
+            }
+            if (quote == 0 && ch == '\\') {
+                escaping = true;
+                continue;
+            }
+            if (quote != 0) {
+                if (ch == quote) {
+                    quote = 0;
+                } else {
+                    current.append(ch);
+                }
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (Character.isWhitespace(ch)) {
+                if (!current.isEmpty()) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                }
+                continue;
+            }
+            current.append(ch);
+        }
+        if (escaping || quote != 0) {
+            throw new IllegalArgumentException("Unclosed quote or escape in /resume arguments.");
+        }
+        if (!current.isEmpty()) {
+            tokens.add(current.toString());
+        }
+        return tokens;
     }
 
     /**

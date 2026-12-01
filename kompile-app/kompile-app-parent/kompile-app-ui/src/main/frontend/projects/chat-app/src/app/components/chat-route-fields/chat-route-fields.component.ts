@@ -2,6 +2,7 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
+import { suggestedCliAuthProvider } from '../cli-terminal-console/cli-terminal-console.component';
 
 export interface Choice { id: string; label: string; available?: boolean; webSupported?: boolean; authMethods?: Choice[];
   endpointRequired?: boolean; acceptsKey?: boolean; signIn?: boolean; }
@@ -89,7 +90,9 @@ export function mergeRouteCatalog(catalog: ChatSetupCatalog, requested: ChatSetu
           <option value="">Default account</option><option *ngFor="let c of catalog?.credentials; trackBy: byName" [value]="c.name">{{c.label}}</option>
         </select></label>
         <label *ngIf="keyAuth && !existingAccountsOnly">API key (optional, session input)<input name="apiKey" type="password" autocomplete="new-password" [(ngModel)]="selection.apiKey"></label>
-        <p *ngIf="authChoice?.signIn">Select an existing login, or use the complete wizard to sign in. Secret keys are never returned by discovery.</p>
+        <p *ngIf="authChoice?.signIn">Select an existing login, or sign in with your provider account. Secret keys are never returned by discovery.
+          <button *ngIf="authLogin.observed" mat-button type="button" data-testid="route-auth-login"
+            (click)="authLogin.emit(signInProvider)">{{ signInProvider ? 'Sign in (' + signInProvider + ')' : 'Manage accounts & sign in' }}</button></p>
         <label *ngIf="vendorChoice?.endpointRequired && !existingAccountsOnly">Endpoint URL (this vendor has no endpoint of its own)<input name="baseUrl" type="url" [(ngModel)]="selection.baseUrl" (change)="refresh.emit()" placeholder="OpenAI-compatible HTTP(S) endpoint"></label>
       </ng-template>
     </fieldset>
@@ -102,6 +105,10 @@ export function mergeRouteCatalog(catalog: ChatSetupCatalog, requested: ChatSetu
       </select></label>
       <button mat-button type="button" (click)="refresh.emit()">Refresh live models and options</button>
       <p *ngFor="let warning of catalog?.errors" role="status">{{warning}}</p>
+      <button *ngIf="disconnectedAuthProvider !== null && authLogin.observed" mat-stroked-button type="button"
+        data-testid="route-disconnected-auth-login" (click)="authLogin.emit(disconnectedAuthProvider)">
+        {{ disconnectedAuthProvider ? 'Sign in to ' + disconnectedAuthProvider : 'Sign in / manage accounts' }}
+      </button>
       <label>Thinking / effort<select name="thinking" [(ngModel)]="selection.thinking" [disabled]="!hasThinking"><option value="">Provider default</option>
         <ng-container *ngFor="let t of catalog?.thinkingOptions; trackBy: byValue"><option *ngIf="t.value" [value]="t.value">{{t.label}}</option></ng-container></select></label>
       <p *ngIf="catalog && !hasThinking" role="status" data-testid="route-thinking-note">{{ selection.model ? 'This model offers no effort levels.' : 'Choose a model to see its effort levels.' }}</p>
@@ -134,6 +141,7 @@ export class ChatRouteFieldsComponent {
   @Output() fieldChange = new EventEmitter<string>();
   @Output() refresh = new EventEmitter<void>();
   @Output() wizard = new EventEmitter<void>();
+  @Output() authLogin = new EventEmitter<string>();
 
   /**
    * Options keyed by what they select. Every rediscovery answers with new lists; options rebuilt from
@@ -151,4 +159,21 @@ export class ChatRouteFieldsComponent {
   get hasThinking(): boolean { return !!this.catalog?.thinkingOptions?.some(t => !!t.value); }
   /** A saved profile/folder model stays visible when live discovery cannot list it; nothing new is typed. */
   get savedModelUnlisted(): boolean { return !!this.selection.model && !this.catalog?.models.some(m => m.id === this.selection.model); }
+  get disconnectedAuthProvider(): string | null {
+    const fallbackVendor = this.nativeMode ? this.selection.passthroughAgent : this.selection.vendor;
+    for (const warning of this.catalog?.errors || []) {
+      const provider = suggestedCliAuthProvider(warning, fallbackVendor);
+      if (provider !== null) return provider;
+    }
+    return null;
+  }
+  get signInProvider(): string {
+    if (this.disconnectedAuthProvider) return this.disconnectedAuthProvider;
+    if (this.nativeMode && this.selection.passthroughAgent) return this.selection.passthroughAgent;
+    const vendor = (this.selection.vendor || '').trim().toLowerCase();
+    const method = (this.selection.authMethod || '').trim().toLowerCase();
+    if (vendor === 'gemini' && (method === 'native' || method === 'oauth')) return 'agy';
+    if (vendor === 'anthropic' && (method === 'native' || method === 'oauth')) return 'claude';
+    return vendor;
+  }
 }

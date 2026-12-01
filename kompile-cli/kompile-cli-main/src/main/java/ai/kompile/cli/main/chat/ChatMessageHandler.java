@@ -1786,6 +1786,9 @@ public class ChatMessageHandler {
                 repl.stopGeneratingSpinner();
                 String failure = e.getMessage() == null ? "" : e.getMessage();
                 emitLine(renderer.red("Error in chat: " + e.getMessage()));
+                // Persist the failure so a turn that dies before any assistant output is
+                // still diagnosable from the transcript (screen-only errors are lost).
+                chatHistory.logSystem("Error in chat: " + failure);
                 // Immediate failover was exhausted inside the loop without replaying tools.
                 usageLimitAutoContinue.onTurnFailure(
                         failure, message, !repl.isForceAgentic(), quotaTurn.get());
@@ -1903,17 +1906,20 @@ public class ChatMessageHandler {
             request.put("skipPermissions", true);
             request.put("timeoutSeconds", 300);
 
-            String body = objectMapper.writeValueAsString(request);
             StringBuilder fullResponse = new StringBuilder();
             long[] durationMs = {0};
             StreamingMarkdownRenderer streamingMd =
                     new StreamingMarkdownRenderer(asciiRenderer, this::emitLine);
             boolean connected = false;
+            String originalMessage = request.get("message").asText("");
             for (int attempt = 1; attempt <= serverConnectivityPolicy.maxAttempts(); attempt++) {
-                boolean streamStarted = false;
                 boolean terminalEvent = false;
+                String relayedError = null;
                 InputStream responseBody = null;
                 try {
+                    // Rebuilt per attempt: a retry after partial output sends a
+                    // continuation prompt, not the original message again.
+                    String body = objectMapper.writeValueAsString(request);
                     HttpRequest httpRequest = HttpRequest.newBuilder()
                             .uri(URI.create(repl.getBaseUrl() + "/api/agents/chat/stream"))
                             .header("Content-Type", "application/json")
@@ -1962,27 +1968,70 @@ public class ChatMessageHandler {
                             } else if (line.startsWith("data:")) {
                                 dataBuffer.append(line.substring(5).trim());
                             } else if (line.isEmpty() && eventType != null) {
-                                streamStarted = true;
+                                String data = dataBuffer.toString();
                                 terminalEvent = terminalEvent || "complete".equals(eventType)
                                         || "cancelled".equals(eventType)
                                         || "error".equals(eventType);
-                                handleStreamEvent(eventType, dataBuffer.toString(), fullResponse,
-                                        durationMs, streamingMd);
+                                if ("error".equals(eventType)) {
+                                    // The server relays upstream failures as SSE error
+                                    // events. Transport-shaped ones ("Connection Error:
+                                    // Connection Closed") are the same transient drop the
+                                    // agentic server lane recovers from: classify before
+                                    // rendering so a retry consumes the budget instead of
+                                    // ending the conversation with a red error line.
+                                    relayedError = errorEventMessage(data);
+                                    if (!serverConnectivityPolicy.isRetryableFailure(
+                                            new IOException(relayedError))
+                                            || cancelSignal.get()
+                                            || attempt >= serverConnectivityPolicy.maxAttempts()) {
+                                        handleStreamEvent(eventType, data, fullResponse,
+                                                durationMs, streamingMd);
+                                        relayedError = null;
+                                    }
+                                } else {
+                                    handleStreamEvent(eventType, data, fullResponse,
+                                            durationMs, streamingMd);
+                                }
                                 eventType = null;
                                 dataBuffer.setLength(0);
                             }
                         }
                     }
-                    if (!cancelSignal.get() && !terminalEvent) {
-                        throw new IOException("Agent stream ended before a terminal event");
+                    if (!cancelSignal.get() && relayedError == null && !terminalEvent) {
+                        // EOF before a terminal event is a connection closed mid-answer:
+                        // the same transient drop the agentic server lane recovers from.
+                        // Retry it like a relayed error; render as terminal only once the
+                        // attempt budget is exhausted.
+                        if (attempt < serverConnectivityPolicy.maxAttempts()) {
+                            relayedError = "Server connection closed before a terminal event";
+                        } else {
+                            throw new IOException("Agent stream ended before a terminal event");
+                        }
+                    }
+                    if (relayedError != null) {
+                        // A retryable relayed error consumed this attempt: back off and
+                        // resend, asking the agent to continue from any partial output
+                        // already rendered, exactly like the agentic server lane.
+                        if (!fullResponse.isEmpty()) {
+                            request.put("message", continuationMessage(
+                                    originalMessage, fullResponse.toString()));
+                        }
+                        reconnectServerStream(attempt, relayedError, null);
+                        continue;
                     }
                     connected = true;
                     break;
                 } catch (Exception failure) {
-                    boolean retry = !streamStarted && fullResponse.isEmpty()
-                            && serverConnectivityPolicy.isRetryableFailure(failure)
+                    // Transport drops count mid-stream too: with partial output already
+                    // rendered, the retry resumes through the continuation prompt instead
+                    // of ending the turn on a red error line.
+                    boolean retry = serverConnectivityPolicy.isRetryableFailure(failure)
                             && attempt < serverConnectivityPolicy.maxAttempts();
                     if (!retry) throw failure;
+                    if (!fullResponse.isEmpty()) {
+                        request.put("message", continuationMessage(
+                                originalMessage, fullResponse.toString()));
+                    }
                     reconnectServerStream(attempt, connectivityMessage(failure), null);
                 } finally {
                     if (responseBody != null) {
@@ -2038,6 +2087,35 @@ public class ChatMessageHandler {
         String message = failure.getMessage();
         return message == null || message.isBlank()
                 ? failure.getClass().getSimpleName() : message;
+    }
+
+    /**
+     * The message of a relayed SSE {@code error} event, or the raw payload when it
+     * carries no JSON {@code message} field. Used for transient-drop classification
+     * before the event is rendered as a terminal failure.
+     */
+    private String errorEventMessage(String data) {
+        try {
+            JsonNode error = objectMapper.readTree(data);
+            String message = error.path("message").asText("");
+            return message.isBlank() ? data : message;
+        } catch (Exception e) {
+            return data;
+        }
+    }
+
+    /**
+     * Continuation prompt for a response the server connection cut mid-stream: the
+     * partial answer lives only in this client, so the tail rides with the nudge.
+     * Mirrors {@code AgenticChatLoop#continuationMessage}.
+     */
+    private static String continuationMessage(String original, String partialText) {
+        String tail = partialText.length() > 2000
+                ? "…" + partialText.substring(partialText.length() - 2000) : partialText;
+        return (original == null ? "" : original)
+                + "\n\n[Your previous reply was cut off by a connection drop. Continue exactly "
+                + "where you stopped without repeating earlier text. The partial reply so far "
+                + "was:\n" + tail + "\nIf it was already complete, reply DONE.]";
     }
 
     // ========================================================================

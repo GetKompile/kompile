@@ -7,6 +7,7 @@ package ai.kompile.cli.main.auth;
 
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
+import ai.kompile.cli.main.auth.oauth.OAuthUrlDisplay;
 import ai.kompile.cli.main.auth.oauth.TerminalHandoff;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ChatProvider;
@@ -269,7 +270,7 @@ final class AuthWizard implements AutoCloseable {
             @Override
             public void authorizationUrl(URI url, String instructions) {
                 prompter.message(instructions);
-                prompter.message(url.toString());
+                OAuthUrlDisplay.print(url, null, prompter.terminal());
             }
 
             @Override
@@ -398,6 +399,11 @@ final class AuthWizard implements AutoCloseable {
 
         void message(String message);
 
+        /** The terminal for ordered writes, or null when none is tracked. */
+        default Terminal terminal() {
+            return null;
+        }
+
         /** Run an interactive child that owns the terminal until it exits. */
         default <T> T withTerminal(OAuthProviderFlow.TerminalTask<T> task)
                 throws IOException, InterruptedException {
@@ -435,6 +441,11 @@ final class AuthWizard implements AutoCloseable {
             this.terminal = terminal;
             this.reader = reader;
             this.pageRenderer = pageRenderer;
+        }
+
+        @Override
+        public Terminal terminal() {
+            return terminal;
         }
 
         private static String terminalSafe(String value) {

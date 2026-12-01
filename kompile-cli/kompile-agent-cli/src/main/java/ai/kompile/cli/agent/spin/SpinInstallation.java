@@ -179,7 +179,7 @@ public final class SpinInstallation {
     }
 
     public static Path defaultHome(String id) {
-        return Path.of(System.getProperty("user.home"), "." + id)
+        return ai.kompile.cli.common.KompileHome.userHomeDirectory().resolve("." + id)
                 .toAbsolutePath().normalize();
     }
 
@@ -355,15 +355,7 @@ public final class SpinInstallation {
     }
 
     private static void rejectSymlinkComponents(Path path, String label) throws IOException {
-        Path absolute = path.toAbsolutePath().normalize();
-        Path current = absolute.getRoot();
-        for (Path part : absolute) {
-            current = current == null ? part : current.resolve(part);
-            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS)
-                    && Files.isSymbolicLink(current)) {
-                throw new IOException(label + " contains a symbolic link: " + current);
-            }
-        }
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, label + " contains a symbolic link");
     }
 
     private static void requireWithin(Path root, Path target) throws IOException {

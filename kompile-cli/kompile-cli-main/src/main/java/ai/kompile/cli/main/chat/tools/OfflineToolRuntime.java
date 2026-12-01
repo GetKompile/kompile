@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.main.chat.tools.grounding.LocalGraphEnhancedDispatcher;
 import ai.kompile.cli.main.chat.tools.grounding.LocalProjectCrawlBackend;
 import ai.kompile.cli.main.chat.tools.grounding.LocalProjectGraphBackend;
 import ai.kompile.project.KompileProjectStore;
@@ -46,7 +47,8 @@ public final class OfflineToolRuntime {
             return CRAWL_BACKENDS.computeIfAbsent(root, ignored -> new LocalProjectCrawlBackend(mapper))
                     .search(query, topic, knowledgeBase, limit, context);
         }
-        return GRAPH_BACKENDS.computeIfAbsent(root, ignored -> new LocalProjectGraphBackend(mapper))
-                .executeOfflineTool(toolId, params, context);
+        LocalProjectGraphBackend baseBackend =
+                GRAPH_BACKENDS.computeIfAbsent(root, ignored -> new LocalProjectGraphBackend(mapper));
+        return LocalGraphEnhancedDispatcher.executeOfflineTool(toolId, params, context, mapper, baseBackend);
     }
 }

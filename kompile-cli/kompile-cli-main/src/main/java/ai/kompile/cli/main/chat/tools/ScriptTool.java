@@ -16,14 +16,18 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.render.ProcessManager;
 import ai.kompile.cli.main.chat.scripts.ScriptConfig;
 import ai.kompile.cli.main.chat.scripts.ScriptRegistry;
+import ai.kompile.cli.main.coordination.VerificationLedger;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -77,6 +81,9 @@ public final class ScriptTool implements CliTool {
                 .put("description", "Override the manifest timeout for this run (seconds, max 3600)");
         props.putObject("description").put("type", "string")
                 .put("description", "Brief description of what this run does");
+        props.putObject("no_cache").put("type", "boolean")
+                .put("description", "Skip the verification cache and really run, even for a "
+                        + "cache_results script whose inputs are unchanged (default false)");
         schema.putArray("required").add("name");
         return schema;
     }
@@ -118,15 +125,43 @@ public final class ScriptTool implements CliTool {
         }
         timeout = Math.max(1, timeout);
 
-        String command = buildCommand(config.interpreter(), ref.scriptFile().toString(), args);
         Path workDir = context.getWorkingDirectory();
+
+        // E10: memoize green runs of pure verification scripts (opt-in via
+        // cache_results=true in the manifest). Same source, args, and unchanged file
+        // inputs answer from the ledger instead of re-running the check.
+        String scriptContent;
+        try {
+            scriptContent = Files.readString(ref.scriptFile());
+        } catch (IOException unreadable) {
+            return ToolResult.error("Could not read script source '" + name + "': " + unreadable.getMessage());
+        }
+        String contentHash = VerificationLedger.hashScriptContent(scriptContent);
+        boolean noCache = params.path("no_cache").asBoolean(false);
+        if (config.cachesResults() && !noCache) {
+            Map<String, String> fileInputs = fileInputFingerprints(workDir, args);
+            VerificationLedger.Cached cached = VerificationLedger.lookup(
+                    workDir, name, contentHash, args, fileInputs, VerificationLedger.DEFAULT_TTL_SECONDS);
+            if (cached.hit()) {
+                Map<String, Object> cachedMeta = new LinkedHashMap<>();
+                cachedMeta.put("cached", true);
+                cachedMeta.put("priorRuns", cached.priorRuns());
+                cachedMeta.put("ageSeconds", cached.ageSeconds());
+                cachedMeta.put("script", name);
+                return ToolResult.success("script: " + name + " [cached]",
+                        VerificationLedger.marker(cached) + "\n\n" + cached.output(), cachedMeta);
+            }
+        }
+
+        String command = buildCommand(config.interpreter(), ref.scriptFile().toString(), args);
         Consumer<String> liveOutput = context.getOutputConsumer();
 
         String desc = params.path("description").asText("");
         String title = desc.isEmpty() ? "script: " + name : desc;
 
         ProcessManager.ProcessResult result = ProcessManager.executeInterruptibly(
-                command, workDir, timeout * 1000, context::isAborted, liveOutput);
+                command, workDir, timeout * 1000, context::isAborted, liveOutput,
+                SessionTmpPaths.tmpEnvironment(context.getSessionId()));
 
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("exitCode", result.getExitCode());
@@ -136,6 +171,12 @@ public final class ScriptTool implements CliTool {
         meta.put("interpreter", config.interpreter());
 
         String output = result.getOutput();
+        if (config.cachesResults() && !noCache && !result.isAborted()
+                && !result.isTimedOut() && result.getExitCode() == 0) {
+            VerificationLedger.record(workDir, name, contentHash, args,
+                    fileInputFingerprints(workDir, args), result.getExitCode(), output,
+                    CACHED_OUTPUT_CAP);
+        }
         if (result.isAborted()) {
             return ToolResult.success(title, "[Aborted]\n" + output, meta);
         }
@@ -157,6 +198,36 @@ public final class ScriptTool implements CliTool {
             sb.append(' ').append(shellQuote(arg));
         }
         return sb.toString();
+    }
+
+    /** How much of a green run's output is worth persisting in the verification ledger. */
+    static final int CACHED_OUTPUT_CAP = 8 * 1024;
+
+    /**
+     * Fingerprints every arg that names an existing file under the working directory
+     * (size + mtime). These are the inputs a pure check reads; one changed file must
+     * invalidate the cached verdict. Args that are not files are simply not keyed.
+     */
+    static Map<String, String> fileInputFingerprints(Path workDir, List<String> args) {
+        Map<String, String> inputs = new LinkedHashMap<>();
+        for (String arg : args == null ? List.<String>of() : args) {
+            if (arg == null || arg.isBlank() || arg.startsWith("-")) continue;
+            Path candidate;
+            try {
+                candidate = workDir.resolve(arg).normalize();
+            } catch (RuntimeException invalidPath) {
+                continue;
+            }
+            if (!candidate.startsWith(workDir) || !Files.isRegularFile(candidate)) continue;
+            try {
+                inputs.put(candidate.toString(),
+                        Files.size(candidate) + ":"
+                                + Files.getLastModifiedTime(candidate).toMillis());
+            } catch (IOException unreadable) {
+                inputs.put(candidate.toString(), "unreadable");
+            }
+        }
+        return inputs;
     }
 
     private static String shellQuote(String value) {

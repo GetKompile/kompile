@@ -84,7 +84,7 @@ public final class LogPaths {
 
     /** {@code ~/.kompile/logs/transcripts/<transcriptId>} */
     public static File transcriptDirectory(String transcriptId) {
-        Path root = transcriptsRoot().toPath().toAbsolutePath().normalize();
+        Path root = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(transcriptsRoot().toPath());
         Path resolved = root.resolve(transcriptPathSegment(transcriptId)).normalize();
         if (!resolved.startsWith(root) || resolved.equals(root)) {
             throw new IllegalArgumentException("Invalid transcript log identity");
@@ -214,16 +214,24 @@ public final class LogPaths {
     }
 
     private static void ensureDir(File dir) throws IOException {
-        Path p = dir.toPath();
-        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
-            throw new IOException("Failed to create directory: " + p);
+        Path p = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(dir.toPath());
+        if (Files.isDirectory(p)) {
+            return;
+        }
+        try {
+            Files.createDirectories(p);
+        } catch (IOException e) {
+            if (!Files.isDirectory(p)) {
+                throw new IOException("Failed to create directory: " + p + " (" + e.getMessage() + ")", e);
+            }
         }
     }
 
     private static Path resolveKompileRoot(Path workingDirectory) {
-        Path current = workingDirectory != null
-                ? workingDirectory.toAbsolutePath().normalize()
-                : Paths.get(System.getProperty("user.home"), ".kompile").toAbsolutePath().normalize();
+        if (workingDirectory == null) {
+            return KompileHome.homeDirectory().toPath();
+        }
+        Path current = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(workingDirectory);
         while (current != null) {
             Path candidate = current.resolve(".kompile");
             if (Files.isDirectory(candidate)) {

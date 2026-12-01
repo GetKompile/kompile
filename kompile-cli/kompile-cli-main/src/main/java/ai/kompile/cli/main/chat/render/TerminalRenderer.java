@@ -83,6 +83,8 @@ public class TerminalRenderer {
             Map.entry("edit", "▸"),
             Map.entry("edit_batch", "▸"),
             Map.entry("edit_patch", "▸"),
+            Map.entry("draft", "▸"),
+            Map.entry("draft_batch", "▸"),
             Map.entry("patch", "▸"),
             Map.entry("bash", "▸"),
             Map.entry("grep", "▸"),
@@ -128,6 +130,8 @@ public class TerminalRenderer {
             Map.entry("edit", new String[]{"file_path"}),
             Map.entry("edit_batch", new String[]{"edits"}),
             Map.entry("edit_patch", new String[]{"patches"}),
+            Map.entry("draft", new String[]{"action", "draft_id", "apply_id", "title"}),
+            Map.entry("draft_batch", new String[]{"operations"}),
             Map.entry("patch", new String[]{"file_path"}),
             Map.entry("glob", new String[]{"pattern"}),
             Map.entry("grep", new String[]{"pattern", "path"}),
@@ -336,13 +340,14 @@ public class TerminalRenderer {
         // colored or cursor-moving result cannot restyle or clear the screen that prints it.
         String displayName = printableToolOutput(prettifyToolName(toolName));
         String action = printableToolOutput(prettifyToolInput(cleanName, rawInput, 96));
+        Map<String, Object> meta = result.getMetadata();
+        String indexBadge = indexStateBadge(meta);
         if (result.isError()) {
             String errorPreview = outputShownLive ? ""
                     : truncatePreview(printableToolOutput(result.getOutput()), 120);
-            return new ToolRow(displayName, action, false, null, null, null,
+            return new ToolRow(displayName, action, false, null, indexBadge, null,
                     errorPreview.isBlank() ? null : errorPreview);
         }
-        Map<String, Object> meta = result.getMetadata();
         String title = result.getTitle();
         String shownTitle = title != null && !title.isEmpty() && !"error".equals(title)
                 && !title.equals(action) ? truncatePreview(printableToolOutput(title), 96) : null;
@@ -356,8 +361,9 @@ public class TerminalRenderer {
             String first = firstOutputLine(printableToolOutput(output), 140);
             if (!first.isBlank()) preview = first;
         }
-        return new ToolRow(displayName, action, true, shownTitle,
-                meta.isEmpty() ? null : printableToolOutput(renderMetadata(meta)), preview, null);
+        String renderedMeta = meta.isEmpty() ? "" : printableToolOutput(renderMetadata(meta));
+        String combinedMeta = combineIndexBadge(indexBadge, renderedMeta);
+        return new ToolRow(displayName, action, true, shownTitle, combinedMeta, preview, null);
     }
 
     /**
@@ -1757,6 +1763,10 @@ public class TerminalRenderer {
                 name = name.substring(lastSep + 2);
             }
         }
+        // Antigravity declares preloaded Kompile tools as mcp_kompile_<tool> → <tool>
+        if (name.startsWith("mcp_kompile_")) {
+            name = name.substring("mcp_kompile_".length());
+        }
         // opencode grants MCP tools as kompile_<tool> → <tool>
         if (name.startsWith("kompile_")) {
             name = name.substring("kompile_".length());
@@ -1980,6 +1990,25 @@ public class TerminalRenderer {
                 "glob".equals(lower);
     }
 
+    private static final Set<String> INDEX_STATE_METADATA_KEYS = Set.of(
+            "indexPhase", "indexState", "indexProjectId", "indexFiles", "indexTotal");
+
+    private static String indexStateBadge(Map<String, Object> meta) {
+        if (meta == null || meta.isEmpty()) return null;
+        Object raw = meta.get("indexState");
+        if (raw == null) return null;
+        String text = printableToolOutput(String.valueOf(raw)).strip();
+        return text.isEmpty() ? null : "[index: " + text + "]";
+    }
+
+    private static String combineIndexBadge(String badge, String renderedMeta) {
+        boolean hasBadge = badge != null && !badge.isBlank();
+        boolean hasMeta = renderedMeta != null && !renderedMeta.isBlank();
+        if (hasBadge && hasMeta) return badge + " " + renderedMeta;
+        if (hasBadge) return badge;
+        return hasMeta ? renderedMeta : null;
+    }
+
     private static String renderMetadata(Map<String, Object> meta) {
         StringBuilder sb = new StringBuilder("(");
         boolean first = true;
@@ -1987,6 +2016,7 @@ public class TerminalRenderer {
             String key = entry.getKey();
             // Skip verbose metadata
             if ("path".equals(key) || "created".equals(key) || "matchType".equals(key)
+                    || INDEX_STATE_METADATA_KEYS.contains(key)
                     || ToolResult.OUTPUT_STREAMED_METADATA.equals(key)
                     || ToolResult.CHART_METADATA.equals(key)
                     || TodoWriteTool.TASKS_METADATA.equals(key)

@@ -27,9 +27,12 @@ import java.util.concurrent.Callable;
  * Downloads and installs the Spring Boot RAG application with web UI.
  */
 @CommandLine.Command(name = "kompile-app", 
-        description = "Install kompile-app-main (Spring Boot RAG application with web UI)",
-        mixinStandardHelpOptions = true)
+        description = "Install kompile-app-main (Spring Boot RAG application with web UI)")
 public class InstallKompileApp implements Callable<Integer> {
+
+    @CommandLine.Option(names = {"-h", "--help"}, usageHelp = true,
+            description = "Show this help message and exit.")
+    private boolean help;
 
     @CommandLine.Option(names = {"--source"}, 
             description = "Release source: github, maven, custom",

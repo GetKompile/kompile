@@ -5,7 +5,11 @@
  */
 package ai.kompile.graph.reasoning.query;
 
+import ai.kompile.graph.reasoning.community.GraphCommunitySummary;
 import ai.kompile.graph.reasoning.confidence.Opinion;
+import ai.kompile.graph.reasoning.subgraph.SubgraphMaterializer;
+import ai.kompile.graph.reasoning.subgraph.SubgraphSpec;
+import ai.kompile.graph.reasoning.subgraph.SubgraphView;
 import ai.kompile.graph.reasoning.fol.Fact;
 import ai.kompile.graph.reasoning.fol.FactStore;
 import ai.kompile.graph.reasoning.fol.InMemoryInferredFactStore;
@@ -73,7 +77,8 @@ public final class GraphQueryEngine {
 
     public enum Intent {
         CAPABILITIES, OVERVIEW, SCHEMA, SEARCH, RELATIONS, DESCRIBE, NEIGHBORS, PATH,
-        TIMELINE, FACTS, SIMILAR, VERIFY, WHY, WHY_NOT, RANK, ASSETS, ARTIFACT,
+        TIMELINE, FACTS, SIMILAR, VERIFY, WHY, WHY_NOT, RANK, SUBGRAPH, COMMUNITIES,
+        ASSETS, ARTIFACT,
         MODELS, CALCULATE, SCENARIO, SOLVE_TARGET
     }
 
@@ -334,6 +339,8 @@ public final class GraphQueryEngine {
             case SIMILAR -> similar(graph, effective);
             case VERIFY, WHY, WHY_NOT -> claim(graph, effective);
             case RANK -> rank(graph, effective);
+            case SUBGRAPH -> subgraph(graph, effective);
+            case COMMUNITIES -> communities(graph, effective);
             case ASSETS -> assets(graph, effective);
             case ARTIFACT -> artifact(graph, effective);
             case MODELS, CALCULATE, SCENARIO, SOLVE_TARGET -> quantitative(graph, effective);
@@ -379,6 +386,10 @@ public final class GraphQueryEngine {
                         List.of("entityId", "targetId", "relationTypes[0]"), Map.of()),
                 new Capability("RANK", "Rank important entities with hybrid PSL/Bayesian structure and an optional query embedding.",
                         List.of(), Map.of("structural", "PSL", "topK", 10)),
+                new Capability("SUBGRAPH", "Extract a compact, Personalized-PageRank-scored connected evidence subgraph around seed entities or queryText.",
+                        List.of(), Map.of("maxDepth", 2, "topK", 30)),
+                new Capability("COMMUNITIES", "Detect Louvain communities and return query-ranked thematic community summaries.",
+                        List.of(), Map.of("topK", 10)),
                 new Capability("ASSETS", "Inspect vectors, opinions, weight maps, metadata, and artifacts.",
                         List.of(), Map.of()),
                 new Capability("ARTIFACT", "Read a named UTF-8 graph artifact.",
@@ -1276,17 +1287,133 @@ public final class GraphQueryEngine {
                         : List.of());
     }
 
+    private Result subgraph(ReasoningGraph graph, Query query) {
+        int radius = bounded(query.maxDepth(), 2, 5);
+        int maxNodes = bounded(query.topK(), 30, 200);
+        Map<String, Double> seedWeights = new LinkedHashMap<>();
+        if (!blank(query.entityId()) && graph.containsEntity(query.entityId())) {
+            seedWeights.put(query.entityId(), 1.0);
+        }
+        if (!blank(query.targetId()) && graph.containsEntity(query.targetId())) {
+            seedWeights.merge(query.targetId(), 1.0, Math::max);
+        }
+        if (!blank(query.queryText())) {
+            List<EntityView> hits = rankResolutionCandidates(graph, query.queryText(), Math.min(8, maxNodes));
+            for (EntityView hit : hits) {
+                seedWeights.merge(hit.id(), Math.max(0.1, hit.score()), Math::max);
+            }
+        }
+        if (seedWeights.isEmpty()) {
+            return invalid(Intent.SUBGRAPH,
+                    "Provide entityId, targetId, or queryText matching at least one entity in the graph",
+                    "Call SEARCH or OVERVIEW to find valid seed entities.");
+        }
+
+        // Expand a bounded candidate subgraph via SubgraphMaterializer, then rank entities with PPR.
+        int expansionCap = Math.min(400, Math.max(maxNodes * 2, maxNodes));
+        SubgraphSpec.Builder specBuilder = SubgraphSpec.builder()
+                .radius(radius)
+                .maxNodes(expansionCap);
+        seedWeights.keySet().forEach(specBuilder::seedId);
+        if (query.relationTypes() != null) {
+            query.relationTypes().stream()
+                    .filter(t -> t != null && !t.isBlank())
+                    .forEach(specBuilder::allowedRelationType);
+        }
+        SubgraphView view = SubgraphMaterializer.INSTANCE.materialize(graph, specBuilder.build());
+        Map<String, Double> ppr = PersonalizedPageRank.compute(view.graph(), seedWeights);
+
+        List<GraphEntity> rankedEntities = view.graph().entities().stream()
+                .sorted(Comparator.comparingDouble((GraphEntity e) -> ppr.getOrDefault(e.id(), 0.0)).reversed()
+                        .thenComparing(GraphEntity::id))
+                .limit(maxNodes)
+                .toList();
+        Set<String> keptIds = rankedEntities.stream().map(GraphEntity::id)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        List<EntityView> entityViews = rankedEntities.stream()
+                .map(e -> entityView(e, ppr.getOrDefault(e.id(), e.weight()),
+                        ppr.getOrDefault(e.id(), 0.0), null))
+                .toList();
+        List<RelationView> relationViews = view.graph().relations().stream()
+                .filter(r -> keptIds.contains(r.sourceId()) && keptIds.contains(r.targetId()))
+                .sorted(Comparator.comparingDouble((GraphRelation r) ->
+                        ppr.getOrDefault(r.sourceId(), 0.0) + ppr.getOrDefault(r.targetId(), 0.0)).reversed()
+                        .thenComparing(GraphRelation::id))
+                .limit(Math.max(maxNodes * 3, 100))
+                .map(r -> relationView(graph, r))
+                .toList();
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("seedIds", List.copyOf(view.provenance().resolvedSeedIds()));
+        data.put("radius", view.provenance().radius());
+        data.put("sourceEntityCount", view.provenance().sourceEntityCount());
+        data.put("materializedEntityCount", view.graph().entityCount());
+        data.put("returnedEntityCount", entityViews.size());
+        data.put("returnedRelationCount", relationViews.size());
+        data.put("capped", view.provenance().cappedByMaxNodes() || view.graph().entityCount() > maxNodes);
+        data.put("rankingAlgorithm", "PersonalizedPageRank");
+        return new Result(Status.OK, Intent.SUBGRAPH,
+                "Extracted evidence subgraph of " + entityViews.size() + " entity(s) and "
+                        + relationViews.size() + " relation(s) around "
+                        + view.provenance().resolvedSeedIds().size() + " seed(s) using Personalized PageRank.",
+                entityViews, relationViews, List.of(), List.of(),
+                List.of("Use VERIFY/WHY on key relations or DESCRIBE on high-PPR entities."),
+                data, List.of(), null);
+    }
+
+    private Result communities(ReasoningGraph graph, Query query) {
+        int limit = bounded(query.topK(), 10, 50);
+        GraphCommunitySummary.Report report = GraphCommunitySummary.analyze(graph, "LOUVAIN", 1.0);
+        List<GraphCommunitySummary.CommunityEntry> matched =
+                GraphCommunitySummary.matchQuery(report, query.queryText(), limit);
+
+        List<Map<String, Object>> items = new ArrayList<>(matched.size());
+        List<EntityView> representativeEntities = new ArrayList<>();
+        Set<String> seenIds = new LinkedHashSet<>();
+        for (GraphCommunitySummary.CommunityEntry entry : matched) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("communityId", entry.communityId());
+            row.put("memberCount", entry.memberCount());
+            row.put("internalRelationCount", entry.internalRelationCount());
+            row.put("topEntityIds", entry.topEntityIds());
+            row.put("topEntityLabels", entry.topEntityLabels());
+            row.put("topEntityTypes", entry.topEntityTypes());
+            row.put("topRelationTypes", entry.topRelationTypes());
+            row.put("summary", entry.summary());
+            items.add(row);
+            for (String id : entry.topEntityIds().stream().limit(3).toList()) {
+                if (seenIds.add(id)) {
+                    graph.entity(id).ifPresent(e -> representativeEntities.add(
+                            entityView(e, e.weight(), null, null)));
+                }
+            }
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("algorithm", report.algorithm());
+        data.put("modularity", report.modularity());
+        data.put("totalCommunities", report.communityCount());
+        data.put("entityCount", report.entityCount());
+        data.put("communities", items);
+        return new Result(Status.OK, Intent.COMMUNITIES,
+                "Detected " + report.communityCount() + " " + report.algorithm()
+                        + " community(s) (modularity " + String.format(Locale.ROOT, "%.3f", report.modularity())
+                        + "); returning " + items.size() + " summary(s).",
+                representativeEntities, List.of(), List.of(), List.of(),
+                List.of("Use SUBGRAPH with a community's topEntityIds to inspect detailed evidence."),
+                data, List.of(), null);
+    }
+
     private ResolvedQuery resolveQuery(ReasoningGraph graph, Query original) {
         if (original == null || original.intent() == null) {
             return new ResolvedQuery(original, List.of());
         }
         boolean resolveSource = switch (original.intent()) {
             case RELATIONS, DESCRIBE, NEIGHBORS, PATH, TIMELINE, FACTS, SIMILAR,
-                    VERIFY, WHY, WHY_NOT, ASSETS -> true;
+                    VERIFY, WHY, WHY_NOT, SUBGRAPH, ASSETS -> true;
             default -> false;
         };
         boolean resolveTarget = switch (original.intent()) {
-            case PATH, VERIFY, WHY, WHY_NOT -> true;
+            case PATH, VERIFY, WHY, WHY_NOT, SUBGRAPH -> true;
             default -> false;
         };
         String entityId = original.entityId();

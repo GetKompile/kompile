@@ -90,8 +90,57 @@ done
 export LD_LIBRARY_PATH="${DIST_HOME}/bin:${DIST_HOME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export DYLD_LIBRARY_PATH="${DIST_HOME}/bin:${DIST_HOME}/lib${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
 
-# Prefer native binary.
-if [ -x "${BINARY}" ]; then
+is_compatible_native_binary() {
+    local bin="$1"
+    [ -x "${bin}" ] || return 1
+    if [ "${KOMPILE_FORCE_JVM:-0}" = "1" ] || [ "${KOMPILE_PREFER_JVM:-0}" = "1" ]; then
+        return 1
+    fi
+    if ! command -v od >/dev/null 2>&1; then
+        return 0
+    fi
+    local host_os host_arch magic
+    host_os="$(uname -s 2>/dev/null || true)"
+    host_arch="$(uname -m 2>/dev/null || true)"
+    magic="$(od -An -tx1 -N4 "${bin}" 2>/dev/null | tr -d ' \n' || true)"
+    case "${magic}" in
+        2321*) return 0 ;;
+        7f454c46)
+            if [ "${host_os}" != "Linux" ]; then
+                echo "warning: ignoring Linux ELF binary ${bin} on ${host_os}; falling back to JVM JAR" >&2
+                return 1
+            fi
+            local ei_data mach_hex
+            ei_data="$(od -An -tx1 -j5 -N1 "${bin}" 2>/dev/null | tr -d ' \n' || true)"
+            mach_hex="$(od -An -tx1 -j18 -N2 "${bin}" 2>/dev/null | tr -d ' \n' || true)"
+            if [ "${ei_data}" = "01" ]; then
+                case "${host_arch}:${mach_hex}" in
+                    x86_64:3e00|amd64:3e00|aarch64:b700|arm64:b700) return 0 ;;
+                    *)
+                        echo "warning: ignoring incompatible ELF binary ${bin} (machine=${mach_hex}) on ${host_arch}; falling back to JVM JAR" >&2
+                        return 1
+                        ;;
+                esac
+            fi
+            return 0
+            ;;
+        cffaedfe|feedfacf|cafebabe|bebafeca|cafebabf|bfbafeca)
+            if [ "${host_os}" != "Darwin" ]; then
+                echo "warning: ignoring macOS Mach-O binary ${bin} on ${host_os}; falling back to JVM JAR" >&2
+                return 1
+            fi
+            return 0
+            ;;
+        4d5a*)
+            echo "warning: ignoring Windows PE binary ${bin} on ${host_os}; falling back to JVM JAR" >&2
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Prefer native binary when compatible with this host and JVM mode is not forced.
+if is_compatible_native_binary "${BINARY}"; then
     exec "${BINARY}" \
         -Dkompile.dist.home="${DIST_HOME}" \
         -Dspring.config.additional-location="optional:file:${DIST_HOME}/conf/" \

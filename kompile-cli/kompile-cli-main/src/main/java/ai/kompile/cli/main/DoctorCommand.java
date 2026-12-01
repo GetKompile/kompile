@@ -172,6 +172,9 @@ public class DoctorCommand implements Callable<Integer> {
         // 8. Global config
         results.addAll(checkGlobalConfig());
 
+        // 8b. Installed process extensions
+        results.addAll(checkExtensions());
+
         // 9. Project-specific checks (only when a root is available)
         if (projectRoot != null) {
             results.addAll(checkProject(projectRoot));
@@ -284,9 +287,11 @@ public class DoctorCommand implements Callable<Integer> {
                 }
                 File artifact = reg.findInstalledJar(id);
                 if (artifact == null) {
-                    String fix = "Install with: kompile install " + id
-                            + "  — or reinstall the " + contract.variant()
-                            + " distribution (install.sh)";
+                    String fix = ComponentRegistry.KOMPILE_LOCAL_RUNTIME.equals(id)
+                            ? "Install with: kompile install local-runtime  — or run: install.sh --variant local-runtime"
+                            : "Install with: kompile install " + id
+                                    + "  — or reinstall the " + contract.variant()
+                                    + " distribution (install.sh)";
                     out.add(required.contains(id)
                             ? CheckResult.fail(id, "not installed", fix)
                             : CheckResult.warn(id, "not installed — "
@@ -328,15 +333,21 @@ public class DoctorCommand implements Callable<Integer> {
                 componentIds.put("model-serving", ComponentRegistry.KOMPILE_MODEL_SERVING);
                 componentIds.put("pipeline-serving", ComponentRegistry.KOMPILE_PIPELINE_SERVING);
                 componentIds.put("chat", ComponentRegistry.KOMPILE_APP_CHAT);
+                componentIds.put("chat-harness", ComponentRegistry.KOMPILE_APP_CHAT_HARNESS);
+                componentIds.put("local-runtime", ComponentRegistry.KOMPILE_LOCAL_RUNTIME);
                 componentIds.put("crawl-manager", ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER);
 
                 List<String> required = new ArrayList<>();
+                List<String> optional = new ArrayList<>();
                 componentIds.forEach((metadataId, registryId) -> {
                     if (components.path(metadataId).path("present").asBoolean(false)) {
                         required.add(registryId);
                     }
                 });
-                return new DistributionComponentContract(variant, List.copyOf(required), List.of());
+                if ("cli-harness".equals(variant) && !required.contains(ComponentRegistry.KOMPILE_LOCAL_RUNTIME)) {
+                    optional.add(ComponentRegistry.KOMPILE_LOCAL_RUNTIME);
+                }
+                return new DistributionComponentContract(variant, List.copyOf(required), List.copyOf(optional));
             } catch (IOException ignored) {
                 // Fall through to the legacy marker contract for older/corrupt installs.
             }
@@ -372,6 +383,12 @@ public class DoctorCommand implements Callable<Integer> {
     private static String surfacesServedBy(String componentId) {
         if (ComponentRegistry.KOMPILE_APP_CHAT.equals(componentId)) {
             return "chat, agents, and RAG";
+        }
+        if (ComponentRegistry.KOMPILE_APP_CHAT_HARNESS.equals(componentId)) {
+            return "web chat harness UI";
+        }
+        if (ComponentRegistry.KOMPILE_LOCAL_RUNTIME.equals(componentId)) {
+            return "local models, dense embeddings, and graph reasoning";
         }
         if (ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER.equals(componentId)) {
             return "crawls, ingest, and indexing";
@@ -538,6 +555,37 @@ public class DoctorCommand implements Callable<Integer> {
             }
         } catch (Exception e) {
             out.add(CheckResult.warn("Global config", "probe failed: " + e.getMessage(), null));
+        }
+        return out;
+    }
+
+    /** Check 8b: installed process extensions under ~/.kompile/extensions. */
+    List<CheckResult> checkExtensions() {
+        return checkExtensions(ai.kompile.cli.main.extensions.InstalledCliExtensions.store());
+    }
+
+    List<CheckResult> checkExtensions(ai.kompile.cli.main.extensions.process.ProcessExtensionStore store) {
+        List<CheckResult> out = new ArrayList<>();
+        try {
+            Path registryFile = store.root().resolve("installed.json");
+            if (!Files.exists(registryFile)) {
+                out.add(CheckResult.ok("Extensions", "none installed"));
+                return out;
+            }
+            var installed = store.installed();
+            if (installed.isEmpty()) {
+                out.add(CheckResult.ok("Extensions", "none active"));
+            } else {
+                List<String> labels = installed.stream()
+                        .map(ext -> ext.manifest().id() + "@" + ext.manifest().version())
+                        .toList();
+                out.add(CheckResult.ok("Extensions",
+                        installed.size() + " active (" + String.join(", ", labels) + ")"));
+            }
+        } catch (Exception e) {
+            out.add(CheckResult.warn("Extensions",
+                    "validation failed: " + e.getMessage(),
+                    "Inspect or deactivate with: kompile extension inspect <id>  or  kompile extension remove <id>"));
         }
         return out;
     }

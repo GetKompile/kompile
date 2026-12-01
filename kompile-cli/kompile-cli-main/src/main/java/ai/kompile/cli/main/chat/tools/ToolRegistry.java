@@ -40,7 +40,7 @@ public class ToolRegistry {
     private static final Set<String> AGENT_GRAPH_EVIDENCE_TOOLS = Set.of(
             "graph_search", "graph_reason", "ask_graph_query", "ask_graph_verify", "ask_graph_explain",
             "ask_graph_explain_fused", "ask_graph_synthesize", "ask_graph_claim",
-            "graph_aggregate", "graph_centrality", "graph_forecast", "graph_bayes", "ask_graph_mebn");
+            "graph_aggregate", "graph_centrality", "graph_forecast", "graph_bayes", "graph_psl", "ask_graph_mebn");
 
     private final Map<String, CliTool> tools = new ConcurrentHashMap<>();
     private final ObjectMapper objectMapper;
@@ -270,7 +270,10 @@ public class ToolRegistry {
         CliTool tool = get(id);
         if (tool == null) return ToolResult.error("Unknown or unavailable tool: " + id);
         // Product personas deliberately have no generic shell execution authority.
-        if (productGuards) return withTmpRedirectNotes(context, tool.execute(params, context));
+        if (productGuards) {
+            return withTmpRedirectNotes(context,
+                    ScopedMemoryDelivery.enrich(id, params, context, tool.execute(params, context)));
+        }
         return withTmpRedirectNotes(context, ai.kompile.cli.main.chat.hooks.HookExecutor.execute(id, params, context,
                 input -> tool.execute(input, context)));
     }
@@ -326,13 +329,19 @@ public class ToolRegistry {
      * model sees stable, task-oriented definitions.
      */
     public List<CliTool> getProgressiveToolsForAgent(AgentConfig agent) {
+        return getProgressiveToolsForAgent(agent, dynamicToolManager);
+    }
+
+    /** The progressive surface of {@code surface} (a worker's own), intersected with the agent's permissions. */
+    public List<CliTool> getProgressiveToolsForAgent(AgentConfig agent, DynamicToolManager surface) {
         if (productPolicy != null) return getToolsForAgent(agent);
+        DynamicToolManager manager = surface == null ? dynamicToolManager : surface;
         Map<String, CliTool> allowed = new HashMap<>();
         for (CliTool tool : getToolsForAgent(agent)) {
             allowed.put(tool.id(), tool);
         }
         List<CliTool> result = new ArrayList<>();
-        for (String id : dynamicToolManager.getActiveToolIds()) {
+        for (String id : manager.getActiveToolIds()) {
             CliTool tool = allowed.get(id);
             if (tool != null) {
                 result.add(tool);
@@ -343,6 +352,26 @@ public class ToolRegistry {
 
     public DynamicToolManager getDynamicToolManager() {
         return dynamicToolManager;
+    }
+
+    /**
+     * A fresh tool surface for one worker: every tool of this registry registered, dynamic
+     * mode on, the always-listed base pinned to {@code preload} (plus activate_tools).
+     */
+    public DynamicToolManager newWorkerToolSurface(AgentConfig agent, Collection<String> preload) {
+        DynamicToolManager surface = new DynamicToolManager();
+        for (CliTool tool : getToolsForAgent(agent)) {
+            surface.register(tool.id(), tool.description(), tool.parameterSchema());
+        }
+        surface.pinTools(preload);
+        return surface;
+    }
+
+    /** Provider-neutral definitions for a worker's own progressive surface. */
+    public ArrayNode buildProgressiveDirectToolDefinitions(AgentConfig agent, DynamicToolManager surface) {
+        return ToolSchemaOptimizer.optimize(
+                buildDirectToolDefinitions(getProgressiveToolsForAgent(agent, surface)),
+                ToolSchemaOptimizer.OptimizationLevel.MODERATE);
     }
 
     /**

@@ -12,6 +12,7 @@ import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.SubagentConfig;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
@@ -49,6 +50,7 @@ class SubagentPolicyRunnerTest {
 
     @BeforeEach void reset() throws Exception {
         SubagentConfig.defaults().save(SubagentConfig.path());
+        SubagentTestLogins.install("custom");
         permissions.allowAll();
     }
     @AfterEach void noSlotLeak() { assertEquals(0, SubagentAdmission.activeCount()); }

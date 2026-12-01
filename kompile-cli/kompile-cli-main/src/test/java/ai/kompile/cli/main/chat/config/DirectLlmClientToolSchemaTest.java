@@ -158,6 +158,43 @@ class DirectLlmClientToolSchemaTest {
         }
     }
 
+    /**
+     * Z.AI's OpenAI-compatible endpoint 400-rejects a whole request with bare code
+     * 1210 ("Invalid API parameter") when a tool schema carries root anyOf/oneOf/allOf
+     * composition — the same refusal OpenAI Chat Completions gives. Tools ride every
+     * request, compaction never touches them, so one such schema 1210s every later
+     * turn of a session and survives a manual /compact. The zai wire projection must
+     * flatten the root like the openai projection (minus the strict flag, which Z.AI
+     * may itself reject as an unknown parameter).
+     */
+    @Test
+    void zaiWireFlattensRootToolCompositionWithoutStrictFlag() throws Exception {
+        ToolRegistry registry = new ToolRegistry(mapper);
+        registry.register(new PatchTool());
+        registry.register(new ReadBatchTool());
+        AgentConfig agent = AgentConfig.builder("test")
+                .enabledTools(Set.of("patch", "read_batch")).build();
+        ArrayNode definitions = registry.buildDirectToolDefinitions(agent);
+        ArrayNode original = definitions.deepCopy();
+
+        JsonNode request = captureRequest("zai", definitions, true);
+        JsonNode patch = function(request, "patch");
+        JsonNode parameters = patch.path("parameters");
+        assertEquals("object", parameters.path("type").asText());
+        for (String keyword : List.of("anyOf", "oneOf", "allOf")) {
+            assertFalse(parameters.has(keyword), "zai: " + keyword);
+        }
+        // The flattened alias branches survive in the projected description.
+        assertTrue(parameters.path("description").asText().contains("unified_diff"));
+        // Nested composition must survive — only the ROOT is flattened.
+        assertEquals(new ReadBatchTool().parameterSchema(),
+                function(request, "read_batch").path("parameters"),
+                "nested anyOf must survive intact");
+        assertFalse(patch.has("strict"),
+                "zai rejects unknown parameters; strict must not ride the wire");
+        assertEquals(original, definitions, "serialization must not mutate registry schemas");
+    }
+
     private JsonNode captureRequest(String provider, ArrayNode definitions, boolean validate) throws Exception {
         return captureRequest(provider, "gpt-5", definitions, validate, 8192, 0, "hello");
     }

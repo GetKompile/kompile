@@ -6,6 +6,8 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.util.NativeCliProcess;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
+import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -29,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -149,12 +152,39 @@ public final class LiveModelDiscovery {
 
     /** Discover models from a native provider-owned command. */
     static List<Model> discoverNative(String provider) {
+        return discoverNative(provider, environment -> { });
+    }
+
+    /** As {@link #discoverNative(String)}, with the listing process's environment adjusted first. */
+    static List<Model> discoverNative(String provider, Consumer<Map<String, String>> environment) {
+        return listNative(provider, environment).models();
+    }
+
+    /**
+     * A native catalog read: the models, or (when there are none) why — the CLI's exit and
+     * the tail of what it printed, so a failure names its cause instead of a generic hint.
+     */
+    record NativeListing(List<Model> models, String problem) {
+        NativeListing {
+            models = models == null ? List.of() : List.copyOf(models);
+        }
+    }
+
+    static NativeListing listNative(String provider, Consumer<Map<String, String>> environment) {
         AgentProvider agent = findAgent(provider);
         if (agent == null || agent.getModelListCommand() == null
                 || agent.getModelListCommand().isEmpty()) {
-            return List.of();
+            return new NativeListing(List.of(), "no model-list command is registered for " + provider);
         }
-        return discoverNative(agent);
+        return listNative(agent, environment);
+    }
+
+    /** The last few lines a CLI printed, bounded, for a failure message. */
+    static String outputTail(String output) {
+        if (output == null || output.isBlank()) return "it printed nothing";
+        List<String> lines = output.strip().lines().map(String::strip).filter(line -> !line.isEmpty()).toList();
+        String tail = String.join(" | ", lines.subList(Math.max(0, lines.size() - 4), lines.size()));
+        return tail.length() > 400 ? "…" + tail.substring(tail.length() - 400) : tail;
     }
 
     /**
@@ -302,7 +332,7 @@ public final class LiveModelDiscovery {
                 + (detail.isBlank() ? "." : ": " + detail));
     }
 
-    /** The registered claude CLI command, or null when no claude agent is registered. */
+    /** The registered claude CLI binary (downloading it in-harness on first use if needed), or null if unregistered. */
     static String claudeBinary() {
         AgentProvider agent = CliAgentRegistry.loadAll().stream()
                 .filter(candidate -> "claude".equalsIgnoreCase(candidate.getCommand())
@@ -312,8 +342,37 @@ public final class LiveModelDiscovery {
         if (agent == null) {
             return null;
         }
-        return agent.getCommand() == null || agent.getCommand().isBlank()
+        String command = agent.getCommand() == null || agent.getCommand().isBlank()
                 ? "claude" : agent.getCommand();
+        return resolveCliExecutable(
+                command,
+                SubprocessAgentRunner::resolveAgentBinary,
+                name -> HarnessInstaller.ensureInstalled(name, System.out::println));
+    }
+
+    static String resolveCliExecutable(
+            String command,
+            Function<String, String> binaryResolver,
+            Function<String, String> autoInstaller) {
+        if (command == null || command.isBlank()) {
+            return command;
+        }
+        String resolved = binaryResolver.apply(command);
+        if (resolved == null && autoInstaller != null) {
+            resolved = autoInstaller.apply(command);
+        }
+        return resolved != null && !resolved.isBlank() ? resolved : command;
+    }
+
+    static List<String> resolvedModelListCommand(
+            AgentProvider agent,
+            Function<String, String> binaryResolver,
+            Function<String, String> autoInstaller) {
+        List<String> command = new ArrayList<>(agent.getModelListCommand());
+        if (!command.isEmpty()) {
+            command.set(0, resolveCliExecutable(command.get(0), binaryResolver, autoInstaller));
+        }
+        return List.copyOf(command);
     }
 
     /**
@@ -516,16 +575,21 @@ public final class LiveModelDiscovery {
                 .orElse(null);
     }
 
-    private static List<Model> discoverNative(AgentProvider agent) {
+    private static NativeListing listNative(AgentProvider agent,
+                                            Consumer<Map<String, String>> environment) {
         Process process = null;
         ExecutorService readerExecutor = null;
         Future<String> outputTask = null;
         AtomicBoolean outputOverflow = new AtomicBoolean(false);
         try {
-            process = NativeCliProcess.processBuilder(
-                            List.copyOf(agent.getModelListCommand()), null)
-                    .redirectErrorStream(true)
-                    .start();
+            List<String> resolvedCommand = resolvedModelListCommand(
+                    agent,
+                    SubprocessAgentRunner::resolveAgentBinary,
+                    name -> HarnessInstaller.ensureInstalled(name, System.out::println));
+            ProcessBuilder builder = NativeCliProcess.processBuilder(resolvedCommand, null)
+                    .redirectErrorStream(true);
+            environment.accept(builder.environment());
+            process = builder.start();
             Process running = process;
             readerExecutor = Executors.newSingleThreadExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "provider-model-list-reader");
@@ -552,25 +616,33 @@ public final class LiveModelDiscovery {
                 }
                 return collected.toString();
             });
+            String listing = String.join(" ", agent.getModelListCommand());
             if (!process.waitFor(PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 process.waitFor(2, TimeUnit.SECONDS);
-                return List.of();
+                return new NativeListing(List.of(), "`" + listing + "` did not finish within "
+                        + PROCESS_TIMEOUT_SECONDS + "s");
             }
-            if (process.exitValue() != 0) return List.of();
+            int exit = process.exitValue();
             String retainedOutput = outputTask.get(2, TimeUnit.SECONDS);
-            if (outputOverflow.get()) return List.of();
+            if (exit != 0) {
+                return new NativeListing(List.of(), "`" + listing + "` exited " + exit + ": " + outputTail(retainedOutput));
+            }
+            if (outputOverflow.get()) {
+                return new NativeListing(List.of(), "`" + listing + "` printed more than "
+                        + MAX_NATIVE_OUTPUT_CHARS + " characters");
+            }
             String command = agent.getCommand() == null ? "" : agent.getCommand().toLowerCase(Locale.ROOT);
             String name = agent.getName() == null ? "" : agent.getName().toLowerCase(Locale.ROOT);
-            if (command.contains("agy") || name.contains("agy") || command.contains("antigravity")) {
-                return parseAgyModelsOutput(retainedOutput);
-            }
-            return parseNativeOutput(retainedOutput);
+            List<Model> models = command.contains("agy") || name.contains("agy") || command.contains("antigravity")
+                    ? parseAgyModelsOutput(retainedOutput) : parseNativeOutput(retainedOutput);
+            return new NativeListing(models, models.isEmpty()
+                    ? "`" + listing + "` listed no models: " + outputTail(retainedOutput) : null);
         } catch (Exception e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            return List.of();
+            return new NativeListing(List.of(), "the model listing could not run: " + e.getMessage());
         } finally {
             if (process != null && process.isAlive()) process.destroyForcibly();
             if (process != null) {

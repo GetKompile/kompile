@@ -13,6 +13,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -100,6 +103,39 @@ class McpToolCallLiveLogTest {
                 .noneMatch(entry -> log.processId().equals(entry.getProcessId())));
         mirror.pollOnce();
         assertNull(findMirrored(log.processId()), "a withdrawn log leaves the chat's pane");
+    }
+
+    @Test
+    void startedSilentCallIsStoppableFromTheParentChatsPane() throws Exception {
+        List<String> stopRequests = new CopyOnWriteArrayList<>();
+        server.setProcessCancelHandler(id -> stopRequests.add(id));
+        var log = new McpToolCallLiveLog(server, workDir.resolve("tool-calls"),
+                "sleep 600", "bash: wait", "claude");
+        log.start();
+        assertTrue(log.isPublished(), "a started call is published before it prints anything");
+
+        mirror.pollOnce();
+        BackgroundProcessManager.ProcessEntry row = mirrored(log.processId());
+        assertTrue(row.isRunning());
+        assertTrue(row.isKillable(), "the chat's user must be able to Delete a call its MCP server runs");
+
+        assertTrue(chatProcesses.kill(row.getId()), "Delete must reach the owning MCP server");
+        assertTrue(awaitCondition(() -> stopRequests.contains(log.processId())),
+                "the server never received the stop request for its running call");
+
+        log.finish(true);
+        mirror.pollOnce();
+        assertFalse(row.isRunning());
+        assertFalse(row.isKillable(), "an ended call has nothing left to stop");
+    }
+
+    private static boolean awaitCondition(java.util.function.BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) return true;
+            Thread.sleep(25);
+        }
+        return condition.getAsBoolean();
     }
 
     @Test

@@ -51,7 +51,10 @@ public final class IncidentStore {
             "must", "need", "not", "now", "only", "other", "our", "out", "over", "same", "see", "seem",
             "should", "some", "still", "such", "than", "them", "then", "there", "these", "they", "think",
             "those", "through", "too", "use", "using", "very", "want", "way", "were", "what", "when",
-            "where", "which", "while", "who", "why", "will", "would", "yet", "your", "kompile");
+            "where", "which", "while", "who", "why", "will", "would", "yet", "your", "kompile",
+            "currently", "biggest", "loading", "never", "always", "right", "better", "proceed",
+            "actually", "really", "something", "anything", "going", "trying", "able", "many", "write",
+            "turn", "chat");
     private final Path project;
     private final Path directory;
 
@@ -217,7 +220,9 @@ public final class IncidentStore {
                         + record.path("cause").asText() + " " + record.path("invariant").asText() + " "
                         + record.path("scope").path("tags")).toLowerCase(Locale.ROOT);
                 for (String token : tokens) if (text.contains(token)) { score++; reasons.add("term: " + token); }
-                if (!filtering || score > 0) found.add(new Match(record, score, List.copyOf(reasons)));
+                // Avoid single stray prose-word hits on multi-word prompts; path/symbol hits score 50-100.
+                int minScore = (relative == null && symbol == null && tokens.size() >= 2) ? 2 : 1;
+                if (!filtering || score >= minScore) found.add(new Match(record, score, List.copyOf(reasons)));
             } catch (IOException | IllegalArgumentException invalid) {
                 warnings.add(file.getFileName() + ": " + invalid.getMessage());
             }

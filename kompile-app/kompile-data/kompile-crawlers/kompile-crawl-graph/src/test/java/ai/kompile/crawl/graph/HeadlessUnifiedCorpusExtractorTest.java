@@ -304,8 +304,14 @@ class HeadlessUnifiedCorpusExtractorTest {
         }
     }
 
+    /**
+     * A failed local-serving call is fatal for the run (CrawlLlmDispatcher.failServing): the
+     * outer crawl retry must not replay the model, because a native runtime that failed once
+     * can return empty "successes" that would hide the failure. The run surfaces the original
+     * cause instead. See CrawlLlmDispatcherStructuredChatTest#servingFailureCannotBeReplacedByEmptyRetrySuccess.
+     */
     @Test
-    void successfulInPhaseRetryDoesNotLeaveTransientModelErrorFatal() {
+    void servingModelFailureFailsTheRunWithoutReplayingTheModel() {
         AtomicInteger modelCalls = new AtomicInteger();
         AtomicInteger entityCalls = new AtomicInteger();
         AtomicInteger relationCalls = new AtomicInteger();
@@ -390,24 +396,24 @@ class HeadlessUnifiedCorpusExtractorTest {
 
         try (HeadlessUnifiedCorpusExtractor extractor =
                      new HeadlessUnifiedCorpusExtractor(null, serving, 1)) {
-            HeadlessUnifiedCorpusExtractor.Result result = extractor.extract(
-                    List.of(new Document(
-                            "Alex Rivera is a person. Morgan Chen is a person. "
-                                    + "Acme Robotics is a company. Nova Labs is a company. "
-                                    + "Alex Rivera works at Acme Robotics. "
-                                    + "Morgan Chen works at Nova Labs.",
-                            Map.of(GraphConstants.META_SOURCE_PATH, "employment.txt"))),
-                    extraction, route, "recovered-retry-test", 42L);
+            CrawlLlmDispatcher.ServingExecutionFailure failure = assertThrows(
+                    CrawlLlmDispatcher.ServingExecutionFailure.class,
+                    () -> extractor.extract(
+                            List.of(new Document(
+                                    "Alex Rivera is a person. Morgan Chen is a person. "
+                                            + "Acme Robotics is a company. Nova Labs is a company. "
+                                            + "Alex Rivera works at Acme Robotics. "
+                                            + "Morgan Chen works at Nova Labs.",
+                                    Map.of(GraphConstants.META_SOURCE_PATH, "employment.txt"))),
+                            extraction, route, "serving-failure-test", 42L));
 
-            assertFalse(result.failed(), () -> "Recovered extraction stayed failed: " + result.errors());
-            assertTrue(result.errors().isEmpty(), () -> "Recovered errors were retained: " + result.errors());
-            assertEquals(5, modelCalls.get(),
-                    "the entity assertion repair and failed relation call must both be exercised");
-            assertEquals(3, entityCalls.get(),
-                    "one entity repair plus one complete outer retry must run");
-            assertEquals(2, relationCalls.get());
-            assertEquals(4, result.graph().getEntities().size());
-            assertEquals(2, result.graph().getRelationships().size());
+            assertEquals("transient relation generation failure", failure.getCause().getMessage(),
+                    "the run must surface the original serving failure");
+            assertEquals(2, entityCalls.get(),
+                    "the in-phase entity repair still runs before the relation failure");
+            assertEquals(1, relationCalls.get(),
+                    "the outer crawl retry must not replay the failed serving model");
+            assertEquals(3, modelCalls.get());
         }
     }
 

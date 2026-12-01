@@ -123,7 +123,11 @@ class ToolJournalCompactorTest {
             var two = pool.submit(() -> b.record(usage, 1));
             assertFalse(one.get(5, TimeUnit.SECONDS) instanceof ToolCallUsageJournal.WriteResult.Failed);
             assertFalse(two.get(5, TimeUnit.SECONDS) instanceof ToolCallUsageJournal.WriteResult.Failed);
-            assertEquals(1, Files.readAllLines(file).size());
+            // Append-only write path: each instance appends without scanning, so the
+            // duplicated (invocationId, revision) lands twice — and the read-side
+            // fold collapses it to one invocation, no torn lines.
+            assertEquals(2, Files.readAllLines(file).size());
+            assertEquals(1, new ToolCallUsageJournal(file, mapper).snapshot().byInvocationId().size());
         } finally { pool.shutdownNow(); }
     }
 }

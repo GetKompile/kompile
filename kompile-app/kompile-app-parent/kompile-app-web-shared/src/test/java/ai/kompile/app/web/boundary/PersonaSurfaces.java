@@ -34,7 +34,10 @@ public final class PersonaSurfaces {
     public static final Set<String> CHAT = Set.of(
             "/api/agents",
             "/api/agents/chat",
+            "/api/agents/chat/auth",
             "/api/agents/chat/insights",
+            "/api/agents/chat/processes",
+            "/api/agents/chat/sources",
             "/api/agents/chat/terminal",
             "/api/agents/chat/tool-details",
             "/api/agents/chat/workspace",

@@ -110,6 +110,19 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
             </plugin>
+            <!-- Test fixtures shared with the lanes that drive the same agents
+                 (FakeAcpServer: the scripted `agy acp` every ACP lane is tested against). -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
             <!-- The CLI parent does not inherit the app's Surefire declaration.
                  Select the JUnit Platform provider instead of silently running zero Jupiter tests. -->
             <plugin>

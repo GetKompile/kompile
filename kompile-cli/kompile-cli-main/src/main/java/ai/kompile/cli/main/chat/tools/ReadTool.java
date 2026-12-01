@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.codeindex.FileContextService;
+import ai.kompile.cli.main.coordination.SharedReadLedger;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -27,6 +28,8 @@ import java.io.BufferedReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -190,7 +193,19 @@ public class ReadTool implements CliTool {
             } catch (IllegalArgumentException ex) {
                 title = path.toString();
             }
-            ToolResult result = ToolResult.success(title, output.toString(), meta);
+            // E9: cross-session read coverage. Only whole-file reads (offset 1, not
+            // truncated) establish coverage — a windowed read has not ingested the file.
+            String sharedNote = null;
+            if (offset <= 1 && !truncated) {
+                int others = SharedReadLedger.record(context.getWorkingDirectory(),
+                        context.getSessionId(), path, SharedReadLedgerHasher.hashOf(output.toString()));
+                if (SharedReadLedger.worthAnnotation(others)) {
+                    sharedNote = SharedReadLedger.annotation(others, path);
+                }
+            }
+            ToolResult result = sharedNote == null
+                    ? ToolResult.success(title, output.toString(), meta)
+                    : ToolResult.success(title, sharedNote + "\n" + output, meta);
             return includeContext ? withFileContext(result, path, context) : result;
 
         } catch (IOException e) {
@@ -218,5 +233,32 @@ public class ReadTool implements CliTool {
             return line;
         }
         return line.substring(0, MAX_LINE_LENGTH) + "... (truncated)";
+    }
+
+    /**
+     * Line-number-stripping SHA-256 over what the reader actually ingested, so coverage
+     * is keyed on content, not on display formatting. Sits beside the tool because the
+     * ledger itself must stay formatter-free (both {@code read} and {@code read_batch}
+     * feed it through this one hasher).
+     */
+    static final class SharedReadLedgerHasher {
+        private SharedReadLedgerHasher() {}
+
+        static String hashOf(String numberedOutput) {
+            StringBuilder content = new StringBuilder();
+            for (String line : numberedOutput.split("\n", -1)) {
+                int tab = line.indexOf('\t');
+                content.append(tab >= 0 ? line.substring(tab + 1) : line).append('\n');
+            }
+            try {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                byte[] bytes = digest.digest(content.toString().getBytes(StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder();
+                for (byte b : bytes) hex.append(String.format("%02x", b));
+                return hex.toString();
+            } catch (NoSuchAlgorithmException impossible) {
+                return String.valueOf(content.toString().hashCode());
+            }
+        }
     }
 }

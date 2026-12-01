@@ -28,6 +28,7 @@ import ai.kompile.cli.main.lsp.LspServerConnection;
 import ai.kompile.cli.main.lsp.LspServerManager;
 import ai.kompile.cli.main.lsp.LspServerRegistry;
 import ai.kompile.cli.main.lsp.WorkspaceEditApplier;
+import ai.kompile.cli.main.lsp.check.LspCheckRunner;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -59,6 +60,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Optional;
+import java.util.TreeSet;
 import java.util.Map;
 
 /**
@@ -101,9 +104,10 @@ public class LspTool implements CliTool {
 
     @Override
     public String compactHint() {
-        return "Language-server ops: action=definition|references|call_hierarchy|hover|symbols|workspace_symbols|rename|diagnostics|servers."
+        return "Language-server ops: action=definition|references|call_hierarchy|hover|symbols|workspace_symbols|rename|diagnostics|check|servers."
                 + " Address by file_path+line+column (1-based) or symbol; call_hierarchy requires explicit position,"
-                + " direction=incoming|outgoing, max_depth=1, max_results<=100. rename is dry_run by default.";
+                + " direction=incoming|outgoing, max_depth=1, max_results<=100. rename is dry_run by default."
+                + " check: fail-closed verdict for file_paths=[...] (backend=[...] per compile database, overlay=<dir>).";
     }
 
     @Override
@@ -119,8 +123,24 @@ public class LspTool implements CliTool {
                   symbols           — document symbol outline for a file
                   workspace_symbols — search symbols across a project (needs query + file_path or language)
                   rename            — rename a symbol project-wide via a WorkspaceEdit (dry_run by default)
-                  diagnostics       — compile/lint problems for a file
+                  diagnostics       — compile/lint problems for a file (says so when the server never answered)
+                  check             — fail-closed check of every touched file (the edit-verification gate)
                   servers           — list | status | start | stop | restart
+
+                check (file_paths=[...]):
+                  Each file gets a verdict per context: PASS | FAIL | NOT_CHECKED | NOT_APPLICABLE. OVERALL PASS needs
+                  every file to have >=1 PASS and no FAIL/NOT_CHECKED; a file nothing checked FAILS. NOT_CHECKED
+                  reasons (TIMEOUT, CHANGED_DURING_CHECK, NO_SERVER, SERVER_ERROR, BUSY) prove nothing either way.
+                  C/C++/CUDA: one clangd per compile database, from <project>/.kompile/lsp-check.json
+                  {"compileDatabases":{name:path}, "defaultBackends":[...]} or compile_commands.json at the root/build.
+                  backend=[...] makes those databases and a verdict on each mandatory; compile_db=["NAME=PATH"] adds one.
+                  Contexts: EXACT (own compile row), INCLUDER (header checked through TUs that directly include it,
+                  max_dependents of them, 0=all), INFERRED (header no TU includes, or a new source not yet in the
+                  database: interpolated command, provisional), PROJECT (other languages' project server).
+                  nvcc rows are rewritten to clang CUDA flags: clang's CUDA frontend, not nvcc device codegen.
+                  overlay=<dir> sends <dir>/<rel> as unsaved buffers for <overlay_root>/<rel> (default root: project),
+                  so staged edits are checked without touching the tree. Syntax/semantic check only: no build
+                  inclusion, link or runtime proof. timeout_ms per check (default 180000), settle_ms (1500), jobs.
 
                 Addressing (for definition/references/hover/rename):
                   - explicit: file_path + line + column   (line/column are 1-based)
@@ -135,9 +155,12 @@ public class LspTool implements CliTool {
                 Static analysis is server-dependent, not exact runtime dispatch or a completeness guarantee.
                 No graph persistence. LSP cannot cap remote computation/response size; cancellation is best-effort.
                 rename never writes unless dry_run=false; a dry run renders a diff preview.
-                Supported languages: java (jdtls), c/c++/cuda (clangd), rust (rust-analyzer),
-                python (pyright), typescript/javascript (typescript-language-server), go (gopls).
-                Missing a server binary yields an install hint. First jdtls start is slow (indexing).""";
+                Languages (first installed command wins): java, kotlin, scala, groovy, clojure, c/c++/cuda/objc
+                (clangd|ccls), rust, go, zig, swift, fortran, c#, f#, python (pyright|basedpyright|pylsp|jedi),
+                ruby, php, lua, perl, r, julia, bash, powershell, haskell, ocaml, elixir, erlang, gleam, elm,
+                dart, typescript/javascript, vue, svelte, astro, html, css/scss/less, graphql, json, yaml, toml,
+                xml, markdown, latex, sql, dockerfile, terraform, nix, cmake, protobuf. `servers list` shows which
+                are installed; a missing binary yields an install hint. First jdtls start is slow (indexing).""";
     }
 
     @Override
@@ -152,7 +175,7 @@ public class LspTool implements CliTool {
         action.put("description", "Which operation to run.");
         ArrayNode actionEnum = action.putArray("enum");
         for (String a : List.of("definition", "references", "call_hierarchy", "hover", "symbols",
-                "workspace_symbols", "rename", "diagnostics", "servers")) {
+                "workspace_symbols", "rename", "diagnostics", "check", "servers")) {
             actionEnum.add(a);
         }
 
@@ -174,7 +197,16 @@ public class LspTool implements CliTool {
         }
 
         strProp(props, "language", "Language key for workspace_symbols / server start|stop|restart (e.g. java, go).");
-        intProp(props, "timeout_ms", "call_hierarchy protocol budget: 1–30000 ms (default 10000); excludes startup/sync/lock wait. Advisory for other actions.");
+        intProp(props, "timeout_ms", "call_hierarchy protocol budget: 1–30000 ms (default 10000); excludes startup/sync/lock wait."
+                + " check: per-file budget for the server's answer (default 180000). Advisory for other actions.");
+        stringListProp(props, "file_paths", "check: every file to verify (relative to the working directory).");
+        stringListProp(props, "backend", "check: required compile-database names (each must exist and give a verdict per file).");
+        stringListProp(props, "compile_db", "check: extra compile databases as NAME=PATH (build dir or compile_commands.json).");
+        strProp(props, "overlay", "check: directory of staged files sent as unsaved buffers instead of the tree's bytes.");
+        strProp(props, "overlay_root", "check: tree directory the overlay's relative paths map onto (default: project root).");
+        intProp(props, "settle_ms", "check: quiet period after the last diagnostics publish before a result is final (default 1500).");
+        intProp(props, "max_dependents", "check: includer translation units per header and database (default 3, 0 = all).");
+        intProp(props, "jobs", "check: concurrent file checks (default: half the CPUs, at most 8).");
         ObjectNode direction = props.putObject("direction");
         direction.put("type", "string");
         direction.put("description", "For call_hierarchy: incoming (default) or outgoing.");
@@ -196,7 +228,7 @@ public class LspTool implements CliTool {
         String action = text(params, "action");
         if (action.isEmpty()) {
             return ToolResult.error("action is required "
-                    + "(definition|references|call_hierarchy|hover|symbols|workspace_symbols|rename|diagnostics|servers)");
+                    + "(definition|references|call_hierarchy|hover|symbols|workspace_symbols|rename|diagnostics|check|servers)");
         }
         manager.setWorkingDirectory(context.getWorkingDirectory());
         int maxTokens = params.path("max_tokens").asInt(0);
@@ -210,6 +242,7 @@ public class LspTool implements CliTool {
                 case "workspace_symbols" -> doWorkspaceSymbols(params, context);
                 case "rename" -> doRename(params, context);
                 case "diagnostics" -> doDiagnostics(params, context);
+                case "check" -> doCheck(params, context);
                 case "servers" -> doServers(params, context);
                 default -> ToolResult.error("unknown action: " + action);
             };
@@ -424,7 +457,7 @@ public class LspTool implements CliTool {
         WorkspaceEditApplier applier = new WorkspaceEditApplier(context, coordinator);
         WorkspaceEditApplier.PostApplyHook hook = touched -> {
             conn.refreshFromDisk(touched);
-            reindex(context.getWorkingDirectory(), projectId);
+            reindex(context.getWorkingDirectory(), projectId, touched);
         };
         WorkspaceEditApplier.Result result = applier.apply(edit, dryRun, hook);
         return ToolResult.success(dryRun ? "Rename (dry run)" : "Rename applied", result.output(),
@@ -437,7 +470,12 @@ public class LspTool implements CliTool {
         Path file = resolveFileOnly(params, context);
         long waitMs = params.path("diag_wait_ms").asLong(3000);
         LspServerConnection conn = manager.getOrStart(file);
-        List<Diagnostic> diagnostics = new ArrayList<>(conn.awaitDiagnostics(file, waitMs));
+        LspServerConnection.DiagnosticsSnapshot snapshot = conn.collectDiagnostics(file, null, waitMs, 0);
+        if (!snapshot.complete()) {
+            return ToolResult.error("no diagnostics were published for " + rel(file, context) + " within " + waitMs
+                    + "ms — that is NOT a clean result. Raise diag_wait_ms, or use action=check for a verdict.");
+        }
+        List<Diagnostic> diagnostics = new ArrayList<>(snapshot.diagnostics());
         if (diagnostics.isEmpty()) {
             return ToolResult.success("Diagnostics", "no diagnostics");
         }
@@ -458,6 +496,103 @@ public class LspTool implements CliTool {
                 Map.of("count", diagnostics.size(), "file", rel));
     }
 
+    private ToolResult doCheck(JsonNode params, ToolContext context) throws Exception {
+        Path wd = context.getWorkingDirectory();
+        Map<String, Path> extra = new LinkedHashMap<>();
+        for (String spec : stringList(params, "compile_db")) {
+            int eq = spec.indexOf('=');
+            if (eq <= 0 || eq == spec.length() - 1) {
+                return ToolResult.error("compile_db entries are NAME=PATH, got: " + spec);
+            }
+            extra.put(spec.substring(0, eq).trim(), Path.of(spec.substring(eq + 1).trim()));
+        }
+        String overlay = text(params, "overlay");
+        String overlayRoot = text(params, "overlay_root");
+        LspCheckRunner.Request request = LspCheckRunner.Request.builder()
+                .files(stringList(params, "file_paths").stream().map(Path::of).toList())
+                .requiredBackends(stringList(params, "backend"))
+                .extraDatabases(extra)
+                .overlayDir(overlay.isEmpty() ? null : Path.of(overlay))
+                .overlayRoot(overlayRoot.isEmpty() ? null : Path.of(overlayRoot))
+                .timeoutMs(params.path("timeout_ms").asLong(0))
+                .settleMs(params.has("settle_ms") ? params.path("settle_ms").asLong(-1) : -1)
+                .maxDependents(params.has("max_dependents") ? params.path("max_dependents").asInt(3) : 3)
+                .jobs(params.path("jobs").asInt(0))
+                .workingDirectory(wd)
+                .build();
+        LspCheckRunner.Report report;
+        try {
+            report = LspCheckRunner.forManager(manager).run(request);
+        } catch (IllegalArgumentException e) {
+            return ToolResult.error("check: " + e.getMessage());
+        }
+        return renderCheck(report, context);
+    }
+
+    private ToolResult renderCheck(LspCheckRunner.Report report, ToolContext context) {
+        StringBuilder sb = new StringBuilder();
+        for (String note : report.notes()) {
+            sb.append(note).append('\n');
+        }
+        int pass = 0;
+        int fail = 0;
+        int notChecked = 0;
+        for (LspCheckRunner.Verdict v : report.verdicts()) {
+            switch (v.status()) {
+                case PASS -> pass++;
+                case FAIL -> fail++;
+                case NOT_CHECKED -> notChecked++;
+                default -> { }
+            }
+            sb.append("VERDICT backend=").append(v.backend())
+                    .append(" file=").append(rel(v.file(), context))
+                    .append(" status=").append(v.status())
+                    .append(" context=").append(v.context());
+            if (v.via() != null) {
+                sb.append(" via=").append(rel(v.via(), context));
+            }
+            if (!v.reason().isEmpty()) {
+                sb.append(" reason=").append(v.reason());
+            }
+            if (v.status() == LspCheckRunner.Status.PASS || v.status() == LspCheckRunner.Status.FAIL) {
+                sb.append(" errors=").append(v.errorCount()).append(" warnings=").append(v.warningCount());
+            }
+            if (v.overlay()) {
+                sb.append(" overlay");
+            }
+            if (!v.detail().isEmpty()) {
+                sb.append(" (").append(oneLine(v.detail())).append(')');
+            }
+            sb.append('\n');
+            Path shown = v.via() != null ? v.via() : v.file();
+            for (Diagnostic d : v.errors()) {
+                Position start = d.getRange().getStart();
+                sb.append("  error ").append(rel(shown, context)).append(':').append(start.getLine() + 1)
+                        .append(':').append(start.getCharacter() + 1);
+                String tag = diagnosticTag(d);
+                if (!tag.isEmpty()) {
+                    sb.append(" [").append(tag).append(']');
+                }
+                sb.append(' ').append(oneLine(d.getMessage())).append('\n');
+            }
+            if (v.errorCount() > v.errors().size()) {
+                sb.append("  … ").append(v.errorCount() - v.errors().size()).append(" more error(s)\n");
+            }
+        }
+        for (Map.Entry<Path, String> outcome : report.fileOutcomes().entrySet()) {
+            sb.append("FILE ").append(rel(outcome.getKey(), context)).append(' ').append(outcome.getValue()).append('\n');
+        }
+        sb.append("OVERALL ").append(report.pass() ? "PASS" : "FAIL");
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("overall", report.pass() ? "PASS" : "FAIL");
+        meta.put("files", report.fileOutcomes().size());
+        meta.put("pass", pass);
+        meta.put("fail", fail);
+        meta.put("notChecked", notChecked);
+        String title = "check " + (report.pass() ? "PASS" : "FAIL") + " (" + report.fileOutcomes().size() + " file(s))";
+        return new ToolResult(title, sb.toString(), meta, !report.pass());
+    }
+
     private ToolResult doServers(JsonNode params, ToolContext context) throws Exception {
         String serverAction = text(params, "server_action");
         if (serverAction.isEmpty()) {
@@ -476,13 +611,21 @@ public class LspTool implements CliTool {
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, LspServerConfig> entry : registry.servers().entrySet()) {
             LspServerConfig cfg = entry.getValue();
-            boolean available = registry.isAvailable(cfg);
+            Optional<List<String>> launch = registry.resolveCommand(cfg);
+            boolean available = launch.isPresent();
             sb.append(available ? "✓ " : "✗ ").append(cfg.language());
             if (!cfg.enabled()) {
                 sb.append(" (disabled)");
             }
-            sb.append("  →  ").append(String.join(" ", cfg.command())).append('\n');
-            sb.append("    extensions: ").append(String.join(" ", cfg.extensions())).append('\n');
+            sb.append("  →  ").append(String.join(" ", launch.orElse(cfg.command()))).append('\n');
+            if (!available && !cfg.alternatives().isEmpty()) {
+                List<String> alts = new ArrayList<>();
+                cfg.alternatives().forEach(a -> alts.add(String.join(" ", a)));
+                sb.append("    or: ").append(String.join(" | ", alts)).append('\n');
+            }
+            List<String> matches = new ArrayList<>(new TreeSet<>(cfg.extensions()));
+            matches.addAll(new TreeSet<>(cfg.filenames()));
+            sb.append("    files: ").append(String.join(" ", matches)).append('\n');
             if (!available) {
                 sb.append("    install: ").append(cfg.installHint()).append('\n');
             }
@@ -766,6 +909,16 @@ public class LspTool implements CliTool {
     }
 
     void reindex(Path workingDirectory, String projectId) {
+        reindex(workingDirectory, projectId, List.of());
+    }
+
+    void reindex(Path workingDirectory, String projectId, java.util.Collection<Path> touched) {
+        ai.kompile.cli.main.codeindex.BackgroundIndexService bg =
+                ai.kompile.cli.main.codeindex.BackgroundIndexService.getInstance();
+        if (bg.enabled() && touched != null && !touched.isEmpty()) {
+            bg.noteFilesWritten(touched);
+            return;
+        }
         try (PrintStream sink = new PrintStream(OutputStream.nullOutputStream())) {
             LocalCodeIndexer indexer = new LocalCodeIndexer();
             // Refresh only an existing index, within the root and scope it records:
@@ -774,8 +927,14 @@ public class LspTool implements CliTool {
             Object rootPath = stats.get("rootPath");
             Path root = rootPath == null || rootPath.toString().isBlank()
                     ? workingDirectory : Path.of(rootPath.toString());
-            indexer.refreshRecordedScope(root, projectId, sink);
-            LocalCodeKGraphPublisher.publish(root, projectId, null, null);
+            if (touched != null && !touched.isEmpty()) {
+                indexer.indexChangedFiles(root, projectId, touched, sink);
+            } else {
+                indexer.refreshRecordedScope(root, projectId, sink);
+            }
+            if (bg.autoProjectEnabled()) {
+                LocalCodeKGraphPublisher.publish(root, projectId, null, null);
+            }
         } catch (Exception e) {
             CodeIndexDiagnostics.alert(
                     "[LSP] incremental reindex after rename failed: " + e.getMessage());
@@ -940,6 +1099,30 @@ public class LspTool implements CliTool {
         return params.path(key).asText("").trim();
     }
 
+    /** A string-array parameter, also accepting one comma-separated string. */
+    private static List<String> stringList(JsonNode params, String key) {
+        JsonNode node = params.get(key);
+        List<String> out = new ArrayList<>();
+        if (node == null || node.isNull()) {
+            return out;
+        }
+        if (node.isArray()) {
+            node.forEach(n -> {
+                String s = n.asText("").trim();
+                if (!s.isEmpty()) {
+                    out.add(s);
+                }
+            });
+        } else {
+            for (String s : node.asText("").split(",")) {
+                if (!s.isBlank()) {
+                    out.add(s.trim());
+                }
+            }
+        }
+        return out;
+    }
+
     private static Integer intOrNull(JsonNode params, String key) {
         JsonNode node = params.get(key);
         return node != null && node.isNumber() ? node.asInt() : null;
@@ -970,6 +1153,13 @@ public class LspTool implements CliTool {
     private static void strProp(ObjectNode props, String name, String desc) {
         ObjectNode node = props.putObject(name);
         node.put("type", "string");
+        node.put("description", desc);
+    }
+
+    private static void stringListProp(ObjectNode props, String name, String desc) {
+        ObjectNode node = props.putObject(name);
+        node.put("type", "array");
+        node.putObject("items").put("type", "string");
         node.put("description", desc);
     }
 

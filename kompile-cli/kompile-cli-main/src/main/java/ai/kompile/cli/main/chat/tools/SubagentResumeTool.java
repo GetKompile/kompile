@@ -6,6 +6,7 @@ import ai.kompile.cli.main.chat.agent.SubagentResumeMetadata;
 import ai.kompile.cli.main.chat.agent.SubagentResumeService;
 import ai.kompile.cli.main.chat.agent.SubagentRunOptions;
 import ai.kompile.cli.main.chat.agent.SubagentRunner;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -109,6 +110,21 @@ public final class SubagentResumeTool implements CliTool {
         for (String field : new String[]{"role", "purpose", "provider", "authentication_method", "model", "thinking"}) {
             props.putObject(field).put("type", "string").put("description", "Request-scoped " + field + "; omit to use the target's configuration.");
         }
+        props.putObject("credential").put("type", "string").put("description",
+                "Omit to keep the subagent's own saved login. " + SubagentRoutes.CREDENTIAL_PARAM);
+        // E1 budget fields: the resumed session always keeps its running totals (tokens and
+        // active runtime). A fresh budget is the user's call (/subagent-config refresh <id>);
+        // no dispatch parameter can grant one.
+        props.putObject("token_budget").put("type", "integer").put("minimum", 0)
+                .put("description", "Cumulative billed-equivalent token ceiling for the resumed session. Can only LOWER the harness limit (never raise or disable it); omit or 0 = harness limit.");
+        props.putObject("cost_budget_usd").put("type", "number").put("minimum", 0)
+                .put("description", "Dollar ceiling for the resumed session, priced per request from the model price catalog. Can only LOWER the harness limit (never raise or disable it); omit or 0 = harness limit. Spend already made is kept.");
+        props.putObject("context_ceiling_tok").put("type", "integer").put("minimum", 0)
+                .put("description", "Max request-context size before a forced checkpoint for the resumed session.");
+        ObjectNode budgetComponents = props.putObject("budget_components");
+        budgetComponents.put("type", "string");
+        budgetComponents.putArray("enum").add("BILLED_EQUIVALENT").add("RAW");
+        budgetComponents.put("description", "Usage accounting: BILLED_EQUIVALENT (default, cache reads at 0.1x) or RAW.");
         props.putObject("background").put("type", "boolean").put("default", true);
         props.putObject("limit").put("type", "integer").put("minimum", 1).put("maximum", 200).put("default", 20)
                 .put("description", "Maximum listing or history entries to return (newest history entries for show).");
@@ -116,10 +132,19 @@ public final class SubagentResumeTool implements CliTool {
     }
 
     @Override public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
-        for (String key : new String[]{"action", "session_id", "prompt", "agent", "agent_type", "role", "purpose", "provider", "authentication_method", "model", "thinking"}) {
+        for (String key : new String[]{"action", "session_id", "prompt", "agent", "agent_type", "role", "purpose", "provider", "authentication_method", "credential", "model", "thinking"}) {
             if (params.hasNonNull(key) && !params.get(key).isTextual()) return ToolResult.error(key + " must be a string");
         }
         if (params.hasNonNull("background") && !params.get("background").isBoolean()) return ToolResult.error("background must be a boolean");
+        for (String key : new String[]{"token_budget", "context_ceiling_tok"}) {
+            if (params.hasNonNull(key) && !params.get(key).isIntegralNumber()) return ToolResult.error(key + " must be an integer");
+        }
+        if (params.hasNonNull("cost_budget_usd") && !params.get("cost_budget_usd").isNumber()) {
+            return ToolResult.error("cost_budget_usd must be a number");
+        }
+        if (params.has("token_budget_refresh")) return ToolResult.error(
+                "token_budget_refresh is not available: a resumed subagent keeps its used budget and runtime. "
+                        + "Only the user can grant a fresh budget (/subagent-config refresh <subagent-id>).");
         if (params.hasNonNull("agent") && params.hasNonNull("agent_type")) return ToolResult.error("Specify agent or agent_type, not both");
         if (params.hasNonNull("limit") && !params.get("limit").isIntegralNumber()) return ToolResult.error("limit must be an integer");
         String action = params.path("action").asText("list");

@@ -84,7 +84,7 @@ class JudgeDefaultsTest {
         assertEquals("none", JudgeDefaults.resolve("openai", project, null, null).thinking());
     }
 
-    @Test void projectProfilesOverrideVendorDefaultsWithoutChangingOtherProjects() throws Exception {
+    @Test void judgeProfilesOverrideVendorDefaultsAcrossProjects() throws Exception {
         JudgeDefaults.save(ChatConfig.Scope.GLOBAL, project, "openai", new JudgeDefaults.Selection("global", null));
         JudgeDefaults.save(ChatConfig.Scope.PROJECT, project, "openai", new JudgeDefaults.Selection("project", null));
         ChatProfiles.save(project, ChatProfiles.captureJudge("quick", "openai", "o3", "high"), false);
@@ -94,10 +94,11 @@ class JudgeDefaultsTest {
                 JudgeDefaults.resolve("openai", project, null, "fallback"));
         assertEquals(new JudgeDefaults.Selection("gpt-5.6", "none"),
                 JudgeDefaults.resolve("openai", project, "gpt-5.6", "fallback"));
-        assertEquals("global", JudgeDefaults.resolve("openai", temp.resolve("other"), null, "fallback").model());
+        assertEquals("o3", JudgeDefaults.resolve("openai", temp.resolve("other"), null, "fallback").model());
         assertEquals("project", JudgeDefaults.vendorDefault("openai", project).model());
         ChatProfiles.deleteJudge(project, "openai", "quick");
         assertEquals("project", JudgeDefaults.resolve("openai", project, null, "fallback").model());
+        assertEquals("global", JudgeDefaults.resolve("openai", temp.resolve("other"), null, "fallback").model());
     }
 
     @Test void profilePreservesLiveThinkingProvenanceAndDefaultsToLowestWhenUnset() throws Exception {
@@ -111,7 +112,8 @@ class JudgeDefaultsTest {
 
     @Test void malformedProfileSelectionWarnsAndUsesExistingVendorDefault() throws Exception {
         JudgeDefaults.save(ChatConfig.Scope.PROJECT, project, "openai", new JudgeDefaults.Selection("o3", "low"));
-        Files.writeString(ChatProfiles.path(project), "{\"activeJudges\":{\"openai\":\"missing\"}}");
+        Files.createDirectories(ChatProfiles.path().getParent());
+        Files.writeString(ChatProfiles.path(), "{\"activeJudges\":{\"openai\":\"missing\"}}");
         assertEquals(new JudgeDefaults.Selection("o3", "low"), JudgeDefaults.resolve("openai", project, null, null));
     }
 

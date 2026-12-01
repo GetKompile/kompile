@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,8 +67,9 @@ class DirectLlmClientOpenCodeRetryTest {
 
         assertTrue(result.failed);
         assertFalse(readRetryable(result),
-                "a mid-turn crash is terminal: the native session may hold state, "
-                        + "so the connectivity loop must not re-send the turn");
+                "a mid-turn crash is not a replayable connectivity failure: the native "
+                        + "session may hold state, so the retry loop resumes it with a "
+                        + "continuation prompt instead of re-sending the turn");
         assertFalse(result.isReplaySafe(),
                 "a turn that ran must not be replayed: provider-side history may exist");
     }
@@ -107,7 +109,8 @@ class DirectLlmClientOpenCodeRetryTest {
         client.setOutputConsumer(ignored -> { });
 
         // The turn's REST snapshot shows tool parts even though the SSE lane died:
-        // replaying would run those tools again, so the result must stay terminal.
+        // replaying would run those tools again, so the turn is not replayable and
+        // the retry loop resumes the session with a continuation prompt instead.
         DirectLlmClient.StreamResult result = new DirectLlmClient.StreamResult();
         invokeRecordStreamFailure(client, result,
                 new OpenCodeServeClient.BlankTurnException(
@@ -116,7 +119,7 @@ class DirectLlmClientOpenCodeRetryTest {
 
         assertTrue(result.failed);
         assertFalse(readRetryable(result),
-                "a blank turn that ran tools is terminal: a replay would repeat them");
+                "a blank turn that ran tools is not replayable: a replay would repeat them");
         assertFalse(result.isReplaySafe(),
                 "tool parts in the turn's snapshot must keep the mid-turn semantics");
 
@@ -128,7 +131,7 @@ class DirectLlmClientOpenCodeRetryTest {
                         false));
 
         assertFalse(readRetryable(sseObserved),
-                "SSE-observed tool activity must keep the blank turn terminal");
+                "SSE-observed tool activity keeps the blank turn non-replayable");
         assertFalse(sseObserved.isReplaySafe(),
                 "provider-side effects must make the blank turn non-replayable");
     }
@@ -193,10 +196,12 @@ class DirectLlmClientOpenCodeRetryTest {
             transport.setAccessible(true);
             transport.set(client, server.client(new ObjectMapper()));
             var streamOpenCode = DirectLlmClient.class.getDeclaredMethod("streamOpenCode",
-                    String.class, String.class, ArrayNode.class, List.class, String.class, List.class);
+                    String.class, String.class, ArrayNode.class, List.class, String.class,
+                    List.class, String.class);
             streamOpenCode.setAccessible(true);
             Future<Object> turn = turnThread.submit(() -> streamOpenCode.invoke(
-                    client, "run a long tool", null, null, List.of(), "opencode-go/model", List.of()));
+                    client, "run a long tool", null, null, List.of(), "opencode-go/model",
+                    List.of(), null));
             assertTrue(server.turnStarted.await(10, TimeUnit.SECONDS),
                     "the turn never reached the server");
 
@@ -211,6 +216,99 @@ class DirectLlmClientOpenCodeRetryTest {
             assertFalse(readRetryable(result), "a cancelled turn must not be retried");
         } finally {
             turnThread.shutdownNow();
+            client.close();
+        }
+    }
+
+    /**
+     * The unified retry loop: a mid-turn failure with provider-side effects is not
+     * replayable, so the loop resumes the same native session with a continuation
+     * prompt (the manual-"continue" move) instead of terminating the turn.
+     */
+    @Test
+    void midTurnFailureRetriesAsContinuationIntoTheSameSession() throws Exception {
+        ChatConfig config = new ChatConfig("opencode", null, "opencode-go/model", null);
+        DirectLlmClient client = new DirectLlmClient(
+                config, new ObjectMapper(), fastPolicy());
+        client.setOutputConsumer(ignored -> { });
+        List<ConnectivityEvent> events = new ArrayList<>();
+        client.setConnectivityEventConsumer(events::add);
+        try (FlakyTurnOpenCodeServer server = new FlakyTurnOpenCodeServer(
+                "session-flaky", 1, "upstream exploded")) {
+            Object transport = server.client(new ObjectMapper());
+            var field = DirectLlmClient.class.getDeclaredField("openCodeServeClient");
+            field.setAccessible(true);
+            field.set(client, transport);
+
+            DirectLlmClient.StreamResult result = client.streamChat("hello", "system", null, null);
+
+            assertFalse(result.failed, "the continuation attempt must recover the turn");
+            assertEquals("Recovered answer.", result.text, "the recovered answer surfaces");
+            assertEquals(2, server.messagePosts.get(),
+                    "the failed turn retries once: original prompt, then the continuation");
+            List<String> bodies = server.bodies();
+            assertTrue(bodies.get(0).contains("hello"),
+                    "the first attempt sends the user's prompt");
+            assertTrue(bodies.get(1).contains("cut off by a connection drop"),
+                    "the retry resumes the session with a continuation prompt, got: "
+                            + bodies.get(1));
+            assertFalse(bodies.get(1).contains("hello"),
+                    "the continuation must not re-send the original prompt");
+            assertEquals(transport, field.get(client),
+                    "a continuation keeps the same native transport and session");
+            assertFalse(events.isEmpty(), "the retry notice reaches the connectivity consumer");
+            assertTrue(events.get(0).reason().contains("continuation"),
+                    "the notice names the continuation strategy, got: " + events.get(0).reason());
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    void midTurnFailureExhaustsTheBudgetAndSurfacesTheProviderError() throws Exception {
+        ChatConfig config = new ChatConfig("opencode", null, "opencode-go/model", null);
+        DirectLlmClient client = new DirectLlmClient(
+                config, new ObjectMapper(), fastPolicy());
+        client.setOutputConsumer(ignored -> { });
+        try (FlakyTurnOpenCodeServer server = new FlakyTurnOpenCodeServer(
+                "session-exhaust", 99, "upstream exploded")) {
+            var field = DirectLlmClient.class.getDeclaredField("openCodeServeClient");
+            field.setAccessible(true);
+            field.set(client, server.client(new ObjectMapper()));
+
+            DirectLlmClient.StreamResult result = client.streamChat("hello", "system", null, null);
+
+            assertTrue(result.failed, "an always-failing turn must surface its failure");
+            assertEquals(FailureKind.PROVIDER_ERROR, result.failureKind);
+            assertTrue(result.failureMessage.contains("upstream exploded"),
+                    "the provider error stays visible: " + result.failureMessage);
+            assertEquals(fastPolicy().maxAttempts(), server.messagePosts.get(),
+                    "every failure consumes one attempt of the budget");
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    void billingFailureIsNotRetriedInPlace() throws Exception {
+        ChatConfig config = new ChatConfig("opencode", null, "opencode-go/model", null);
+        DirectLlmClient client = new DirectLlmClient(
+                config, new ObjectMapper(), fastPolicy());
+        client.setOutputConsumer(ignored -> { });
+        try (FlakyTurnOpenCodeServer server = new FlakyTurnOpenCodeServer(
+                "session-billing", 99, "Upstream request failed: Insufficient account funds")) {
+            var field = DirectLlmClient.class.getDeclaredField("openCodeServeClient");
+            field.setAccessible(true);
+            field.set(client, server.client(new ObjectMapper()));
+
+            DirectLlmClient.StreamResult result = client.streamChat("hello", "system", null, null);
+
+            assertTrue(result.failed);
+            assertEquals(FailureKind.QUOTA_EXHAUSTED, result.failureKind,
+                    "billing keeps its dedicated failover-lane classification");
+            assertEquals(1, server.messagePosts.get(),
+                    "the billing failure goes to the failover ladder, not the retry loop");
+        } finally {
             client.close();
         }
     }

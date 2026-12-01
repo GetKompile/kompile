@@ -72,9 +72,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.main.chat.ChatHistory;
+import ai.kompile.cli.main.chat.ChatRepl;
+import ai.kompile.cli.main.chat.activity.ActivityStorage;
+import ai.kompile.cli.main.chat.activity.ConversationActivityService;
 import ai.kompile.cli.main.chat.ModelFailoverController;
 import ai.kompile.cli.main.chat.ChatMemory;
 import ai.kompile.cli.main.chat.ChatSessionMetrics;
@@ -317,6 +321,7 @@ public final class HeadlessAgentRunner {
                     : e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             events.publishTerminal(HeadlessRunEvent.failed(opts.sessionId(), message, 1));
             if (opts.outputMode() != OutputMode.JSON) {
+                if (System.getenv("KOMPILE_CHAT_DEBUG") != null) e.printStackTrace(realErr);
                 realErr.println("Error: " + message);
             }
             return new Result(1, "", opts.sessionId());
@@ -352,6 +357,8 @@ public final class HeadlessAgentRunner {
             events.publish(HeadlessRunEvent.started(opts.sessionId(), null,
                     opts.workingDirectory().toString(), Map.of("mode", "command")));
             events.publish(HeadlessRunEvent.commandOutcome(opts.sessionId(), webResolution));
+            String renamed = renamedTitle(webResolution);
+            if (renamed != null) events.publish(HeadlessRunEvent.sessionTitle(opts.sessionId(), renamed));
             events.publishTerminal(HeadlessRunEvent.completed(opts.sessionId(),
                     webResolution.text(), webResolution.exitCode(), 0));
             if (opts.outputMode() != OutputMode.JSON) realOut.println(webResolution.text());
@@ -391,6 +398,7 @@ public final class HeadlessAgentRunner {
         // too: like the interactive picker, cross-provider secrets and base URL are
         // discarded so one vendor's credential can never leak into another.
         String durableRole = null;
+        boolean durablePlanMode = false;
         if (opts.webInput() != null && !serverMode) {
             String stateSessionId = opts.webInput().sessionId() != null
                     && !opts.webInput().sessionId().isBlank()
@@ -402,7 +410,8 @@ public final class HeadlessAgentRunner {
                 if (persisted != null) {
                     boolean routeChanged = !persisted.equals(config.getModel());
                     if (persistedProvider != null
-                            && !persistedProvider.equalsIgnoreCase(config.getProvider())) {
+                            && !persistedProvider.equalsIgnoreCase(config.getProvider())
+                            && !persistedProvider.equalsIgnoreCase(config.routeProvider())) {
                         routeChanged = true;
                         config.setProvider(persistedProvider);
                         config.setApiKey(null);
@@ -421,6 +430,8 @@ public final class HeadlessAgentRunner {
                 // Validated against the live model metadata when /thinking saved it; /model clears it.
                 config.setThinking(sessionState.thinking().isBlank() ? null : sessionState.thinking());
             }
+            // Web /plan on: every turn plans with the planner first, as the terminal's /plan does.
+            durablePlanMode = sessionState != null && Boolean.TRUE.equals(sessionState.planMode());
             // A durable explicit web /role selection behaves like --role for this turn.
             if (opts.roleName() == null || opts.roleName().isBlank()) {
                 durableRole = opts.sessionStateStoreOrDefault()
@@ -578,6 +589,7 @@ public final class HeadlessAgentRunner {
                 opts.workingDirectory(), directClient, processManager,
                 projectContext.skillRegistry());
         if (frozenProductAgent != null) loop.setAgentConfig(frozenProductAgent);
+        if (durablePlanMode && !durableResume && productPolicy == null) loop.setPlanningMode(true);
         loop.setWorkflowGlobalEnabled(
                 HarnessConfig.load(mapper).isJudgeGlobalEnabled());
         // Host-only continuation has no main model turn or main conversation ledger.
@@ -623,9 +635,14 @@ public final class HeadlessAgentRunner {
         Map<String, Long> toolStarts = new ConcurrentHashMap<>();
         Map<String, StringBuilder> toolOutput = new ConcurrentHashMap<>();
         Map<String, ai.kompile.cli.common.chat.sources.ProductDisplayTurn.ToolPresentation> productPresentations = new LinkedHashMap<>();
+        // A web run journals its turns, tools and processes as a terminal chat does, so /timeline
+        // reads them between runs. Set once the run scope opens; tools before that are not journaled.
+        AtomicReference<ChatRepl.TimelineLifecycle> webTimeline = new AtomicReference<>();
         loop.setToolActivityListener(new AgenticChatLoop.ToolActivityListener() {
             @Override
             public void onToolStart(String callId, String toolName, String rawInput) {
+                ChatRepl.TimelineLifecycle timeline = webTimeline.get();
+                if (timeline != null) timeline.toolStarted(callId, toolName);
                 String key = callId == null ? "" : callId;
                 toolStarts.put(key, System.currentTimeMillis());
                 toolOutput.put(key, new StringBuilder());
@@ -648,6 +665,20 @@ public final class HeadlessAgentRunner {
 
             @Override
             public void onToolComplete(String callId, String toolName, String rawInput, ToolResult result) {
+                ChatRepl.TimelineLifecycle timeline = webTimeline.get();
+                if (timeline != null) timeline.toolFinished(callId, toolName, result == null ? null : result.isError());
+                publishCompleted(callId, toolName, rawInput, result);
+            }
+
+            @Override
+            public void onToolDenied(String callId, String toolName, String rawInput, String reason) {
+                ChatRepl.TimelineLifecycle timeline = webTimeline.get();
+                if (timeline != null) timeline.toolDenied(callId, toolName);
+                // The card still closes, as the interface default does, but the journal keeps the denial.
+                publishCompleted(callId, toolName, rawInput, ToolResult.error(reason));
+            }
+
+            private void publishCompleted(String callId, String toolName, String rawInput, ToolResult result) {
                 String key = callId == null ? "" : callId;
                 Long started = toolStarts.remove(key);
                 StringBuilder output = toolOutput.remove(key);
@@ -695,6 +726,7 @@ public final class HeadlessAgentRunner {
         ChatSessionMetrics metrics = new EventEmittingMetrics(opts.sessionId(), events);
         metrics.setProvider(effectiveProvider);
         metrics.setModel(config.getModel());
+        metrics.setUsageSource(config.isClaudeCliNative() ? "claude-code" : "kompile");
         metrics.setAgentName(effectiveAgent);
         metrics.enableUsageJournal(TokenUsageJournal.pathFor(
                 KompileHome.homeDirectory().toPath().resolve("conversations"), opts.sessionId()),
@@ -733,6 +765,7 @@ public final class HeadlessAgentRunner {
         }
 
         // ── Persist this run's turns so future --resume picks them up ───────
+        boolean priorTranscript = ChatHistory.exists(opts.sessionId());
         ChatHistory history = new ChatHistory(opts.sessionId());
         try {
             history.open(serverMode ? opts.serverBaseUrl() : "(local)", effectiveAgent,
@@ -794,7 +827,20 @@ public final class HeadlessAgentRunner {
         long start = System.currentTimeMillis();
         McpBundleToolLoader mcpBundleTools = null;
         SharedProcessMirror sharedMirror = null;
+        AutoCloseable processTimeline = null;
         try {
+            if (webControls != null) {
+                try {
+                    ChatRepl.TimelineLifecycle timeline = new ChatRepl.TimelineLifecycle(
+                            new ConversationActivityService(new ActivityStorage(), List.of()),
+                            opts.sessionId(), opts.workingDirectory(), priorTranscript);
+                    webTimeline.set(timeline);
+                    processTimeline = processManager.bindTimeline(timeline.identity(), timeline.service());
+                } catch (RuntimeException unavailable) {
+                    // The journal is evidence for /timeline, never a precondition of the run.
+                    realErr.println("Warning: session timeline unavailable: " + unavailable.getMessage());
+                }
+            }
             // Process-backed MCP bundles are intentionally acquired inside the cleanup
             // scope so even a required-server startup failure closes headless resources.
             mcpBundleTools = productPolicy == null ? McpBundleToolLoader.load(
@@ -836,9 +882,12 @@ public final class HeadlessAgentRunner {
                         opts.workingDirectory(), opts.sessionStateStoreOrDefault(), opts.chatConfig()));
             }
             final McpBundleToolLoader productMcp = mcpBundleTools;
+            // A one-shot run is one turn: its prompt names every request it makes.
+            if (productSession == null && webControls == null) metrics.beginUsageTurn(effectivePrompt);
             response = productSession != null
                     ? productSession.run(loop, toolRegistry, prompt -> {
                         history.logUserMessage(prompt);
+                        metrics.beginUsageTurn(prompt);
                         String turnId = productSession.currentTurnId();
                         synchronized (productPresentations) { productPresentations.clear(); }
                         long turnStart = System.currentTimeMillis();
@@ -868,8 +917,16 @@ public final class HeadlessAgentRunner {
                     prompt -> {
                         String outbound = reminderManager.decorateUserTurn(prompt);
                         if (!firstLiveTurn.getAndSet(false)) history.logUserMessage(outbound);
+                        metrics.beginUsageTurn(prompt);
                         long turnStart = System.currentTimeMillis();
-                        String text = loop.chat(outbound, opts.sessionId(), turnAgent, serverAgent, effectiveRag);
+                        ChatRepl.TimelineLifecycle timeline = webTimeline.get();
+                        String timelineTurn = timeline == null ? null : timeline.turnStarted("web-run-owner");
+                        String text;
+                        try {
+                            text = loop.chat(outbound, opts.sessionId(), turnAgent, serverAgent, effectiveRag);
+                        } finally {
+                            if (timelineTurn != null) timeline.turnFinished(timelineTurn);
+                        }
                         long turnDuration = System.currentTimeMillis() - turnStart;
                         history.logAgentResponse(effectiveAgent, text, turnDuration);
                         metrics.recordAssistantTurn(text, turnDuration);
@@ -905,6 +962,12 @@ public final class HeadlessAgentRunner {
             if (sharedMirror != null) {
                 sharedMirror.close();
             }
+            if (processTimeline != null) {
+                try { processTimeline.close(); }
+                catch (Exception ignored) { /* Detaching observation never stops work or fails the run. */ }
+            }
+            ChatRepl.TimelineLifecycle timeline = webTimeline.getAndSet(null);
+            if (timeline != null) timeline.close();
             boolean managedWorkStopped = productSession == null
                     || drainProductManagedWork(toolRegistry, Duration.ofSeconds(5));
             if (mcpBundleTools != null) {
@@ -1059,6 +1122,15 @@ public final class HeadlessAgentRunner {
 
     private static WebCommandResolver.Resolution durableRefusal(String text) {
         return new WebCommandResolver.Resolution(WebCommandResolver.Status.INVALID, "/subagents", text, null);
+    }
+
+    /** The title a completed {@code /title <text>} saved, published as the chat's title event; else null. */
+    static String renamedTitle(WebCommandResolver.Resolution resolution) {
+        if (resolution == null || resolution.status() != WebCommandResolver.Status.COMPLETED
+                || !"/title".equals(resolution.command()) || resolution.data() == null
+                || !resolution.data().path("renamed").asBoolean(false)) return null;
+        String title = resolution.data().path("title").asText("");
+        return title.isBlank() ? null : title;
     }
 
     private static Result finishDurableCommand(Options opts, WebCommandResolver.Resolution outcome,
@@ -1240,6 +1312,7 @@ public final class HeadlessAgentRunner {
                             loop.changeDirectSettings(() -> config.applyLlmSettingsFrom(candidate), true);
                             metrics.setProvider(config.getProvider());
                             metrics.setModel(config.getModel());
+                            metrics.setUsageSource(config.isClaudeCliNative() ? "claude-code" : "kompile");
                             automaticSelection = true;
                             return true;
                         }, notice);

@@ -35,7 +35,10 @@ import java.util.UUID;
  * mirrors processes this server publishes to coordination state and tails their
  * output files, so a call that prints is published the same way: on its first
  * line it gets a log file and a {@value #KIND} process entry, and its end marks
- * that entry terminal. A call that prints nothing publishes nothing.</p>
+ * that entry terminal. A call that prints nothing publishes nothing unless the
+ * server {@link #start() starts} its row up front, which it does for every shell and
+ * build call so the parent chat's user can stop it (Delete on the row asks this
+ * server to abort the call; see {@code McpStdioCommand#stopToolCall}).</p>
  */
 final class McpToolCallLiveLog {
 
@@ -70,22 +73,28 @@ final class McpToolCallLiveLog {
         return processId;
     }
 
+    /**
+     * Publish the call's row as it starts, before any output: the row is how the
+     * parent chat's user stops the call, and a command that prints nothing (a silent
+     * hang, a long sleep) must be stoppable too.
+     */
+    synchronized void start() {
+        if (finished) return;
+        try {
+            open();
+        } catch (IOException | RuntimeException failure) {
+            System.err.println("[MCP] Tool-call live log failed: " + failure.getMessage());
+            closeWriter();
+            finished = true;
+            markTerminal(true);
+        }
+    }
+
     synchronized void append(String line) {
         // Output a reader thread delivers after the call ended belongs to no live row.
         if (finished || line == null) return;
         try {
-            if (writer == null) {
-                Files.createDirectories(directory);
-                file = directory.resolve(processId + ".log");
-                writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-                        StandardOpenOption.WRITE);
-                // The mirror skips an entry whose log does not exist yet, so the file
-                // is created before the entry becomes visible.
-                coordinator.publishProcess(processId, command, description, -1L, "RUNNING",
-                        file.toString(), agentName, null, KIND, startedAt, null, null);
-                published = true;
-            }
+            open();
             writer.write(line);
             writer.newLine();
             // Flushed per line, as the progress log is, so the chat's tail follows it.
@@ -129,6 +138,20 @@ final class McpToolCallLiveLog {
 
     synchronized boolean isPublished() {
         return published;
+    }
+
+    private void open() throws IOException {
+        if (writer != null) return;
+        Files.createDirectories(directory);
+        file = directory.resolve(processId + ".log");
+        writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE);
+        // The mirror skips an entry whose log does not exist yet, so the file
+        // is created before the entry becomes visible.
+        coordinator.publishProcess(processId, command, description, -1L, "RUNNING",
+                file.toString(), agentName, null, KIND, startedAt, null, null);
+        published = true;
     }
 
     private void markTerminal(boolean failed) {

@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.format;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.chat.sources.adapters.CodexAdapter;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.ChatHistory;
@@ -1116,7 +1117,7 @@ public class ConversationExporter {
         time.put("updated", lastTimestamp);
 
         // Write to temp file and import via opencode CLI
-        Path tempFile = Files.createTempFile("opencode-import-", ".json");
+        Path tempFile = SessionTmpPaths.createTempFile("opencode-import-", ".json");
         String storedProjectId = actualProjectId; // Capture for post-import fix
         try {
             Files.writeString(tempFile, exportJson.toString(), StandardCharsets.UTF_8);

@@ -211,6 +211,11 @@ public final class PersistentJudgeProcessPool {
         }
     }
 
+    /** Destroy every pooled process so subsequent calls pick up refreshed credentials/config. */
+    public static void invalidateAll() {
+        closeAll();
+    }
+
     /** Destroy every pooled process. Used by the shutdown hook and tests. */
     static void closeAll() {
         POOL.clear();

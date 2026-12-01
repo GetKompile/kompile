@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.install;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.GitRunner;
 import picocli.CommandLine;
 
@@ -92,7 +93,7 @@ public class InstallGitXet implements Callable<Integer> {
         System.out.println("  Source: " + downloadUrl);
 
         // Download
-        Path tempFile = Files.createTempFile("git-xet-", ".download");
+        Path tempFile = SessionTmpPaths.createTempFile("git-xet-", ".download");
         try {
             downloadFile(downloadUrl, tempFile);
 

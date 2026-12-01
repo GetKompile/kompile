@@ -21,6 +21,7 @@ import ai.kompile.cli.main.coordination.CoordinationActivity;
 import ai.kompile.cli.main.coordination.ActivityWaitRegistry;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.coordination.ProcessCoordEntry;
+import ai.kompile.cli.main.coordination.ResourceBudget;
 import ai.kompile.cli.main.coordination.SystemActivityCoordinator;
 import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Deterministic harness gate for tool calls that can materially increase RAM or GPU use.
@@ -45,7 +47,7 @@ import java.util.Set;
 public final class HighMemoryToolCallGuard {
 
     private static final Set<String> GUARDED_TOOL_IDS = Set.of(
-            "bash", "process", "crawl_source", "crawl_documents", "crawl_control",
+            "bash", "build", "process", "crawl_source", "crawl_documents", "crawl_control",
             "crawl_result", "model_runtime", "pipeline", "graph_embeddings",
             "code_search", "code_graph", "local_code_index", "eval");
     private static final Set<String> TERMINAL_STATES = Set.of(
@@ -68,7 +70,7 @@ public final class HighMemoryToolCallGuard {
     @FunctionalInterface
     interface CapacityProbe {
         CapacityCheck check(boolean wait,
-                            java.util.function.Consumer<String> waitObserver)
+                            Consumer<String> waitObserver)
                 throws InterruptedException;
     }
 
@@ -114,8 +116,25 @@ public final class HighMemoryToolCallGuard {
         String key = toolWaitKey(toolName, snapshot);
         return coordinator.activityWaits().watch(waitSession(context), key,
                 call == null ? "TOOL" : call.kind().name(), toolName + " " + snapshot,
-                () -> call == null || !ResourcePolicy.classify(coordinator.getProjectRoot(), toolName, snapshot).high()
-                        || resourcesAvailable(call));
+                () -> {
+                    if (call == null) return true;
+                    ResourcePolicy.Decision decision = ResourcePolicy.classify(coordinator.getProjectRoot(), toolName, snapshot);
+                    return !decision.high() || resourcesAvailable(call, decision);
+                });
+    }
+
+    /** The legacy exclusive claim: lane {@code "*"}, no weights. */
+    private static final ResourcePolicy.Decision EXCLUSIVE = new ResourcePolicy.Decision("high", "exclusive lane");
+
+    /** The machine budget for a weighted decision; null (lanes only) for any other class. */
+    private ResourceBudget budgetFor(ResourcePolicy.Decision decision) {
+        if (!decision.weighted()) return null;
+        try {
+            return ResourcePolicy.budget(coordinator.getProjectRoot());
+        } catch (Exception unreadable) {
+            // Fail closed: an unreadable budget admits nothing that declares weights.
+            return new ResourceBudget(0, 0, List.of());
+        }
     }
 
     /** Point-in-time explicit preflight used by the coordination tool; no lane is retained. */
@@ -123,11 +142,11 @@ public final class HighMemoryToolCallGuard {
         HighMemoryCall call = new HighMemoryCall(parseKind(kind),
                 description == null || description.isBlank() ? "manual high-memory preflight" : description,
                 false);
-        List<ProcessCoordEntry> processes = conflictingProcesses();
+        List<ProcessCoordEntry> processes = conflictingProcesses(EXCLUSIVE.lanes());
         if (!processes.isEmpty()) {
             return blockedByProcesses(call, processes);
         }
-        SystemActivityCoordinator.ReservationResult reservation = reserve(call, context, "manual");
+        SystemActivityCoordinator.ReservationResult reservation = reserve(call, context, "manual", EXCLUSIVE);
         if (!reservation.admitted()) {
             return blockedByActivities(call, reservation);
         }
@@ -152,7 +171,9 @@ public final class HighMemoryToolCallGuard {
         String tool = canonicalToolName(toolName);
         String action = action(params);
         return switch (tool) {
-            case "bash" -> commandCall(text(params, "command"));
+            // The build tool is the enforcer-mandated path for mvn/gradle/make: the same synchronous
+            // shell command as bash, so it is admitted exactly like bash.
+            case "bash", "build" -> commandCall(text(params, "command"));
             case "process" -> {
                 HighMemoryCall command = "launch".equals(action)
                         ? commandCall(text(params, "command")) : null;
@@ -249,15 +270,17 @@ public final class HighMemoryToolCallGuard {
         if (context != null && context.isAborted()) {
             return ToolResult.error("High-memory request cancelled before work started");
         }
-        List<ProcessCoordEntry> processes = conflictingProcesses();
+        List<ProcessCoordEntry> processes = conflictingProcesses(decision.lanes());
         if (!processes.isEmpty()) {
-            return withResourceWatch(blockedByProcesses(call, processes), call, context, delegate.id(), params);
+            return withResourceWatch(blockedByProcesses(call, processes), call, context, delegate.id(), params,
+                    decision);
         }
 
         SystemActivityCoordinator.ReservationResult reservation = reserve(
-                call, context, delegate.id());
+                call, context, delegate.id(), decision);
         if (!reservation.admitted()) {
-            return withResourceWatch(blockedByActivities(call, reservation), call, context, delegate.id(), params);
+            return withResourceWatch(blockedByActivities(call, reservation), call, context, delegate.id(), params,
+                    decision);
         }
 
         CoordinationActivity activity = reservation.activity();
@@ -271,7 +294,8 @@ public final class HighMemoryToolCallGuard {
             // will notify the agent when both capacity and peer work are clear.
             capacity = capacityProbe.check(false, reason -> emitWait(context, reason));
             if (!capacity.admitted() && requireCapacity) {
-                return withResourceWatch(capacityBlocked(call, capacity, activityId), call, context, delegate.id(), params);
+                return withResourceWatch(capacityBlocked(call, capacity, activityId), call, context, delegate.id(), params,
+                        decision);
             }
             if (!capacity.admitted()) {
                 emitWait(context, firstNonBlank(capacity.reason(),
@@ -324,17 +348,18 @@ public final class HighMemoryToolCallGuard {
     }
 
     private ActivityWaitRegistry.Snapshot watch(HighMemoryCall call, ToolContext context) {
-        coordinator.awaitHighMemoryTurn(call.kind().name(), call.description());
+        coordinator.awaitHighMemoryTurn(call.kind().name(), call.description(), EXCLUSIVE.lanes());
         return coordinator.activityWaits().watch(waitSession(context), waitKey(call),
-                call.kind().name(), call.description(), () -> resourcesAvailable(call));
+                call.kind().name(), call.description(), () -> resourcesAvailable(call, EXCLUSIVE));
     }
 
-    private boolean resourcesAvailable(HighMemoryCall call) {
+    private boolean resourcesAvailable(HighMemoryCall call, ResourcePolicy.Decision decision) {
         // Checked first, on every pass, because the check is also what keeps this session's
-        // place in line. Only the first waiter is told a free lane is ready, so the rest are
-        // not woken to lose the same race.
-        boolean firstInLine = coordinator.awaitHighMemoryTurn(call.kind().name(), call.description());
-        if (!firstInLine || !conflictingProcesses().isEmpty()) return false;
+        // place in line. A waiter is told it is ready only when the coordinator would admit it
+        // now, so waiters whose needs conflict are not woken to lose the same race.
+        boolean admissible = coordinator.awaitHighMemoryTurn(call.kind().name(), call.description(),
+                decision.lanes(), decision.weights(), budgetFor(decision));
+        if (!admissible || !conflictingProcesses(decision.lanes()).isEmpty()) return false;
         try {
             return capacityProbe.check(false, ignored -> { }).admitted();
         } catch (InterruptedException interrupted) {
@@ -344,11 +369,12 @@ public final class HighMemoryToolCallGuard {
     }
 
     private ToolResult withResourceWatch(ToolResult blocked, HighMemoryCall call, ToolContext context,
-                                         String toolName, JsonNode params) {
+                                         String toolName, JsonNode params, ResourcePolicy.Decision decision) {
         if (context != null && context.isAborted()) return blocked;
         try {
             // Join the line now, not at the watch's first pass, so order follows who was blocked first.
-            coordinator.awaitHighMemoryTurn(call.kind().name(), call.description());
+            coordinator.awaitHighMemoryTurn(call.kind().name(), call.description(),
+                    decision.lanes(), decision.weights(), budgetFor(decision));
             ActivityWaitRegistry.Snapshot wait = watchToolCall(toolName, params, context);
             Map<String, Object> metadata = new LinkedHashMap<>(blocked.getMetadata());
             metadata.put("resourceWaitId", wait.waitId());
@@ -382,20 +408,25 @@ public final class HighMemoryToolCallGuard {
     }
 
     private SystemActivityCoordinator.ReservationResult reserve(
-            HighMemoryCall call, ToolContext context, String toolName) {
+            HighMemoryCall call, ToolContext context, String toolName, ResourcePolicy.Decision decision) {
         String agentName = context != null && context.getAgent() != null
                 ? firstNonBlank(context.getAgent().getRoleName(), context.getAgent().getName())
                 : null;
         return coordinator.reserveHighMemoryActivity(
-                agentName, call.kind().name(), canonicalToolName(toolName), call.description());
+                agentName, call.kind().name(), canonicalToolName(toolName), call.description(),
+                decision.lanes(), decision.weights(), budgetFor(decision));
     }
 
-    private List<ProcessCoordEntry> conflictingProcesses() {
+    private List<ProcessCoordEntry> conflictingProcesses(List<String> lanes) {
         List<ProcessCoordEntry> blockers = new ArrayList<>();
         for (ProcessCoordEntry process : coordinator.queryProcesses()) {
             if (process == null || !process.isRunningState()) continue;
             // Old records have no retained decision: use the configured policy, never description keywords.
-            if ("high".equals(ResourcePolicy.processClass(coordinator.getProjectRoot(), process))) blockers.add(process);
+            // Only work on overlapping lanes blocks; legacy records without lanes occupy every lane.
+            if ("high".equals(ResourcePolicy.processClass(coordinator.getProjectRoot(), process))
+                    && SystemActivityCoordinator.lanesConflict(process.getLanes(), lanes)) {
+                blockers.add(process);
+            }
         }
         return List.copyOf(blockers);
     }
@@ -421,7 +452,25 @@ public final class HighMemoryToolCallGuard {
         output.append("Wait for the shared lane to clear, then retry. No process was launched.");
         return new ToolResult("high-memory preflight blocked", output.toString(),
                 Map.of("admitted", false, "kind", call.kind().name(),
-                        "processBlockers", blockers.size()), true);
+                        "processBlockers", blockers.size(),
+                        "blockReason", blockReason("process", blockers.size() + " registered high-memory process(es) running")),
+                true);
+    }
+
+    /**
+     * Why a launch did not start, for agents: {@code lane}, {@code capacity}, {@code queue},
+     * {@code reservation} or {@code process}, with the human reason.
+     */
+    private static Map<String, Object> blockReason(String kind, String detail) {
+        return Map.of("kind", kind, "detail", detail == null ? "" : detail);
+    }
+
+    static String reservationBlockKind(String reason) {
+        if (reason == null) return "lane";
+        if (reason.startsWith("cores:") || reason.startsWith("ram:") || reason.startsWith("gpu")) return "capacity";
+        if (reason.contains("reservation of")) return "reservation";
+        if (reason.contains("queued ahead")) return "queue";
+        return "lane";
     }
 
     private ToolResult blockedByActivities(HighMemoryCall call,
@@ -446,7 +495,9 @@ public final class HighMemoryToolCallGuard {
         output.append("Wait for the shared lane to clear, then retry. No process was launched.");
         return new ToolResult("high-memory preflight blocked", output.toString(),
                 Map.of("admitted", false, "kind", call.kind().name(),
-                        "activityBlockers", reservation.blockers().size()), true);
+                        "activityBlockers", reservation.blockers().size(),
+                        "blockReason", blockReason(reservationBlockKind(reservation.reason()), reservation.reason())),
+                true);
     }
 
     private ToolResult capacityBlocked(HighMemoryCall call, CapacityCheck capacity,
@@ -467,6 +518,8 @@ public final class HighMemoryToolCallGuard {
         metadata.put("waitedMs", capacity.waitedMs());
         metadata.put("samples", capacity.samples());
         metadata.put("capacity", capacity.details());
+        metadata.put("blockReason", blockReason("capacity",
+                firstNonBlank(capacity.reason(), capacity.outcome(), "not admitted")));
         return new ToolResult("high-memory capacity blocked", output, metadata, true);
     }
 
@@ -550,7 +603,7 @@ public final class HighMemoryToolCallGuard {
     }
 
     private static CapacityCheck checkConfiguredCapacity(
-            boolean wait, java.util.function.Consumer<String> waitObserver)
+            boolean wait, Consumer<String> waitObserver)
             throws InterruptedException {
         if (!wait) {
             Map<String, Object> sample = LocalSubprocessWatchdog.get().sampleCapacityStatus();

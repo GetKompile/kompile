@@ -24,11 +24,11 @@ on:
         type: string
         default: 0.1.0-SNAPSHOT
       distribution:
-        description: Java distribution shape to build (cli, full, or both)
+        description: Java distribution shape to build (cli, cli-harness, local-runtime, full, or both)
         type: string
         default: cli
       platforms:
-        description: Comma-separated platform ids to build
+        description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness)
         type: string
         default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64
       variants:
@@ -61,6 +61,8 @@ on:
         type: choice
         options:
           - cli
+          - cli-harness
+          - local-runtime
           - full
           - both
         default: cli
@@ -121,10 +123,10 @@ jobs:
             exit 2
           fi
           case "${REQUESTED_DISTRIBUTION}" in
-            cli|full|both) ;;
+            cli|cli-harness|local-runtime|full|both) ;;
             *) echo "Invalid distribution: ${REQUESTED_DISTRIBUTION}" >&2; exit 2 ;;
           esac
-          allowed=",linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64,"
+          allowed=",linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64,any,"
           IFS=',' read -ra requested <<< "${REQUESTED_PLATFORMS}"
           [ "${#requested[@]}" -gt 0 ] || { echo "At least one platform is required" >&2; exit 2; }
           normalized=()
@@ -133,6 +135,10 @@ jobs:
             [ -n "${platform}" ] || continue
             if [[ "${allowed}" != *",${platform},"* ]]; then
               echo "Unsupported platform: ${platform}" >&2
+              exit 2
+            fi
+            if [ "${platform}" = "any" ] && [ "${REQUESTED_DISTRIBUTION}" != "cli-harness" ]; then
+              echo "Platform 'any' is supported only for distribution=cli-harness" >&2
               exit 2
             fi
             normalized+=("${platform}")
@@ -152,6 +158,14 @@ jobs:
             ? ['cli', 'full']
             : [requestedDistribution];
           const include = [];
+          if (requestedPlatforms.has('any')) {
+            include.push({
+              runner: runners['linux-x86_64'],
+              platform: 'any',
+              distribution: 'cli-harness',
+              variant: 'cli-harness',
+            });
+          }
           for (const [platform, runner] of Object.entries(runners)) {
             if (!requestedPlatforms.has(platform)) continue;
             for (const distribution of distributions) {
@@ -159,7 +173,11 @@ jobs:
                 runner,
                 platform,
                 distribution,
-                variant: distribution === 'cli' ? 'cli-only' : 'full',
+                variant: distribution === 'cli'
+                  ? 'cli-only'
+                  : (distribution === 'cli-harness'
+                      ? 'cli-harness'
+                      : (distribution === 'local-runtime' ? 'local-runtime' : 'full')),
               });
             }
           }
@@ -317,16 +335,20 @@ jobs:
               value.extractall(destination)
           PY
           DIST_ROOT="${EXTRACTED}/${BASE}"
-          python3 kompile-dist/src/main/build/verify-persona-artifacts.py \
-            --dist-root "${DIST_ROOT}" \
-            --variant "${VARIANT}" \
-            --platform "${PLATFORM}"
-          if [[ "${VARIANT}" == full && "${PLATFORM}" == linux-x86_64 ]]; then
-            bash kompile-dist/src/test/scripts/persona-jar-stack-test.sh \
-              "${DIST_ROOT}" "${JAVA_HOME}/bin/java"
-          fi
-          test -f "${DIST_ROOT}/lib/kompile-cli.jar"
-          python3 - "${DIST_ROOT}/.dist-info.json" <<'PY'
+          if [ "${VARIANT}" = "local-runtime" ]; then
+            test -f "${DIST_ROOT}/lib/kompile-local-runtime.jar"
+            test -f "${DIST_ROOT}/.dist-info.json"
+          else
+            python3 kompile-dist/src/main/build/verify-persona-artifacts.py \
+              --dist-root "${DIST_ROOT}" \
+              --variant "${VARIANT}" \
+              --platform "${PLATFORM}"
+            if [[ "${VARIANT}" == full && "${PLATFORM}" == linux-x86_64 ]]; then
+              bash kompile-dist/src/test/scripts/persona-jar-stack-test.sh \
+                "${DIST_ROOT}" "${JAVA_HOME}/bin/java"
+            fi
+            test -f "${DIST_ROOT}/lib/kompile-cli.jar"
+            python3 - "${DIST_ROOT}/.dist-info.json" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -335,7 +357,8 @@ jobs:
           assert info["components"]["cli"]["native"] is False
           assert info["components"]["cli"]["jar"] is True
           PY
-          "${JAVA_HOME}/bin/java" -jar "${DIST_ROOT}/lib/kompile-cli.jar" --version
+            "${JAVA_HOME}/bin/java" -jar "${DIST_ROOT}/lib/kompile-cli.jar" --version
+          fi
 
       - name: Upload Java distribution
         uses: actions/upload-artifact@v4

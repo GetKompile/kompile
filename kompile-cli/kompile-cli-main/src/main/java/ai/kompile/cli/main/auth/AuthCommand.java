@@ -16,6 +16,7 @@ import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
+import ai.kompile.cli.main.auth.oauth.OAuthUrlDisplay;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -47,8 +48,29 @@ import java.util.concurrent.Callable;
                 AuthCommand.ClientCommand.class
         })
 public class AuthCommand implements Callable<Integer> {
+    @Option(names = "--web-status", hidden = true,
+            description = "Emit structured JSON authentication status for web harness clients.")
+    boolean webStatus;
+
+    @Option(names = "--web-action", hidden = true,
+            description = "Execute one structured JSON auth mutation from stdin for web harness clients.")
+    boolean webAction;
+
+    @Option(names = "--web-login", hidden = true,
+            description = "Run an interactive NDJSON login session over stdio for web harness clients.")
+    boolean webLogin;
+
     @Override
     public Integer call() {
+        if (webStatus) {
+            return WebAuthBridge.runWebStatus();
+        }
+        if (webAction) {
+            return WebAuthBridge.runWebAction();
+        }
+        if (webLogin) {
+            return WebAuthBridge.runWebLogin();
+        }
         new CommandLine(this).usage(System.out);
         return 0;
     }
@@ -189,7 +211,7 @@ public class AuthCommand implements Callable<Integer> {
          * one, prompt once on a console (secret masked) and persist to the
          * oauth-clients store so subsequent logins and local crawls resolve silently.
          */
-        private static void ensureClientRegistration(
+        static void ensureClientRegistration(
                 OAuthProviderRegistry registry, String providerId) {
             OAuthProviderFlow flow = registry.find(providerId).orElse(null);
             if (flow == null) {
@@ -566,7 +588,7 @@ public class AuthCommand implements Callable<Integer> {
         @Override
         public void authorizationUrl(URI url, String instructions) {
             System.out.println(instructions);
-            System.out.println(url);
+            OAuthUrlDisplay.print(url, null, null);
         }
 
         @Override

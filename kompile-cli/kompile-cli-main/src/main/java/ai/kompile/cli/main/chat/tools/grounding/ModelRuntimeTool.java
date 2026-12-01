@@ -184,6 +184,10 @@ public final class ModelRuntimeTool implements CliTool {
 
             if ("status".equals(action)) {
                 response.set("models", mapper.valueToTree(LocalProjectModelBootstrap.inventory(projectRoot)));
+                response.set("sharedModels", mapper.valueToTree(
+                        ai.kompile.cli.main.chat.config.KompileLocalModels.discover().stream()
+                                .map(ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model::id)
+                                .toList()));
                 return ToolResult.success("model_runtime status", response.toPrettyString(),
                         Map.of("action", action, "projectRoot", projectRoot.toString()));
             }

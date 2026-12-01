@@ -591,6 +591,28 @@ class HeadlessPassthroughRunnerTest {
     private static WebChatInput command(String session, String raw) {
         return WebChatInput.parse("{\"version\":1,\"rawInput\":\"" + raw + "\",\"sessionId\":\"" + session + "\"}");
     }
+    /** Session-keyed reports answer in a native chat; listings of Kompile's own agent and tools do not. */
+    @Test void nativeChatsAnswerSessionReportsButNotKompileAgentListings() throws Exception {
+        String session = UUID.randomUUID().toString();
+        ChatConfig nativeChat = config("claude");
+        java.util.function.Function<String, WebCommandResolver.Resolution> resolve = raw -> {
+            try {
+                return HeadlessPassthroughRunner.resolveCommand(options(session, false, nativeChat, new ArrayList<>())
+                        .withWebInput(command(session, raw)), nativeChat, directory,
+                        routed -> { fail("A report never lists models"); return null; });
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        };
+        for (String report : List.of("/todos", "/progress-reports", "/timeline", "/diffs", "/dashboard-tasks", "/crawl")) {
+            var answer = resolve.apply(report);
+            assertEquals(WebCommandResolver.Status.COMPLETED, answer.status(), report + ": " + answer.text());
+        }
+        for (String listing : List.of("/tools", "/agents", "/status", "/tool read {}")) {
+            assertEquals(WebCommandResolver.Status.NOT_YET_SUPPORTED, resolve.apply(listing).status(), listing);
+        }
+    }
+
     @Test void missingResumeMappingAndUnsupportedRoutesFailClosed() {
         var runner = new HeadlessPassthroughRunner(directory.resolve("native"), (a, b, c, d) -> { fail("Must not launch"); return null; });
         assertNotEquals(0, runner.run(options(UUID.randomUUID().toString(), true, config("claude"), new ArrayList<>())).exitCode());

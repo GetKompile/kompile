@@ -171,14 +171,33 @@ public class AmbientMemoryGardener {
     }
 
     private void findStaleMemories(List<MemoryFile> files, GardenReport report) {
+        long cutoff = Instant.now().minus(STALE_DAYS, ChronoUnit.DAYS).toEpochMilli();
+        try (MemorySearchIndex index = new MemorySearchIndex(memoryDir)) {
+            index.open();
+            List<MemorySearchIndex.UsageEntry> staleUnused = index.usageSummary(cutoff, 1).staleUnused();
+            for (MemorySearchIndex.UsageEntry entry : staleUnused) {
+                long daysOld = ChronoUnit.DAYS.between(Instant.ofEpochMilli(entry.lastModified()), Instant.now());
+                report.addStale(entry.fileName() + " (" + daysOld + " days old, type: " + entry.type()
+                        + ", 0 recalls; archive with memory action=prune apply=true)");
+            }
+            return;
+        } catch (Exception ignored) {
+            // Fall back to mtime scan when SQLite index is unavailable.
+        }
         Instant threshold = Instant.now().minus(STALE_DAYS, ChronoUnit.DAYS);
         for (MemoryFile f : files) {
+            if (isInactive(f.content)) continue;
             Instant modified = Instant.ofEpochMilli(f.lastModified);
             if (modified.isBefore(threshold)) {
                 long daysOld = ChronoUnit.DAYS.between(modified, Instant.now());
                 report.addStale(f.path.getFileName().toString() + " (" + daysOld + " days old, type: " + f.type + ")");
             }
         }
+    }
+
+    private static boolean isInactive(String content) {
+        MemoryTool.Frontmatter fm = MemoryTool.parseFrontmatter(content);
+        return fm != null && MemorySearchIndex.INACTIVE_STATUSES.contains(fm.status);
     }
 
     private void detectConflicts(List<MemoryFile> files, GardenReport report) {
@@ -227,12 +246,18 @@ public class AmbientMemoryGardener {
                 }
             }
 
-            // Check for unindexed files
+            // Check for unindexed active files
+            int unindexed = 0;
             for (MemoryFile f : files) {
+                if (isInactive(f.content)) continue;
                 String fileName = f.path.getFileName().toString();
                 if (!indexedFiles.contains(fileName)) {
                     report.addNote("Memory file not indexed in MEMORY.md: " + fileName);
+                    unindexed++;
                 }
+            }
+            if (unindexed > 0) {
+                report.addNote("Reconcile " + unindexed + " unindexed active file(s) with memory action=sync_index");
             }
 
             // Check for broken references

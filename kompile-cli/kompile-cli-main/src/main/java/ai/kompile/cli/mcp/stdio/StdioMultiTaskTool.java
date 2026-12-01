@@ -1,8 +1,13 @@
 package ai.kompile.cli.mcp.stdio;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+import ai.kompile.cli.common.metrics.ModelUsageScope;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
+import ai.kompile.cli.main.chat.agent.SubagentBudget;
+import ai.kompile.cli.main.chat.agent.SubagentToolPreload;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.chat.tools.ToolContext;
@@ -162,6 +167,8 @@ public class StdioMultiTaskTool {
         itemProps.putObject("authentication_method").put("type", "string").put("description",
                 "Override this subtask's auth route: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ".")
                 .putArray("enum").add("oauth").add("native").add("api-key");
+        itemProps.putObject("credential").put("type", "string").put("description",
+                "This subtask's credential (precedence: subtask, top-level, /subagent-config route). " + SubagentRoutes.CREDENTIAL_PARAM);
         var subProvider = itemProps.putObject("provider");
         subProvider.put("type", "string");
         subProvider.put("description", "Optional Kompile chat provider override for this subtask when it runs on agent=kompile/general (e.g. anthropic, openai, zai). Precedence: subtask value, top-level value, configured route.");
@@ -176,6 +183,28 @@ public class StdioMultiTaskTool {
         subAgentCount.put("minimum", 1);
         subAgentCount.put("maximum", 5);
 
+        var subTokenBudget = itemProps.putObject("token_budget");
+        subTokenBudget.put("type", "integer").put("minimum", 0).put("description",
+                "E1: cumulative billed-equivalent token ceiling for THIS subtask's session. Precedence: subtask value, top-level value, harness limit. Can only LOWER the harness limit (never raise or disable it); 0 = harness limit.");
+        var subCostBudget = itemProps.putObject("cost_budget_usd");
+        subCostBudget.put("type", "number").put("minimum", 0).put("description",
+                "Dollar ceiling on priced spend for THIS subtask's session. Precedence: subtask value, top-level value, harness limit. Can only LOWER the harness cost limit (never raise or disable it); 0 = harness limit.");
+        var subContextCeiling = itemProps.putObject("context_ceiling_tok");
+        subContextCeiling.put("type", "integer").put("minimum", 0).put("description",
+                "E1: max request-context size before a forced checkpoint for THIS subtask. Precedence: subtask, top-level, harness default.");
+        var subBudgetComponents = itemProps.putObject("budget_components");
+        subBudgetComponents.put("type", "string");
+        subBudgetComponents.putArray("enum").add("BILLED_EQUIVALENT").add("RAW");
+        subBudgetComponents.put("description", "Usage accounting for this subtask's budget. Precedence: subtask, top-level, default BILLED_EQUIVALENT.");
+        var subFreshSession = itemProps.putObject("fresh_session");
+        subFreshSession.put("type", "boolean").put("default", false).put("description",
+                "E3 override for THIS subtask: force a fresh dispatch even when the worker pool advises resuming its prior lean session.");
+        var subPreload = itemProps.putObject("preload_tools");
+        subPreload.put("type", "array");
+        subPreload.putObject("items").put("type", "string");
+        subPreload.put("description", "For THIS subtask (precedence: subtask, top-level, configured default). "
+                + SubagentToolPreload.ARGUMENT_DESCRIPTION);
+
         items.putArray("required").add("name").add("prompt");
 
         var role = props.putObject("role");
@@ -189,6 +218,8 @@ public class StdioMultiTaskTool {
         props.putObject("authentication_method").put("type", "string").put("description",
                 "Default auth route for Kompile-native subtasks: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ".")
                 .putArray("enum").add("oauth").add("native").add("api-key");
+        props.putObject("credential").put("type", "string").put("description",
+                "Default credential for subtasks that do not name their own. " + SubagentRoutes.CREDENTIAL_PARAM);
         var provider = props.putObject("provider");
         provider.put("type", "string");
         provider.put("description", "Optional default Kompile chat provider override for subtasks running on agent=kompile/general that do not specify their own provider (e.g. anthropic, openai, zai). Switches the route before the model resolves.");
@@ -207,6 +238,23 @@ public class StdioMultiTaskTool {
         props.putObject("background").put("type", "boolean").put("default", true).put("description",
                 "Background by default so the parent continues immediately. Set false to wait for all results. "
                         + "Automatic completion notification; use poll action=monitor for a held wait, not status polling. Default: true.");
+        props.putObject("token_budget").put("type", "integer").put("minimum", 0).put("description",
+                "E1 default token ceiling (billed-equivalent) for subtasks that do not set their own. Can only LOWER the harness limit (never raise or disable it); omit or 0 = harness limit.");
+        props.putObject("cost_budget_usd").put("type", "number").put("minimum", 0).put("description",
+                "Dollar ceiling on priced spend for subtasks that do not set their own. Can only LOWER the harness cost limit (never raise or disable it); omit or 0 = harness limit.");
+        props.putObject("context_ceiling_tok").put("type", "integer").put("minimum", 0).put("description",
+                "E1 default request-context ceiling for subtasks that do not set their own. Omit: harness default.");
+        var topPreload = props.putObject("preload_tools");
+        topPreload.put("type", "array");
+        topPreload.putObject("items").put("type", "string");
+        topPreload.put("description", "Default for subtasks that do not set their own. "
+                + SubagentToolPreload.ARGUMENT_DESCRIPTION);
+        var topBudgetComponents = props.putObject("budget_components");
+        topBudgetComponents.put("type", "string");
+        topBudgetComponents.putArray("enum").add("BILLED_EQUIVALENT").add("RAW");
+        topBudgetComponents.put("description", "E1 default usage accounting for subtasks that do not set their own.");
+        props.putObject("fresh_session").put("type", "boolean").put("default", false).put("description",
+                "E3 default override for subtasks that do not set their own.");
         schema.putArray("required").add("description").add("subtasks");
         return schema;
     }
@@ -319,13 +367,25 @@ public class StdioMultiTaskTool {
             Map<String, Object> st = subtasks.get(i);
             StdioTaskTool.ParticipantLaunch launch = launches.get(i);
             int count = resolveAgentCount(st, defaultAgentCount);
+            Long tokenBudget = longArgument(st, arguments, "token_budget");
+            Double costBudgetUsd = costArgument(st, arguments);
+            Long contextCeilingTok = longArgument(st, arguments, "context_ceiling_tok");
+            String budgetComponents = stringArgument(st, arguments, "budget_components");
+            boolean freshSession = Boolean.TRUE.equals(st.containsKey("fresh_session")
+                    ? st.get("fresh_session") : arguments.get("fresh_session"));
+            List<String> preloadTools = SubagentToolPreload.fromArgument(st.containsKey("preload_tools")
+                    ? st.get("preload_tools") : arguments.get("preload_tools"));
             plans.add(launch != null
                     ? new SubtaskLaunch(List.of(launch.agent()), count, launch.role(), launch.model(),
-                            launch.thinking(), null, null, launch.participant())
+                            launch.thinking(), null, null, (String) st.getOrDefault("credential", arguments.get("credential")),
+                            launch.participant(),
+                            tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools)
                     : new SubtaskLaunch(resolveAgentTypes(st), count, (String) st.getOrDefault("role", defaultRole),
                             resolveModel(st, defaultModel), resolveThinking(st, defaultThinking),
                             resolveProvider(st, defaultProvider),
-                            (String) st.getOrDefault("authentication_method", arguments.get("authentication_method")), null));
+                            (String) st.getOrDefault("authentication_method", arguments.get("authentication_method")),
+                            (String) st.getOrDefault("credential", arguments.get("credential")), null,
+                            tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
         }
 
         System.err.println("\u001B[32m  ⟳ Multi-task: " + desc + " (" + subtasks.size() + " subtasks)\u001B[0m");
@@ -357,6 +417,9 @@ public class StdioMultiTaskTool {
             return worker;
         });
         CompletionService<SubtaskResult> completions = new ExecutorCompletionService<>(executor);
+        // Subtasks run on pool threads; carry this multi_task invocation's usage scope so the
+        // children's model usage is attributed to it rather than dropped.
+        ModelUsageScope.Handle usageScope = ModelUsageScope.current();
         List<SubtaskFuture> futures = new ArrayList<>();
 
         try {
@@ -399,8 +462,10 @@ public class StdioMultiTaskTool {
                     var stop = new java.util.concurrent.atomic.AtomicBoolean();
                     futures.add(new SubtaskFuture(instanceName, agentType, model, thinking, plan.provider(),
                         plan.participant(), totalPerSubtask, instanceIdx,
-                        completions.submit(TaskLineage.wrapNamed(instanceName, () -> runSubtask(fName, fPrompt, fAgent, plan.role(),
-                                model, thinking, plan.provider(), plan.authenticationMethod(), plan.participant(), context, stop))), stop));
+                        completions.submit(ModelUsageScope.bind(usageScope, TaskLineage.wrapNamed(instanceName, () -> runSubtask(fName, fPrompt, fAgent, plan.role(),
+                                model, thinking, plan.provider(), plan.authenticationMethod(), plan.credential(), plan.participant(),
+                                plan.tokenBudget(), plan.costBudgetUsd(), plan.contextCeilingTok(), plan.budgetComponents(), plan.freshSession(),
+                                plan.preloadTools(), context, stop)))), stop));
                 }
             }
         }
@@ -412,8 +477,10 @@ public class StdioMultiTaskTool {
             for (SubtaskFuture sf : futures) notifyMember(() -> listener.memberStarted(batchId, id(), sf.name));
         }
 
-        // Observe completion order, not submission order. Like task, there is no wall-clock
-        // limit: the batch waits for every child unless the parent aborts or interrupts it.
+        // Observe completion order, not submission order. Runtime is bounded per subtask by
+        // its runner (active model time, enforced at turn boundaries — never a batch
+        // wall-clock kill); a subtask its runner stopped at that limit reports TIMED_OUT.
+        // A silent, hung child is still bounded by the runner's no-output stall backstop.
         Map<Future<SubtaskResult>, SubtaskFuture> pending = new IdentityHashMap<>();
         for (SubtaskFuture sf : futures) {
             if (sf.future.isDone()) {
@@ -560,6 +627,22 @@ public class StdioMultiTaskTool {
         notifyMember(() -> listener.memberFinished(batchId, id(), sf.name, result.isSuccess(), result.output));
     }
 
+    /**
+     * A subtask its runner stopped at the active-runtime limit carries the TIME_LIMIT marker
+     * in its output; the batch reports it as TIMED_OUT (partial output kept) rather than as a
+     * clean completion.
+     */
+    private static SubtaskResult timedOutWhenStoppedAtRuntimeLimit(SubtaskResult result) {
+        if (result == null || result.outcome != SubtaskOutcome.COMPLETED) return result;
+        return stoppedAtRuntimeLimit(result.output) ? SubtaskResult.timedOut(result.output) : result;
+    }
+
+    /** Whether a subtask's output carries an active-runtime stop marker (with or without a report). */
+    static boolean stoppedAtRuntimeLimit(String output) {
+        return output != null && (output.contains("[" + SubagentBudget.RESULT_TIME_LIMIT + ":")
+                || output.contains("[" + SubagentBudget.RESULT_TIME_LIMIT_NO_REPORT + ":"));
+    }
+
     /** A failed announcement must never fail or stall the batch that is still collecting. */
     static void notifyMember(Runnable announcement) {
         try {
@@ -571,7 +654,7 @@ public class StdioMultiTaskTool {
 
     private static SubtaskResult completedResult(Future<SubtaskResult> future) throws InterruptedException {
         try {
-            return future.get();
+            return timedOutWhenStoppedAtRuntimeLimit(future.get());
         } catch (CancellationException cancelled) {
             return SubtaskResult.failed("Task cancelled");
         } catch (ExecutionException failed) {
@@ -708,9 +791,17 @@ public class StdioMultiTaskTool {
     }
 
     private SubtaskResult runSubtask(String name, String prompt, String requestedAgent, String roleName,
-                                       String model, String thinking, String provider, String authenticationMethod, String participant,
+                                       String model, String thinking, String provider, String authenticationMethod,
+                                       String credential, String participant,
+                                       Long tokenBudget, Double costBudgetUsd, Long contextCeilingTok, String budgetComponents,
+                                       boolean freshSession, List<String> preloadTools,
                                        ToolContext context, java.util.concurrent.atomic.AtomicBoolean stop) {
         if (stop.get() || (context != null && context.isAborted())) return SubtaskResult.failed("Task cancelled");
+        // E3/E4 gates per subtask: a denied subtask fails alone, never the whole batch.
+        DispatchGate.Decision gate = DispatchGate.check(workDir != null ? workDir : Path.of(""),
+                new DispatchGate.Dispatch(name, roleName, null, freshSession, prompt));
+        if (!gate.allowed()) return SubtaskResult.failed(gate.denyMessage());
+        String effectivePrompt = gate.promptGuidance() == null ? prompt : gate.promptGuidance() + "\n\n" + prompt;
         // A single-provider dispatch surfaces provider failures instead of silently cascading.
         List<String> agentsToTry = List.of(requestedAgent);
 
@@ -725,14 +816,22 @@ public class StdioMultiTaskTool {
                     .thinkingOverride(thinking)
                     .providerOverride(provider)
                     .authenticationMethodOverride(authenticationMethod)
+                    .credentialOverride(credential)
                     .workflowParticipant(participant)
+                    .tokenBudget(tokenBudget)
+                    .costBudgetUsd(costBudgetUsd)
+                    .contextCeilingTok(contextCeilingTok)
+                    .budgetComponents(budgetComponents)
+                    .preloadTools(preloadTools)
                     .build();
 
+                DirectSubagentRunnerStdio fork = subagentRunner.forkForSubagent();
                 String result = StdioTaskTool.runWithCancellation(
-                        subagentRunner.forkForSubagent(), agentConfig, prompt, context, stop::get);
+                        fork, agentConfig, effectivePrompt, context, stop::get);
                 if (StdioTaskTool.isAgentMissing(result)) {
                     continue;
                 }
+                registerSubtaskInWorkerPool(name, agentName, fork);
                 return SubtaskResult.completed(result);
             } catch (RateLimitException e) {
                 System.err.println("\u001B[33m    \u26a0 " + name
@@ -744,6 +843,54 @@ public class StdioMultiTaskTool {
         }
 
         return SubtaskResult.failed("All agents unavailable for subtask '" + name + "'");
+    }
+
+    /** E3: record the finished subtask run so a follow-up dispatch can resume it cheaply. */
+    private void registerSubtaskInWorkerPool(String taskKey, String agentName, DirectSubagentRunnerStdio fork) {
+        if (workDir == null || taskKey == null || taskKey.isBlank()) return;
+        try {
+            String sessionId = fork.lastResumableChildId();
+            TaskRecord record = null;
+            try {
+                record = TaskLineage.registry(workDir).get(sessionId);
+            } catch (Exception ignored) {
+                // Registry lookups are best effort.
+            }
+            long lastCtx = WorkerPoolRegistry.lastCtxFromUsageJson(
+                    record != null ? record.getUsageSnapshot() : null);
+            WorkerPoolRegistry.put(workDir, taskKey, new WorkerPoolRegistry.Entry(
+                    sessionId, agentName, lastCtx, WorkerPoolRegistry.Entry.STATUS_IDLE,
+                    java.time.Instant.now().toString()));
+        } catch (Exception poolFailure) {
+            System.err.println("[worker-pool] registration failed: " + poolFailure.getMessage());
+        }
+    }
+
+    private static Long longArgument(Map<String, Object> primary, Map<String, Object> fallbackSource, String key) {
+        Long value = longArgument(primary.get(key));
+        return value != null ? value : longArgument(fallbackSource.get(key));
+    }
+
+    /** The subtask's own {@code cost_budget_usd} when valid, else the top-level value (null = harness). */
+    private static Double costArgument(Map<String, Object> primary, Map<String, Object> fallbackSource) {
+        Double value = SubagentBudget.parseCostBudgetUsd(primary.get("cost_budget_usd"));
+        return value != null ? value : SubagentBudget.parseCostBudgetUsd(fallbackSource.get("cost_budget_usd"));
+    }
+
+    private static Long longArgument(Object value) {
+        if (value instanceof Number number) return number.longValue();
+        if (value instanceof String text && !text.isBlank()) {
+            try { return Long.parseLong(text.trim()); }
+            catch (NumberFormatException ignored) { }
+        }
+        return null;
+    }
+
+    private static String stringArgument(Map<String, Object> primary, Map<String, Object> fallbackSource, String key) {
+        Object value = primary.get(key);
+        if (value instanceof String text && !text.isBlank()) return text;
+        value = fallbackSource.get(key);
+        return value instanceof String text2 && !text2.isBlank() ? text2 : null;
     }
 
     private Path writeResultToFile(String desc, String fullOutput) {
@@ -763,7 +910,7 @@ public class StdioMultiTaskTool {
         } catch (IOException e) {
             System.err.println("\033[31m  Warning: Could not write result file: " + e.getMessage() + "\033[0m");
             try {
-                Path tempFile = Files.createTempFile("kompile-multi-", ".md");
+                Path tempFile = SessionTmpPaths.createTempFile("kompile-multi-", ".md");
                 Files.writeString(tempFile, fullOutput, StandardCharsets.UTF_8);
                 return tempFile;
             } catch (IOException e2) {
@@ -821,7 +968,9 @@ public class StdioMultiTaskTool {
 
     /** What one subtask launches: each agent {@code count} times, on this role, model, and thinking. */
     private record SubtaskLaunch(List<String> agents, int count, String role, String model, String thinking,
-                                 String provider, String authenticationMethod, String participant) {}
+                                 String provider, String authenticationMethod, String credential, String participant,
+                                 Long tokenBudget, Double costBudgetUsd, Long contextCeilingTok, String budgetComponents,
+                                 boolean freshSession, List<String> preloadTools) {}
 
     private static class SubtaskFuture {
         final String name;

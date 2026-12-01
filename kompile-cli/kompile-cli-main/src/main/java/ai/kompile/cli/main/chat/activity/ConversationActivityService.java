@@ -476,18 +476,32 @@ public final class ConversationActivityService {
         Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
         boolean productionStorage = root.equals(home.resolve("conversations").normalize());
         ModelPerformanceStore performanceStore = productionStorage ? new ModelPerformanceStore() : null;
-        DiffIndexService diffIndex = productionStorage && usableDiffIndex(home)
-                ? new DiffIndexService() : null;
-        if (diffIndex != null) {
-            try {
-                // Loading the persisted index is intentionally the only work here. Browsing never
-                // calls reindexAll(); a refresh belongs to an explicit producer operation.
-                diffIndex.init();
-            } catch (RuntimeException ignored) {
-                diffIndex = null;
+        java.util.concurrent.atomic.AtomicReference<DiffIndexService> lazyDiffIndex =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean diffIndexInitialized =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.function.Supplier<DiffIndexService> resolveDiffIndex = () -> {
+            if (!productionStorage) return null;
+            if (diffIndexInitialized.get()) return lazyDiffIndex.get();
+            synchronized (lazyDiffIndex) {
+                if (!diffIndexInitialized.get()) {
+                    try {
+                        if (usableDiffIndex(home)) {
+                            DiffIndexService service = new DiffIndexService();
+                            // Loading the persisted index is intentionally the only work here. Browsing never
+                            // calls reindexAll(); a refresh belongs to an explicit producer operation.
+                            service.init();
+                            lazyDiffIndex.set(service);
+                        }
+                    } catch (RuntimeException ignored) {
+                        lazyDiffIndex.set(null);
+                    } finally {
+                        diffIndexInitialized.set(true);
+                    }
+                }
+                return lazyDiffIndex.get();
             }
-        }
-        final DiffIndexService loadedDiffIndex = diffIndex;
+        };
         return List.of(
                 identity -> new TranscriptActivityReader(storage.transcriptPath(identity), root),
                 identity -> new MetricsActivityReader(storage.metricsPath(identity), root),
@@ -505,19 +519,22 @@ public final class ConversationActivityService {
                             }
                         }
                         : new PerformanceActivityReader(performanceStore),
-                identity -> loadedDiffIndex == null
-                        ? new ActivityEvidenceReader() {
-                            @Override
-                            public String id() { return "diff-index"; }
+                identity -> new ActivityEvidenceReader() {
+                    @Override
+                    public String id() { return "diff-index"; }
 
-                            @Override
-                            public ActivityEvidence read(ActivityIdentity ignored, ActivityReadBudget budget) {
-                                return ActivityEvidence.unavailable("diff-index",
-                                        "Diff index is unavailable or contains no readable persisted entries");
-                            }
+                    @Override
+                    public ActivityEvidence read(ActivityIdentity target, ActivityReadBudget budget) {
+                        DiffIndexService loaded = resolveDiffIndex.get();
+                        if (loaded == null) {
+                            return ActivityEvidence.unavailable("diff-index",
+                                    "Diff index is unavailable or contains no readable persisted entries");
                         }
-                        : DiffIndexActivityAdapter.fromEntries(
-                                () -> loadedDiffIndex.sessionEntries(identity.conversationId())));
+                        return DiffIndexActivityAdapter.fromEntries(
+                                () -> loaded.sessionEntries(target.conversationId()))
+                                .read(target, budget);
+                    }
+                });
     }
 
     private static boolean usableDiffIndex(Path home) {

@@ -89,7 +89,11 @@ describe('InsightsPageComponent', () => {
       return Promise.resolve(true);
     });
     chatService = jasmine.createSpyObj<LocalAgentChatService>('LocalAgentChatService',
-      ['getInsightsReport', 'getInsightsSettings', 'saveInsightsSettings', 'getToolInvocationPage']);
+      ['getInsightsReport', 'getInsightsSettings', 'saveInsightsSettings', 'getToolInvocationPage',
+       'getCostReport', 'getUsageReport', 'getDashboardReport']);
+    chatService.getCostReport.and.returnValue(of({ ok: true, command: '/cost 24h', status: 'COMPLETED', text: 'Model usage\nRequests   12\n' }));
+    chatService.getUsageReport.and.returnValue(of({ ok: true, command: '/usage', status: 'COMPLETED', text: 'gemini  13% used\n' }));
+    chatService.getDashboardReport.and.returnValue(of({ ok: true, command: '/dashboard summary', status: 'COMPLETED', text: 'Summary report\n' }));
     chatService.getInsightsReport.and.callFake(() => {
       const answer = new Subject<InsightsTopicReport>();
       answers.push(answer);

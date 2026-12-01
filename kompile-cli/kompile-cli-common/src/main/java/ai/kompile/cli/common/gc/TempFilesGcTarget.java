@@ -38,10 +38,13 @@ public final class TempFilesGcTarget implements GcTarget {
     public static final String ID = "temp";
 
     static final Duration MIN_AGE = Duration.ofHours(24);
+    static final Duration TRUNCATED_OUTPUT_MAX_AGE = Duration.ofDays(7);
 
     @Override public String id() { return ID; }
 
-    @Override public String description() { return "Delete abandoned temporary files older than a day"; }
+    @Override public String description() {
+        return "Delete abandoned temporary files (tmp, metrics/registry .tmp, aged truncated-outputs)";
+    }
 
     @Override public boolean reversible() { return false; }
 
@@ -49,23 +52,47 @@ public final class TempFilesGcTarget implements GcTarget {
 
     @Override public GcResult run(GcOptions options, boolean dryRun) throws IOException {
         long cutoff = Instant.now().minus(MIN_AGE).toEpochMilli();
+        long truncatedCutoff = Instant.now().minus(TRUNCATED_OUTPUT_MAX_AGE).toEpochMilli();
+        long scanned = 0;
         List<Path> candidates = new ArrayList<>();
         Path conversations = options.conversationsDirectory();
         for (Path entry : list(conversations)) {
             String name = entry.getFileName().toString();
             if (name.startsWith(".metrics-") && name.endsWith(".tmp")
-                    && Files.isRegularFile(entry, NOFOLLOW_LINKS) && stale(entry, cutoff)) candidates.add(entry);
+                    && Files.isRegularFile(entry, NOFOLLOW_LINKS)) {
+                long[] st = GcFiles.stats(entry);
+                scanned += st[0];
+                if (st[1] < cutoff) candidates.add(entry);
+            }
         }
         for (Path entry : list(options.getKompileHome().resolve("tmp"))) {
-            if (!protectedName(entry.getFileName().toString()) && stale(entry, cutoff)) candidates.add(entry);
+            long[] st = GcFiles.stats(entry);
+            scanned += st[0];
+            if (!protectedName(entry.getFileName().toString()) && st[1] < cutoff) candidates.add(entry);
+        }
+        // Abandoned atomic-save temporaries left behind by killed SessionRegistry writers.
+        for (Path entry : list(options.getKompileHome().resolve("sessions"))) {
+            String name = entry.getFileName().toString();
+            if (name.startsWith("registry-") && name.endsWith(".tmp")
+                    && Files.isRegularFile(entry, NOFOLLOW_LINKS)) {
+                long[] st = GcFiles.stats(entry);
+                scanned += st[0];
+                if (st[1] < cutoff) candidates.add(entry);
+            }
+        }
+        // OutputTruncator saves >12 KiB tool outputs under truncated-outputs/ with a 7-day TTL.
+        for (Path entry : list(options.getKompileHome().resolve("truncated-outputs"))) {
+            if (!Files.isRegularFile(entry, NOFOLLOW_LINKS)) continue;
+            long[] st = GcFiles.stats(entry);
+            scanned += st[0];
+            if (st[1] < truncatedCutoff) candidates.add(entry);
         }
 
-        long scanned = 0, reclaimed = 0;
+        long reclaimed = 0;
         int removed = 0;
         List<String> failures = new ArrayList<>();
         for (Path candidate : candidates) {
             long bytes = GcFiles.size(candidate);
-            scanned += bytes;
             if (!dryRun) {
                 try {
                     GcFiles.delete(candidate);
@@ -84,10 +111,6 @@ public final class TempFilesGcTarget implements GcTarget {
     /** Lock inodes are shared with live writers and credential temporaries are never ours to touch. */
     static boolean protectedName(String name) {
         return name.startsWith("auth.json") || name.endsWith(".lock");
-    }
-
-    private static boolean stale(Path entry, long cutoff) throws IOException {
-        return Files.getLastModifiedTime(entry, NOFOLLOW_LINKS).toMillis() < cutoff;
     }
 
     private static List<Path> list(Path directory) throws IOException {

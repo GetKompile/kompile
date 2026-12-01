@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.agent.spin;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import picocli.CommandLine;
 
 import java.io.IOException;
@@ -237,7 +238,7 @@ public final class SpinCommand implements Callable<Integer> {
                     }
                     definition = SpinDefinition.load(source);
                 } else {
-                    temporary = Files.createTempDirectory("kompile-spin-validate-");
+                    temporary = SessionTmpPaths.createTempDirectory("kompile-spin-validate-");
                     try (SpinSignature.VerifiedArchive verified = stagePublisher(
                             source, signature, trustedKey)) {
                         Path archive = verified == null ? source : verified.archive();

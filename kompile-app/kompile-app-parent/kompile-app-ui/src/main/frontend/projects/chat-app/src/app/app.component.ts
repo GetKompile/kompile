@@ -14,9 +14,11 @@
  *  limitations under the License.
  */
 
-import { Component, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { Router } from '@angular/router';
+import { firstValueFrom, Subscription } from 'rxjs';
 import { ShellNavItem } from '@shared/components/app-shell/app-shell.component';
+import { ConfigService } from '@shared/services/config.service';
 import { ProductChatContextService } from './components/product-chat/product-chat-context.service';
 
 /**
@@ -36,35 +38,65 @@ import { ProductChatContextService } from './components/product-chat/product-cha
     <router-outlet *ngIf="!checkingProduct && productMode && !productError"></router-outlet>
     <app-shell *ngIf="!checkingProduct && !productMode && !productError"
       persona="chat"
-      [navItems]="navItems"
+      [navItems]="visibleNavItems"
       [legacyKeyMap]="legacyKeyMap"
       [settingsRoute]="'/settings'"
       [settingsClick]="onSettingsClick"
-      [showProjectExplorer]="true">
+      [showProjectExplorer]="!harnessMode">
     </app-shell>
   `
 })
-export class AppComponent implements OnInit {
+export class AppComponent implements OnInit, OnDestroy {
   checkingProduct = true;
   productMode = false;
   productError = '';
-  constructor(private readonly product: ProductChatContextService, private readonly router: Router) {}
+  harnessMode = false;
+  private configSub?: Subscription;
+  constructor(
+    private readonly product: ProductChatContextService,
+    private readonly router: Router,
+    @Optional() private readonly configService?: ConfigService
+  ) {}
   async ngOnInit(): Promise<void> {
+    if (this.configService) {
+      this.configSub = this.configService.config$.subscribe(cfg => {
+        this.harnessMode = cfg.mode === 'harness';
+      });
+    }
+    const configReady = this.configService?.configLoaded$
+      ? firstValueFrom(this.configService.configLoaded$).then(cfg => {
+          this.harnessMode = cfg.mode === 'harness';
+        }).catch(() => undefined)
+      : Promise.resolve();
     try {
-      this.productMode = !!(await this.product.load());
+      const [descriptor] = await Promise.all([this.product.load(), configReady]);
+      this.productMode = !!descriptor;
       if (this.productMode) await this.router.navigateByUrl('/play', { replaceUrl: true });
     } catch {
       this.productError = 'Cannot establish the managed chat profile. No generic workspace was opened.';
     } finally { this.checkingProduct = false; }
   }
+  ngOnDestroy(): void {
+    this.configSub?.unsubscribe();
+  }
 
   readonly navItems: ShellNavItem[] = [
-    { label: 'Chat',        route: '/chat',        exact: true },
-    { label: 'Project',     route: '/project' },
-    { label: 'Fact Sheets', route: '/fact-sheets', activeJobsBadge: true },
-    { label: 'Graph',       route: '/graph' },
-    { label: 'Insights',    route: '/insights' }
+    { label: 'Chat',                  shortLabel: 'Chat',      icon: 'chat_bubble_outline', route: '/chat',        exact: true },
+    { label: 'Project',               shortLabel: 'Project',   icon: 'folder',              route: '/project' },
+    { label: 'Fact Sheets',           shortLabel: 'Facts',     icon: 'fact_check',          route: '/fact-sheets', activeJobsBadge: true },
+    { label: 'Graph',                 shortLabel: 'Graph',     icon: 'hub',                 route: '/graph' },
+    { label: 'Dashboard & Cost',      shortLabel: 'Cost',      icon: 'insights',            route: '/insights' },
+    { label: 'Processes & Subagents', shortLabel: 'Processes', icon: 'memory',              route: '/processes' },
+    { label: 'Sources & Peers',       shortLabel: 'Sources',   icon: 'devices',             route: '/sources' }
   ];
+
+  private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/sources']);
+
+  get visibleNavItems(): ShellNavItem[] {
+    return this.harnessMode
+      ? this.navItems.filter(item => this.harnessNavRoutes.has(item.route))
+      : this.navItems;
+  }
 
   /**
    * Tab keys emitted by IndexStatusBannerComponent and ProjectExplorerComponent, mapped to this

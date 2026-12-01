@@ -217,6 +217,49 @@ class LiveModelDiscoveryTest {
                 result.attemptedEndpoints());
     }
 
+    @Test
+    void nativeModelListCommandDownloadsMissingCliAndRewritesBinaryPath() {
+        ai.kompile.core.agent.AgentProvider pi = ai.kompile.core.agent.AgentProvider.builder()
+                .name("pi-cli")
+                .displayName("Pi")
+                .command("pi")
+                .modelListCommand(List.of("pi", "--list-models"))
+                .build();
+        java.util.concurrent.atomic.AtomicInteger downloads = new java.util.concurrent.atomic.AtomicInteger();
+
+        List<String> resolved = LiveModelDiscovery.resolvedModelListCommand(
+                pi,
+                name -> null,
+                name -> {
+                    downloads.incrementAndGet();
+                    assertEquals("pi", name);
+                    return "/home/u/.npm-global/bin/pi";
+                });
+
+        assertEquals(List.of("/home/u/.npm-global/bin/pi", "--list-models"), resolved);
+        assertEquals(1, downloads.get());
+    }
+
+    @Test
+    void claudeCliResolutionDownloadsWhenMissingAndSkipsWhenPresent() {
+        java.util.concurrent.atomic.AtomicInteger downloads = new java.util.concurrent.atomic.AtomicInteger();
+        String downloaded = LiveModelDiscovery.resolveCliExecutable(
+                "claude",
+                name -> null,
+                name -> {
+                    downloads.incrementAndGet();
+                    return "/home/u/.local/bin/claude";
+                });
+        assertEquals("/home/u/.local/bin/claude", downloaded);
+        assertEquals(1, downloads.get());
+
+        String existing = LiveModelDiscovery.resolveCliExecutable(
+                "claude",
+                name -> "/usr/local/bin/claude",
+                name -> { throw new AssertionError("installer must not run when already installed"); });
+        assertEquals("/usr/local/bin/claude", existing);
+    }
+
     private static boolean commandSucceeds(String command, String... arguments) {
         List<String> commandLine = new ArrayList<>();
         commandLine.add(command);

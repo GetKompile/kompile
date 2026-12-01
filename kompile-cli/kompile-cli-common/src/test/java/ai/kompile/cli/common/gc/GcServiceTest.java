@@ -164,20 +164,23 @@ class GcServiceTest {
         assertEquals(before, snapshot());
         assertFalse(report.hasFailures(), report.render());
         assertFalse(dryRun.hasFailures(), dryRun.render());
-        assertEquals(List.of("chats", "trash", "journals", "logs", "temp", "session-tmp", "models",
+        assertEquals(List.of("chats", "trash", "journals", "logs", "temp", "session-tmp",
+                        "process-output", "aux-state", "compress", "models",
                         "components", "native-libs", "code-index", "lib", "backups", "cache"),
                 report.results().stream().map(GcResult::targetId).toList());
-        assertEquals(List.of("chats", "logs", "temp", "session-tmp"), dryRun.results().stream().map(GcResult::targetId).toList());
+        assertEquals(List.of("chats", "logs", "temp", "session-tmp", "process-output", "aux-state", "compress"),
+                dryRun.results().stream().map(GcResult::targetId).toList());
         GcResult chats = report.results().get(0);
         assertEquals(1, chats.items(), "the idle session would be archived");
-        GcResult models = report.results().get(6);
+        GcResult models = report.results().stream().filter(r -> "models".equals(r.targetId())).findFirst().orElseThrow();
         assertEquals("weights".length(), models.scannedBytes());
         assertEquals(0, models.reclaimedBytes());
     }
 
     @Test void onlyDestructiveTargetsAreIrreversibleAndNoneOfThemRunsByDefault() {
         for (GcTarget target : GcService.withDefaultTargets().targets()) {
-            boolean destructive = List.of("trash", "journals", "temp", "session-tmp").contains(target.id());
+            boolean destructive = List.of("trash", "journals", "temp", "session-tmp",
+                    "process-output", "aux-state").contains(target.id());
             assertEquals(!destructive, target.reversible(), target.id());
             if (List.of("trash", "journals").contains(target.id())) assertFalse(target.defaultSelected(), target.id());
         }

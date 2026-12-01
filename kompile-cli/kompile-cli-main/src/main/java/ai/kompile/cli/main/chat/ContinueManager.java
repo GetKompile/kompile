@@ -791,7 +791,25 @@ public final class ContinueManager {
     }
 
     private static String normalizeKeyword(String keyword) {
-        return normalize(keyword).toLowerCase(Locale.ROOT);
+        String normalized = normalize(keyword);
+        return normalize(stripSurroundingQuotes(normalized)).toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Strip one surrounding pair of ASCII double or single quotes, if present.
+     * Users group multi-word keywords in quotes ({@code add "say go", "approve
+     * this"}); the quotes are grouping, not part of the trigger text, and a
+     * keyword containing literal quote characters can never match a response.
+     */
+    private static String stripSurroundingQuotes(String keyword) {
+        if (keyword.length() >= 2) {
+            char first = keyword.charAt(0);
+            char last = keyword.charAt(keyword.length() - 1);
+            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+                return keyword.substring(1, keyword.length() - 1);
+            }
+        }
+        return keyword;
     }
 
     private static String normalize(String text) {

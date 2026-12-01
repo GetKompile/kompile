@@ -1,6 +1,9 @@
 package ai.kompile.cli.mcp.stdio;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+import ai.kompile.cli.common.metrics.ModelUsageScope;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.tools.ToolResult;
@@ -93,6 +96,7 @@ public class StdioQuorumTaskTool {
         props.putObject("authentication_method").put("type", "string").put("description",
                 "Auth route for Kompile-native instances: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ".")
                 .putArray("enum").add("oauth").add("native").add("api-key");
+        props.putObject("credential").put("type", "string").put("description", SubagentRoutes.CREDENTIAL_PARAM);
         var provider = props.putObject("provider");
         provider.put("type", "string");
         provider.put("description", "Optional Kompile chat provider override for instances running on agent=kompile/general (e.g. anthropic, openai, zai). Selects the provider's own auth route. Anthropic defaults to Claude Code login; authentication_method=api-key selects its separate HTTP API. Use resolve_model for exact provider/model/auth arguments.");
@@ -119,6 +123,9 @@ public class StdioQuorumTaskTool {
         String thinking = (String) arguments.get("thinking");
         String provider = (String) arguments.get("provider");
         String authenticationMethod = (String) arguments.get("authentication_method");
+        String credential = (String) arguments.get("credential");
+        // Pool threads do not inherit the caller's usage scope: bind it so instance tokens attribute here.
+        ModelUsageScope.Handle usageScope = ModelUsageScope.current();
 
         if (prompt == null || prompt.isEmpty()) {
             return ToolResult.error("prompt is required");
@@ -159,7 +166,8 @@ public class StdioQuorumTaskTool {
             int instance = seenByAgent.merge(agentName, 1, Integer::sum);
             String label = totalByAgent.get(agentName) > 1 ? agentName + "#" + instance : agentName;
             futures.add(new AgentFuture(label,
-                completions.submit(TaskLineage.wrapNamed("quorum:" + label, () -> runAgent(agentName, prompt, roleName, model, thinking, provider, authenticationMethod, desc, stop)))));
+                completions.submit(ModelUsageScope.bind(usageScope, TaskLineage.wrapNamed("quorum:" + label,
+                        () -> runAgent(agentName, prompt, roleName, model, thinking, provider, authenticationMethod, credential, desc, stop))))));
         }
 
         // A backgrounded quorum announces each voter as it answers, in completion order; the
@@ -278,7 +286,8 @@ public class StdioQuorumTaskTool {
     }
 
     private AgentResult runAgent(String agentName, String prompt, String roleName,
-                                 String model, String thinking, String provider, String authenticationMethod, String desc,
+                                 String model, String thinking, String provider, String authenticationMethod,
+                                 String credential, String desc,
                                  java.util.concurrent.atomic.AtomicBoolean stop) {
         try {
             AgentConfig agentConfig = AgentConfig.builder(agentName)
@@ -290,6 +299,7 @@ public class StdioQuorumTaskTool {
                 .thinkingOverride(thinking)
                 .providerOverride(provider)
                 .authenticationMethodOverride(authenticationMethod)
+                .credentialOverride(credential)
                 .build();
 
             String result = StdioTaskTool.runWithCancellation(subagentRunner.forkForSubagent(), agentConfig, prompt, null, stop::get);
@@ -321,7 +331,7 @@ public class StdioQuorumTaskTool {
         } catch (IOException e) {
             System.err.println("\033[31m  Warning: Could not write quorum result file: " + e.getMessage() + "\033[0m");
             try {
-                Path tempFile = Files.createTempFile("kompile-quorum-", ".md");
+                Path tempFile = SessionTmpPaths.createTempFile("kompile-quorum-", ".md");
                 Files.writeString(tempFile, fullOutput, StandardCharsets.UTF_8);
                 return tempFile;
             } catch (IOException e2) {

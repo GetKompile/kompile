@@ -87,8 +87,8 @@ public class SkillRegistry {
                 .promptTemplate(SIMPLIFY_PROMPT)
                 .build());
 
-        register(SkillConfig.builder("explain")
-                .displayName("Explain")
+        register(SkillConfig.builder("explain-code")
+                .displayName("Explain Code")
                 .description("Explain code or recent changes")
                 .category("code")
                 .builtIn(true)

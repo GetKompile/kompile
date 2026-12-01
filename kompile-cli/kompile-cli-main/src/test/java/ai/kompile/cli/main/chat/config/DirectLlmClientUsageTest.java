@@ -58,6 +58,60 @@ class DirectLlmClientUsageTest {
     }
 
     @Test
+    void openRoutersChargeInUsageCostIsTheRequestsReportedCost() throws Exception {
+        var result = new DirectLlmClient.StreamResult();
+        assertTrue(result.vendorCostUsd < 0, "no cost until the provider reports one");
+        DirectLlmClient.readOpenAiCompatibleUsage(MAPPER.readTree("""
+                {"prompt_tokens":100,"completion_tokens":20,"cost":0.00042}
+                """), result);
+        assertEquals(0.00042, result.vendorCostUsd, 1e-12);
+        // Usage objects are cumulative snapshots: one without a cost keeps the reported charge.
+        DirectLlmClient.readOpenAiCompatibleUsage(MAPPER.readTree("{\"completion_tokens\":25}"), result);
+        assertEquals(0.00042, result.vendorCostUsd, 1e-12);
+        DirectLlmClient.readOpenAiCompatibleUsage(MAPPER.readTree("{\"cost\":-1}"), result);
+        assertEquals(0.00042, result.vendorCostUsd, 1e-12, "a negative charge is not a charge");
+    }
+
+    @Test
+    void openCodesUsageNamesWhoPaidAndWhatTheRequestCountedAgainstAGoPlan() throws Exception {
+        // OpenCode's documented shape (docs/console/api/inference, "Cost"): Chat Completions usage...
+        var chat = new DirectLlmClient.StreamResult();
+        DirectLlmClient.readOpenAiCompatibleUsage(MAPPER.readTree("""
+                {"prompt_tokens":1200,"completion_tokens":300,"cost":0,
+                 "opencode":{"billing_source":"go-plus","list_cost":0.00412,"allowance":0.00412}}
+                """), chat);
+        assertEquals(0.0, chat.vendorCostUsd, 1e-12, "inside a Go plan's limits nothing is charged to the balance");
+        assertEquals("go-plus", chat.billingSource);
+        assertEquals(0.00412, chat.planAllowanceUsd, 1e-12);
+        // ...and the Messages API's message_delta usage, where OpenCode serves Qwen and Claude.
+        var messages = new DirectLlmClient.StreamResult();
+        DirectLlmClient.readAnthropicUsage(MAPPER.readTree("""
+                {"input_tokens":10,"output_tokens":5,"cost":0.02,"opencode":{"billing_source":"balance","list_cost":0.02}}
+                """), messages);
+        assertEquals(0.02, messages.vendorCostUsd, 1e-12);
+        assertEquals("balance", messages.billingSource);
+        assertTrue(messages.planAllowanceUsd < 0, "no allowance outside a Go plan");
+        assertNull(new DirectLlmClient.StreamResult().billingSource, "nothing until the provider says");
+    }
+
+    @Test
+    void aReportedPlanChargeReachesTheListenerBeforeItsUsage() throws Exception {
+        try (Fixture server = fixture("/chat/completions", exchange -> sse(exchange, """
+                data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],"usage":null}
+
+                data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"cost":0,"opencode":{"billing_source":"go","allowance":0.25}}}
+
+                data: [DONE]
+
+                """)); DirectLlmClient client = client("custom", "test-model", server)) {
+            UsageListener listener = listen(client);
+            var result = client.streamChat("hi", "system", null, null);
+            assertFalse(result.failed, result.failureMessage);
+            assertEquals(List.of("charge:go:0.25", "usage:100:20"), listener.order);
+        }
+    }
+
+    @Test
     void deepSeekMissIsOrdinaryInputAndNullDetailFallsBackToHitCount() throws Exception {
         var result = new DirectLlmClient.StreamResult();
         DirectLlmClient.readOpenAiCompatibleUsage(MAPPER.readTree("""
@@ -270,10 +324,13 @@ class DirectLlmClientUsageTest {
                 UsageListener listener = listen(client);
                 var result = client.streamChat("hi", "system", null, null);
                 assertTrue(result.failed);
-                assertEquals(2, requests.get());
-                assertUsage(result, reportUsage ? 230 : 100, reportUsage ? 7 : 5, 0, 0);
+                assertEquals(FAST_POLICY.maxAttempts(), requests.get());
+                int retries = FAST_POLICY.maxAttempts() - 1;
+                long expectedInput = reportUsage ? 100L + 130L * retries : 100L;
+                long expectedOutput = reportUsage ? 5L + 2L * retries : 5L;
+                assertUsage(result, expectedInput, expectedOutput, 0, 0);
                 assertEquals(reportUsage ? 130 : 0, result.contextInputTokens());
-                assertEquals(List.of(new Usage(reportUsage ? 230 : 100, reportUsage ? 7 : 5, 0, 0)),
+                assertEquals(List.of(new Usage(expectedInput, expectedOutput, 0, 0)),
                         listener.events);
             }
         }
@@ -568,11 +625,16 @@ class DirectLlmClientUsageTest {
     private static final class UsageListener implements ProviderActivityListener {
         final List<Usage> events = new ArrayList<>();
         final List<String> toolInput = new ArrayList<>();
+        final List<String> order = new ArrayList<>();
         @Override public void onToolStart(String id, String name, String input) { }
         @Override public void onToolInputDelta(String delta) { toolInput.add(delta); }
         @Override public void onToolComplete(String id, String name, String output, int exitCode, boolean error) { }
+        @Override public void onPlanCharge(String billingSource, Double planAllowanceUsd) {
+            order.add("charge:" + billingSource + ":" + planAllowanceUsd);
+        }
         @Override public void onTokenUsage(long input, long output, long read, long write) {
             events.add(new Usage(input, output, read, write));
+            order.add("usage:" + (input + read + write) + ":" + output);
         }
     }
 }

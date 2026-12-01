@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.coordination.CoordinationStateManager.AgentEditGuard;
@@ -493,8 +494,8 @@ public class PatchTool implements CliTool {
     }
 
     private PatchRunResult runExternal(Path workingDirectory, PatchAttempt attempt) throws Exception {
-        Path patchFile = Files.createTempFile("kompile-patch-", ".diff");
-        Path rejectFile = Files.createTempFile("kompile-patch-", ".rej");
+        Path patchFile = SessionTmpPaths.createTempFile("kompile-patch-", ".diff");
+        Path rejectFile = SessionTmpPaths.createTempFile("kompile-patch-", ".rej");
         try {
             Files.writeString(patchFile, attempt.patchText, StandardCharsets.UTF_8);
             List<String> command = new ArrayList<>(attempt.command);

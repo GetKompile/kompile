@@ -37,6 +37,7 @@ public final class OpenAiChatStreamDecoder {
         public boolean terminalEventSeen;
         public boolean silentStreamDrop;
         public boolean protocolError;
+        public boolean hasIncompleteToolCall;
     }
 
     public record ToolCall(String id, String name, JsonNode arguments) {
@@ -157,12 +158,27 @@ public final class OpenAiChatStreamDecoder {
                 if (usage.isObject() && !usage.isEmpty()) listener.onUsage(usage);
 
                 String reason = chunk.path("choices").path(0).path("finish_reason").asText(null);
+                if ("network_error".equals(reason)) {
+                    // Z.AI reports mid-stream inference/transport errors via finish_reason=network_error
+                    // instead of an HTTP status code or top-level error object. Surface as a protocol
+                    // error without marking terminalEventSeen so the host discards incomplete tools
+                    // and retries/resumes with backoff.
+                    state.hasIncompleteToolCall = state.toolCalls.isEmpty() && !toolAccumulators.isEmpty();
+                    state.protocolError = true;
+                    terminal = true;
+                    state.toolCalls.clear();
+                    listener.onError(mapper.createObjectNode()
+                            .put("type", "network_error")
+                            .put("message", "Provider stream terminated with network_error"));
+                    return;
+                }
                 if (reason != null && !reason.isBlank()) {
                     terminal = true;
                     state.terminalEventSeen = true;
                 }
-                state.refusalDetected |= "content_filter".equals(reason);
-                state.truncatedDetected |= "length".equals(reason);
+                state.refusalDetected |= "content_filter".equals(reason) || "sensitive".equals(reason);
+                state.truncatedDetected |= "length".equals(reason)
+                        || "model_context_window_exceeded".equals(reason);
                 if (reason != null && !reason.isBlank()) listener.onFinish(reason);
                 if (terminal) listener.onTerminalChunk();
                 // Leave the host a diagnostic point above, then drain usage even for stopped turns.
@@ -175,11 +191,13 @@ public final class OpenAiChatStreamDecoder {
                 }
             }
         } catch (IOException failure) {
+            state.hasIncompleteToolCall = state.toolCalls.isEmpty() && !toolAccumulators.isEmpty();
             // Closing an already cancellation-closed body may itself fail.
             if (!state.cancelled || !cancelled.getAsBoolean()) throw failure;
         }
 
         if (!state.cancelled && !state.protocolError && !terminal) {
+            state.hasIncompleteToolCall = state.toolCalls.isEmpty() && !toolAccumulators.isEmpty();
             if (state.text.isEmpty() && state.toolCalls.isEmpty()) {
                 throw new EOFException("OpenAI stream ended before a terminal event");
             }

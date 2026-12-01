@@ -242,6 +242,17 @@ public class ScheduledLoopManager {
                 .toAbsolutePath().normalize();
     }
 
+    /** Broadcast-loop state lives beside the session's ordinary loops, under its own name. */
+    public static Path stateFileForBroadcasts(String sessionId) {
+        String safeId = sessionId == null || sessionId.isBlank()
+                ? "unknown-session"
+                : sessionId.replaceAll("[^A-Za-z0-9._-]", "_");
+        return KompileHome.homeDirectory().toPath()
+                .resolve("conversations")
+                .resolve(safeId + ".broadcast-loops.json")
+                .toAbsolutePath().normalize();
+    }
+
     /**
      * Create a new scheduled loop.
      *

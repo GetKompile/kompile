@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.main.chat.agent.AgentConfig;
+import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.agent.SubagentReportGate;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -12,7 +13,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -129,6 +133,32 @@ class ProgressToolTest {
         assertTrue(read(om.createObjectNode().put("run_id", "run-7")).contains("match that source/run_id"));
         assertTrue(ProgressTool.hasRunReport(orchestrator, "run-42"));
         assertFalse(ProgressTool.hasRunReport(orchestrator, "run-7"));
+    }
+
+    @Test
+    void aProviderRunChildsOwnServerPostsAsItsRunIntoTheNamedLog() throws Exception {
+        // The Kompile MCP server Claude Code starts for a native child resolves its own
+        // transcript session; the launch environment names the run and the orchestrator log.
+        String orchestrator = "orchestrator-" + UUID.randomUUID();
+        Map<String, String> launch = new HashMap<>(ProgressTool.subagentEnvironment(orchestrator, "run-9", "researcher"));
+        launch.put("KOMPILE_SUBAGENT_DEPTH", "1");
+        Instant before = Instant.now();
+
+        ToolResult posted = SessionEnvironment.call(launch,
+                () -> tool.execute(om.createObjectNode().put("summary", "provider-side findings"), context));
+
+        assertTrue(posted.getOutput().contains("subagent run run-9"), posted.getOutput());
+        ProgressTool.Report report = ProgressTool.latestSubagent(orchestrator, 1).get(0);
+        assertEquals("researcher", report.agent());
+        assertEquals("provider-side findings", report.summary());
+        assertTrue(ProgressTool.latest(sessionId, 5).isEmpty(), "nothing lands in the child server's own log");
+        assertTrue(ProgressTool.hasRunReport(orchestrator, "run-9", before));
+        assertFalse(ProgressTool.hasRunReport(orchestrator, "run-9", Instant.now().plusSeconds(60)),
+                "a report from before this run started is not this run's");
+        // Without the depth the same environment is an ordinary agent post.
+        launch.remove("KOMPILE_SUBAGENT_DEPTH");
+        SessionEnvironment.call(launch, () -> tool.execute(om.createObjectNode().put("summary", "top"), context));
+        assertEquals(ProgressTool.SOURCE_AGENT, ProgressTool.latest(sessionId, 1).get(0).source());
     }
 
     @Test

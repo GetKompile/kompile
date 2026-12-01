@@ -24,16 +24,20 @@ import { Subject, Subscription, fromEvent, firstValueFrom } from 'rxjs';
 import { throttleTime, takeUntil, filter } from 'rxjs/operators';
 import { ConfirmDialogComponent, ConfirmDialogData } from '@shared/components/confirm-dialog/confirm-dialog.component';
 import { CommandConfigDialogComponent, CommandConfigDialogData } from '../command-config-dialog/command-config-dialog.component';
+import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { ChatModelSelectorComponent } from '../chat-model-selector/chat-model-selector.component';
+import { isCostCommand } from '../cost-report/cost-report.component';
 import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
 import { groupHarnessProcesses, HarnessProcessGroup, HarnessProcessView, harnessAgentIdentity, harnessAgentUsage, harnessAgentDetails, isHarnessAgent } from './harness-processes';
 import { ChatHostContext, ChatHostEvent, ChatHostEventDetail, snapshotChatHostContext } from './chat-host-context';
+import { progressReportPosted } from './progress-report-notice';
 export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 
 // Services
+import { isHarnessBackendMode } from '@shared/services/config.service';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
 import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, WorkflowTeam } from '@shared/services/local-agent-chat.service';
-import { AgentService } from '@shared/services/agent.service';
+import { AgentService, HarnessSlashSubcommand } from '@shared/services/agent.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
 import { CliTranscriptService, CliSessionSummary, CliTranscriptDetail, CliSourceInfo, ChatSyncStatus } from '@shared/services/cli-transcript.service';
@@ -262,6 +266,28 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
+  /** Call ids already announced, so card updates and the final message never repeat a notice. */
+  private readonly announcedProgressReports = new Set<string>();
+
+  /**
+   * A progress report the agent posts mid-run is announced as it lands; View puts
+   * /progress-reports in the input instead of sending it, so a running turn is not interrupted.
+   */
+  private announceProgressReports(calls: ToolUseEvent[]): void {
+    if (this.managedEmbedding) return;
+    for (const call of calls) {
+      if (!call.callId || this.announcedProgressReports.has(call.callId)) continue;
+      const label = progressReportPosted(call);
+      if (label === null) continue;
+      this.announcedProgressReports.add(call.callId);
+      if (this.announcedProgressReports.size > 256) {
+        this.announcedProgressReports.delete(this.announcedProgressReports.values().next().value!);
+      }
+      this.snackBar.open(`Progress report posted: ${label}`, 'View', { duration: INFO_SNACKBAR_DURATION_MS })
+        .onAction().subscribe(() => this.selectSlashCommand('/progress-reports'));
+    }
+  }
+
   private emitHostToolCompletions(calls: ToolUseEvent[]): void {
     if (!this.managedEmbedding) return;
     this.observeHostRun();
@@ -273,8 +299,31 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
   @Output() workspaceNewChat = new EventEmitter<void>();
+  @Output() cliAuthRequested = new EventEmitter<string>();
   @Input() viewActive = true;
   private readonly sessionConfigOpener = () => this.openCommandConfig();
+
+  /** Re-run live model catalog discovery (for example after completing `kompile auth login`). */
+  refreshModelCatalog(): void {
+    this.modelSelector?.refreshModels();
+  }
+
+  /** Open the CLI-backed Provider Accounts & Sign-In dialog and refresh models if credentials changed. */
+  openCliAuth(provider?: string): void {
+    if (!this.dialog) {
+      this.cliAuthRequested.emit(provider || '');
+      return;
+    }
+    this.dialog.open<CliAuthDialogComponent, { provider?: string }, CliAuthDialogResult>(CliAuthDialogComponent, {
+      data: { provider: provider?.trim() || undefined },
+      width: '760px',
+      maxWidth: '95vw'
+    }).afterClosed().subscribe(result => {
+      if (result?.changed) {
+        this.refreshModelCatalog();
+      }
+    });
+  }
 
   ngOnChanges(): void {
     if (this.viewActive) this.registerSessionConfigOpener();
@@ -670,11 +719,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
     this.registerSessionConfigOpener();
     this.loadSessions();
-    this.checkRagServiceStatus();
     this.loadAgents();
-    this.loadFolders();
-    this.initModelContext();
-    this.loadSystemPrompts();
+    if (!isHarnessBackendMode()) {
+      this.checkRagServiceStatus();
+      this.loadFolders();
+      this.initModelContext();
+      this.loadSystemPrompts();
+    } else {
+      this.serviceAvailable = false;
+      this.ragEnabled = false;
+      this.graphRagEnabled = false;
+    }
 
     // Subscribe to agent updates
     this.subscriptions.push(
@@ -757,7 +812,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    * to refresh.
    */
   private updateMonitorSubscription(): void {
-    if (this.managedEmbedding) return;
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     const sessionId = this.transcriptReadOnly ? null : this.currentSession?.id ?? null;
     if (sessionId === this.monitorSubscribedSessionId) {
       return;
@@ -918,8 +973,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.refreshWorkspaceTranscript();
       return;
     }
-    // Also load synced sessions from backend
-    this.loadSyncedSessions();
+    // Also load synced sessions from backend (full server only)
+    if (!isHarnessBackendMode()) {
+      this.loadSyncedSessions();
+    }
   }
 
   private workspaceTranscriptLoading = false;
@@ -2090,6 +2147,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const toolCallsSub = this.agentChatService.getToolCalls?.().subscribe(calls => {
       if (!this.streamIsCurrent(revision)) return;
       this.emitHostToolCompletions(calls);
+      this.announceProgressReports(calls);
       const lastMsg = this.messages[this.messages.length - 1];
       if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
         lastMsg.toolUses = calls;
@@ -2115,6 +2173,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const completeSub = this.agentChatService.getStreamingComplete().subscribe((msg) => {
       if (!this.streamIsCurrent(revision)) return;
       this.emitHostToolCompletions(msg.toolUses || []);
+      this.announceProgressReports(msg.toolUses || []);
       if (this.hostRunId) this.emitHostEvent({ type: 'run', runId: this.hostRunId,
         status: msg.stopped ? 'cancelled' : 'completed' });
       // Update last message with final content
@@ -2183,6 +2242,15 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
       this.updateCurrentSession();
       this.unsubscribeStreamingSubs();
+
+      // /config and /provider: the terminal's route picker is the Session configuration dialog.
+      if (msg.commandOutcome?.data?.menu === 'session-config' && !msg.stopped) this.openCommandConfig();
+      // /auth [provider]: open the Provider Accounts & Sign-In dialog directly.
+      if (msg.commandOutcome?.data?.menu === 'auth' && !msg.stopped) this.openCliAuth(msg.commandOutcome.data.provider);
+      // /title <text> is a rename typed in the chat: it wins over generated titles, as a chat-list rename does.
+      const renamed = msg.commandOutcome;
+      if (renamed?.command === '/title' && renamed.status === 'COMPLETED' && renamed.data?.renamed
+          && typeof renamed.data.title === 'string') this.applyTitleCommand(renamed.data.title);
 
       // An explicit Stop, including one replayed from another view, must not launch queued work.
       if (!msg.stopped) this.flushQueuedMessages();
@@ -2400,6 +2468,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   private fallbackSessionTitle(): string {
     const d = new Date();
     return `Chat — ${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+  }
+
+  private applyTitleCommand(title: string): void {
+    const session = this.currentSession;
+    if (this.managedEmbedding || !session || !title.trim()) return;
+    session.name = title.trim();
+    session.titleManuallySet = true;
+    session.autoTitle = false;
+    session.updatedAt = new Date().toISOString();
+    if (this.agentSession) this.agentSession.name = session.name;
+    this.saveSessions();
+    this.cdr.markForCheck();
   }
 
   private applyGeneratedSessionTitle(event: { sessionId: string; title: string }): void {
@@ -4043,6 +4123,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return null;
   }
 
+  readonly isCostCommand = isCostCommand;
+
+  /** A CLI /cost outcome shown in the transcript: rendered as a report, not as raw system text. */
+  isCostReport(message: UnifiedMessage): boolean {
+    return message.role === 'system' && isCostCommand(message.commandOutcome?.command);
+  }
+
   /** Keep the visible panel in step with a second /usage typed in the composer. */
   private trackUsageOutcomes(): void {
     const outcome = this.latestUsageOutcome();
@@ -4156,6 +4243,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   readonly slashCommands = [
     { command: '/help', description: 'Show help message' },
     { command: '/usage', description: 'Show vendor account credits, usage windows and reset times' },
+    { command: '/cost', description: 'Model requests and dollar cost (or quota windows), drillable by subagents/main and agent/model/vendor/account (default 24h)' },
     { command: '/model', description: 'Switch or show model' },
     { command: '/role', description: 'Show or assign role' },
     { command: '/fast', description: 'Toggle premium fast mode (supported models only)' },
@@ -4175,15 +4263,68 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     { command: '/jobs-remove', description: 'Remove a background job' },
     { command: '/jobs-clear', description: 'Clear all jobs' }
   ];
+  // Task, progress and subagent reports: web-supported in ChatCommandCatalog and answered from the CLI's own
+  // stores between runs. Autocomplete only (not welcome chips); descriptions are ChatCompleter's. Used, with the
+  // two lists above, only when the harness capabilities carry no command catalog (an older CLI).
+  readonly reportSlashCommands = [
+    { command: '/todos', description: 'Show todo list' },
+    { command: '/todos-ongoing', description: 'Show pending + in-progress tasks' },
+    { command: '/todos-completed', description: 'Show completed tasks' },
+    { command: '/todos-canceled', description: 'Show cancelled tasks' },
+    { command: '/progress-reports', description: 'Show the last n agent progress reports (default 1)' },
+    { command: '/progress-reports-subagents', description: 'Show the last n subagent progress reports (default 1)' },
+    { command: '/dashboard-tasks', description: 'Task counts, the task list and the subagent runs this chat launched' },
+    { command: '/subagents', description: 'Saved durable child conversations: saved, show <id>, resume <JSON>' },
+    { command: '/subagent-config', description: 'Configure subagent concurrency, model bans and failover' },
+    { command: '/subagent-breakdown', description: "Where a subagent's tokens came from: startup, skills, tool loads, results" },
+    { command: '/process-logs', description: 'Browse, tail, page, search, or grep managed process & runtime logs' },
+    { command: '/test-milestones', description: 'Recent session test milestones (auto capture + agent records)' }
+  ];
   slashMenuOpen = false;
   slashSelectedIndex = 0;
 
-  get slashSuggestions(): typeof this.slashCommands {
+  get slashSuggestions(): Array<{ command: string; description: string; subcommands?: HarnessSlashSubcommand[]; isSubcommand?: boolean; parentCommand?: string }> {
     if (this.managedEmbedding || !this.slashMenuOpen || this.isLoading || !this.selectedAgent
-        || (this.isStreaming && !this.liveControlsReady)
-        || !/^\/[a-z-]*$/i.test(this.userInput)) return [];
-    const prefix = this.userInput.toLowerCase();
-    return [...this.liveSlashCommands, ...this.slashCommands].filter(item => item.command.startsWith(prefix));
+        || (this.isStreaming && !this.liveControlsReady)) return [];
+    if (/^\/[a-z-]*$/i.test(this.userInput)) {
+      const prefix = this.userInput.toLowerCase();
+      return this.slashMenuItems.filter(item => item.command.startsWith(prefix));
+    }
+    const subMatch = /^\/([a-z][a-z-]*)\s+([^\s]*)$/i.exec(this.userInput);
+    if (!subMatch) return [];
+    const cmdName = '/' + subMatch[1].toLowerCase();
+    const argPrefix = subMatch[2].toLowerCase();
+    const parent = this.slashMenuItems.find(item => item.command === cmdName);
+    if (!parent?.subcommands?.length) return [];
+    return parent.subcommands
+      .filter(sub => sub.name.toLowerCase().startsWith(argPrefix))
+      .map(sub => ({
+        command: `${parent.command} ${sub.name}`,
+        description: sub.description,
+        isSubcommand: true,
+        parentCommand: parent.command
+      }));
+  }
+
+  /** Parent command name when the slash modal is currently showing subcommands (e.g. '/sources'). */
+  get slashSubcommandParent(): string | null {
+    const first = this.slashSuggestions[0];
+    return first?.isSubcommand ? (first.parentCommand ?? null) : null;
+  }
+
+  /**
+   * Every command the menu offers: the CLI's catalog from the harness capabilities (live controls first,
+   * since they answer mid-run), else the built-in lists.
+   */
+  get slashMenuItems(): Array<{ command: string; description: string; subcommands?: HarnessSlashSubcommand[] }> {
+    const catalog = this.agentService.harnessCommands ?? [];
+    if (!catalog.length) return [...this.liveSlashCommands, ...this.slashCommands, ...this.reportSlashCommands];
+    return [...catalog.filter(item => item.live), ...catalog.filter(item => !item.live)]
+      .map(item => ({
+        command: item.command,
+        description: item.description,
+        ...(item.subcommands?.length ? { subcommands: item.subcommands } : {})
+      }));
   }
 
   dismissSlashMenu(): void {
@@ -4195,6 +4336,15 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (this.managedEmbedding) return;
     this.userInput = command + ' ';
     this.dismissSlashMenu();
+  }
+
+  openSubcommands(command: string, event?: Event): void {
+    event?.stopPropagation();
+    if (this.managedEmbedding) return;
+    this.userInput = command + ' ';
+    this.slashMenuOpen = true;
+    this.slashSelectedIndex = 0;
+    this.cdr.markForCheck();
   }
 
   handleKeydown(event: KeyboardEvent): void {
@@ -4219,7 +4369,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
       if (event.key === 'Enter' || event.key === 'Tab') {
         event.preventDefault();
-        this.selectSlashCommand(suggestions[this.slashSelectedIndex].command);
+        const selected = suggestions[this.slashSelectedIndex];
+        if (event.key === 'Tab' && !selected.isSubcommand && selected.subcommands?.length) {
+          this.openSubcommands(selected.command);
+        } else {
+          this.selectSlashCommand(selected.command);
+        }
         return;
       }
     }

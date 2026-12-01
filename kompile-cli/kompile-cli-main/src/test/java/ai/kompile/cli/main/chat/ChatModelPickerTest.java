@@ -300,7 +300,7 @@ class ChatModelPickerTest {
             picker.choose("/model", answer("picker model", "provider"),
                     answer("picker provider", "openai"), answer("picker model", "1"), answer("picker thinking", ""));
             ChatConfig active = picker.repl.getChatConfig();
-            assertEquals("openai-codex", active.getProvider());
+            assertEquals("openai", active.getProvider());
             assertEquals("oauth", active.getAuthenticationMethod());
             assertEquals("subscription", active.getCredentialName());
             assertTrue(active.resolveRequestAuth().oauth());

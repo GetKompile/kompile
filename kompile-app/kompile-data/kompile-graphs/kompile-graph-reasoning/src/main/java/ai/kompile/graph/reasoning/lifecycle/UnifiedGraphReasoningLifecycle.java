@@ -6,6 +6,7 @@
  */
 package ai.kompile.graph.reasoning.lifecycle;
 
+import ai.kompile.graph.reasoning.community.GraphCommunitySummary;
 import ai.kompile.graph.reasoning.hybrid.HybridReasoner;
 import ai.kompile.graph.reasoning.learning.HybridConsensusTrainer;
 import ai.kompile.graph.reasoning.learning.MebnWeightLearner;
@@ -59,6 +60,18 @@ public final class UnifiedGraphReasoningLifecycle {
     /** Weight map holding each learned MEBN strength, keyed like {@link #MEBN_STRENGTHS_ARTIFACT}. */
     public static final String MEBN_STRENGTH_MAP = "mebnStrengths";
     /**
+     * Weight map holding structural entity salience (centrality/hybrid consensus state) decoupled
+     * from fact truth so downstream reasoners do not conflate peripheral centrality with falsity.
+     */
+    public static final String ENTITY_SALIENCE_WEIGHT_MAP = "entitySalience";
+    /**
+     * Weight map holding centrality-free calibrated relation truth confidence: preserves direct
+     * observed relation strength as a floor while allowing positive consensus support to reinforce.
+     */
+    public static final String RELATION_TRUTH_WEIGHT_MAP = "relationTruthConfidence";
+    /** Portable Louvain community summary artifact for GraphRAG-style global sensemaking. */
+    public static final String COMMUNITIES_ARTIFACT = GraphCommunitySummary.ARTIFACT;
+    /**
      * Graph meta flag set when the topology changed after the last learning pass, so the learned
      * opinions, posteriors and weights no longer describe it. {@link #learn} clears it.
      */
@@ -75,15 +88,20 @@ public final class UnifiedGraphReasoningLifecycle {
 
     /**
      * Whether artifact {@code name} is learned state that a graph change leaves describing the old
-     * graph: everything under {@code reasoning/} except {@link #TRACES_ARTIFACT}.
+     * graph: everything under {@code reasoning/} except {@link #TRACES_ARTIFACT} and structural
+     * {@link GraphCommunitySummary#ARTIFACT}.
      */
     public static boolean isLearnedArtifact(String name) {
-        return name != null && name.startsWith("reasoning/") && !TRACES_ARTIFACT.equals(name);
+        return name != null && name.startsWith("reasoning/")
+                && !TRACES_ARTIFACT.equals(name)
+                && !GraphCommunitySummary.ARTIFACT.equals(name);
     }
 
     /** Whether weight map {@code name} is one {@link #learn} writes. */
     public static boolean isLearnedWeightMap(String name) {
-        return PSL_WEIGHT_MAP.equals(name) || MEBN_STRENGTH_MAP.equals(name);
+        return PSL_WEIGHT_MAP.equals(name) || MEBN_STRENGTH_MAP.equals(name)
+                || ENTITY_SALIENCE_WEIGHT_MAP.equals(name)
+                || RELATION_TRUTH_WEIGHT_MAP.equals(name);
     }
 
     /**
@@ -226,6 +244,7 @@ public final class UnifiedGraphReasoningLifecycle {
         // them from consensusTargets. Maps PSL constants back to entity ids via the builder.
         int opinionsProjected = 0;
         LinkedHashSet<String> projectedEntityIds = new LinkedHashSet<>();
+        Map<String, Double> entitySalience = new LinkedHashMap<>();
         for (Map.Entry<String, Double> target : learned.consensusTargets().entrySet()) {
             String key = target.getKey();
             if (!key.startsWith(GraphPslProgramBuilder.STATE + "(") || !key.endsWith(")")) {
@@ -235,11 +254,16 @@ public final class UnifiedGraphReasoningLifecycle {
                     GraphPslProgramBuilder.STATE.length() + 1, key.length() - 1);
             String entityId = pslBuilder.constantToEntityId().get(constant);
             if (entityId != null && graph.entity(entityId).isPresent()) {
+                double salience = clamp01(target.getValue());
+                entitySalience.put(entityId, salience);
                 graph.putEntityOpinion(entityId,
-                        Opinion.fromSoftTruth(clamp01(target.getValue())));
+                        Opinion.fromSoftTruth(salience));
                 projectedEntityIds.add(entityId);
                 opinionsProjected++;
             }
+        }
+        if (!entitySalience.isEmpty()) {
+            graph.putWeightMap(ENTITY_SALIENCE_WEIGHT_MAP, entitySalience);
         }
         graph.meta("reasoningLearning.entityOpinionsProjected", opinionsProjected);
         // Keep IDs structured: entity identifiers are opaque and may contain commas. The graph
@@ -248,16 +272,28 @@ public final class UnifiedGraphReasoningLifecycle {
         graph.meta("reasoningLearning.projectedEntityIds", List.copyOf(projectedEntityIds));
         // Relations get the same projection. Consensus targets exist only for the relation types the
         // bounded MTheory modeled, so relations of other types keep no opinion and readers fall back
-        // to their direct evidence.
+        // to their direct evidence. Decoupled relationTruthConfidence preserves observed relation
+        // strength so peripheral entities are never penalized by low structural centrality.
         int relationOpinionsProjected = 0;
+        Map<String, Double> relationTruthConfidence = new LinkedHashMap<>();
         for (GraphRelation relation : graph.relations()) {
+            double observedStrength = clamp01(relation.strength());
             Double truth = learned.consensusTargets().get(
                     relationTargetKey(relation.type(), relation.sourceId(), relation.targetId()));
             if (truth != null) {
-                graph.putRelationOpinion(relation.id(), Opinion.fromSoftTruth(clamp01(truth)));
+                double consensusTruth = clamp01(truth);
+                graph.putRelationOpinion(relation.id(), Opinion.fromSoftTruth(consensusTruth));
+                relationTruthConfidence.put(relation.id(),
+                        observedStrength > 0.0 ? Math.max(observedStrength, consensusTruth) : consensusTruth);
                 relationOpinionsProjected++;
+            } else if (observedStrength > 0.0) {
+                relationTruthConfidence.put(relation.id(), observedStrength);
             }
         }
+        if (!relationTruthConfidence.isEmpty()) {
+            graph.putWeightMap(RELATION_TRUTH_WEIGHT_MAP, relationTruthConfidence);
+        }
+        GraphCommunitySummary.computeAndAttach(graph);
         graph.meta("reasoningLearning.relationOpinionsProjected", relationOpinionsProjected);
         graph.meta("reasoningLearning.status", "COMPLETED")
                 .meta("reasoningLearning.folPsl", true)

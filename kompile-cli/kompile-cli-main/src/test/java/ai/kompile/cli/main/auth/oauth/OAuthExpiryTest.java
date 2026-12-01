@@ -55,14 +55,19 @@ class OAuthExpiryTest {
         long expiresAtSeconds = Long.MAX_VALUE / 1000L - 1L;
         AtomicInteger requests = new AtomicInteger();
         GitHubCopilotOAuthFlow flow = new GitHubCopilotOAuthFlow(request -> {
+            // The account lookup is best effort; here GitHub does not answer it.
+            if (request.uri().getPath().equals("/user")) return new OAuthSupport.Response(503, "{}");
             assertEquals(1, requests.incrementAndGet());
             return new OAuthSupport.Response(200,
                     "{\"token\":\"synthetic-session\",\"expires_at\":" + expiresAtSeconds + "}");
         }, noPolling(), "synthetic-client");
 
-        ManagedCredential refreshed = flow.refresh(
-                ManagedCredential.oauth("old-session", "synthetic-github-token", 1L));
+        ManagedCredential refreshed = flow.refresh(ManagedCredential.oauth("old-session", "synthetic-github-token", 1L,
+                Map.of("accountId", "583231", "login", "octocat")));
 
+        // The previous sign-in's account survives a refresh GitHub's user endpoint did not answer.
+        assertEquals("583231", refreshed.getMetadata("accountId"));
+        assertEquals("octocat", refreshed.getMetadata("login"));
         assertEquals(expiresAtSeconds * 1000L, refreshed.getExpires());
         assertEquals("synthetic-github-token", refreshed.getRefresh());
         assertEquals("synthetic-session", refreshed.getAccess());
@@ -73,7 +78,7 @@ class OAuthExpiryTest {
     void confirmedExpiredLegacyCodexTokenRequiresReauthentication() {
         IOException failure = assertThrows(OAuthCredentialLifecycle.ReauthenticationRequiredException.class,
                 () -> OpenAiCodexOAuthFlow.toRequestAuthFromAccessToken(legacyToken("1")));
-        assertTrue(failure.getMessage().contains("kompile auth login openai-codex"));
+        assertTrue(failure.getMessage().contains("kompile auth login openai --oauth"));
     }
 
     @Test

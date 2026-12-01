@@ -23,12 +23,24 @@ import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
 import ai.kompile.cli.main.chat.skill.SkillRegistry;
 import ai.kompile.cli.main.chat.skill.SkillsMarkdownGenerator;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
+import ai.kompile.cli.main.chat.tools.BlobStoreTool;
+import ai.kompile.cli.main.chat.tools.SourcesTool;
+import ai.kompile.cli.main.chat.tools.GcTool;
 import ai.kompile.cli.main.chat.tools.InsightsTool;
+import ai.kompile.cli.main.chat.tools.ProcessLogBrowser;
 import ai.kompile.cli.main.chat.tools.ProcessManagementTool;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
+import ai.kompile.cli.main.chat.config.VendorUsageService;
+import ai.kompile.cli.main.usage.QuotaSampler;
+import ai.kompile.cli.main.usage.UsageCostCommand;
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.extensions.ExtensionCommand;
+import ai.kompile.cli.main.onboarding.HarnessOnboardingService;
+import ai.kompile.cli.main.onboarding.KompileExplainService;
+import picocli.CommandLine;
 import ai.kompile.cli.insights.InsightReport;
 import ai.kompile.cli.insights.InsightsConfig;
 import ai.kompile.cli.insights.InsightsQuery;
@@ -37,6 +49,8 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -174,9 +188,13 @@ public final class WebCommandResolver {
                         "Usage: /usage (current provider's account allowance; /stats is session usage)", null);
                 ChatConfig config = sessionConfig(configOverride != null ? configOverride.get()
                         : ChatConfig.loadOrFromEnv(directory), stateStore, input.sessionId(), directory);
-                var report = new ai.kompile.cli.main.chat.config.VendorUsageService().fetch(config);
-                return new Resolution(report.status() == ai.kompile.cli.main.chat.config.VendorUsageService.Status.ERROR
+                var report = QuotaSampler.usageReport(config);
+                return new Resolution(report.status() == VendorUsageService.Status.ERROR
                         ? Status.INVALID : Status.COMPLETED, command, report.text(), null);
+            }
+            if ("cost".equals(name)) {
+                return new Resolution(Status.COMPLETED, command, UsageCostCommand.chatReport(
+                        raw.substring(end), directory, input.sessionId()), null);
             }
             if ("hooks".equals(name) || "permissions".equals(name)) {
                 ToolContext principal = durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride);
@@ -194,6 +212,127 @@ public final class WebCommandResolver {
             if ("subagents".equals(name)) {
                 return new WebDurableSubagents().resolve(raw.substring(end), directory,
                         durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride));
+            }
+            if ("subagent-breakdown".equals(name)) {
+                return WebTaskReports.subagentBreakdown(raw.substring(end), directory);
+            }
+            if ("progress-reports".equals(name) || "progress-reports-subagents".equals(name)) {
+                return WebTaskReports.progressReports(raw.substring(end), input.sessionId(),
+                        "progress-reports-subagents".equals(name));
+            }
+            if ("todos".equals(name) || name.startsWith("todos-")) {
+                return WebTaskReports.todos(name, raw.substring(end), input.sessionId(), directory,
+                        raw.substring(end).isBlank() ? null
+                                : durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride));
+            }
+            if ("dashboard".equals(name) || name.startsWith("dashboard-")) {
+                return WebTaskReports.dashboard(name, raw.substring(end), input.sessionId(), directory,
+                        durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride),
+                        () -> permissions != null && directory != null
+                                && BackgroundProcessManager.isSafeSessionId(input.sessionId())
+                                ? betweenRuns("processes", "", "/processes", input.sessionId(),
+                                        permissions, stateStore, directory, configOverride)
+                                : null);
+            }
+            if ("plan".equals(name)) {
+                return resolvePlanCommand(raw.substring(end), command, input, stateStore, directory);
+            }
+            if ("timeline".equals(name)) {
+                return WebTaskReports.timeline(command, raw.substring(end).strip(), input.sessionId(), directory,
+                        durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride));
+            }
+            if ("stats".equals(name)) {
+                return WebTaskReports.stats(raw.substring(end), input.sessionId(), directory,
+                        durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride));
+            }
+            // Session reports, agent listings and broadcasts: the terminal's owners, this chat's session.
+            String rest = raw.substring(end);
+            switch (name) {
+                case "diffs" -> { return WebSessionReports.diffs(rest, input.sessionId()); }
+                case "sessions", "conversations" -> {
+                    return WebSessionReports.conversations(command, rest, input.sessionId());
+                }
+                case "history", "transcript" -> { return WebSessionReports.transcript(command, rest, input.sessionId()); }
+                case "recall" -> { return WebSessionReports.recall(rest, input.sessionId(), directory); }
+                case "tools", "local-tools" -> {
+                    return WebSessionReports.tools(command, rest, input.sessionId(), directory,
+                            durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride),
+                            routeConfig(input, stateStore, directory, configOverride));
+                }
+                case "agents", "local-agents" -> {
+                    return WebSessionReports.agents(command, rest, input.sessionId(), directory,
+                            durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride),
+                            routeConfig(input, stateStore, directory, configOverride));
+                }
+                case "status" -> {
+                    return WebSessionReports.status(rest, input.sessionId(), directory,
+                            durablePrincipal(input.sessionId(), directory, permissions, stateStore, configOverride),
+                            routeConfig(input, stateStore, directory, configOverride), stateStore);
+                }
+                case "roles" -> {
+                    // The terminal's /roles opens the role wizard; web lists the same roster as bare /role.
+                    if (!rest.isBlank()) return new Resolution(Status.INVALID, command,
+                            "Usage: /roles (lists roles; /role <name> switches this chat's role)", null);
+                    return resolveRoleCommand("", command, input, stateStore, directory);
+                }
+                case "ask", "agent-chat" -> {
+                    // Local-mode terminal: both send the message to this chat's agent.
+                    String message = rest.strip();
+                    if (message.isEmpty()) return new Resolution(Status.INVALID, command, "Usage: " + command + " <message>", null);
+                    return model(message, input);
+                }
+                case "message-broadcast" -> { return WebSessionReports.messageBroadcast(rest, input.sessionId(), directory); }
+                case "loop-broadcast" -> { return WebSessionReports.loopBroadcast(rest, input.sessionId(), directory); }
+                case "resources" -> {
+                    return WebSessionCommands.resources(rest, directory, managementAllowed(directory, permissions, configOverride));
+                }
+                case "config" -> { return WebSessionCommands.config(rest, routeConfig(input, stateStore, directory, configOverride)); }
+                case "auth" -> { return resolveAuthCommand(command, rest); }
+                case "explain" -> { return resolveExplainCommand(command, rest, directory); }
+                case "onboard" -> { return resolveOnboardCommand(command, rest, directory); }
+                case "provider" -> { return WebSessionCommands.provider(rest, routeConfig(input, stateStore, directory, configOverride)); }
+                case "crawl" -> { return WebSessionCommands.crawl(rest, managementAllowed(directory, permissions, configOverride)); }
+                case "tool", "local-tool" -> {
+                    return directTool(command, rest, input, permissions, stateStore, directory, configOverride);
+                }
+                case "title" -> { return WebMaintenanceCommands.title(rest, input.sessionId()); }
+                case "memory" -> {
+                    return WebMaintenanceCommands.memory(rest, input.sessionId(), directory,
+                            managementAllowed(directory, permissions, configOverride));
+                }
+                case "auto-compact" -> {
+                    // Shown from this chat's route; saved only into a file the user saved (savedConfig), never
+                    // an env-derived or flag-overridden copy that would persist a route nobody chose.
+                    ChatConfig shown = directory == null ? null
+                            : configOverride != null ? configOverride.get() : ChatConfig.loadOrFromEnv(directory);
+                    return WebMaintenanceCommands.autoCompact(rest, shown, () -> savedConfig(input.sessionId(), directory),
+                            managementAllowed(directory, permissions, configOverride));
+                }
+                case "mcp" -> { return WebMaintenanceCommands.mcp(rest, directory); }
+                case "gc" -> { return gc(command, rest, input, permissions, stateStore, directory, configOverride); }
+                case "blob-store" -> { return blobStore(command, rest, input, permissions, stateStore, directory, configOverride); }
+                case "sources", "source" -> { return sources(command, rest, input, permissions, stateStore, directory, configOverride); }
+                case "extension", "extensions", "plugin", "plugins" -> {
+                    return resolveExtensionCommand(command, rest, managementAllowed(directory, permissions, configOverride));
+                }
+                case "process-logs", "process-log" -> {
+                    return resolveProcessLogsCommand(command, rest, directory);
+                }
+                case "agent", "local-agent" -> {
+                    String current = null;
+                    if (directory != null && BackgroundProcessManager.isSafeSessionId(input.sessionId())) {
+                        RunPermissions run = permissions == null ? new RunPermissions(null, null, false) : permissions;
+                        current = runAgent(runAgents(directory), input.sessionId(), run, stateStore, directory, configOverride);
+                    }
+                    return WebMaintenanceCommands.agent(command, rest, current);
+                }
+                case "mode" -> { return resolveModeCommand(rest, command, input, stateStore, directory); }
+                // The terminal's /enforce and /enforcer are the /judge grammar; the reply keeps the name typed.
+                case "enforce", "enforcer" -> {
+                    Resolution judged = resolveJudgeCommand("judge", rest, command, input, stateStore, directory);
+                    return new Resolution(judged.status(), command, judged.text(), judged.modelPrompt(), judged.data());
+                }
+                default -> { }
             }
             if ("model".equals(name)) {
                 return resolveModelCommand(raw.substring(Math.min(end, raw.length())),
@@ -265,6 +404,8 @@ public final class WebCommandResolver {
                         permissions, stateStore, directory, configOverride);
             }
             Status status = Status.valueOf(ChatCommandCatalog.webSupport(name).name());
+            String alternative = WebMaintenanceCommands.alternative(name);
+            if (alternative != null) return new Resolution(status, command, alternative, null);
             String message = switch (status) {
                 case TERMINAL_REQUIRED -> command + " requires the interactive terminal; no action was performed.";
                 case LIVE_SESSION_REQUIRED -> ChatCommandCatalog.isLiveRunCommand(name)
@@ -320,6 +461,24 @@ public final class WebCommandResolver {
         }
     }
 
+    private static Resolution resolveProcessLogsCommand(String command, String rest, Path directory) {
+        Path workDir = directory != null ? directory : Path.of(System.getProperty("user.dir", "."));
+        Path khome = KompileHome.homeDirectory().toPath();
+        CoordinationStateManager coordinator = CoordinationStateManager.forCli(workDir);
+        try {
+            ProcessLogBrowser.SlashResult res = ProcessLogBrowser.executeSlashCommand(
+                    command, rest, workDir, khome, coordinator, null);
+            return new Resolution(
+                    res.ok() ? Status.COMPLETED : Status.INVALID,
+                    command,
+                    res.text(),
+                    null,
+                    res.data());
+        } finally {
+            coordinator.shutdown();
+        }
+    }
+
     /**
      * A live-run command sent between runs. No harness is running, so it answers from the
      * processes this session's runs recorded and those other sessions share. The agent or
@@ -328,20 +487,12 @@ public final class WebCommandResolver {
     private static Resolution betweenRuns(String name, String arg, String command, String sessionId,
                                           RunPermissions permissions, ChatSessionStateStore stateStore,
                                           Path directory, Supplier<ChatConfig> configOverride) {
-        AgentRegistry agents = new AgentRegistry();
-        new CustomAgentLoader(directory).loadAll().values().forEach(agents::register);
-        String roleName = permissions.roleName();
-        String durableRole = roleName == null || roleName.isBlank()
-                ? stateStore.loadRole(sessionId, directory) : null;
-        String agent = HeadlessAgentRunner.localTurnAgent(agents, new RoleManager(directory), roleName,
-                durableRole, defaultAgent(permissions, directory, configOverride));
+        AgentRegistry agents = runAgents(directory);
+        String agent = runAgent(agents, sessionId, permissions, stateStore, directory, configOverride);
         if (agent == null) {
-            return new Resolution(Status.INVALID, command, "Role not found: " + roleName, null);
+            return new Resolution(Status.INVALID, command, "Role not found: " + permissions.roleName(), null);
         }
-        PermissionService permissionService = new PermissionService();
-        permissionService.setAutoApproveAll(permissions.skipPermissions());
-        WebPermissionSettings.apply(sessionId, directory, permissionService);
-        permissionService.setPromptListener(ignored -> permissionService.submitPromptResponse("deny"));
+        PermissionService permissionService = runPermissionService(sessionId, permissions, directory);
         ToolContext context = new ToolContext(sessionId, agents.get(agent), permissionService, directory, null);
         // Coordination first, as in a run: it creates the project's .kompile directory, where
         // the session's process logs and history are rooted.
@@ -363,8 +514,244 @@ public final class WebCommandResolver {
         }
     }
 
+    /** The agents a run can act as: built-ins, the project's custom agents and its roles. */
+    private static AgentRegistry runAgents(Path directory) {
+        AgentRegistry agents = new AgentRegistry();
+        new CustomAgentLoader(directory).loadAll().values().forEach(agents::register);
+        return agents;
+    }
+
+    /** The agent this chat's run acts as (its named agent or role, else its durable role); null for a missing role. */
+    private static String runAgent(AgentRegistry agents, String sessionId, RunPermissions permissions,
+                                   ChatSessionStateStore stateStore, Path directory, Supplier<ChatConfig> configOverride) {
+        String roleName = permissions.roleName();
+        String durableRole = roleName == null || roleName.isBlank()
+                ? stateStore.loadRole(sessionId, directory) : null;
+        return HeadlessAgentRunner.localTurnAgent(agents, new RoleManager(directory), roleName,
+                durableRole, defaultAgent(permissions, directory, configOverride));
+    }
+
+    /** The run's approvals: its skip flag and the session's saved rules; ASK fails closed, as no one can answer it. */
+    private static PermissionService runPermissionService(String sessionId, RunPermissions permissions, Path directory) {
+        PermissionService permissionService = new PermissionService();
+        permissionService.setAutoApproveAll(permissions.skipPermissions());
+        WebPermissionSettings.apply(sessionId, directory, permissionService);
+        permissionService.setPromptListener(ignored -> permissionService.submitPromptResponse("deny"));
+        return permissionService;
+    }
+
+    /**
+     * Web {@code /gc}: the terminal's grammar, run as one gc tool call with the run's agent and
+     * approvals. Dry runs and reports are open; applying needs management permission.
+     */
+    private static Resolution gc(String command, String rest, WebChatInput input, RunPermissions permissions,
+                                 ChatSessionStateStore stateStore, Path directory, Supplier<ChatConfig> configOverride) {
+        GcTool.Command parsed = GcTool.parseCommand(rest);
+        if (!parsed.runs()) {
+            return new Resolution(GcTool.COMMAND_HELP.equals(parsed.message()) ? Status.COMPLETED : Status.INVALID,
+                    command, parsed.message(), null);
+        }
+        if (parsed.changes() && !managementAllowed(directory, permissions, configOverride)) {
+            return new Resolution(Status.INVALID, command, "Applying " + command + " changes needs management "
+                    + "permission in this chat; without --yes it is a dry run. Nothing was changed.", null);
+        }
+        Resolution run = directTool(command, "gc " + parsed.params(), input, permissions, stateStore, directory, configOverride);
+        if (!parsed.dryRunNotice() || run.status() != Status.COMPLETED) return run;
+        return new Resolution(run.status(), command, "Dry run — add --yes to apply.\n" + run.text(), null, run.data());
+    }
+
+    /** Web {@code /blob-store}: shares {@link BlobStoreTool}'s grammar; mutations require management permission. */
+    private static Resolution blobStore(String command, String rest, WebChatInput input, RunPermissions permissions,
+                                        ChatSessionStateStore stateStore, Path directory, Supplier<ChatConfig> configOverride) {
+        BlobStoreTool.Command parsed = BlobStoreTool.parseCommand(rest);
+        if (parsed.interactiveSetup()) {
+            return new Resolution(Status.INVALID, command,
+                    "/blob-store setup requires an interactive terminal. Use /blob-store add <name> provider=... instead.", null);
+        }
+        if (!parsed.runs()) {
+            return new Resolution(BlobStoreTool.COMMAND_HELP.equals(parsed.message()) ? Status.COMPLETED : Status.INVALID,
+                    command, parsed.message(), null);
+        }
+        if (parsed.changes() && !managementAllowed(directory, permissions, configOverride)) {
+            return new Resolution(Status.INVALID, command, "Applying " + command + " changes needs management "
+                    + "permission in this chat. Nothing was changed.", null);
+        }
+        Resolution run = directTool(command, "blob_store " + parsed.params(), input, permissions, stateStore, directory, configOverride);
+        if (!parsed.dryRunNotice() || run.status() != Status.COMPLETED) return run;
+        return new Resolution(run.status(), command, "Dry run — add --yes to apply.\n" + run.text(), null, run.data());
+    }
+
+    /** Web {@code /sources}: shares {@link SourcesTool}'s grammar; mutations require management permission. */
+    private static Resolution sources(String command, String rest, WebChatInput input, RunPermissions permissions,
+                                      ChatSessionStateStore stateStore, Path directory, Supplier<ChatConfig> configOverride) {
+        SourcesTool.Command parsed = SourcesTool.parseCommand(rest);
+        if (!parsed.runs()) {
+            return new Resolution(SourcesTool.COMMAND_HELP.equals(parsed.message()) ? Status.COMPLETED : Status.INVALID,
+                    command, parsed.message(), null);
+        }
+        if (parsed.changes() && !managementAllowed(directory, permissions, configOverride)) {
+            return new Resolution(Status.INVALID, command, "Applying " + command + " changes needs management "
+                    + "permission in this chat. Nothing was changed.", null);
+        }
+        Resolution run = directTool(command, "sources " + parsed.params(), input, permissions, stateStore, directory, configOverride);
+        if (!parsed.dryRunNotice() || run.status() != Status.COMPLETED) return run;
+        return new Resolution(run.status(), command, "Dry run — add --yes to apply.\n" + run.text(), null, run.data());
+    }
+
+    /** Web {@code /auth [provider]}: opens the web Provider Accounts & Sign-In UI backed by {@code kompile auth}. */
+    private static Resolution resolveAuthCommand(String command, String rest) {
+        String provider = rest == null ? "" : rest.strip();
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode().put("menu", "auth");
+        if (!provider.isEmpty()) {
+            data.put("provider", provider.split("\\s+")[0]);
+        }
+        String text = provider.isEmpty()
+                ? "Opening Provider Accounts & Sign-In (backed by `kompile auth`)."
+                : "Opening Provider Accounts & Sign-In for `" + provider.split("\\s+")[0] + "`.";
+        return new Resolution(Status.COMPLETED, command, text, null, data);
+    }
+
+    /** Web {@code /explain [section] [--probe-peers] [--json]}: renders the authoritative CLI explainer. */
+    private static Resolution resolveExplainCommand(String command, String rest, Path directory) {
+        try {
+            String trimmed = rest == null ? "" : rest.strip();
+            String section = "all";
+            boolean probePeers = false;
+            boolean asJson = false;
+            if (!trimmed.isEmpty()) {
+                for (String token : trimmed.split("\\s+")) {
+                    if ("--probe-peers".equals(token)) probePeers = true;
+                    else if ("--json".equals(token)) asJson = true;
+                    else if (!token.startsWith("-")) section = token;
+                }
+            }
+            Path workDir = directory != null ? directory : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+            KompileExplainService service = new KompileExplainService(KompileHome.homeDirectory().toPath(), workDir, null);
+            ObjectNode report = service.explain(section, probePeers);
+            String rendered = asJson ? report.toPrettyString() : KompileExplainService.formatText(report);
+            return new Resolution(Status.COMPLETED, command, rendered, null, report);
+        } catch (Exception e) {
+            return new Resolution(Status.INVALID, command, "Explain failed: " + e.getMessage(), null);
+        }
+    }
+
+    /** Web {@code /onboard [status] [--probe-peers]}: inspects detected harnesses, conversation sources, and peers. */
+    private static Resolution resolveOnboardCommand(String command, String rest, Path directory) {
+        try {
+            boolean probePeers = rest != null && rest.contains("--probe-peers");
+            Path workDir = directory != null ? directory : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+            HarnessOnboardingService service = new HarnessOnboardingService(KompileHome.homeDirectory().toPath(), workDir, null);
+            ObjectNode report = service.inspect(probePeers);
+            return new Resolution(Status.COMPLETED, command, report.toPrettyString(), null, report);
+        } catch (Exception e) {
+            return new Resolution(Status.INVALID, command, "Onboard inspection failed: " + e.getMessage(), null);
+        }
+    }
+
+    /** Web {@code /extension [list|inspect|install|remove]}: delegates to Picocli {@link ExtensionCommand}. */
+    private static Resolution resolveExtensionCommand(String command, String rest, boolean allowMutation) {
+        String trimmed = rest == null ? "" : rest.strip();
+        if ("help".equalsIgnoreCase(trimmed) || "--help".equals(trimmed) || "-h".equals(trimmed)) {
+            return new Resolution(Status.COMPLETED, command,
+                    "Usage: /extension [list | inspect <id> [--json] | install <dir|zip|https-url> [--replace] [--sha256 <hex>] | remove <id>]",
+                    null);
+        }
+        String[] args = trimmed.isEmpty() || "list".equalsIgnoreCase(trimmed)
+                ? new String[0]
+                : trimmed.split("\\s+");
+        if (args.length > 0 && ("install".equalsIgnoreCase(args[0]) || "remove".equalsIgnoreCase(args[0])) && !allowMutation) {
+            return new Resolution(Status.INVALID, command,
+                    "Installing or removing extensions needs management permission in this chat. Nothing was changed.", null);
+        }
+        StringWriter outBuf = new StringWriter();
+        StringWriter errBuf = new StringWriter();
+        CommandLine cmd = new CommandLine(new ExtensionCommand());
+        cmd.setOut(new PrintWriter(outBuf, true));
+        cmd.setErr(new PrintWriter(errBuf, true));
+        int rc = cmd.execute(args);
+        String outText = outBuf.toString().trim();
+        String errText = errBuf.toString().trim();
+        String combined = !outText.isEmpty() && !errText.isEmpty() ? outText + "\n" + errText
+                : !outText.isEmpty() ? outText : !errText.isEmpty() ? errText : (rc == 0 ? "Done." : command + " exited with code " + rc);
+        return new Resolution(rc == 0 ? Status.COMPLETED : Status.INVALID, command, combined, null);
+    }
+
+    /**
+     * Web {@code /mode}: the terminal's planning switch, over the same durable plan mode as
+     * {@code /plan}. Passthrough and local are chosen elsewhere on web.
+     */
+    private static Resolution resolveModeCommand(String argumentRegion, String command, WebChatInput input,
+                                                 ChatSessionStateStore store, Path directory) {
+        String mode = (argumentRegion == null ? "" : argumentRegion).strip().toLowerCase(Locale.ROOT);
+        return switch (mode) {
+            case "" -> resolvePlanCommand("", command, input, store, directory);
+            case "plan", "planning" -> resolvePlanCommand("on", command, input, store, directory);
+            case "standard", "normal" -> resolvePlanCommand("off", command, input, store, directory);
+            case "passthrough" -> new Resolution(Status.INVALID, command, "Native agents (Claude Code, Codex, ...) are "
+                    + "chosen in the agent menu. Nothing was changed.", null);
+            case "local" -> new Resolution(Status.INVALID, command, "Web chats already run locally. Nothing was changed.", null);
+            default -> new Resolution(Status.INVALID, command,
+                    "Usage: /mode standard|plan (bare /mode reports planning mode). Nothing was changed.", null);
+        };
+    }
+
+    /** {@code /tool} and {@code /local-tool} between runs: one call as the run's agent, with the run's approvals. */
+    private static Resolution directTool(String command, String rest, WebChatInput input, RunPermissions permissions,
+                                         ChatSessionStateStore stateStore, Path directory,
+                                         Supplier<ChatConfig> configOverride) {
+        if (rest.isBlank()) return new Resolution(Status.INVALID, command, WebSessionCommands.TOOL_USAGE, null);
+        if (directory == null || !BackgroundProcessManager.isSafeSessionId(input.sessionId())) {
+            return new Resolution(Status.INVALID, command, command + " needs this chat's session and workspace; nothing was run.", null);
+        }
+        RunPermissions run = permissions == null ? new RunPermissions(null, null, false) : permissions;
+        AgentRegistry agents = runAgents(directory);
+        String agent = runAgent(agents, input.sessionId(), run, stateStore, directory, configOverride);
+        if (agent == null || agents.get(agent) == null) {
+            return new Resolution(Status.INVALID, command, "Role not found: " + run.roleName() + "; nothing was run.", null);
+        }
+        for (RoleConfig role : new RoleManager(directory).getAllRoles()) agents.registerRole(role);
+        return WebSessionCommands.tool(command, rest, input.sessionId(), directory, agents.get(agent), agents,
+                runPermissionService(input.sessionId(), run, directory), routeConfig(input, stateStore, directory, configOverride));
+    }
+
+    /**
+     * Web {@code /plan}: the terminal's grammar (bare reports, on|enable|true, off|disable|false),
+     * persisted per session id + working directory so every later run of this chat plans first.
+     */
+    private static Resolution resolvePlanCommand(String argumentRegion, String command, WebChatInput input,
+                                                 ChatSessionStateStore store, Path directory) {
+        String rest = (argumentRegion == null ? "" : argumentRegion).strip().toLowerCase(Locale.ROOT);
+        if (directory == null || !BackgroundProcessManager.isSafeSessionId(input.sessionId())) {
+            return new Resolution(Status.INVALID, command, "/plan needs this chat's session and workspace; nothing was changed.", null);
+        }
+        Boolean wanted;
+        switch (rest) {
+            case "" -> wanted = null;
+            case "on", "enable", "true" -> wanted = Boolean.TRUE;
+            case "off", "disable", "false" -> wanted = Boolean.FALSE;
+            default -> {
+                return new Resolution(Status.INVALID, command,
+                        "Usage: /plan on | /plan off (bare /plan reports the state). Nothing was changed.", null);
+            }
+        }
+        boolean current = store.loadPlanMode(input.sessionId(), directory);
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode().put("menu", "plan");
+        if (wanted == null) {
+            data.put("planMode", current);
+            return new Resolution(Status.COMPLETED, command, "Planning mode: " + (current ? "on" : "off"), null, data);
+        }
+        ChatSessionStateStore.SaveResult saved = store.updatePlanMode(input.sessionId(), directory, wanted);
+        if (!saved.applied()) {
+            return new Resolution(Status.INVALID, command, "Planning mode could not be saved; nothing was changed.", null);
+        }
+        data.put("planMode", wanted);
+        return new Resolution(Status.COMPLETED, command, wanted
+                ? "Planning mode enabled: each message is planned read-only with the planner, then executed."
+                : "Planning mode disabled: messages go directly to the agent.", null, data);
+    }
+
     /** A read-only principal, without starting tools, a model, coordination, or a transcript. */
-    private static ToolContext durablePrincipal(String sessionId, Path directory, RunPermissions permissions,
+    static ToolContext durablePrincipal(String sessionId, Path directory, RunPermissions permissions,
                                                  ChatSessionStateStore store, Supplier<ChatConfig> configOverride) {
         if (directory == null) return null;
         try {
@@ -388,11 +775,23 @@ public final class WebCommandResolver {
         }
     }
 
+    /**
+     * The chat config file a web change is written to: the chat's pinned session settings (what its
+     * runs use first), else the project or global config file. Null when the route only comes from
+     * the environment, so there is no file the user saved.
+     */
+    static ChatConfig savedConfig(String sessionId, Path directory) {
+        if (directory == null) return null;
+        ChatConfig pinned = sessionId != null && sessionId.matches("[A-Za-z0-9_-]+") ? ChatConfig.loadSession(sessionId) : null;
+        return pinned != null ? pinned : ChatConfig.loadEffective(directory);
+    }
+
+    /** Whether this chat may change shared state: a local standard route, never an unknown one. */
     private static boolean managementAllowed(Path directory, RunPermissions permissions, Supplier<ChatConfig> override) {
         if (permissions != null && permissions.managementBlocked()) return false;
         ChatConfig config = override != null ? override.get() : ChatConfig.loadOrFromEnv(directory == null ? Path.of(".") : directory);
-        return config == null || ("standard".equalsIgnoreCase(config.getChatMode())
-                && !config.isKompileServer() && !config.isOpenCodeNative());
+        return config != null && "standard".equalsIgnoreCase(config.getChatMode())
+                && !config.isKompileServer() && !config.isOpenCodeNative();
     }
 
     /** The agent a local run defaults to: the one it names, else the configured default, else coder. */
@@ -850,6 +1249,9 @@ public final class WebCommandResolver {
                     subRest.contains(" ") ? subRest.split("\\s+", 2)[1].strip() : "",
                     command, workDir);
             case "feedback", "guidance" -> resolveJudgeFeedback(subRest, input, command);
+            case "cost" -> new Resolution(Status.COMPLETED, command,
+                    UsageCostCommand.judgeChatReport(subRest, workDir, input.sessionId()), null);
+            case "memory" -> resolveJudgeMemory(subRest.toLowerCase(java.util.Locale.ROOT), command, workDir);
             case "on", "enable", "resume", "off", "disable", "pause",
                  "override", "bypass", "allow-next", "approve",
                  "judgements", "history", "restart", "agent", "chat", "talk",
@@ -892,6 +1294,57 @@ public final class WebCommandResolver {
                 "Judge " + (config.isJudgeGlobalEnabled() ? "enabled" : "disabled")
                         + " globally (persists for every session).",
                 null, judgeGlobalData(config));
+    }
+
+    /**
+     * Memory-before-response mandate: a project-config flag read at every turn end, so it is
+     * safe headlessly and takes effect on the running session's next turn.
+     */
+    private static Resolution resolveJudgeMemory(String sub, String command, Path workDir) {
+        Path wd = workDir.toAbsolutePath().normalize();
+        switch (sub) {
+            case "", "status", "show" -> { }
+            case "on", "enable", "off", "disable" -> {
+                ai.kompile.cli.main.chat.enforcer.EnforcerConfig config =
+                        ai.kompile.cli.main.chat.enforcer.EnforcerConfig.load(wd);
+                if (config == null) {
+                    if (ai.kompile.cli.main.chat.enforcer.EnforcerConfig.exists(wd)) {
+                        return new Resolution(Status.INVALID, command,
+                                "The project's enforcer config could not be read; no state was changed.",
+                                null, judgeMemoryData(wd));
+                    }
+                    config = new ai.kompile.cli.main.chat.enforcer.EnforcerConfig();
+                }
+                config.setMemoryBeforeResponse("on".equals(sub) || "enable".equals(sub));
+                try {
+                    config.save(wd);
+                } catch (java.io.IOException e) {
+                    return new Resolution(Status.INVALID, command,
+                            "Could not save the memory mandate setting: " + e.getMessage(),
+                            null, judgeMemoryData(wd));
+                }
+            }
+            default -> {
+                return new Resolution(Status.INVALID, command,
+                        "Usage: /judge memory [on|off|status]", null, judgeMemoryData(wd));
+            }
+        }
+        boolean enabled = ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate.Settings.load(wd).enabled();
+        return new Resolution(Status.INTERACTION_REQUIRED, command,
+                enabled ? "Memory mandate ON: every response must follow a memory call."
+                        : "Memory mandate OFF for this project.",
+                null, judgeMemoryData(wd));
+    }
+
+    private static ObjectNode judgeMemoryData(Path workDir) {
+        ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate.Settings settings =
+                ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate.Settings.load(workDir);
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+        data.put("menu", "judge");
+        data.put("judgeScope", "memory");
+        data.put("memoryBeforeResponse", settings.enabled());
+        data.put("maxCorrections", settings.maxCorrections());
+        return data;
     }
 
     private static ObjectNode judgeGlobalData(
@@ -1305,6 +1758,18 @@ public final class WebCommandResolver {
     /** The route the session's next turn runs: its pinned config (else the folder's) plus the web overrides. */
     public static ChatConfig effectiveSessionConfig(String sessionId, Path directory) {
         return sessionConfig(ChatConfig.loadOrFromEnv(directory), new ChatSessionStateStore(), sessionId, directory);
+    }
+
+    /** The route this chat's next run takes, for reports that name or wire it; null when unresolvable. */
+    private static ChatConfig routeConfig(WebChatInput input, ChatSessionStateStore store, Path directory,
+                                          Supplier<ChatConfig> configOverride) {
+        if (directory == null) return null;
+        try {
+            return sessionConfig(configOverride != null ? configOverride.get() : ChatConfig.loadOrFromEnv(directory),
+                    store, input.sessionId(), directory);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
     }
 
     /** Effective non-secret settings after the durable web model/effort overrides. */

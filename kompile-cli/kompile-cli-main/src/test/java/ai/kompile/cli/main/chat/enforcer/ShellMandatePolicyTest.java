@@ -735,6 +735,63 @@ class ShellMandatePolicyTest {
     }
 
     @Nested
+    @DisplayName("timeout-wrapped commands are banned — bounding belongs to process monitors")
+    class TimeoutBan {
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "timeout 30 java -jar app.jar",
+                "timeout 10s curl -s https://example.com",
+                "timeout 1h30m ./build-dist.sh cpu-intel",
+                "nohup timeout 60 ./train.sh",
+                "env X=1 timeout 5 ./worker.sh",
+                "sudo timeout --signal TERM 10s ./server",
+                "sudo timeout --signal=TERM 10s ./server",
+                "timeout --kill-after 5s 30s ./flaky.sh",
+                "echo $(timeout 5 ./worker.sh)",
+                "bash -c 'timeout 5 ./inner.sh'",
+                "timeout 30 mvn test"
+        })
+        void blockedForms(String command) {
+            assertBlocked("bash", command);
+            assertBlocked("process", command);
+        }
+
+        @Test
+        void violationPointsAtProcessMonitors() {
+            EnforcerToolCallDecision decision = eval("bash", "timeout 30 curl -s https://example.com");
+            assertTrue(decision.getViolations().get(0).contains("process"), decision::blockMessage);
+        }
+
+        @Test
+        void bareTimeoutWithoutCommandPasses() {
+            assertAllowed("bash", "timeout --help");
+            assertAllowed("bash", "timeout --version");
+            assertAllowed("bash", "timeout 5");
+        }
+
+        @Test
+        void similarlyNamedBinariesAreNotOverBlocked() {
+            assertAllowed("bash", "timeouts 30 java -jar app.jar");
+        }
+
+        @Test
+        void correctionPromptNamesMonitorsAndHostEnforcement() {
+            EnforcerToolCallDecision decision = eval("bash", "timeout 30 java -jar app.jar");
+            assertTrue(decision.getCorrectionPrompt().contains("action=monitor"), decision::getCorrectionPrompt);
+            assertTrue(decision.getCorrectionPrompt().contains("timeout"), decision::getCorrectionPrompt);
+        }
+
+        @Test
+        void headResolutionStillSeesThroughTheWrapper() {
+            // timeout stays in COMMAND_PREFIXES: the wrapped command's own enforcer (script,
+            // active here) still fires first — removing timeout from the wrapper list would
+            // let `timeout 30 python train.py` dodge it.
+            EnforcerToolCallDecision decision = eval("bash", "timeout 30 python train.py");
+            assertTrue(decision.getViolations().get(0).contains("script"), decision::blockMessage);
+        }
+    }
+
+    @Nested
     @DisplayName("Stream slicing with head/tail is banned — page via dedicated paths")
     class StreamSlicers {
         @ParameterizedTest

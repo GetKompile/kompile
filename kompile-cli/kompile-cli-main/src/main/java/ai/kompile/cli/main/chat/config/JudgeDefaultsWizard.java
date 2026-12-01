@@ -23,9 +23,9 @@ public final class JudgeDefaultsWizard {
         int configure = SetupWizard.selectNumbered(reader, "Manage project judge profiles and vendor defaults?", List.of(
                 "No — keep saved judge choices (default)", "Yes — manage judges"));
         if (configure != 1) return;
-        System.out.println("  Judge profiles share the project profile store, but never change main-chat choices.");
+        System.out.println("  Judge profiles share the Kompile profile store, but never change main-chat choices.");
         System.out.println("  Explicit judge models win. Profiles do not enable judges or change vendor/authentication.");
-        System.out.println("  Project profiles: " + ChatProfiles.path(projectRoot));
+        System.out.println("  Profiles: " + ChatProfiles.path());
         System.out.println("  Fallback defaults (" + scope + "): " + JudgeDefaults.configPath(scope, projectRoot));
 
         while (true) {
@@ -82,7 +82,7 @@ public final class JudgeDefaultsWizard {
                                           ChatConfig currentConfig, String vendor, boolean named) throws IOException {
         boolean passthrough = currentConfig != null && "passthrough".equals(currentConfig.getChatMode());
         String currentProvider = currentConfig == null ? null : passthrough
-                ? JudgeDefaults.capabilityProvider(currentConfig.getPassthroughAgent()) : currentConfig.getProvider();
+                ? JudgeDefaults.capabilityProvider(currentConfig.getPassthroughAgent()) : currentConfig.routeProvider();
         boolean sameVendor = vendor.equals(JudgeDefaults.vendor(currentProvider));
         String provider = sameVendor ? currentProvider : vendor;
         // Native chats use their agent's capability route, not stale direct-chat credentials/endpoints.

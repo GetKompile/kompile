@@ -63,28 +63,28 @@ class CliJudgeDefaultsTest {
         }
     }
 
-    @Test void projectProfilesRemainIsolatedAndReloadOnRestartOrAgentSwitch() throws Exception {
+    @Test void profilesShareStoreAcrossProjectsAndReloadOnRestartOrAgentSwitch() throws Exception {
         Path other = project.resolve("other");
         ChatProfiles.save(project, ChatProfiles.captureJudge("quick", "codex", "o3", "low"), false);
         ChatProfiles.activateJudge(project, "codex", "quick");
-        ChatProfiles.save(other, ChatProfiles.captureJudge("quick", "codex", "other-model", null), false);
-        ChatProfiles.activateJudge(other, "codex", "quick");
         var backend = new CliJudgeBackend("codex", project);
         var otherBackend = new CliJudgeBackend("codex", other);
         assertTrue(backend.describe().contains("model=o3"));
-        assertTrue(otherBackend.describe().contains("model=other-model"));
+        assertTrue(otherBackend.describe().contains("model=o3"));
         ChatProfiles.save(project, ChatProfiles.captureJudge("review", "codex", "review-model", "high"), false);
         ChatProfiles.activateJudge(project, "codex", "review");
         backend.restart();
+        otherBackend.restart();
         var command = backend.buildSingleShotCommand("codex", "question", null);
         assertEquals("review-model", command.get(command.indexOf("--model") + 1));
         assertTrue(command.contains("model_reasoning_effort=\"high\""));
+        assertTrue(otherBackend.describe().contains("model=review-model"));
         ChatProfiles.save(project, ChatProfiles.captureJudge("quick", "claude", "claude-profile", "low"), false);
         ChatProfiles.activateJudge(project, "claude", "quick");
         backend.modify("claude");
         assertTrue(backend.describe().contains("model=claude-profile"));
         assertFalse(backend.describe().contains("review-model"));
-        assertTrue(otherBackend.describe().contains("model=other-model"));
+        assertTrue(otherBackend.describe().contains("model=review-model"));
     }
 
     @Test void openCodeFlagsFollowRunAndUnsupportedNativeThinkingIsNotInvented() throws Exception {

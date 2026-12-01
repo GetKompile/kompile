@@ -23,6 +23,8 @@ import ai.kompile.app.services.mcp.BuiltInToolDiscoveryService;
 import ai.kompile.app.services.mcp.ScopedMcpCapabilityService;
 import ai.kompile.app.web.dto.AgentChatRequest;
 import ai.kompile.chat.history.service.FolderService;
+import ai.kompile.cli.common.agent.acp.AcpEvent;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.ProcessState;
 import ai.kompile.core.agent.ProcessStatus;
@@ -400,6 +402,14 @@ public class AgentChatService {
                     }
                 }
 
+                // agy rides its ACP server. A provisioned turn keeps the command path, which fails
+                // closed: agy offers no strict MCP isolation for a scoped capability.
+                if (provisionedTurn.get() == null && subprocessExecutor.runsOnAcp(agent)) {
+                    streamAcpChat(agent, request, augmented, emitter, retrievedSources, ragRetrievalMs,
+                            turnStartMs);
+                    return; // finally{} completes the emitter
+                }
+
                 preparedCliCommand = prepareCliCommand(
                         agent, request, augmented, provisionedTurn.get());
                 List<String> command = preparedCliCommand.command();
@@ -568,54 +578,8 @@ public class AgentChatService {
                     } else {
                         int exitCode = runningProcess.exitValue();
                         if (exitCode == 0) {
-                            // Emit any reasoning traces accumulated by KbVerifyExplainTool
-                            // during this turn BEFORE the complete event so the frontend
-                            // can attach them to the streaming message.
-                            if (reasoningTraceStore != null) {
-                                List<Map<String, Object>> traces = reasoningTraceStore.drainSince(turnStartMs);
-                                for (Map<String, Object> trace : traces) {
-                                    sendEvent(emitter, "reasoning_trace", trace);
-                                }
-                            }
-                            // ── Grounded-answer verification (grounded-RAG rec 1) ──────────────────
-                            // Verify the generated answer's factual claims against the KB, INDEPENDENT
-                            // of the draft (a KB lookup never sees it — CoVe's independence for free),
-                            // and surface per-claim verdicts + a caveat. Opt-in: needs
-                            // kbAnswerVerificationEnabled + an AnswerClaimExtractor bean + a scoping
-                            // factSheetId on the request; inert (and non-fatal) otherwise.
-                            if (answerVerifier != null && request.getFactSheetId() != null
-                                    && answerVerifier.isActive()) {
-                                try {
-                                    GroundedAnswerVerifier.AnswerVerification av = answerVerifier.verifyAnswer(
-                                            fullResponse.toString(), request.getFactSheetId(), 10);
-                                    if (av.ran()) {
-                                        sendEvent(emitter, "claim_verification", Map.of(
-                                                "supported", av.supported(),
-                                                "refuted", av.refuted(),
-                                                "unknown", av.unknown(),
-                                                "verdicts", av.verdicts().stream()
-                                                        .map(v -> Map.of("atom", v.atomKey(),
-                                                                "status", v.status(),
-                                                                "confidence", v.confidence()))
-                                                        .toList()));
-                                        if (!av.caveat().isBlank()) {
-                                            sendEvent(emitter, "chunk", "\n\n" + av.caveat());
-                                        }
-                                    }
-                                } catch (Exception ve) {
-                                    log.debug("Grounded-answer verification failed (non-fatal): {}", ve.getMessage());
-                                }
-                            }
-                            // Citation contract (grounded-RAG rec 4): surface which [n] source markers the
-                            // answer actually used, so the UI can link them and unattributed claims can feed
-                            // verification. Emitted only when enabled and sources were provided.
-                            if (citationContract != null && citationContract.isEnabled()
-                                    && !retrievedSources.isEmpty()) {
-                                Set<Integer> cited = CitationContract.extractCitationIndices(fullResponse.toString());
-                                sendEvent(emitter, "citations", Map.of(
-                                        "used", new ArrayList<>(cited),
-                                        "totalSources", retrievedSources.size()));
-                            }
+                            emitAnswerExtras(emitter, request, fullResponse.toString(), retrievedSources,
+                                    turnStartMs);
                             diagnosticService.processCompleted(processId, exitCode);
                             emitProvisionedTerminal(
                                     provisionedTurn.get(), emitter,
@@ -1473,6 +1437,120 @@ public class AgentChatService {
         throw Objects.requireNonNull(lastFailure);
     }
 
+    /**
+     * What a finished answer carries besides its text, before the complete event: reasoning
+     * traces gathered this turn, grounded-answer claim verification, and the citations used.
+     */
+    private void emitAnswerExtras(SseEmitter emitter, AgentChatRequest request, String answer,
+                                  List<RetrievedDoc> retrievedSources, long turnStartMs) {
+        // Reasoning traces accumulated by KbVerifyExplainTool during this turn go out BEFORE the
+        // complete event so the frontend can attach them to the streaming message.
+        if (reasoningTraceStore != null) {
+            for (Map<String, Object> trace : reasoningTraceStore.drainSince(turnStartMs)) {
+                sendEvent(emitter, "reasoning_trace", trace);
+            }
+        }
+        // ── Grounded-answer verification (grounded-RAG rec 1) ──────────────────
+        // Verify the generated answer's factual claims against the KB, INDEPENDENT of the draft
+        // (a KB lookup never sees it — CoVe's independence for free), and surface per-claim
+        // verdicts + a caveat. Opt-in: needs kbAnswerVerificationEnabled + an AnswerClaimExtractor
+        // bean + a scoping factSheetId on the request; inert (and non-fatal) otherwise.
+        if (answerVerifier != null && request.getFactSheetId() != null && answerVerifier.isActive()) {
+            try {
+                GroundedAnswerVerifier.AnswerVerification av = answerVerifier.verifyAnswer(
+                        answer, request.getFactSheetId(), 10);
+                if (av.ran()) {
+                    sendEvent(emitter, "claim_verification", Map.of(
+                            "supported", av.supported(),
+                            "refuted", av.refuted(),
+                            "unknown", av.unknown(),
+                            "verdicts", av.verdicts().stream()
+                                    .map(v -> Map.of("atom", v.atomKey(),
+                                            "status", v.status(),
+                                            "confidence", v.confidence()))
+                                    .toList()));
+                    if (!av.caveat().isBlank()) {
+                        sendEvent(emitter, "chunk", "\n\n" + av.caveat());
+                    }
+                }
+            } catch (Exception ve) {
+                log.debug("Grounded-answer verification failed (non-fatal): {}", ve.getMessage());
+            }
+        }
+        // Citation contract (grounded-RAG rec 4): surface which [n] source markers the answer
+        // actually used, so the UI can link them and unattributed claims can feed verification.
+        // Emitted only when enabled and sources were provided.
+        if (citationContract != null && citationContract.isEnabled() && !retrievedSources.isEmpty()) {
+            Set<Integer> cited = CitationContract.extractCitationIndices(answer);
+            sendEvent(emitter, "citations", Map.of(
+                    "used", new ArrayList<>(cited),
+                    "totalSources", retrievedSources.size()));
+        }
+    }
+
+    /**
+     * One streamed agy turn over its ACP server: the same SSE events the stream-json lanes
+     * send (start, chunk, tool_use, stats, then complete / cancelled / error), with the turn's
+     * server process registered for interrupt under its process id.
+     */
+    private void streamAcpChat(AgentProvider agent, AgentChatRequest request, String prompt, SseEmitter emitter,
+                               List<RetrievedDoc> retrievedSources, long ragRetrievalMs, long turnStartMs) {
+        ProcessStatus status = diagnosticService.startProcess(agent.getName(), List.of(agent.getCommand(), "acp"));
+        String processId = status.getId();
+        if (!retrievedSources.isEmpty()) {
+            sendEvent(emitter, "sources", formatSourcesForClient(retrievedSources));
+            sendEvent(emitter, "rag_metrics", Map.of(
+                    "retrievalMs", ragRetrievalMs,
+                    "documentsRetrieved", retrievedSources.size()));
+        }
+        sendEvent(emitter, "start", Map.of(
+                "processId", processId,
+                "agent", agent.getName(),
+                "ragEnabled", request.isEnableRag(),
+                "graphRagEnabled", request.isEnableGraphRag()));
+        StringBuilder fullResponse = new StringBuilder();
+        try {
+            subprocessExecutor.runAcpTurn(agent, prompt, request.isSkipPermissions(), request.isInjectMcpTools(),
+                    request.getWorkingDirectory(), request.getTimeoutSeconds(), processId, runningProcesses, event -> {
+                        if (event instanceof AcpEvent.Text text) {
+                            fullResponse.append(text.text());
+                            diagnosticService.outputReceived(processId, text.text());
+                            sendEvent(emitter, "chunk", text.text());
+                        } else if (event instanceof AcpEvent.ToolStarted tool) {
+                            sendEvent(emitter, "tool_use", Map.of("toolName", tool.name(), "input", tool.input()));
+                        } else if (event instanceof AcpEvent.TurnUsage usage) {
+                            sendEvent(emitter, "stats", AgentSubprocessExecutor.acpTurnStats(usage, agent.getModelName()));
+                        }
+                    });
+            emitAnswerExtras(emitter, request, fullResponse.toString(), retrievedSources, turnStartMs);
+            diagnosticService.processCompleted(processId, 0);
+            sendEvent(emitter, "complete", Map.of(
+                    "processId", processId,
+                    "content", fullResponse.toString(),
+                    "modifiedFiles", List.of()));
+        } catch (AgyAcpSession.TurnFailedException e) {
+            switch (e.kind()) {
+                case CANCELLED -> {
+                    diagnosticService.processCancelled(processId);
+                    sendEvent(emitter, "cancelled", Map.of(
+                            "processId", processId,
+                            "content", fullResponse.toString()));
+                }
+                case TIMED_OUT -> {
+                    diagnosticService.processTimedOut(processId);
+                    reportProvisionedError(null, emitter, "Process timed out");
+                }
+                case FAILED -> {
+                    diagnosticService.processFailed(processId, e.getMessage());
+                    reportProvisionedError(null, emitter, e.getMessage());
+                }
+            }
+        } catch (AgyAcpSession.NotStartedException e) {
+            diagnosticService.processFailed(processId, e.getMessage());
+            reportProvisionedError(null, emitter, e.getMessage());
+        }
+    }
+
     private void emitProvisionedTerminal(
             ProvisionedTurn turn,
             SseEmitter emitter,
@@ -1963,6 +2041,15 @@ public class AgentChatService {
 
             // Build prompt with RAG context
             String prompt = buildPromptWithSources(request, retrievedSources, true);
+
+            if (provisionedTurn == null && subprocessExecutor.runsOnAcp(agent)) {
+                AgentSubprocessExecutor.SubprocessResult acp = subprocessExecutor.executeAcpTurn(agent, prompt,
+                        request.isSkipPermissions(), request.isInjectMcpTools(), request.getWorkingDirectory(),
+                        timeoutSeconds, runningProcesses);
+                return new SyncChatResult(acp.content(), acp.processId(), acp.exitCode(),
+                        System.currentTimeMillis() - startTime, retrievedSources, List.of(), acp.stats(),
+                        acp.error());
+            }
 
             // Build command
             preparedCliCommand = prepareCliCommand(

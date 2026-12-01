@@ -57,6 +57,50 @@ class DirectLlmClientToolReplayTest {
         assertFalse(request.has("thinking"));
     }
 
+    @Test
+    void zaiThinkingClampsToTheModelDocumentedAcceptanceSet() {
+        // GLM-5.3 / GLM-5.3-flash accept only low/high/max and cannot disable
+        // thinking (Z.AI chat-completion docs); a live-discovered off-set tier
+        // would otherwise ride the wire and 1210 with the field unnamed. The
+        // clamp is capability-driven: the model's ProviderThinkingConfig
+        // profile carries the accepted set, no model-name regex.
+        com.fasterxml.jackson.databind.node.ObjectNode request = mapper.createObjectNode();
+        request.put("model", "glm-5.3-flash");
+        DirectLlmClient.applyZaiThinking(request, "medium");
+        assertEquals("high", request.path("reasoning_effort").asText());
+        assertFalse(request.has("thinking"));
+
+        request.removeAll();
+        request.put("model", "glm-5.3-flash");
+        DirectLlmClient.applyZaiThinking(request, "DISABLED");
+        assertFalse(request.has("thinking"));
+        assertFalse(request.has("reasoning_effort"));
+
+        request.removeAll();
+        request.put("model", "glm-5.3");
+        DirectLlmClient.applyZaiThinking(request, "ENABLED");
+        assertFalse(request.has("thinking"));
+        assertFalse(request.has("reasoning_effort"));
+
+        request.removeAll();
+        request.put("model", "glm-5.3");
+        DirectLlmClient.applyZaiThinking(request, "xhigh");
+        assertEquals("max", request.path("reasoning_effort").asText());
+
+        // Families whose profile documents a toggle keep the thinking contract.
+        request.removeAll();
+        request.put("model", "glm-4.7");
+        DirectLlmClient.applyZaiThinking(request, "disabled");
+        assertEquals("disabled", request.path("thinking").path("type").asText());
+
+        // A model with no fallback profile keeps the documented passthrough —
+        // unknown models get no invented restrictions.
+        request.removeAll();
+        request.put("model", "glm-9.9");
+        DirectLlmClient.applyZaiThinking(request, "medium");
+        assertEquals("medium", request.path("reasoning_effort").asText());
+    }
+
     // ── Envelope replay per route ───────────────────────────────────────────
 
     @Test

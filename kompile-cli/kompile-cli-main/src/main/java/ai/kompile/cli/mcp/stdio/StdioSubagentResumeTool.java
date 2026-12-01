@@ -28,13 +28,14 @@ public final class StdioSubagentResumeTool implements CliTool {
             if (!StdioTaskTool.SUPPORTED_AGENTS.contains(agent)) return ToolResult.error("Unknown resume agent: " + agent);
             // Only target selectors cross the boundary. Saved model/auth/agent metadata is provenance.
             Map<String, Object> request = new LinkedHashMap<>();
-            for (String key : new String[]{"role", "purpose", "provider", "authentication_method", "model", "thinking"}) {
+            for (String key : new String[]{"role", "purpose", "provider", "authentication_method", "credential", "model", "thinking",
+                    "token_budget", "cost_budget_usd", "context_ceiling_tok", "budget_components"}) {
                 if (params.hasNonNull(key)) request.put(key, params.get(key).asText());
             }
             request.put("agent", agent);
             request.put("description", "Resume " + metadata.sessionId());
             request.put("background", false);
-            if (KompileNativeTaskRunner.supports(agent)) {
+            if (DirectSubagentRunnerStdio.runsNatively(agent)) {
                 request.put("prompt", params.path("prompt").asText());
                 return taskTool.resumeNative(metadata.sessionId(), request, context);
             }

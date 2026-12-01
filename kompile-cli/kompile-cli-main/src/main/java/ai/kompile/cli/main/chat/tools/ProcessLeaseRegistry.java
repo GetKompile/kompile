@@ -83,7 +83,12 @@ final class ProcessLeaseRegistry {
 
     /** One running command, owned by the session JVM {@code ownerPid}. */
     record Lease(Path file, long ownerPid, Instant ownerStart, String sessionId, String processId,
-                 long pid, Instant osStart, String command, String outputFile) {
+                 long pid, Instant osStart, String command, String outputFile, long declaredRamMb) {
+        Lease(Path file, long ownerPid, Instant ownerStart, String sessionId, String processId,
+              long pid, Instant osStart, String command, String outputFile) {
+            this(file, ownerPid, ownerStart, sessionId, processId, pid, osStart, command, outputFile, 0L);
+        }
+
         String key() {
             String name = file.getFileName().toString();
             return name.substring(0, name.length() - ".json".length());
@@ -95,7 +100,16 @@ final class ProcessLeaseRegistry {
     }
 
     /** A live leased command and the resident memory of its whole process tree. */
-    record Candidate(Lease lease, ProcessHandle handle, long treeRssMb) { }
+    record Candidate(Lease lease, ProcessHandle handle, long treeRssMb) {
+        long declaredRamMb() {
+            return lease.declaredRamMb();
+        }
+
+        /** The tree broke its resource-policy declaration. */
+        boolean overDeclared() {
+            return declaredRamMb() > 0 && treeRssMb > declaredRamMb();
+        }
+    }
 
     private final Path dir;
     private final Path eventLog;
@@ -130,19 +144,30 @@ final class ProcessLeaseRegistry {
      */
     Lease register(String sessionId, String processId, ProcessHandle child, Instant osStart,
                    String command, Path outputFile) {
+        return register(sessionId, processId, child, osStart, command, outputFile, 0L);
+    }
+
+    /** As above, with the RAM its resource-policy rule declared (0 when undeclared). */
+    Lease register(String sessionId, String processId, ProcessHandle child, Instant osStart,
+                   String command, Path outputFile, long declaredRamMb) {
         ProcessHandle self = ProcessHandle.current();
         return register(self.pid(), self.info().startInstant().orElse(null), sessionId, processId,
-                child, osStart, command, outputFile);
+                child, osStart, command, outputFile, declaredRamMb);
     }
 
     /** As {@link #register(String, String, ProcessHandle, Instant, String, Path)}, for an explicit owner JVM. */
     Lease register(long ownerPid, Instant ownerStart, String sessionId, String processId, ProcessHandle child,
                    Instant osStart, String command, Path outputFile) {
+        return register(ownerPid, ownerStart, sessionId, processId, child, osStart, command, outputFile, 0L);
+    }
+
+    Lease register(long ownerPid, Instant ownerStart, String sessionId, String processId, ProcessHandle child,
+                   Instant osStart, String command, Path outputFile, long declaredRamMb) {
         if (child == null || osStart == null) return null;
         Path file = dir.resolve(ownerPid + "-" + child.pid() + ".json");
         Lease lease = new Lease(file, ownerPid, ownerStart, sessionId,
                 processId, child.pid(), osStart, truncate(command),
-                outputFile == null ? null : outputFile.toString());
+                outputFile == null ? null : outputFile.toString(), Math.max(0L, declaredRamMb));
         try {
             Files.createDirectories(dir);
             ObjectNode node = JSON.createObjectNode();
@@ -154,6 +179,7 @@ final class ProcessLeaseRegistry {
             node.put("osStart", osStart.toString());
             node.put("command", lease.command());
             if (lease.outputFile() != null) node.put("outputFile", lease.outputFile());
+            if (lease.declaredRamMb() > 0) node.put("declaredRamMb", lease.declaredRamMb());
             Path temp = Files.createTempFile(dir, ".lease-", ".tmp");
             try {
                 Files.writeString(temp, JSON.writeValueAsString(node));
@@ -215,7 +241,8 @@ final class ProcessLeaseRegistry {
             if (osStart == null || pid <= 0 || ownerPid <= 0) return null;
             return new Lease(file, ownerPid, instant(node.path("ownerStart").asText(null)),
                     node.path("sessionId").asText(""), node.path("processId").asText(""),
-                    pid, osStart, node.path("command").asText(""), node.path("outputFile").asText(null));
+                    pid, osStart, node.path("command").asText(""), node.path("outputFile").asText(null),
+                    Math.max(0L, node.path("declaredRamMb").asLong(0)));
         } catch (IOException | RuntimeException e) {
             return null;
         }
@@ -255,11 +282,7 @@ final class ProcessLeaseRegistry {
 
     /** Resident memory of {@code root} and every process below it, in MB. */
     static long treeRssMb(ProcessHandle root) {
-        long total = LocalSubprocessWatchdog.readRssMb(root.pid());
-        for (ProcessHandle child : root.descendants().toList()) {
-            total += LocalSubprocessWatchdog.readRssMb(child.pid());
-        }
-        return total;
+        return LocalSubprocessWatchdog.treeRssMb(root);
     }
 
     /** Live leased commands whose tree holds at least {@code minRssMb}, largest first. */
@@ -273,6 +296,45 @@ final class ProcessLeaseRegistry {
         }
         candidates.sort(Comparator.comparingLong(Candidate::treeRssMb).reversed());
         return candidates;
+    }
+
+    /** {@link #rankedByMemory} in pressure-kill order; see {@link #orderForKill}. */
+    List<Candidate> rankedForKill(long minRssMb) {
+        return orderForKill(rankedByMemory(minRssMb));
+    }
+
+    /**
+     * Pressure-kill order (design 3.5): first trees that exceed their declared RAM, largest
+     * overrun first, since they broke their declaration; then undeclared trees, largest first;
+     * then trees within their declaration, most recently started first. A long build that
+     * stays within what it declared is the last resort.
+     */
+    static List<Candidate> orderForKill(List<Candidate> candidates) {
+        List<Candidate> ordered = new ArrayList<>(candidates);
+        ordered.sort(Comparator.comparingInt(ProcessLeaseRegistry::killTier)
+                .thenComparing((left, right) -> switch (killTier(left)) {
+                    case 0 -> Long.compare(right.treeRssMb() - right.declaredRamMb(),
+                            left.treeRssMb() - left.declaredRamMb());
+                    case 1 -> Long.compare(right.treeRssMb(), left.treeRssMb());
+                    default -> right.lease().osStart().compareTo(left.lease().osStart());
+                }));
+        return ordered;
+    }
+
+    static int killTier(Candidate candidate) {
+        if (candidate.overDeclared()) return 0;
+        return candidate.declaredRamMb() <= 0 ? 1 : 2;
+    }
+
+    /** Why this candidate was chosen, for the kill notice. */
+    static String victimReason(Candidate candidate) {
+        return switch (killTier(candidate)) {
+            case 0 -> "it used " + candidate.treeRssMb() + " MB against a declared "
+                    + candidate.declaredRamMb() + " MB";
+            case 1 -> "it was the largest undeclared background command tree (" + candidate.treeRssMb() + " MB)";
+            default -> "it was the most recently started tree (" + candidate.treeRssMb() + " MB, declared "
+                    + candidate.declaredRamMb() + " MB)";
+        };
     }
 
     // ── Killing ───────────────────────────────────────────────────────────────

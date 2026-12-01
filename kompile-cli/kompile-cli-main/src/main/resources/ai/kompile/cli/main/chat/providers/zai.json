@@ -5,8 +5,8 @@
   "source": {
     "label": "Z.AI chat-completion API documentation",
     "url": "https://docs.z.ai/api-reference/llm/chat-completion",
-    "verifiedAt": "2026-09-14",
-    "notice": "DOCUMENTED_FALLBACK — live provider capability metadata always takes precedence; this resource is used only when the selected model has no live thinking metadata and the CLI catalog carries none either."
+    "verifiedAt": "2026-11-20",
+    "notice": "DOCUMENTED_FALLBACK — live provider capability metadata always takes precedence; this resource is used only when the selected model has no live thinking metadata and the CLI catalog carries none either. Modalities verified 2026-11-20 against the chat-completion OpenAPI: the GLM-5.3-flash family is the vision-capable line; glm-5.3 and older families are text."
   },
   "structuredOutput": {
     "metadataSource": "DOCUMENTED_FALLBACK",
@@ -21,8 +21,22 @@
   "profiles": [
     {
       "modelPatterns": [
-        "glm-5\\.3(-flash)?"
+        "glm-5\\.3-flash.*"
       ],
+      "modalities": ["text", "image"],
+      "defaultValue": "max",
+      "mandatory": true,
+      "options": [
+        {"value": "low", "label": "Low"},
+        {"value": "high", "label": "High"},
+        {"value": "max", "label": "Max"}
+      ]
+    },
+    {
+      "modelPatterns": [
+        "glm-5\\.3"
+      ],
+      "modalities": ["text"],
       "defaultValue": "max",
       "mandatory": true,
       "options": [
@@ -35,6 +49,7 @@
       "modelPatterns": [
         "glm-5\\.2"
       ],
+      "modalities": ["text"],
       "defaultValue": "",
       "mandatory": false,
       "options": [
@@ -54,6 +69,7 @@
         "glm-5(-turbo)?",
         "glm-5\\.1"
       ],
+      "modalities": ["text"],
       "defaultValue": "",
       "mandatory": false,
       "options": [

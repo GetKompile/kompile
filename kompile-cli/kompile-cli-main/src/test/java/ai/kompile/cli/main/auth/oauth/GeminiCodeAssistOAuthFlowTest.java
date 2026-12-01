@@ -102,12 +102,15 @@ class GeminiCodeAssistOAuthFlowTest {
                 return new OAuthSupport.Response(200, "{\"access_token\":\"access-1\","
                         + "\"refresh_token\":\"refresh-1\",\"expires_in\":3600}");
             }
-            return new OAuthSupport.Response(200, "{\"email\":\"someone@example.com\"}");
+            return new OAuthSupport.Response(200, "{\"id\":\"104512345678901234567\",\"email\":\"someone@example.com\"}");
         });
         Interaction interaction = new Interaction("auth-code-1");
 
         ManagedCredential credential = flow.login(MANUAL, interaction);
 
+        // The Google account id is the login's identity: usage is attributed to it.
+        assertEquals("104512345678901234567", credential.getMetadata("subject"));
+        assertEquals("someone@example.com", credential.getMetadata("email"));
         assertEquals(1, interaction.authorizationUrls.size());
         assertTrue(interaction.authorizationUrls.get(0).getQuery()
                 .contains("client_id=test-client.apps.googleusercontent.com"));

@@ -122,10 +122,8 @@ public final class ActivityJournalReader {
     }
 
     static void ensureSafePath(Path file) throws IOException {
-        for (Path path = file.toAbsolutePath().normalize(); path != null; path = path.getParent()) {
-            if (Files.isSymbolicLink(path))
-                throw new IOException("Activity journal path must not traverse symbolic links");
-        }
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                file, "Activity journal path must not traverse symbolic links");
     }
 
     public record ReadResult(List<ActivityEvent> events, int malformedRecords,

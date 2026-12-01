@@ -16,6 +16,9 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.metrics.PayloadTokenCounter;
+import ai.kompile.cli.common.metrics.TokenMeasurement;
+import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.BackgroundTaskManager.BackgroundTask;
 import ai.kompile.cli.main.chat.activity.ProjectActivityView;
 import ai.kompile.cli.main.chat.agent.SubagentRunner;
@@ -197,6 +200,9 @@ final class StandardChatActivityPanel {
     private Instant nextExpiry;
     private volatile List<StatusBar.MenuItem> currentMenuItems = List.of();
     private volatile List<ChatCompleter.CompletionItem> completionItems = List.of();
+    /** Display-only token estimator; mirrors the usage journal's PayloadTokenCounter. */
+    private static final PayloadTokenCounter TOKEN_COUNTER = new PayloadTokenCounter();
+
     private final Object toolActivityLock = new Object();
     private final Map<String, ToolActivity> toolActivities = new LinkedHashMap<>();
     private final Object auxiliaryReplLock = new Object();
@@ -218,6 +224,10 @@ final class StandardChatActivityPanel {
         private volatile String output = "";
         private volatile String status;
         private volatile boolean active;
+        /** Estimated argument tokens over the raw input, set at completion (null while running). */
+        private volatile Long argsTokens;
+        /** Measured payload tokens over the returned content, set at completion (null = unmeasurable). */
+        private volatile Long payloadTokens;
         /** Panel id of the process this call runs or inspects, once resolved. */
         private volatile String linkedProcessId;
 
@@ -398,10 +408,45 @@ final class StandardChatActivityPanel {
         String outcome = TerminalRenderer.summarizeToolResult(result, 72);
         activity.status = (result != null && result.isError() ? "✗" : "✓")
                 + (outcome.isBlank() ? "" : " " + outcome);
+        measureToolTokens(activity, rawInput, result);
         synchronized (toolActivityLock) {
             trimToolActivities();
         }
         refresh();
+    }
+
+    /** Display-only measurement mirroring the usage journal's estimator; never throws. */
+    private static void measureToolTokens(ToolActivity activity, String rawInput, ToolResult result) {
+        try {
+            activity.argsTokens = rawInput == null || rawInput.isBlank()
+                    ? 0L : TOKEN_COUNTER.estimateTokens(rawInput);
+            String structured = null;
+            if (result != null && result.getMetadata() != null && !result.getMetadata().isEmpty()) {
+                structured = JsonUtils.standardMapper().writeValueAsString(result.getMetadata());
+            }
+            TokenMeasurement payload = TOKEN_COUNTER.measureMcpTextFieldsV1(
+                    result == null ? null : result.getOutput(), structured, JsonUtils.standardMapper());
+            activity.payloadTokens = payload.tokens();
+        } catch (Exception displayMeasurementFailure) {
+            activity.argsTokens = null;
+            activity.payloadTokens = null;
+        }
+    }
+
+    /** ` · ~12.3K tok` once the call completed with a measurable count; nothing while running. */
+    private static String toolTokenSuffix(ToolActivity activity) {
+        Long args = activity.argsTokens;
+        Long payload = activity.payloadTokens;
+        if (args == null && payload == null) return "";
+        long total = (args == null ? 0L : args) + (payload == null ? 0L : payload);
+        return " · ~" + formatTokenCount(total) + " tok";
+    }
+
+    private static String formatTokenCount(long tokens) {
+        if (tokens < 1_000) return Long.toString(tokens);
+        if (tokens < 1_000_000) return String.format(Locale.ROOT, "%.1fK", tokens / 1_000.0);
+        if (tokens < 1_000_000_000L) return String.format(Locale.ROOT, "%.1fM", tokens / 1_000_000.0);
+        return String.format(Locale.ROOT, "%.1fB", tokens / 1_000_000_000.0);
     }
 
     void recordToolDenied(String callId, String toolName, String rawInput, String reason) {
@@ -456,7 +501,7 @@ final class StandardChatActivityPanel {
             ProcessEntry local = viaMcp ? null : processManager.get(processId);
             return local != null ? local : sharedProcess(processId);
         }
-        if ("bash".equals(name) && viaMcp) {
+        if (("bash".equals(name) || "build".equals(name)) && viaMcp) {
             return toolCallLog(activity, toolInput(activity).path("command").asText(""));
         }
         return null;
@@ -533,6 +578,39 @@ final class StandardChatActivityPanel {
     private static boolean isToolCallLog(ProcessEntry entry) {
         return entry.getKind() == ProcessKind.SHARED
                 && TOOL_CALL_PROCESS_KIND.equals(entry.getMetadata().get("kind"));
+    }
+
+    /**
+     * The process Delete on a tool row stops: the running shell/build call itself (its
+     * MCP live log, whose owner stops the call) or the process a launch row follows.
+     * A call that only inspects a process (status, output, a blocking wait) never owns
+     * it, so its row stays inspect-only rather than killing someone else's work.
+     */
+    private static ProcessEntry stoppableProcess(ToolActivity activity, ProcessEntry linked, boolean following) {
+        if (linked == null || !linked.isKillable()) return null;
+        if (isToolCallLog(linked)) return activity.active ? linked : null;
+        return following ? linked : null;
+    }
+
+    /** Stop what a tool row runs; the result mirrors {@link #killSelected()}'s process branch. */
+    private String stopToolActivity(ActivityItem item) {
+        ToolActivity activity;
+        synchronized (toolActivityLock) {
+            activity = toolActivities.get(item.key());
+        }
+        ProcessEntry linked = activity == null ? null : linkedProcess(activity);
+        boolean following = activity != null && !activity.active && linked != null && linked.isRunning()
+                && isLaunch(toolInput(activity));
+        ProcessEntry target = activity == null ? null : stoppableProcess(activity, linked, following);
+        if (target == null) {
+            return item.active()
+                    ? item.id() + " runs inside the agent's turn; Esc interrupts it"
+                    : "tool call is no longer running: " + item.id();
+        }
+        String shown = processDisplayId(target);
+        return processManager.kill(target.getId())
+                ? "stop requested for " + shown
+                : "process is no longer running: " + shown;
     }
 
     /** Another chat's shell calls are its own live work, not this pane's. */
@@ -783,14 +861,15 @@ final class StandardChatActivityPanel {
                 status += " · " + processDisplayId(linked) + " "
                         + linked.getState().name().toLowerCase(Locale.ROOT);
             }
+            String tokens = toolTokenSuffix(activity);
             rawItems.add(new ActivityItem(
                     activity.key,
                     activity.id,
                     ActivityKind.TOOL,
                     label,
-                    status + " · " + duration,
+                    status + " · " + duration + tokens,
                     activity.active || following,
-                    false,
+                    stoppableProcess(activity, linked, following) != null,
                     activity.updatedAt,
                     MAIN_KEY,
                     0));
@@ -1518,8 +1597,15 @@ final class StandardChatActivityPanel {
                         : "process is no longer running: " + item.id();
                 case SUBAGENT -> "subagent is no longer running: " + item.id();
                 case REPL -> item.id() + " is an in-process supervisory chat; inspect only";
+                case TOOL -> stopToolActivity(item);
                 default -> item.id() + " is informational; inspect/logs only";
             });
+            refresh();
+            return panelMessage;
+        }
+
+        if (item.kind() == ActivityKind.TOOL) {
+            setPanelMessage(stopToolActivity(item));
             refresh();
             return panelMessage;
         }

@@ -55,7 +55,7 @@ public final class SubagentReportGate {
     /** Whether a tool call is a {@code progress} post, under any MCP namespace prefix. */
     public static boolean isReportPost(String toolName, JsonNode arguments) {
         if (toolName == null) return false;
-        String name = toolName.trim().toLowerCase(Locale.ROOT);
+        String name = SubagentToolPreload.bareToolId(toolName);
         int namespace = Math.max(name.lastIndexOf("__"), name.lastIndexOf('.'));
         if (namespace >= 0) name = name.substring(namespace + (name.startsWith("__", namespace) ? 2 : 1));
         return "progress".equals(name) && ProgressTool.isPost(arguments);

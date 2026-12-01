@@ -1,9 +1,9 @@
 <div class="insights-page">
   <header class="insights-header">
-    <h1>Insights</h1>
+    <h1>Dashboard, Insights &amp; Cost</h1>
     <p class="insights-intro">
-      Judge verdicts, tool calls, test milestones, crawls and knowledge graphs across this project's chat
-      sessions: the reports the Kompile <code>insights</code> tool gives an agent in the terminal chat.
+      Run CLI <code>/cost</code>, <code>/usage</code>, <code>/dashboard</code>, and <code>insights</code> queries across this project's
+      chat sessions with interactive charts, quota meters, and drill-down tables.
     </p>
   </header>
 
@@ -19,6 +19,136 @@
   <mat-tab-nav-panel #insightsPanel>
     <p class="topic-about">{{ activeTopic.about }}</p>
 
+    <!-- Cost & Usage interactive CLI query runner -->
+    <ng-container *ngIf="activeId === 'cost'">
+      <form class="insights-query" (ngSubmit)="runCostQuery()" data-testid="cost-query-form">
+        <mat-form-field appearance="outline" class="window-field">
+          <mat-label>Window / Span</mat-label>
+          <mat-select name="costSpan" data-testid="cost-span" [(ngModel)]="costSpan" (selectionChange)="runCostQuery()">
+            <mat-option *ngFor="let opt of costSpans" [value]="opt.value">{{ opt.label }}</mat-option>
+          </mat-select>
+        </mat-form-field>
+        <mat-form-field appearance="outline" class="window-field">
+          <mat-label>Group by (--by)</mat-label>
+          <mat-select name="costBy" data-testid="cost-by" [(ngModel)]="costBy" (selectionChange)="runCostQuery()">
+            <mat-option *ngFor="let opt of costGroupByOptions" [value]="opt.value">{{ opt.label }}</mat-option>
+          </mat-select>
+        </mat-form-field>
+        <mat-form-field appearance="outline" class="window-field">
+          <mat-label>Scope</mat-label>
+          <mat-select name="costScope" data-testid="cost-scope" [(ngModel)]="costScope" (selectionChange)="runCostQuery()">
+            <mat-option value="">All requests</mat-option>
+            <mat-option value="main">Main chats only</mat-option>
+            <mat-option value="subagents">Subagents only</mat-option>
+          </mat-select>
+        </mat-form-field>
+        <mat-form-field appearance="outline" class="directory-field">
+          <mat-label>Project directory</mat-label>
+          <input matInput name="costDirectory" [(ngModel)]="workingDirectory" placeholder="Default workspace">
+        </mat-form-field>
+        <div class="query-actions">
+          <button mat-raised-button color="primary" type="submit" data-testid="cost-run" [disabled]="costLoading">
+            Run Cost Query
+          </button>
+          <button mat-stroked-button type="button" data-testid="usage-run" (click)="runUsageQuery()" [disabled]="usageLoading">
+            Refresh Vendor Usage
+          </button>
+          <mat-checkbox name="costAllProjects" data-testid="cost-all-projects"
+                        [(ngModel)]="costAllProjects" (change)="runCostQuery()">All projects</mat-checkbox>
+        </div>
+      </form>
+
+      <details class="cost-filters-box">
+        <summary>Filters &amp; advanced arguments (<code>{{ costCommandPreview }}</code>)</summary>
+        <div class="insights-query cost-filter-grid">
+          <mat-form-field appearance="outline"><mat-label>agent=</mat-label>
+            <input matInput name="costAgent" [(ngModel)]="costAgent" placeholder="e.g. coder">
+          </mat-form-field>
+          <mat-form-field appearance="outline"><mat-label>model=</mat-label>
+            <input matInput name="costModel" [(ngModel)]="costModel" placeholder="e.g. gemini, claude">
+          </mat-form-field>
+          <mat-form-field appearance="outline"><mat-label>vendor=</mat-label>
+            <input matInput name="costVendor" [(ngModel)]="costVendor" placeholder="e.g. anthropic">
+          </mat-form-field>
+          <mat-form-field appearance="outline"><mat-label>account=</mat-label>
+            <input matInput name="costAccount" [(ngModel)]="costAccount" placeholder="account label">
+          </mat-form-field>
+          <mat-form-field appearance="outline"><mat-label>Session ID (for session/turns)</mat-label>
+            <input matInput name="costSession" [(ngModel)]="costSession" placeholder="optional session id">
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="question-field"><mat-label>Extra /cost arguments</mat-label>
+            <input matInput name="costExtraArgs" [(ngModel)]="costExtraArgs" placeholder="e.g. --from 2026-11-25 --to 2026-11-30">
+          </mat-form-field>
+          <div class="query-actions">
+            <button mat-stroked-button color="primary" type="button" (click)="runCostQuery()" [disabled]="costLoading">Apply Filters</button>
+          </div>
+        </div>
+      </details>
+
+      <section class="usage-card" data-testid="vendor-usage-card">
+        <div class="card-head-inline">
+          <h2>Vendor Account Allowance (<code>/usage</code>)</h2>
+          <button mat-button type="button" (click)="runUsageQuery()" [disabled]="usageLoading">Refresh</button>
+        </div>
+        <mat-progress-bar *ngIf="usageLoading" mode="indeterminate"></mat-progress-bar>
+        <p *ngIf="usageError" class="insights-error" role="alert">{{ usageError }}</p>
+        <pre *ngIf="usageResult?.ok && usageResult?.text" class="report-text usage-text">{{ usageResult!.text }}</pre>
+      </section>
+
+      <section class="cost-card" data-testid="cost-report-card">
+        <div class="card-head-inline">
+          <h2>Model Cost &amp; Quota Breakdown (<code>{{ costCommandPreview }}</code>)</h2>
+          <span *ngIf="costReadAt" class="insights-meta">Read at {{ costReadAt | date:'HH:mm:ss' }}</span>
+        </div>
+        <mat-progress-bar *ngIf="costLoading" mode="indeterminate"></mat-progress-bar>
+        <p *ngIf="costError" class="insights-error" role="alert">{{ costError }}</p>
+        <app-cost-report *ngIf="costResult?.ok && costResult?.text" [text]="costResult!.text"></app-cost-report>
+      </section>
+    </ng-container>
+
+    <!-- CLI /dashboard query runner -->
+    <ng-container *ngIf="activeId === 'dashboard'">
+      <div class="dashboard-chips" role="group" aria-label="CLI dashboard topics" data-testid="dashboard-topic-chips">
+        <button *ngFor="let t of dashboardTopics" mat-stroked-button type="button"
+                [color]="dashboardTopic === t.id ? 'primary' : undefined"
+                [class.chip-active]="dashboardTopic === t.id"
+                [attr.data-dashboard-topic]="t.id"
+                (click)="selectDashboardTopic(t.id)">
+          {{ t.label }}
+        </button>
+      </div>
+      <form class="insights-query" (ngSubmit)="runDashboardQuery()" data-testid="dashboard-query-form">
+        <mat-form-field appearance="outline" class="question-field">
+          <mat-label>Arguments / Filter</mat-label>
+          <input matInput name="dashboardArgs" data-testid="dashboard-args"
+                 [(ngModel)]="dashboardArgs" placeholder="e.g. last 7 days, tokens, limit:20">
+          <mat-hint>Runs <code>{{ dashboardCommandPreview }}</code> via the Kompile CLI harness</mat-hint>
+        </mat-form-field>
+        <mat-form-field appearance="outline" class="window-field">
+          <mat-label>Session ID (optional)</mat-label>
+          <input matInput name="dashboardSession" [(ngModel)]="dashboardSession" placeholder="optional">
+        </mat-form-field>
+        <mat-form-field appearance="outline" class="directory-field">
+          <mat-label>Project directory</mat-label>
+          <input matInput name="dashboardDirectory" [(ngModel)]="workingDirectory" placeholder="Default workspace">
+        </mat-form-field>
+        <div class="query-actions">
+          <button mat-raised-button color="primary" type="submit" data-testid="dashboard-run" [disabled]="dashboardLoading">
+            Run Dashboard Query
+          </button>
+        </div>
+      </form>
+      <mat-progress-bar *ngIf="dashboardLoading" mode="indeterminate"></mat-progress-bar>
+      <p *ngIf="dashboardError" class="insights-error" role="alert">{{ dashboardError }}</p>
+      <section *ngIf="dashboardResult?.ok" class="insights-report" data-testid="dashboard-report">
+        <h2 class="report-headline"><code>{{ dashboardResult!.command }}</code></h2>
+        <pre class="report-text">{{ dashboardResult!.text }}</pre>
+        <p *ngIf="dashboardReadAt" class="insights-meta">Read at {{ dashboardReadAt | date:'HH:mm:ss' }}</p>
+      </section>
+    </ng-container>
+
+    <!-- Original Insights topics (Overview, Judge, Tools, Tests, Crawls, Graphs) -->
+    <ng-container *ngIf="activeId !== 'cost' && activeId !== 'dashboard'">
     <form class="insights-query" (ngSubmit)="ask()">
       <mat-form-field appearance="outline" class="question-field">
         <mat-label>Question</mat-label>
@@ -91,6 +221,7 @@
       </ng-container>
       <p *ngIf="state.readAt" class="insights-meta">Read at {{ state.readAt | date:'HH:mm:ss' }}</p>
     </section>
+    </ng-container>
   </mat-tab-nav-panel>
 
   <details class="insights-settings" data-testid="insights-settings" (toggle)="onSettingsToggle($event)">

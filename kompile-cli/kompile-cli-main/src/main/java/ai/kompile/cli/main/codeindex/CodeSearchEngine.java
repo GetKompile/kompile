@@ -225,18 +225,19 @@ public class CodeSearchEngine {
             }
         }
 
-        // Trigger incremental re-index after modifications
+        // Trigger targeted incremental re-index after modifications
         ReplaceResult.IndexResult indexResult = null;
         if (!dryRun && !modifiedFiles.isEmpty()) {
             if (out != null) out.println("Re-indexing " + modifiedFiles.size() + " modified file(s)...");
-            // The re-index and the projection keep the scope the index records:
-            // a replacement never changes it.
-            LocalCodeIndexer.IndexResult ir = indexer.refreshRecordedScope(rootDir, projectId,
+            // The re-index keeps the scope the index records: a replacement never changes it.
+            LocalCodeIndexer.IndexResult ir = indexer.indexChangedFiles(rootDir, projectId, modifiedFiles,
                     out != null ? out : nullOut());
-            try {
-                LocalCodeKGraphPublisher.publish(rootDir, projectId, null, null);
-            } catch (Exception e) {
-                throw new IOException("KGraph publication failed after replacement: " + e.getMessage(), e);
+            if (BackgroundIndexService.getInstance().autoProjectEnabled()) {
+                try {
+                    LocalCodeKGraphPublisher.publish(rootDir, projectId, null, null);
+                } catch (Exception e) {
+                    throw new IOException("KGraph publication failed after replacement: " + e.getMessage(), e);
+                }
             }
             indexResult = new ReplaceResult.IndexResult(ir.projectId(), ir.filesProcessed(), ir.entitiesFound());
         }
@@ -607,6 +608,14 @@ public class CodeSearchEngine {
 
     private Map<String, IndexFileStore.FileFingerprint> loadFingerprints(String projectId) throws IOException {
         Path indexDir = LocalCodeIndexer.getIndexDir(projectId);
+        if (Files.isRegularFile(indexDir.resolve("index.db"))) {
+            try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
+                Map<String, IndexFileStore.FileFingerprint> fromDb = db.getAllFileFingerprints();
+                if (!fromDb.isEmpty()) return fromDb;
+            } catch (java.sql.SQLException ignored) {
+                // Fall back to fingerprints.json if read-only DB open fails.
+            }
+        }
         ObjectMapper om = new ObjectMapper();
         om.registerModule(new JavaTimeModule());
         IndexFileStore store = new IndexFileStore(indexDir, om);

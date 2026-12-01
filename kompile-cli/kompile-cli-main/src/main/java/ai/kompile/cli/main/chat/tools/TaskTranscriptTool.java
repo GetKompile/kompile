@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.chat.agent.SubagentBreakdown;
 import ai.kompile.cli.main.chat.agent.SubagentResumeService;
 import ai.kompile.cli.main.chat.agent.SubagentRunner;
 import ai.kompile.cli.main.chat.render.SubagentTranscript;
@@ -37,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -107,11 +109,15 @@ public final class TaskTranscriptTool implements CliTool {
                 .putArray("enum").add("all").add("active");
         props.putObject("limit").put("type", "integer").put("minimum", 1).put("maximum", 100)
                 .put("default", 20).put("description", "Top-level tasks to list.");
+        props.putObject("action").put("type", "string").put("default", "transcript")
+                .put("description", "transcript (default) or breakdown: where the subagent's tokens came from "
+                        + "(startup sections and sources, provider overhead, requests, skill/tool loads, tool results).")
+                .putArray("enum").add("transcript").add("breakdown");
         return schema;
     }
 
     @Override public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
-        for (String key : new String[]{"id", "status"}) {
+        for (String key : new String[]{"id", "status", "action"}) {
             if (params.hasNonNull(key) && !params.get(key).isTextual()) return ToolResult.error(key + " must be a string");
         }
         for (String key : new String[]{"tail", "limit"}) {
@@ -131,9 +137,41 @@ public final class TaskTranscriptTool implements CliTool {
         registry.evictStale();
         List<TaskRecord> records = registry.listAll();
         String id = params.path("id").asText("").trim();
+        String action = params.path("action").asText("transcript");
+        if ("breakdown".equals(action)) return breakdown(id, records);
+        if (!"transcript".equals(action)) return ToolResult.error("action must be transcript or breakdown");
         return id.isEmpty()
                 ? list(records, "active".equals(status), limit)
                 : show(id, records, tail, context);
+    }
+
+    // ── breakdown ────────────────────────────────────────────────────────
+
+    /**
+     * The token breakdown of a subagent: by its own id, or by the task id a dispatch returned
+     * (its subagent records' ids are tried, each multi_task subtask included).
+     */
+    private ToolResult breakdown(String id, List<TaskRecord> records) {
+        if (id.isEmpty()) return ToolResult.success("breakdowns", SubagentBreakdown.command(""));
+        List<String> candidates = new ArrayList<>();
+        candidates.add(id);
+        for (TaskRecord record : records) {
+            boolean mine = id.equals(record.getTaskId()) || id.equals(record.getParentTaskId())
+                    || id.equals(record.getSessionId());
+            if (!mine) continue;
+            if (record.getSessionId() != null) candidates.add(record.getSessionId());
+            if (record.getTaskId() != null) candidates.add(record.getTaskId());
+        }
+        StringBuilder out = new StringBuilder();
+        Set<String> shown = new LinkedHashSet<>();
+        for (String candidate : candidates) {
+            if (!Files.isRegularFile(SubagentBreakdown.fileFor(candidate)) || !shown.add(candidate)) continue;
+            if (out.length() > 0) out.append("\n\n");
+            out.append(SubagentBreakdown.command(candidate));
+        }
+        return out.length() == 0
+                ? ToolResult.success("breakdown", SubagentBreakdown.command(id))
+                : ToolResult.success("breakdown", out.toString());
     }
 
     // ── list ─────────────────────────────────────────────────────────────
@@ -209,6 +247,9 @@ public final class TaskTranscriptTool implements CliTool {
         metadata.put("status", record.getStatus().name());
         metadata.put("children", children.stream().map(TaskRecord::getTaskId).toList());
         if (record.getSessionId() != null) metadata.put("sessionId", record.getSessionId());
+        if (record.getUsageSnapshot() != null && !record.getUsageSnapshot().isBlank()) {
+            metadata.put("usage", record.getUsageSnapshot());
+        }
         return ToolResult.success("task:" + record.getTaskId(), out.toString().stripTrailing(), metadata);
     }
 
@@ -230,6 +271,10 @@ public final class TaskTranscriptTool implements CliTool {
         if (record.getPromptSummary() != null) out.append(indent).append("prompt: ").append(oneLine(record.getPromptSummary())).append('\n');
         if (record.getOutputPath() != null) out.append(indent).append("log: ").append(record.getOutputPath()).append('\n');
         if (record.getTranscriptPath() != null) out.append(indent).append("transcript: ").append(record.getTranscriptPath()).append('\n');
+        if (record.getUsageSnapshot() != null && !record.getUsageSnapshot().isBlank()) {
+            // E6: the child's live usage (in/out/cache/context/budget keys) without parsing transcripts.
+            out.append(indent).append("usage: ").append(oneLine(record.getUsageSnapshot())).append('\n');
+        }
         if (record.isTerminal() && record.getResultSummary() != null) {
             out.append(indent).append("result: ").append(oneLine(record.getResultSummary())).append('\n');
         }

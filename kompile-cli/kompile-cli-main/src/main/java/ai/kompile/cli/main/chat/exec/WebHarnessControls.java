@@ -73,6 +73,8 @@ public final class WebHarnessControls implements AutoCloseable {
     private volatile String initialDisplay = "";
     private Consumer<String> boundaryInputListener = text -> { };
     private volatile Supplier<AgenticChatLoop.QueuedInput> nativeInputSupplier = () -> null;
+    /** The running loop's context inventory for /status context; null outside a run. */
+    private volatile Supplier<Map<String, String>> contextInventory;
     private final Map<String, AgenticChatLoop.QueuedInput> nativeDeliveries = new ConcurrentHashMap<>();
     private volatile SharedProcessMirror sharedProcesses;
     /** Where the reader answers a control that arrives after the run stopped taking any. */
@@ -221,6 +223,7 @@ public final class WebHarnessControls implements AutoCloseable {
     String run(AgenticChatLoop loop, BackgroundProcessManager processes, String sessionId,
                String initialPrompt, long timeoutMs, AtomicBoolean cancel, Turn turn,
                ProcessControl processControl, Consumer<HeadlessRunEvent> events, SubagentRunner runner) throws Exception {
+        contextInventory = loop::contextInventory;
         var tasks = new BackgroundTaskManager();
         tasks.setBackgroundableCheck(loop::isBackgroundableToolPhaseActive);
         var pendingInput = new ConcurrentLinkedDeque<Queued>();
@@ -510,6 +513,7 @@ public final class WebHarnessControls implements AutoCloseable {
             return response;
         } finally {
             closed = true;
+            contextInventory = null;
             loop.setSelfBackgroundRequest(null);
             if (active != null && !active.isDone()) { cancel.set(true); loop.cancelActiveTurn(); active.cancel(true); }
             executor.shutdownNow();
@@ -705,11 +709,15 @@ public final class WebHarnessControls implements AutoCloseable {
               /process-status <id>    Show process or watcher status
               /process-kill <id>      Kill a running process
               /process-monitors       List completion monitors; cancel <id> stops one waking the agent
+              /process-config         Process timeouts & limits; 'global' configures every session
               /jobs                   View LLM background tasks & queue
               /jobs-remove <id>       Remove a completed task
               /jobs-clear             Clear all completed tasks
               /usage                  Read vendor account credits, allowances and resets
+              /cost [session|7d|...]  Model requests and cost or quota share (/help lists the drill-downs)
               /skills                 List reusable prompts; a skill queues for the next turn
+              Reports (/todos, /progress-reports, /timeline, /dashboard-*, /status, /diffs, ...), /config, /provider
+              and /crawl answer right away; /ask queues for the next tool boundary.
             Other commands wait until the live run finishes, then run as usual.""";
 
     /**
@@ -726,8 +734,18 @@ public final class WebHarnessControls implements AutoCloseable {
         String name = raw.substring(1, end).toLowerCase(Locale.ROOT);
         String arg = raw.substring(end).strip();
         Answer answer = answer(name, arg, tasks, processes, processControl, panel, pendingInput, silenced);
+        // The dashboard's processes report is this run's processes panel; between runs it reads the recorded ones.
+        if (answer == null && name.equals("dashboard-processes") && arg.isEmpty()) answer = processPanel(processControl, panel);
+        Supplier<Map<String, String>> inventory = contextInventory;
+        if (answer == null && name.equals("status") && arg.equalsIgnoreCase("context") && inventory != null) {
+            // The terminal's /status context: a read-only inventory of the running loop's ledger.
+            AsciiRenderer ascii = new AsciiRenderer(new TerminalRenderer(false), 120);
+            answer = new Answer(true, bounded(ascii.panel("Context inventory", ascii.keyValueList(inventory.get()))));
+        }
         CommandResolver resolver = commandResolver;
-        boolean waits = !name.equals("skills") && !name.equals("usage") && ChatCommandCatalog.isBuiltin(name)
+        boolean waits = !name.equals("skills") && !name.equals("usage") && !name.equals("cost")
+                && !ChatCommandCatalog.answersDuringRun(name)
+                && ChatCommandCatalog.isBuiltin(name)
                 && (ChatCommandCatalog.webSupport(name) == ChatCommandCatalog.WebSupport.SUPPORTED || name.startsWith("queue"));
         if (answer == null && (waits || resolver == null)) {
             // State-changing builtins would race the running turn; the browser sends them after it.
@@ -784,6 +802,10 @@ public final class WebHarnessControls implements AutoCloseable {
                     ? new Answer(false, "Usage: /" + name + " <id>")
                     : processAction(processControl, processes, name.substring("process-".length()), arg, silenced);
             case "process-monitors" -> processMonitors(arg, processControl, processes, silenced);
+            case "process-config" -> {
+                String text = processes.configureLimits(arg);
+                yield new Answer(!text.startsWith("Process config error") && !text.startsWith("Usage:"), bounded(text));
+            }
             case "jobs" -> new Answer(true, jobs(tasks, pendingInput));
             case "jobs-remove" -> arg.isEmpty() ? new Answer(false, "Usage: /jobs-remove <id>")
                     : tasks.removeTask(arg) ? new Answer(true, "Removed task [" + arg + "]")

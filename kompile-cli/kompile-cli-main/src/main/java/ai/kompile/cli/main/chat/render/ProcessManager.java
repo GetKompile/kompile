@@ -16,9 +16,15 @@
 
 package ai.kompile.cli.main.chat.render;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -42,6 +48,8 @@ import java.util.function.Consumer;
  * - Timeout (default 120s) bounds the WHOLE call including output draining: a detached
  *   child that inherited the output pipe must never hang the caller past its deadline
  * - Output buffering with 30KB truncation for metadata
+ * - Opt-in FULL capture ({@link OutputCapture#FULL}) for long builds: nothing is discarded,
+ *   so an error at the end of an 11-minute run is still readable
  * - Abort signal integration
  */
 public class ProcessManager {
@@ -49,6 +57,21 @@ public class ProcessManager {
     private static final int DEFAULT_TIMEOUT_MS = 120_000;
     private static final int SIGKILL_TIMEOUT_MS = 200;
     private static final int MAX_OUTPUT_CHARS = 30_000;
+
+    /**
+     * How much of a process's merged stdout/stderr the caller receives.
+     *
+     * <ul>
+     *   <li>{@code HEAD} — the first {@value #MAX_OUTPUT_CHARS} chars, everything after is
+     *       discarded. Right for short shell commands whose output is read inline.</li>
+     *   <li>{@code FULL} — every line is streamed to a spool file with no cap. The result's
+     *       {@link ProcessResult#getOutput() getOutput()} is still the bounded inline text,
+     *       but {@link ProcessResult#getFullOutputFile() getFullOutputFile()} holds the whole
+     *       run. Use it when the diagnostic lives at the END of a long output (a failed build
+     *       prints its error last) and HEAD would lose it irrecoverably.</li>
+     * </ul>
+     */
+    public enum OutputCapture { HEAD, FULL }
     /** Grace period after process exit for the reader to drain straggler output. */
     private static final int OUTPUT_DRAIN_TIMEOUT_MS = 5_000;
     private static final boolean IS_UNIX = !System.getProperty("os.name", "").toLowerCase().startsWith("win");
@@ -94,13 +117,52 @@ public class ProcessManager {
     public static ProcessResult executeInterruptibly(
             String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
             Consumer<String> outputConsumer) {
+        return executeInterruptibly(command, workDir, timeoutMs, abortCheck, outputConsumer, Map.of());
+    }
+
+    /**
+     * As above, with {@code extraEnv} laid over the inherited environment (e.g. a tool's
+     * {@code TMPDIR} pointing at the Kompile session scratch dir).
+     */
+    public static ProcessResult executeInterruptibly(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer, Map<String, String> extraEnv) {
+        return run(command, workDir, timeoutMs, abortCheck, outputConsumer, OutputCapture.HEAD, extraEnv);
+    }
+
+    /**
+     * Execute with every output line retained. The spool file lives in Kompile's tmp
+     * ({@code ~/.kompile/tmp}) and is the caller's to delete ({@link ProcessResult#discardFullOutput()}).
+     * A spool that cannot be created or written degrades to HEAD capture rather than failing
+     * the build — the exit code is still authoritative, and the reason is recorded.
+     */
+    public static ProcessResult executeCapturing(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer) {
+        return executeCapturing(command, workDir, timeoutMs, abortCheck, outputConsumer, Map.of());
+    }
+
+    /** {@link #executeCapturing} with {@code extraEnv} laid over the inherited environment. */
+    public static ProcessResult executeCapturing(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer, Map<String, String> extraEnv) {
+        return run(command, workDir, timeoutMs, abortCheck, outputConsumer, OutputCapture.FULL, extraEnv);
+    }
+
+    private static ProcessResult run(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer, OutputCapture capture, Map<String, String> extraEnv) {
         if (timeoutMs <= 0) timeoutMs = DEFAULT_TIMEOUT_MS;
 
         long startTime = System.currentTimeMillis();
         long deadline = startTime + timeoutMs;
         Process process = null;
+        OutputSpool spool = null;
 
         try {
+            if (capture == OutputCapture.FULL) {
+                spool = OutputSpool.open();
+            }
             List<String> argv = new ArrayList<>();
             if (SETSID != null) {
                 argv.add(SETSID);
@@ -116,6 +178,7 @@ public class ProcessManager {
             Map<String, String> env = pb.environment();
             inheritEnv(env, "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL",
                     "JAVA_HOME", "MAVEN_HOME", "M2_HOME", "TERM");
+            if (extraEnv != null) env.putAll(extraEnv);
 
             if (abortCheck != null && abortCheck.getAsBoolean()) {
                 return new ProcessResult("", -1,
@@ -144,10 +207,14 @@ public class ProcessManager {
             final Object outputCallbackLock = new Object();
             final AtomicReference<Consumer<String>> liveOutput =
                     new AtomicReference<>(outputConsumer);
+            final OutputSpool spoolSink = spool;
             Thread reader = new Thread(() -> {
                 try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
                     String line;
                     while ((line = r.readLine()) != null) {
+                        if (spoolSink != null) {
+                            spoolSink.write(line);
+                        }
                         synchronized (output) {
                             if (output.length() < MAX_OUTPUT_CHARS) {
                                 output.append(line).append('\n');
@@ -206,6 +273,13 @@ public class ProcessManager {
             }
 
             long durationMs = System.currentTimeMillis() - startTime;
+            Path fullOutputFile = null;
+            String captureWarning = null;
+            if (spool != null) {
+                spool.close();
+                fullOutputFile = spool.file();
+                captureWarning = spool.failure();
+            }
             String outputStr;
             synchronized (output) {
                 outputStr = output.toString();
@@ -216,16 +290,23 @@ public class ProcessManager {
             }
 
             if (timedOut) {
-                return new ProcessResult(outputStr, -1, durationMs, true, false, truncated);
+                return new ProcessResult(outputStr, -1, durationMs, true, false, truncated,
+                        fullOutputFile, captureWarning);
             }
             if (aborted) {
-                return new ProcessResult(outputStr, -1, durationMs, false, true, truncated);
+                return new ProcessResult(outputStr, -1, durationMs, false, true, truncated,
+                        fullOutputFile, captureWarning);
             }
-            return new ProcessResult(outputStr, process.exitValue(), durationMs, false, false, truncated);
+            return new ProcessResult(outputStr, process.exitValue(), durationMs, false, false, truncated,
+                    fullOutputFile, captureWarning);
 
         } catch (Exception e) {
             if (process != null) {
                 killTree(process);
+            }
+            if (spool != null) {
+                spool.close();
+                spool.discard();
             }
             long durationMs = System.currentTimeMillis() - startTime;
             return new ProcessResult("Error: " + e.getMessage(), -1, durationMs, false, false, false);
@@ -317,15 +398,25 @@ public class ProcessManager {
         private final boolean timedOut;
         private final boolean aborted;
         private final boolean outputTruncated;
+        private final Path fullOutputFile;
+        private final String captureWarning;
 
         public ProcessResult(String output, int exitCode, long durationMs,
                               boolean timedOut, boolean aborted, boolean outputTruncated) {
+            this(output, exitCode, durationMs, timedOut, aborted, outputTruncated, null, null);
+        }
+
+        ProcessResult(String output, int exitCode, long durationMs,
+                      boolean timedOut, boolean aborted, boolean outputTruncated,
+                      Path fullOutputFile, String captureWarning) {
             this.output = output;
             this.exitCode = exitCode;
             this.durationMs = durationMs;
             this.timedOut = timedOut;
             this.aborted = aborted;
             this.outputTruncated = outputTruncated;
+            this.fullOutputFile = fullOutputFile;
+            this.captureWarning = captureWarning;
         }
 
         public String getOutput() { return output; }
@@ -335,5 +426,119 @@ public class ProcessManager {
         public boolean isAborted() { return aborted; }
         public boolean isOutputTruncated() { return outputTruncated; }
         public boolean isSuccess() { return exitCode == 0 && !timedOut && !aborted; }
+
+        /**
+         * File holding every line of merged output, or {@code null} when the run used
+         * {@link OutputCapture#HEAD} or the spool could not be created. The file is the
+         * caller's to delete via {@link #discardFullOutput()} once it has consumed it.
+         */
+        public Path getFullOutputFile() { return fullOutputFile; }
+
+        /** Why FULL capture degraded to HEAD capture, or {@code null} when it did not. */
+        public String getCaptureWarning() { return captureWarning; }
+
+        /**
+         * The complete output when it was spooled (never truncated), otherwise the bounded
+         * inline output. Never returns {@code null}; an unreadable spool yields the inline
+         * output prefixed with the reason.
+         */
+        public String getFullOutput() {
+            if (fullOutputFile == null) {
+                return output;
+            }
+            try {
+                return Files.readString(fullOutputFile);
+            } catch (IOException | RuntimeException failure) {
+                return (captureWarning == null
+                        ? "Full output could not be read: " + failure.getMessage()
+                        : captureWarning) + "\n" + output;
+            }
+        }
+
+        /** Delete the spool file, if any. Safe to call repeatedly. */
+        public void discardFullOutput() {
+            if (fullOutputFile == null) return;
+            try {
+                Files.deleteIfExists(fullOutputFile);
+            } catch (IOException ignored) {
+                // A leaked temp file is harmless; nothing else to do.
+            }
+        }
+    }
+
+    /**
+     * Append-only spool for {@link OutputCapture#FULL}. Writes are serialised by the single
+     * reader thread that owns it. Any I/O failure is latched: the reader keeps draining the
+     * process pipe (so the build is never blocked on a broken sink) and the result reports
+     * why the full output is missing.
+     */
+    private static final class OutputSpool implements AutoCloseable {
+        private final Path file;
+        private final BufferedWriter writer;
+        private volatile String failure;
+
+        private OutputSpool(Path file, BufferedWriter writer) {
+            this.file = file;
+            this.writer = writer;
+        }
+
+        static OutputSpool open() {
+            Path file = null;
+            try {
+                file = SessionTmpPaths.createTempFile("kompile-build-output-", ".log");
+                return new OutputSpool(file, Files.newBufferedWriter(file, StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                if (file != null) {
+                    try {
+                        Files.deleteIfExists(file);
+                    } catch (IOException ignored) {
+                        // Best effort cleanup.
+                    }
+                }
+                return new OutputSpool(null, null, "Full output capture unavailable ("
+                        + e.getClass().getSimpleName() + "); only the first "
+                        + MAX_OUTPUT_CHARS + " chars were retained.");
+            }
+        }
+
+        private OutputSpool(Path file, BufferedWriter writer, String failure) {
+            this.file = file;
+            this.writer = writer;
+            this.failure = failure;
+        }
+
+        Path file() { return file; }
+        String failure() { return failure; }
+
+        void write(String line) {
+            if (writer == null) return;
+            try {
+                writer.write(line);
+                writer.write('\n');
+            } catch (IOException e) {
+                failure = "Full output capture stopped mid-run (" + e.getClass().getSimpleName()
+                        + "); the spool is incomplete from that point.";
+            }
+        }
+
+        @Override
+        public void close() {
+            if (writer == null) return;
+            try {
+                writer.close();
+            } catch (IOException e) {
+                failure = "Full output capture could not be flushed ("
+                        + e.getClass().getSimpleName() + ").";
+            }
+        }
+
+        void discard() {
+            if (file == null) return;
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+                // Best effort cleanup.
+            }
+        }
     }
 }

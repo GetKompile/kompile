@@ -59,6 +59,30 @@ public final class ToolExtensionLoader {
         return catalog;
     }
 
+    /** True when any discovered extension declares ownership of {@code toolId}. */
+    public synchronized boolean hasOwner(String toolId) {
+        return owners.containsKey(toolId);
+    }
+
+    /**
+     * Presence-aware lookup: returns the tool contribution when an extension owns
+     * {@code toolId} and exports it on this surface, or empty when absent (for example
+     * in a remote-only harness without heavy local-runtime extensions).
+     */
+    public synchronized java.util.Optional<ToolContribution> contributionIfPresent(String toolId) {
+        CliExtension owner = owners.get(toolId);
+        if (owner == null) {
+            return java.util.Optional.empty();
+        }
+        Map<String, ToolContribution> tools = constructed.computeIfAbsent(owner, this::construct);
+        ToolContribution contribution = tools.get(toolId);
+        if (contribution == null) {
+            return java.util.Optional.empty();
+        }
+        delivered.add(toolId);
+        return java.util.Optional.of(contribution);
+    }
+
     /** A family is constructed only when the host reaches its original registration position. */
     public synchronized ToolContribution contribution(String toolId) {
         CliExtension owner = owners.get(toolId);

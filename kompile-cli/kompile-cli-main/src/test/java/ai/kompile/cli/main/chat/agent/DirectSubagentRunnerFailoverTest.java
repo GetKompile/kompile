@@ -17,6 +17,7 @@ import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.SubagentConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.render.CompactionService;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
@@ -28,6 +29,7 @@ import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -133,6 +135,15 @@ class DirectSubagentRunnerFailoverTest {
         @Override protected DirectLlmClient createClient(ChatConfig config, ToolContext context) {
             return client = new ScriptedClient(config, context.getWorkingDirectory(), script);
         }
+    }
+
+    /** The login every child here bills: stored, and named by the default subagent route. */
+    private static final String SUBAGENT_CREDENTIAL = "subagent";
+
+    @BeforeEach void subagentLogin() throws Exception {
+        CredentialStore.create().putApiKey("openai", SUBAGENT_CREDENTIAL, "test-subagent-secret", false);
+        SubagentRoutes.none().withDefault(new ModelRung(null, null, SUBAGENT_CREDENTIAL, null, null, null))
+                .save(SubagentRoutes.path());
     }
 
     private static ChatConfig config() {
@@ -369,7 +380,8 @@ class DirectSubagentRunnerFailoverTest {
             assertEquals("done", resumed.resumeSubagent(explicit, id, "explicit task", parent(tools, permissions)));
             Request request = resumed.client.requests.get(0);
             assertEquals("explicit-model", request.model());
-            assertEquals("primary", request.credential());
+            // A new target resolves its login like a new child: the configured route's, never the caller's.
+            assertEquals(SUBAGENT_CREDENTIAL, request.credential());
             assertEquals("medium", request.thinking());
             assertEquals(id, resumed.id);
         }
@@ -405,9 +417,8 @@ class DirectSubagentRunnerFailoverTest {
         }
     }
 
-    @Test void exhaustedLoginFailsOverToTheRoutesNextCredentialWithNoConfiguredRungs() throws Exception {
-        // The class shares one temporary home: start from exactly these two accounts.
-        CredentialStore.create().delete("openai");
+    @Test void exhaustedLoginNeverFailsOverOntoTheUsersOtherStoredLogins() throws Exception {
+        // The parent's own account and another stored login exist; neither was configured for subagents.
         CredentialStore.create().putApiKey("openai", "primary", "test-primary-secret", true);
         CredentialStore.create().putApiKey("openai", "secondary", "test-secondary-secret", false);
         ChatConfig session = config();
@@ -417,43 +428,23 @@ class DirectSubagentRunnerFailoverTest {
         var permissions = permissions();
         var tools = new ToolRegistry(JSON);
         policy(true, List.of());
-        try (var runner = new Runner(session, tools, permissions,
-                request -> "primary".equals(request.credential()) ? quota() : done())) {
-            assertEquals("done", runner.runSubagent(agent(), "task", parent(tools, permissions)));
-            assertEquals(List.of("primary", "secondary"),
-                    runner.client.requests.stream().map(Request::credential).toList());
-            assertEquals(List.of("child-primary", "child-primary"),
-                    runner.client.requests.stream().map(Request::model).toList(),
-                    "a credential switch keeps the child's model");
-        }
-        // The /subagent-config master switch also governs credential failover.
-        policy(false, List.of());
-        try (var runner = new Runner(session, tools, permissions,
-                request -> "primary".equals(request.credential()) ? quota() : done())) {
+        try (var runner = new Runner(session, tools, permissions, request -> quota())) {
             assertThrows(IllegalStateException.class, () -> runner.runSubagent(agent(), "task", parent(tools, permissions)));
-            assertEquals(1, runner.client.requests.size());
+            assertEquals(List.of(SUBAGENT_CREDENTIAL),
+                    runner.client.requests.stream().map(Request::credential).toList(),
+                    "the child bills only its configured login and never moves onto another stored one");
         }
     }
 
-    @Test void claudeCodeRouteFailsOverAcrossSetupTokensAndClaudeCodesOwnLogin() throws Exception {
-        long expires = System.currentTimeMillis() + TimeUnit.DAYS.toMillis(365);
-        CredentialStore store = CredentialStore.create();
-        store.put(ClaudeCodeOAuthFlow.PROVIDER_ID, "work", ManagedCredential.oauth("sk-ant-oat01-WorkToken1234567890", "", expires), true);
-        store.put(ClaudeCodeOAuthFlow.PROVIDER_ID, "personal", ManagedCredential.oauth("sk-ant-oat01-PersonalToken12345", "", expires), false);
-        ChatConfig onToken = new ChatConfig("anthropic", null, "sonnet", null);
-        onToken.setAuthenticationMethod("oauth");
-        onToken.setAuthenticationScope("session");
-        onToken.setCredentialName("work");
-        assertEquals(List.of("personal|oauth", "null|native"),
-                DirectSubagentRunner.credentialRungs(onToken).stream()
-                        .map(rung -> rung.credentialName() + "|" + rung.authenticationMethod()).toList());
-        assertTrue(DirectSubagentRunner.credentialRungs(onToken).stream().allMatch(rung -> "sonnet".equals(rung.model())));
-
-        ChatConfig ownLogin = new ChatConfig("anthropic", null, "sonnet", null);
-        ownLogin.setAuthenticationMethod("native");
-        assertEquals(Set.of("work|oauth", "personal|oauth"),
-                DirectSubagentRunner.credentialRungs(ownLogin).stream()
-                        .map(rung -> rung.credentialName() + "|" + rung.authenticationMethod())
-                        .collect(Collectors.toSet()));
+    @Test void aFallbackOntoAnotherProviderWithoutItsOwnCredentialIsSkipped() throws Exception {
+        // An unnamed anthropic api-key rung would bill the user's default anthropic account.
+        CredentialStore.create().putApiKey("anthropic", "someone-elses", "test-other-secret", true);
+        policy(true, List.of(), new ModelRung("anthropic", "claude-sonnet-4-5", null, null, null, "api-key"));
+        var permissions = permissions();
+        var tools = new ToolRegistry(JSON);
+        try (var runner = new Runner(config(), tools, permissions, request -> quota())) {
+            assertThrows(IllegalStateException.class, () -> runner.runSubagent(agent(), "task", parent(tools, permissions)));
+            assertEquals(List.of("openai"), runner.client.requests.stream().map(Request::provider).toList());
+        }
     }
 }

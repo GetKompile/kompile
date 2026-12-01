@@ -205,25 +205,39 @@ class ChatModelLadderCommandTest {
 
     @Test
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
-    void aSessionLadderOverridesTheProjectDefault() throws Exception {
+    void aSessionLadderOverridesTheGlobalDefaultAndIgnoresLegacyProjectFileWhenGlobalExists() throws Exception {
         isolate();
         ChatRepl repl = null;
         try {
-            // The project layer supplies one rung...
+            // A legacy project ladder is ignored once ~/.kompile/model-ladder.json exists.
             Path projectLadder = project.resolve(".kompile/model-ladder.json");
             Files.createDirectories(projectLadder.getParent());
             Files.writeString(projectLadder, "{\"rungs\":[{\"model\":\"project-model\"}]}");
 
-            // ...and adding this session's own rung replaces that layer entirely.
+            Path globalLadder = SessionModelLadder.globalPath();
+            Files.createDirectories(globalLadder.getParent());
+            Files.writeString(globalLadder, "{\"rungs\":[{\"model\":\"global-model\"}]}");
+
             String session = "ladder-layer-" + System.nanoTime();
+            SessionModelLadder beforeEdit = SessionModelLadder.load(session, project);
+            assertEquals(1, beforeEdit.rungs().size());
+            assertEquals("global-model", beforeEdit.rungs().get(0).model(),
+                    "global ~/.kompile/model-ladder.json must win over legacy project files");
+
+            // Adding this session's own rung writes to the session layer without rewriting the global default.
             repl = newRepl(session);
             ChatCommandRouter router = field(repl, "commandRouter", ChatCommandRouter.class);
+            run(repl, router, "/model ladder clear");
             run(repl, router, "/model ladder add custom/session-model");
 
             SessionModelLadder effective = SessionModelLadder.load(session, project);
             assertEquals(1, effective.rungs().size());
             assertEquals("session-model", effective.rungs().get(0).model(),
-                    "the most specific layer is the session's, not the project's");
+                    "the most specific layer is the session's, not the global default");
+            SessionModelLadder globalAfter = SessionModelLadder.load(null, project);
+            assertEquals(1, globalAfter.rungs().size());
+            assertEquals("global-model", globalAfter.rungs().get(0).model(),
+                    "editing a session ladder must not rewrite the global default");
         } finally {
             if (repl != null) close(repl);
             restore();

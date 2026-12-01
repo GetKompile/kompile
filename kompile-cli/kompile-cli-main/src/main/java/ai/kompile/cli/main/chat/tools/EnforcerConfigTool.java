@@ -19,6 +19,7 @@ package ai.kompile.cli.main.chat.tools;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.enforcer.DirectionJudge;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
 import ai.kompile.cli.main.chat.workflow.WorkflowPolicy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -99,7 +100,9 @@ public class EnforcerConfigTool implements CliTool {
                         + "direction_max_redirects, direction_confidence_threshold, "
                         + "direction_cross_turn_limit, direction_report_only, workflow_mode, "
                         + "workflow_required_skills, workflow_required_memories, workflow_require_plan_before_mutation, "
-                        + "workflow_max_corrections");
+                        + "workflow_max_corrections, memory_before_response (default true: opt out with false), "
+                        + "memory_before_response_mode (smart|every_turn, default smart), "
+                        + "memory_before_response_max_corrections");
         props.putObject("value").put("type", "string")
                 .put("description", "For workflow_required_memories: comma-separated project:file.md/global:file.md (bare names use project scope); empty clears selection. Otherwise use booleans/numbers as strings.");
 
@@ -168,7 +171,9 @@ public class EnforcerConfigTool implements CliTool {
         EnforcerConfig config = EnforcerConfig.load(wd);
         if (config == null) {
             return ToolResult.success("No enforcer config found for this project.\n"
-                    + "Use action='init' to create one, or run `kompile enforcer init` interactively.");
+                    + "Use action='init' to create one, or run `kompile enforcer init` interactively.\n"
+                    + "Memory before response: enabled (default; opt out with "
+                    + "field=memory_before_response value=false)");
         }
 
         StringBuilder sb = new StringBuilder();
@@ -199,6 +204,12 @@ public class EnforcerConfigTool implements CliTool {
         sb.append("Workflow plan:   ")
                 .append(config.isWorkflowRequirePlanBeforeMutation()
                         ? "required before mutation" : "not required")
+                .append("\n");
+        sb.append("Memory mandate:  ")
+                .append(config.isMemoryBeforeResponse()
+                        ? "every response must follow a memory call (max "
+                                + config.getMemoryBeforeResponseMaxCorrections() + " corrections)"
+                        : "off (opted out)")
                 .append("\n");
         sb.append("Direction:       ")
                 .append(config.isDirectionMonitoring() ? "enabled" : "disabled");
@@ -307,6 +318,23 @@ public class EnforcerConfigTool implements CliTool {
             case "workflow_max_corrections" -> config.setWorkflowMaxCorrections(
                     Math.max(0, Math.min(WorkflowPolicy.HARD_MAX_CORRECTIONS,
                             Integer.parseInt(value))));
+            case "memory_before_response" -> {
+                String flag = value.trim().toLowerCase(java.util.Locale.ROOT);
+                if (!java.util.Set.of("true", "false", "on", "off").contains(flag)) {
+                    return ToolResult.error("memory_before_response must be true/false (or on/off)");
+                }
+                config.setMemoryBeforeResponse("true".equals(flag) || "on".equals(flag));
+            }
+            case "memory_before_response_mode" -> {
+                String mode = value.trim().toLowerCase(java.util.Locale.ROOT).replace('-', '_');
+                if (!java.util.Set.of("smart", "every_turn").contains(mode)) {
+                    return ToolResult.error("memory_before_response_mode must be 'smart' or 'every_turn'");
+                }
+                config.setMemoryBeforeResponseMode(mode);
+            }
+            case "memory_before_response_max_corrections" -> config.setMemoryBeforeResponseMaxCorrections(
+                    Math.max(0, Math.min(MemoryResponseMandate.HARD_MAX_CORRECTIONS,
+                            Integer.parseInt(value.trim()))));
             default -> {
                 return ToolResult.error("Unknown field: " + field + ". Valid fields: keyword_mode, "
                         + "max_corrections, semantic_mode, semantic_threshold, embedding_url, "
@@ -316,7 +344,8 @@ public class EnforcerConfigTool implements CliTool {
                         + "direction_max_redirects, direction_confidence_threshold, "
                         + "direction_cross_turn_limit, direction_report_only, workflow_mode, "
                         + "workflow_required_skills, workflow_required_memories, workflow_require_plan_before_mutation, "
-                        + "workflow_max_corrections");
+                        + "workflow_max_corrections, memory_before_response, memory_before_response_mode, "
+                        + "memory_before_response_max_corrections");
             }
         }
 

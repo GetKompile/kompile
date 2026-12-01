@@ -130,7 +130,7 @@ public final class GitHubCopilotOAuthFlow implements OAuthProviderFlow {
                 true,
                 () -> pollForGitHubToken(endpoints, deviceCode, pairingClientId));
         interaction.info("Exchanging the GitHub token for a Copilot session token...");
-        return exchangeCopilotToken(githubToken, enterpriseDomain);
+        return exchangeCopilotToken(githubToken, enterpriseDomain, Map.of());
     }
 
     private OAuthSupport.Response deviceAuthorization(Endpoints endpoints, String clientId)
@@ -187,10 +187,11 @@ public final class GitHubCopilotOAuthFlow implements OAuthProviderFlow {
     public ManagedCredential refresh(ManagedCredential credential)
             throws IOException, InterruptedException {
         String enterpriseDomain = normalizeDomain(credential.getMetadata("enterpriseDomain"));
-        return exchangeCopilotToken(credential.getRefresh(), enterpriseDomain);
+        return exchangeCopilotToken(credential.getRefresh(), enterpriseDomain, credential.getMetadata());
     }
 
-    private ManagedCredential exchangeCopilotToken(String githubToken, String enterpriseDomain)
+    private ManagedCredential exchangeCopilotToken(String githubToken, String enterpriseDomain,
+                                                   Map<String, String> previous)
             throws IOException, InterruptedException {
         String domain = enterpriseDomain == null ? "github.com" : enterpriseDomain;
         Endpoints endpoints = endpoints(domain);
@@ -213,7 +214,42 @@ public final class GitHubCopilotOAuthFlow implements OAuthProviderFlow {
         if (enterpriseDomain != null) {
             metadata.put("enterpriseDomain", enterpriseDomain);
         }
+        githubAccount(githubToken, domain, previous, metadata);
         return ManagedCredential.oauth(token, githubToken, expires, metadata);
+    }
+
+    /**
+     * The GitHub account the sign-in belongs to: {@code GET /user}'s numeric {@code id} (stable;
+     * a {@code login} can be renamed) as {@code accountId}, and the login for display. The
+     * Copilot session token is re-issued every half hour; this id is what stays the same, so
+     * credentials and usage are matched by it. Best effort: when GitHub does not answer, the
+     * previous sign-in's ids are kept and the token is still usable.
+     */
+    private void githubAccount(String githubToken, String domain, Map<String, String> previous,
+                               Map<String, String> metadata) throws InterruptedException {
+        String id = previous == null ? null : previous.get("accountId");
+        String login = previous == null ? null : previous.get("login");
+        try {
+            OAuthSupport.Response response = http.send(new OAuthSupport.Request("GET",
+                    URI.create("https://api." + domain + "/user"),
+                    Map.of("Accept", "application/vnd.github+json",
+                            "Authorization", "Bearer " + githubToken,
+                            "User-Agent", USER_AGENT),
+                    null));
+            if (response.success()) {
+                JsonNode user = OAuthSupport.json(response, "GitHub user");
+                JsonNode number = user.get("id");
+                if (number != null && number.canConvertToLong() && number.longValue() > 0) {
+                    id = Long.toString(number.longValue());
+                    String name = OAuthSupport.optionalText(user, "login");
+                    login = name != null && name.matches("[A-Za-z0-9-]{1,39}") ? name : login;
+                }
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            // The account stays as the last sign-in recorded it.
+        }
+        if (id != null) metadata.put("accountId", id);
+        if (login != null) metadata.put("login", login);
     }
 
     @Override

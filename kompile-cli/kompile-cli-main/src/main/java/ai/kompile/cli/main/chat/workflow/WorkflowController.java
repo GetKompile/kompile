@@ -1134,6 +1134,19 @@ public final class WorkflowController {
         return selected;
     }
 
+    /** Project-configured rule files for routes without a live workflow controller. */
+    public static String requiredMemoryContext(Path workingDirectory) {
+        WorkflowController controller = new WorkflowController(workingDirectory, null, null);
+        return controller.loadRequiredMemories(controller.effectivePolicy());
+    }
+
+    /** Preserve full configured rule bodies, escaping only the enclosing chat delimiter. */
+    public static String requiredMemorySection(String memories) {
+        return memories.isBlank() ? "" : "[Required workflow memories]\n"
+                + memories.replace("</memory_context>", "&lt;/memory_context>")
+                + "[End required workflow memories]\n";
+    }
+
     /** Resolve only explicit memory selectors, never links or executable checks in their bodies. */
     private String loadRequiredMemories(WorkflowPolicy policy) {
         if (!policy.active() || policy.requiredMemories().isEmpty()) return "";

@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.knowledge;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -792,7 +793,7 @@ public class MarkdownKnowledgeCommand implements Callable<Integer> {
     }
 
     private static Path createAskPassScript() throws IOException {
-        Path script = Files.createTempFile("kompile-cli-git-askpass-", ".sh");
+        Path script = SessionTmpPaths.createTempFile("kompile-cli-git-askpass-", ".sh");
         String content = "#!/bin/sh\n" +
                 "case \"$1\" in\n" +
                 "  *Username*) printf '%s\\n' \"$KOMPILE_GIT_USERNAME\" ;;\n" +

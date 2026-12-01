@@ -161,9 +161,14 @@ final class ChatInstanceBootstrap {
             throw new BootstrapException("The installed Kompile chat executable was not found.");
         }
 
-        File workDirectory = dataDirectory.getAbsoluteFile();
-        if (!workDirectory.isDirectory() && !workDirectory.mkdirs()) {
-            throw new BootstrapException("Could not create Kompile data directory: " + workDirectory);
+        java.nio.file.Path workPath = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(dataDirectory.toPath());
+        File workDirectory = workPath.toFile();
+        if (!java.nio.file.Files.isDirectory(workPath)) {
+            try {
+                java.nio.file.Files.createDirectories(workPath);
+            } catch (IOException e) {
+                throw new BootstrapException("Could not create Kompile data directory: " + workPath + " (" + e.getMessage() + ")", e);
+            }
         }
         File logDirectory = logDirectory(workDirectory, webHandoff, System.getenv("KOMPILE_SPIN_WORKSPACE"));
         String instanceName = webHandoff ? "kompile-chat-web-" + chatPort : INSTANCE_NAME;

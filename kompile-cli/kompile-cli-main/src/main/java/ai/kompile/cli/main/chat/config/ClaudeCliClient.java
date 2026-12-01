@@ -5,14 +5,20 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
 import ai.kompile.cli.main.chat.ChatSessionContext;
 import ai.kompile.cli.main.chat.ClaudeTranscriptLink;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
+import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.render.ProcessManager;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.ToolResultReferenceCache;
+import ai.kompile.cli.main.usage.ClaudeSessionOwner;
+import ai.kompile.cli.main.usage.ClaudeTokenAccounts;
+import ai.kompile.cli.main.usage.ManagedHarnessSessions;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
 import ai.kompile.utils.HashUtils;
@@ -31,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -131,6 +138,23 @@ final class ClaudeCliClient implements AutoCloseable {
          */
         void onTokenUsage(long input, long output, long cacheRead, long cacheCreation);
         /**
+         * The cache writes of the {@link #onTokenUsage} that follows, split by the lifetime Claude
+         * Code reported (ephemeral 5-minute and 1-hour). Not called when no split was reported.
+         */
+        default void onCacheWriteTtl(long cacheWrite5m, long cacheWrite1h) { }
+        /**
+         * The account the {@link #onTokenUsage} that follows is charged to: the opaque key of the
+         * session owner Claude Code recorded in the session's log (the login or setup token the
+         * process really runs on). Not called while the log names none.
+         */
+        default void onUsageAccount(String account) { }
+        /**
+         * The model that served the request whose usage {@link #onTokenUsage} reports next, as
+         * Claude Code's stream names it (a requested alias such as {@code default} resolves to it).
+         * Not called when the frame names none.
+         */
+        default void onServedModel(String model) { }
+        /**
          * The latest main-thread request's input size, reported while the turn
          * runs and at its end when known. {@link #onTokenUsage} adds up every request, so only
          * this describes the context the session holds.
@@ -147,6 +171,11 @@ final class ClaudeCliClient implements AutoCloseable {
          * the turn when Claude Code's frames identified them: the turn's steps.
          */
         default void onSteps(int steps) { }
+        /**
+         * A main-thread response ended with {@code stop_reason=end_turn}. A blocking
+         * {@code Stop} hook can still keep the turn going after it.
+         */
+        default void onModelEndedTurn() { }
         default void onNotice(String text) { }
         default void onCompactionStarted() { }
         /** A harmless abort/no-op, not a context-overflow failure. */
@@ -404,6 +433,8 @@ final class ClaudeCliClient implements AutoCloseable {
     private volatile BooleanSupplier cancellationCheck;
     /** KOMPILE_SUBAGENT_DEPTH of the agent this client serves; 0 for a top-level chat. */
     private volatile int subagentDepth;
+    /** The delegating runner's run identity for a subagent's processes (ProgressTool.subagentEnvironment). */
+    private volatile Map<String, String> subagentEnvironment = Map.of();
     /** The selected credential's setup token, read as each turn starts; null runs on Claude Code's own login. */
     private volatile Supplier<String> setupToken = () -> null;
     private volatile boolean closed;
@@ -497,6 +528,11 @@ final class ClaudeCliClient implements AutoCloseable {
         subagentDepth = Math.max(0, depth);
     }
 
+    /** The subagent run identity its processes (and the Kompile MCP server they start) carry. */
+    void setSubagentEnvironment(Map<String, String> environment) {
+        subagentEnvironment = environment == null ? Map.of() : Map.copyOf(environment);
+    }
+
     /** The depth this client's processes run at: the delegating runner's, else this process's. */
     private String subagentDepthValue() {
         int depth = subagentDepth;
@@ -508,13 +544,59 @@ final class ClaudeCliClient implements AutoCloseable {
         return ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.depth(subagentDepthValue()) >= 1;
     }
 
-    /** Carry the delegating runner's subagent depth into a process of this client. */
+    /**
+     * The Kompile tools a Kompile worker this client serves has loaded from its first
+     * request; null when it serves no Kompile worker. A worker gets no Claude Code tool but
+     * ToolSearch (the loader for every other Kompile tool) and no skill listing; its Kompile
+     * server marks these tools to load up front ({@link WorkerToolSurface}).
+     */
+    private volatile List<String> workerPreloadTools;
+
+    void setWorkerPreloadTools(List<String> tools) {
+        workerPreloadTools = tools == null ? null : List.copyOf(tools);
+    }
+
+    /** Claude Code reads this and skips its auto-memory (this project's MEMORY.md index). */
+    static final String DISABLE_AUTO_MEMORY_ENV = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+    /**
+     * Claude Code reads this and leaves out its server-side advisor tool. That tool survives
+     * {@code --tools ToolSearch} and consults the account's advisor model (claude-opus-5-5 on
+     * 2026-11-21's live haiku worker), so a worker could reach a model its subagent bans refuse.
+     */
+    static final String DISABLE_ADVISOR_TOOL_ENV = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL";
+
+    /**
+     * Whether a Kompile worker this client serves gets Kompile's instructions in place of
+     * Claude Code's own system prompt, with Claude Code's auto-memory off (Kompile's memory
+     * brief stands in). Ignored when the client serves no worker. See WorkerVendorPrompt.
+     */
+    private volatile boolean replaceVendorPrompt;
+
+    void setReplaceVendorPrompt(boolean replace) {
+        replaceVendorPrompt = replace;
+    }
+
+    private boolean replacesVendorPrompt() {
+        return replaceVendorPrompt && workerPreloadTools != null;
+    }
+
+    /** Carry the delegating runner's subagent depth (and a worker's tool surface) into a process of this client. */
     private ProcessBuilder withSubagentDepth(ProcessBuilder builder) {
         int depth = subagentDepth;
         if (depth > 0) {
             builder.environment().put(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.DEPTH_ENV,
                     Integer.toString(depth));
+            // Its Kompile MCP server tags the child's progress posts with this run.
+            builder.environment().putAll(subagentEnvironment);
         }
+        // Claude Code starts its MCP servers with its own environment, so Kompile's server
+        // reads the worker's preload from here.
+        WorkerToolSurface.applyEnvironment(builder.environment(), workerPreloadTools, WorkerToolSurface.Loader.DEFER);
+        if (replacesVendorPrompt()) builder.environment().put(DISABLE_AUTO_MEMORY_ENV, "1");
+        // A worker gets no Claude Code tool, the advisor included, whatever its vendor-prompt mode.
+        if (workerPreloadTools != null) builder.environment().put(DISABLE_ADVISOR_TOOL_ENV, "1");
+        // Kompile journals this process's usage itself; tag its telemetry so the OTLP receiver skips it.
+        ManagedHarnessSessions.markTelemetry(builder);
         return builder;
     }
 
@@ -538,7 +620,8 @@ final class ClaudeCliClient implements AutoCloseable {
             previous = taskBridge;
             taskProcesses = processes;
             taskBridge = closed || processes == null ? null : new ClaudeTaskBridge(processes, this::stopTask,
-                    ClaudeTaskBridge.claudeTaskOutputs(this::currentSessionId));
+                    ClaudeTaskBridge.claudeTaskOutputs(this::currentSessionId,
+                            SessionTmpPaths.scratchRoot(processes.getSessionId())));
         }
         if (previous != null) previous.close();
     }
@@ -1074,6 +1157,7 @@ final class ClaudeCliClient implements AutoCloseable {
             panel = taskProcesses;
             mcpConfig = injectedSettingsFile;
         }
+        ManagedHarnessSessions.record(ManagedHarnessSessions.CLAUDE_CODE, id);
         Process process;
         try {
             // Streaming note: headless `claude -p --output-format stream-json
@@ -1083,12 +1167,12 @@ final class ClaudeCliClient implements AutoCloseable {
             // passthrough lanes, which DO require script(1) to defeat full
             // stdout buffering. A PTY would merge stderr into stdout and mask
             // the real exit code, so it is deliberately NOT used.
-            process = withSubagentDepth(withParentSession(withSetupToken(
+            process = withSubagentDepth(withKompileTmp(withParentSession(withSetupToken(
                     withoutApiKeyEnvironment(new ProcessBuilder(
                             buildCommand(model, effort, fastMode, instructionsFile, resume, id, mcpConfig))
                             .directory(workingDirectory.toFile())),
                     token),
-                    panel)).start();
+                    panel), panel)).start();
         } catch (IOException e) {
             deleteQuietly(instructionsFile);
             // Binary missing or unspawnable: the prompt never reached a provider.
@@ -1096,7 +1180,7 @@ final class ClaudeCliClient implements AutoCloseable {
                     "Could not start the '" + binaryName() + "' CLI: " + e.getMessage(), e);
         }
         return new Cli(process, instructionsFile, HashUtils.sha256Hex(instructions),
-                token == null ? null : HashUtils.sha256Hex(token), model, effort, fastMode, resume).start();
+                token, model, effort, fastMode, resume).start();
     }
 
     /** Stop a replaced process and wait until its end has been reported. */
@@ -1377,6 +1461,8 @@ final class ClaudeCliClient implements AutoCloseable {
             }
         } else if (event instanceof ClaudeCliStreamParser.RequestUsage) {
             reportUsage(event, activityListener, source);
+        } else if (event instanceof ClaudeCliStreamParser.ModelEndedTurn) {
+            if (activityListener != null) activityListener.onModelEndedTurn();
         } else if (event instanceof ClaudeCliStreamParser.Notice notice) {
             if (activityListener != null) activityListener.onNotice(notice.text());
         } else if (event instanceof ClaudeCliStreamParser.ApiError apiError) {
@@ -1444,7 +1530,9 @@ final class ClaudeCliClient implements AutoCloseable {
     private static void reportUsage(ClaudeCliStreamParser.Event event,
                                     ActivityListener activityListener, Cli source) {
         ClaudeCliStreamParser.TokenCounts added = ClaudeCliStreamParser.TokenCounts.ZERO;
+        String served = "";
         if (event instanceof ClaudeCliStreamParser.RequestUsage usage) {
+            served = usage.model();
             if (source != null) {
                 added = source.usageLedger.request(usage);
                 // Merge snapshots before displaying input: a later frame can omit
@@ -1459,6 +1547,15 @@ final class ClaudeCliClient implements AutoCloseable {
             added = source != null ? source.usageLedger.result(complete) : complete.usage();
         }
         if (activityListener != null && !added.isZero()) {
+            String account = source != null ? source.usageAccount() : null;
+            if (account != null) activityListener.onUsageAccount(account);
+            if (served != null && !served.isBlank()) activityListener.onServedModel(served);
+            if (added.lifetimeSplit()) {
+                // Clamped to the writes this delta actually added, so the split never exceeds them.
+                long write1h = Math.min(added.cacheWrite1h(), added.cacheCreation());
+                long write5m = Math.min(added.cacheWrite5m(), added.cacheCreation() - write1h);
+                activityListener.onCacheWriteTtl(write5m, write1h);
+            }
             activityListener.onTokenUsage(added.input(), added.output(),
                     added.cacheRead(), added.cacheCreation());
         }
@@ -1729,7 +1826,9 @@ final class ClaudeCliClient implements AutoCloseable {
      */
     private static Path writeTurnFile(String prefix, String suffix, String content)
             throws IOException {
-        Path file = Files.createTempFile(prefix, suffix);
+        // Kompile's tmp, never the system temp directory.
+        Path dir = Files.createDirectories(SessionTmpPaths.kompileTmpRoot());
+        Path file = Files.createTempFile(dir, prefix, suffix);
         try {
             Files.writeString(file, content, StandardCharsets.UTF_8);
         } catch (IOException | RuntimeException e) {
@@ -1858,6 +1957,18 @@ final class ClaudeCliClient implements AutoCloseable {
     }
 
     /**
+     * Point the agent's {@code TMPDIR}/{@code TMP}/{@code TEMP} at the chat's Kompile scratch dir
+     * ({@link SessionTmpPaths#scratchRoot} of the panel's session). The shell commands its native
+     * tools run inherit them, so {@code mktemp}, {@code tempfile} and {@code ${TMPDIR:-/tmp}}
+     * scripts stay out of {@code /tmp}. Claude Code's own task logs move with it, which is the
+     * directory {@link ClaudeTaskBridge} is handed for the same panel.
+     */
+    static ProcessBuilder withKompileTmp(ProcessBuilder builder, BackgroundProcessManager panel) {
+        SessionTmpPaths.applyTmpEnvironment(builder.environment(), panel == null ? null : panel.getSessionId());
+        return builder;
+    }
+
+    /**
      * Throw for a turn that never reached a provider: an authentication failure
      * when the diagnostics say so, otherwise a replayable not-started failure.
      *
@@ -1925,6 +2036,14 @@ final class ClaudeCliClient implements AutoCloseable {
             // capture, wake-on-exit). Escape hatch:
             // -Dkompile.chat.claude.allowNativeShell=true.
             cmd.addAll(mode.subagentGuardArguments(subagentDepthValue(), mcpConfig != null));
+            if (workerPreloadTools != null && mcpConfig != null) {
+                // A Kompile worker loads no Claude Code tool: only ToolSearch, the loader its
+                // deferred Kompile tools need, and no skill listing (skills load through
+                // Kompile, where each load is measured).
+                cmd.add("--tools");
+                cmd.add(WorkerToolSurface.CLAUDE_LOADER_TOOL);
+                cmd.add("--disable-slash-commands");
+            }
             // A delegated subagent's claude -p session must not spawn agents of
             // its own: its native Task/Agent tools and the kompile delegation
             // tools are forbidden for this process only.
@@ -1937,7 +2056,8 @@ final class ClaudeCliClient implements AutoCloseable {
             // Passed on every launch. Claude Code records the system prompt once
             // per conversation and reuses that copy on resume; where recording is
             // not enabled it renders this file on each launch instead.
-            cmd.add("--append-system-prompt-file");
+            // A worker's instructions replace Claude Code's own prompt (WorkerVendorPrompt).
+            cmd.add(replacesVendorPrompt() ? "--system-prompt-file" : "--append-system-prompt-file");
             cmd.add(instructionsFile.toAbsolutePath().toString());
         }
         cmd.add("--output-format");
@@ -1977,12 +2097,18 @@ final class ClaudeCliClient implements AutoCloseable {
         return cmd;
     }
 
-    private String binaryName() {        if (binaryOverride != null && !binaryOverride.isBlank()) {
+    private String binaryName() {
+        if (binaryOverride != null && !binaryOverride.isBlank()) {
             return binaryOverride;
         }
         AgentProvider definition = claudeDefinition();
-        return definition != null && definition.getCommand() != null && !definition.getCommand().isBlank()
+        String command = definition != null && definition.getCommand() != null && !definition.getCommand().isBlank()
                 ? definition.getCommand() : "claude";
+        String resolved = SubprocessAgentRunner.resolveAgentBinary(command);
+        if (resolved == null) {
+            resolved = HarnessInstaller.ensureInstalled(command, System.out::println);
+        }
+        return resolved != null && !resolved.isBlank() ? resolved : command;
     }
 
     private static AgentProvider claudeDefinition() {
@@ -2158,17 +2284,47 @@ final class ClaudeCliClient implements AutoCloseable {
         private ClaudeCliStreamParser parser = new ClaudeCliStreamParser(usageSequence);
         /** The tokens the process's turns reported, so each counts once. */
         private final ClaudeCliUsageLedger usageLedger;
+        /** Whose account the session runs on, from its own log; read by the reader thread. */
+        private final ClaudeSessionOwner sessionOwner = new ClaudeSessionOwner(ClaudeSessionOwner.defaultConfigDir());
         private final ClaudeNativeToolOutputPolicy outputPolicy;
         private final ClaudeNativeDelegationPolicy delegationPolicy;
         /** Null when the post-compaction reload hooks are not registered for this process. */
         private final ClaudeNativeContextReloadPolicy reloadPolicy;
 
-        Cli(Process process, Path instructionsFile, String launchDigest, String credential,
+        /** The selected setup token, read only for the account recorded on it; null on Claude Code's own login. */
+        private final String setupToken;
+        /** When this process started: a turn reported after it ran on {@link #setupToken}. */
+        private final Instant startedAt = Instant.now();
+        /** Whether this process already recorded its setup token's account; read by the reader thread. */
+        private boolean tokenAccountRecorded;
+
+        /**
+         * The account this process's requests are charged to. On a setup token, the account
+         * recorded for that token (it belongs to one account for life), learned from the first
+         * turn that reports its organization after this process started; on Claude Code's own
+         * login, the session log's ({@link ClaudeSessionOwner}). Null while neither names one.
+         */
+        String usageAccount() {
+            String account = sessionOwner.account(currentSessionId());
+            if (setupToken == null) return account;
+            if (!tokenAccountRecorded) {
+                String confirmed = sessionOwner.confirmedSince(startedAt);
+                if (confirmed != null) {
+                    ClaudeTokenAccounts.learn(setupToken, confirmed);
+                    tokenAccountRecorded = true;
+                }
+            }
+            String recorded = ClaudeTokenAccounts.of(setupToken);
+            return recorded != null ? recorded : account;
+        }
+
+        Cli(Process process, Path instructionsFile, String launchDigest, String setupToken,
             String model, String effort, boolean fastMode, boolean resumed) {
             this.process = process;
             this.instructionsFile = instructionsFile;
             this.launchDigest = launchDigest;
-            this.credential = credential;
+            this.setupToken = setupToken;
+            this.credential = setupToken == null ? null : HashUtils.sha256Hex(setupToken);
             this.resumed = resumed;
             this.usageLedger = new ClaudeCliUsageLedger(resumed);
             // Only bound output where the injected Kompile server provides durable fetch_result recovery.

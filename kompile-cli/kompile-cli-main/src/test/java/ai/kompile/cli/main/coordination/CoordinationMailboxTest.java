@@ -682,6 +682,121 @@ class CoordinationMailboxTest {
                 "{\"action\":\"read_messages\"}", host, subagent), "draining stays allowed");
     }
 
+    @Test
+    void topicBroadcastReachesOnlySubscribersAndCheapModeNeverBlocks() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "topic-sender");
+        CoordinationStateManager subscriber = manager(tempDir, "topic-subscriber");
+        CoordinationStateManager bystander = manager(tempDir, "topic-bystander");
+        sender.registerAgent("sender", null, "codex", 0, ProcessHandle.current().pid());
+        subscriber.registerAgent("subscriber", null, "claude", 0, ProcessHandle.current().pid());
+        bystander.registerAgent("bystander", null, "qwen", 0, ProcessHandle.current().pid());
+
+        assertEquals(List.of("build", "crawl"),
+                subscriber.subscribeTopics("topic-subscriber", List.of("build", "crawl")));
+
+        List<CoordinationMessage> delivered = sender.broadcastToTopic(
+                "topic-sender", "build", CoordinationMessage.BROADCAST_INFO_KIND,
+                "build finished on lane 1", null);
+        assertEquals(1, delivered.size(), "only the subscribed peer receives a topic broadcast");
+        assertEquals("topic-subscriber", delivered.get(0).getTargetSessionId());
+        assertEquals(CoordinationMessage.BROADCAST_INFO_KIND, delivered.get(0).getKind());
+        assertTrue(delivered.get(0).isInformational());
+        assertNull(CoordinationMessageMandate.evaluate("bash", "{\"command\":\"ls\"}", subscriber),
+                "informational broadcast mail must not refuse the recipient's tool calls");
+        assertTrue(bystander.readMessages(20).isEmpty(),
+                "a peer that never subscribed must not pay for a topic broadcast");
+        assertEquals(List.of("build", "crawl"), subscriber.subscribedTopics("topic-subscriber"));
+        assertEquals(List.of(), bystander.subscribedTopics("topic-bystander"));
+
+        // A topic-less broadcast keeps reaching every active peer.
+        sender.broadcastMessage("notice", "rebuild finished", null);
+        assertTrue(bystander.readMessages(20).stream()
+                .anyMatch(m -> "rebuild finished".equals(m.getMessage())));
+    }
+
+    @Test
+    void toolBroadcastTopicAndReadAckPreviewWorkEndToEnd() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "tool-broadcast-sender");
+        CoordinationStateManager subscriber = manager(tempDir, "tool-broadcast-subscriber");
+        sender.registerAgent("sender", null, "codex", 0, ProcessHandle.current().pid());
+        subscriber.registerAgent("subscriber", null, "claude", 0, ProcessHandle.current().pid());
+
+        PermissionService permissions = new PermissionService();
+        permissions.setAutoApproveAll(true);
+        EditCoordinatorTool subscriberTool = new EditCoordinatorTool(subscriber);
+        ToolContext subscriberContext = new ToolContext(
+                "tool-broadcast-subscriber", null, permissions, tempDir, new ToolRegistry(mapper));
+
+        ObjectNode subscribe = mapper.createObjectNode();
+        subscribe.put("action", "subscribe_topics");
+        subscribe.putArray("topics").add("build").add("crawl");
+        ToolResult subscribed = subscriberTool.execute(subscribe, subscriberContext);
+        assertFalse(subscribed.isError(), subscribed::getOutput);
+        assertTrue(String.valueOf(subscribed.getOutput()).contains("build"));
+
+        EditCoordinatorTool senderTool = new EditCoordinatorTool(sender);
+        ToolContext senderContext = new ToolContext(
+                "tool-broadcast-sender", null, permissions, tempDir, new ToolRegistry(mapper));
+        ObjectNode broadcast = mapper.createObjectNode();
+        broadcast.put("action", "broadcast_message");
+        broadcast.put("topic", "build");
+        broadcast.put("requires_ack", false);
+        broadcast.put("message", "lane 1 free\nfull details elsewhere");
+        ToolResult cheap = senderTool.execute(broadcast, senderContext);
+        assertFalse(cheap.isError(), cheap::getOutput);
+        assertEquals(CoordinationMessage.BROADCAST_INFO_KIND, cheap.getMetadata().get("kind"));
+
+        ObjectNode read = mapper.createObjectNode();
+        read.put("action", "read_messages");
+        read.put("ack", true);
+        read.put("preview", true);
+        ToolResult readBack = subscriberTool.execute(read, subscriberContext);
+        assertFalse(readBack.isError(), readBack::getOutput);
+        String listing = String.valueOf(readBack.getOutput());
+        assertTrue(listing.contains("lane 1 free"), "the preview keeps the first line");
+        assertFalse(listing.contains("full details elsewhere"), "preview must not carry later lines");
+        assertTrue(subscriber.readMessages(20).isEmpty(), "ack=true acknowledged what it returned");
+        assertEquals(1, readBack.getMetadata().get("acknowledged"));
+    }
+
+    @Test
+    void sendMessageDoesNotOweAReplyUnlessTheSenderAsks() throws Exception {
+        CoordinationStateManager sender = manager(tempDir, "reply-default-sender");
+        CoordinationStateManager recipient = manager(tempDir, "reply-default-recipient");
+        EditCoordinatorTool senderTool = new EditCoordinatorTool(sender);
+        PermissionService permissions = new PermissionService();
+        permissions.setAutoApproveAll(true);
+        ToolContext context = new ToolContext(
+                "reply-default-sender", null, permissions, tempDir, new ToolRegistry(mapper));
+
+        ObjectNode plain = mapper.createObjectNode();
+        plain.put("action", "send_message");
+        plain.put("target_session_id", "reply-default-recipient");
+        plain.put("message", "fyi only");
+        ToolResult sent = senderTool.execute(plain, context);
+        assertFalse(sent.isError(), sent::getOutput);
+        assertEquals(Boolean.FALSE, sent.getMetadata().get("expectReply"));
+        CoordinationMessage received = recipient.readMessages(20).get(0);
+        assertFalse(received.requiresReply(), "plain mail must not open a reply obligation");
+
+        recipient.acknowledgeMessage(received.getMessageId());
+        assertNull(CoordinationMessageMandate.evaluate("bash", "{\"command\":\"ls\"}", recipient),
+                "after acking a no-reply message the recipient owes nothing");
+
+        ObjectNode obligedSend = mapper.createObjectNode();
+        obligedSend.put("action", "send_message");
+        obligedSend.put("target_session_id", "reply-default-recipient");
+        obligedSend.put("message", "now answer me");
+        obligedSend.put("expect_reply", true);
+        ToolResult obligedSent = senderTool.execute(obligedSend, context);
+        assertEquals(Boolean.TRUE, obligedSent.getMetadata().get("expectReply"));
+        CoordinationMessage obliged = recipient.readMessages(20).get(0);
+        assertTrue(obliged.requiresReply());
+        recipient.acknowledgeMessage(obliged.getMessageId());
+        assertNotNull(CoordinationMessageMandate.evaluate("bash", "{\"command\":\"ls\"}", recipient),
+                "an acked expect_reply message keeps the recipient blocked until it answers");
+    }
+
     private CoordinationStateManager manager(Path workDir, String sessionId) {
         CoordinationStateManager manager = new CoordinationStateManager(workDir, sessionId, mapper);
         managers.add(manager);

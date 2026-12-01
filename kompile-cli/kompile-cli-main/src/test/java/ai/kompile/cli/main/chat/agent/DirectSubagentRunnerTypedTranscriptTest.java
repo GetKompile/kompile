@@ -10,7 +10,9 @@ import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -35,6 +37,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 // Subagent runs record their lineage under the user home when the work dir has no .kompile.
 @TemporaryUserHome
 class DirectSubagentRunnerTypedTranscriptTest {
+    @BeforeEach void subagentLogin() throws Exception { SubagentTestLogins.install("custom"); }
+
 
     @TempDir Path directory;
 

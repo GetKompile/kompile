@@ -103,7 +103,8 @@ class ResolveModelToolTest {
             assertEquals("anthropic", task.path("provider").asText());
             assertEquals(method, task.path("authentication_method").asText());
             assertEquals("claude-sonnet-4-5", task.path("model").asText());
-            assertEquals("openai-codex", parent.getProvider());
+            assertEquals("openai", parent.getProvider());
+            assertTrue(parent.isOpenAiCodexFormat());
         }
     }
 

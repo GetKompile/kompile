@@ -67,10 +67,43 @@ public class KompileHttpClient {
         this.objectMapper = JsonUtils.standardMapper();
     }
 
+    private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(10);
+
+    /** Lazy holders for shared CLI HttpClients (GraalVM native-image safe). */
+    private static final class SharedHttpClients {
+        static final java.util.concurrent.ConcurrentHashMap<Duration, HttpClient> BY_TIMEOUT =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        static final java.util.concurrent.ConcurrentHashMap<Duration, HttpClient> REDIRECTING_BY_TIMEOUT =
+                new java.util.concurrent.ConcurrentHashMap<>();
+    }
+
+    /** Shared default HttpClient (10s connect timeout, no automatic redirects). */
+    public static HttpClient sharedHttpClient() {
+        return sharedHttpClient(DEFAULT_CONNECT_TIMEOUT);
+    }
+
+    /** Shared HttpClient keyed by connect timeout (no automatic redirects). */
+    public static HttpClient sharedHttpClient(Duration connectTimeout) {
+        Duration effective = connectTimeout == null ? DEFAULT_CONNECT_TIMEOUT : connectTimeout;
+        return SharedHttpClients.BY_TIMEOUT.computeIfAbsent(effective, t ->
+                HttpClient.newBuilder()
+                        .connectTimeout(t)
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .build());
+    }
+
+    /** Shared HttpClient keyed by connect timeout with {@link HttpClient.Redirect#NORMAL}. */
+    public static HttpClient sharedRedirectingHttpClient(Duration connectTimeout) {
+        Duration effective = connectTimeout == null ? DEFAULT_CONNECT_TIMEOUT : connectTimeout;
+        return SharedHttpClients.REDIRECTING_BY_TIMEOUT.computeIfAbsent(effective, t ->
+                HttpClient.newBuilder()
+                        .connectTimeout(t)
+                        .followRedirects(HttpClient.Redirect.NORMAL)
+                        .build());
+    }
+
     private static HttpClient newHttpClient() {
-        return HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        return sharedHttpClient();
     }
 
     /**

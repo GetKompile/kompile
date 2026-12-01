@@ -35,8 +35,15 @@ public final class SyncEntry {
     private final Kind kind;
     /** Logical identity for items that span several files (e.g. a skill package). */
     private final String unitId;
+    /** Whether the file carries a POSIX executable bit (used by process extension packages). */
+    private final boolean executable;
 
     public SyncEntry(String component, String relativePath, String sha256, long size, Kind kind, String unitId) {
+        this(component, relativePath, sha256, size, kind, unitId, false);
+    }
+
+    public SyncEntry(String component, String relativePath, String sha256, long size, Kind kind, String unitId,
+                     boolean executable) {
         this.component = Objects.requireNonNull(component, "component");
         Objects.requireNonNull(relativePath, "relativePath");
         // Validate the RAW input BEFORE normalization: silently rewriting a path
@@ -48,10 +55,16 @@ public final class SyncEntry {
         this.size = size;
         this.kind = Objects.requireNonNull(kind, "kind");
         this.unitId = unitId;
+        this.executable = executable;
     }
 
     public static SyncEntry file(String component, String relativePath, String sha256, long size, String unitId) {
-        return new SyncEntry(component, relativePath, sha256, size, Kind.FILE, unitId);
+        return new SyncEntry(component, relativePath, sha256, size, Kind.FILE, unitId, false);
+    }
+
+    public static SyncEntry file(String component, String relativePath, String sha256, long size, String unitId,
+                                 boolean executable) {
+        return new SyncEntry(component, relativePath, sha256, size, Kind.FILE, unitId, executable);
     }
 
     public static SyncEntry deletion(String component, String relativePath, String unitId) {
@@ -85,6 +98,10 @@ public final class SyncEntry {
 
     public String unitId() {
         return unitId;
+    }
+
+    public boolean executable() {
+        return executable;
     }
 
     public boolean isDeletion() {

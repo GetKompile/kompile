@@ -51,24 +51,18 @@ public record ActivitySourceRef(
             throw new IOException("Evidence path is missing");
         }
         Path root = permittedRoot.toAbsolutePath().normalize();
-        rejectSymlinkParents(root);
+        Path resolvedRoot = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                root, "Permitted evidence root contains a symbolic link");
         Path raw = Path.of(requested);
         Path candidate = (raw.isAbsolute() ? raw : root.resolve(raw)).normalize();
-        if (!candidate.startsWith(root)) throw new IOException("Evidence path escapes permitted root");
-        rejectSymlinkComponents(root, candidate);
-        if (Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
-            Path real = candidate.toRealPath(LinkOption.NOFOLLOW_LINKS);
-            if (!real.startsWith(root)) throw new IOException("Evidence path resolves outside permitted root");
+        Path resolvedCandidate = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(candidate);
+        if (!resolvedCandidate.startsWith(resolvedRoot)) throw new IOException("Evidence path escapes permitted root");
+        rejectSymlinkComponents(resolvedRoot, resolvedCandidate);
+        if (Files.exists(resolvedCandidate, LinkOption.NOFOLLOW_LINKS)) {
+            Path real = resolvedCandidate.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            if (!real.startsWith(resolvedRoot)) throw new IOException("Evidence path resolves outside permitted root");
         }
         return candidate;
-    }
-
-    private static void rejectSymlinkParents(Path root) throws IOException {
-        for (Path current = root; current != null; current = current.getParent()) {
-            if (Files.isSymbolicLink(current)) {
-                throw new IOException("Permitted evidence root contains a symbolic link");
-            }
-        }
     }
 
     private static void rejectSymlinkComponents(Path root, Path candidate) throws IOException {

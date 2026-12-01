@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat.exec;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.ChatCommandCatalog;
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.ChatSessionMetrics;
 import ai.kompile.cli.main.chat.ChatTitleGenerator;
@@ -125,6 +126,8 @@ public final class HeadlessPassthroughRunner {
                             "cancellation", "process-tree-kill")));
             if (command != null && command.isCommandOutcome()) {
                 events.accept(HeadlessRunEvent.commandOutcome(opts.sessionId(), command));
+                String renamed = HeadlessAgentRunner.renamedTitle(command);
+                if (renamed != null) events.accept(HeadlessRunEvent.sessionTitle(opts.sessionId(), renamed));
                 events.accept(HeadlessRunEvent.completed(opts.sessionId(), command.text(), command.exitCode(), 0));
                 writeAnswer(opts, out, command.text());
                 return new HeadlessAgentRunner.Result(command.exitCode(), command.text(), opts.sessionId());
@@ -526,13 +529,18 @@ public final class HeadlessPassthroughRunner {
             return new WebCommandResolver.Resolution(WebCommandResolver.Status.INTERACTION_REQUIRED, "/thinking",
                     "Thinking/effort: " + (config.getThinking() == null ? "framework default" : config.getThinking()), null, data);
         }
+        String slashName = raw.startsWith("/") ? raw.substring(1).split("\\s+", 2)[0].toLowerCase(Locale.ROOT) : "";
+        // Session-keyed reports and broadcasts read the same stores whichever harness ran the chat.
         if (raw.startsWith("/") && !raw.equals("/help") && !raw.equals("/skills")
-                && !raw.startsWith("/insights") && !raw.startsWith("/process"))
+                && !raw.startsWith("/insights") && !raw.startsWith("/process")
+                && !ChatCommandCatalog.answersInPassthrough(slashName))
             return unsupported(raw.split("\\s+", 2)[0], "This command requires the standard harness or terminal, not native web passthrough");
         if (input.workflowApprove() != null)
             return unsupported("/workflow", "Workflow controls are unsupported for native web passthrough");
+        // The native agent is no Kompile agent: reports read as the default local agent, which only reads.
+        String principalAgent = ChatCommandCatalog.answersInPassthrough(slashName) ? null : config.getPassthroughAgent();
         return WebCommandResolver.resolve(input, cwd,
-                new WebCommandResolver.RunPermissions(config.getPassthroughAgent(), null, opts.autoApproveTools()));
+                new WebCommandResolver.RunPermissions(principalAgent, null, opts.autoApproveTools()));
     }
 
     /** The framework's effort levels for the selected model, from its live model metadata, like the new-chat wizard. */

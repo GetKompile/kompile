@@ -4,7 +4,7 @@
     <p>Configure the service this standalone Chat package uses for local model inference.</p>
   </header>
 
-  <mat-card>
+  <mat-card *ngIf="!harnessMode">
     <mat-card-header>
       <mat-icon mat-card-avatar>model_training</mat-icon>
       <mat-card-title>Model Staging</mat-card-title>
@@ -32,6 +32,66 @@
         <mat-spinner *ngIf="saving" diameter="18"></mat-spinner>
         <mat-icon *ngIf="!saving">save</mat-icon>
         Save connection
+      </button>
+    </mat-card-actions>
+  </mat-card>
+
+  <mat-card class="cli-auth-card">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>vpn_key</mat-icon>
+      <mat-card-title>Provider Accounts &amp; Sign-In</mat-card-title>
+      <mat-card-subtitle>Antigravity (agy), Claude Code, OpenAI, GitHub Copilot, and API keys</mat-card-subtitle>
+    </mat-card-header>
+    <mat-card-content>
+      <p>
+        Sign in to native CLIs, complete OAuth flows, save API keys, and switch active credentials
+        through the local Kompile CLI credential store.
+      </p>
+    </mat-card-content>
+    <mat-card-actions align="end">
+      <button mat-flat-button color="primary" (click)="openProviderAuth()">
+        <mat-icon>login</mat-icon>
+        Manage Accounts &amp; Sign-In
+      </button>
+    </mat-card-actions>
+  </mat-card>
+
+  <mat-card class="cli-auth-card">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>hub</mat-icon>
+      <mat-card-title>Harness Sources, Peers &amp; Blob Stores</mat-card-title>
+      <mat-card-subtitle>External CLI transcripts, TLS peers, local directories, and S3/filesystem blob stores</mat-card-subtitle>
+    </mat-card-header>
+    <mat-card-content>
+      <p>
+        Discover and attach local harnesses, pair TLS peers, configure blob stores, browse and
+        search memories or transcripts, and pull or push portable components.
+      </p>
+    </mat-card-content>
+    <mat-card-actions align="end">
+      <button mat-stroked-button color="primary" (click)="openSourcesAndPeers()">
+        <mat-icon>hub</mat-icon>
+        Open Sources &amp; Peers
+      </button>
+    </mat-card-actions>
+  </mat-card>
+
+  <mat-card class="cli-auth-card">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>memory</mat-icon>
+      <mat-card-title>Processes &amp; Subagents Manager</mat-card-title>
+      <mat-card-subtitle>Live background commands, logs, subagent runs, durable children, and runtime limits</mat-card-subtitle>
+    </mat-card-header>
+    <mat-card-content>
+      <p>
+        Monitor running background processes, tail logs, terminate stuck jobs, inspect durable
+        subagent conversations and token breakdowns, and configure process and subagent limits.
+      </p>
+    </mat-card-content>
+    <mat-card-actions align="end">
+      <button mat-stroked-button color="primary" (click)="openProcessesManager()">
+        <mat-icon>memory</mat-icon>
+        Open Processes &amp; Subagents
       </button>
     </mat-card-actions>
   </mat-card>

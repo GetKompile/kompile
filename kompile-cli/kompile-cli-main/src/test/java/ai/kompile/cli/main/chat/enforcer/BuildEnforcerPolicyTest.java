@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.enforcer;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -28,6 +29,14 @@ import static org.junit.jupiter.api.Assertions.*;
  * are evaluated with the same gate.
  */
 class BuildEnforcerPolicyTest {
+
+    @BeforeEach
+    void forceEnable() {
+        // Hermetic: default enablement reads ~/.kompile/harness-config.json, which varies
+        // per machine (buildEnforcerEnabled:false here). These tests pin the ON state.
+        BuildEnforcerPolicy.testOverride = true;
+        BuildEnforcerPolicy.resetCache();
+    }
 
     @AfterEach
     void restoreToggle() {

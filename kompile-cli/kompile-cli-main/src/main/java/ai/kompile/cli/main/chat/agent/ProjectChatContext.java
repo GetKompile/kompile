@@ -30,7 +30,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
  * Immutable project instructions and skills loaded for one chat working directory.
@@ -44,8 +47,10 @@ public final class ProjectChatContext {
     private final String agentsMdContent;
     private final String claudeAgentsMdContent;
     private final List<Path> agentsMdFiles;
+    private final AgentsMdLoader agentsLoader;
     private final SkillRegistry skillRegistry;
     private final String skillsContent;
+    private final String graphInventoryContent;
     private final boolean workspaceInstructions;
 
     private ProjectChatContext(Path workingDirectory, SkillRegistry skillRegistry) {
@@ -60,14 +65,17 @@ public final class ProjectChatContext {
             this.agentsMdContent = "";
             this.claudeAgentsMdContent = "";
             this.agentsMdFiles = List.of();
+            this.agentsLoader = null;
             this.skillsContent = "";
+            this.graphInventoryContent = "";
             return;
         }
-        AgentsMdLoader agentsLoader = new AgentsMdLoader(this.workingDirectory);
+        this.agentsLoader = new AgentsMdLoader(this.workingDirectory);
         this.agentsMdContent = agentsLoader.load();
         this.claudeAgentsMdContent = agentsLoader.load(file -> !nativeClaudeImports(file));
         this.agentsMdFiles = List.copyOf(agentsLoader.listFiles());
         this.skillsContent = SkillsMarkdownGenerator.generateCompact(skillRegistry.all());
+        this.graphInventoryContent = ProjectGraphInventory.renderSummary(this.workingDirectory);
         int maxChars = Integer.getInteger(
                 "kompile.chat.maxProjectContextChars", DEFAULT_MAX_CONTEXT_CHARS);
         int totalChars = agentsMdContent.length()
@@ -121,19 +129,100 @@ public final class ProjectChatContext {
 
     /** Native Claude also loads CLAUDE.md imports; don't append the same AGENTS.md twice. */
     public String renderSystemPrompt(boolean nativeClaude) {
+        return render(nativeClaude, false);
+    }
+
+    /**
+     * A Kompile worker's fragment: the same instructions, with a skills section that says how
+     * a worker loads a skill (through Kompile, on every route, so each load is measured).
+     * AGENTS.md carries only the files {@link #workerAgentsMd} sends on this runtime.
+     */
+    public String renderWorkerSystemPrompt(String runtime, String mode) {
+        List<Path> sent = workerAgentsMd(runtime, mode).sent();
+        return render(workerAgentsMdContent(sent::contains), true);
+    }
+
+    /** Which AGENTS.md files Kompile sends a worker, and which its runtime loads on its own. */
+    public record WorkerAgentsMdFiles(List<Path> sent, List<Path> runtimeLoaded) { }
+
+    /** See {@link WorkerAgentsMd} for the modes and which runtime loads what. */
+    public WorkerAgentsMdFiles workerAgentsMd(String runtime, String mode) {
+        List<Path> sent = new ArrayList<>();
+        List<Path> runtimeLoaded = new ArrayList<>();
+        for (Path file : agentsMdFiles) {
+            boolean loadedByRuntime = loadedByRuntime(runtime, file);
+            if (loadedByRuntime) runtimeLoaded.add(file);
+            boolean send = switch (mode) {
+                case WorkerAgentsMd.INCLUDE -> true;
+                case WorkerAgentsMd.SKIP -> false;
+                default -> !loadedByRuntime;
+            };
+            if (send) sent.add(file);
+        }
+        return new WorkerAgentsMdFiles(List.copyOf(sent), List.copyOf(runtimeLoaded));
+    }
+
+    private boolean loadedByRuntime(String runtime, Path file) {
+        if (isKompileGlobal(file)) return false;
+        if (WorkerAgentsMd.loadsProjectAgentsMd(runtime)) return true;
+        return WorkerAgentsMd.CLAUDE_CODE.equals(runtime) && nativeClaudeImports(file);
+    }
+
+    private String workerAgentsMdContent(Predicate<Path> send) {
+        return agentsLoader == null ? "" : agentsLoader.load(send);
+    }
+
+    private String render(boolean nativeClaude, boolean worker) {
+        return render(nativeClaude ? claudeAgentsMdContent : agentsMdContent, worker);
+    }
+
+    private String render(String agentsContent, boolean worker) {
         StringBuilder prompt = new StringBuilder(workspaceInstructions ? KompileToolGuidance.PROMPT : "");
-        String projectInstructions = stripLeakedManagedBlocks(
-                nativeClaude ? claudeAgentsMdContent : agentsMdContent);
+        String projectInstructions = stripLeakedManagedBlocks(agentsContent);
         if (!projectInstructions.isBlank()) {
             prompt.append("\n\n# Project Instructions (from AGENTS.md)\n\n")
                     .append(projectInstructions);
         }
-        String skillsPrompt = renderSkillsPrompt();
+        String skillsPrompt = worker ? renderWorkerSkillsPrompt() : renderSkillsPrompt();
         if (!skillsPrompt.isBlank()) {
             if (prompt.length() > 0) prompt.append("\n\n");
             prompt.append(skillsPrompt);
         }
+        if (graphInventoryContent != null && !graphInventoryContent.isBlank()) {
+            if (prompt.length() > 0) prompt.append("\n\n");
+            prompt.append(graphInventoryContent);
+        }
         return prompt.toString();
+    }
+
+    /**
+     * The pieces {@link #renderWorkerSystemPrompt} is built from, each with where it was loaded
+     * from, for a worker's token breakdown.
+     */
+    public List<SubagentBreakdown.Section> promptSections(String runtime, String mode) {
+        List<SubagentBreakdown.Section> sections = new ArrayList<>();
+        if (workspaceInstructions) {
+            sections.add(new SubagentBreakdown.Section("Kompile tool guidance", "built-in (KompileToolGuidance)",
+                    KompileToolGuidance.PROMPT.length()));
+        }
+        List<Path> sent = workerAgentsMd(runtime, mode).sent();
+        String projectInstructions = stripLeakedManagedBlocks(workerAgentsMdContent(sent::contains));
+        if (!projectInstructions.isBlank()) {
+            String sources = sent.stream().map(Path::toString)
+                    .collect(Collectors.joining(", "));
+            sections.add(new SubagentBreakdown.Section("AGENTS.md", sources + " (mode " + mode + ")",
+                    projectInstructions.length()));
+        }
+        String skillsPrompt = renderWorkerSkillsPrompt();
+        if (!skillsPrompt.isBlank()) {
+            sections.add(new SubagentBreakdown.Section("skills catalog",
+                    skillRegistry.all().size() + " skills (names + descriptions)", skillsPrompt.length()));
+        }
+        if (graphInventoryContent != null && !graphInventoryContent.isBlank()) {
+            sections.add(new SubagentBreakdown.Section("project knowledge graphs",
+                    "data/crawls/*/graph.kgraph manifests", graphInventoryContent.length()));
+        }
+        return sections;
     }
 
     /**
@@ -141,9 +230,30 @@ public final class ProjectChatContext {
      * Keep instructions for every uncertain case (nested imports, examples, unreadable
      * files, global Kompile instructions outside this directory hierarchy).
      */
+    /**
+     * The AGENTS.md files a worker's runtime loads on its own, with their size, so the
+     * breakdown can name them inside what the runtime added.
+     */
+    public List<SubagentBreakdown.Section> runtimeLoadedSections(String runtime, String mode) {
+        List<SubagentBreakdown.Section> sections = new ArrayList<>();
+        for (Path file : workerAgentsMd(runtime, mode).runtimeLoaded()) {
+            try {
+                sections.add(new SubagentBreakdown.Section("AGENTS.md (" + WorkerAgentsMd.label(runtime) + " loads it)",
+                        file.toString(), Files.readString(file).strip().length()));
+            } catch (IOException unreadable) {
+                // The runtime cannot read it either.
+            }
+        }
+        return sections;
+    }
+
+    private static boolean isKompileGlobal(Path agentsFile) {
+        return agentsFile.equals(KompileHome.homeDirectory().toPath().resolve("AGENTS.md")
+                .toAbsolutePath().normalize());
+    }
+
     private boolean nativeClaudeImports(Path agentsFile) {
-        if (agentsFile.equals(KompileHome.homeDirectory().toPath().resolve("AGENTS.md")
-                .toAbsolutePath().normalize())) return false;
+        if (isKompileGlobal(agentsFile)) return false;
         Path parent = agentsFile.toAbsolutePath().normalize().getParent();
         if (parent == null || !workingDirectory.startsWith(parent)) return false;
         Path claudeFile = parent.resolve("CLAUDE.md");
@@ -194,6 +304,16 @@ public final class ProjectChatContext {
                 SystemPromptManager.MANAGED_PROMPT_BEGIN, SystemPromptManager.MANAGED_PROMPT_END);
         return ManagedBlockOwnership.stripManagedBlocks(withoutSystemPrompt,
                 SkillsInjection.SKILLS_BEGIN_PREFIX, SkillsInjection.SKILLS_END_PREFIX);
+    }
+
+    /** The skills section of a worker's prompt: the catalog plus how to load one when the task needs it. */
+    public String renderWorkerSkillsPrompt() {
+        if (skillsContent == null || skillsContent.isBlank()) return "";
+        return "# Kompile Skills\n\n"
+                + "Load a skill's full instructions only when your task needs them: call the "
+                + "`skill_manager` tool with action=get_skill name=<skill> (load skill_manager through "
+                + "your tool loader first if it is not listed). Slash commands do not exist here.\n\n"
+                + skillsContent.strip();
     }
 
     public String renderSkillsPrompt() {

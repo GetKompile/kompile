@@ -15,9 +15,23 @@ import java.util.Objects;
 final class SyncPaths {
     private static final List<String> SETTINGS = List.of(
             "codex/config.toml", "claude/settings.json", "claude/settings.local.json",
-            "claude/global-state.json");
+            "claude/global-state.json",
+            "gemini/settings.json", "opencode/config.json", "opencode/opencode.json",
+            "qwen/settings.json", "pi/settings.json", "agy/settings.json");
     private static final List<String> CREDENTIALS = List.of(
-            "codex/auth.json", "claude/.credentials.json");
+            "codex/auth.json", "claude/.credentials.json",
+            "gemini/oauth_creds.json", "opencode/auth.json", "pi/auth.json");
+    /** Machine-bound config files under ~/.kompile/config that are never synced across hosts. */
+    private static final java.util.Set<String> MACHINE_BOUND_CONFIGS = java.util.Set.of(
+            "nd4j-environment-config.json",
+            "subprocess-backend-config.json",
+            "gpu-limits.json",
+            "hardware-profile.json",
+            "local-serving.json",
+            "auth.json",
+            "credentials.json",
+            "peer-identity.json",
+            "instance-registry.json");
 
     private final Path scopeRoot;
     private final String scope;
@@ -50,7 +64,7 @@ final class SyncPaths {
 
     static SyncPaths configured(Path root, String scope, Path explicitUserHome) {
         if (explicitUserHome != null) return new SyncPaths(root, scope, explicitUserHome);
-        Path home = Path.of(System.getProperty("user.home"));
+        Path home = ai.kompile.cli.common.KompileHome.userHomeDirectory();
         String codex = System.getProperty("kompile.codex.home");
         if (codex == null || codex.isBlank()) codex = System.getenv("CODEX_HOME");
         String claude = System.getenv("CLAUDE_CONFIG_DIR");
@@ -63,13 +77,15 @@ final class SyncPaths {
 
     static Path expandHome(Path path) {
         if (!path.isAbsolute() && path.getNameCount() > 0 && path.getName(0).toString().equals("~")) {
-            Path home = Path.of(System.getProperty("user.home"));
+            Path home = ai.kompile.cli.common.KompileHome.userHomeDirectory();
             return path.getNameCount() == 1 ? home : home.resolve(path.subpath(1, path.getNameCount()));
         }
         return path;
     }
 
     String scope() { return scope; }
+
+    Path scopeRoot() { return scopeRoot; }
 
     /** Stable profile identity, never credential contents. */
     String mountIdentity() {
@@ -101,10 +117,24 @@ final class SyncPaths {
                 // Claude's default global preferences/MCP state lives BESIDE .claude.
                 // With CLAUDE_CONFIG_DIR it lives in that directory as .claude.json.
                 path = claudeGlobalState;
+            } else if (name.startsWith("codex/")) {
+                path = codexHome.resolve(name.substring("codex/".length()));
+            } else if (name.startsWith("claude/")) {
+                path = claudeHome.resolve(name.substring("claude/".length()));
+            } else if (name.startsWith("gemini/")) {
+                path = userHome.resolve(".gemini").resolve(name.substring("gemini/".length()));
+            } else if (name.equals("opencode/auth.json")) {
+                path = userHome.resolve(".local").resolve("share").resolve("opencode").resolve("auth.json");
+            } else if (name.startsWith("opencode/")) {
+                path = userHome.resolve(".config").resolve("opencode").resolve(name.substring("opencode/".length()));
+            } else if (name.startsWith("qwen/")) {
+                path = userHome.resolve(".qwen").resolve(name.substring("qwen/".length()));
+            } else if (name.startsWith("pi/")) {
+                path = userHome.resolve(".pi").resolve("agent").resolve(name.substring("pi/".length()));
+            } else if (name.startsWith("agy/")) {
+                path = userHome.resolve(".agy").resolve(name.substring("agy/".length()));
             } else {
-                int slash = name.indexOf('/');
-                Path root = name.startsWith("codex/") ? codexHome : claudeHome;
-                path = root.resolve(name.substring(slash + 1));
+                continue;
             }
             paths.put(name, path);
         }
@@ -117,6 +147,11 @@ final class SyncPaths {
             case SyncCatalog.CREDENTIALS -> "auth.json".equals(path);
             case SyncCatalog.TRANSCRIPTS -> path.matches("[A-Za-z0-9][A-Za-z0-9._-]*\\.txt");
             case SyncCatalog.JUDGE_RECORDS -> path.matches("[A-Za-z0-9][A-Za-z0-9._-]*/judgements\\.jsonl");
+            case SyncCatalog.CONFIG -> path.endsWith(".json")
+                    && !path.contains("..")
+                    && !path.startsWith(".")
+                    && !path.contains("/.")
+                    && !MACHINE_BOUND_CONFIGS.contains(path.toLowerCase(java.util.Locale.ROOT));
             default -> true;
         };
     }
@@ -142,9 +177,7 @@ final class SyncPaths {
     }
 
     static void rejectLinks(Path path) throws IOException {
-        for (Path p = path.toAbsolutePath().normalize(); p != null; p = p.getParent()) {
-            if (Files.isSymbolicLink(p)) throw new IOException("Symlinks are not allowed in sync paths: " + p);
-        }
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlinks are not allowed in sync paths");
     }
 
     byte[] read(SyncEntry entry) throws IOException {
@@ -167,7 +200,8 @@ final class SyncPaths {
 
     /** Traverse from the filesystem root using anchored, no-follow directory handles. */
     static java.nio.file.SecureDirectoryStream<Path> secureParent(Path target) throws IOException {
-        Path absolute = target.toAbsolutePath().normalize();
+        Path absolute = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                target, "Symlinks are not allowed in sync paths");
         var current = requireSecure(Files.newDirectoryStream(absolute.getRoot()));
         try {
             for (Path segment : absolute.getRoot().relativize(absolute.getParent())) {
@@ -213,8 +247,10 @@ final class SyncPaths {
         }
         // Random, privately created temporary files: never follow a predictable .tmp symlink.
         boolean posix = Files.getFileStore(target.getParent()).supportsFileAttributeView("posix");
+        String perms = (entry.executable() && SyncCatalog.EXTENSIONS.equals(entry.component()))
+                ? "rwx------" : "rw-------";
         Path tmp = posix ? Files.createTempFile(target.getParent(), ".kompile-sync-", ".tmp",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(perms)))
                 : Files.createTempFile(target.getParent(), ".kompile-sync-", ".tmp");
         try {
             Files.write(tmp, bytes);

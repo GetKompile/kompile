@@ -2,7 +2,9 @@ package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.FakeClaudeCode;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -18,6 +20,15 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(20)
 @TemporaryUserHome
 class ChatToolBoundaryQueueTest {
+
+    /** The scripted provider runs tools before memory; the memory mandate is tested elsewhere. */
+    @BeforeEach
+    void optOutOfMemoryMandate() throws Exception {
+        EnforcerConfig optOut = new EnforcerConfig();
+        optOut.setMemoryBeforeResponse(false);
+        optOut.saveUser();
+    }
+
     @TempDir Path directory;
 
     private static <T> T field(ChatRepl repl, String name, Class<T> type) throws Exception {

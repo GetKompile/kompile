@@ -78,7 +78,7 @@ public class Info implements Callable<Integer> {
     }
 
     public static File homeDirectory() {
-        return new File(System.getProperty("user.home"), ".kompile");
+        return KompileHome.homeDirectory();
     }
 
     public static File mavenDirectory() {

@@ -5,6 +5,8 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.auth.ManagedCredential;
+import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import ai.kompile.modelmanager.KompileModelManager;
@@ -16,6 +18,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -95,8 +98,7 @@ public final class KompileLocalModels {
             return manager.getPipelineModelDirectory(repo);
         }
         if (progress != null) progress.accept("Downloading " + repo + " from HuggingFace…");
-        String effectiveToken = firstNonBlank(token,
-                System.getenv("HF_TOKEN"), System.getenv("HUGGING_FACE_HUB_TOKEN"));
+        String effectiveToken = resolveHuggingFaceToken(token, null);
         Path directory = manager.downloadPipelineModel(
                 repo, revision, effectiveToken,
                 message -> {
@@ -104,6 +106,32 @@ public final class KompileLocalModels {
                 });
         if (progress != null) progress.accept("Downloaded " + repo);
         return directory;
+    }
+
+    /**
+     * Resolve a HuggingFace token from explicit input, caller environment, Kompile's
+     * existing {@link CredentialStore} ({@code huggingface}), or process env vars.
+     */
+    public static String resolveHuggingFaceToken(String explicitToken, Map<String, String> environment) {
+        String direct = firstNonBlank(
+                explicitToken,
+                environment == null ? null : environment.get("HF_TOKEN"),
+                environment == null ? null : environment.get("HUGGING_FACE_HUB_TOKEN"));
+        if (direct != null) {
+            return direct;
+        }
+        try {
+            ManagedCredential stored = CredentialStore.create().read("huggingface");
+            if (stored != null) {
+                String storedToken = firstNonBlank(stored.getKey(), stored.getAccess());
+                if (storedToken != null) {
+                    return storedToken;
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Fall back cleanly to environment variables if auth store is unreadable.
+        }
+        return firstNonBlank(System.getenv("HF_TOKEN"), System.getenv("HUGGING_FACE_HUB_TOKEN"));
     }
 
     /** Whether this string is an {@code owner/model} HuggingFace repository id. */

@@ -100,6 +100,8 @@ export function harnessAgentUsage(entry: HarnessActivityEntry): string {
   if (!metadata['input_tokens'] && metadata['total_tokens']) usage = `Σ${metadata['total_tokens']} total (provider)`;
   const streaming = metadata['stream_output_tokens'];
   if (streaming && streaming !== '0') usage += ` · ~${streaming} streaming out (estimated)`;
+  const modelTime = formatProcessDuration(Number(metadata['active_ms']));
+  if (Number(metadata['active_ms']) > 0 && modelTime) usage += ` · model time ${modelTime}`;
   return usage;
 }
 
@@ -113,7 +115,17 @@ export function isHarnessAgent(entry: HarnessActivityEntry): boolean {
 export function harnessAgentDetails(entry: HarnessActivityEntry): { label: string; value: string }[] {
   const labels: Record<string, string> = { authentication: 'Authentication', thinking: 'Thinking', source: 'Source',
     cache_read_tokens: 'Cache read tokens', cache_creation_tokens: 'Cache write tokens', total_tokens: 'Total tokens (provider)',
-    tool_uses: 'Tool uses', context_tokens: 'Last input tokens' };
+    tool_uses: 'Tool uses', context_tokens: 'Last input tokens', budget_state: 'Budget state' };
+  // Budget and model-time keys arrive as raw counters; show them in the units /subagent-config uses.
+  const values: Record<string, (value: string) => string> = {
+    active_ms: value => formatProcessDuration(Number(value)) || value,
+    budget_pct: value => `${value}%`,
+    time_limit_min: value => `${value} min`,
+  };
+  const valueLabels: Record<string, string> = { active_ms: 'Model time', budget_pct: 'Budget used', time_limit_min: 'Model time limit' };
   return processDetailRows(entry).filter(row => !['vendor', 'provider', 'model', 'input_tokens', 'output_tokens', 'stream_output_tokens'].includes(row.label))
-    .map(row => ({ ...row, label: labels[row.label] || row.label }));
+    .map(row => ({
+      label: valueLabels[row.label] || labels[row.label] || row.label,
+      value: values[row.label] ? values[row.label](row.value) : row.value,
+    }));
 }

@@ -2,6 +2,7 @@ package ai.kompile.cli.main.chat.exec;
 
 import ai.kompile.cli.main.chat.ChatCommand;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
@@ -193,6 +194,11 @@ class WebWorkflowApprovalTest {
     }
 
     private void setUp(Path project) throws Exception {
+        // The request counts below are the workflow contract; the fake model never calls
+        // memory, so opt out of the default-on memory mandate (AgenticChatLoopMemoryMandateTest).
+        EnforcerConfig memoryOptOut = new EnforcerConfig();
+        memoryOptOut.setMemoryBeforeResponse(false);
+        memoryOptOut.save(project);
         server = fakeModel();
         // A saved project chat keeps every run off any provider key in the environment.
         new ChatConfig("custom", null, "lead-model", "http://127.0.0.1:" + server.getAddress().getPort())

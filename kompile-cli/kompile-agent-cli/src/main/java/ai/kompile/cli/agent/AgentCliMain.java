@@ -56,6 +56,7 @@ public class AgentCliMain implements Callable<Integer> {
     }
 
     public static void main(String... args) {
+        ai.kompile.cli.common.KompileHome.normalizeUserHomeProperty();
         int exitCode = new CommandLine(new AgentCliMain()).execute(args);
         System.exit(exitCode);
     }

@@ -144,9 +144,14 @@ public class ServiceManager {
         System.out.println("  Command: " + String.join(" ", command));
 
         File[] logFiles = componentLogFiles(componentId);
-        File logDir = logFiles[0].getParentFile();
-        if (!logDir.exists() && !logDir.mkdirs() && !logDir.isDirectory()) {
-            throw new IOException("Failed to create log directory: " + logDir.getAbsolutePath());
+        java.nio.file.Path logDirPath = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(logFiles[0].getParentFile().toPath());
+        File logDir = logDirPath.toFile();
+        if (!java.nio.file.Files.isDirectory(logDirPath)) {
+            try {
+                java.nio.file.Files.createDirectories(logDirPath);
+            } catch (IOException e) {
+                throw new IOException("Failed to create log directory: " + logDirPath + " (" + e.getMessage() + ")", e);
+            }
         }
 
         // Start process

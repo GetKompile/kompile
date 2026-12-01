@@ -166,6 +166,8 @@ public class ToolRegistryFactory {
         registry.register(new EditBatchTool(coordinationManager));
         registry.register(new PatchTool(coordinationManager));
         registry.register(new EditPatchTool(coordinationManager));
+        registry.register(new DraftTool(coordinationManager));
+        registry.register(new DraftBatchTool(coordinationManager));
 
         // Search tools
         registry.register(new GrepTool());
@@ -210,6 +212,9 @@ public class ToolRegistryFactory {
         registry.register(new JudgeControlTool());
         registry.register(new HooksTool());
         registry.register(new PeerTool(coordinationManager));
+        registry.register(new HarnessManagerTool(coordinationManager));
+        registry.register(new OnboardingTool(coordinationManager));
+        registry.register(new SourcesTool());
         registry.register(new TestMilestoneTool());
         registry.register(new IncidentTool());
 
@@ -231,7 +236,11 @@ public class ToolRegistryFactory {
         registry.register(new TranscriptSearchTool());
         registry.register(new ConversationImportTool());
         registerShared(registry, highMemoryGuard, sharedTools, "knowledge_search", "knowledge_status");
+        if (registry.get("knowledge_status") == null) {
+            registry.register(new FallbackKnowledgeStatusTool(baseUrl));
+        }
         registry.register(new DiffIndexTool(baseUrl, objectMapper));
+        registry.register(new CostTool(objectMapper));
         registry.register(new ToolCallCatalogTool());
         // Crawls and graphs are read from where the crawl and knowledge-graph tools read them.
         registry.register(new InsightsTool(crawlBaseUrl, baseUrl));
@@ -259,6 +268,7 @@ public class ToolRegistryFactory {
                 "graph_bayes", "graph_embeddings", "graph_simulate");
         registry.register(new MemoryTool());
         registry.register(new GcTool(objectMapper));
+        registry.register(new BlobStoreTool(objectMapper));
 
         // Provider-neutral lifecycle tools that do not own background workers.
         registry.register(new SkillManagerTool(objectMapper, resolvedWorkingDirectory));
@@ -334,9 +344,10 @@ public class ToolRegistryFactory {
     private static void registerShared(ToolRegistry registry, HighMemoryToolCallGuard guard,
                                        ToolExtensionLoader sharedTools, String... ids) {
         for (String id : ids) {
-            var contribution = sharedTools.contribution(id);
-            if (contribution.chatHighMemoryGuard()) registerGuarded(registry, guard, contribution.tool());
-            else registry.register(contribution.tool());
+            var contribution = sharedTools.contributionIfPresent(id);
+            if (contribution.isEmpty()) continue;
+            if (contribution.get().chatHighMemoryGuard()) registerGuarded(registry, guard, contribution.get().tool());
+            else registry.register(contribution.get().tool());
         }
     }
 

@@ -230,16 +230,17 @@ public final class GeminiCodeAssistOAuthFlow implements OAuthProviderFlow {
         }
         Map<String, String> metadata = OAuthCredentialIdentity.tokenMetadata(PROVIDER_ID, body, previous);
         metadata.put("clientId", clientId);
-        String email = fetchAccountEmail(access);
-        if (email != null) {
-            metadata.put("email", email);
-        }
+        fetchAccount(access, metadata);
         return OAuthCredentialIdentity.normalize(PROVIDER_ID, ManagedCredential.oauth(
                 access, refreshToken, OAuthSupport.expiryFromNow(expires, 0L), metadata));
     }
 
-    /** Best-effort account label for the credential list; never fails the login. */
-    private String fetchAccountEmail(String accessToken) {
+    /**
+     * Best-effort account label for the credential list (the email) and the Google account id
+     * ({@code id}, the OIDC {@code sub}) as {@code subject} when the token response named none:
+     * usage is attributed to it. Never fails the login.
+     */
+    private void fetchAccount(String accessToken, Map<String, String> metadata) {
         try {
             OAuthSupport.Response response = http.send(new OAuthSupport.Request(
                     "GET",
@@ -249,16 +250,17 @@ public final class GeminiCodeAssistOAuthFlow implements OAuthProviderFlow {
                             "Accept", "application/json"),
                     ""));
             if (!response.success()) {
-                return null;
+                return;
             }
             JsonNode body = OAuthSupport.json(response, "Google account lookup");
             String email = OAuthSupport.optionalText(body, "email");
-            return email == null || email.isBlank() ? null : email;
+            if (email != null && !email.isBlank()) metadata.put("email", email);
+            String id = OAuthSupport.optionalText(body, "id");
+            if (id != null && id.matches("[0-9]{1,64}")) metadata.putIfAbsent("subject", id);
         } catch (IOException | InterruptedException lookupFailure) {
             if (lookupFailure instanceof InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }
-            return null;
         }
     }
 }

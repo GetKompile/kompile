@@ -7,6 +7,7 @@ package ai.kompile.cli.main.chat;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.AttachmentInput;
+import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
 import ai.kompile.cli.main.chat.config.FailureKind;
 import ai.kompile.cli.main.chat.config.ProviderActivityListener;
@@ -43,8 +44,8 @@ import java.util.Set;
  * <p>Two distinct concerns, deliberately kept apart:</p>
  * <ul>
  *   <li><b>User intent</b> — the ladder itself, loaded from layered config
- *       (global → project → session, the {@code ChatUiConfig} precedence) so a
- *       project default applies everywhere and one session can override it
+ *       (global {@code ~/.kompile/model-ladder.json} → session) so a user
+ *       default applies across projects and one session can override it
  *       without rewriting the user's primary model.</li>
  *   <li><b>Runtime failover state</b> — the active rung, per-rung cooldowns and
  *       a bounded switch history, persisted beside it. A failover must never
@@ -103,6 +104,11 @@ public final class SessionModelLadder {
             thinking = thinking == null || thinking.isBlank() ? null : thinking.trim();
             authenticationMethod = authenticationMethod == null || authenticationMethod.isBlank()
                     ? null : authenticationMethod.trim();
+            // A rung saved under OpenAI's retired ChatGPT provider id is openai + oauth.
+            if (ChatConfig.isLegacyOpenAiSubscriptionProvider(provider)) {
+                provider = "openai";
+                authenticationMethod = "oauth";
+            }
         }
 
         public ModelRung(String provider, String model, String credentialName, String label,
@@ -216,13 +222,19 @@ public final class SessionModelLadder {
 
     /**
      * Load the effective ladder for a session. Later layers override earlier
-     * ones: a session file wins over the project ladder, which wins over the
-     * global default. An unreadable layer is ignored rather than fatal.
+     * ones: a session file wins over the global default under {@code ~/.kompile}.
+     * A legacy project ladder file is read only as a fallback when no global
+     * ladder exists yet, and edits never write back to a project path.
+     * An unreadable layer is ignored rather than fatal.
      */
     public static SessionModelLadder load(String sessionId, Path projectRoot) {
         List<Path> layers = new ArrayList<>();
-        layers.add(globalPath());
-        if (projectRoot != null) layers.add(projectPath(projectRoot));
+        Path global = globalPath();
+        if (!Files.exists(global) && projectRoot != null) {
+            Path legacy = projectPath(projectRoot);
+            if (Files.exists(legacy)) layers.add(legacy);
+        }
+        layers.add(global);
         Path sessionLayer = sessionId == null ? null : sessionPath(sessionId);
         if (sessionLayer != null) layers.add(sessionLayer);
         return load(layers, Clock.systemDefaultZone());

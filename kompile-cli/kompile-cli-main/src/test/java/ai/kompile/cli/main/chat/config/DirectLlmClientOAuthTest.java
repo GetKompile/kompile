@@ -3,6 +3,7 @@ package ai.kompile.cli.main.chat.config;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.tools.ReadTool;
 import ai.kompile.cli.main.chat.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -30,6 +31,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+// The judge fixtures answer 400 on purpose; without a temp home every run wrote real
+// failure dumps into ~/.kompile/logs/llm-failures and evicted genuine post-mortems.
+@TemporaryUserHome
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class DirectLlmClientOAuthTest {
     @TempDir
@@ -137,6 +141,55 @@ class DirectLlmClientOAuthTest {
                 int tight = requests.get(1).path("max_tokens").asInt();
                 assertTrue(tight > 1_024 && tight <= 4_096,
                         "expected a window-tightened budget, got " + tight);
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /**
+     * The Anthropic mirror of the z.ai regression: the main chat request must carry
+     * the model's resolved output ceiling (the same wireMaxOutputTokens the OpenAI
+     * path honors), not a static 8192 clamp. A clamp below the real ceiling cuts
+     * large tool_use blocks mid-arguments, so the outer replay loop regenerates the
+     * identical truncated response until its attempt budget dies. Unknown models
+     * keep the 8192 fallback — Anthropic requires max_tokens on every request.
+     */
+    @Test
+    void anthropicWireMaxTokensUsesFullCeilingThenTightensPerRequest() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        List<JsonNode> requests = new ArrayList<>();
+        HttpServer server = server("/v1/messages", exchange -> {
+            requests.add(mapper.readTree(exchange.getRequestBody()));
+            respondSse(exchange,
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n"
+                            + "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\"}}\n\n"
+                            + "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+                            + "data: {\"type\":\"content_block_stop\"}\n\n"
+                            + "data: {\"type\":\"message_stop\"}\n\n");
+        });
+        try {
+            ChatConfig config = new ChatConfig(
+                    "anthropic", "test-key", "claude-sonnet-5-5", baseUrl(server));
+            try (DirectLlmClient client = new DirectLlmClient(config, mapper)) {
+                client.setOutputConsumer(ignored -> { });
+                client.setContextWindowTokens(204_800);
+                client.setWireMaxOutputTokens(64_000);
+
+                // Small input rides the full ceiling — big tool_use edits never truncate.
+                client.streamChat("hi", "system", null, null);
+                assertEquals(64_000, requests.get(0).path("max_tokens").asInt());
+
+                // Near the window the budget shrinks to what actually fits.
+                client.streamChat("x".repeat(800_000), "system", null, null);
+                int tight = requests.get(1).path("max_tokens").asInt();
+                assertTrue(tight > 1_024 && tight <= 4_096,
+                        "expected a window-tightened budget, got " + tight);
+
+                // No resolved ceiling (unknown model) keeps the historical fallback.
+                client.setWireMaxOutputTokens(0);
+                client.streamChat("hi", "system", null, null);
+                assertEquals(8_192, requests.get(2).path("max_tokens").asInt());
             }
         } finally {
             server.stop(0);
@@ -302,13 +355,20 @@ class DirectLlmClientOAuthTest {
         });
         try {
             ChatConfig config = new ChatConfig("zai", "key", "glm-5.3", baseUrl(server));
-            try (DirectLlmClient client = new DirectLlmClient(config, mapper)) {
+            ProviderConnectivityPolicy fastPolicy = new ProviderConnectivityPolicy(
+                    Duration.ofSeconds(1), Duration.ofSeconds(3), Duration.ofSeconds(1),
+                    Duration.ofSeconds(1), 3, Duration.ofMillis(1), Duration.ofMillis(5));
+            try (DirectLlmClient client = new DirectLlmClient(config, mapper, fastPolicy)) {
+                List<ConnectivityEvent> events = new ArrayList<>();
+                client.setConnectivityEventConsumer(events::add);
                 client.setOutputConsumer(ignored -> { });
                 DirectLlmClient.StreamResult result = client.streamChat("hi", "system", null, null);
                 assertTrue(result.failed);
                 assertTrue(result.failureMessage.contains("terminal"),
                         "failure explains the missing terminal event");
-                assertEquals(2, requests.size(), "one resume, no more");
+                assertEquals(fastPolicy.maxAttempts(), requests.size(),
+                        "bounded resume consumes the connectivity retry budget");
+                assertEquals(fastPolicy.maxAttempts() - 1, events.size());
             }
         } finally {
             server.stop(0);
@@ -1626,8 +1686,10 @@ class DirectLlmClientOAuthTest {
                     .put("additionalProperties", false)
                     .set("properties", mapper.createObjectNode());
 
-            client.streamOneShotJson(
-                    "review", "return JSON", null, "judge", schema, false);
+            // A non-200 writes a post-mortem dump under ~/.kompile/logs/llm-failures;
+            // keep this fixture's dump out of the developer's real ring.
+            withTemporaryHome(() -> client.streamOneShotJson(
+                    "review", "return JSON", null, "judge", schema, false));
 
             JsonNode responseFormat = mapper.readTree(requestBody.get()).path("response_format");
             JsonNode jsonSchema = responseFormat.path("json_schema");
@@ -1659,7 +1721,9 @@ class DirectLlmClientOAuthTest {
                     + "},\"required\":[\"pattern\",\"minimum\",\"default\"],"
                     + "\"additionalProperties\":false}");
 
-            client.streamOneShotJson("review", "return JSON", null, "judge", schema, true);
+            // Same isolation: this fixture's 400 must not consume a real dump slot.
+            withTemporaryHome(() -> client.streamOneShotJson(
+                    "review", "return JSON", null, "judge", schema, true));
 
             JsonNode wire = mapper.readTree(requestBody.get()).path("response_format")
                     .path("json_schema").path("schema");
@@ -1711,7 +1775,7 @@ class DirectLlmClientOAuthTest {
                     DirectLlmClient.StreamResult rejected = client.streamChat("hello", "system", null, null);
                     assertTrue(rejected.failed);
                     assertEquals(FailureKind.AUTHENTICATION, rejected.failureKind);
-                    assertTrue(rejected.failureMessage.contains("kompile auth login openai-codex"),
+                    assertTrue(rejected.failureMessage.contains("kompile auth login openai --oauth"),
                             rejected.failureMessage);
                     assertFalse(rejected.text.contains("expired-secret"));
                     assertEquals(0, calls.get());
@@ -1819,6 +1883,387 @@ class DirectLlmClientOAuthTest {
                 assertEquals(0, result.failureStatusCode);
             }
         });
+    }
+
+    @Test
+    void anthropicToolSchemaSanitizerNormalizesLegacyDraftConstructs() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode schema = mapper.readTree(
+                "{\"$schema\":\"http://json-schema.org/draft-07/schema#\","
+                + "\"type\":\"object\","
+                + "\"properties\":{\"mode\":{"
+                + "\"oneOf\":[{\"type\":\"string\"},"
+                + "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"}}}],"
+                + "\"exclusiveMinimum\":true,"
+                + "\"items\":[{\"type\":\"string\"},{\"type\":\"integer\"}]},"
+                + "\"path\":{\"type\":\"object\",\"required\":[\"a\",\"a\",\"b\"]}}}");
+        JsonNode sanitized = DirectLlmClient.sanitizeAnthropicInputSchema(schema);
+
+        assertFalse(schema.path("properties").path("mode").has("anyOf"),
+                "the caller's schema must not be mutated");
+        assertFalse(sanitized.has("$schema"), "draft-07 $schema must be dropped");
+        assertEquals("object", sanitized.path("type").asText());
+        assertTrue(sanitized.has("required"), "properties without required is a known rejection");
+        JsonNode mode = sanitized.path("properties").path("mode");
+        assertFalse(mode.has("oneOf"));
+        assertTrue(mode.has("anyOf"));
+        assertFalse(mode.has("exclusiveMinimum"), "draft-04 boolean bound must be dropped");
+        assertFalse(mode.has("items"));
+        assertTrue(mode.has("prefixItems"), "array-form items must become prefixItems");
+        assertTrue(mode.path("anyOf").path(1).has("required"),
+                "nested property maps need required too");
+        JsonNode pathRequired = sanitized.path("properties").path("path").path("required");
+        assertEquals(2, pathRequired.size(), "duplicate required entries must be deduplicated");
+        assertTrue(pathRequired.toString().contains("a") && pathRequired.toString().contains("b"),
+                "deduplication must keep the original entries");
+        assertTrue(schema.has("$schema"), "the caller's schema must not be mutated");
+    }
+
+    @Test
+    void anthropicToolsCarrySanitizedInputSchemasOnTheWire() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        HttpServer server = server("/v1/messages", exchange -> {
+            requestBody.set(new String(
+                    exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, 400, "{\"error\":{\"message\":\"test\"}}");
+        });
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            com.fasterxml.jackson.databind.node.ArrayNode toolDefs = mapper.createArrayNode();
+            com.fasterxml.jackson.databind.node.ObjectNode tool = toolDefs.addObject();
+            tool.put("name", "legacy_tool");
+            tool.put("description", "carries a draft-07 schema");
+            tool.set("inputSchema", mapper.readTree(
+                    "{\"$schema\":\"http://json-schema.org/draft-07/schema#\","
+                    + "\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1}}}"));
+
+            ChatConfig config = new ChatConfig(
+                    "anthropic", "sk-test", "claude-sonnet-4.6", baseUrl(server));
+            DirectLlmClient client = new DirectLlmClient(config, mapper);
+            client.setOutputConsumer(ignored -> { });
+            client.streamChat("hello", "system", toolDefs, null);
+
+            JsonNode request = mapper.readTree(requestBody.get());
+            JsonNode inputSchema = request.path("tools").path(0).path("input_schema");
+            assertFalse(inputSchema.has("$schema"));
+            assertEquals("object", inputSchema.path("type").asText());
+            assertTrue(inputSchema.has("required"));
+            assertTrue(inputSchema.path("properties").path("path").has("minLength"),
+                    "ordinary constraint keywords must survive sanitization");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void anthropicMainStreamMarksSystemAndLastToolBlocksForPromptCaching() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        HttpServer server = server("/v1/messages", exchange -> {
+            requestBody.set(new String(
+                    exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, 400, "{\"error\":{\"message\":\"test\"}}");
+        });
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            com.fasterxml.jackson.databind.node.ArrayNode toolDefs = mapper.createArrayNode();
+            toolDefs.addObject().put("name", "tool_one");
+            toolDefs.addObject().put("name", "tool_two");
+
+            ChatConfig config = new ChatConfig(
+                    "anthropic", "sk-test", "claude-sonnet-4.6", baseUrl(server));
+            DirectLlmClient client = new DirectLlmClient(config, mapper);
+            client.setOutputConsumer(ignored -> { });
+            client.streamChat("hello", "stable system prompt", toolDefs, null);
+
+            JsonNode request = mapper.readTree(requestBody.get());
+            assertFalse(request.has("cache_control"),
+                    "a root-level cache_control is ignored by the Messages API");
+            JsonNode system = request.path("system");
+            assertTrue(system.isArray(),
+                    "system must be a block array to carry a cache_control breakpoint");
+            assertEquals(1, system.size());
+            assertEquals("stable system prompt", system.path(0).path("text").asText());
+            assertEquals("ephemeral", system.path(0).path("cache_control").path("type").asText());
+            assertEquals("1h", system.path(0).path("cache_control").path("ttl").asText());
+            JsonNode tools = request.path("tools");
+            assertFalse(tools.path(0).has("cache_control"),
+                    "only the last tool definition carries the breakpoint");
+            assertEquals("ephemeral",
+                    tools.path(tools.size() - 1).path("cache_control").path("type").asText());
+            JsonNode messages = request.path("messages");
+            assertTrue(messages.isArray() && messages.size() > 0,
+                    "the rolling message breakpoint needs a last message");
+            JsonNode lastMessage = messages.get(messages.size() - 1);
+            assertTrue(lastMessage.path("content").isArray()
+                            && lastMessage.path("content").size() > 0,
+                    "the last message's content must stay a block array");
+            JsonNode lastContent = lastMessage.path("content")
+                    .get(lastMessage.path("content").size() - 1);
+            assertEquals("ephemeral", lastContent.path("cache_control").path("type").asText(),
+                    "the last message block carries the rolling cache breakpoint");
+            JsonNode firstMessage = messages.get(0);
+            if (messages.size() > 1) {
+                assertFalse(firstMessage.path("content").path(0).has("cache_control"),
+                        "only the last message carries the rolling breakpoint");
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void anthropicMainStreamRollsPromptCacheBreakpointToNewestMessageOnly() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        List<JsonNode> requests = new ArrayList<>();
+        AtomicInteger calls = new AtomicInteger();
+        HttpServer server = server("/v1/messages", exchange -> {
+            requests.add(mapper.readTree(exchange.getRequestBody()));
+            respondSse(exchange,
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n"
+                            + "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\"}}\n\n"
+                            + "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+                            + "data: {\"type\":\"content_block_stop\"}\n\n"
+                            + "data: {\"type\":\"message_stop\"}\n\n");
+        });
+        try {
+            ChatConfig config = new ChatConfig(
+                    "anthropic", "sk-test", "claude-sonnet-4.6", baseUrl(server));
+            DirectLlmClient client = new DirectLlmClient(config, mapper);
+            client.setOutputConsumer(ignored -> { });
+            client.streamChat("first", "stable system prompt", null, null);
+            client.streamChat("second", "stable system prompt", null, null);
+
+            assertEquals(2, requests.size());
+            JsonNode first = requests.get(0);
+            JsonNode firstLastMessage = first.path("messages")
+                    .get(first.path("messages").size() - 1);
+            assertEquals(1, first.path("messages").size(),
+                    "the first turn has only the new user message");
+            assertEquals("ephemeral",
+                    firstLastMessage.path("content").get(0).path("cache_control").path("type")
+                            .asText(),
+                    "the first turn's user block carries the rolling breakpoint");
+
+            JsonNode second = requests.get(1);
+            JsonNode secondMessages = second.path("messages");
+            assertTrue(secondMessages.size() >= 3,
+                    "the second turn replays user, assistant, and the new user message");
+            JsonNode firstUserBlock = secondMessages.get(0).path("content").get(0);
+            assertFalse(firstUserBlock.has("cache_control"),
+                    "the replayed history must not carry a breakpoint from the earlier turn");
+            JsonNode secondLastMessage = secondMessages.get(secondMessages.size() - 1);
+            assertEquals("ephemeral",
+                    secondLastMessage.path("content")
+                            .get(secondLastMessage.path("content").size() - 1)
+                            .path("cache_control").path("type").asText(),
+                    "only the newest message carries the rolling breakpoint");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void anthropicWireNormalizesReplayShapesToLiveShapes() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        HttpServer server = server("/v1/messages", exchange -> {
+            requestBody.set(new String(
+                    exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, 400, "{\"error\":{\"message\":\"test\"}}");
+        });
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            ChatConfig config = new ChatConfig(
+                    "anthropic", "sk-test", "claude-sonnet-4.6", baseUrl(server));
+            DirectLlmClient client = new DirectLlmClient(config, mapper);
+            client.setOutputConsumer(ignored -> { });
+
+            // Replay shapes: plain-string text messages (addToHistory) and an
+            // assistant turn split into a text-only message plus its tool_use
+            // envelope (rebuildDirectHistory / ConversationReplay). Any byte
+            // difference from the live shapes breaks the prompt cache prefix.
+            client.addToHistory("user", "restored user turn");
+            client.addToHistory("assistant", "prose before the call");
+            client.addReplayedToolCall("grep", "call_1", "{\"pattern\":\"x\"}");
+
+            client.streamChat("next", "system", null, null);
+
+            JsonNode request = mapper.readTree(requestBody.get());
+            JsonNode messages = request.path("messages");
+            assertEquals(3, messages.size(),
+                    "the split replay assistant turn must merge back into one message");
+            JsonNode firstUser = messages.get(0);
+            assertTrue(firstUser.path("content").isArray()
+                            && "text".equals(firstUser.path("content").path(0).path("type").asText())
+                            && "restored user turn".equals(
+                                    firstUser.path("content").path(0).path("text").asText()),
+                    "a replayed string-content message must serialize as the live block array");
+            JsonNode merged = messages.get(1);
+            assertEquals("assistant", merged.path("role").asText());
+            assertEquals(2, merged.path("content").size(),
+                    "the merged assistant message carries the prose block then the tool_use block");
+            assertEquals("prose before the call",
+                    merged.path("content").path(0).path("text").asText());
+            assertEquals("tool_use", merged.path("content").path(1).path("type").asText());
+            assertEquals("call_1", merged.path("content").path(1).path("id").asText());
+            assertTrue(merged.path("content").path(1).path("input").path("pattern").asText()
+                            .equals("x"),
+                    "the replayed tool_use input must stay a parsed object");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void anthropicWireCoercesNonObjectToolUseInputs() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        HttpServer server = server("/v1/messages", exchange -> {
+            requestBody.set(new String(
+                    exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, 400, "{\"error\":{\"message\":\"test\"}}");
+        });
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+
+            // Legacy/restored history carrying tool_use inputs that are not
+            // objects: a JSON string, null, and a streamed scalar.
+            com.fasterxml.jackson.databind.node.ArrayNode history = mapper.createArrayNode();
+            com.fasterxml.jackson.databind.node.ObjectNode assistant = history.addObject();
+            assistant.put("role", "assistant");
+            com.fasterxml.jackson.databind.node.ArrayNode content = assistant.putArray("content");
+            com.fasterxml.jackson.databind.node.ObjectNode stringInput = content.addObject();
+            stringInput.put("type", "tool_use");
+            stringInput.put("id", "call_1");
+            stringInput.put("name", "grep");
+            stringInput.put("input", "{\"pattern\":\"x\"}");
+            com.fasterxml.jackson.databind.node.ObjectNode nullInput = content.addObject();
+            nullInput.put("type", "tool_use");
+            nullInput.put("id", "call_2");
+            nullInput.put("name", "list");
+            nullInput.putNull("input");
+            com.fasterxml.jackson.databind.node.ObjectNode scalarInput = content.addObject();
+            scalarInput.put("type", "tool_use");
+            scalarInput.put("id", "call_3");
+            scalarInput.put("name", "glob");
+            scalarInput.put("input", 7);
+
+            ChatConfig config = new ChatConfig(
+                    "anthropic", "sk-test", "claude-sonnet-4.6", baseUrl(server));
+            DirectLlmClient client = new DirectLlmClient(config, mapper);
+            client.setOutputConsumer(ignored -> { });
+            java.lang.reflect.Field historyField = DirectLlmClient.class.getDeclaredField("conversationHistory");
+            historyField.setAccessible(true);
+                @SuppressWarnings("unchecked")
+            java.util.List<com.fasterxml.jackson.databind.node.ObjectNode> stored =
+                    (java.util.List<com.fasterxml.jackson.databind.node.ObjectNode>) historyField.get(client);
+            stored.add((com.fasterxml.jackson.databind.node.ObjectNode) assistant.deepCopy());
+
+            client.streamChat("continue", "system", null, null);
+
+            JsonNode request = mapper.readTree(requestBody.get());
+            JsonNode wireContent = request.path("messages").path(0).path("content");
+            assertTrue(wireContent.path(0).path("input").isObject(),
+                    "a string-typed tool_use input must be coerced to an object on the wire");
+            assertTrue(wireContent.path(1).path("input").isObject(),
+                    "a null tool_use input must be coerced to an object on the wire");
+            assertTrue(wireContent.path(2).path("input").isObject(),
+                    "a scalar tool_use input must be coerced to an object on the wire");
+            assertEquals(0, wireContent.path(0).path("input").size(),
+                    "the coercion must replace the value with an empty object");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void anthropicRequestSanitizerRepairsEveryDocumentedShape() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        HttpServer server = server("/v1/messages", exchange -> {
+            requestBody.set(new String(
+                    exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, 400, "{\"error\":{\"message\":\"test\"}}");
+        });
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+
+            // One poisoned history exercising every documented schema rejection
+            // at once: non-object tool_use input, invalid id chars (tool_use and
+            // its paired tool_result), empty text block, scalar tool_result
+            // content, and a tool definition whose name violates the pattern.
+            com.fasterxml.jackson.databind.node.ArrayNode history = mapper.createArrayNode();
+            com.fasterxml.jackson.databind.node.ObjectNode assistant = history.addObject();
+            assistant.put("role", "assistant");
+            com.fasterxml.jackson.databind.node.ArrayNode assistantContent = assistant.putArray("content");
+            com.fasterxml.jackson.databind.node.ObjectNode badInput = assistantContent.addObject();
+            badInput.put("type", "tool_use");
+            badInput.put("id", "call we?ird");
+            badInput.put("name", "grep");
+            badInput.put("input", (String) null);
+            com.fasterxml.jackson.databind.node.ObjectNode emptyText = assistantContent.addObject();
+            emptyText.put("type", "text");
+            emptyText.put("text", "");
+            com.fasterxml.jackson.databind.node.ObjectNode scalarInput = assistantContent.addObject();
+            scalarInput.put("type", "tool_use");
+            scalarInput.put("id", "call_3");
+            scalarInput.put("name", "");
+            scalarInput.put("input", 7);
+
+            com.fasterxml.jackson.databind.node.ObjectNode result = history.addObject();
+            result.put("role", "user");
+            com.fasterxml.jackson.databind.node.ArrayNode resultContent = result.putArray("content");
+            com.fasterxml.jackson.databind.node.ObjectNode badResult = resultContent.addObject();
+            badResult.put("type", "tool_result");
+            badResult.put("tool_use_id", "call we?ird");
+            badResult.put("content", 42);
+
+            ChatConfig config = new ChatConfig(
+                    "anthropic", "sk-test", "claude-sonnet-4.6", baseUrl(server));
+            DirectLlmClient client = new DirectLlmClient(config, mapper);
+            client.setOutputConsumer(ignored -> { });
+            java.lang.reflect.Field historyField = DirectLlmClient.class.getDeclaredField("conversationHistory");
+            historyField.setAccessible(true);
+                @SuppressWarnings("unchecked")
+            java.util.List<com.fasterxml.jackson.databind.node.ObjectNode> stored =
+                    (java.util.List<com.fasterxml.jackson.databind.node.ObjectNode>) historyField.get(client);
+            stored.add((com.fasterxml.jackson.databind.node.ObjectNode) assistant.deepCopy());
+            stored.add((com.fasterxml.jackson.databind.node.ObjectNode) result.deepCopy());
+
+            com.fasterxml.jackson.databind.node.ArrayNode toolDefs = mapper.createArrayNode();
+            com.fasterxml.jackson.databind.node.ObjectNode badTool = toolDefs.addObject();
+            badTool.put("name", "bad name with spaces");
+            badTool.put("description", "violates the name pattern");
+            badTool.set("inputSchema", mapper.readTree("{\"type\":\"object\",\"properties\":{},\"required\":[]}"));
+
+            client.streamChat("continue", "system", toolDefs, null);
+
+            JsonNode wire = mapper.readTree(requestBody.get());
+
+            // tool_use: input object, id repaired, name filled
+            JsonNode firstToolUse = wire.path("messages").path(0).path("content").path(0);
+            assertTrue(firstToolUse.path("input").isObject(), "non-object input must become an object");
+            assertTrue(firstToolUse.path("id").asText("").matches("[a-zA-Z0-9_-]+"),
+                    "tool_use id must match the documented pattern");
+            assertFalse(firstToolUse.path("name").asText("").isBlank(),
+                    "a missing tool_use name must be filled");
+            // empty text block dropped
+            assertEquals("tool_use", wire.path("messages").path(0).path("content").path(1).path("type").asText(),
+                    "the empty text block must be dropped");
+            // scalar input case (the dropped empty text block shifts indices)
+            JsonNode scalarToolUse = wire.path("messages").path(0).path("content").path(1);
+            assertTrue(scalarToolUse.path("input").isObject());
+            assertEquals("unknown_tool", scalarToolUse.path("name").asText(),
+                    "a blank tool_use name must be filled");
+            // tool_result: id repaired by the same mapping as its tool_use, content stringified
+            JsonNode wireResult = wire.path("messages").path(1).path("content").path(0);
+            assertEquals(firstToolUse.path("id").asText(), wireResult.path("tool_use_id").asText(),
+                    "tool_result tool_use_id must be repaired with the same mapping as its tool_use");
+            assertEquals("42", wireResult.path("content").asText(),
+                    "scalar tool_result content must be stringified");
+            // tool definition name repaired
+            assertEquals("bad_name_with_spaces", wire.path("tools").path(0).path("name").asText(),
+                    "tool names must match the documented pattern");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static ObjectMapper mapper() {

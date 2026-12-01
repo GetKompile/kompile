@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -155,7 +156,7 @@ public class DictationTool implements CliTool {
         File recording = null;
         Process recProc = null;
         try {
-            recording = File.createTempFile("kompile-dictation-", ".wav");
+            recording = SessionTmpPaths.createTempFile("kompile-dictation-", ".wav").toFile();
             String tmpWav = recording.getAbsolutePath();
             List<String> recordCmd;
             if (checkCommand("arecord")) {

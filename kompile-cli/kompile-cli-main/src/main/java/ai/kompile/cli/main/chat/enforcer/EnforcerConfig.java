@@ -23,6 +23,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import lombok.Data;
 
+import ai.kompile.cli.common.KompileHome;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -146,6 +148,26 @@ public class EnforcerConfig {
     @JsonProperty
     private int todoAutopilotReminderEveryToolCalls = 8;
 
+    /**
+     * Every response to the user must be preceded by a {@code memory} tool call in the same
+     * turn ({@link MemoryResponseMandate}). On by default; opt out with
+     * {@code /enforcer memory off}.
+     */
+    @JsonProperty
+    private boolean memoryBeforeResponse = true;
+
+    /** Turn-end corrections before an answer without a memory call is let through (0..4). */
+    @JsonProperty
+    private int memoryBeforeResponseMaxCorrections = MemoryResponseMandate.DEFAULT_MAX_CORRECTIONS;
+
+    /**
+     * Memory recall mandate mode: {@code "smart"} (default — skips redundant per-turn tool recall
+     * when host task-relevant memories already matched or on short continuation acknowledgements
+     * after an earlier recall in the session) or {@code "every_turn"} (strict recall on every turn).
+     */
+    @JsonProperty
+    private String memoryBeforeResponseMode = "smart";
+
     // ── Direction monitoring (goal-drift judge) ────────────────────────────
     // Strictly opt-in: directionMonitoring defaults to false and is never enabled
     // implicitly. When enabled, a direction judge watches whether the conversation
@@ -264,7 +286,29 @@ public class EnforcerConfig {
      * Returns null if no config file exists.
      */
     public static EnforcerConfig load(Path workingDir) {
-        Path configPath = resolveConfigPath(workingDir);
+        return loadFile(resolveConfigPath(workingDir));
+    }
+
+    /**
+     * The user-level config ({@code ~/.kompile/config/enforcer-config.json}): settings that
+     * apply in every project without one of its own. Null when there is none.
+     */
+    public static EnforcerConfig loadUser() {
+        return loadFile(resolveUserConfigPath());
+    }
+
+    /** Save this config as the user-level config ({@link #loadUser()}). */
+    public void saveUser() throws IOException {
+        Path configPath = resolveUserConfigPath();
+        Files.createDirectories(configPath.getParent());
+        MAPPER.writeValue(configPath.toFile(), this);
+    }
+
+    public static Path resolveUserConfigPath() {
+        return KompileHome.configDirectory().toPath().resolve(CONFIG_FILENAME);
+    }
+
+    private static EnforcerConfig loadFile(Path configPath) {
         if (!Files.exists(configPath)) {
             return null;
         }

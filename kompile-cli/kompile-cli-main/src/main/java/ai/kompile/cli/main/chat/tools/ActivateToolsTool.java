@@ -123,6 +123,11 @@ public class ActivateToolsTool implements CliTool {
 
     @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
+        DynamicToolManager surface = context == null ? null : context.getToolSurface();
+        if (surface != null && surface != toolManager) {
+            // A worker's own surface: its activations change its tool list only.
+            return new ActivateToolsTool(surface).execute(params, context);
+        }
         String action = params.path("action").asText("list").trim().toLowerCase(Locale.ROOT);
         String group = normalizeGroup(params.path("group").asText("").trim().toLowerCase(Locale.ROOT));
 

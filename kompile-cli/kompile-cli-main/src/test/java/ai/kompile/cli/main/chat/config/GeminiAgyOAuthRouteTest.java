@@ -4,15 +4,21 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.agent.acp.AcpContent;
+import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.NativeCliAuth;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -33,7 +39,7 @@ class GeminiAgyOAuthRouteTest {
         assertFalse(config.isOpenAiCompatible(),
                 "the agy route never speaks the OpenAI-compatible API");
         assertTrue(config.resolveRequestAuth() == null,
-                "agy owns the Google Code Assist login; Kompile sends no credential");
+                "agy sends its own requests; its credential rides its launch (resolveAgyLogin)");
         var nativeAlias = new ChatConfig("gemini", null, "gemini-3-pro", null);
         nativeAlias.setAuthenticationMethod("oauth");
         assertTrue(nativeAlias.isAgyCliNative("gemini", "native"),
@@ -44,6 +50,95 @@ class GeminiAgyOAuthRouteTest {
     }
 
     @Test
+    void theOauthRouteHandsAgyTheStoredGeminiCredentialAndNativeKeepsAgysOwnLogin() throws Exception {
+        var config = new ChatConfig("gemini", null, "gemini-3-pro", null);
+        config.setAuthenticationMethod("oauth");
+        assertNull(config.resolveAgyLogin(), "nothing stored: agy runs on its own login");
+        assertEquals(ChatConfig.AGY_OWN_LOGIN, config.describeLogin());
+
+        CredentialStore.create().putApiKey("gemini", "studio", "AIza-route-test", true);
+        try {
+            storedCredentialRidesTheOauthRouteOnly(config);
+        } finally {
+            // The class shares one temporary home: leave no Gemini key for the other tests.
+            CredentialStore.create().deleteCredential("gemini", "studio");
+        }
+    }
+
+    private static void storedCredentialRidesTheOauthRouteOnly(ChatConfig config) {
+        ChatConfig.AgyLogin login = config.resolveAgyLogin();
+        assertEquals("studio", login.credentialName());
+        assertEquals("AIza-route-test", login.geminiApiKey());
+        assertFalse(login.toString().contains("AIza"), "the login never prints its secret");
+        assertEquals("studio", config.effectiveCredentialName());
+        assertEquals("stored Gemini API key 'studio'", config.describeLogin());
+        assertTrue(config.usesKompileCredential(), "oauth bills a credential Kompile holds, like Claude Code's");
+        assertNull(config.resolveRequestAuth(), "agy sends no HTTP request of Kompile's");
+
+        var own = new ChatConfig("gemini", null, "gemini-3-pro", null);
+        own.setAuthenticationMethod("native");
+        assertTrue(own.isAgyCliNative());
+        assertNull(own.resolveAgyLogin(), "native is agy's own login even with a credential stored");
+        assertNull(own.effectiveCredentialName());
+        assertEquals(ChatConfig.AGY_OWN_LOGIN, own.describeLogin());
+        assertFalse(own.usesKompileCredential());
+
+        var gone = new ChatConfig("gemini", null, "gemini-3-pro", null);
+        gone.setAuthenticationMethod("oauth");
+        gone.setAuthenticationScope("session");
+        gone.setCredentialName("deleted");
+        assertThrows(ChatConfig.AuthenticationException.class, gone::resolveAgyLogin,
+                "a selected credential that is gone fails closed, never falls back to another login");
+    }
+
+    @Test
+    void agysEnvironmentCarriesExactlyTheChosenLogin() {
+        Map<String, String> env = new HashMap<>(Map.of("GEMINI_API_KEY", "inherited",
+                "GOOGLE_API_KEY", "inherited", "AGY_ADC_AUTH", "true", "PATH", "/bin"));
+        AgyCliClient.applyLogin(env, null);
+        assertEquals(Map.of("PATH", "/bin"), env, "agy's own login: no inherited credential decides it");
+
+        AgyCliClient.applyLogin(env, new ChatConfig.AgyLogin("studio", "AIza-k"));
+        assertEquals(Map.of("PATH", "/bin", "GEMINI_API_KEY", "AIza-k"), env,
+                "a stored key rides as GEMINI_API_KEY and nothing else");
+        assertFalse(AgyCliClient.loginIdentity(new ChatConfig.AgyLogin("studio", "AIza-k")).contains("AIza"));
+        assertFalse(AgyCliClient.loginIdentity(new ChatConfig.AgyLogin("studio", "AIza-k"))
+                .equals(AgyCliClient.loginIdentity(new ChatConfig.AgyLogin("studio", "AIza-rotated"))),
+                "a rotated key restarts the server");
+    }
+
+    @Test
+    void aStoredGoogleLoginRunsAgyOnItsOwnSignInWithoutExtraSetup() throws Exception {
+        // A Google login stored in Kompile is never handed to agy (no ADC file): Google lets
+        // only agy's own sign-in run a personal account, so the route uses that seamlessly.
+        CredentialStore.create().putOAuth("gemini", "personal", "ya29-test", "1//refresh",
+                System.currentTimeMillis() + 3_600_000L, true);
+        try {
+            var config = new ChatConfig("gemini", null, "gemini-3-pro", null);
+            config.setAuthenticationMethod("oauth");
+            assertNull(config.resolveAgyLogin(), "the active Google login leaves agy on its own sign-in");
+            assertNull(config.effectiveCredentialName());
+            assertEquals(ChatConfig.AGY_OWN_LOGIN, config.describeLogin());
+
+            config.setAuthenticationScope("session");
+            config.setCredentialName("personal");
+            assertNull(config.resolveAgyLogin(), "a pinned Google login does the same, no error");
+            assertEquals(ChatConfig.AGY_OWN_LOGIN, config.describeLogin());
+        } finally {
+            CredentialStore.create().deleteCredential("gemini", "personal");
+        }
+    }
+
+    @Test
+    void bothGeminiAgyLoginsTakeTheCliLoginCredentialPage() {
+        assertTrue(SetupWizard.isCliLoginRoute("gemini", SetupWizard.AuthMethod.OAUTH));
+        assertTrue(SetupWizard.isCliLoginRoute("gemini", SetupWizard.AuthMethod.NATIVE));
+        assertTrue(SetupWizard.isCliLoginRoute("anthropic", SetupWizard.AuthMethod.OAUTH));
+        assertFalse(SetupWizard.isCliLoginRoute("gemini", SetupWizard.AuthMethod.API_KEY));
+        assertTrue(ChatConfig.GEMINI_AUTH_ROUTES.contains(ChatConfig.AGY_OWN_LOGIN));
+    }
+
+    @Test
     void switchSupportLandsNewGeminiConfigsOnTheOauthRoute() {
         assertEquals("oauth", ChatConfig.authenticationMethodAfterProviderSwitch("gemini"),
                 "a provider switch to gemini lands on its OAuth route, like Anthropic");
@@ -51,20 +146,34 @@ class GeminiAgyOAuthRouteTest {
 
     @Test
     void setupWizardExposesTheOauthRouteForGemini() {
-        assertEquals(List.of(SetupWizard.AuthMethod.OAUTH, SetupWizard.AuthMethod.API_KEY),
+        assertEquals(List.of(SetupWizard.AuthMethod.OAUTH, SetupWizard.AuthMethod.OAUTH_KOMPILE,
+                        SetupWizard.AuthMethod.API_KEY),
                 SetupWizard.authMethodsForPicker("gemini"));
 
         assertEquals("gemini",
                 SetupWizard.resolveProviderForAuth("gemini", SetupWizard.AuthMethod.OAUTH),
                 "the config keeps the vendor on the agy route");
+        assertEquals("gemini",
+                SetupWizard.resolveProviderForAuth("gemini", SetupWizard.AuthMethod.NATIVE),
+                "agy's own login (native) keeps the gemini vendor instead of throwing native-CLI errors");
         assertTrue(SetupWizard.isAgyCliRoute("gemini", SetupWizard.AuthMethod.OAUTH));
+        assertTrue(SetupWizard.isAgyCliRoute("gemini", SetupWizard.AuthMethod.NATIVE));
+        assertTrue(SetupWizard.isCliLoginRoute("gemini", SetupWizard.AuthMethod.NATIVE));
         assertFalse(SetupWizard.isAgyCliRoute("gemini", SetupWizard.AuthMethod.API_KEY));
+        assertFalse(SetupWizard.isAgyCliRoute("gemini", SetupWizard.AuthMethod.OAUTH_KOMPILE),
+                "Kompile's loop is Gemini's Code Assist route, not agy");
+        assertFalse(SetupWizard.isCliLoginRoute("gemini", SetupWizard.AuthMethod.OAUTH_KOMPILE));
+        assertTrue(SetupWizard.isCodeAssistRoute("gemini", SetupWizard.AuthMethod.OAUTH_KOMPILE));
 
         assertEquals(SetupWizard.authMethodsForPicker("gemini").size(),
                 SetupWizard.authMethodsForPicker("gemini").stream().distinct().count());
         assertThrows(IllegalArgumentException.class, () ->
                         SetupWizard.resolveProviderForAuth("deepseek", SetupWizard.AuthMethod.OAUTH),
                 "other OAuth-less vendors still refuse OAuth");
+        assertNull(SetupWizard.authenticateSession(null, "deepseek", SetupWizard.AuthMethod.NATIVE),
+                "unsupported native routes return null cleanly instead of crashing the REPL");
+        assertNull(SetupWizard.selectSavedAuthentication(null, "deepseek", SetupWizard.AuthMethod.NATIVE, null, null),
+                "unsupported saved-auth routes return null cleanly instead of crashing the REPL");
     }
 
     @Test
@@ -127,25 +236,54 @@ class GeminiAgyOAuthRouteTest {
     }
 
     @Test
-    void agyRouteRejectsAttachmentsWithClearGuidance() throws Exception {
-        var config = new ChatConfig("gemini", null, "gemini-3-pro", null);
-        config.setAuthenticationMethod("oauth");
-        DirectLlmClient client = new DirectLlmClient(config, new ObjectMapper());
-        client.setOutputConsumer(ignored -> { });
-        try {
-            var streamAgyCli = DirectLlmClient.class.getDeclaredMethod("streamAgyCli",
-                    String.class, String.class, com.fasterxml.jackson.databind.node.ArrayNode.class,
-                    List.class, String.class, List.class);
-            streamAgyCli.setAccessible(true);
-            var result = (DirectLlmClient.StreamResult) streamAgyCli.invoke(client,
-                    "look at this", null, null, List.of(), null,
-                    List.of(new AttachmentInput("report.png", "image/png", true, "a".repeat(10_000), null)));
-            assertTrue(result.failed, "a carry-on attachment must fail the turn at the route");
-            assertTrue(result.text != null && result.text.contains("plain text"),
-                    "the guidance must say the agy route takes turns as plain text");
-        } finally {
-            client.close();
-        }
+    void anEmptyAgyListingNamesTheLoginAgyRanOnAndWhatAgyPrinted() {
+        var failed = new LiveModelDiscovery.NativeListing(List.of(),
+                "`agy models` exited 1: " + LiveModelDiscovery.outputTail("Fetching available models...\nerror: 403 PERMISSION_DENIED\n"));
+        assertTrue(failed.problem().endsWith("Fetching available models... | error: 403 PERMISSION_DENIED"), failed.problem());
+
+        var key = ModelDiscoveryHttp.agyCliResult(failed, new ChatConfig.AgyLogin("studio", "AIza-test"));
+        assertTrue(key.message().contains("stored Gemini API key 'studio'"), key.message());
+        assertTrue(key.message().contains("403 PERMISSION_DENIED"), "agy's own words are kept");
+        assertTrue(key.message().contains("agy's own login"));
+        assertFalse(key.message().contains("kompile auth login agy"),
+                "agy ran on the key; its own sign-in is not the missing step");
+        assertFalse(key.message().contains("AIza-test"), "never the key itself");
+
+        var own = ModelDiscoveryHttp.agyCliResult(failed, null);
+        assertTrue(own.message().contains("agy's own login") && own.message().contains("kompile auth login agy"));
+
+        var listed = ModelDiscoveryHttp.agyCliResult(new LiveModelDiscovery.NativeListing(
+                LiveModelDiscovery.parseAgyModelsOutput("Fetching available models...\ngemini-3.8-flash-high\tGemini 3.8 Flash (High)\n"),
+                null), null);
+        assertTrue(listed.isUsable());
+        assertEquals("gemini-3.8-flash-high", listed.models().get(0).id());
+    }
+
+    @Test
+    void agyRouteSendsImagesAndTextFilesAsPromptBlocks() {
+        var blocks = DirectLlmClient.agyAttachments(List.of(
+                new AttachmentInput("report.png", "image/png", true, "aGVsbG8=", null),
+                new AttachmentInput("shot", null, true, "aGk=", null),
+                new AttachmentInput("notes.md", "text/markdown", false, null, "# notes")));
+
+        assertEquals(3, blocks.size());
+        assertEquals(new AcpContent.Image("image/png", "aGVsbG8="), blocks.get(0));
+        assertEquals(new AcpContent.Image("image/png", "aGk="), blocks.get(1),
+                "an image without a mime type goes as PNG");
+        var file = (AcpContent.TextResource) blocks.get(2);
+        assertEquals(Path.of("notes.md").toAbsolutePath().toUri().toString(), file.uri());
+        assertEquals("text/markdown", file.mimeType());
+        assertEquals("# notes", file.text());
+
+        assertTrue(DirectLlmClient.agyAttachments(null).isEmpty());
+        assertTrue(DirectLlmClient.agyAttachments(List.of()).isEmpty());
+    }
+
+    @Test
+    void agyRouteRefusesAttachmentsThatAreNeitherImageNorText() {
+        var refused = assertThrows(IllegalArgumentException.class, () -> DirectLlmClient.agyAttachments(
+                List.of(new AttachmentInput("deck.pdf", "application/pdf"))));
+        assertTrue(refused.getMessage().contains("deck.pdf"), refused.getMessage());
     }
 
     @Test
@@ -167,6 +305,117 @@ class GeminiAgyOAuthRouteTest {
                     "a pre-turn failure must be replayable: the provider never saw the prompt");
         } finally {
             client.close();
+        }
+    }
+
+    @Test
+    void directLlmClientForwardsProcessPanelToAgyClientAndSetsParentSessionEnv(
+            @org.junit.jupiter.api.io.TempDir Path workDir) throws Exception {
+        var config = new ChatConfig("gemini", null, "gemini-3-pro", null);
+        config.setAuthenticationMethod("oauth");
+        DirectLlmClient client = new DirectLlmClient(config, new ObjectMapper(), workDir);
+        try {
+            var panel1 = new ai.kompile.cli.main.chat.tools.BackgroundProcessManager("chat-agy-1", workDir);
+            client.setClaudeTaskProcesses(panel1);
+            var agyClientMethod = DirectLlmClient.class.getDeclaredMethod("agyClient");
+            agyClientMethod.setAccessible(true);
+            AgyCliClient agy = (AgyCliClient) agyClientMethod.invoke(client);
+            assertEquals("chat-agy-1", AgyCliClient.parentSessionId(agy.processPanel()),
+                    "agyClient must inherit the chat process panel set before creation");
+
+            var panel2 = new ai.kompile.cli.main.chat.tools.BackgroundProcessManager("chat-agy-2", workDir);
+            client.setClaudeTaskProcesses(panel2);
+            assertEquals("chat-agy-2", AgyCliClient.parentSessionId(agy.processPanel()),
+                    "setClaudeTaskProcesses must update an already-created AgyCliClient");
+
+            Map<String, String> env = new HashMap<>(Map.of(
+                    ChatConfig.PARENT_SESSION_ENV, "stale-outer-session"));
+            AgyCliClient.populateLaunchEnvironment(env, null,
+                    AgyCliClient.parentSessionId(agy.processPanel()), 0, Map.of(), null);
+            assertEquals("chat-agy-2", env.get(ChatConfig.PARENT_SESSION_ENV),
+                    "agy launch must override any inherited outer parent session with this chat's session id");
+            assertEquals("chat-agy-2", env.get(ai.kompile.cli.main.chat.TranscriptLogScope.TRANSCRIPT_ID_ENV),
+                    "agy launch must carry a matching transcript id when none was pre-populated");
+            assertTrue(env.getOrDefault("TMPDIR", "").contains("chat-agy-2"),
+                    "agy launch must scope scratch tmp to the chat session: " + env.get("TMPDIR"));
+
+            Map<String, String> inherited = new HashMap<>(Map.of(
+                    ChatConfig.PARENT_SESSION_ENV, "subagent-parent"));
+            AgyCliClient.populateLaunchEnvironment(inherited, null, null, 1,
+                    Map.of("KOMPILE_SUBAGENT_RUN_ID", "run-1"), Map.of());
+            assertEquals("subagent-parent", inherited.get(ChatConfig.PARENT_SESSION_ENV),
+                    "a subagent without a chat panel keeps its inherited parent session");
+            assertEquals("1", inherited.get("KOMPILE_SUBAGENT_DEPTH"));
+            assertEquals("run-1", inherited.get("KOMPILE_SUBAGENT_RUN_ID"));
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    void agyToolHostWithParentSessionRoutesEditCoordinatorMailAndWakesToGeminiChat(
+            @org.junit.jupiter.api.io.TempDir Path workDir) throws Exception {
+        var mapper = ai.kompile.cli.common.util.JsonUtils.standardMapper();
+        long pid = ProcessHandle.current().pid();
+        var chat = new ai.kompile.cli.main.coordination.CoordinationStateManager(workDir, "gemini-chat-1", mapper);
+        var host = new ai.kompile.cli.main.coordination.CoordinationStateManager(workDir, "mcp-stdio-agy-1", mapper);
+        var peer = new ai.kompile.cli.main.coordination.CoordinationStateManager(workDir, "peer-agent-1", mapper);
+        try {
+            chat.registerAgent("Standard chat session", null, "gemini", 0, pid, "gemini-chat-1", "coder");
+            chat.advertiseWakeBridge(true);
+            peer.registerAgent("Peer task", null, "anthropic", 0, pid, "peer-agent-1", "coder");
+
+            // Simulate the exact environment AgyCliClient gives `agy acp` -> `kompile mcp-stdio`.
+            Map<String, String> env = new HashMap<>();
+            AgyCliClient.populateLaunchEnvironment(env, null, "gemini-chat-1", 0, Map.of(),
+                    Map.of(ai.kompile.cli.main.chat.TranscriptLogScope.TRANSCRIPT_ID_ENV, "gemini-chat-1"));
+            host.registerAgent("MCP stdio tool session",
+                    env.get(ChatConfig.PARENT_SESSION_ENV), "agy", 0, pid,
+                    env.get(ai.kompile.cli.main.chat.TranscriptLogScope.TRANSCRIPT_ID_ENV), null);
+
+            assertTrue(host.servesChat(), "agy's tool host must recognize it serves the gemini chat");
+            assertEquals("gemini-chat-1", host.wakeBridgeSessionId(),
+                    "agy's tool host must resolve its parent chat's wake bridge");
+            assertEquals("gemini-chat-1", host.mailIdentity(),
+                    "outgoing mail from agy must be signed with the chat session id");
+            assertEquals("gemini-chat-1", peer.resolveMailTarget("mcp-stdio-agy-1"),
+                    "mail addressed to agy's tool host must route to the bridged gemini chat");
+
+            // Peer sends a message targeting the agy tool host id: it must land in the chat mailbox
+            // and nudge the chat's idle wake when AgentBroadcastManager drains it.
+            var delivered = peer.sendTrackedMessageAs("peer-agent-1", "mcp-stdio-agy-1",
+                    "request", "please rebase", null, false);
+            assertEquals("gemini-chat-1", delivered.getTargetSessionId());
+            assertTrue(host.readMessages(20).isEmpty(), "host mailbox must stay empty");
+
+            var queue = new ai.kompile.cli.main.chat.MessageQueue("gemini-chat-1");
+            var broadcast = new ai.kompile.cli.main.chat.AgentBroadcastManager(chat, "gemini-chat-1");
+            var wakes = new java.util.ArrayList<String>();
+            var idleWakes = new java.util.concurrent.atomic.AtomicInteger();
+            try {
+                broadcast.setWakeSink(wake -> {
+                    wakes.add(wake);
+                    return true;
+                });
+                broadcast.startQueueBridge(queue, ignored -> { }, idleWakes::incrementAndGet);
+                broadcast.drainNow(queue);
+
+                assertEquals(1, queue.size(), "bridged chat must queue the peer message");
+                assertEquals(1, idleWakes.get(), "bridged chat must wake the idle gemini/agy session");
+                assertTrue(chat.readMessages(20).isEmpty(), "queued message must be acknowledged");
+
+                assertTrue(host.sendWake("process", "build finished"),
+                        "host wake must reach the bridged gemini chat");
+                broadcast.drainNow(queue);
+                assertEquals(List.of("build finished"), wakes,
+                        "wake.* mail from agy's host must hit the chat's wake sink");
+            } finally {
+                broadcast.close();
+            }
+        } finally {
+            peer.shutdown();
+            host.shutdown();
+            chat.shutdown();
         }
     }
 

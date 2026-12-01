@@ -120,6 +120,7 @@
                     <mat-icon class="small-icon">{{ getAgentIcon(entry.agent) }}</mat-icon>
                     {{ entry.agent }}
                   </span>
+                  <span class="meta-tool" *ngIf="entry.model" [matTooltip]="'Model: ' + entry.model">{{ entry.model }}</span>
                   <span class="meta-project" *ngIf="entry.projectDirectory"
                         [matTooltip]="entry.projectDirectory">
                     <mat-icon class="small-icon">folder</mat-icon>
@@ -271,9 +272,17 @@
             {{ selectedEntry.agent }}
           </span>
         </div>
+        <div class="meta-row" *ngIf="selectedEntry.model">
+          <span class="meta-label">Model:</span>
+          <span>{{ selectedEntry.model }}</span>
+        </div>
         <div class="meta-row">
           <span class="meta-label">Source:</span>
           <span>{{ selectedEntry.source }}</span>
+        </div>
+        <div class="meta-row" *ngIf="selectedEntry.draftId">
+          <span class="meta-label">Draft:</span>
+          <span>{{ selectedEntry.draftId }}<ng-container *ngIf="selectedEntry.commitId"> (commit {{ selectedEntry.commitId.substring(0, 10) }})</ng-container></span>
         </div>
         <div class="meta-row" *ngIf="selectedEntry.projectDirectory">
           <span class="meta-label">Project:</span>

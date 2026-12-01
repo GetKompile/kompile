@@ -48,6 +48,9 @@ public class ToolCallIndex {
     private final Path toolCallsDir;
     private final Path combinedIndexFile;
     private final AtomicLong idGenerator = new AtomicLong(System.currentTimeMillis());
+    private final AtomicLong appendCounter = new AtomicLong();
+    private static final long COMBINED_MAX_BYTES = 256L * 1024 * 1024;
+    private static final long COMBINED_KEEP_BYTES = 128L * 1024 * 1024;
 
     private static ToolCallIndex instance;
 
@@ -101,7 +104,20 @@ public class ToolCallIndex {
     public void recordWithDetails(String sessionId, String toolName, String toolInput, String agentName,
             String source, boolean isError, long durationMs, String projectDirectory, String clientRequestId,
             ai.kompile.cli.main.chat.tools.ToolResult result, ai.kompile.cli.main.chat.tools.ToolResult rawResult) {
-        String id = sessionId + "-" + idGenerator.incrementAndGet();
+        recordWithDetails(sessionId, toolName, toolInput, agentName, source, isError, durationMs, projectDirectory,
+                clientRequestId, result, rawResult, null);
+    }
+
+    /**
+     * {@link #recordWithDetails} under {@code invocationId} when given: the id the call's usage
+     * record carries, so the call's detail view joins its catalog row, content and tokens.
+     */
+    public void recordWithDetails(String sessionId, String toolName, String toolInput, String agentName,
+            String source, boolean isError, long durationMs, String projectDirectory, String clientRequestId,
+            ai.kompile.cli.main.chat.tools.ToolResult result, ai.kompile.cli.main.chat.tools.ToolResult rawResult,
+            String invocationId) {
+        String id = invocationId != null && !invocationId.isBlank()
+                ? invocationId : sessionId + "-" + idGenerator.incrementAndGet();
         Instant finished = Instant.now();
         ToolCallRecord record = new ToolCallRecord(id, sessionId, toolName, toolInput, summarize(toolName, toolInput),
                 finished, source, agentName, isError, durationMs, ToolCallRecord.categorize(toolName), projectDirectory);
@@ -182,6 +198,7 @@ public class ToolCallIndex {
 
             ai.kompile.cli.common.metrics.ToolJournalFiles.appendCatalog(
                     toolCallsDir, record.getSessionId(), jsonLine);
+            maybeTrimCombinedIndex();
 
         } catch (IllegalArgumentException unsafeSessionKey) {
             System.err.println("Warning: rejected unsafe session key for tool call index: "
@@ -189,6 +206,33 @@ public class ToolCallIndex {
         } catch (IOException e) {
             System.err.println("Warning: Failed to index tool call: " + e.getMessage());
         }
+    }
+
+    private void maybeTrimCombinedIndex() {
+        long maxBytes = longProperty("kompile.toolcalls.combined.maxBytes", COMBINED_MAX_BYTES);
+        long keepBytes = longProperty("kompile.toolcalls.combined.keepBytes", COMBINED_KEEP_BYTES);
+        if (maxBytes <= 0 || keepBytes <= 0 || keepBytes >= maxBytes) return;
+        // Check every 100 appends under default caps (every append when a small test cap is set).
+        if (maxBytes >= 1024 * 1024 && (appendCounter.incrementAndGet() % 100L) != 0L) return;
+        try {
+            if (!Files.isRegularFile(combinedIndexFile) || Files.size(combinedIndexFile) <= maxBytes) return;
+            ai.kompile.cli.common.metrics.ToolJournalFiles.locked(combinedIndexFile, () -> {
+                if (Files.isRegularFile(combinedIndexFile) && Files.size(combinedIndexFile) > maxBytes) {
+                    ai.kompile.cli.common.metrics.ToolJournalCompactor.trimToNewestWholeLines(
+                            combinedIndexFile, keepBytes);
+                }
+                return null;
+            });
+        } catch (IOException ignored) {
+            // Nonfatal: per-session and combined writes already succeeded.
+        }
+    }
+
+    private static long longProperty(String key, long fallback) {
+        String raw = System.getProperty(key);
+        if (raw == null || raw.isBlank()) return fallback;
+        try { return Math.max(0L, Long.parseLong(raw.trim())); }
+        catch (NumberFormatException ignored) { return fallback; }
     }
 
     /** Supported sort fields. */

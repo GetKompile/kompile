@@ -104,7 +104,7 @@ public final class JavaRuntimeLocator {
             if (isExecutable(java)) return java;
         }
 
-        File homeRuntime = javaBin(Paths.get(System.getProperty("user.home"), ".kompile", "runtime"));
+        File homeRuntime = javaBin(ai.kompile.cli.common.KompileHome.homeDirectory().toPath().resolve("runtime"));
         if (isExecutable(homeRuntime)) return homeRuntime;
 
         // Running from an extracted (not installed) dist: <root>/bin/kompile → <root>/runtime
@@ -137,7 +137,7 @@ public final class JavaRuntimeLocator {
     private static File sdkmanJava17Graal() {
         String configuredRoot = System.getenv("SDKMAN_DIR");
         Path sdkmanRoot = configuredRoot == null || configuredRoot.isBlank()
-                ? Paths.get(System.getProperty("user.home"), ".sdkman")
+                ? ai.kompile.cli.common.KompileHome.userHomeDirectory().resolve(".sdkman")
                 : Paths.get(configuredRoot);
         Path candidates = sdkmanRoot.resolve("candidates").resolve("java");
 

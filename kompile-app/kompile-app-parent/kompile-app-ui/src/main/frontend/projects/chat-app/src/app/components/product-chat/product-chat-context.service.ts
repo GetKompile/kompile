@@ -1,8 +1,9 @@
 import { inject, Injectable } from '@angular/core';
-import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { HttpClient, HttpContext, HttpErrorResponse } from '@angular/common/http';
 import { CanActivateFn, Router } from '@angular/router';
 import { firstValueFrom, timeout } from 'rxjs';
 import { backendUrl } from '@shared/services/base.service';
+import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 import { ChatHostContext, snapshotChatHostContext } from '../unified-chat/chat-host-context';
 
 export interface ProductChatDescriptor extends ChatHostContext {
@@ -53,7 +54,9 @@ export class ProductChatContextService {
   private pending?: Promise<ProductChatDescriptor | null>;
   constructor(private readonly http: HttpClient) {}
   load(): Promise<ProductChatDescriptor | null> {
-    if (!this.pending) this.pending = firstValueFrom(this.http.get<unknown>(`${backendUrl}/agents/chat/product`)
+    if (!this.pending) this.pending = firstValueFrom(this.http.get<unknown>(`${backendUrl}/agents/chat/product`, {
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    })
       .pipe(timeout(10000))).then(value => readProductChatDescriptor(value, window.location.origin))
       .catch((error: unknown) => {
         // Older/non-product chat backends have no descriptor route. Other failures fail closed.

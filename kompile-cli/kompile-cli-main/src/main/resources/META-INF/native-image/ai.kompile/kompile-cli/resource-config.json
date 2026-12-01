@@ -3,7 +3,6 @@
     "includes": [
       {"pattern": "cli-agents\\.json"},
       {"pattern": "log4j2\\.component\\.properties"},
-      {"pattern": "pi-mcp-adapter/.*"},
       {"pattern": "installer/install\\.sh"},
       {"pattern": "templates/.*"},
       {"pattern": "ai/kompile/pipelines/steps/.*/.*\\.schema\\.json"},
@@ -13,6 +12,9 @@
       {"pattern": "ai/kompile/modelmanager/.*"},
       {"pattern": "ai/kompile/cli/main/chat/model-catalogs\\.json"},
       {"pattern": "ai/kompile/cli/main/chat/context-metadata\\.json"},
+      {"pattern": "ai/kompile/cli/main/chat/model-prices\\.json"},
+      {"pattern": "ai/kompile/cli/main/usage/otel-usage-mappings\\.json"},
+      {"pattern": "ai/kompile/cli/main/usage/plan-allowances\\.json"},
       {"pattern": "ai/kompile/cli/main/chat/providers/.*\\.json"},
       {"pattern": "io/anserini/encoder/.*"},
       {"pattern": "org/jline/.*"},

@@ -7,7 +7,9 @@ import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolRegistry;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -32,6 +34,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 // Subagent runs record their lineage under the user home when the work dir has no .kompile.
 @TemporaryUserHome
 class DirectSubagentRunnerCancellationTest {
+    @BeforeEach void subagentLogin() throws Exception { SubagentTestLogins.install("custom"); }
+
 
     @TempDir Path directory;
 
@@ -118,7 +122,9 @@ class DirectSubagentRunnerCancellationTest {
             var sibling = mapper.readTree(requests.get(2));
             assertEquals("changed-parent-model", sibling.path("model").asText());
             assertEquals("medium", sibling.path("reasoning_effort").asText());
-            assertEquals(List.of("Bearer test", "Bearer test", "Bearer test"), authorization);
+            // Children bill their own configured login, never the parent's "test" key.
+            String own = "Bearer " + SubagentTestLogins.KEY;
+            assertEquals(List.of(own, own, own), authorization);
             assertEquals("changed-parent-model", config.getModel());
             assertEquals("medium", config.getThinking());
             assertFalse(parent.isAborted());

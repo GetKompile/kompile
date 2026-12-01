@@ -253,7 +253,8 @@ class GraphReasoningQueryToolTest {
             assertEquals(List.of(
                             "CAPABILITIES", "OVERVIEW", "SCHEMA", "SEARCH", "RELATIONS",
                             "DESCRIBE", "NEIGHBORS", "PATH", "TIMELINE", "FACTS", "SIMILAR",
-                            "VERIFY", "WHY", "WHY_NOT", "RANK", "ASSETS", "ARTIFACT",
+                            "VERIFY", "WHY", "WHY_NOT", "RANK", "SUBGRAPH", "COMMUNITIES",
+                            "ASSETS", "ARTIFACT",
                             "MODELS", "CALCULATE", "SCENARIO", "SOLVE_TARGET"),
                     om.convertValue(values, List.class));
         }

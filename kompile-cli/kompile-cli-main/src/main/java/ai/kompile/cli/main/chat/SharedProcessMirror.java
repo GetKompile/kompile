@@ -18,7 +18,9 @@ package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
+import ai.kompile.cli.main.coordination.CoordinationLockManager;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
+import ai.kompile.cli.main.coordination.CoordinationActivity;
 import ai.kompile.cli.main.coordination.ProcessCoordEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -44,6 +46,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * Mirrors processes owned by OTHER sessions — published to shared coordination
@@ -82,6 +86,15 @@ public final class SharedProcessMirror implements AutoCloseable {
     private volatile String pollFailure = "";
 
     private volatile BackgroundProcessManager.MonitorCallback monitorListener;
+    /**
+     * Receives the build/lane summary after each pass, only when it changed: which
+     * agents are running builds or holding a build lane (a high-memory activity,
+     * a named coordination lock) and how many sessions are queued. The summary is
+     * empty when nothing is running; a failed computation keeps the last one.
+     */
+    private volatile Consumer<String> laneSummaryListener;
+    /** Only the poll thread reads and writes this. */
+    private String lastLaneSummary = "";
     /** Wake-up bookkeeping per mirror key; only a poll touches it, and polls never overlap. */
     private final Map<String, WakeState> wakes = new HashMap<>();
     /** False until the first poll, so a process already over when the chat starts never wakes it. */
@@ -208,6 +221,11 @@ public final class SharedProcessMirror implements AutoCloseable {
         this.monitorListener = listener;
     }
 
+    /** Register the build/lane summary sink for the top bar; null clears it. */
+    public void setLaneSummaryListener(Consumer<String> listener) {
+        this.laneSummaryListener = listener;
+    }
+
     private void poll() {
         List<ProcessCoordEntry> entries = coordinator.snapshotProcesses();
         if (entries == null) {
@@ -253,6 +271,12 @@ public final class SharedProcessMirror implements AutoCloseable {
                     ownerOutputFile(entry),
                     metadata(entry));
             if (mirrored != null) {
+                // Work the owner runs for this chat (its MCP server's task, subagent and
+                // process calls) is this chat's to stop: Delete asks the owner to stop it.
+                processes.setSharedCanceller(key, launchedForThisSession(entry)
+                        ? ignored -> coordinator.requestProcessCancel(
+                                entry.getSessionId(), entry.getProcessId(), localSessionId)
+                        : null);
                 // An explicit monitor this session's agent took on the shared process
                 // beats the owner's publication: one wake per exit, carrying the
                 // agent's own instructions under the owner's id its tools know.
@@ -348,6 +372,99 @@ public final class SharedProcessMirror implements AutoCloseable {
         // has already been handed every wake-up this pass found.
         owedWakes = owed;
         runningForSession = List.copyOf(running);
+        updateLaneSummary(entries);
+    }
+
+    /** Compute this pass's build/lane summary and hand it to the listener only when it changed. */
+    private void updateLaneSummary(List<ProcessCoordEntry> entries) {
+        Consumer<String> listener = laneSummaryListener;
+        if (listener == null) return;
+        String summary;
+        try {
+            summary = laneSummary(entries);
+        } catch (IOException | RuntimeException unavailable) {
+            // Keep the last summary; the next pass retries.
+            return;
+        }
+        if (summary.equals(lastLaneSummary)) return;
+        lastLaneSummary = summary;
+        try {
+            listener.accept(summary);
+        } catch (RuntimeException ignored) {
+            // A failed redraw must never break mirroring.
+        }
+    }
+
+    /**
+     * Which agents are running builds or holding a build lane, as one compact line
+     * for the top bar, or empty when nothing is running and nothing is queued:
+     * {@code ⚒ build qwen-coder(mvn -pl :cli) · lane BUILD@claude-orch · lock build@cli-a1b2 · +2 queued}.
+     */
+    private String laneSummary(List<ProcessCoordEntry> entries) throws IOException {
+        Map<String, String> builds = new LinkedHashMap<>();
+        for (ProcessCoordEntry entry : entries) {
+            if (entry == null || !entry.isRunningState() || !isBuildCommand(entry.getCommand())) continue;
+            builds.putIfAbsent(displayAgent(entry) + "\u0000" + shortCommand(entry.getCommand()),
+                    displayAgent(entry) + "(" + shortCommand(entry.getCommand()) + ")");
+        }
+        List<String> lane = new ArrayList<>();
+        for (CoordinationActivity activity : coordinator.queryHighMemoryActivities()) {
+            if (activity == null) continue;
+            lane.add(shortLabel(activity.getKind()) + "@"
+                    + shortAgent(firstNonBlank(activity.getAgentName(), activity.getSessionId())));
+        }
+        List<String> locks = new ArrayList<>();
+        int queued = coordinator.queryHighMemoryWaiters().size();
+        for (CoordinationLockManager.LockState state : coordinator.namedLocks().query()) {
+            if (state == null || state.getHolder() == null) continue;
+            locks.add(shortLabel(state.getName()) + "@" + shortAgent(firstNonBlank(
+                    state.getHolder().getLabel(), state.getHolder().getOwner())));
+            queued += state.getWaiters() == null ? 0 : state.getWaiters().size();
+        }
+        if (builds.isEmpty() && lane.isEmpty() && locks.isEmpty()) return "";
+        List<String> parts = new ArrayList<>();
+        if (!builds.isEmpty()) parts.add("build " + String.join(" ", builds.values()));
+        if (!lane.isEmpty()) parts.add("lane " + String.join(" ", lane));
+        if (!locks.isEmpty()) parts.add("lock " + String.join(" ", locks));
+        if (queued > 0) parts.add("+" + queued + " queued");
+        return String.join(" \u00b7 ", parts);
+    }
+
+    /** Maven/Gradle/make/cargo-style build commands, plus explicit build scripts. */
+    private static final Pattern BUILD_COMMAND = Pattern.compile(
+            "(?i)(^|[\"'\\s/])(mvnw?|gradlew?|make|cmake|ninja|cargo|bazel|buck|sbt|ant|javac)(\\s|$)"
+                    + "|(?i)(^|[\"'\\s/])[\\w./-]*build[\\w.-]*\\.sh(\\s|$)");
+
+    private static boolean isBuildCommand(String command) {
+        return command != null && BUILD_COMMAND.matcher(command).find();
+    }
+
+    /** The publishing agent, else its role, else its session id — compact. */
+    private static String displayAgent(ProcessCoordEntry entry) {
+        String agent = entry.getAgentName();
+        if (agent == null || agent.isBlank() || "unknown".equalsIgnoreCase(agent.strip())) {
+            String role = entry.getRoleName();
+            agent = role != null && !role.isBlank() ? role : entry.getSessionId();
+        }
+        return shortAgent(agent);
+    }
+
+    private static String shortAgent(String agent) {
+        String flat = agent == null ? "" : agent.replaceAll("\\s+", " ").strip();
+        if (flat.isEmpty()) return "?";
+        return flat.length() <= 18 ? flat : flat.substring(0, 17) + "…";
+    }
+
+    private static String shortLabel(String label) {
+        String flat = label == null ? "" : label.replaceAll("\\s+", " ").strip().toLowerCase(Locale.ROOT);
+        if (flat.length() > 10) flat = flat.substring(0, 9) + "…";
+        return flat;
+    }
+
+    private static String shortCommand(String command) {
+        String flat = command == null ? "" : command.replaceAll("\\s+", " ").strip();
+        if (flat.length() > 28) flat = flat.substring(0, 27) + "…";
+        return flat;
     }
 
     /**
@@ -531,6 +648,21 @@ public final class SharedProcessMirror implements AutoCloseable {
         return value.length() <= max ? value : value.substring(0, Math.max(1, max - 1)) + "…";
     }
 
+    /**
+     * A live entry whose owner registered this session as its parent. A tool-call log
+     * stands for a shell/build call still running on the owner, whose stop handler
+     * aborts that call. A backgrounded tool call is not a process-manager entry on the
+     * owner (its delegated subagents publish their own stoppable rows), so it stays
+     * inspect-only.
+     */
+    private boolean launchedForThisSession(ProcessCoordEntry entry) {
+        return localSessionId != null && !localSessionId.isBlank()
+                && localSessionId.equals(entry.getParentSessionId())
+                && entry.getSessionId() != null && !entry.getSessionId().isBlank()
+                && !entry.isTerminalState()
+                && !"background-task".equals(entry.getKind());
+    }
+
     private static BackgroundProcessManager.ProcessState mirrorState(ProcessCoordEntry entry) {
         if (entry.isTerminalState()) {
             String normalized = entry.getState() == null ? "" : entry.getState().trim();
@@ -550,6 +682,7 @@ public final class SharedProcessMirror implements AutoCloseable {
             for (String key : List.of("model", "vendor", "authentication", "thinking", "input_tokens",
                     "output_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens",
                     "stream_output_tokens", "tool_uses", "context_tokens", "transcript_file", "transcript_revision",
+                    "active_ms", "budget_pct", "time_limit_min", "budget_state",
                     BackgroundProcessManager.TERMINATION_REASON)) {
                 String value = entry.getMetadata().get(key);
                 if (value != null) metadata.put(key, value);

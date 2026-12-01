@@ -320,13 +320,22 @@ public class JudgeBackendFactory {
         String provider = config.getJudgeProvider();
         if (provider == null || provider.isBlank()) return null;
 
-        String apiKey = config.getJudgeApiKey();
-        if (apiKey == null || apiKey.isBlank()) {
-            apiKey = resolveApiKeyFromEnv(provider);
-        }
+        String explicitApiKey = config.getJudgeApiKey();
+        if (explicitApiKey != null && explicitApiKey.isBlank()) explicitApiKey = null;
         String model = JudgeDefaults.resolve(provider, workingDirectory, config.getJudgeModel(), null).model();
-        ChatConfig judgeConfig = new ChatConfig(provider, apiKey, model, config.getJudgeBaseUrl());
+        ChatConfig judgeConfig = new ChatConfig(provider, explicitApiKey, model, config.getJudgeBaseUrl());
+        if (config.getJudgeCredentialName() != null && !config.getJudgeCredentialName().isBlank()) {
+            judgeConfig.setCredentialName(config.getJudgeCredentialName().trim());
+        }
         OAuthProviderFlow.RequestAuth requestAuth = judgeConfig.resolveRequestAuth();
+        if ((requestAuth == null || requestAuth.token() == null || requestAuth.token().isBlank())
+                && explicitApiKey == null) {
+            String envKey = resolveApiKeyFromEnv(provider);
+            if (envKey != null && !envKey.isBlank()) {
+                judgeConfig = new ChatConfig(provider, envKey, model, config.getJudgeBaseUrl());
+                requestAuth = judgeConfig.resolveRequestAuth();
+            }
+        }
         if ((requestAuth == null || requestAuth.token() == null || requestAuth.token().isBlank())
                 && !"custom".equalsIgnoreCase(provider)
                 && !"kompile".equalsIgnoreCase(provider)) {
@@ -381,9 +390,16 @@ public class JudgeBackendFactory {
         }
         String provider = providerOverride == null || providerOverride.isBlank()
                 ? baseChatConfig.getProvider() : providerOverride.trim();
+        // OpenAI's retired ChatGPT provider id names that login: openai + oauth.
+        boolean subscription = ChatConfig.isLegacyOpenAiSubscriptionProvider(provider);
+        if (subscription) provider = ChatConfig.canonicalProvider(provider);
         boolean sameProvider = baseChatConfig.getProvider() != null
-                && provider != null && provider.equalsIgnoreCase(baseChatConfig.getProvider());
-        JudgeDefaults.Selection selection = JudgeDefaults.resolve(provider, workingDirectory, modelOverride,
+                && provider != null && provider.equalsIgnoreCase(baseChatConfig.getProvider())
+                && (!subscription || baseChatConfig.isOpenAiCodexFormat());
+        // The ChatGPT login keeps its route (and its thinking defaults) even with an inline token.
+        boolean chatGptRoute = subscription || sameProvider && baseChatConfig.isOpenAiCodexFormat();
+        JudgeDefaults.Selection selection = JudgeDefaults.resolve(
+                chatGptRoute ? ChatConfig.OPENAI_SUBSCRIPTION_ROUTE : provider, workingDirectory, modelOverride,
                 sameProvider ? baseChatConfig.getModel() : null);
         String model = selection.model();
         if (provider == null || provider.isBlank() || model == null || model.isBlank()) {
@@ -393,19 +409,26 @@ public class JudgeBackendFactory {
                 ? null : apiKeyOverride;
         String authenticationMethod = null;
         if (apiKey != null) {
-            authenticationMethod = "api-key";
+            authenticationMethod = chatGptRoute ? "oauth" : "api-key";
         } else if (sameProvider) {
             authenticationMethod = baseChatConfig.getAuthenticationMethod();
-            OAuthProviderFlow.RequestAuth inherited = baseChatConfig.resolveRequestAuth();
-            if (inherited != null && !inherited.oauth()) {
-                apiKey = inherited.token();
-                authenticationMethod = "api-key";
+            // Copy only an explicit inline key (legacy/tests); never freeze a CredentialStore
+            // secret inline, so OAuth refreshes and credential switches take effect live.
+            String inlineKey = baseChatConfig.getInlineApiKey();
+            if (inlineKey != null && !inlineKey.isBlank()) {
+                apiKey = inlineKey;
+                if (!chatGptRoute && (authenticationMethod == null || authenticationMethod.isBlank())) {
+                    authenticationMethod = "api-key";
+                }
             }
+        } else if (subscription) {
+            authenticationMethod = "oauth";
         }
 
         String baseUrl = baseUrlOverride == null || baseUrlOverride.isBlank()
                 ? (sameProvider ? baseChatConfig.getBaseUrl() : null) : baseUrlOverride;
         ChatConfig judgeConfig = new ChatConfig(provider, apiKey, model, baseUrl);
+        judgeConfig.copyAuthRoutingFrom(baseChatConfig);
         judgeConfig.setAuthenticationMethod(authenticationMethod);
         judgeConfig.setPromptCacheRetention(baseChatConfig.getPromptCacheRetention());
         if (sameProvider && judgeConfig.isKompileLocalServing()

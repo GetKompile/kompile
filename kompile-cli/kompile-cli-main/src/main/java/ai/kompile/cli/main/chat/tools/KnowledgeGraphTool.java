@@ -45,7 +45,7 @@ public class KnowledgeGraphTool implements CliTool {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
         this.localBackend = new LocalProjectGraphBackend(objectMapper);
-        this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
     }
 
     @Override public String id() { return "knowledge_graph"; }
@@ -65,8 +65,8 @@ public class KnowledgeGraphTool implements CliTool {
     }
 
     @Override public String compactHint() {
-        return "Graph search, CRUD, traversal, ontology, reports; the action enum lists this mode's actions. "
-                + "Locally uses the current folder: start with overview or list_predicates; snapshot restore needs a server.";
+        return "Graph search, CRUD, traversal, learn/enrich, communities, PSL, snapshots; the action enum lists "
+                + "this mode's actions. Locally uses the current folder: start with overview or list_predicates.";
     }
 
     @Override public JsonNode parameterSchema() {
@@ -74,8 +74,14 @@ public class KnowledgeGraphTool implements CliTool {
         ObjectNode p = s.putObject("properties");
         ArrayNode actions = p.putObject("action").put("type", "string")
                 .put("description", "Action to perform; the enum lists the actions this mode supports").putArray("enum");
-        (baseUrl == null || baseUrl.isBlank() ? LocalProjectGraphBackend.KNOWLEDGE_GRAPH_ACTIONS : REMOTE_ACTIONS)
-                .forEach(actions::add);
+        if (baseUrl == null || baseUrl.isBlank()) {
+            java.util.LinkedHashSet<String> localActions = new java.util.LinkedHashSet<>(
+                    LocalProjectGraphBackend.KNOWLEDGE_GRAPH_ACTIONS);
+            localActions.addAll(ai.kompile.cli.main.chat.tools.grounding.LocalGraphEnhancedDispatcher.ENHANCED_KG_ACTIONS);
+            localActions.forEach(actions::add);
+        } else {
+            REMOTE_ACTIONS.forEach(actions::add);
+        }
         String[] strings = {"node_id","edge_id","graph_id","query","entity_name","topic","node_type","relationship_type","document_id","source_id","title","external_id","item_description","metadata_json","from_node_id","to_node_id","edge_type","algorithm_name","text","agents","merge_strategy","entity_types","cypher_query","report_type","graph_name","parent_graph_id","ontology_type","job_id","builder_type","model_provider","model_name","thinking","custom_prompt","proposal_id","proposal_status","subject_name","subject_type","predicate_name","object_name","object_type","rejection_reason","schema_mode","preset_id","ontology_schema_id","method","tier","basis_type","name","snapshot_id","label","probe_operation"};
         for (String n : strings) string(p,n,n.replace('_',' '));
         for (String n : new String[]{"max_results","limit","depth","fact_sheet_id","ontology_version","timeout_seconds"}) integer(p,n,n);
@@ -103,7 +109,14 @@ public class KnowledgeGraphTool implements CliTool {
                     || action.equals("extract")) {
                 return localBackend.knowledgeGraph(params, context);
             }
-            if (baseUrl == null || baseUrl.isBlank()) return localBackend.knowledgeGraph(params, context);
+            if (baseUrl == null || baseUrl.isBlank()) {
+                if (ai.kompile.cli.main.chat.tools.grounding.LocalGraphEnhancedDispatcher.ENHANCED_KG_ACTIONS
+                        .contains(action)) {
+                    return ai.kompile.cli.main.chat.tools.grounding.LocalGraphEnhancedDispatcher
+                            .executeKnowledgeGraphAction(action, params, context, objectMapper);
+                }
+                return localBackend.knowledgeGraph(params, context);
+            }
             if ("extract".equals(action)) return managedHostExtraction(params, context, action);
             return remote(action, params);
         } catch (ConnectException e) {

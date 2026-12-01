@@ -17,10 +17,12 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
 import ai.kompile.cli.main.auth.oauth.CredentialFailure;
+import ai.kompile.cli.main.auth.oauth.GeminiCodeAssistOAuthFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.chat.LocalServingRuntimePool;
@@ -32,9 +34,12 @@ import ai.kompile.cli.common.routing.KompileServiceEndpoints;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
@@ -46,12 +51,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
- * Persisted chat configuration stored at either project-local
- * {@code .kompile/chat-config.json} or global {@code ~/.kompile/chat-config.json}.
- * Contains standard provider settings and passthrough CLI-agent preferences.
+ * Persisted chat configuration stored under the main Kompile namespace
+ * ({@code ~/.kompile/chat-config.json}), with per-session snapshots under
+ * {@code ~/.kompile/conversations/<sessionId>.chat-config.json}.
+ * Contains standard provider settings, credential references, and passthrough
+ * CLI-agent preferences. Curated spin workspaces may supply a read-only
+ * {@code managedBySpin} workspace file for local model/role routing.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class ChatConfig {
@@ -128,8 +137,9 @@ public class ChatConfig {
         credentialNames.put(key, selection.credentialName());
         apiKey = null;
         // Resolve the selected account's API-key/OAuth route, not the old one. A
-        // Claude Code credential is a setup token, so that route stays its OAuth route.
-        authenticationMethod = isClaudeCliNative() ? "oauth" : null;
+        // Claude Code credential is a setup token and a ChatGPT credential a ChatGPT
+        // login, so those stores keep their OAuth route.
+        authenticationMethod = isClaudeCliNative() || isOpenAiCodexFormat() ? "oauth" : null;
         // Save only this chat's configuration; never rewrite another session or its model settings.
         if (sessionSettingsPath != null) saveLoadedOrGlobal();
         observedSessionSelections.put(key, selection);
@@ -150,7 +160,75 @@ public class ChatConfig {
     @JsonIgnore
     public String credentialProvider() {
         if (provider == null) return null;
-        return isClaudeCliNative() ? ClaudeCodeOAuthFlow.PROVIDER_ID : provider.toLowerCase(java.util.Locale.ROOT);
+        return isClaudeCliNative() ? ClaudeCodeOAuthFlow.PROVIDER_ID : credentialStoreFor(routeProvider());
+    }
+
+    /**
+     * The provider id Kompile's own loop on Google Code Assist runs under: the Gemini vendor's
+     * stored Google login ({@code gemini} credentials) sent straight to Code Assist, without agy.
+     */
+    public static final String GEMINI_CODE_ASSIST = "gemini-code-assist";
+
+    /** The credential store a route key's credentials live in: Code Assist uses the Gemini logins. */
+    public static String credentialStoreFor(String route) {
+        if (route == null) return null;
+        String lower = route.toLowerCase(java.util.Locale.ROOT);
+        return GEMINI_CODE_ASSIST.equals(lower) ? GeminiCodeAssistOAuthFlow.PROVIDER_ID : lower;
+    }
+
+    /** Whether this route is Kompile's loop on Google Code Assist ({@link #GEMINI_CODE_ASSIST}). */
+    @JsonIgnore
+    public boolean isCodeAssistFormat() {
+        return GEMINI_CODE_ASSIST.equalsIgnoreCase(provider);
+    }
+
+    /**
+     * OpenAI's ChatGPT-login route (the Codex Responses API on a ChatGPT subscription) was
+     * once a provider of its own under this id. It is now provider {@code openai} with
+     * authentication {@code oauth}, as Anthropic's Claude Code login is {@code anthropic} +
+     * {@code oauth}; the id survives only as that route's key: its credential store
+     * ({@code kompile auth login openai --oauth}; {@code openai-codex} stays an alias), endpoint
+     * and capability tables. Configs,
+     * routes and dispatches that still name it are read as {@code openai} + {@code oauth}.
+     */
+    public static final String OPENAI_SUBSCRIPTION_ROUTE = "openai-codex";
+
+    /** Whether {@code provider} is the retired {@link #OPENAI_SUBSCRIPTION_ROUTE} provider id. */
+    public static boolean isLegacyOpenAiSubscriptionProvider(String provider) {
+        return provider != null && OPENAI_SUBSCRIPTION_ROUTE.equalsIgnoreCase(provider.trim());
+    }
+
+    /** {@code provider} with the retired subscription id folded into {@code openai}. */
+    public static String canonicalProvider(String provider) {
+        return isLegacyOpenAiSubscriptionProvider(provider) ? "openai" : provider;
+    }
+
+    /** The authentication a retired subscription id implies ({@code oauth}); else {@code method}. */
+    public static String canonicalAuthenticationMethod(String provider, String method) {
+        return isLegacyOpenAiSubscriptionProvider(provider) ? "oauth" : method;
+    }
+
+    /**
+     * The route key for provider-keyed tables (endpoint, discovery, capabilities, credential
+     * store): {@link #OPENAI_SUBSCRIPTION_ROUTE} for OpenAI's ChatGPT login, else the provider.
+     */
+    public static String routeProvider(String provider, String authenticationMethod) {
+        if (isLegacyOpenAiSubscriptionProvider(provider)
+                || "openai".equalsIgnoreCase(provider) && "oauth".equalsIgnoreCase(authenticationMethod)) {
+            return OPENAI_SUBSCRIPTION_ROUTE;
+        }
+        return provider;
+    }
+
+    @JsonIgnore
+    public String routeProvider() {
+        return routeProvider(provider, authenticationMethod);
+    }
+
+    /** The {@code kompile auth login} arguments that sign a route key in again. */
+    public static String loginCommandTarget(String route) {
+        if (isLegacyOpenAiSubscriptionProvider(route)) return "openai --oauth";
+        return GEMINI_CODE_ASSIST.equalsIgnoreCase(route) ? GeminiCodeAssistOAuthFlow.PROVIDER_ID : route;
     }
     @JsonIgnore
     public String getCredentialName() {
@@ -171,6 +249,36 @@ public class ChatConfig {
         if (name == null) credentialNames.remove(key); else credentialNames.put(key, name);
         apiKey = null;
     }
+    /**
+     * Whether this route authenticates with a secret Kompile holds (a stored credential, an
+     * inline key or a provider environment variable), as opposed to a login the vendor's own
+     * CLI owns (claude/agy/opencode native), an explicit {@code none}, or a local model.
+     */
+    @JsonIgnore
+    public boolean usesKompileCredential() {
+        if (provider == null || provider.isBlank()) return false;
+        if (isClaudeCliNative() || isAgyCliNative()) return "oauth".equalsIgnoreCase(authenticationMethod);
+        if (isOpenCodeNative()) return "api-key".equalsIgnoreCase(authenticationMethod);
+        if ("none".equalsIgnoreCase(authenticationMethod) || "native".equalsIgnoreCase(authenticationMethod)
+                || isKompileLocalServing()) return false;
+        ChatProvider registered = ChatProviderRegistry.find(provider);
+        return registered == null || !registered.localOnly();
+    }
+
+    /**
+     * Pin the subagent's own credential: drop every inherited key and pin (the parent's inline
+     * key, its pinned names, session broadcasts that would retarget this copy), then select
+     * {@code name}, or nothing. With nothing selected and {@link #usesKompileCredential()}, the
+     * caller must refuse the route rather than let it fall back to the default login.
+     */
+    public void pinSubagentCredential(String name) {
+        apiKey = null;
+        credentialNames = new LinkedHashMap<>();
+        observedSessionSelections = null;
+        authenticationScope = "session";
+        if (name != null && !name.isBlank() && provider != null) credentialNames.put(credentialProvider(), name.trim());
+    }
+
     public void pinActiveCredential() throws IOException {
         pinActiveCredential(System::getenv);
     }
@@ -226,7 +334,7 @@ public class ChatConfig {
         Path path = sessionConfigPath(sessionId);
         if (!Files.exists(path)) return null;
         try {
-            ChatConfig config = MAPPER.readValue(path.toFile(), ChatConfig.class);
+            ChatConfig config = read(path);
             config.sessionSettingsPath = path;
             config.observeSessionSelections();
             return config;
@@ -293,6 +401,11 @@ public class ChatConfig {
     @JsonProperty
     private int subagentIdleAlertSeconds = SubagentIdleWatchdog.DEFAULT_IDLE_SECONDS;
 
+    /** Set only on curated spin workspaces (credential-free local model/role routing). */
+    @JsonProperty
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String managedBySpin;
+
     /**
      * Legacy programmatic one-run judge-policy override. The setup wizard no longer asks
      * an activation question; interactive control lives under {@code /judge}.
@@ -332,11 +445,12 @@ public class ChatConfig {
             // Recovery may fail on local I/O before any token refresh reaches the provider.
             // Guidance states the actual cause; the generic sign-in advice would contradict it.
             super((afterUnauthorized ? "Credential recovery after HTTP 401 failed for "
-                    : "Could not prepare credentials for ") + provider + ". "
+                    : "Could not prepare credentials for ") + canonicalProvider(provider)
+                    + (isLegacyOpenAiSubscriptionProvider(provider) ? " (ChatGPT login)" : "") + ". "
                     + (guidance != null ? guidance
                     : failure.message() + " " + failure.diagnostic()
                     + (failure.kind() == CredentialFailure.Kind.REAUTH_REQUIRED
-                    ? " Run `kompile auth login " + provider + "` to sign in again." : "")), null);
+                    ? " Run `kompile auth login " + loginCommandTarget(provider) + "` to sign in again." : "")), null);
             this.failure = failure;
         }
 
@@ -348,7 +462,7 @@ public class ChatConfig {
     public ChatConfig() {}
 
     public ChatConfig(String provider, String apiKey, String model, String baseUrl) {
-        this.provider = provider;
+        setProvider(provider);
         this.apiKey = apiKey;
         this.model = model;
         this.baseUrl = baseUrl;
@@ -383,21 +497,85 @@ public class ChatConfig {
         copy.passthroughAgent = passthroughAgent;
         copy.passthroughManaged = passthroughManaged;
         copy.subagentIdleAlertSeconds = subagentIdleAlertSeconds;
+        copy.managedBySpin = managedBySpin;
         copy.enforcementEnabled = enforcementEnabled;
         copy.loadedFrom = loadedFrom;
         return copy;
     }
 
+    public String getManagedBySpin() { return managedBySpin; }
+    public void setManagedBySpin(String managedBySpin) { this.managedBySpin = managedBySpin; }
+
+    @JsonIgnore
+    public boolean isManagedBySpin() {
+        return managedBySpin != null && !managedBySpin.isBlank();
+    }
+
     // --- Getters/Setters ---
 
     public String getProvider() { return provider; }
-    public void setProvider(String provider) { this.provider = provider; }
+    /** Selecting the retired {@link #OPENAI_SUBSCRIPTION_ROUTE} id selects OpenAI's ChatGPT login. */
+    public void setProvider(String provider) {
+        if (isLegacyOpenAiSubscriptionProvider(provider)) {
+            this.provider = "openai";
+            this.authenticationMethod = "oauth";
+        } else {
+            this.provider = provider;
+        }
+    }
+
+    /**
+     * Read a saved chat configuration, folding the retired subscription provider id into
+     * {@code openai} + {@code oauth} whatever order the file lists its fields in.
+     */
+    public static ChatConfig read(Path path) throws IOException {
+        JsonNode tree = MAPPER.readTree(path.toFile());
+        if (tree == null || tree.isMissingNode() || tree.isNull()) throw new IOException("Empty chat configuration: " + path);
+        if (tree instanceof ObjectNode node && isLegacyOpenAiSubscriptionProvider(node.path("provider").asText(null))) {
+            node.put("provider", "openai");
+            node.put("authenticationMethod", "oauth");
+        }
+        return MAPPER.treeToValue(tree, ChatConfig.class);
+    }
 
     /**
      * Resolve request credentials in Pi-compatible priority order: an explicit
      * in-memory value, the managed credential store, then the provider's
      * environment variable. This computed value is never serialized.
      */
+    @JsonIgnore
+    public String getInlineApiKey() {
+        return apiKey;
+    }
+
+    /** Copy non-secret credential pinning & scope routing without freezing any resolved secret. */
+    public void copyAuthRoutingFrom(ChatConfig source) {
+        if (source == null) return;
+        this.authenticationScope = source.authenticationScope;
+        this.credentialNames = source.credentialNames == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(source.credentialNames);
+        this.observedSessionSelections = source.observedSessionSelections == null
+                ? null : new LinkedHashMap<>(source.observedSessionSelections);
+    }
+
+    /** Non-secret description of how this config authenticates (safe for /judge status & logs). */
+    @JsonIgnore
+    public String describeAuthRoute() {
+        String method = authenticationMethod == null || authenticationMethod.isBlank()
+                ? "auto" : authenticationMethod.trim().toLowerCase(Locale.ROOT);
+        if ("native".equals(method) || "none".equals(method)) {
+            return method;
+        }
+        String cred = getCredentialName();
+        if (cred != null && !cred.isBlank()) {
+            return method + ":" + cred + " (" + authenticationScope + ")";
+        }
+        if (apiKey != null && !apiKey.isBlank()) {
+            return method + "(inline)";
+        }
+        return method + "(" + authenticationScope + "-default)";
+    }
+
     @JsonIgnore
     public String getApiKey() {
         OAuthProviderFlow.RequestAuth auth = resolveRequestAuth();
@@ -419,17 +597,19 @@ public class ChatConfig {
                 // The claude CLI route sends no HTTP request: its selected setup
                 // token is resolved by resolveClaudeCodeToken() for the claude process.
                 || isClaudeCliNative()
-                // The agy CLI route sends no HTTP request either; agy's own Code
-                // Assist login owns the subscription, exactly like Claude Code.
+                // The agy CLI route sends no HTTP request either: its selected
+                // credential is resolved by resolveAgyLogin() for the agy process.
                 || isAgyCliNative())) {
             return null;
         }
         try {
             applySessionSelection();
         } catch (IOException e) {
-            throw new AuthenticationException(provider, e);
+            throw new AuthenticationException(routeProvider(), e);
         }
-        boolean oauthOnly = "oauth".equalsIgnoreCase(authenticationMethod) && !openCodeApiKeyRoute;
+        // Code Assist runs on a Google login only; a Gemini API key belongs to the Gemini API.
+        boolean oauthOnly = ("oauth".equalsIgnoreCase(authenticationMethod) || isCodeAssistFormat())
+                && !openCodeApiKeyRoute;
         // Anthropic outside the Claude Code route (returned above) is its API-key
         // route. Anthropic OAuth belongs to Claude Code, so a Kompile-stored
         // Anthropic OAuth token is never sent. With no key this returns null like
@@ -437,7 +617,9 @@ public class ChatConfig {
         boolean anthropicApiKeyRoute = isClaudeCliNativeProvider(provider);
         boolean apiKeyOnly = anthropicApiKeyRoute || openCodeApiKeyRoute
                 || "api-key".equalsIgnoreCase(authenticationMethod);
-        if (!oauthOnly && apiKey != null && !apiKey.isBlank()) {
+        // An in-memory value is first; on OpenAI's ChatGPT login it is that login's access token,
+        // which the route always accepted inline (it was never an API-key route to refuse it on).
+        if ((!oauthOnly || isOpenAiCodexFormat()) && apiKey != null && !apiKey.isBlank()) {
             return OAuthProviderFlow.RequestAuth.apiKey(apiKey);
         }
         if (provider == null || provider.isBlank()) {
@@ -446,9 +628,9 @@ public class ChatConfig {
         try {
             String selectedName = getCredentialName();
             if (selectedName == null && "session".equals(authenticationScope)) {
-                selectedName = CredentialStore.create().defaultCredentialName(provider);
+                selectedName = CredentialStore.create().defaultCredentialName(credentialProvider());
             }
-            OAuthProviderFlow.RequestAuth stored = OAuthCredentialManager.create().resolve(provider,
+            OAuthProviderFlow.RequestAuth stored = OAuthCredentialManager.create().resolve(credentialProvider(),
                     oauthOnly ? "oauth" : apiKeyOnly ? "api_key" : null, selectedName);
             if (stored != null
                     && (!oauthOnly || stored.oauth())
@@ -456,9 +638,9 @@ public class ChatConfig {
                 return stored;
             }
         } catch (IOException e) {
-            throw new AuthenticationException(provider, e);
+            throw new AuthenticationException(routeProvider(), e);
         }
-        if (oauthOnly || getCredentialName() != null) throw missingCredential(provider, getCredentialName());
+        if (oauthOnly || getCredentialName() != null) throw missingCredential(routeProvider(), getCredentialName());
         String environmentName = getEnvironmentVariable(provider);
         String value = environmentName == null ? null : System.getenv(environmentName);
         if (value != null && !value.isBlank()) {
@@ -492,6 +674,79 @@ public class ChatConfig {
         }
     }
 
+    /**
+     * The stored Gemini credential the agy process runs on: a Gemini API key, which agy takes
+     * as {@code GEMINI_API_KEY}. A Google sign-in is agy's own ({@code kompile auth login agy}),
+     * kept by agy the way an editor's ACP client leaves it; a Google login stored in Kompile
+     * belongs to Kompile's Code Assist route and is never handed to agy.
+     */
+    public record AgyLogin(String credentialName, String geminiApiKey) {
+        @Override
+        public String toString() {
+            return "AgyLogin[" + credentialName + ", api key]";
+        }
+    }
+
+    /** How agy is signed in on {@code login} (null: agy's own sign-in), in {@link AgyAccountPolicy}'s terms. */
+    public static AgyAccountPolicy.Login agyPolicyLogin(AgyLogin login) {
+        return login == null ? AgyAccountPolicy.Login.OWN_SIGN_IN : AgyAccountPolicy.Login.API_KEY;
+    }
+
+    /**
+     * Whether agy on {@code login} runs on a personal Google login ({@link AgyAccountPolicy#personalLogin}),
+     * with this process's {@code GOOGLE_CLOUD_PROJECT} and Gemini dir, which the agy process inherits.
+     */
+    public static boolean agyPersonalLogin(AgyLogin login) {
+        return AgyAccountPolicy.personalLogin(agyPolicyLogin(login), System.getenv("GOOGLE_CLOUD_PROJECT"),
+                AgyAccountPolicy.geminiDir(System.getenv()));
+    }
+
+    /**
+     * The Gemini API key this chat hands agy: the pinned credential, else the session default,
+     * else the global active one, the same order {@link #resolveClaudeCodeToken()} uses. Null
+     * runs agy on its own sign-in: {@code native}, no Gemini credential stored, or a stored
+     * Google login (that one is Kompile's Code Assist login; agy signs in to Google itself). A
+     * selected credential that is gone fails closed rather than falling back to another login.
+     */
+    @JsonIgnore
+    public AgyLogin resolveAgyLogin() {
+        if (!isAgyCliNative() || !"oauth".equalsIgnoreCase(authenticationMethod)) return null;
+        String store = credentialProvider();
+        try {
+            String name = agyApiKeyCredentialName();
+            if (name == null) return null;
+            OAuthProviderFlow.RequestAuth auth = OAuthCredentialManager.create()
+                    .resolve(store, ManagedCredential.API_KEY, name);
+            if (auth == null || auth.token() == null || auth.token().isBlank()) {
+                throw new AuthenticationException(provider, "Gemini API key '" + name
+                        + "' cannot be used; choose another with /auth or add it again");
+            }
+            return new AgyLogin(name, auth.token());
+        } catch (IOException e) {
+            throw new AuthenticationException(provider, e);
+        }
+    }
+
+    /**
+     * The stored Gemini API key the agy route selects (pinned, else session default, else
+     * global active), or null when it selects a Google login or nothing. A pinned name that is
+     * not stored fails closed.
+     */
+    private String agyApiKeyCredentialName() throws IOException {
+        String store = credentialProvider();
+        String selectedName = selectedCredentialName();
+        CredentialStore credentials = CredentialStore.create();
+        String name = selectedName != null ? selectedName : credentials.activeCredentialName(store);
+        if (name == null) return null;
+        ManagedCredential stored = credentials.read(store, name);
+        if (stored == null) {
+            if (selectedName == null) return null;
+            throw new AuthenticationException(provider, "Gemini credential '" + name
+                    + "' is not stored; choose another with /auth or sign in again");
+        }
+        return stored.isApiKey() ? name : null;
+    }
+
     /** The pinned credential, else the session default; null leaves the global active one. */
     private String selectedCredentialName() throws IOException {
         applySessionSelection();
@@ -512,9 +767,11 @@ public class ChatConfig {
     public String effectiveCredentialName() {
         boolean oauthOnly = "oauth".equalsIgnoreCase(authenticationMethod);
         if (credentialProvider() == null || "none".equalsIgnoreCase(authenticationMethod)
-                || "native".equalsIgnoreCase(authenticationMethod) || isAgyCliNative()
+                || "native".equalsIgnoreCase(authenticationMethod)
                 || !oauthOnly && apiKey != null && !apiKey.isBlank()) return null;
         try {
+            // The agy route sends only a stored Gemini API key; on a Google login agy runs on its own.
+            if (isAgyCliNative()) return agyApiKeyCredentialName();
             String name = selectedCredentialName();
             return name != null ? name : CredentialStore.create().activeCredentialName(credentialProvider());
         } catch (IOException e) {
@@ -535,6 +792,15 @@ public class ChatConfig {
             + "(`kompile auth list claude-code`), or " + CLAUDE_CODE_OWN_LOGIN
             + " when none is stored; api-key = the separate Anthropic API";
 
+    /** {@link #describeLogin()} on the agy route when no stored Gemini credential applies. */
+    public static final String AGY_OWN_LOGIN = "agy's own login";
+
+    /** What each Gemini authentication_method runs on, the Gemini twin of {@link #ANTHROPIC_AUTH_ROUTES}. */
+    public static final String GEMINI_AUTH_ROUTES = "for gemini, native = " + AGY_OWN_LOGIN
+            + " (`kompile auth login agy`); oauth = a Gemini API key stored in Kompile "
+            + "(`kompile auth list gemini`) handed to agy as GEMINI_API_KEY, else " + AGY_OWN_LOGIN
+            + " (a Google sign-in is always agy's own); api-key = the Gemini API directly";
+
     /**
      * Which login this route sends, for every provider, for dispatch lines and
      * failures; never the secret.
@@ -547,9 +813,10 @@ public class ChatConfig {
         } catch (RuntimeException e) {
             return "unresolved login (" + e.getMessage() + ")";
         }
-        if (name != null) return (isClaudeCliNative() ? "Claude setup token '" : "stored credential '") + name + "'";
+        if (name != null) return (isClaudeCliNative() ? "Claude setup token '"
+                : isAgyCliNative() ? "stored Gemini API key '" : "stored credential '") + name + "'";
         if (isClaudeCliNative()) return CLAUDE_CODE_OWN_LOGIN;
-        if (isAgyCliNative()) return "the agy CLI's own login";
+        if (isAgyCliNative()) return AGY_OWN_LOGIN;
         if (!"oauth".equalsIgnoreCase(authenticationMethod) && apiKey != null && !apiKey.isBlank()) return "inline API key";
         String variable = provider == null ? null : getEnvironmentVariable(provider);
         String value = variable == null ? null : System.getenv(variable);
@@ -614,11 +881,31 @@ public class ChatConfig {
      * routes are never left implicit: the switch lands on the vendor's primary
      * route — the user's Claude Code login for Anthropic, the agy CLI's Google
      * Code Assist login for Gemini (pick the API-key route explicitly to use a
-     * key). Every other provider implies its route by id, so it returns null.
+     * key). OpenCode lands on the API key Kompile holds for it when there is one, so
+     * its usage can be read per message; without one, OpenCode's own login. Every
+     * other provider implies its route by id, so it returns null.
      */
     public static String authenticationMethodAfterProviderSwitch(String provider) {
+        if ("opencode".equalsIgnoreCase(provider)) {
+            return activeOpenCodeKeyName() != null ? "api-key" : null;
+        }
         return isClaudeCliNativeProvider(provider) || isAgyCliNativeProvider(provider)
-                ? "oauth" : null;
+                || isLegacyOpenAiSubscriptionProvider(provider)
+                || GEMINI_CODE_ASSIST.equalsIgnoreCase(provider) ? "oauth" : null;
+    }
+
+    /**
+     * The name of the API key Kompile holds as OpenCode's active credential, or null
+     * (none stored, the active one is not a key, or the store is unreadable).
+     */
+    public static String activeOpenCodeKeyName() {
+        try {
+            CredentialStore store = CredentialStore.create();
+            ManagedCredential active = store.read("opencode");
+            return active != null && active.isApiKey() ? store.activeCredentialName("opencode") : null;
+        } catch (IOException | RuntimeException unreadable) {
+            return null;
+        }
     }
 
     /**
@@ -634,10 +921,10 @@ public class ChatConfig {
         }
         try {
             return "session".equals(authenticationScope) && rejectedAuth.credentialName() != null
-                    ? OAuthCredentialManager.create().refreshNamedAfterUnauthorized(provider, rejectedAuth)
-                    : OAuthCredentialManager.create().refreshAfterUnauthorized(provider, rejectedAuth);
+                    ? OAuthCredentialManager.create().refreshNamedAfterUnauthorized(credentialProvider(), rejectedAuth)
+                    : OAuthCredentialManager.create().refreshAfterUnauthorized(credentialProvider(), rejectedAuth);
         } catch (IOException e) {
-            throw new AuthenticationException(provider, CredentialFailure.classify(e), true, null);
+            throw new AuthenticationException(routeProvider(), CredentialFailure.classify(e), true, null);
         }
     }
 
@@ -660,14 +947,22 @@ public class ChatConfig {
 
     /** Fetch the provider's current model ids from its live capability endpoint. */
     public List<String> getConfiguredModels(String provider) {
-        boolean sameProvider = provider != null && provider.equalsIgnoreCase(this.provider);
+        boolean sameProvider = provider != null && (provider.equalsIgnoreCase(this.provider)
+                || provider.equalsIgnoreCase(routeProvider()));
+        if (sameProvider) provider = routeProvider();
         if (sameProvider && isClaudeCliNative()) {
             return ModelDiscoveryHttp.discoverClaudeCliResult(this).models().stream()
                     .map(LiveModelDiscovery.Model::id)
                     .toList();
         }
         String discoveryBaseUrl = sameProvider ? getBaseUrl() : null;
-        OAuthProviderFlow.RequestAuth discoveryAuth = sameProvider ? resolveRequestAuth() : null;
+        OAuthProviderFlow.RequestAuth discoveryAuth;
+        try {
+            discoveryAuth = sameProvider ? resolveRequestAuth() : null;
+        } catch (AuthenticationException signedOut) {
+            // Listing never signs in: without the route's login, discovery reports AUTH_REQUIRED.
+            discoveryAuth = null;
+        }
         return ModelDiscoveryHttp.discoverResultWithAuth(
                         provider, discoveryAuth, discoveryBaseUrl).models().stream()
                 .map(LiveModelDiscovery.Model::id)
@@ -690,7 +985,7 @@ public class ChatConfig {
 
     @JsonIgnore
     public ProviderFastModeCapabilities fastModeCapabilities() {
-        return ProviderFastModeCapabilities.forProvider(provider);
+        return ProviderFastModeCapabilities.forProvider(routeProvider());
     }
 
     @JsonIgnore
@@ -708,7 +1003,7 @@ public class ChatConfig {
 
     @JsonIgnore
     public ProviderUltracodeCapabilities ultracodeCapabilities() {
-        return ProviderUltracodeCapabilities.forProvider(provider);
+        return ProviderUltracodeCapabilities.forProvider(routeProvider());
     }
 
     /**
@@ -762,18 +1057,18 @@ public class ChatConfig {
 
     @JsonIgnore
     public ProviderPromptCacheCapabilities promptCacheCapabilities() {
-        ChatProvider descriptor = ChatProviderRegistry.find(provider);
+        ChatProvider descriptor = ChatProviderRegistry.find(routeProvider());
         return descriptor == null
-                ? ProviderPromptCacheCapabilities.forProvider(provider)
+                ? ProviderPromptCacheCapabilities.forProvider(routeProvider())
                 : descriptor.promptCacheCapabilities();
     }
 
     /** Resolve timeout and retry behavior from the selected provider descriptor. */
     @JsonIgnore
     public ProviderConnectivityPolicy connectivityPolicy() {
-        ChatProvider descriptor = ChatProviderRegistry.find(provider);
+        ChatProvider descriptor = ChatProviderRegistry.find(routeProvider());
         return descriptor == null
-                ? ProviderConnectivityPolicy.forProvider(provider)
+                ? ProviderConnectivityPolicy.forProvider(routeProvider())
                 : descriptor.connectivityPolicy();
     }
 
@@ -893,7 +1188,7 @@ public class ChatConfig {
         if (auth != null && auth.baseUrl() != null && !auth.baseUrl().isBlank()) {
             return auth.baseUrl();
         }
-        return getDefaultBaseUrl(provider);
+        return getDefaultBaseUrl(routeProvider());
     }
 
     /**
@@ -917,8 +1212,8 @@ public class ChatConfig {
         // the turn fails with the fix when `agy` itself rejects the model.
         if (isAgyCliNative()) return true;
         if (model == null || model.isBlank()) return false;
-        // First-party Kompile serving and native OpenCode do not require an API key.
-        if ("kompile-local".equals(provider) || isOpenCodeNative()) {
+        // First-party Kompile serving (local or mTLS peer) and native OpenCode do not require an API key.
+        if ("kompile-local".equals(provider) || "kompile-peer".equals(provider) || isOpenCodeNative()) {
             // OpenCode's API-key route still needs a resolvable key: stored, in
             // memory or in the environment. Its native route needs none.
             if ("api-key".equalsIgnoreCase(authenticationMethod)) return hasUsableCredential();
@@ -961,6 +1256,14 @@ public class ChatConfig {
         return "kompile-local".equals(provider);
     }
 
+    /**
+     * Whether this config routes chat turns to a paired mTLS peer's local model runtime.
+     */
+    @JsonIgnore
+    public boolean isKompilePeerServing() {
+        return "kompile-peer".equals(provider);
+    }
+
     // --- Static helpers ---
 
     public static String getDefaultBaseUrl(String provider) {
@@ -993,10 +1296,10 @@ public class ChatConfig {
         return "anthropic".equals(provider);
     }
 
-    /** Whether this provider uses OpenAI's Responses protocol through ChatGPT. */
+    /** Whether this route is OpenAI's ChatGPT login, which speaks the Responses protocol. */
     @JsonIgnore
     public boolean isOpenAiCodexFormat() {
-        return "openai-codex".equals(provider);
+        return OPENAI_SUBSCRIPTION_ROUTE.equals(routeProvider());
     }
 
     /** Whether this provider uses OpenCode's native server/CLI protocol. */
@@ -1039,8 +1342,9 @@ public class ChatConfig {
      * OAuth/subscription route. Same wire provider as the direct HTTP route;
      * {@code isOpenAiCompatible()} stays false here because the CLI owns the
      * Google Code Assist login (OAuth) and the wire protocol is agy stream-json,
-     * not the OpenAI-compatible API. No Kompile-side credential is sent: agy's
-     * own sign-in ({@code kompile auth login agy}, an interactive TUI) owns it.
+     * not the OpenAI-compatible API. {@code oauth} hands agy the stored Gemini
+     * credential ({@link #resolveAgyLogin()}); {@code native}, or {@code oauth} with
+     * none stored, runs on agy's own sign-in ({@code kompile auth login agy}).
      */
     @JsonIgnore
     public boolean isAgyCliNative() {
@@ -1072,7 +1376,8 @@ public class ChatConfig {
     @JsonIgnore
     public boolean isOpenAiCompatible() {
         return !isOpenCodeNative() && !isClaudeCliNative() && !isAgyCliNative()
-                && !isAnthropicFormat() && !isOpenAiCodexFormat() && !isPiMessagesFormat();
+                && !isAnthropicFormat() && !isOpenAiCodexFormat() && !isPiMessagesFormat()
+                && !isCodeAssistFormat();
     }
 
     // --- Persistence ---
@@ -1095,11 +1400,11 @@ public class ChatConfig {
     }
 
     public static Path configPath(Scope scope, Path projectRoot) {
-        return scope == Scope.GLOBAL ? globalConfigPath() : projectConfigPath(projectRoot);
+        return globalConfigPath();
     }
 
     public static Path configPath(Scope scope) {
-        return configPath(scope, defaultProjectRoot());
+        return globalConfigPath();
     }
 
     public static boolean exists() {
@@ -1126,12 +1431,17 @@ public class ChatConfig {
         return loadFrom(globalConfigPath());
     }
 
+    /**
+     * Loads the effective chat configuration. Persisted chat settings live under
+     * {@code ~/.kompile/chat-config.json}; legacy non-spin project files are used
+     * only as a read-only fallback when no global config exists yet.
+     */
     public static ChatConfig loadProject(Path projectRoot) {
-        return loadFrom(projectConfigPath(projectRoot));
+        return loadEffective(projectRoot);
     }
 
     public static ChatConfig loadProject() {
-        return loadProject(defaultProjectRoot());
+        return loadEffective(defaultProjectRoot());
     }
 
     public static ChatConfig loadEffective() {
@@ -1139,11 +1449,28 @@ public class ChatConfig {
     }
 
     public static ChatConfig loadEffective(Path projectRoot) {
-        ChatConfig project = loadProject(projectRoot);
-        if (project != null) {
-            return project;
+        ChatConfig spin = loadSpinManagedProject(projectRoot);
+        if (spin != null) {
+            return spin;
         }
-        return loadGlobal();
+        ChatConfig global = loadGlobal();
+        if (global != null) {
+            return global;
+        }
+        ChatConfig legacy = loadFrom(projectConfigPath(projectRoot));
+        if (legacy != null) {
+            legacy.loadedFrom = globalConfigPath().toAbsolutePath().normalize();
+        }
+        return legacy;
+    }
+
+    private static ChatConfig loadSpinManagedProject(Path projectRoot) {
+        Path path = projectConfigPath(projectRoot);
+        if (!Files.exists(path)) {
+            return null;
+        }
+        ChatConfig candidate = loadFrom(path);
+        return candidate != null && candidate.isManagedBySpin() ? candidate : null;
     }
 
     private static ChatConfig loadFrom(Path path) {
@@ -1151,7 +1478,7 @@ public class ChatConfig {
             return null;
         }
         try {
-            ChatConfig config = MAPPER.readValue(path.toFile(), ChatConfig.class);
+            ChatConfig config = read(path);
             config.loadedFrom = path.toAbsolutePath().normalize();
             config.migrateLegacyApiKey(path);
             return config;
@@ -1165,7 +1492,7 @@ public class ChatConfig {
         saveGlobal();
     }
 
-    /** Persist back to the scope this config was loaded from, or globally if new. */
+    /** Persist to this session's snapshot when bound, or to global {@code ~/.kompile/chat-config.json}. */
     public void saveLoadedOrGlobal() throws IOException {
         if (sessionSettingsPath != null) {
             if (apiKey != null && !apiKey.isBlank() && provider != null) {
@@ -1189,8 +1516,6 @@ public class ChatConfig {
                     Files.move(temporary, sessionSettingsPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 }
             } finally { Files.deleteIfExists(temporary); }
-        } else if (loadedFrom != null) {
-            saveTo(loadedFrom);
         } else {
             saveGlobal();
         }
@@ -1200,12 +1525,14 @@ public class ChatConfig {
         saveTo(globalConfigPath());
     }
 
+    /** Collapsed under the main Kompile namespace ({@code ~/.kompile/chat-config.json}). */
     public void saveProject(Path projectRoot) throws IOException {
-        saveTo(projectConfigPath(projectRoot));
+        saveGlobal();
     }
 
+    /** Collapsed under the main Kompile namespace ({@code ~/.kompile/chat-config.json}). */
     public void save(Scope scope, Path projectRoot) throws IOException {
-        saveTo(configPath(scope, projectRoot));
+        saveGlobal();
     }
 
     private void saveTo(Path path) throws IOException {
@@ -1303,6 +1630,7 @@ public class ChatConfig {
         Map<String, String> descriptions = new LinkedHashMap<>();
         descriptions.put("kompile", "Kompile instance");
         descriptions.put("kompile-local", "Kompile local model");
+        descriptions.put("kompile-peer", "Kompile peer model");
         descriptions.put("custom", "OpenAI-compatible endpoint");
         descriptions.putAll(ChatProviderRegistry.descriptions());
         new ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry().flows().forEach(flow -> {

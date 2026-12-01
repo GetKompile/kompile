@@ -209,12 +209,20 @@ class PeerIntegrationTest {
         try {
             assertTrue(service.execute(args("local_status")).path("listening").asBoolean());
             assertThrows(IOException.class, () -> service.execute(listen));
-            var add = args("add").put("peer", "self").put("address", "tls://127.0.0.1:" + listening.path("port").asInt())
+            // Self-pairing with the same Kompile home's TLS identity must be rejected.
+            var selfAdd = args("add").put("peer", "self").put("address", "tls://127.0.0.1:" + listening.path("port").asInt())
                     .put("fingerprint", listening.path("fingerprint").asText()).put("tokenFile", home.resolve("peer/identity/token").toString()).put("confirmed", true);
-            service.execute(add); assertThrows(IOException.class, () -> service.execute(add));
-            assertTrue(service.execute(args("status").put("peer", "self")).path("ok").asBoolean());
-            var override = args("sync").put("peer", "self").put("address", "tls://127.0.0.1:123");
-            assertThrows(IllegalArgumentException.class, () -> service.execute(override));
+            assertThrows(IOException.class, () -> service.execute(selfAdd));
+
+            // A distinct client profile on the same host is a valid peer.
+            Path clientHome = temp.resolve("client-home"), clientProject = temp.resolve("client-project");
+            var clientService = new PeerService(clientHome, clientProject, manager(clientProject, "client"));
+            var add = args("add").put("peer", "host-box").put("address", "tls://127.0.0.1:" + listening.path("port").asInt())
+                    .put("fingerprint", listening.path("fingerprint").asText()).put("tokenFile", home.resolve("peer/identity/token").toString()).put("confirmed", true);
+            clientService.execute(add); assertThrows(IOException.class, () -> clientService.execute(add));
+            assertTrue(clientService.execute(args("status").put("peer", "host-box")).path("ok").asBoolean());
+            var override = args("sync").put("peer", "host-box").put("address", "tls://127.0.0.1:123");
+            assertThrows(IllegalArgumentException.class, () -> clientService.execute(override));
         } finally { assertTrue(service.execute(args("stop").put("confirmed", true)).path("stopped").asBoolean()); }
         assertFalse(service.execute(args("local_status")).path("listening").asBoolean());
     }
@@ -250,5 +258,45 @@ class PeerIntegrationTest {
         PeerCommand command = (PeerCommand) cli.getCommand();
         assertEquals("send", command.action); assertEquals("other", command.peer); assertEquals("hello peer", command.message);
         assertTrue(new picocli.CommandLine(new ai.kompile.cli.main.MainCommand()).getSubcommands().containsKey("peer"));
+    }
+
+    @Test void crossJvmListenerStateReportsLiveExternalProcessAndStopsItCleanly() throws Exception {
+        Path home = temp.resolve("ext-home");
+        Path proj = temp.resolve("ext-proj");
+        Files.createDirectories(home.resolve("peer"));
+        var coord = manager(proj, "ext-peer-test");
+        var service = new PeerService(home, proj, coord);
+
+        Process sleeper = new ProcessBuilder("sleep", "60").start();
+        try {
+            ObjectNode meta = SyncProtocol.mapper().createObjectNode()
+                    .put("pid", sleeper.pid())
+                    .put("bind", "127.0.0.1")
+                    .put("port", 7447)
+                    .put("fingerprint", pin)
+                    .put("allowSearch", true)
+                    .put("allowArtifacts", false)
+                    .put("startedAt", Instant.now().toString());
+            meta.putArray("components").add("memories").add("skills");
+            Path stateFile = home.resolve("peer/listener.json");
+            SyncProtocol.mapper().writerWithDefaultPrettyPrinter().writeValue(stateFile.toFile(), meta);
+
+            ObjectNode status = service.execute(args("local_status"));
+            assertTrue(status.path("listening").asBoolean());
+            assertTrue(status.path("external").asBoolean());
+            assertEquals(7447, status.path("port").asInt());
+            assertEquals(sleeper.pid(), status.path("pid").asLong());
+
+            ObjectNode stopped = service.execute(args("stop").put("confirmed", true));
+            assertTrue(stopped.path("stopped").asBoolean());
+            assertTrue(stopped.path("external").asBoolean());
+            assertFalse(sleeper.isAlive());
+            assertFalse(Files.exists(stateFile));
+
+            ObjectNode after = service.execute(args("local_status"));
+            assertFalse(after.path("listening").asBoolean());
+        } finally {
+            sleeper.destroyForcibly();
+        }
     }
 }

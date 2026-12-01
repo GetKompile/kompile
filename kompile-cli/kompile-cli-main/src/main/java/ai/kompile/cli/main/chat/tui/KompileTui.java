@@ -185,6 +185,9 @@ public class KompileTui {
     /** Character offsets within attributed text, with a complete native link target. */
     private record Hyperlink(int start, int end, String target) {}
 
+    /** One wrapped terminal row independent of its logical line index, cached across redraws. */
+    private record WrappedRow(AttributedString text, List<Hyperlink> links) {}
+
     /** One terminal row plus the retained logical line that produced it. */
     private record VisualRow(AttributedString text, int logicalLine, List<Hyperlink> links) {
         private VisualRow(AttributedString text, int logicalLine) {
@@ -220,6 +223,15 @@ public class KompileTui {
     /** One immutable active-view layout, never a cache of previously visited transcripts. */
     private TranscriptLayout transcriptLayout;
     private long transcriptLayoutBuilds;
+    private static final int MAX_WRAPPED_LINE_CACHE = 2_500;
+    private int wrappedLineCacheWidth = -1;
+    private final java.util.LinkedHashMap<String, List<WrappedRow>> wrappedLineCache =
+            new java.util.LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, List<WrappedRow>> eldest) {
+                    return size() > MAX_WRAPPED_LINE_CACHE;
+                }
+            };
     private record TranscriptLayout(List<String> source, int columns, boolean preserveHeader,
                                     boolean pinHeader, List<VisualRow> rows, int bodyRows) { }
 
@@ -419,45 +431,82 @@ public class KompileTui {
         return height < 16 || width < uiConfig.getMinChatColumns();
     }
 
+    /** The rows each section gets at the current size, decided in one pass by {@link #layout()}. */
+    record Layout(int top, int status, int queue, int reserved, int dashboard) { }
+
+    /**
+     * The row budget for the current terminal, in one pass. Sections that are always drawn come
+     * first: the top bar's base and title rows, the status bar, the queue pane and the editor. The
+     * transcript's floor ({@link #minimumTranscriptRows}) is held back from the rest, and the
+     * optional sections share only what remains, in order: the top bar's lane row, the reserved
+     * activity rows, then the dashboard. Every row position ({@link #scrollTop()},
+     * {@link #scrollBottom()}, …) reads from this one result.
+     */
+    Layout layout() {
+        if (isCompactLayout()) return new Layout(0, 0, 0, 0, 0);
+        int height = terminalHeight > 0 ? terminalHeight : 24;
+        int status = StatusBar.STATUS_HEIGHT;
+        int queue = queueRowsForTerminal(terminalHeight);
+        int editor = inputPaneLayout ? inputRowsForTerminal(height) + 1 : 1;
+        int floor = minimumTranscriptRows(height);
+        topBar.setMaxTitleRows(Math.max(1, Math.min(3, height / 16)));
+        int top = topBar.heightWithoutActivityRow(terminalWidth);
+        // A legacy managed terminal's reservation includes its own editor and is not negotiable.
+        int legacyReserved = inputPaneLayout ? 0 : reservedMiddleRows;
+        boolean laneRow = height - top - 1 - status - queue - editor - legacyReserved >= floor;
+        topBar.setActivityRowShown(laneRow);
+        if (laneRow) top++;
+        int reserved;
+        if (!inputPaneLayout) {
+            reserved = reservedMiddleRows;
+        } else {
+            int available = Math.max(0, height - top - status - queue - editor - floor);
+            // Dashboard and activity share the remaining space; neither can consume the
+            // transcript's allocation. Retain a dashboard heading/body when it fits.
+            int dashboardMinimum = dashboard.visible() && available >= 2 ? 2 : 0;
+            reserved = Math.min(Math.min(reservedMiddleRows, height / 6), available - dashboardMinimum);
+        }
+        int dashboardRows = dashboard.visible()
+                ? dashboardRowsForLayout(height, top, reserved + editor, queue, floor) : 0;
+        return new Layout(top, status, queue, reserved, dashboardRows);
+    }
+
     private int statusBarHeight() {
-        return isCompactLayout() ? 0 : StatusBar.STATUS_HEIGHT;
+        return layout().status();
     }
 
     private int topBarHeight() {
-        if (isCompactLayout()) return 0;
-        topBar.setMaxTitleRows(Math.max(1, Math.min(3, (terminalHeight > 0 ? terminalHeight : 24) / 16)));
-        return topBar.getHeight(terminalWidth);
+        return layout().top();
     }
 
     /** Wheel over a long header scrolls its title, not the transcript. */
     public boolean scrollChatTitle(int delta, int mouseY) {
-        if (mouseY < 2 || mouseY >= topBarHeight() - 1) return false;
+        // mouseY is 0-based: the title rows run from the first title row to just above the separator.
+        if (mouseY < topBar.firstTitleRow() - 1 || mouseY >= topBarHeight() - 1) return false;
         topBar.scrollTitle(-delta, terminalWidth);
         requestRedraw();
         return true;
     }
 
     public int scrollTop() {
-        return topBarHeight() + getDashboardRegionRows() + 1;
+        Layout layout = layout();
+        return layout.top() + layout.dashboard() + 1;
     }
 
     /** Stable responsive row budget; dashboard updates never resize the transcript. */
     public int getDashboardRegionRows() {
-        if (!dashboard.visible() || isCompactLayout()) return 0;
-        int height = terminalHeight > 0 ? terminalHeight : 24;
-        int editorRows = inputPaneLayout ? inputRowsForTerminal(height) + 1 : 1;
-        return dashboardRowsForLayout(
-                height - (topBarHeight() - TopBar.TOP_HEIGHT),
-                getReservedMiddleRows() + editorRows, getQueueRegionRows(), minimumTranscriptRows(height));
+        return layout().dashboard();
     }
 
-    static int dashboardRowsForLayout(int height, int reservedRows, int queueRows) {
-        return dashboardRowsForLayout(height, reservedRows, queueRows, minimumTranscriptRows(height));
+    /** The dashboard rows under a {@code topRows}-row top bar, keeping the transcript's floor. */
+    static int dashboardRowsForLayout(int height, int topRows, int reservedRows, int queueRows) {
+        return dashboardRowsForLayout(height, topRows, reservedRows, queueRows, minimumTranscriptRows(height));
     }
 
-    private static int dashboardRowsForLayout(int height, int reservedRows, int queueRows, int transcriptRows) {
+    private static int dashboardRowsForLayout(int height, int topRows, int reservedRows, int queueRows,
+                                              int transcriptRows) {
         int desired = dashboardRowsForTerminal(height);
-        int baseScrollTop = TopBar.TOP_HEIGHT + 1;
+        int baseScrollTop = topRows + 1;
         int bottomWithoutDashboard = height - StatusBar.STATUS_HEIGHT
                 - Math.max(0, reservedRows) - Math.max(0, queueRows);
         int availableScrollRows = Math.max(0, bottomWithoutDashboard - baseScrollTop + 1);
@@ -479,9 +528,9 @@ public class KompileTui {
      */
     public int scrollBottom() {
         if (terminalHeight <= 0) return scrollTop() + 2;
-        return Math.max(scrollTop(),
-                terminalHeight - statusBarHeight()
-                        - getReservedMiddleRows() - getQueueRegionRows());
+        Layout layout = layout();
+        return Math.max(layout.top() + layout.dashboard() + 1,
+                terminalHeight - layout.status() - layout.reserved() - layout.queue());
     }
 
     /**
@@ -521,7 +570,7 @@ public class KompileTui {
 
     /** Number of fixed rows allocated to upcoming/queued messages. */
     public int getQueueRegionRows() {
-        return isCompactLayout() ? 0 : queueRowsForTerminal(terminalHeight);
+        return layout().queue();
     }
 
     static int queueRowsForTerminal(int height) {
@@ -554,19 +603,12 @@ public class KompileTui {
         this.reservedMiddleRows = Math.max(0, rows);
     }
 
+    /**
+     * Rows between the queue pane and the status bar. Legacy managed terminals include their own
+     * editor in this reservation; the attached-editor layout fits it to the budget ({@link #layout()}).
+     */
     public int getReservedMiddleRows() {
-        if (isCompactLayout()) return 0;
-        // Legacy managed terminals include their own editor in this reservation.
-        // Only the attached-editor layout owns all of the budgets below.
-        if (!inputPaneLayout) return reservedMiddleRows;
-        int height = terminalHeight > 0 ? terminalHeight : 24;
-        int editorRows = inputRowsForTerminal(height) + 1;
-        int available = Math.max(0, height - topBarHeight() - statusBarHeight()
-                - getQueueRegionRows() - editorRows - minimumTranscriptRows(height));
-        // Dashboard and activity share the remaining space; neither can consume
-        // the transcript's allocation. Retain a dashboard heading/body when it fits.
-        int dashboardMinimum = dashboard.visible() && available >= 2 ? 2 : 0;
-        return Math.min(Math.min(reservedMiddleRows, height / 6), available - dashboardMinimum);
+        return layout().reserved();
     }
 
     private static int minimumTranscriptRows(int height) {
@@ -2036,6 +2078,154 @@ public class KompileTui {
         requestRedraw();
     }
 
+    /**
+     * Display a temporary keyed status line (such as "Loading..." during session resume)
+     * and paint it synchronously when the TUI is active so it appears immediately before
+     * bulk loading work begins.
+     */
+    public void showTransientTranscriptStatus(String key, String text) {
+        if (key == null || key.isBlank()) return;
+        List<String> lines = splitLines(text);
+        synchronized (drawLock) {
+            List<String> previousContentLines = contentViewLines;
+            upsertKeyedLinesLocked(key, lines);
+            if (isMainContentView()) {
+                contentViewLines = mainTranscriptSnapshot();
+                if (!contentViewLines.equals(previousContentLines)
+                        && !selectionStableAcross(previousContentLines, false, contentViewLines, false)) {
+                    clearTranscriptSelectionLocked();
+                }
+                if (started && !temporaryWindowActive) {
+                    redrawDirty.set(false);
+                    renderFrame();
+                }
+            }
+        }
+    }
+
+    /**
+     * Atomically remove a keyed placeholder block and append a complete batch of
+     * transcript lines in one snapshot and one synchronous frame paint.
+     */
+    public void replaceMainTranscriptBlockWithLines(String key, List<String> lines) {
+        replaceMainTranscriptBlock(key, lines, true);
+    }
+
+    /** Remove a keyed placeholder block from the main transcript and repaint once. */
+    public void removeMainTranscriptBlock(String key) {
+        replaceMainTranscriptBlock(key, List.of(), true);
+    }
+
+    /**
+     * Record a keyed status block into the retained main transcript without triggering
+     * an async redraw (for callers that own their own synchronous terminal repaint).
+     */
+    public void recordMainTranscriptBlock(String key, List<String> lines) {
+        if (key == null || key.isBlank()) return;
+        List<String> flatLines = flattenLines(lines);
+        synchronized (drawLock) {
+            upsertKeyedLinesLocked(key, flatLines);
+            if (isMainContentView()) {
+                contentViewLines = mainTranscriptSnapshot();
+            }
+        }
+    }
+
+    /**
+     * State-only batch replacement for callers that own their own synchronous terminal
+     * repaint (such as managed passthrough resume replay).
+     */
+    public void replaceMainTranscriptBlockRecorded(String key, List<String> lines) {
+        replaceMainTranscriptBlock(key, lines, false);
+    }
+
+    private void replaceMainTranscriptBlock(String key, List<String> lines, boolean renderNow) {
+        List<String> flatLines = flattenLines(lines);
+        boolean mainView;
+        synchronized (drawLock) {
+            List<String> previousContentLines = contentViewLines;
+            boolean removed = removeKeyedEntryLocked(key);
+            if (!flatLines.isEmpty()) {
+                List<String> retained = List.copyOf(flatLines);
+                mainTranscriptEntries.addLast(new TranscriptEntry(null, retained));
+                mainTranscriptLineCount += retained.size();
+                mainTranscriptSourceLineCount += retained.size();
+                trimMainTranscript();
+            }
+            mainView = isMainContentView();
+            if (mainView) {
+                contentViewLines = mainTranscriptSnapshot();
+                if (!contentViewLines.equals(previousContentLines)
+                        && !selectionStableAcross(previousContentLines, false, contentViewLines, false)) {
+                    clearTranscriptSelectionLocked();
+                }
+                if (contentScrollOffset > 0 && !flatLines.isEmpty()) {
+                    contentScrollOffset = clampScrollOffset(
+                            contentScrollOffset + visualRows(flatLines).size(), contentViewLines, false);
+                } else if (contentScrollOffset > 0 && removed) {
+                    contentScrollOffset = clampScrollOffset(contentScrollOffset, contentViewLines, false);
+                }
+            }
+            if (renderNow && started && mainView && !temporaryWindowActive) {
+                redrawDirty.set(false);
+                renderFrame();
+            }
+        }
+        if (renderNow && !started && mainView && !flatLines.isEmpty()) {
+            flatLines.forEach(System.out::println);
+        }
+    }
+
+    private void upsertKeyedLinesLocked(String key, List<String> lines) {
+        List<String> retained = List.copyOf(lines);
+        TranscriptEntry matched = null;
+        for (var entries = mainTranscriptEntries.descendingIterator(); entries.hasNext();) {
+            TranscriptEntry entry = entries.next();
+            if (key.equals(entry.key)) {
+                matched = entry;
+                mainTranscriptLineCount -= entry.lines.size();
+                mainTranscriptSourceLineCount -= entry.sourceLines.size();
+                break;
+            }
+        }
+        if (matched == null) {
+            matched = new TranscriptEntry(key, List.of());
+            mainTranscriptEntries.addLast(matched);
+        }
+        matched.lines = retained;
+        matched.sourceLines = retained;
+        matched.sourceTrimmed = false;
+        matched.typed = false;
+        mainTranscriptLineCount += retained.size();
+        mainTranscriptSourceLineCount += retained.size();
+        trimMainTranscript();
+    }
+
+    private boolean removeKeyedEntryLocked(String key) {
+        if (key == null || key.isBlank()) return false;
+        boolean removed = false;
+        var it = mainTranscriptEntries.iterator();
+        while (it.hasNext()) {
+            TranscriptEntry entry = it.next();
+            if (key.equals(entry.key)) {
+                mainTranscriptLineCount -= entry.lines.size();
+                mainTranscriptSourceLineCount -= entry.sourceLines.size();
+                it.remove();
+                removed = true;
+            }
+        }
+        return removed;
+    }
+
+    private static List<String> flattenLines(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return List.of();
+        List<String> flat = new ArrayList<>(lines.size());
+        for (String line : lines) {
+            flat.addAll(splitLines(line));
+        }
+        return flat;
+    }
+
     public boolean isImagePreviewView() {
         return IMAGE_PREVIEW_VIEW.equals(contentViewKey);
     }
@@ -2760,27 +2950,57 @@ public class KompileTui {
     private List<VisualRow> visualRowsWithMetadata(List<String> lines, int logicalLineOffset) {
         if (lines == null || lines.isEmpty()) return List.of();
         int width = getChatColumns();
-        List<VisualRow> rows = new ArrayList<>();
+        List<VisualRow> rows = new ArrayList<>(lines.size());
         for (int logicalLine = 0; logicalLine < lines.size(); logicalLine++) {
-            String line = lines.get(logicalLine);
-            AttributedString attributed = TerminalRowText.fromAnsi(line == null ? "" : line);
-            List<Hyperlink> links = webLinks(attributed.toString());
-            List<AttributedString> wrapped = attributed.columnSplitLength(width);
-            if (wrapped.isEmpty()) {
-                rows.add(new VisualRow(AttributedString.EMPTY, logicalLineOffset + logicalLine));
-                continue;
+            int lineIndex = logicalLineOffset + logicalLine;
+            for (WrappedRow wrapped : wrapLogicalLine(lines.get(logicalLine), width)) {
+                rows.add(new VisualRow(wrapped.text(), lineIndex, wrapped.links()));
             }
-            int offset = 0;
-            for (AttributedString row : wrapped) {
-                List<Hyperlink> rowLinks = new ArrayList<>();
+        }
+        return List.copyOf(rows);
+    }
+
+    private List<WrappedRow> wrapLogicalLine(String line, int width) {
+        String key = line == null ? "" : line;
+        synchronized (wrappedLineCache) {
+            if (wrappedLineCacheWidth != width) {
+                wrappedLineCache.clear();
+                wrappedLineCacheWidth = width;
+            }
+            List<WrappedRow> cached = wrappedLineCache.get(key);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        List<WrappedRow> computed = computeWrappedLine(key, width);
+        synchronized (wrappedLineCache) {
+            if (wrappedLineCacheWidth == width) {
+                wrappedLineCache.put(key, computed);
+            }
+        }
+        return computed;
+    }
+
+    private List<WrappedRow> computeWrappedLine(String line, int width) {
+        AttributedString attributed = TerminalRowText.fromAnsi(line);
+        List<Hyperlink> links = webLinks(attributed.toString());
+        List<AttributedString> wrapped = attributed.columnSplitLength(width);
+        if (wrapped.isEmpty()) {
+            return List.of(new WrappedRow(AttributedString.EMPTY, List.of()));
+        }
+        List<WrappedRow> rows = new ArrayList<>(wrapped.size());
+        int offset = 0;
+        for (AttributedString row : wrapped) {
+            List<Hyperlink> rowLinks = links.isEmpty() ? List.of() : new ArrayList<>();
+            if (!links.isEmpty()) {
                 for (Hyperlink link : links) {
                     int from = Math.max(0, link.start() - offset);
                     int to = Math.min(row.length(), link.end() - offset);
                     if (from < to) rowLinks.add(new Hyperlink(from, to, link.target()));
                 }
-                rows.add(new VisualRow(row, logicalLineOffset + logicalLine, List.copyOf(rowLinks)));
-                offset += row.length();
             }
+            rows.add(new WrappedRow(row, rowLinks.isEmpty() ? List.of() : List.copyOf(rowLinks)));
+            offset += row.length();
         }
         return List.copyOf(rows);
     }
@@ -3115,6 +3335,15 @@ public class KompileTui {
     /** Judge session summary (calls + tokens) rendered next to the token summary. */
     public void setJudgeTokenSummary(String summary) {
         topBar.setJudgeTokenSummary(summary);
+        if (started) redrawBars();
+    }
+
+    /**
+     * Which agents are running builds or holding a build lane, rendered
+     * right-aligned on top-bar row 3, below the session-token row.
+     */
+    public void setBuildActivitySummary(String summary) {
+        topBar.setBuildActivitySummary(summary);
         if (started) redrawBars();
     }
 

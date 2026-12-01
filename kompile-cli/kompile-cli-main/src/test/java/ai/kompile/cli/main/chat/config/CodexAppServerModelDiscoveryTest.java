@@ -252,6 +252,34 @@ class CodexAppServerModelDiscoveryTest {
                 model.capabilitySource());
     }
 
+    @Test
+    void missingCodexTriggersOnDemandDownloadBeforeModelDiscovery() {
+        java.util.concurrent.atomic.AtomicInteger downloads = new java.util.concurrent.atomic.AtomicInteger();
+        String executable = CodexAppServerModelDiscovery.resolveCodexExecutable(
+                null,
+                name -> null,
+                name -> {
+                    downloads.incrementAndGet();
+                    assertEquals("codex", name);
+                    return "/home/u/.local/bin/codex";
+                });
+        assertEquals("/home/u/.local/bin/codex", executable);
+        assertEquals(1, downloads.get());
+    }
+
+    @Test
+    void explicitOrInstalledCodexSkipsOnDemandDownload() {
+        assertEquals("/custom/codex", CodexAppServerModelDiscovery.resolveCodexExecutable(
+                "/custom/codex",
+                name -> { throw new AssertionError("resolver should not run when configured"); },
+                name -> { throw new AssertionError("installer should not run when configured"); }));
+
+        assertEquals("/usr/local/bin/codex", CodexAppServerModelDiscovery.resolveCodexExecutable(
+                null,
+                name -> "/usr/local/bin/codex",
+                name -> { throw new AssertionError("installer should not run when already installed"); }));
+    }
+
     private static ModelDiscovery.Context oauthContext(Duration timeout) {
         OAuthProviderFlow.RequestAuth auth = OAuthProviderFlow.RequestAuth.oauth(
                 "fixture-access-token",

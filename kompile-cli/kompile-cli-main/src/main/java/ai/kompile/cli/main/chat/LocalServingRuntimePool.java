@@ -70,14 +70,15 @@ public final class LocalServingRuntimePool {
      * Reconnectable launch configuration, not a resident-process lease. Long-lived chat/crawl
      * sessions retain this binding and acquire a lease only while exchanging a model request.
      */
-    public static final class Binding {
+    public static final class Binding implements ai.kompile.cli.main.chat.config.LocalServingHandle {
         private final RuntimeRequest request;
 
         private Binding(RuntimeRequest request) {
             this.request = request;
         }
 
-        public Lease acquire() throws KompileLocalServingBootstrap.BootstrapException {
+        @Override
+        public LocalServingRuntimePool.Lease acquire() throws KompileLocalServingBootstrap.BootstrapException {
             // Recheck artifact/configuration identity in case it changed while the model slept.
             return LocalServingRuntimePool.acquire(request(
                     request.modelId(), request.modelPath(), request.tokenizerPath(),
@@ -85,6 +86,7 @@ public final class LocalServingRuntimePool {
         }
 
         /** Preserve explicit artifacts for the same model; resolve overrides independently. */
+        @Override
         public Binding forChatConfig(ChatConfig config) {
             return request.modelId().equals(normalizeModelId(config.getModel()))
                     ? this : new Binding(chatRequest(config, request.timeoutSeconds()));
@@ -92,7 +94,7 @@ public final class LocalServingRuntimePool {
     }
 
     /** A request-scoped reference to a shared serving subprocess. */
-    public static final class Lease implements AutoCloseable {
+    public static final class Lease implements ai.kompile.cli.main.chat.config.LocalServingHandle.Lease {
         private final ReusableResourcePool.Lease<KompileLocalServingBootstrap.StartupResult>
                 delegate;
         private final Binding binding;

@@ -1,0 +1,1060 @@
+<div class="sources-page">
+  <header class="page-header">
+    <div>
+      <h1>Harness Sources &amp; Peers</h1>
+      <p class="subtitle">
+        Mix TLS peers, blob stores, local directories, and external harnesses to browse, search, pull, and write
+        memories, transcripts, skills, roles, prompts, and configs.
+      </p>
+    </div>
+    <div class="header-actions">
+      <mat-slide-toggle [(ngModel)]="autoRefresh" (change)="toggleAutoRefresh()" color="primary">
+        Auto-refresh (10s)
+      </mat-slide-toggle>
+      <button mat-stroked-button (click)="testSource()" [disabled]="busy || sources.length === 0">
+        <mat-icon>network_check</mat-icon> Test All
+      </button>
+      <button mat-flat-button color="primary" (click)="refreshAll()" [disabled]="loading">
+        <mat-icon>refresh</mat-icon> Refresh
+      </button>
+    </div>
+  </header>
+
+  <div *ngIf="error" class="error-banner" role="alert">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+    <button mat-icon-button (click)="error = ''" aria-label="Dismiss error"><mat-icon>close</mat-icon></button>
+  </div>
+
+  <mat-tab-group [(selectedIndex)]="activeTab" (selectedIndexChange)="onTabChange($event)">
+    <!-- Tab 1: Sources & Discovery -->
+    <mat-tab label="Sources ({{ sources.length }})">
+      <div class="tab-body">
+        <mat-card *ngIf="discovered.length > 0" class="section-card discovered-card">
+          <div class="card-head">
+            <div>
+              <h2>Discovered Unattached Backends ({{ discovered.length }})</h2>
+              <p class="muted">Attach detected peers, blob stores, or external harnesses so they participate in browse, pull, and federated search.</p>
+            </div>
+            <button mat-flat-button color="primary" (click)="autoAttachAll()" [disabled]="busy">
+              <mat-icon>auto_fix_high</mat-icon> Auto-Attach All
+            </button>
+          </div>
+          <div class="item-list">
+            <div class="row-item" *ngFor="let d of discovered">
+              <div class="row-main">
+                <strong>{{ d.suggestedName }}</strong>
+                <span class="badge">{{ d.type }}</span>
+                <span class="badge muted-badge">{{ d.mode }}</span>
+                <div class="muted small">{{ d.detail }}</div>
+              </div>
+              <button mat-stroked-button color="primary" (click)="attachDiscovered(d)" [disabled]="busy">Attach</button>
+            </div>
+          </div>
+        </mat-card>
+
+        <mat-card class="section-card">
+          <h2>Configured Sources</h2>
+          <p *ngIf="!loading && sources.length === 0" class="muted">
+            No sources configured yet. Auto-attach discovered backends above or add a peer, blob store, local directory, or external harness below.
+          </p>
+          <div class="item-list" *ngIf="sources.length > 0">
+            <div class="row-item" *ngFor="let s of sources">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ s.name }}</strong>
+                  <span class="badge">{{ s.type }}</span>
+                  <span class="badge muted-badge">{{ s.mode }}</span>
+                  <span class="badge muted-badge">p={{ s.priority }}</span>
+                  <span *ngIf="!s.enabled" class="badge warn-badge">disabled</span>
+                  <span *ngIf="sourceHealthMap[s.name]" class="badge"
+                        [class.ok-badge]="sourceHealthMap[s.name].ok"
+                        [class.warn-badge]="!sourceHealthMap[s.name].ok">
+                    {{ sourceHealthMap[s.name].ok ? 'healthy' : 'error' }}
+                  </span>
+                </div>
+                <div class="muted small">ref: <code>{{ s.ref }}</code> <span *ngIf="s.prefix">· prefix: <code>{{ s.prefix }}</code></span></div>
+                <div class="chip-row">
+                  <button type="button" class="comp-chip" *ngFor="let c of s.components" (click)="openInBrowser(s.name, c)">
+                    {{ c }}
+                  </button>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button color="primary" *ngIf="supportsArtifactCatalog(s)"
+                        (click)="openSourceCatalog(s.name)" [disabled]="busy">
+                  <mat-icon>extension</mat-icon> Runtimes &amp; Extensions
+                </button>
+                <button mat-stroked-button *ngIf="s.type !== 'github-releases'" (click)="openInBrowser(s.name)">Browse</button>
+                <button mat-stroked-button *ngIf="s.type !== 'github-releases'" (click)="pullItems(s.name, s.components, [], true)" [disabled]="busy || s.mode === 'write-only'">Pull</button>
+                <button mat-stroked-button (click)="testSource(s.name)" [disabled]="busy">Test</button>
+                <button mat-button (click)="toggleSourceEnabled(s)" [disabled]="busy">{{ s.enabled ? 'Disable' : 'Enable' }}</button>
+                <button mat-icon-button color="warn" (click)="removeSource(s.name)" [disabled]="busy" aria-label="Remove source">
+                  <mat-icon>delete</mat-icon>
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+
+        <mat-card class="section-card" *ngIf="selectedCatalogSource">
+          <div class="card-head">
+            <div>
+              <h2>Installable Runtimes &amp; Extensions — {{ selectedCatalogSource }}</h2>
+              <p class="muted small" *ngIf="sourceCatalog">
+                Host: <code>{{ sourceCatalog.localPlatform }}</code> · Backend: <code>{{ sourceCatalog.localBackendProfile }}</code>
+                · Source: <code>{{ sourceCatalog.sourceType }}</code> (<code>{{ sourceCatalog.sourceRef }}</code>)
+              </p>
+            </div>
+            <div class="row-actions">
+              <button mat-stroked-button (click)="refreshSourceCatalog()" [disabled]="catalogLoading">
+                <mat-icon>refresh</mat-icon> Refresh
+              </button>
+              <button mat-button (click)="closeSourceCatalog()">Close</button>
+            </div>
+          </div>
+
+          <div class="toolbar-row">
+            <mat-form-field appearance="outline">
+              <mat-label>Artifact Kind</mat-label>
+              <mat-select [(ngModel)]="catalogKindFilter" (selectionChange)="refreshSourceCatalog()">
+                <mat-option *ngFor="let k of catalogKindOptions" [value]="k">{{ k }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-checkbox [(ngModel)]="catalogCompatibleOnly">Compatible with this host only</mat-checkbox>
+          </div>
+
+          <div *ngIf="catalogLoading" class="center-pad">
+            <mat-spinner diameter="28"></mat-spinner>
+          </div>
+
+          <p *ngIf="!catalogLoading && sourceCatalog && filteredCatalogItems.length === 0" class="muted">
+            No matching runtime, backend-lib, or extension packages found in <code>{{ selectedCatalogSource }}</code>.
+            Publish packages with <code>kompile sources publish {{ selectedCatalogSource }} &lt;file&gt; --kind local-runtime|backend-libs|extension --yes</code>.
+          </p>
+
+          <div class="item-list" *ngIf="!catalogLoading && filteredCatalogItems.length > 0">
+            <div class="row-item" *ngFor="let item of filteredCatalogItems">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ item.name || item.id }}</strong>
+                  <span class="badge">{{ item.kind }}</span>
+                  <span class="badge muted-badge" *ngIf="item.version">v{{ item.version }}</span>
+                  <span class="badge backend-badge" *ngIf="item.platform || item.backend">
+                    {{ item.platform }}<span *ngIf="item.backend && item.backend !== 'any'"> · {{ item.backend }}</span>
+                  </span>
+                  <span class="badge" [class.ok-badge]="item.compatible" [class.muted-badge]="!item.compatible">
+                    {{ item.compatible ? 'compatible' : 'other target' }}
+                  </span>
+                  <span class="badge ok-badge" *ngIf="item.hasSha256 || item.sha256">sha256</span>
+                </div>
+                <div class="muted small">
+                  id: <code>{{ item.id }}</code>
+                  <span *ngIf="item.sizeBytes > 0"> · {{ formatBytes(item.sizeBytes) }}</span>
+                  <span *ngIf="item.description"> · {{ item.description }}</span>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button (click)="installCatalogItem(item, false)" [disabled]="!!catalogBusyId">
+                  Preview
+                </button>
+                <button mat-flat-button color="primary" (click)="installCatalogItem(item, true)"
+                        [disabled]="!!catalogBusyId || !item.compatible"
+                        [attr.title]="!item.compatible ? 'Incompatible with this host (' + item.platform + ' / ' + item.backend + ')' : null">
+                  <mat-icon>download</mat-icon> {{ catalogBusyId === item.id ? 'Installing...' : 'Install' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div *ngIf="lastSourceInstall" class="transfer-banner">
+            <div class="row-title">
+              <strong>{{ lastSourceInstall.dryRun ? 'Install Preview' : 'Installed' }}: {{ lastSourceInstall.item?.id }}</strong>
+              <span class="badge" [class.ok-badge]="lastSourceInstall.ok" [class.warn-badge]="!lastSourceInstall.ok">
+                {{ lastSourceInstall.dryRun ? 'dry-run' : 'applied' }}
+              </span>
+              <span class="badge ok-badge" *ngIf="lastSourceInstall.sha256Verified">sha256 verified</span>
+              <span class="badge ok-badge" *ngIf="lastSourceInstall.binaryVerified">binary verified</span>
+            </div>
+            <div class="small" *ngIf="lastSourceInstall.message">{{ lastSourceInstall.message }}</div>
+            <div class="muted small" *ngIf="lastSourceInstall.targetInstallRoot">
+              Target: <code>{{ lastSourceInstall.targetInstallRoot }}</code>
+              <span *ngIf="lastSourceInstall.sha256"> · sha256: <code>{{ lastSourceInstall.sha256 | slice:0:16 }}...</code></span>
+            </div>
+          </div>
+        </mat-card>
+
+        <mat-card class="section-card">
+          <h2>Add Source</h2>
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Source Name</mat-label>
+              <input matInput [(ngModel)]="newName" placeholder="e.g. team-r2, gh-releases, gpu-peer">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Type</mat-label>
+              <mat-select [(ngModel)]="newType">
+                <mat-option *ngFor="let t of sourceTypes" [value]="t">{{ t }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Target Ref (peer, blob store, GitHub owner/repo, dir, or adapter)</mat-label>
+              <input matInput [(ngModel)]="newRef" placeholder="e.g. GetKompile/kompile, r2-archive, or /mnt/shared-kompile">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Mode</mat-label>
+              <mat-select [(ngModel)]="newMode" [disabled]="newType === 'external-harness' || newType === 'github-releases'">
+                <mat-option value="read-write">read-write</mat-option>
+                <mat-option value="read-only">read-only</mat-option>
+                <mat-option value="write-only">write-only</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Priority</mat-label>
+              <input matInput type="number" [(ngModel)]="newPriority">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Optional Key / Dir Prefix</mat-label>
+              <input matInput [(ngModel)]="newPrefix" placeholder="e.g. team-alpha/">
+            </mat-form-field>
+          </div>
+          <div class="checkbox-row">
+            <span class="small muted">Components:</span>
+            <mat-checkbox *ngFor="let c of allComponents" [(ngModel)]="newComponents[c]">{{ c }}</mat-checkbox>
+          </div>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" (click)="addSource()" [disabled]="busy">
+              <mat-icon>add</mat-icon> Add Source
+            </button>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- Tab 2: Browse, Pull, Push & Write -->
+    <mat-tab label="Browse &amp; Pull/Push">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="toolbar-row">
+            <mat-form-field appearance="outline">
+              <mat-label>Source</mat-label>
+              <mat-select [(ngModel)]="browseSource" (selectionChange)="loadBrowseItems()">
+                <mat-option *ngFor="let opt of browseSourceOptions" [value]="opt">{{ opt }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Component</mat-label>
+              <mat-select [(ngModel)]="browseComponent" (selectionChange)="loadBrowseItems()">
+                <mat-option *ngFor="let c of allComponents" [value]="c">{{ c }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Path Prefix</mat-label>
+              <input matInput [(ngModel)]="browsePrefix" (keyup.enter)="loadBrowseItems(true)" placeholder="Optional prefix">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Filter Name</mat-label>
+              <input matInput [(ngModel)]="browseQuery" (keyup.enter)="loadBrowseItems(true)" placeholder="Contains text...">
+            </mat-form-field>
+            <button mat-flat-button color="primary" (click)="loadBrowseItems(true)" [disabled]="browseLoading">Load</button>
+            <button mat-stroked-button *ngIf="browseSource !== 'local'"
+                    (click)="pullItems(browseSource, [browseComponent], [], false)" [disabled]="busy">
+              Preview Pull
+            </button>
+            <button mat-stroked-button color="primary" *ngIf="browseSource !== 'local'"
+                    (click)="pullItems(browseSource, [browseComponent], [], true)" [disabled]="busy">
+              Pull {{ browseComponent }}
+            </button>
+            <button mat-stroked-button *ngIf="browseSource !== 'local' && canWriteSelectedSource"
+                    (click)="pushItems(browseSource, [browseComponent], [], true)" [disabled]="busy">
+              Push Local {{ browseComponent }}
+            </button>
+            <button mat-stroked-button *ngIf="canWriteSelectedSource" (click)="showWritePanel = !showWritePanel">
+              <mat-icon>edit</mat-icon> Write Item
+            </button>
+          </div>
+
+          <div *ngIf="showWritePanel" class="write-panel">
+            <h3>Write {{ browseComponent }} item to {{ browseSource }}</h3>
+            <mat-form-field appearance="outline" class="full-width">
+              <mat-label>Relative Path (e.g. feedback_rule.md or my-skill/SKILL.md)</mat-label>
+              <input matInput [(ngModel)]="writePath">
+            </mat-form-field>
+            <mat-form-field appearance="outline" class="full-width">
+              <mat-label>UTF-8 Content</mat-label>
+              <textarea matInput rows="6" [(ngModel)]="writeContent"></textarea>
+            </mat-form-field>
+            <div class="form-actions">
+              <button mat-flat-button color="primary" (click)="writeComponentItem()" [disabled]="busy">Save Item</button>
+              <button mat-button (click)="showWritePanel = false">Cancel</button>
+            </div>
+          </div>
+
+          <div *ngIf="lastTransfer" class="transfer-banner">
+            <strong>{{ lastTransfer.dryRun ? 'Preview' : 'Completed' }} {{ lastTransfer.direction }}</strong>
+            — {{ lastTransfer.itemCount }} item(s) ({{ lastTransfer.source }}).
+            <button *ngIf="lastTransfer.dryRun && lastTransfer.direction === 'pull'" mat-stroked-button color="primary"
+                    (click)="pullItems(browseSource, [browseComponent], [], true)" [disabled]="busy">Apply Pull</button>
+          </div>
+
+          <div class="split-pane">
+            <div class="pane-list">
+              <div class="pager-bar" *ngIf="!browseLoading && browseTotalCount > 0">
+                <span class="muted small">{{ browseRangeLabel }}</span>
+                <div class="pager-btns">
+                  <button mat-button type="button" (click)="prevBrowsePage()" [disabled]="browseOffset <= 0 || browseLoading">Prev</button>
+                  <button mat-button type="button" (click)="nextBrowsePage()" [disabled]="!browseHasMore || browseLoading">Next</button>
+                </div>
+              </div>
+              <div *ngIf="browseLoading" class="center-pad"><mat-spinner diameter="28"></mat-spinner></div>
+              <p *ngIf="!browseLoading && browseItems.length === 0" class="muted empty-pad">No items found for {{ browseComponent }} in {{ browseSource }}.</p>
+              <div class="list-entry" *ngFor="let item of browseItems"
+                   [class.selected]="selectedItem?.path === item.path && selectedItem?.source === browseSource"
+                   (click)="readItem(item.path)">
+                <div class="entry-path">{{ item.path }}</div>
+                <div class="muted small">
+                  {{ item.size }} B<span *ngIf="item.modifiedAt"> · {{ item.modifiedAt | date:'short' }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="pane-reader">
+              <ng-container *ngIf="selectedItem; else emptyReader">
+                <div class="reader-head">
+                  <div>
+                    <strong>{{ selectedItem.source }}</strong> / {{ selectedItem.component }} / <code>{{ selectedItem.path }}</code>
+                    <span class="muted small"> ({{ selectedItem.returnedLines }} / {{ selectedItem.totalLines }} lines)</span>
+                  </div>
+                  <div class="row-actions">
+                    <button mat-stroked-button color="primary" *ngIf="selectedItem.source !== 'local'"
+                            (click)="pullItems(selectedItem.source, [selectedItem.component], [selectedItem.path], true)" [disabled]="busy">
+                      Pull to Local
+                    </button>
+                    <button mat-stroked-button *ngIf="selectedItem.truncated" (click)="loadMoreSelected()" [disabled]="busy">
+                      Load More
+                    </button>
+                  </div>
+                </div>
+                <pre class="reader-content">{{ selectedItem.content }}</pre>
+              </ng-container>
+              <ng-template #emptyReader>
+                <p class="muted">Select an item on the left to inspect its contents or pull it into local Kompile home.</p>
+              </ng-template>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- Tab 3: Federated Search -->
+    <mat-tab label="Federated Search">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="toolbar-row">
+            <mat-form-field appearance="outline" class="grow-field">
+              <mat-label>Search across local + peers + blob stores + external harnesses</mat-label>
+              <input matInput [(ngModel)]="searchQuery" (keyup.enter)="runSearch()" placeholder="Search memories, transcripts, skills, roles...">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Source</mat-label>
+              <mat-select [(ngModel)]="searchSource">
+                <mat-option value="all">All enabled sources</mat-option>
+                <mat-option *ngFor="let s of sources" [value]="s.name">{{ s.name }} ({{ s.type }})</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-checkbox [(ngModel)]="searchIncludeLocal">Include local</mat-checkbox>
+            <button mat-flat-button color="primary" (click)="runSearch()" [disabled]="searchLoading">
+              <mat-icon>search</mat-icon> Search
+            </button>
+          </div>
+          <div class="checkbox-row">
+            <span class="small muted">Components:</span>
+            <mat-checkbox *ngFor="let c of allComponents" [(ngModel)]="searchComponents[c]">{{ c }}</mat-checkbox>
+          </div>
+
+          <div *ngIf="searchLoading" class="center-pad"><mat-spinner diameter="28"></mat-spinner></div>
+          <div *ngIf="searchResult && !searchLoading">
+            <p class="muted small">
+              {{ searchResult.hitCount }} hit(s) across {{ searchResult.sourcesQueried.join(', ') }}
+            </p>
+            <div class="item-list">
+              <div class="row-item" *ngFor="let h of searchResult.hits">
+                <div class="row-main">
+                  <div class="row-title">
+                    <strong>{{ h.title || h.path }}</strong>
+                    <span class="badge">{{ h.source }} ({{ h.sourceType }})</span>
+                    <span class="badge muted-badge">{{ h.component }}</span>
+                  </div>
+                  <div class="muted small">{{ h.path }}:{{ h.line }}</div>
+                  <div class="snippet">{{ h.snippet }}</div>
+                </div>
+                <div class="row-actions">
+                  <button mat-stroked-button (click)="openSearchHit(h)">Read</button>
+                  <button mat-stroked-button color="primary" *ngIf="h.source !== 'local'"
+                          (click)="pullItems(h.source, [h.component], [h.path], true)" [disabled]="busy">Pull</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div *ngIf="selectedItem && activeTab === 2" class="inline-reader">
+            <div class="reader-head">
+              <strong>{{ selectedItem.source }} / {{ selectedItem.component }} / {{ selectedItem.path }}</strong>
+              <button mat-button (click)="selectedItem = null">Close</button>
+            </div>
+            <pre class="reader-content">{{ selectedItem.content }}</pre>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- Tab 4: Peers & Blob Stores -->
+    <mat-tab label="Peers &amp; Stores">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="card-head">
+            <div>
+              <h2>TLS Peers</h2>
+              <p class="muted small">
+                Local TLS Identity:
+                <strong>{{ localIdentityInitialized ? 'Initialized' : 'Not initialized' }}</strong>
+                <span *ngIf="localBackendProfile" class="badge backend-badge" data-testid="local-backend-badge">
+                  {{ localPlatform ? (localPlatform + ' · ' + localBackendProfile) : localBackendProfile }}
+                </span>
+                <span *ngIf="localInstalledPlugins.length > 0" class="badge muted-badge">
+                  plugins: {{ localInstalledPlugins.length }}
+                </span>
+              </p>
+            </div>
+            <div class="row-actions">
+              <button mat-stroked-button color="primary" type="button"
+                      (click)="scanLanPeers(false)" [disabled]="peerDiscoverLoading || busy" data-testid="scan-lan-peers-btn">
+                <mat-icon>radar</mat-icon> {{ peerDiscoverLoading ? 'Scanning LAN…' : 'Scan LAN for Peers' }}
+              </button>
+              <button *ngIf="peers && peers.length > 0" mat-stroked-button type="button"
+                      (click)="probeAllPeers(false)" [disabled]="busy">
+                <mat-icon>wifi_tethering</mat-icon> Check All Peers
+              </button>
+              <button *ngIf="!localIdentityInitialized" mat-stroked-button color="primary"
+                      (click)="initLocalPeerIdentity()" [disabled]="busy">
+                Initialize TLS Identity
+              </button>
+            </div>
+          </div>
+
+          <div *ngIf="peerListener?.duplicateInstancesDetected" class="error-banner" data-testid="duplicate-instances-banner">
+            <mat-icon>warning</mat-icon>
+            <span>
+              {{ peerListener?.duplicateInstanceWarning || 'Multiple web/chat instances are running against the same Kompile home folder. They share local files directly and are not separate sync peers.' }}
+            </span>
+          </div>
+
+          <div *ngIf="(localIdentityInitialized && localFingerprint) || localHomeId" class="identity-box">
+            <div class="identity-row" *ngIf="localHomeId">
+              <span class="small muted">Local Kompile Home ID:</span>
+              <code class="mono-wrap">{{ localHomeId }}</code>
+              <span *ngIf="localKompileHome" class="small muted">({{ localKompileHome }})</span>
+            </div>
+            <div class="identity-row" *ngIf="localIdentityInitialized && localFingerprint">
+              <span class="small muted">Local SHA-256 Fingerprint:</span>
+              <code class="mono-wrap">{{ localFingerprint }}</code>
+              <button mat-button type="button" (click)="copyText(localFingerprint, 'fingerprint')">Copy</button>
+            </div>
+            <div class="identity-row" *ngIf="localIdentityInitialized && localTokenFile">
+              <span class="small muted">Local Token File:</span>
+              <code class="mono-wrap">{{ localTokenFile }}</code>
+            </div>
+            <div class="identity-row" *ngIf="localIdentityInitialized && localFingerprint">
+              <span class="small muted">Pair from another box:</span>
+              <code class="mono-wrap">{{ localPeerPairingCommand }}</code>
+              <button mat-button type="button" (click)="copyText(localPeerPairingCommand, 'pairing command')">Copy</button>
+            </div>
+          </div>
+
+          <!-- Local TLS Peer Listener (Start / Status / Stop) -->
+          <div class="identity-box" data-testid="peer-listener-panel">
+            <div class="card-head">
+              <div class="row-title">
+                <strong>Local TLS Peer Listener</strong>
+                <span class="badge" [class.ok-badge]="peerListener?.listening" [class.muted-badge]="!peerListener?.listening">
+                  {{ peerListener?.listening ? 'Listening' : 'Stopped' }}
+                </span>
+                <span *ngIf="peerListener?.listening" class="badge muted-badge">
+                  {{ peerListener?.bind || '127.0.0.1' }}:{{ peerListener?.port }} · PID {{ peerListener?.pid }}
+                </span>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="refreshPeerListener()" [disabled]="listenerBusy">
+                  <mat-icon>refresh</mat-icon> Status
+                </button>
+                <button *ngIf="peerListener?.listening && peerListener?.logTail" mat-stroked-button type="button"
+                        (click)="showListenerLog = !showListenerLog">
+                  <mat-icon>article</mat-icon> {{ showListenerLog ? 'Hide Log' : 'View Log' }}
+                </button>
+                <button *ngIf="peerListener?.listening" mat-flat-button color="warn" type="button"
+                        (click)="stopPeerListener()" [disabled]="listenerBusy" data-testid="stop-peer-listener-btn">
+                  <mat-icon>stop_circle</mat-icon> {{ listenerBusy ? 'Stopping…' : 'Stop Listener' }}
+                </button>
+              </div>
+            </div>
+
+            <div *ngIf="peerListener?.listening">
+              <div class="chip-row">
+                <span class="small muted">Exposed:</span>
+                <span *ngFor="let c of (peerListener?.components || [])" class="badge">{{ c }}</span>
+                <span *ngIf="peerListener?.broadcast !== false" class="badge ok-badge">broadcasting</span>
+                <span *ngIf="peerListener?.allowSearch" class="badge ok-badge">search</span>
+                <span *ngIf="peerListener?.allowArtifacts" class="badge">artifacts</span>
+                <span *ngIf="peerListener?.allowDelete" class="badge warn-badge">delete</span>
+                <span *ngIf="peerListener?.allowJudge" class="badge">judge</span>
+              </div>
+              <pre *ngIf="showListenerLog && peerListener?.logTail" class="reader-content">{{ peerListener?.logTail }}</pre>
+            </div>
+
+            <div *ngIf="!peerListener?.listening">
+              <p class="muted small">
+                Start this host's encrypted TLS peer listener so paired machines can auto-discover, browse, search, and sync selected non-secret families.
+              </p>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>Bind address</mat-label>
+                  <mat-select [(ngModel)]="listenerBind">
+                    <mat-option value="0.0.0.0">0.0.0.0 (LAN / remote peers)</mat-option>
+                    <mat-option value="127.0.0.1">127.0.0.1 (local / tunnel only)</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>TLS Port</mat-label>
+                  <input matInput type="number" min="1" max="65535" [(ngModel)]="listenerPort">
+                </mat-form-field>
+              </div>
+              <div class="checkbox-row">
+                <span class="small muted">Expose families:</span>
+                <mat-checkbox *ngFor="let c of listenerComponentOptions" [(ngModel)]="listenerComponents[c]">{{ c }}</mat-checkbox>
+              </div>
+              <div class="checkbox-row">
+                <mat-checkbox [(ngModel)]="listenerBroadcast">Broadcast on LAN &amp; allow auto-discovery</mat-checkbox>
+                <mat-checkbox [(ngModel)]="listenerAllowSearch">Allow remote search/read</mat-checkbox>
+                <mat-checkbox [(ngModel)]="listenerAllowArtifacts">Allow runtime artifact sync</mat-checkbox>
+                <mat-checkbox [(ngModel)]="listenerAllowModels">Expose local models for peer chat</mat-checkbox>
+                <mat-checkbox [(ngModel)]="listenerAllowDelete">Allow sync deletes</mat-checkbox>
+                <mat-checkbox [(ngModel)]="listenerAllowJudge">Allow advisory judge</mat-checkbox>
+              </div>
+              <button mat-flat-button color="primary" type="button"
+                      (click)="startPeerListener()" [disabled]="listenerBusy" data-testid="start-peer-listener-btn">
+                <mat-icon>play_circle</mat-icon> {{ listenerBusy ? 'Starting…' : 'Start Peer Listener' }}
+              </button>
+            </div>
+          </div>
+
+          <p *ngIf="!peers || peers.length === 0" class="muted">No paired peers yet.</p>
+          <div class="item-list" *ngIf="peers && peers.length > 0">
+            <div class="row-item" *ngFor="let p of peers">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ peerKey(p) }}</strong>
+                  <span *ngIf="p.address" class="badge">{{ p.address }}</span>
+                  <span *ngIf="peerBackendLabel(p)" class="badge backend-badge" data-testid="peer-backend-badge">
+                    {{ peerBackendLabel(p) }}
+                  </span>
+                  <span *ngIf="peerPluginsList(p).length > 0" class="badge muted-badge">
+                    plugins: {{ peerPluginsList(p).length }}
+                  </span>
+                  <span *ngIf="peerAllowsArtifactPush(p) === true" class="badge ok-badge">push-enabled</span>
+                  <span *ngIf="isInvalidPeer(p)" class="badge warn-badge" data-testid="invalid-peer-badge">
+                    {{ p.duplicateOf ? ('duplicate of ' + p.duplicateOf) : 'invalid · same Kompile home' }}
+                  </span>
+                  <span *ngIf="!isInvalidPeer(p) && peerStatusMap[peerKey(p)]" class="badge"
+                        [class.ok-badge]="peerStatusMap[peerKey(p)].ok"
+                        [class.warn-badge]="!peerStatusMap[peerKey(p)].ok">
+                    {{ peerStatusMap[peerKey(p)].ok ? 'reachable' : (peerStatusMap[peerKey(p)].error || 'unreachable') }}
+                  </span>
+                </div>
+                <div *ngIf="!isInvalidPeer(p) && peerArtifactsList(p).length > 0" class="muted small">
+                  Installed: {{ peerArtifactsList(p).join(', ') }}
+                </div>
+                <div *ngIf="isInvalidPeer(p)" class="muted small">{{ peerInvalidReason(p) }}</div>
+              </div>
+              <div class="row-actions">
+                <button *ngIf="!isInvalidPeer(p)" mat-stroked-button color="primary" type="button"
+                        (click)="openPeerDistribution(peerKey(p))" [disabled]="busy"
+                        data-testid="peer-distribution-btn">
+                  <mat-icon>deployed_code</mat-icon> Backends &amp; Plugins
+                </button>
+                <button mat-stroked-button (click)="checkPeer(peerKey(p))" [disabled]="busy">Check Status</button>
+                <button mat-icon-button color="warn" (click)="removePeer(peerKey(p))" [disabled]="busy" aria-label="Remove peer">
+                  <mat-icon>delete</mat-icon>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Backend, Native Runtime & Plugins Distribution Panel -->
+          <div *ngIf="selectedDistributionPeer" class="identity-box dist-panel" data-testid="peer-distribution-panel">
+            <div class="card-head">
+              <div>
+                <strong>Backend, Native Runtime &amp; Plugin Distribution — {{ selectedDistributionPeer }}</strong>
+                <p class="muted small">
+                  Inspect peer backend capabilities and pull or push native runtime companions, backend libraries, and CLI plugins over TLS.
+                </p>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="refreshPeerArtifacts()" [disabled]="peerArtifactsLoading || peerArtifactsBusy">
+                  <mat-icon>refresh</mat-icon> Refresh Probe
+                </button>
+                <button mat-button type="button" (click)="openPeerDistribution(selectedDistributionPeer)">Close</button>
+              </div>
+            </div>
+
+            <div *ngIf="peerArtifactsLoading" class="muted small">Probing peer backend, runtime libraries, and plugins…</div>
+
+            <div *ngIf="!peerArtifactsLoading && peerArtifactsInfo" class="dist-grid">
+              <div class="dist-side-card">
+                <div class="row-title">
+                  <strong>This Host (Local)</strong>
+                  <span class="badge backend-badge">{{ peerArtifactsInfo.local.platform }} · {{ peerArtifactsInfo.local.backendProfile }}</span>
+                </div>
+                <div class="muted small">
+                  Installed runtime/artifacts:
+                  <strong>{{ peerArtifactsInfo.local.installedFamilies.length > 0 ? peerArtifactsInfo.local.installedFamilies.join(', ') : 'none' }}</strong>
+                </div>
+                <div class="muted small" *ngIf="peerArtifactsInfo.local.installedBackends.length > 0">
+                  Backends: {{ peerArtifactsInfo.local.installedBackends.join(', ') }}
+                </div>
+                <div class="muted small">
+                  Plugins: {{ peerArtifactsInfo.local.installedPlugins.length > 0 ? peerArtifactsInfo.local.installedPlugins.join(', ') : 'none' }}
+                </div>
+              </div>
+
+              <div class="dist-side-card">
+                <div class="row-title">
+                  <strong>Peer ({{ selectedDistributionPeer }})</strong>
+                  <span class="badge backend-badge">{{ peerArtifactsInfo.remote.platform }} · {{ peerArtifactsInfo.remote.backendProfile }}</span>
+                  <span class="badge" [class.ok-badge]="peerArtifactsInfo.remote.allowArtifacts" [class.muted-badge]="!peerArtifactsInfo.remote.allowArtifacts">
+                    {{ peerArtifactsInfo.remote.allowArtifacts ? 'push & pull' : 'pull only (enable --allow-artifacts on peer to push)' }}
+                  </span>
+                </div>
+                <div class="muted small">
+                  Installed runtime/artifacts:
+                  <strong>{{ peerArtifactsInfo.remote.installedFamilies.length > 0 ? peerArtifactsInfo.remote.installedFamilies.join(', ') : 'none' }}</strong>
+                </div>
+                <div class="muted small" *ngIf="peerArtifactsInfo.remote.installedBackends.length > 0">
+                  Backends: {{ peerArtifactsInfo.remote.installedBackends.join(', ') }}
+                </div>
+                <div class="muted small">
+                  Plugins: {{ peerArtifactsInfo.remote.installedPlugins.length > 0 ? peerArtifactsInfo.remote.installedPlugins.join(', ') : 'none' }}
+                </div>
+              </div>
+            </div>
+
+            <div class="dist-controls">
+              <div class="checkbox-row">
+                <span class="small muted">Select packages:</span>
+                <mat-checkbox *ngFor="let opt of artifactFamilyOptions"
+                              [(ngModel)]="selectedArtifactFamilies[opt.id]"
+                              [title]="opt.hint">
+                  {{ opt.label }} <span class="muted small">({{ opt.id }})</span>
+                </mat-checkbox>
+              </div>
+              <div class="dist-action-row">
+                <mat-form-field appearance="outline" class="backend-select">
+                  <mat-label>Backend Profile</mat-label>
+                  <mat-select [(ngModel)]="artifactBackendOverride">
+                    <mat-option *ngFor="let b of backendOverrideOptions" [value]="b">{{ b }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <div class="row-actions">
+                  <button mat-stroked-button type="button" (click)="transferPeerArtifacts('pull', false)"
+                          [disabled]="peerArtifactsBusy" data-testid="preview-pull-artifacts-btn">
+                    <mat-icon>visibility</mat-icon> Preview Pull
+                  </button>
+                  <button mat-flat-button color="primary" type="button" (click)="transferPeerArtifacts('pull', true)"
+                          [disabled]="peerArtifactsBusy" data-testid="apply-pull-artifacts-btn">
+                    <mat-icon>download</mat-icon> {{ peerArtifactsBusy ? 'Transferring…' : 'Pull from Peer' }}
+                  </button>
+                  <button mat-stroked-button type="button" (click)="transferPeerArtifacts('push', false)"
+                          [disabled]="peerArtifactsBusy" data-testid="preview-push-artifacts-btn">
+                    <mat-icon>visibility</mat-icon> Preview Push
+                  </button>
+                  <button mat-flat-button color="accent" type="button" (click)="transferPeerArtifacts('push', true)"
+                          [disabled]="peerArtifactsBusy" data-testid="apply-push-artifacts-btn">
+                    <mat-icon>upload</mat-icon> Push to Peer
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div *ngIf="lastArtifactTransfer?.artifacts as art" class="transfer-box" data-testid="artifact-transfer-result">
+              <div class="row-title">
+                <strong>{{ lastArtifactTransfer?.dryRun ? 'Preview' : 'Completed' }} {{ art.direction | uppercase }}</strong>
+                <span class="badge">{{ art.strategy }}</span>
+                <span *ngIf="art.targetBackend" class="badge backend-badge">{{ art.targetPlatform }} · {{ art.targetBackend }}</span>
+              </div>
+              <p *ngIf="art.reason" class="muted small">{{ art.reason }}</p>
+              <div *ngIf="art.items && art.items.length > 0" class="muted small">
+                <div *ngFor="let item of art.items">
+                  <code>[{{ item.family }}] {{ item.dest }}</code>
+                </div>
+              </div>
+              <div *ngIf="art.pulled && art.pulled.length > 0" class="muted small">
+                <div *ngFor="let line of art.pulled">{{ line }}</div>
+              </div>
+              <div *ngIf="art.deployed && art.deployed.length > 0" class="muted small">
+                <div *ngFor="let line of art.deployed">{{ line }}</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Discovered LAN Peers -->
+          <div *ngIf="discoveredPeers.length > 0 || peerDiscoverScanned" class="identity-box" data-testid="discovered-peers-panel">
+            <div class="row-title">
+              <strong>Discovered LAN Peers ({{ discoveredPeers.length }})</strong>
+              <span class="small muted">Trusted-LAN peers broadcasting connection info — click Connect to auto-pull credentials over TLS.</span>
+            </div>
+            <p *ngIf="discoveredPeers.length === 0" class="muted small">
+              No broadcasting Kompile peers found on the local network. Make sure the remote peer's listener is started with broadcast enabled, or connect directly by <code>tls://host:7337</code> below.
+            </p>
+            <div class="item-list" *ngIf="discoveredPeers.length > 0">
+              <div class="row-item" *ngFor="let d of discoveredPeers">
+                <div class="row-main">
+                  <div class="row-title">
+                    <strong>{{ d.suggestedName }}</strong>
+                    <span class="badge">{{ d.address }}</span>
+                    <span *ngIf="d.backendProfile || d.platform" class="badge backend-badge" data-testid="discovered-backend-badge">
+                      {{ d.platform && d.backendProfile ? (d.platform + ' · ' + d.backendProfile) : (d.backendProfile || d.platform) }}
+                    </span>
+                    <span *ngIf="d.installedPlugins && d.installedPlugins.length > 0" class="badge muted-badge">
+                      plugins: {{ d.installedPlugins.length }}
+                    </span>
+                    <span *ngIf="d.alreadyPaired" class="badge ok-badge">paired as {{ d.pairedName }}</span>
+                    <span *ngIf="d.allowSearch" class="badge muted-badge">search</span>
+                    <span *ngIf="d.allowArtifacts" class="badge ok-badge">push-enabled</span>
+                  </div>
+                  <div class="muted small" *ngIf="d.components && d.components.length > 0">
+                    Exposed: {{ d.components.join(', ') }}
+                  </div>
+                  <div class="muted small" *ngIf="d.installedArtifacts && d.installedArtifacts.length > 0">
+                    Runtime/Libraries: {{ d.installedArtifacts.join(', ') }}
+                  </div>
+                </div>
+                <div class="row-actions">
+                  <button mat-flat-button color="primary" type="button"
+                          *ngIf="!d.alreadyPaired"
+                          (click)="connectDiscoveredPeer(d)" [disabled]="busy">
+                    <mat-icon>link</mat-icon> Connect
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <h3>Connect / Pair TLS Peer</h3>
+          <p class="muted small">
+            Enter just the peer name and <code>tls://host:7337</code> to automatically pull its TLS fingerprint and connection token from a broadcasting peer — or supply fingerprint &amp; local token file manually.
+          </p>
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Peer Name</mat-label>
+              <input matInput [(ngModel)]="peerName" placeholder="e.g. bazzite">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>TLS Address</mat-label>
+              <input matInput [(ngModel)]="peerAddress" placeholder="tls://192.168.1.42:7337">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>SHA-256 Fingerprint (optional — auto-fetched if blank)</mat-label>
+              <input matInput [(ngModel)]="peerFingerprint">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Local Token File Path (optional — auto-fetched if blank)</mat-label>
+              <input matInput [(ngModel)]="peerTokenFile" placeholder="Leave blank to auto-pull over TLS">
+            </mat-form-field>
+          </div>
+          <div class="form-actions">
+            <mat-checkbox [(ngModel)]="peerAutoAttach">Also attach as unified harness source</mat-checkbox>
+            <button mat-flat-button color="primary" (click)="connectPeer()" [disabled]="busy">
+              <mat-icon>link</mat-icon> Connect Peer
+            </button>
+          </div>
+        </mat-card>
+
+        <mat-card class="section-card">
+          <h2>Configured Blob Stores ({{ blobStores.length }})</h2>
+          <p *ngIf="blobStores.length === 0" class="muted">
+            No blob stores configured yet. Add a filesystem directory, S3/R2/MinIO bucket, or remote Kompile HTTP store below.
+          </p>
+          <div class="item-list" *ngIf="blobStores.length > 0">
+            <div class="row-item" *ngFor="let b of blobStores">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ b.name }}</strong>
+                  <span class="badge">{{ b.provider }}</span>
+                  <span class="badge muted-badge">{{ b.readOnly ? 'read-only' : 'read-write' }}</span>
+                  <span *ngIf="blobStoreHealthMap[b.name]" class="badge"
+                        [class.ok-badge]="blobStoreHealthMap[b.name].ok"
+                        [class.warn-badge]="!blobStoreHealthMap[b.name].ok">
+                    {{ blobStoreHealthMap[b.name].ok ? 'healthy' : 'error' }}
+                  </span>
+                </div>
+                <div class="muted small">{{ b.endpoint || b.localPath || b.bucket }}</div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button (click)="testBlobStore(b.name)" [disabled]="busy">Test</button>
+                <button mat-icon-button color="warn" (click)="removeBlobStore(b.name)" [disabled]="busy" aria-label="Remove blob store">
+                  <mat-icon>delete</mat-icon>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <h3>Add Blob Store</h3>
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Store Name</mat-label>
+              <input matInput [(ngModel)]="blobName" placeholder="e.g. team-r2 or shared-nfs">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Provider</mat-label>
+              <mat-select [(ngModel)]="blobProvider">
+                <mat-option value="filesystem">filesystem (local / NFS / SMB dir)</mat-option>
+                <mat-option value="s3">s3 (S3 / Cloudflare R2 / MinIO)</mat-option>
+                <mat-option value="kompile-http">kompile-http (pinned TLS peer store)</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="blobProvider === 'filesystem'">
+              <mat-label>Local Directory Path</mat-label>
+              <input matInput [(ngModel)]="blobLocalPath" placeholder="/mnt/shared-kompile-blobs">
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="blobProvider === 's3'">
+              <mat-label>Bucket</mat-label>
+              <input matInput [(ngModel)]="blobBucket" placeholder="kompile-archives">
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="blobProvider !== 'filesystem'">
+              <mat-label>Endpoint URL</mat-label>
+              <input matInput [(ngModel)]="blobEndpoint" placeholder="https://<account>.r2.cloudflarestorage.com">
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="blobProvider === 's3'">
+              <mat-label>Region</mat-label>
+              <input matInput [(ngModel)]="blobRegion" placeholder="auto or us-east-1">
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="blobProvider === 's3'">
+              <mat-label>Optional Key Prefix</mat-label>
+              <input matInput [(ngModel)]="blobPrefix" placeholder="kompile/">
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="blobProvider === 'kompile-http'">
+              <mat-label>TLS SHA-256 Fingerprint</mat-label>
+              <input matInput [(ngModel)]="blobFingerprint" placeholder="64-char hex certificate fingerprint">
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="blobProvider !== 'filesystem'">
+              <mat-label>Optional Local Secret/Token File Path</mat-label>
+              <input matInput [(ngModel)]="blobSecretFile" placeholder="/home/user/.kompile/blob.secret">
+            </mat-form-field>
+          </div>
+          <div class="checkbox-row">
+            <mat-checkbox [(ngModel)]="blobAutoAttach">Also attach as unified harness source</mat-checkbox>
+            <mat-checkbox [(ngModel)]="blobReadOnly">Read-only</mat-checkbox>
+            <mat-checkbox *ngIf="blobProvider !== 'filesystem'" [(ngModel)]="blobUseEnvCredentials">Use environment credentials (KOMPILE_BLOB_* / AWS_*)</mat-checkbox>
+          </div>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" (click)="addBlobStore()" [disabled]="busy">
+              <mat-icon>add</mat-icon> Add Blob Store
+            </button>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- Tab 5: Local & Peer Models -->
+    <mat-tab label="Local &amp; Peer Models">
+      <div class="tab-body">
+        <!-- Local Runtime Readiness -->
+        <mat-card class="section-card">
+          <div class="card-head">
+            <div>
+              <h2>Local Model Runtime</h2>
+              <p class="muted">
+                Download GGUF/SDZ models from HuggingFace, start a local model server or model-staging instance,
+                and optionally share it with paired mTLS peers.
+              </p>
+            </div>
+            <button mat-stroked-button type="button" (click)="refreshLocalModels()" [disabled]="localModelsLoading">
+              <mat-icon>refresh</mat-icon> Refresh
+            </button>
+          </div>
+
+          <div *ngIf="localModelsStatus as st" class="row-title" style="margin-bottom: 12px;">
+            <span class="badge backend-badge">{{ st.hostPlatform }} · {{ st.effectiveBackend }}</span>
+            <span class="badge" [class.ok-badge]="st.localRuntimeInstalled" [class.warn-badge]="!st.localRuntimeInstalled">
+              {{ st.localRuntimeInstalled ? 'local-runtime installed' : 'local-runtime missing' }}
+            </span>
+            <span class="badge" [class.ok-badge]="st.modelServingInstalled" [class.warn-badge]="!st.modelServingInstalled">
+              {{ st.modelServingInstalled ? 'model-serving ready' : 'model-serving missing' }}
+            </span>
+            <span class="badge" [class.ok-badge]="st.stagingHealthy" [class.muted-badge]="!st.stagingHealthy">
+              {{ st.stagingHealthy ? 'staging healthy (' + st.stagingUrl + ')' : 'staging offline (' + st.stagingUrl + ')' }}
+            </span>
+          </div>
+
+          <p *ngIf="localModelsStatus && !localModelsStatus.modelServingInstalled" class="muted small">
+            To run models locally on this host, install the local-runtime overlay from a Source (Tab 1) or pull
+            <code>runtime</code> from a paired TLS peer (Tab 4). You can still browse/download from HuggingFace or
+            chat against paired peers' models below.
+          </p>
+        </mat-card>
+
+        <!-- HuggingFace Search & Download -->
+        <mat-card class="section-card">
+          <h2>Browse &amp; Download from HuggingFace</h2>
+          <div class="toolbar-row">
+            <mat-form-field appearance="outline" class="grow-field">
+              <mat-label>Search HuggingFace models</mat-label>
+              <input matInput [(ngModel)]="hfQuery" (keyup.enter)="searchHuggingFace()"
+                     placeholder="e.g. Qwen2.5-0.5B, Llama-3.2, Gemma-3">
+            </mat-form-field>
+            <mat-checkbox [(ngModel)]="hfGgufOnly">GGUF only</mat-checkbox>
+            <button mat-flat-button color="primary" type="button" (click)="searchHuggingFace()"
+                    [disabled]="hfSearchLoading" data-testid="hf-search-btn">
+              <mat-icon>search</mat-icon> {{ hfSearchLoading ? 'Searching…' : 'Search HF' }}
+            </button>
+          </div>
+
+          <div class="toolbar-row">
+            <mat-form-field appearance="outline" class="grow-field">
+              <mat-label>Or download directly by repo ID (owner/model)</mat-label>
+              <input matInput [(ngModel)]="hfCustomRepo" placeholder="Qwen/Qwen2.5-0.5B-Instruct-GGUF">
+            </mat-form-field>
+            <button mat-stroked-button color="primary" type="button"
+                    (click)="downloadHuggingFaceModel(hfCustomRepo)"
+                    [disabled]="!hfCustomRepo.trim() || !!localModelBusyId">
+              <mat-icon>download</mat-icon> {{ localModelBusyId === hfCustomRepo.trim() ? 'Downloading…' : 'Download Repo' }}
+            </button>
+          </div>
+
+          <div *ngIf="hfSearchLoading" class="center-pad">
+            <mat-spinner diameter="28"></mat-spinner>
+          </div>
+
+          <div class="item-list" *ngIf="!hfSearchLoading && hfResults.length > 0">
+            <div class="row-item" *ngFor="let m of hfResults">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ m.id }}</strong>
+                  <span class="badge ok-badge" *ngIf="m.ggufReady">gguf</span>
+                  <span class="badge warn-badge" *ngIf="m.gated">gated</span>
+                  <span class="badge ok-badge" *ngIf="m.cachedLocally">cached</span>
+                </div>
+                <div class="muted small">
+                  downloads: {{ m.downloads | number }} · likes: {{ m.likes | number }}
+                  <span *ngIf="m.pipelineTag"> · {{ m.pipelineTag }}</span>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-flat-button color="primary" type="button"
+                        (click)="downloadHuggingFaceModel(m.id)"
+                        [disabled]="!!localModelBusyId || !!m.cachedLocally">
+                  <mat-icon>download</mat-icon>
+                  {{ localModelBusyId === m.id ? 'Downloading…' : (m.cachedLocally ? 'Cached' : 'Download') }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <p *ngIf="!hfSearchLoading && hfSearched && hfResults.length === 0" class="muted small">
+            No matching HuggingFace models found. Try unchecking "GGUF only" or searching another family.
+          </p>
+        </mat-card>
+
+        <!-- Installed Local Models -->
+        <mat-card class="section-card">
+          <h2>Installed Local Models ({{ localModels.length }})</h2>
+          <div *ngIf="localModelsLoading" class="center-pad">
+            <mat-spinner diameter="28"></mat-spinner>
+          </div>
+          <p *ngIf="!localModelsLoading && localModels.length === 0" class="muted small">
+            No local models cached yet. Search HuggingFace above or run <code>kompile local-models download &lt;owner/model&gt;</code>.
+          </p>
+          <div class="item-list" *ngIf="!localModelsLoading && localModels.length > 0">
+            <div class="row-item" *ngFor="let m of localModels">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ m.id }}</strong>
+                  <span class="badge">{{ m.source }}</span>
+                  <span class="badge ok-badge" *ngIf="m.serving">running</span>
+                  <span class="badge muted-badge" *ngIf="m.staged">staged</span>
+                </div>
+                <div class="muted small">
+                  <span *ngIf="m.sizeBytes > 0">{{ formatBytes(m.sizeBytes) }}</span>
+                  <span *ngIf="m.serving && m.servingUrl"> · <code>{{ m.servingUrl }}</code></span>
+                  <span *ngIf="m.path"> · <code>{{ m.path }}</code></span>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button *ngIf="!m.serving" mat-flat-button color="primary" type="button"
+                        (click)="startLocalModel(m.id, false)"
+                        [disabled]="!!localModelBusyId || !localModelsStatus?.modelServingInstalled">
+                  <mat-icon>play_arrow</mat-icon> {{ localModelBusyId === m.id ? 'Starting…' : 'Start' }}
+                </button>
+                <button *ngIf="!m.serving && localModelsStatus?.stagingHealthy" mat-stroked-button type="button"
+                        (click)="startLocalModel(m.id, true)" [disabled]="!!localModelBusyId">
+                  Start via Staging
+                </button>
+                <button *ngIf="m.serving" mat-stroked-button color="warn" type="button"
+                        (click)="stopLocalModel(m.id)" [disabled]="!!localModelBusyId">
+                  <mat-icon>stop</mat-icon> Stop
+                </button>
+                <button *ngIf="m.removable" mat-icon-button color="warn" type="button"
+                        (click)="removeLocalModel(m.id)" [disabled]="!!localModelBusyId"
+                        aria-label="Remove cached model">
+                  <mat-icon>delete</mat-icon>
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+
+        <!-- Peer-Hosted Models -->
+        <mat-card class="section-card">
+          <div class="card-head">
+            <div>
+              <h2>Peer-Hosted Models ({{ peerModels.length }})</h2>
+              <p class="muted">
+                Local models shared by paired TLS peers (enable <strong>Expose local models for peer chat</strong>
+                on a peer's listener). Select provider <code>kompile-peer</code> in New Chat to use them with zero local GPU.
+              </p>
+            </div>
+            <button mat-stroked-button type="button" (click)="refreshPeerModels()" [disabled]="peerModelsLoading">
+              <mat-icon>refresh</mat-icon> Discover Peer Models
+            </button>
+          </div>
+          <div *ngIf="peerModelsLoading" class="center-pad">
+            <mat-spinner diameter="28"></mat-spinner>
+          </div>
+          <p *ngIf="!peerModelsLoading && peerModels.length === 0" class="muted small">
+            No paired peers are currently advertising models. Start a peer listener with <code>--allow-models</code>
+            on a host that has local models installed.
+          </p>
+          <div class="item-list" *ngIf="!peerModelsLoading && peerModels.length > 0">
+            <div class="row-item" *ngFor="let pm of peerModels">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ pm.qualifiedId }}</strong>
+                  <span class="badge backend-badge">peer: {{ pm.peer }}</span>
+                  <span class="badge ok-badge" *ngIf="pm.serving">warm</span>
+                </div>
+                <div class="muted small">
+                  CLI: <code>kompile chat --provider kompile-peer --model {{ pm.qualifiedId }}</code>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button"
+                        (click)="copyText('kompile chat --provider kompile-peer --model ' + pm.qualifiedId, 'peer chat command')">
+                  <mat-icon>content_copy</mat-icon> Copy CLI
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+  </mat-tab-group>
+</div>

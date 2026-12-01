@@ -3270,7 +3270,7 @@ esac
                                          INPUT_PLATFORMS="", INPUT_PUBLISH="")
         self.assertEqual(0, completed.returncode, completed.stderr)
         self.assertEqual(
-            {"version": "1.2.3", "java_distribution": "full",
+            {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "full",
              "java_platforms": "linux-arm64,windows-x86_64,macosx-arm64", "java_variants": ""},
             outputs,
         )
@@ -3278,8 +3278,20 @@ esac
         completed, outputs, count = plan(INPUT_PLATFORMS=" linux-x86_64, windows-x86_64 ")
         self.assertEqual(0, completed.returncode, completed.stderr)
         self.assertEqual(
-            {"version": "1.2.3", "java_distribution": "cli",
+            {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "cli",
              "java_platforms": "linux-x86_64,windows-x86_64", "java_variants": ""},
+            outputs,
+        )
+
+        # cli-harness with execution=both publishes portable any ZIP alongside platform native archives.
+        completed, outputs, count = plan(
+            INPUT_EXECUTION="both", INPUT_DISTRIBUTION="cli-harness",
+            INPUT_PLATFORMS="linux-x86_64,macosx-arm64", INPUT_PUBLISH="true",
+        )
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual(
+            {"version": "1.2.3", "native_variant": "cli-harness", "java_distribution": "cli-harness",
+             "java_platforms": "any", "java_variants": ""},
             outputs,
         )
 
@@ -3292,10 +3304,10 @@ esac
                     INPUT_JAVA_VARIANTS=" linux-x86_64-avx2,\nmacosx-arm64-mps ",
                 )
                 self.assertEqual(0, completed.returncode, completed.stderr)
-                self.assertEqual(4, count)
+                self.assertEqual(5, count)
                 self.assertEqual(
-                    {"version": "1.2.3", "java_distribution": "", "java_platforms": "",
-                     "java_variants": "linux-x86_64-avx2,macosx-arm64-mps"},
+                    {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "",
+                     "java_platforms": "", "java_variants": "linux-x86_64-avx2,macosx-arm64-mps"},
                     outputs,
                 )
                 self.assertIn(
@@ -3418,11 +3430,10 @@ esac
             '"kompile-cli/kompile-component-cli:kompile-component"',
         ):
             self.assertIn(native_spec, source)
-        # kompile-agent is CLI contract, not a product extra: it is always
-        # added once CLI_NATIVE is true, with the app/component CLIs nested
-        # behind INCLUDE_PRODUCT_EXTRAS inside that same build-gate block.
+        # kompile-agent is CLI contract for full CLI dists (slim cli-harness omits it),
+        # with the app/component CLIs nested behind INCLUDE_PRODUCT_EXTRAS inside that block.
         self.assertIn(
-            'if [ "${CLI_NATIVE}" = true ]; then\n'
+            'if [ "${CLI_NATIVE}" = true ] && [ "${HARNESS_CLI}" = false ]; then\n'
             '        DELEGATED_CLIS=("kompile-cli/kompile-agent-cli:kompile-agent")\n'
             '        if [ "${INCLUDE_PRODUCT_EXTRAS}" = true ]; then\n'
             '            DELEGATED_CLIS+=(\n'
@@ -4073,6 +4084,261 @@ class LogDeletionTest(unittest.TestCase):
             )
         self.assertEqual({"1", "4"}, {item["VersionId"] for item in deleted})
         self.assertEqual(deleted, s3.deleted)
+
+
+class CliHarnessDistributionTest(unittest.TestCase):
+    def _make_fake_jar(self, path, entries):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content)
+
+    def _prepare_dist_fixture(self, root):
+        shutil.copy2(REPOSITORY / "build-dist.sh", root / "build-dist.sh")
+        (root / "build-scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            REPOSITORY / "build-scripts" / "build-common.sh",
+            root / "build-scripts" / "build-common.sh",
+        )
+        scripts_dst = root / "kompile-dist" / "src" / "main" / "scripts"
+        scripts_dst.mkdir(parents=True, exist_ok=True)
+        for script_name in ("kompile.sh", "kompile.cmd", "kompile-chat.sh", "kompile-chat.cmd"):
+            src_script = REPOSITORY / "kompile-dist" / "src" / "main" / "scripts" / script_name
+            if src_script.is_file():
+                shutil.copy2(src_script, scripts_dst / script_name)
+        resources_dst = root / "kompile-dist" / "src" / "main" / "resources"
+        resources_dst.mkdir(parents=True, exist_ok=True)
+        for res_name in ("jbang-catalog.json", "jbang-catalog-cli-harness.json", "JBANG.md"):
+            src_res = REPOSITORY / "kompile-dist" / "src" / "main" / "resources" / res_name
+            if src_res.is_file():
+                shutil.copy2(src_res, resources_dst / res_name)
+        build_dst = root / "kompile-dist" / "src" / "main" / "build"
+        build_dst.mkdir(parents=True, exist_ok=True)
+        for build_name in ("verify-persona-artifacts.py", "stage-native-libs.sh"):
+            src_build = REPOSITORY / "kompile-dist" / "src" / "main" / "build" / build_name
+            if src_build.is_file():
+                shutil.copy2(src_build, build_dst / build_name)
+        (root / "pom.xml").write_text(
+            "<project><version>0.1.0-SNAPSHOT</version></project>\n", encoding="utf-8"
+        )
+        (root / "skills").mkdir(parents=True, exist_ok=True)
+        (root / "skills" / "README.md").write_text("# skills\n", encoding="utf-8")
+
+    def test_cli_harness_and_local_runtime_variants_package_and_verify_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            out = pathlib.Path(tmp) / "dist"
+            root.mkdir()
+            self._prepare_dist_fixture(root)
+
+            self._make_fake_jar(
+                root / "kompile-cli" / "kompile-cli-harness" / "target" / "kompile-cli-harness-0.1.0-SNAPSHOT-shaded.jar",
+                {
+                    "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\nMain-Class: ai.kompile.cli.main.MainCommand\n",
+                    "ai/kompile/cli/main/MainCommand.class": b"class",
+                },
+            )
+            self._make_fake_jar(
+                root / "kompile-app" / "kompile-app-parent" / "kompile-app-chat-harness" / "target" / "kompile-app-chat-harness-0.1.0-SNAPSHOT-exec.jar",
+                {
+                    "META-INF/MANIFEST.MF": (
+                        "Manifest-Version: 1.0\n"
+                        "Start-Class: ai.kompile.app.chat.harness.HarnessChatApplication\n"
+                    ),
+                    "BOOT-INF/classes/ai/kompile/app/chat/harness/HarnessChatApplication.class": b"class",
+                    "BOOT-INF/lib/kompile-app-web-chat-harness-0.1.0-SNAPSHOT.jar": b"jar",
+                    "BOOT-INF/lib/kompile-app-ui-0.1.0-SNAPSHOT-chat.jar": b"spa",
+                },
+            )
+            self._make_fake_jar(
+                root / "kompile-cli" / "kompile-local-runtime" / "target" / "kompile-local-runtime-0.1.0-SNAPSHOT-shaded.jar",
+                {
+                    "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\n",
+                    "ai/kompile/graph/reasoning/unified/UnifiedGraph.class": b"graph",
+                },
+            )
+
+            # 1. Build slim cli-harness archive (no backend, no native, no full chat)
+            res = subprocess.run(
+                [
+                    "bash", "./build-dist.sh", "cli-harness",
+                    "--skip-java-build", "--skip-native", "--skip-maven-install",
+                    "--archive-format", "zip",
+                    "--platform", "linux-x86_64",
+                    "--output-dir", str(out),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+            harness_zip = out / "kompile-dist-0.1.0-SNAPSHOT-cli-harness-linux-x86_64.zip"
+            self.assertTrue(harness_zip.is_file())
+
+            extracted = pathlib.Path(tmp) / "extracted-harness"
+            with zipfile.ZipFile(harness_zip) as zf:
+                zf.extractall(extracted)
+            dist_root = extracted / "kompile-dist-0.1.0-SNAPSHOT-cli-harness-linux-x86_64"
+            info = json.loads((dist_root / ".dist-info.json").read_text(encoding="utf-8"))
+            self.assertEqual("cli-harness", info["variant"])
+            self.assertEqual("none", info["backendProfile"])
+            self.assertTrue(info["components"]["cli"]["jar"])
+            self.assertTrue(info["components"]["chat-harness"]["jar"])
+            self.assertFalse(info["components"]["chat"]["jar"])
+            self.assertTrue((dist_root / "bin" / "kompile").is_file())
+
+            import sys as _sys
+            verify = subprocess.run(
+                [
+                    _sys.executable,
+                    str(root / "kompile-dist" / "src" / "main" / "build" / "verify-persona-artifacts.py"),
+                    "--dist-root", str(dist_root),
+                    "--variant", "cli-harness",
+                    "--platform", "linux-x86_64",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, verify.returncode, verify.stdout + verify.stderr)
+
+            # 2. Build local-runtime companion overlay archive
+            res_rt = subprocess.run(
+                [
+                    "bash", "./build-dist.sh", "local-runtime",
+                    "--skip-java-build", "--skip-native", "--skip-maven-install",
+                    "--archive-format", "zip",
+                    "--platform", "linux-x86_64",
+                    "--backend-profile", "cpu",
+                    "--output-dir", str(out),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, res_rt.returncode, res_rt.stdout + res_rt.stderr)
+            rt_zip = out / "kompile-dist-0.1.0-SNAPSHOT-local-runtime-linux-x86_64.zip"
+            self.assertTrue(rt_zip.is_file())
+            with zipfile.ZipFile(rt_zip) as zf:
+                names = set(zf.namelist())
+                prefix = "kompile-dist-0.1.0-SNAPSHOT-local-runtime-linux-x86_64/"
+                self.assertIn(prefix + "lib/kompile-local-runtime.jar", names)
+                self.assertNotIn(prefix + "bin/kompile", names)
+
+    def test_release_workflows_and_install_sh_expose_cli_harness(self):
+        java_wf = (REPOSITORY / ".github" / "workflows" / "build-java-distributions.yml").read_text(encoding="utf-8")
+        rel_wf = (REPOSITORY / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        spins_wf = (REPOSITORY / ".github" / "workflows" / "build-spins.yml").read_text(encoding="utf-8")
+        install_sh = (REPOSITORY / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("cli-harness", java_wf)
+        self.assertIn("local-runtime", java_wf)
+        self.assertIn("cli-harness", rel_wf)
+        self.assertIn("kompile-cli-harness", rel_wf)
+        self.assertIn("kompile-app-chat-harness", rel_wf)
+        self.assertIn("cli-harness-native", spins_wf)
+        self.assertIn("cli-harness-any", spins_wf)
+        self.assertIn("runner.environment != 'github-hosted'", spins_wf)
+        self.assertIn("cli-harness", install_sh)
+        self.assertIn("local-runtime", install_sh)
+
+    def test_cli_harness_native_dual_form_and_portable_jbang_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            out = pathlib.Path(tmp) / "dist"
+            root.mkdir()
+            self._prepare_dist_fixture(root)
+
+            self._make_fake_jar(
+                root / "kompile-cli" / "kompile-cli-harness" / "target" / "kompile-cli-harness-0.1.0-SNAPSHOT-shaded.jar",
+                {
+                    "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\nMain-Class: ai.kompile.cli.main.MainCommand\n",
+                    "ai/kompile/cli/main/MainCommand.class": b"class",
+                },
+            )
+            self._make_fake_jar(
+                root / "kompile-app" / "kompile-app-parent" / "kompile-app-chat-harness" / "target" / "kompile-app-chat-harness-0.1.0-SNAPSHOT-exec.jar",
+                {
+                    "META-INF/MANIFEST.MF": (
+                        "Manifest-Version: 1.0\n"
+                        "Start-Class: ai.kompile.app.chat.harness.HarnessChatApplication\n"
+                    ),
+                    "BOOT-INF/classes/ai/kompile/app/chat/harness/HarnessChatApplication.class": b"class",
+                    "BOOT-INF/lib/kompile-app-web-chat-harness-0.1.0-SNAPSHOT.jar": b"jar",
+                    "BOOT-INF/lib/kompile-app-ui-0.1.0-SNAPSHOT-chat.jar": b"spa",
+                },
+            )
+
+            # 1. Portable cli-harness --jars-only ships slim jbang-catalog.json pointing at kompile-chat-harness.jar
+            res_any = subprocess.run(
+                [
+                    "bash", "./build-dist.sh", "cli-harness",
+                    "--jars-only", "--skip-java-build", "--skip-maven-install",
+                    "--archive-format", "zip",
+                    "--output-dir", str(out),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, res_any.returncode, res_any.stdout + res_any.stderr)
+            any_zip = out / "kompile-dist-0.1.0-SNAPSHOT-cli-harness-any.zip"
+            self.assertTrue(any_zip.is_file())
+            with zipfile.ZipFile(any_zip) as zf:
+                catalog = json.loads(zf.read("kompile-dist-0.1.0-SNAPSHOT-cli-harness-any/jbang-catalog.json").decode("utf-8"))
+                self.assertEqual("lib/kompile-cli.jar", catalog["aliases"]["kompile"]["script-ref"])
+                self.assertEqual("lib/kompile-chat-harness.jar", catalog["aliases"]["kompile-chat"]["script-ref"])
+
+            # 2. Dual-form native cli-harness ships native bin/kompile + bin/kompile-chat + JAR fallbacks
+            norm_stub = root / "kompile-dist" / "src" / "main" / "build" / "normalize-elf-portability.sh"
+            norm_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            norm_stub.chmod(0o755)
+            cli_native = root / "kompile-cli" / "kompile-cli-harness" / "target" / "kompile-cli-harness"
+            chat_native = root / "kompile-app" / "kompile-app-parent" / "kompile-app-chat-harness" / "target" / "kompile-chat"
+            for bin_path in (cli_native, chat_native):
+                bin_path.parent.mkdir(parents=True, exist_ok=True)
+                bin_path.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64)
+                bin_path.chmod(0o755)
+            (root / "kompile-cli" / "kompile-cli-harness" / "target" / "native-libs").mkdir(parents=True, exist_ok=True)
+
+            res_native = subprocess.run(
+                [
+                    "bash", "./build-dist.sh", "cli-harness",
+                    "--skip-java-build", "--skip-native", "--skip-maven-install",
+                    "--archive-format", "zip",
+                    "--platform", "linux-x86_64",
+                    "--output-dir", str(out),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, res_native.returncode, res_native.stdout + res_native.stderr)
+            native_zip = out / "kompile-dist-0.1.0-SNAPSHOT-cli-harness-linux-x86_64.zip"
+            self.assertTrue(native_zip.is_file())
+            extracted = pathlib.Path(tmp) / "extracted-native-harness"
+            with zipfile.ZipFile(native_zip) as zf:
+                zf.extractall(extracted)
+            dist_root = extracted / "kompile-dist-0.1.0-SNAPSHOT-cli-harness-linux-x86_64"
+            info = json.loads((dist_root / ".dist-info.json").read_text(encoding="utf-8"))
+            self.assertTrue(info["components"]["cli"]["native"])
+            self.assertTrue(info["components"]["cli"]["jar"])
+            self.assertTrue(info["components"]["chat-harness"]["native"])
+            self.assertTrue(info["components"]["chat-harness"]["jar"])
+            self.assertFalse(info["components"]["chat"]["native"])
+            self.assertFalse(info["components"]["chat"]["jar"])
+            import sys as _sys
+            verify = subprocess.run(
+                [
+                    _sys.executable,
+                    str(root / "kompile-dist" / "src" / "main" / "build" / "verify-persona-artifacts.py"),
+                    "--dist-root", str(dist_root),
+                    "--variant", "cli-harness",
+                    "--platform", "linux-x86_64",
+                    "--require-native",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, verify.returncode, verify.stdout + verify.stderr)
 
 
 if __name__ == "__main__":

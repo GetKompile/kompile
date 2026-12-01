@@ -16,14 +16,26 @@
 
 package ai.kompile.cli.mcp.stdio;
 
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.ChatSessionMetrics;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
+import ai.kompile.cli.main.chat.agent.DirectSubagentRunner;
+import ai.kompile.cli.main.chat.agent.DirectSubagentSupervision;
 import ai.kompile.cli.main.chat.agent.SessionEnvironment;
+import ai.kompile.cli.main.chat.agent.SubagentBudget;
 import ai.kompile.cli.main.chat.agent.SubagentReportGate;
+import ai.kompile.cli.main.chat.agent.SubagentSessionTally;
+import ai.kompile.cli.main.chat.agent.SubagentUsageJournal;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.main.chat.config.FailureKind;
+import ai.kompile.cli.main.chat.config.SubagentChatConfig;
+import ai.kompile.cli.main.chat.config.SubagentHarnessConfig;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
+import ai.kompile.cli.main.chat.config.VendorAgentRoutes;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
 import ai.kompile.cli.main.chat.config.KompileToolGuidance;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
@@ -31,12 +43,14 @@ import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.skill.SkillsInjection;
+import ai.kompile.cli.main.chat.workflow.WorkflowController;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.tools.ProgressTool;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.mcp.McpHttpSubagentHost;
+import ai.kompile.core.llm.ModelContextWindows;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -81,6 +95,9 @@ public class DirectSubagentRunnerStdio {
     private volatile Map<String, String> baseEnvironment = Map.of();
     private volatile Map<String, String> extraEnvironment = Map.of();
     private volatile String lastTaskId;
+    private volatile String lastChildSessionId;
+    /** E1 budget built in runSubagent for the managed path (AgentConfig is lost past that point). */
+    private volatile SubagentBudget pendingBudget;
     private volatile BackgroundProcessManager processManager;
     private volatile CoordinationStateManager coordinator;
 
@@ -127,6 +144,11 @@ public class DirectSubagentRunnerStdio {
 
     public String getLastTaskId() {
         return lastTaskId;
+    }
+
+    /** The resumable session id of the last child this runner ran (native child id, else its session id). */
+    public String lastResumableChildId() {
+        return lastChildSessionId != null ? lastChildSessionId : lastTaskId;
     }
 
     DirectSubagentRunnerStdio forkForSubagent() {
@@ -219,6 +241,24 @@ public class DirectSubagentRunnerStdio {
                 agent.getModelOverride(),
                 agent.getThinkingOverride(),
                 role != null ? role.getAgentDefaultsFor(agentName) : null);
+        // A vendor the normal chat already drives through its own client (same CLI, same
+        // login) runs exactly like a normal agent: the native harness on that route, with
+        // per-request usage, budget + context ceiling, and a resumable session.
+        AgentConfig normalAgent = asNormalAgent(agent, roleName, launchDefaults);
+        if (normalAgent != null) {
+            System.err.println(GREEN + "Running " + agentName + " subagent on its chat route: provider="
+                    + normalAgent.getProviderOverride() + ", model=" + launchDefaults.model() + RESET);
+            return executeNativeSubagent(normalAgent, prompt);
+        }
+        // E1: the dispatch's budget rides this fork into the managed execution below.
+        this.pendingBudget = SubagentBudget.of(agent.getTokenBudget(), agent.getContextCeilingTok(),
+                agent.getBudgetComponents(), agent.getCostBudgetUsd());
+        // Unless the user set a smaller one, the ceiling is the launched model's own window.
+        // An unknown model gets no guessed window: the vendor CLI enforces its own.
+        String launchModel = launchDefaults.model();
+        if (launchModel != null && !launchModel.isBlank() && ModelContextWindows.isKnown(launchModel)) {
+            pendingBudget.withModelContextWindow(ModelContextWindows.getContextWindow(launchModel));
+        }
         System.err.println(GREEN + "Spawning managed subagent: " + agentName + RESET);
         System.err.println(DIM + "  Role: " + (roleName == null ? "(none)" : roleName)
                 + ", model: " + launchDefaults.model() + ", thinking: " + launchDefaults.thinking()
@@ -227,10 +267,7 @@ public class DirectSubagentRunnerStdio {
         System.err.flush();
 
         // A vendor CLI never sees Kompile's chat envelope; its first message carries the memory.
-        String memoryBrief = MemoryTool.subagentMemoryBrief(workDir);
-        if (!memoryBrief.isBlank()) {
-            effectivePrompt = "<memory_context>\n" + memoryBrief + "</memory_context>\n\n" + effectivePrompt;
-        }
+        effectivePrompt = withWorkerMemory(workDir, prompt, effectivePrompt);
 
         int currentDepth = getCurrentSubagentDepth();
         boolean injectMcpTools = currentDepth < MAX_SUBAGENT_DEPTH;
@@ -243,12 +280,144 @@ public class DirectSubagentRunnerStdio {
                 launchDefaults.model(), launchDefaults.thinking(), agent.getWorkflowParticipant());
     }
 
+    static String withWorkerMemory(Path directory, String task, String prompt) {
+        String required = WorkflowController.requiredMemorySection(WorkflowController.requiredMemoryContext(directory));
+        String brief = MemoryTool.subagentMemoryBrief(directory).replace("</memory_context>", "&lt;/memory_context>");
+        String relevant = MemoryTool.subagentMemoryEnabled() ? MemoryTool.taskMemoryContext(directory, task) : "";
+        return MemoryTool.prependMemoryContext(prompt, required + brief + relevant);
+    }
+
+    /**
+     * {@code agent} moved onto its vendor's normal-chat route ({@link VendorAgentRoutes#sameLoginRoute}),
+     * or {@code null} when the vendor has no such route and stays a managed CLI child.
+     */
+    static AgentConfig asNormalAgent(AgentConfig agent, String roleName, AgentLaunchDefaults.Selection defaults) {
+        VendorAgentRoutes.Route route = VendorAgentRoutes.sameLoginRoute(agent.getName());
+        if (route == null) return null;
+        return agent.toBuilder()
+                .roleName(roleName)
+                .providerOverride(route.provider())
+                .authenticationMethodOverride(route.authenticationMethod())
+                .modelOverride(defaults == null ? agent.getModelOverride() : defaults.model())
+                .thinkingOverride(defaults == null ? agent.getThinkingOverride() : defaults.thinking())
+                .build();
+    }
+
+    /** Whether {@code agent} runs on the native harness (kompile/general, or a same-login vendor route). */
+    public static boolean runsNatively(String agent) {
+        return KompileNativeTaskRunner.supports(agent) || VendorAgentRoutes.sameLoginRoute(agent) != null;
+    }
+
     String executeNativeSubagent(AgentConfig agent, String prompt) throws Exception {
         synchronized (waitingThreadLock) { waitingThread = Thread.currentThread(); }
+        KompileNativeTaskRunner nativeRunner = createNativeRunner();
         try {
-            return createNativeRunner().run(agent, prompt, cancelSignal);
+            String result = nativeRunner.run(agent, prompt, cancelSignal);
+            lastChildSessionId = nativeRunner.lastChildSessionId();
+            return result;
+        } catch (Exception failure) {
+            if (cancelSignal.get() || failure instanceof InterruptedException) throw failure;
+            SubagentHarnessConfig harness = SubagentHarnessConfig.load();
+            String childId = nativeRunner.lastChildSessionId();
+            if (!harness.workerAutoResume() || childId == null || !resumable(failure)) throw failure;
+            lastChildSessionId = childId;
+            System.err.println(DIM + "  Worker " + childId
+                    + " died without completing; auto-resuming once" + RESET);
+            if (harness.workerResumeGraceSeconds() > 0) {
+                // The full configured grace: the launch settles before the resume fires.
+                try {
+                    Thread.sleep(harness.workerResumeGraceSeconds() * 1000L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw failure;
+                }
+            }
+            try {
+                return nativeRunner.resume(agent, childId,
+                        WORKER_RESUME_NOTICE + "\n\n---\n\n" + prompt, cancelSignal, null);
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                throw cancelled;
+            } catch (Exception resumeFailure) {
+                System.err.println(RED + "  Worker auto-resume failed: "
+                        + resumeFailure.getMessage() + RESET);
+                // The parent must see BOTH causes: the resume failure is the fresher
+                // signal, the original crash is what first killed the worker.
+                Exception combined = new IllegalStateException("Worker " + childId
+                        + " died and its auto-resume also failed: " + resumeFailure.getMessage()
+                        + "; original crash: " + failure.getMessage(), failure);
+                combined.addSuppressed(resumeFailure);
+                throw combined;
+            }
         } finally {
             synchronized (waitingThreadLock) { waitingThread = null; }
+        }
+    }
+
+    /**
+     * Whether a failed worker may be auto-resumed. A verdict - the provider refused the request
+     * (quota, auth, permission, refusal, bad request), supervision rejected the work, or the request
+     * itself was invalid - fails identically on resume and bills the restored history again, so only
+     * a crash or a transient provider failure (TEMPORARY, RATE_LIMITED) is worth the grace and retry.
+     */
+    static boolean resumable(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof DirectSubagentRunner.ProviderRequestFailedException rejected) {
+                return rejected.failureKind() == FailureKind.TEMPORARY
+                        || rejected.failureKind() == FailureKind.RATE_LIMITED;
+            }
+            if (cause instanceof DirectSubagentSupervision.SupervisionFailure
+                    || cause instanceof IllegalArgumentException) {
+                return false;
+            }
+            if (cause.getCause() == cause) break;
+        }
+        return true;
+    }
+
+    /** E2.2: the resume notice a crash-resumed worker sees first. */
+    static final String WORKER_RESUME_NOTICE =
+            "Resumed after the parent process died mid-run. Your prior conversation state was "
+            + "restored — do NOT restart the task from scratch. First finalize and post your progress "
+            + "report with the progress tool (the orchestrator reads it from the report log), then "
+            + "continue any remaining work.";
+
+    /** Limit (token/runtime/session) and stall termination markers for a finished managed run, each on its own paragraph. */
+    static String harnessMarkers(SubprocessAgentRunner runner, boolean reportPosted) {
+        StringBuilder markers = new StringBuilder();
+        for (String marker : new String[]{runner.getBudgetNotice(reportPosted), runner.getStallNotice()}) {
+            if (marker != null) markers.append("\n\n").append(marker);
+        }
+        return markers.toString();
+    }
+
+    /**
+     * E1/E6: the child's usage — persisted onto the task record for task_transcript and onto
+     * its process entry, so the process panel and the mirrored web view show its tokens and
+     * model-turn time.
+     */
+    static Map<String, String> usageSnapshot(ChatSessionMetrics metrics, SubagentBudget budget) {
+        Map<String, String> usage = new LinkedHashMap<>();
+        usage.put("input_tokens", Long.toString(metrics.getInputTokens()));
+        usage.put("output_tokens", Long.toString(metrics.getOutputTokens()));
+        usage.put("cache_read_tokens", Long.toString(metrics.getCacheReadTokens()));
+        usage.put("cache_creation_tokens", Long.toString(metrics.getCacheCreationTokens()));
+        if (budget != null && budget.hasLimits()) {
+            usage.put("budget_state", budget.state().name());
+            usage.put("budget_pct", Integer.toString(budget.budgetPercent()));
+        }
+        // Model-turn time (tool execution and waiting excluded).
+        if (budget != null && budget.activeMillis() > 0) {
+            usage.put("active_ms", Long.toString(budget.activeMillis()));
+        }
+        return usage;
+    }
+
+    private static String usageSnapshotJson(Map<String, String> usage) {
+        try {
+            return JsonUtils.standardMapper().writeValueAsString(usage);
+        } catch (Exception bestEffort) {
+            return null;
         }
     }
 
@@ -256,7 +425,11 @@ public class DirectSubagentRunnerStdio {
                                ai.kompile.cli.main.chat.tools.ToolContext parentContext) throws Exception {
         synchronized (waitingThreadLock) { waitingThread = Thread.currentThread(); }
         try {
-            return createNativeRunner().resume(agent, sessionId, prompt, cancelSignal, parentContext);
+            // A same-login vendor resumes on its chat route, never on the parent's provider.
+            AgentConfig normalAgent = asNormalAgent(agent, agent.getRoleName(), AgentLaunchDefaults.resolve(
+                    agent.getName(), workDir, agent.getModelOverride(), agent.getThinkingOverride()));
+            return createNativeRunner().resume(normalAgent != null ? normalAgent : agent,
+                    sessionId, prompt, cancelSignal, parentContext);
         } finally {
             synchronized (waitingThreadLock) { waitingThread = null; }
         }
@@ -288,16 +461,40 @@ public class DirectSubagentRunnerStdio {
                                   int currentDepth, boolean injectMcpTools,
                                   String modelOverride, String thinkingOverride,
                                   String workflowParticipant) throws Exception {
-        try (var admission = ai.kompile.cli.main.chat.agent.SubagentAdmission.acquire(agentName, modelOverride)) {
+        Map<String, String> childEnvironment = new LinkedHashMap<>(baseEnvironment);
+        childEnvironment.putAll(extraEnvironment);
+        String googleRefusal = managedGoogleLoginRefusal(agentName, childEnvironment);
+        if (googleRefusal != null) throw new IllegalArgumentException(googleRefusal);
+        try (var admission = ai.kompile.cli.main.chat.agent.SubagentAdmission.acquire(agentName, modelOverride,
+                SessionEnvironment.get("KOMPILE_PARENT_SESSION_ID"))) {
             return executeAdmittedManagedSubagent(agentName, effectivePrompt, currentDepth, injectMcpTools,
-                    modelOverride, thinkingOverride, workflowParticipant);
+                    modelOverride, thinkingOverride, workflowParticipant, admission.sessionTally());
         }
+    }
+
+    /**
+     * Why a managed Google CLI child (agy, Gemini CLI) may not run on the login it inherits; null
+     * for any other agent or an allowed login. A subagent is delegated work, which Google does not
+     * allow on a personal Google login ({@link AgyAccountPolicy}). {@code childEnvironment} is what
+     * the child gets on top of this process's environment, so a key handed to it there counts.
+     */
+    static String managedGoogleLoginRefusal(String agentName, Map<String, String> childEnvironment) {
+        String name = agentName == null ? "" : agentName.toLowerCase(Locale.ROOT);
+        Map<String, String> overrides = childEnvironment == null ? Map.of() : childEnvironment;
+        if (name.contains("agy") || name.contains("antigravity")) {
+            return AgyAccountPolicy.automationRefusal(overrides, SubagentChatConfig.SUBAGENT_LANE);
+        }
+        if (name.contains("gemini")) {
+            return AgyAccountPolicy.geminiCliAutomationRefusal(overrides, SubagentChatConfig.SUBAGENT_LANE);
+        }
+        return null;
     }
 
     private String executeAdmittedManagedSubagent(String agentName, String effectivePrompt,
                                   int currentDepth, boolean injectMcpTools,
                                   String modelOverride, String thinkingOverride,
-                                  String workflowParticipant) throws Exception {
+                                  String workflowParticipant,
+                                  SubagentSessionTally sessionTally) throws Exception {
         // Workflow team identity: the child is enforced as the participant it was
         // delegated to, resolved by the harness and never from prompt content. With
         // no participant it inherits this process's identity. A chat lead (whose JVM
@@ -314,7 +511,7 @@ public class DirectSubagentRunnerStdio {
             Files.createDirectories(resultsDir);
             captureFile = Files.createTempFile(resultsDir, "capture-" + agentName + "-", ".tmp");
         } catch (IOException e) {
-            captureFile = Files.createTempFile("kompile-capture-", ".tmp");
+            captureFile = SessionTmpPaths.createTempFile("kompile-capture-", ".tmp");
         }
 
         String sessionId = "subagent-" + agentName.replaceAll("[^a-zA-Z0-9_-]", "_")
@@ -328,12 +525,27 @@ public class DirectSubagentRunnerStdio {
             // Transcript persistence is best effort; task-result capture remains authoritative.
         }
 
+        // E1: limits for this run. The runner records each usage report into the budget it
+        // is handed (runner.setBudget), exactly once — the metrics here only count for the
+        // usage snapshot, never into the budget a second time.
+        SubagentBudget budget = pendingBudget != null ? pendingBudget : SubagentBudget.of(null, null, null);
+        // #4: this run's usage also counts toward the parent session's total.
+        budget.withSessionTally(sessionTally);
         ChatSessionMetrics metrics = new ChatSessionMetrics(sessionId);
         metrics.setAgentName(agentName + " (subagent)");
 
         SubprocessAgentRunner runner = createManagedRunner(agentName, injectMcpTools);
         runner.setLaunchOverrides(modelOverride, thinkingOverride);
         runner.setSkipPermissions(true);
+        // Token, active-runtime and session limits all ride the budget; the runner charges
+        // model-turn time only and stops the child at a turn boundary when one trips. It is
+        // attached even without limits: its runtime clock feeds the token dashboards.
+        runner.setBudget(budget);
+        // The project token journal (dashboards) gets every settled usage report, stamped with
+        // the launching chat and this child's model-turn time.
+        runner.setUsageJournal(SubagentUsageJournal.open(sessionId,
+                SessionEnvironment.get("KOMPILE_PARENT_SESSION_ID"), workDir, agentName, agentName,
+                modelOverride, runner::activeMillis, 0));
         Map<String, String> env = new LinkedHashMap<>(baseEnvironment);
         env.putAll(extraEnvironment);
         env.put("KOMPILE_SUBAGENT_DEPTH", String.valueOf(currentDepth + 1));
@@ -349,7 +561,14 @@ public class DirectSubagentRunnerStdio {
                 "Subagent: " + effectivePrompt.substring(0, Math.min(80, effectivePrompt.length())),
                 Map.of("source", "mcp-subagent", "kind", "subagent", "task_type", "agent", "sessionId", sessionId,
                         "transcript", history.getTranscriptFile().toString()), this::cancel);
+        // The same typed transcript a native child keeps: the process view renders it through
+        // the main chat projection (live here, via the sidecar in a mirroring parent chat).
+        var transcript = new ai.kompile.cli.main.chat.render.SubagentTranscript();
+        transcript.message("user", effectivePrompt);
+        var transcriptPublisher = new ChildTranscriptPublisher(processes, publisher, log, () -> transcript);
+        runner.setTranscript(transcript, transcriptPublisher::changed);
         if (log != null) {
+            processes.setVirtualTranscript(log.getId(), transcript);
             processes.appendVirtualOutput(log.getId(), "User:\n" + effectivePrompt + "\n");
             if (publisher != null) {
                 publisher.publishProcess(log.getId(), log.getCommand(), log.getDescription(), -1L,
@@ -364,6 +583,7 @@ public class DirectSubagentRunnerStdio {
                 .description(log != null ? log.getDescription() : "Subagent " + agentName)
                 .promptSummary(effectivePrompt)
                 .sessionId(sessionId)
+                .parentSessionId(SessionEnvironment.get("KOMPILE_PARENT_SESSION_ID"))
                 .outputPath(log != null ? log.getOutputFile().toString() : null)
                 .transcriptPath(history.getTranscriptFile().toString())
                 .build());
@@ -429,9 +649,13 @@ public class DirectSubagentRunnerStdio {
                 }
                 // Exit gate: the child's kompile tools tag its reports with this run id
                 // (KOMPILE_PARENT_TASK_ID); resume the same CLI session until one exists.
+                // A run the harness stopped (budget, wall clock, no-output stall) is never
+                // restarted here: its limits are spent, and the termination marker tells the
+                // orchestrator to finalize through subagent_resume instead.
                 if (injectMcpTools) {
                     String reportSession = ProgressTool.reportSessionFor(null);
                     for (int reminder = 0; reminder < SubagentReportGate.MAX_REMINDERS && !cancelSignal.get()
+                            && !runner.wasHarnessStopped()
                             && !ProgressTool.hasRunReport(reportSession, sessionId); reminder++) {
                         System.err.println(DIM + "  Exit gate: no progress report from " + sessionId
                                 + "; asking for one" + RESET);
@@ -478,23 +702,32 @@ public class DirectSubagentRunnerStdio {
                     + captureFile.toAbsolutePath() + RESET);
             System.err.flush();
 
+            // Termination markers carry the real report state: the child's kompile tools tag
+            // its reports with this run id, so the report log says whether one was posted.
+            boolean reportPosted = injectMcpTools
+                    && ProgressTool.hasRunReport(ProgressTool.reportSessionFor(null), sessionId);
+            String harnessMarkers = harnessMarkers(runner, reportPosted);
+
             if (output.isBlank()) {
                 Files.deleteIfExists(captureFile);
                 completed = true;
                 completionSummary = String.format("Subagent '%s' completed successfully in %.1fs (no output captured).",
-                        agentName, elapsed / 1000.0);
+                        agentName, elapsed / 1000.0)
+                        + harnessMarkers;
                 return completionSummary;
             }
 
             Path resultFile = renameResultFile(captureFile, agentName, header);
             String summary = buildSummaryFromBuffers(output.trim(), output, output.length());
             completed = true;
-            completionSummary = "Full output: " + resultFile.toAbsolutePath() + "\n" + summary;
+            completionSummary = "Full output: " + resultFile.toAbsolutePath() + "\n" + summary
+                    + harnessMarkers;
             return header + "\n\n"
                     + "## Summary\n" + summary + "\n\n"
                     + "**Full output (" + output.length() + " chars) written to:** `"
                     + resultFile.toAbsolutePath() + "`\n"
-                    + "Use the `read` tool to access the full result if needed.";
+                    + "Use the `read` tool to access the full result if needed."
+                    + harnessMarkers;
         } catch (Exception failure) {
             failureDetail = "Subagent stopped: " + failure.getClass().getSimpleName() + ": " + failure.getMessage();
             throw failure;
@@ -502,16 +735,33 @@ public class DirectSubagentRunnerStdio {
             // Cancellation interrupts the worker; finish disk/coordination writes before restoring it.
             boolean interrupted = Thread.interrupted();
             try {
+                Map<String, String> usage = usageSnapshot(metrics, budget);
+                String usageJson = usageSnapshotJson(usage);
+                if (usageJson != null) {
+                    lineage.update(record -> record.setUsageSnapshot(usageJson));
+                }
+                if (log != null) {
+                    Map<String, String> withUsage = new LinkedHashMap<>(log.getMetadata());
+                    withUsage.putAll(usage);
+                    processes.updateVirtual(log.getId(), null, withUsage, false);
+                }
                 history.close();
                 if (completed) lineage.completed(completionSummary);
                 else if (cancelSignal.get()) lineage.cancelled(failureDetail);
                 else lineage.failed(failureDetail != null ? failureDetail : "Subagent stopped");
+                if (failureDetail != null) transcript.message("error", failureDetail);
+                transcript.finish();
+                transcriptPublisher.ended();
                 if (log != null) {
                     if (failureDetail != null) processes.appendVirtualOutput(log.getId(), failureDetail);
                     if (completed) processes.complete(log.getId());
                     else processes.fail(log.getId(), -1);
-                    if (publisher != null) publisher.updateProcessState(log.getId(), log.getState().name(),
-                            log.getEndTime(), log.getExitCode());
+                    if (publisher != null) {
+                        Map<String, String> metadata = new LinkedHashMap<>(log.getMetadata());
+                        metadata.putAll(transcriptPublisher.reference());
+                        publisher.updateProcessState(log.getId(), log.getState().name(),
+                                log.getEndTime(), log.getExitCode(), metadata);
+                    }
                 }
             } finally {
                 if (interrupted) Thread.currentThread().interrupt();

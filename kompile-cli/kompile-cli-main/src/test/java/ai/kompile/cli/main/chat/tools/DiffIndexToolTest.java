@@ -428,6 +428,41 @@ class DiffIndexToolTest {
     }
 
     @Test
+    void localGatewayEvictsIdleScopesToFreeMemory() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        var created = new AtomicInteger();
+        var refreshDone = new java.util.concurrent.CountDownLatch(1);
+        var gateway = new DiffIndexTool.LocalBackendGateway(
+                objectMapper,
+                scope -> {
+                    created.incrementAndGet();
+                    return new DiffIndexService(workDir.resolve("idx-" + created.get())) {
+                        @Override
+                        public void reindexAll(Path workingDirectory) {
+                            refreshDone.countDown();
+                        }
+                    };
+                },
+                Duration.ofSeconds(10),
+                clock::get);
+
+        var scope = DiffIndexTool.RequestScope.project(workDir);
+        gateway.get("/api/diff-index/stats", Duration.ofSeconds(5), scope);
+        assertTrue(refreshDone.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        // Wait for the refresh thread's finally block to clear state.refreshing.
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (System.nanoTime() < deadline && gateway.evictIdle() == 0) {
+            if (clock.get() == 1_000L) {
+                assertEquals(1, gateway.cachedScopeCount());
+                clock.addAndGet(Duration.ofSeconds(15).toNanos());
+            } else {
+                Thread.sleep(10);
+            }
+        }
+        assertEquals(0, gateway.cachedScopeCount(), "idle scope must be evicted after idle threshold");
+    }
+
+    @Test
     void localRefreshRescansAfterStartupInsteadOfFreezingIndexForProcessLifetime() throws Exception {
         var scans = new AtomicInteger();
         DiffIndexService service = new DiffIndexService(workDir.resolve("refresh-index")) {

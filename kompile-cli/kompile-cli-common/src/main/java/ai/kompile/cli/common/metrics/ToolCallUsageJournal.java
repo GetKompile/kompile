@@ -11,7 +11,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -46,12 +45,23 @@ import java.util.concurrent.ConcurrentHashMap;
  * compaction is under the same lock. Write errors are nonfatal: callers surface
  * accounting health, the tool call itself is never retried.</p>
  *
- * <p><b>Bounded accounting:</b> the idempotency check no longer rescans the whole
- * journal on every append. Revisions are cached in this JVM: one full scan hydrates
- * the cache on first use, each append then extends it in place, and later records
- * only parse the bytes grown since the last checkpoint (always a line boundary).
- * A file that shrank below the checkpoint — compaction, prune, torn-tail repair —
- * forces a one-time rehydration, so the dedup semantics are unchanged.</p>
+ * <p><b>Append-only write path:</b> {@code record()} never scans the journal. The
+ * only read-back it performs is the in-JVM cache of what <i>this</i> JVM appended,
+ * which is consulted with no I/O at all; a same-JVM re-finalization of the same
+ * (invocationId, revision) is skipped without touching the file. Duplicates that
+ * cross a process boundary are still appended — the read-side fold in
+ * {@link #snapshot()} collapses them by newest-revision-per-invocationId, so a
+ * duplicated line is harmless. Write cost is O(one line) under the lock, whatever
+ * the journal size.</p>
+ *
+ * <p><b>Bounded size, no hardcoding:</b> the size escape hatches are configured in
+ * the kompile JSON config {@code <kompile-home>/config/tool-usage.json}
+ * ({@link ToolUsageJournalConfig}), not in code: the age-based prune (trigger
+ * bytes + age days, falling back to the legacy
+ * {@code kompile.toolusage.autoprune.*} system properties) and the byte-level
+ * newest-tail trim ({@code keepBytes}; {@code 0}/absent disables it). The trim is
+ * a pure byte-window copy of whole lines — no record parsing, no per-tool or
+ * per-session policy anywhere.</p>
  *
  * <p><b>Path safety:</b> session keys are validated against traversal before use.</p>
  */
@@ -64,8 +74,6 @@ public final class ToolCallUsageJournal {
     static final long DEFAULT_AUTO_PRUNE_BYTES = 256L * 1024 * 1024;
     /** Auto-prune age: records older than this are dropped when the trigger fires (0 disables). */
     static final int DEFAULT_AUTO_PRUNE_DAYS = 30;
-    /** Last-resort scan-back window when locating the final line boundary. */
-    private static final int TAIL_WINDOW_BYTES = 8192;
 
     private final ObjectMapper mapper;
     private final Path journalFile;
@@ -73,14 +81,15 @@ public final class ToolCallUsageJournal {
     private final Object instanceLock = new Object();
     private final long autoPruneBytes;
     private final int autoPruneDays;
+    private final long keepBytes;
 
     /**
-     * Idempotency state: invocationId → highest revision this JVM knows the journal
-     * contains, and the journal byte length {@link #cachedOffset} that state reflects.
+     * Idempotency state for THIS JVM only: invocationId → highest revision this
+     * JVM appended. Never hydrated from the file (the write path is append-only);
+     * duplicates from other processes are collapsed by the read-side fold.
      * All access happens under {@link #instanceLock} while the OS journal lock is held.
      */
-    private Map<String, Long> cachedRevisions;
-    private long cachedOffset;
+    private final Map<String, Long> cachedRevisions = new LinkedHashMap<>();
     /** Journal size the last auto-prune completed at; no re-attempt until another
      * threshold worth of growth, so an ineffective prune cannot scan per record. */
     private long prunedAtSize;
@@ -93,11 +102,45 @@ public final class ToolCallUsageJournal {
     }
 
     public ToolCallUsageJournal(Path journalFile, ObjectMapper mapper) {
+        this(journalFile, mapper, resolveSettings());
+    }
+
+    /** Resolved retention settings; visible for tests and explicit wiring. */
+    record Settings(long autoPruneBytes, int autoPruneDays, long keepBytes) {}
+
+    /**
+     * Settings resolution from the kompile JSON config
+     * ({@code <kompile-home>/config/tool-usage.json}): JSON values win; absent
+     * {@code autoPruneBytes}/{@code autoPruneDays} fall back to the legacy
+     * {@code kompile.toolusage.autoprune.*} system properties, and absent
+     * {@code keepBytes} means the tail trim stays disabled until configured.
+     */
+    static Settings resolveSettings() {
+        return resolveSettings(null);
+    }
+
+    /** Test seam: resolve against an explicit config file instead of the real ~/.kompile path. */
+    static Settings resolveSettings(Path explicitConfigFile) {
+        ToolUsageJournalConfig config = explicitConfigFile != null
+                ? ToolUsageJournalConfig.load(explicitConfigFile)
+                : ToolUsageJournalConfig.load();
+        return new Settings(
+                config.autoPruneBytes != null
+                        ? Math.max(0, config.autoPruneBytes)
+                        : longSetting("kompile.toolusage.autoprune.bytes", DEFAULT_AUTO_PRUNE_BYTES),
+                config.autoPruneDays != null
+                        ? (int) Math.max(0, config.autoPruneDays)
+                        : (int) longSetting("kompile.toolusage.autoprune.days", DEFAULT_AUTO_PRUNE_DAYS),
+                config.keepBytes != null ? Math.max(0, config.keepBytes) : 0L);
+    }
+
+    ToolCallUsageJournal(Path journalFile, ObjectMapper mapper, Settings settings) {
         this.journalFile = journalFile.toAbsolutePath().normalize();
         this.lockFile = this.journalFile.resolveSibling("." + this.journalFileNamePart() + ".lock");
         this.mapper = mapper;
-        this.autoPruneBytes = longSetting("kompile.toolusage.autoprune.bytes", DEFAULT_AUTO_PRUNE_BYTES);
-        this.autoPruneDays = (int) longSetting("kompile.toolusage.autoprune.days", DEFAULT_AUTO_PRUNE_DAYS);
+        this.autoPruneBytes = settings.autoPruneBytes();
+        this.autoPruneDays = settings.autoPruneDays();
+        this.keepBytes = settings.keepBytes();
     }
 
     /** System-property override with sane bounds; used for tests and deployment tuning. */
@@ -150,8 +193,12 @@ public final class ToolCallUsageJournal {
     }
 
     /**
-     * Append one usage event. Idempotent per (invocationId, revision). Never throws
-     * for I/O problems — returns {@code Failed} so accounting health can be surfaced.
+     * Append one usage event. Same-JVM re-finalization of an identical
+     * (invocationId, revision) is skipped without I/O; everything else is a plain
+     * locked append — the journal is never scanned on the write path, and
+     * duplicates (including cross-process ones) are collapsed by the read-side
+     * fold. Never throws for I/O problems — returns {@code Failed} so accounting
+     * health can be surfaced.
      */
     public WriteResult record(ToolCallUsage usage, long revision) {
         if (usage == null || usage.invocationId() == null || usage.invocationId().isBlank()) {
@@ -181,24 +228,19 @@ public final class ToolCallUsageJournal {
                             return new WriteResult.Skipped("Session was permanently purged");
                     }
                     autoPruneIfNeeded();
-                    // Idempotency check under lock: skip same-revision duplicates,
-                    // supersede on higher revision. Revisions come from the cache,
-                    // which only parses bytes grown since the last checkpoint.
-                    ExistingState state = stateForAppend();
+                    // Append-only dedup: only what this JVM appended is consulted
+                    // (no scan). Cross-process duplicates land and are folded away
+                    // by snapshot(); a higher revision supersedes on read.
                     String key = usage.invocationId();
-                    Long existing = state.revisions.get(key);
-                    if (existing != null) {
-                        if (existing >= revision) {
-                            return new WriteResult.Skipped(
-                                    "duplicate (invocationId=" + key + ", revision=" + revision
-                                            + ", existing=" + existing + ")");
-                        }
-                        // higher revision: append supersedes on read; old lines stay for diagnostics
+                    Long existing = cachedRevisions.get(key);
+                    if (existing != null && existing >= revision) {
+                        return new WriteResult.Skipped(
+                                "duplicate (invocationId=" + key + ", revision=" + revision
+                                        + ", existing=" + existing + ")");
                     }
                     Files.writeString(journalFile, line,
                             StandardOpenOption.CREATE, StandardOpenOption.APPEND);
                     cachedRevisions.merge(key, revision, Math::max);
-                    cachedOffset += line.getBytes(StandardCharsets.UTF_8).length;
                     return new WriteResult.Written();
                 });
             } catch (IOException | IllegalArgumentException ioProblem) {
@@ -209,117 +251,107 @@ public final class ToolCallUsageJournal {
     }
 
     /**
-     * Idempotency state as of the current journal size. Hydrates once with a full
-     * scan, then each call only parses bytes appended since the previous checkpoint;
-     * a journal that shrank below the checkpoint is rehydrated from scratch.
-     */
-    private ExistingState stateForAppend() throws IOException {
-        long size = Files.exists(journalFile) ? Files.size(journalFile) : 0L;
-        if (cachedRevisions == null || size < cachedOffset) {
-            ExistingState full = scanInvocations();
-            cachedRevisions = new LinkedHashMap<>(full.revisions);
-            cachedOffset = lastLineBoundary(size);
-            return full;
-        }
-        if (size > cachedOffset) {
-            Map<String, Long> grown = scanRange(cachedOffset, size);
-            grown.forEach((k, v) -> cachedRevisions.merge(k, v, Math::max));
-            cachedOffset = lastLineBoundary(size);
-        }
-        return new ExistingState(cachedRevisions);
-    }
-
-    /**
-     * Scan only {@code [from, size)} of the journal. {@code from} is always a line
-     * boundary (see {@link #lastLineBoundary}), so a mid-stream UTF-8 decode is safe.
-     * A trailing partial line parses as malformed and is skipped; the checkpoint then
-     * rolls back to the preceding newline so it is re-parsed once the writer finishes.
-     */
-    private Map<String, Long> scanRange(long from, long size) throws IOException {
-        Map<String, Long> revisions = new LinkedHashMap<>();
-        if (from >= size) {
-            return revisions;
-        }
-        try (FileChannel channel = FileChannel.open(journalFile, StandardOpenOption.READ)) {
-            // Byte seek first: BufferedReader.skip counts CHARACTERS, which is wrong
-            // for UTF-8. from is a line boundary, so mid-stream decode is safe.
-            channel.position(from);
-            BufferedReader reader = new BufferedReader(
-                    java.nio.channels.Channels.newReader(channel, StandardCharsets.UTF_8));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                UsageLine parsed = parseLine(line);
-                if (parsed != null) {
-                    revisions.merge(parsed.invocationId(), parsed.revision(), Math::max);
-                }
-            }
-        }
-        return revisions;
-    }
-
-    /**
-     * The last byte offset at or before {@code size} that ends a complete line.
-     * Appends never leave torn lines under the OS lock, so this is usually
-     * {@code size} itself; a crash-damaged tail rolls back to the previous newline.
-     */
-    private long lastLineBoundary(long size) throws IOException {
-        if (size <= 0) {
-            return 0;
-        }
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(journalFile.toFile(), "r")) {
-            long window = Math.min(TAIL_WINDOW_BYTES, size);
-            byte[] tail = new byte[(int) window];
-            raf.seek(size - window);
-            raf.readFully(tail);
-            for (int i = tail.length - 1; i >= 0; i--) {
-                if (tail[i] == '\n') {
-                    return i == tail.length - 1 ? size : size - (tail.length - 1 - i);
-                }
-            }
-        }
-        // No newline in the window: unparseable tail — force a full rehydration next time.
-        return 0;
-    }
-
-    /**
-     * Bounds journal growth on the write path: once the file exceeds the configured
-     * trigger, aged records are dropped with the existing prune path. Runs inside the
-     * OS lock; a failure never blocks the record (prune keeps the file unchanged then).
+     * Bounds journal growth on the write path, configured from the kompile JSON
+     * config ({@link ToolUsageJournalConfig}). Two independent hatches, neither
+     * hardcoded: the age-based prune (trigger bytes + age days) and the byte-level
+     * newest-tail trim ({@code keepBytes}; {@code 0} disables it entirely, the
+     * unconfigured default). Runs inside the OS lock; a failure never blocks the
+     * record (the file is left unchanged).
      */
     private void autoPruneIfNeeded() {
-        if (autoPruneBytes <= 0 || autoPruneDays <= 0 || !Files.exists(journalFile)) {
+        if (!Files.exists(journalFile)) {
+            return;
+        }
+        boolean agePruneEnabled = autoPruneBytes > 0 && autoPruneDays > 0;
+        boolean trimEnabled = keepBytes > 0;
+        if (!agePruneEnabled && !trimEnabled) {
             return;
         }
         try {
+            boolean shrunk = false;
             long size = Files.size(journalFile);
-            if (size <= autoPruneBytes || size <= prunedAtSize + autoPruneBytes) {
-                return;
+            if (agePruneEnabled && size > autoPruneBytes && size > prunedAtSize + autoPruneBytes) {
+                pruneOlderThanLocked(Instant.now().minus(java.time.Duration.ofDays(autoPruneDays)));
+                shrunk = true;
+                // Safety ceiling: if >16 MiB trigger still leaves the file over budget within the
+                // retention window (e.g. heavy 30-day burst), trim to half the trigger so the
+                // shared usage journal cannot grow unboundedly when keepBytes is unconfigured.
+                if (!trimEnabled && autoPruneBytes >= 16L * 1024 * 1024
+                        && Files.exists(journalFile) && Files.size(journalFile) > autoPruneBytes) {
+                    trimToTailLocked(autoPruneBytes / 2);
+                }
             }
-            pruneOlderThanLocked(Instant.now().minus(java.time.Duration.ofDays(autoPruneDays)));
-            prunedAtSize = Files.exists(journalFile) ? Files.size(journalFile) : 0L;
+            if (trimEnabled) {
+                long removed = trimToTailLocked(keepBytes);
+                shrunk |= removed > 0;
+            }
+            if (shrunk) {
+                prunedAtSize = Files.exists(journalFile) ? Files.size(journalFile) : 0L;
+            }
         } catch (IOException | RuntimeException ignored) {
             // Nonfatal: accounting stays healthy, the next record re-checks.
         }
     }
 
-    private record ExistingState(Map<String, Long> revisions) {}
-
-    private ExistingState scanInvocations() throws IOException {
-        Map<String, Long> revisions = new LinkedHashMap<>();
-        if (!Files.exists(journalFile)) {
-            return new ExistingState(revisions);
+    /**
+     * Byte-level newest-tail trim: keep only the newest {@code keepBytes} of whole
+     * lines. A pure byte-window copy — zero record parsing, zero filtering policy.
+     * Called under {@link #instanceLock} and the OS journal lock. Returns bytes
+     * removed ({@code 0} when nothing to do).
+     */
+    private long trimToTailLocked(long keepBytes) throws IOException {
+        long size = Files.size(journalFile);
+        if (size <= keepBytes) {
+            return 0L;
         }
-        try (BufferedReader reader = Files.newBufferedReader(journalFile, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                UsageLine parsed = parseLine(line);
-                if (parsed == null) {
-                    continue;
+        long boundary = firstLineBoundaryAtOrAfter(size - keepBytes);
+        if (boundary < 0) {
+            // No newline in the window: the file is effectively one giant line —
+            // leave it alone rather than drop everything.
+            return 0L;
+        }
+        long keepFrom = boundary + 1;
+        if (keepFrom >= size) {
+            return 0L;
+        }
+        Path tmp = journalFile.resolveSibling(journalFile.getFileName() + ".tmp");
+        try (FileChannel in = FileChannel.open(journalFile, StandardOpenOption.READ);
+             FileChannel out = FileChannel.open(tmp, StandardOpenOption.CREATE,
+                     StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            in.position(keepFrom);
+            long remaining = size - keepFrom;
+            while (remaining > 0) {
+                long moved = in.transferTo(in.position(), remaining, out);
+                if (moved <= 0) {
+                    throw new IOException("tail trim stalled at offset " + in.position());
                 }
-                revisions.merge(parsed.invocationId(), parsed.revision(), Math::max);
+                in.position(in.position() + moved);
+                remaining -= moved;
+            }
+            out.force(true);
+        }
+        Files.move(tmp, journalFile, StandardCopyOption.REPLACE_EXISTING);
+        return keepFrom;
+    }
+
+    /** First byte offset at or after {@code from} that ends a complete line ({'\n'}), else -1. */
+    private long firstLineBoundaryAtOrAfter(long from) throws IOException {
+        try (FileChannel in = FileChannel.open(journalFile, StandardOpenOption.READ)) {
+            in.position(from);
+            java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(8192);
+            long offset = from;
+            while (in.read(buffer) > 0) {
+                buffer.flip();
+                while (buffer.hasRemaining()) {
+                    if (buffer.get() == '\n') {
+                        return offset;
+                    }
+                    offset++;
+                }
+                buffer.clear();
             }
         }
-        return new ExistingState(revisions);
+        return -1;
     }
 
     /**

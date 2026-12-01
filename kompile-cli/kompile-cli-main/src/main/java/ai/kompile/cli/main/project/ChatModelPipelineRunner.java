@@ -211,11 +211,9 @@ public final class ChatModelPipelineRunner {
         Path file = root.resolve(path).toAbsolutePath().normalize();
         if (!file.startsWith(sources) || !file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".pdf"))
             throw new IOException("Product PDF must be under workspace data/content/sources");
-        // Compare against canonical paths and inspect every component, not just the final filename.
-        for (Path cursor = file; cursor != null; cursor = cursor.getParent()) {
-            if (Files.isSymbolicLink(cursor)) throw new IOException("Product PDF path must be symlink-free");
-        }
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !file.toRealPath().equals(file))
+        // Compare against canonical paths and inspect every component except trusted OS mount prefixes.
+        Path checked = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(file, "Product PDF path must be symlink-free");
+        if (!Files.isRegularFile(checked, LinkOption.NOFOLLOW_LINKS) || !checked.toRealPath().equals(checked))
             throw new IOException("Product PDF must be a real regular file");
         if (Files.size(file) > 64L * 1024 * 1024) throw new IOException("Product PDF exceeds 64 MiB");
         try (var source = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {

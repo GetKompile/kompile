@@ -221,6 +221,11 @@ public final class ClaudeCodeOAuthFlow implements OAuthProviderFlow {
         return output.toString();
     }
 
+    /**
+     * The stored credential. Its Claude account is recorded on it at first use: from the profile
+     * the first quota reading looks up with the token, or the first session a claude process runs
+     * on it ({@link ai.kompile.cli.main.usage.ClaudeTokenAccounts}).
+     */
     private ManagedCredential credential(String token) {
         return ManagedCredential.oauth(
                 token,

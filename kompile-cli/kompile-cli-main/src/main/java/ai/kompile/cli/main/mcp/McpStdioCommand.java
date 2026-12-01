@@ -16,7 +16,11 @@
 
 package ai.kompile.cli.main.mcp;
 
+import ai.kompile.cli.common.agent.acp.McpToolsReady;
 import ai.kompile.cli.common.logs.LogPaths;
+import ai.kompile.cli.common.metrics.ModelUsageEvent;
+import ai.kompile.cli.common.metrics.ModelUsageScope;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionContext;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionLoader;
 import ai.kompile.cli.common.routing.KompileService;
@@ -26,6 +30,7 @@ import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
+import ai.kompile.cli.main.chat.config.WorkerToolSurface;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallGuard;
 import ai.kompile.cli.main.chat.gateway.CliToolGatewayInterceptor;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
@@ -44,16 +49,20 @@ import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.ConfigArchiveTool;
 import ai.kompile.cli.main.chat.tools.ConversationImportTool;
 import ai.kompile.cli.main.chat.tools.DictationTool;
+import ai.kompile.cli.main.chat.tools.CostTool;
 import ai.kompile.cli.main.chat.tools.DiffIndexTool;
 import ai.kompile.cli.main.chat.tools.DynamicToolManager;
 import ai.kompile.cli.main.chat.tools.EditCoordinatorTool;
 import ai.kompile.cli.main.chat.tools.EditBatchTool;
 import ai.kompile.cli.main.chat.tools.EditPatchTool;
+import ai.kompile.cli.main.chat.tools.DraftBatchTool;
+import ai.kompile.cli.main.chat.tools.DraftTool;
 import ai.kompile.cli.main.chat.tools.EditTool;
 import ai.kompile.cli.main.chat.tools.EnforcerConfigTool;
 import ai.kompile.cli.main.chat.tools.PolicyEnforceTool;
 import ai.kompile.cli.main.chat.tools.JudgeControlTool;
 import ai.kompile.cli.main.chat.tools.ExploreTool;
+import ai.kompile.cli.main.chat.tools.FallbackKnowledgeStatusTool;
 import ai.kompile.cli.main.chat.tools.FetchResultBatchTool;
 import ai.kompile.cli.main.chat.tools.FetchResultTool;
 import ai.kompile.cli.main.chat.tools.FileActivityTool;
@@ -67,6 +76,8 @@ import ai.kompile.cli.main.chat.tools.HighMemoryToolCallGuard;
 import ai.kompile.cli.main.chat.tools.InsightsTool;
 import ai.kompile.cli.main.chat.tools.ListTool;
 import ai.kompile.cli.main.chat.tools.LspTool;
+import ai.kompile.cli.main.chat.tools.BlobStoreTool;
+import ai.kompile.cli.main.chat.tools.SourcesTool;
 import ai.kompile.cli.main.chat.tools.GcTool;
 import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
@@ -119,6 +130,7 @@ import ai.kompile.cli.main.coordination.FileWatcherService;
 import ai.kompile.cli.main.coordination.HostWakeOutbox;
 import ai.kompile.cli.main.serve.DaemonClient;
 import ai.kompile.cli.main.serve.SharedResourcePool;
+import ai.kompile.cli.main.usage.OtlpUsageReceiver;
 import ai.kompile.cli.mcp.stdio.AsyncToolExecutor;
 import ai.kompile.cli.mcp.stdio.DirectSubagentRunnerStdio;
 import ai.kompile.cli.mcp.stdio.McpSessionTracker;
@@ -156,42 +168,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
-import ai.kompile.cli.main.chat.tools.CodeGraphTool;
-import ai.kompile.cli.main.chat.tools.CodeSearchTool;
-import ai.kompile.cli.main.chat.tools.GraphAggregateTool;
-import ai.kompile.cli.main.chat.tools.GraphBayesTool;
-import ai.kompile.cli.main.chat.tools.GraphCentralityTool;
-import ai.kompile.cli.main.chat.tools.GraphEmbeddingsTool;
-import ai.kompile.cli.main.chat.tools.GraphForecastTool;
-import ai.kompile.cli.main.chat.tools.GraphRagSearchTool;
-import ai.kompile.cli.main.chat.tools.GraphSimulateTool;
-import ai.kompile.cli.main.chat.tools.KnowledgeGraphTool;
-import ai.kompile.cli.main.chat.tools.KnowledgeSearchCliTool;
-import ai.kompile.cli.main.chat.tools.KnowledgeStatusCliTool;
-import ai.kompile.cli.main.chat.tools.ProcessMiningCliTool;
-import ai.kompile.cli.main.chat.tools.RagSearchTool;
-import ai.kompile.cli.main.chat.tools.SubprocessWatchdogTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphAssertTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphClaimTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphExplainTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphFusedTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphMebnTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphQueryTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphRetractTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphSubscribeTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphSynthesizeTool;
-import ai.kompile.cli.main.chat.tools.grounding.AskGraphVerifyTool;
-import ai.kompile.cli.main.chat.tools.grounding.CrawlControlTool;
-import ai.kompile.cli.main.chat.tools.grounding.CrawlDiscoveryTool;
-import ai.kompile.cli.main.chat.tools.grounding.CrawlDocumentsTool;
-import ai.kompile.cli.main.chat.tools.grounding.CrawlResultTool;
-import ai.kompile.cli.main.chat.tools.grounding.CrawlSourceTool;
-import ai.kompile.cli.main.chat.tools.grounding.GraphExportTool;
-import ai.kompile.cli.main.chat.tools.grounding.GraphImportTool;
-import ai.kompile.cli.main.chat.tools.grounding.GraphReasonTool;
-import ai.kompile.cli.main.chat.tools.grounding.GraphReasoningQueryTool;
-import ai.kompile.cli.main.chat.tools.grounding.ModelRuntimeTool;
-import ai.kompile.cli.main.chat.tools.grounding.PipelineTool;
+import java.util.function.Supplier;
 
 @CommandLine.Command(
     name = "mcp-stdio",
@@ -254,7 +231,7 @@ public class McpStdioCommand implements Callable<Integer> {
         m.put("core", new LinkedHashSet<>(Set.of(
                 "read", "read_batch", "file_context", "file_note", "write", "edit", "edit_batch",
                 "grep", "grep_batch", "glob", "list", "bash",
-                "explore", "fetch_result", "fetch_result_batch", "patch", "edit_patch",
+                "explore", "fetch_result", "fetch_result_batch", "patch", "edit_patch", "draft", "draft_batch",
                 "todowrite", "todoread", "todo_apply_batch", "progress", "memory", "incident",
                 "webfetch", "websearch", "mcp_tool_search", "mcp_tool_call"
         )));
@@ -365,6 +342,12 @@ public class McpStdioCommand implements Callable<Integer> {
 
     static final class InFlightCall {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
+        /**
+         * The parent chat's user stopped this call (Delete on its row). Unlike
+         * {@link #cancelled} the client still waits for the response, so the call's
+         * aborted result is sent as usual.
+         */
+        final AtomicBoolean stopRequested = new AtomicBoolean(false);
         volatile ToolContext context;
         volatile String progressToken;
         /** Usage accounting context for this invocation (null until accounting begins). */
@@ -462,12 +445,21 @@ public class McpStdioCommand implements Callable<Integer> {
         }
     }
 
+    private static final java.util.regex.Pattern AGY_COMMAND_TOKEN =
+            java.util.regex.Pattern.compile("(^|[/\\\\\\s\"'])agy($|[\\s\"'.])");
+
     private static String detectOwningAgent() {
         String configured = nonBlankEnvironment("KOMPILE_AGENT_NAME");
-        if (configured != null) return configured;
         String commandLine = ProcessHandle.current().parent()
                 .flatMap(parent -> parent.info().commandLine())
-                .orElse("").toLowerCase(Locale.ROOT);
+                .orElse("");
+        return detectOwningAgent(configured, commandLine);
+    }
+
+    static String detectOwningAgent(String configured, String parentCommandLine) {
+        if (configured != null && !configured.isBlank()) return configured.trim();
+        String commandLine = parentCommandLine == null ? "" : parentCommandLine.toLowerCase(Locale.ROOT);
+        if (commandLine.contains("antigravity") || AGY_COMMAND_TOKEN.matcher(commandLine).find()) return "agy";
         if (commandLine.contains("opencode")) return "opencode";
         if (commandLine.contains("claude")) return "claude";
         if (commandLine.contains("codex")) return "codex";
@@ -519,6 +511,12 @@ public class McpStdioCommand implements Callable<Integer> {
     /** Flag set inside handleMessage when tools/list actually changed; notification sent after response flush. */
     private volatile boolean pendingToolsListChanged = false;
 
+    /**
+     * The Kompile worker this server serves, from its environment ({@link WorkerToolSurface});
+     * {@code NONE} for every other session, whose tool list is unchanged.
+     */
+    private volatile WorkerToolSurface.Spec workerSurface = WorkerToolSurface.Spec.NONE;
+
     /** Flag indicating background tool initialization is complete. */
     private final AtomicBoolean toolsReady = new AtomicBoolean(false);
 
@@ -531,6 +529,8 @@ public class McpStdioCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
+        // Receives outside harnesses' usage telemetry; idempotent, daemon threads, silent on stdout (this is the MCP stream).
+        OtlpUsageReceiver.startShared();
         Path wd = workDir != null ? Paths.get(workDir) : Paths.get(System.getProperty("user.dir"));
         transcriptId = resolveTranscriptId(transcriptId);
         // Adopt the spawning chat's transcript identity: capture, attribution, and
@@ -691,6 +691,7 @@ public class McpStdioCommand implements Callable<Integer> {
 
         dynamicToolManager = new DynamicToolManager();
         dynamicToolManager.setDynamicMode(false);
+        serveWorker(WorkerToolSurface.fromEnvironment(System.getenv()), null);
 
         // Tools map and readiness flag are instance fields (tools, toolsReady)
         // populated by the background init thread below.
@@ -806,22 +807,15 @@ public class McpStdioCommand implements Callable<Integer> {
             toolExecutor.submit(() -> SessionEnvironment.run(overlay, () -> {
                 try {
                     CURRENT_CALL.set(inFlight);
+                    int listedBefore = growsOnActivation() ? dynamicToolManager.getActiveToolIds().size() : -1;
                     JsonNode response = handleMessage(msg, tools, om);
-                    if (response != null) {
-                        synchronized (outboundLock) {
-                            // A cancelled request gets NO late response — the
-                            // client already forgot the id and would treat the
-                            // response as a protocol error (connection drop).
-                            // Usage: actual disposition is recorded at this
-                            // write/suppression boundary, not at prepare time.
-                            if (!inFlight.cancelled.get()) {
-                                outbound.send(response);
-                            } else if (inFlight.usageCtx != null && usageAccounting != null) {
-                                usageAccounting.finalizeCall(inFlight.usageCtx, null, null,
-                                        ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.CANCELLED,
-                                        ai.kompile.cli.common.metrics.ToolCallUsage.ResponseDisposition.SUPPRESSED,
-                                        true, System.currentTimeMillis());
-                            }
+                    try {
+                        sendResponse(response, inFlight);
+                    } finally {
+                        // An activation grew a worker's list: the host re-reads it (OpenCode
+                        // handles list_changed) after the call's response is out.
+                        if (listedBefore >= 0 && dynamicToolManager.getActiveToolIds().size() != listedBefore) {
+                            sendToolsListChanged();
                         }
                     }
                 } catch (Exception e) {
@@ -841,6 +835,10 @@ public class McpStdioCommand implements Callable<Integer> {
                     synchronized (outboundLock) {
                         outbound.send(response);
                     }
+                    if ("tools/list".equals(msg.path("method").asText("")) && response.has("result")) {
+                        // The agent holds the tools now: a launcher holding its first prompt goes on.
+                        McpToolsReady.signal(nonBlankEnvironment(McpToolsReady.ENV));
+                    }
                 }
             } catch (IOException e) {
                 System.err.println("[MCP] Error handling message: " + e.getMessage());
@@ -848,6 +846,53 @@ public class McpStdioCommand implements Callable<Integer> {
                 CTX.remove();
             }
         });
+    }
+
+    /**
+     * Serve a Kompile worker's tool surface ({@link WorkerToolSurface}). For a deferring host the
+     * full catalog stays listed and the preload is marked always-load; for a host without
+     * deferral only the preload plus activate_tools is listed, growing as groups are activated.
+     * {@code catalog}, when given, is registered with the tool manager (init registers its own).
+     */
+    void serveWorker(WorkerToolSurface.Spec spec, Map<String, ToolDef> catalog) {
+        workerSurface = spec == null ? WorkerToolSurface.Spec.NONE : spec;
+        if (dynamicToolManager == null) {
+            dynamicToolManager = new DynamicToolManager();
+            dynamicToolManager.setDynamicMode(false);
+        }
+        if (catalog != null) {
+            catalog.values().forEach(td -> dynamicToolManager.register(td.name(), td.description(), td.schema()));
+        }
+        if (growsOnActivation()) {
+            dynamicToolManager.setDynamicMode(true);
+            dynamicToolManager.pinTools(workerSurface.preloadTools());
+        }
+    }
+
+    /** True when this server lists a worker's preload and grows it as the worker activates groups. */
+    private boolean growsOnActivation() {
+        return workerSurface.active() && workerSurface.loader() == WorkerToolSurface.Loader.ACTIVATE
+                && dynamicToolManager != null;
+    }
+
+    /** Write a tool call's response unless the call was cancelled; a cancelled call is accounted as suppressed. */
+    private void sendResponse(JsonNode response, InFlightCall inFlight) throws IOException {
+        if (response == null) return;
+        synchronized (outboundLock) {
+            // A cancelled request gets NO late response — the
+            // client already forgot the id and would treat the
+            // response as a protocol error (connection drop).
+            // Usage: actual disposition is recorded at this
+            // write/suppression boundary, not at prepare time.
+            if (!inFlight.cancelled.get()) {
+                outbound.send(response);
+            } else if (inFlight.usageCtx != null && usageAccounting != null) {
+                usageAccounting.finalizeCall(inFlight.usageCtx, null, null,
+                        ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.CANCELLED,
+                        ai.kompile.cli.common.metrics.ToolCallUsage.ResponseDisposition.SUPPRESSED,
+                        true, System.currentTimeMillis());
+            }
+        }
     }
 
     /** Stops this engine taking work and ends its session tracking and coordination. */
@@ -1056,6 +1101,12 @@ public class McpStdioCommand implements Callable<Integer> {
                         if (ann != null) {
                             toolObj.set("annotations", ann.toJsonNode());
                         }
+                        if (workerSurface.active() && workerSurface.loader() == WorkerToolSurface.Loader.DEFER
+                                && workerSurface.preloadTools().contains(toolName)) {
+                            // A deferring host (Claude Code) loads this tool from the worker's
+                            // first request instead of behind its tool search.
+                            toolObj.withObject("/_meta").put(WorkerToolSurface.ALWAYS_LOAD_META, true);
+                        }
                         toolsArray.add(toolObj);
                     }
                     toolsResult.set("tools", toolsArray);
@@ -1144,19 +1195,22 @@ public class McpStdioCommand implements Callable<Integer> {
                                     true, System.currentTimeMillis());
                         }
                     } else if (td == null) {
+                        String unavailable = OptionalToolAvailability.unavailableMessage(toolName).orElse(null);
+                        String errorText = unavailable != null ? unavailable : "Unknown tool: " + toolName;
+                        String reasonCode = unavailable != null ? "optional_runtime_unavailable" : "unknown_tool";
                         ObjectNode callResult = om.createObjectNode();
-                        callResult.putArray("content").addObject().put("type", "text").put("text", "Unknown tool: " + toolName);
+                        callResult.putArray("content").addObject().put("type", "text").put("text", errorText);
                         callResult.put("isError", true);
                         result.set("result", callResult);
                         if (sessionTracker != null) sessionTracker.recordToolCall(toolName, true, 0);
-                        if (progressLogger != null) progressLogger.toolError("unknown", toolName, 0, "Unknown tool");
+                        if (progressLogger != null) progressLogger.toolError("unknown", toolName, 0, errorText);
                         if (auditLogger != null) {
                             auditLogger.recordDecision(toolName, originalArgMap, null,
-                                    "unknown_tool", "Unknown tool", true, 0);
+                                    reasonCode, errorText, true, 0);
                         }
                         if (usageAccounting != null && usageCtx != null) {
                             usageAccounting.finalizeCall(usageCtx,
-                                    ai.kompile.cli.main.chat.tools.ToolResult.error("Unknown tool: " + toolName),
+                                    ai.kompile.cli.main.chat.tools.ToolResult.error(errorText),
                                     null,
                                     ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.UNKNOWN_TOOL,
                                     ai.kompile.cli.common.metrics.ToolCallUsage.ResponseDisposition.DELIVERED,
@@ -1271,8 +1325,10 @@ public class McpStdioCommand implements Callable<Integer> {
                             final String backgroundAuditReason = auditReason;
                             String taskId = asyncExecutor.submit(toolName, () -> {
                                 long backgroundStart = System.currentTimeMillis();
+                                List<ModelUsageEvent> backgroundModelEvents = new ArrayList<>();
                                 try {
-                                    var tr = td.executor().apply(finalArgs);
+                                    var tr = executeWithUsageScope(backgroundUsageCtx, backgroundModelEvents,
+                                            () -> td.executor().apply(finalArgs));
                                     long backgroundDuration = System.currentTimeMillis() - backgroundStart;
                                     if (sessionTracker != null) {
                                         sessionTracker.recordToolCall(toolName, tr.isError(), backgroundDuration);
@@ -1282,7 +1338,8 @@ public class McpStdioCommand implements Callable<Integer> {
                                                 ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED,
                                                 ai.kompile.cli.common.metrics.ToolCallUsage.ResponseDisposition.BACKGROUND_ACK,
                                                 tr.isError(),
-                                                backgroundStart + backgroundDuration);
+                                                backgroundStart + backgroundDuration,
+                                                backgroundModelEvents);
                                     }
                                     if (auditLogger != null) {
                                         auditLogger.recordDecision(toolName, auditOriginal, auditEffective,
@@ -1301,7 +1358,8 @@ public class McpStdioCommand implements Callable<Integer> {
                                                 ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTION_FAILED,
                                                 ai.kompile.cli.common.metrics.ToolCallUsage.ResponseDisposition.BACKGROUND_ACK,
                                                 true,
-                                                backgroundStart + backgroundDuration);
+                                                backgroundStart + backgroundDuration,
+                                                backgroundModelEvents);
                                     }
                                     if (auditLogger != null) {
                                         auditLogger.recordDecision(toolName, auditOriginal, auditEffective,
@@ -1324,6 +1382,10 @@ public class McpStdioCommand implements Callable<Integer> {
                                     + "**Task ID**: `" + taskId + "`\n"
                                     + "**Monitor**: Completion notification installed automatically. Do not poll status or logs.\n"
                                     + "If this result is needed, call `poll` with `action=\"monitor\", task_id=\"" + taskId + "\"`.\n"
+                                    + ("multi_task".equals(toolName) || "quorum_task".equals(toolName)
+                                            ? "The held wait returns each member's result as soon as that member ends; "
+                                                    + "call it again for the next. The last call returns the combined result.\n"
+                                            : "")
                                     + (TaskLineage.isDelegation(toolName, finalArgs)
                                             ? "**Subagents**: `task_transcript` with `id=\"" + taskId + "\"` shows what they are doing, when you need to check.\n"
                                             : "")
@@ -1387,12 +1449,17 @@ public class McpStdioCommand implements Callable<Integer> {
 
                             // A client sees an MCP call's output only in its result; the parent
                             // chat tails a published log of a running shell call instead.
-                            McpToolCallLiveLog liveLog = "bash".equals(toolName)
-                                    ? newToolCallLiveLog(originalArgMap) : null;
+                            McpToolCallLiveLog liveLog = "bash".equals(toolName) || "build".equals(toolName)
+                                    ? newToolCallLiveLog(toolName, originalArgMap) : null;
                             if (currentCall != null) currentCall.liveLog = liveLog;
+                            // Published before the command runs: the row is how the chat's
+                            // user stops the call, silent or not (see stopToolCall).
+                            if (liveLog != null && currentCall != null) liveLog.start();
 
                             long callStart = System.currentTimeMillis();
-                            var tr = executeWithLiveLog(td, argMap, liveLog);
+                            List<ModelUsageEvent> syncModelEvents = new ArrayList<>();
+                            var tr = executeWithUsageScope(usageCtx, syncModelEvents,
+                                    () -> executeWithLiveLog(td, argMap, liveLog));
                             long callDuration = System.currentTimeMillis() - callStart;
 
                             // Log completion
@@ -1437,7 +1504,7 @@ public class McpStdioCommand implements Callable<Integer> {
                                                 ? ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED
                                                 : ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.REWRITTEN,
                                         ai.kompile.cli.common.metrics.ToolCallUsage.ResponseDisposition.DELIVERED,
-                                        tr.isError(), System.currentTimeMillis())
+                                        tr.isError(), System.currentTimeMillis(), syncModelEvents)
                                     : null;
 
                             result.set("result", buildCallResult(tr, syncUsage, toolName));
@@ -1889,6 +1956,10 @@ public class McpStdioCommand implements Callable<Integer> {
         // user's typed answer back; without one, question fails fast as before.
         QuestionHostBridge.install(coordinator);
         subagentRunner.setProcessTracking(processManager, coordinator);
+        // The parent chat mirrors this server's processes, subagents and running shell/build
+        // calls; its Delete reaches them through coordination state and stops them here.
+        coordinator.setProcessCancelHandler(
+                processId -> processManager.kill(processId) || stopToolCall(processId));
         subagentRunner.setBaseEnvironment(Map.of(
                 "KOMPILE_PARENT_SESSION_ID", coordinator.getSessionId(),
                 "KOMPILE_TRANSCRIPT_UUID", transcriptId));
@@ -1904,6 +1975,8 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new EditBatchTool(coordinator), om, wd);
         registerCliTool(tools, new PatchTool(coordinator), om, wd);
         registerCliTool(tools, new EditPatchTool(coordinator), om, wd);
+        registerCliTool(tools, new DraftTool(coordinator), om, wd);
+        registerCliTool(tools, new DraftBatchTool(coordinator), om, wd);
 
         // ── Search tools ───────────────────────────────────────────────────
         registerCliTool(tools, new GrepTool(), om, wd);
@@ -1941,6 +2014,8 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new WebSearchTool(), om, wd);
         registerCliTool(tools, new ChannelTool(baseUrl, om), om, wd);
         registerCliTool(tools, new ai.kompile.cli.main.chat.tools.PeerTool(coordinator), om, wd);
+        registerCliTool(tools, new ai.kompile.cli.main.chat.tools.HarnessManagerTool(coordinator), om, wd);
+        registerCliTool(tools, new ai.kompile.cli.main.chat.tools.OnboardingTool(coordinator), om, wd);
 
         // ── Workflow tools ─────────────────────────────────────────────────
         registerCliTool(tools, new TodoWriteTool(), om, wd);
@@ -1952,8 +2027,13 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new TranscriptSearchTool(), om, wd);
         registerCliTool(tools, new ConversationImportTool(), om, wd);
         registerSharedTools(tools, sharedTools, om, wd, "knowledge_search", "knowledge_status");
+        if (!tools.containsKey("knowledge_status")) {
+            registerCliTool(tools, new FallbackKnowledgeStatusTool(baseUrl), om, wd);
+        }
         registerCliTool(tools, new MemoryTool(), om, wd);
         registerCliTool(tools, new GcTool(om), om, wd);
+        registerCliTool(tools, new BlobStoreTool(om), om, wd);
+        registerCliTool(tools, new SourcesTool(), om, wd);
         registerCliTool(tools, new IncidentTool(), om, wd);
 
         // ── Config tools ──────────────────────────────────────────────────
@@ -1984,6 +2064,7 @@ public class McpStdioCommand implements Callable<Integer> {
         // ── Tool call and diff history (search indexed agent activity) ─────
         registerCliTool(tools, new ToolCallCatalogTool(), om, wd);
         registerCliTool(tools, new DiffIndexTool(baseUrl, om), om, wd);
+        registerCliTool(tools, new CostTool(om), om, wd);
 
         // ── Insights (judge verdicts, tool calls, test milestones, crawls, graphs) ──
         // Crawls and graphs are read from where the crawl and graph tools below read them.
@@ -2015,12 +2096,9 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new EditCoordinatorTool(coordinator), om, wd);
         registerCliTool(tools, new SessionListTool(coordinator), om, wd);
 
-        // ── Semantic memory (passive vector retrieval) ────────────────────
-        long tSem = System.currentTimeMillis();
+        // ── Semantic memory (passive vector retrieval — initialized lazily on first use) ──
         semanticMemoryEngine = new SemanticMemoryEngine(wd);
-        semanticMemoryEngine.initialize();
         registerCliTool(tools, new SemanticMemoryTool(semanticMemoryEngine), om, wd);
-        System.err.println("[MCP] SemanticMemoryEngine: " + (System.currentTimeMillis() - tSem) + "ms");
 
         // ── File activity tracking (multi-agent file change notifications) ──
         try {
@@ -2035,7 +2113,7 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new BrowserTool(), om, wd);
 
         // ── Ambient memory gardening ──────────────────────────────────────
-        Path memoryDir = Paths.get(System.getProperty("user.home"), ".kompile", "memory");
+        Path memoryDir = MemoryTool.memoryDirectory("project", wd);
         ambientGardener = new AmbientMemoryGardener(memoryDir);
         registerCliTool(tools, new AmbientGardenTool(ambientGardener), om, wd);
 
@@ -2113,6 +2191,8 @@ public class McpStdioCommand implements Callable<Integer> {
                     "Monitor background tool completion or retrieve a finished result. " +
                     "Every background launch installs a one-shot completion notification. " +
                     "Use action=monitor with task_id when a result is needed; running status polling is blocked. " +
+                    "For multi_task/quorum_task, monitor returns as each member ends (its result plus who is still running); " +
+                    "call it again for the next, the last call returns the combined result. " +
                     "Live transcripts belong in the activity monitor, not inline chat; task_transcript shows " +
                     "what a delegated task's subagents are doing.",
                     pollSchema,
@@ -2154,6 +2234,8 @@ public class McpStdioCommand implements Callable<Integer> {
         // happens only after the transport's existing gateway and enforcer checks.
         tools.replaceAll((name, definition) -> withHooks(definition, () -> ctx(wd)));
         tools.replaceAll((name, definition) -> withTaskLineage(definition, wd));
+        OptionalToolAvailability.startupNotice(skippedOptionalTools)
+                .ifPresent(notice -> System.err.println("[MCP] " + notice));
         System.err.println("[MCP] buildToolMap total: " + (System.currentTimeMillis() - t0) + "ms (" + tools.size() + " tools)");
         return tools;
     }
@@ -2233,7 +2315,11 @@ public class McpStdioCommand implements Callable<Integer> {
                         }
                         long seconds = args.get("timeout_seconds") == null ? 300
                                 : Long.parseLong(String.valueOf(args.get("timeout_seconds")));
-                        status = asyncExecutor.awaitCompletion(taskId, Math.max(1, Math.min(300, seconds)) * 1000);
+                        var update = asyncExecutor.awaitCompletionOrMember(taskId, Math.max(1, Math.min(300, seconds)) * 1000);
+                        status = update == null ? null : update.status();
+                        if (status != null && "running".equals(status.status()) && !update.members().isEmpty()) {
+                            return memberProgressResult(taskId, status.toolName(), update);
+                        }
                         if (status != null && "running".equals(status.status())) {
                             return ToolResult.success("monitor waiting " + taskId,
                                     "Completion monitor is still active. Continue other work or resume "
@@ -2280,7 +2366,31 @@ public class McpStdioCommand implements Callable<Integer> {
         }
     }
 
-    private McpToolCallLiveLog newToolCallLiveLog(Map<String, Object> args) {
+    /**
+     * Stop the in-flight shell/build call whose live log the parent chat's user
+     * deleted. The command's abort watcher kills its process tree and the call
+     * returns its aborted result to the client as usual.
+     *
+     * @return whether a running call with that log id was found
+     */
+    boolean stopToolCall(String processId) {
+        return stopToolCall(inFlightCalls.values(), processId);
+    }
+
+    static boolean stopToolCall(java.util.Collection<InFlightCall> calls, String processId) {
+        if (processId == null || processId.isBlank()) return false;
+        for (InFlightCall call : calls) {
+            McpToolCallLiveLog liveLog = call.liveLog;
+            if (liveLog != null && processId.equals(liveLog.processId())) {
+                call.stopRequested.set(true);
+                System.err.println("[MCP] Parent chat stopped tool call " + processId);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private McpToolCallLiveLog newToolCallLiveLog(String toolName, Map<String, Object> args) {
         // Only a chat that started this server follows its calls; a standalone
         // client would push every shell call into unrelated chats' process views.
         if (coordinator == null || nonBlankEnvironment("KOMPILE_PARENT_SESSION_ID") == null) return null;
@@ -2291,12 +2401,31 @@ public class McpStdioCommand implements Callable<Integer> {
             // The client's own input, so the chat can match the log to the call it shows.
             return new McpToolCallLiveLog(coordinator, directory,
                     command == null ? "" : command.toString(),
-                    description == null || description.toString().isBlank()
-                            ? null : "bash: " + description,
+                    toolName + ": " + (description == null || description.toString().isBlank()
+                            ? command : description),
                     detectOwningAgent());
         } catch (IOException | RuntimeException unavailable) {
             System.err.println("[MCP] Tool-call live log unavailable: " + unavailable.getMessage());
             return null;
+        }
+    }
+
+    /**
+     * Runs one tool execution with a {@link ModelUsageScope} open on the executing
+     * thread, so any in-process model call made during the tool (subagent chat loops,
+     * model-backed guards) attributes its provider-reported usage to this invocation.
+     * Collected events always land in {@code eventsSink} — success, failure, or
+     * cancellation — and the thread's scope stack is always left empty (pool safety).
+     */
+    static ToolResult executeWithUsageScope(ai.kompile.cli.common.metrics.ToolInvocationContext usageCtx,
+                                            List<ModelUsageEvent> eventsSink,
+                                            Supplier<ToolResult> execution) {
+        ModelUsageScope.open(usageCtx != null ? usageCtx.invocationId() : null);
+        try {
+            return execution.get();
+        } finally {
+            eventsSink.addAll(ModelUsageScope.closeAndCollect());
+            ModelUsageScope.clearThread();
         }
     }
 
@@ -2402,6 +2531,47 @@ public class McpStdioCommand implements Callable<Integer> {
         sendNotification("notifications/message", params);
     }
 
+    /** Largest member output returned inline by a held batch wait; the rest stays in its output file. */
+    static final int MEMBER_OUTPUT_INLINE_CHARS = 4000;
+
+    /**
+     * The held-wait answer when batch members end before the batch: each member's own result,
+     * and which members are still running, so the parent can act on it now.
+     */
+    static ToolResult memberProgressResult(String taskId, String tool, AsyncToolExecutor.MonitorUpdate update) {
+        List<String> names = new ArrayList<>();
+        StringBuilder text = new StringBuilder();
+        for (AsyncToolExecutor.MemberCompletion member : update.members()) {
+            names.add(member.member());
+            text.append("## ").append(tool).append(" member '").append(member.member()).append("' ")
+                    .append(member.success() ? "completed" : "FAILED").append("\n\n");
+            String output = member.output();
+            if (output.length() > MEMBER_OUTPUT_INLINE_CHARS) {
+                text.append(output, 0, MEMBER_OUTPUT_INLINE_CHARS)
+                        .append("\n\n[... ").append(output.length() - MEMBER_OUTPUT_INLINE_CHARS)
+                        .append(" more chars in the output file]");
+            } else {
+                text.append(output.isBlank() ? "(no output)" : output);
+            }
+            text.append("\n\n");
+            if (member.outputFile() != null) {
+                text.append("Full output: `").append(member.outputFile()).append("`\n\n");
+            }
+        }
+        List<String> running = update.running();
+        text.append("---\n");
+        text.append(running.isEmpty()
+                ? "No other member is running; the combined result is being assembled."
+                : "Still running (" + running.size() + "): " + String.join(", ", running) + ".");
+        text.append("\nAct on this result now if it unblocks work. Call poll action=monitor task_id=").append(taskId)
+                .append(" again for the next member; the last call returns the combined ").append(tool).append(" result.");
+        return new ToolResult("monitor " + taskId + ": " + String.join(", ", names) + " finished", text.toString(),
+                Map.of("taskId", taskId,
+                        "status", "member_finished",
+                        "finishedMembers", String.join(",", names),
+                        "runningMembers", String.join(",", running)), false);
+    }
+
     /** The monitored row of one batch member: the batch id plus the member's sanitized label. */
     static String backgroundMemberProcessId(String batchTaskId, String member) {
         String id = batchTaskId + "." + member.replaceAll("[^A-Za-z0-9._-]", "_");
@@ -2417,6 +2587,8 @@ public class McpStdioCommand implements Callable<Integer> {
 
         @Override
         public void memberStarted(String batchTaskId, String tool, String member) {
+            AsyncToolExecutor executor = asyncExecutor;
+            if (executor != null) executor.memberStarted(batchTaskId, member);
             if (coordinator == null) return;
             String processId = backgroundMemberProcessId(batchTaskId, member);
             try {
@@ -2449,6 +2621,9 @@ public class McpStdioCommand implements Callable<Integer> {
                 coordinator.updateProcessState(processId, success ? "COMPLETED" : "FAILED",
                         java.time.Instant.now(), success ? 0 : 1);
             }
+            // A parent held in poll action=monitor on the batch wakes now with this member's result.
+            AsyncToolExecutor executor = asyncExecutor;
+            if (executor != null) executor.memberFinished(batchTaskId, member, success, outputFile, output);
             if (outbound == null || om == null) return;
             ObjectNode params = om.createObjectNode();
             params.put("level", "info");
@@ -2533,10 +2708,20 @@ public class McpStdioCommand implements Callable<Integer> {
         }
     }
 
-    /** Register a standalone CliTool (no special constructor deps) into the MCP tool map. */
+    /** Optional extension tool IDs requested in buildToolMap but absent in this runtime. */
+    private final Set<String> skippedOptionalTools = new LinkedHashSet<>();
+
+    /** Register extension-owned CliTools that are present in this runtime into the MCP tool map. */
     private void registerSharedTools(Map<String, ToolDef> tools, ToolExtensionLoader sharedTools,
                                      ObjectMapper om, Path wd, String... ids) {
-        for (String id : ids) registerCliTool(tools, sharedTools.contribution(id).tool(), om, wd);
+        for (String id : ids) {
+            var contribution = sharedTools.contributionIfPresent(id);
+            if (contribution.isPresent()) {
+                registerCliTool(tools, contribution.get().tool(), om, wd);
+            } else {
+                skippedOptionalTools.add(id);
+            }
+        }
     }
 
     private void registerCliTool(Map<String, ToolDef> tools,
@@ -2642,7 +2827,7 @@ public class McpStdioCommand implements Callable<Integer> {
         if (call != null && call.context == null) {
             // Observe the request flag before publication so cancellation before/during
             // context creation cannot be lost (without giving tools ownership of it).
-            ctx.linkAbortCheck(call.cancelled::get);
+            ctx.linkAbortCheck(() -> call.cancelled.get() || call.stopRequested.get());
             call.context = ctx;
         }
         return ctx;

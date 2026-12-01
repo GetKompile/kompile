@@ -44,7 +44,7 @@ public final class ModelDiscovery {
         public Context {
             timeout = timeout == null ? Duration.ofSeconds(15) : timeout;
             httpClient = httpClient == null
-                    ? HttpClient.newBuilder().connectTimeout(timeout).build()
+                    ? ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(timeout)
                     : httpClient;
         }
     }

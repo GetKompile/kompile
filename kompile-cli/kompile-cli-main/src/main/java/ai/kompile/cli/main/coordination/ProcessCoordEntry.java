@@ -24,6 +24,7 @@ import lombok.NoArgsConstructor;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 
 /**
  * Represents a background process published to coordination state. Serialized as JSON to
@@ -51,6 +52,10 @@ public class ProcessCoordEntry {
 
     @JsonProperty("resourceClass")
     private String resourceClass;
+
+    /** Resource lanes this process occupies; absent or empty in legacy snapshots (exclusive). */
+    @JsonProperty("lanes")
+    private List<String> lanes;
 
     /** Display-only child telemetry; absent in older coordination snapshots. */
     @JsonProperty("metadata")
@@ -111,6 +116,14 @@ public class ProcessCoordEntry {
         this.lastHeartbeat = startedAt;
         this.outputFile = outputFile;
         this.ttlSeconds = ttlSeconds;
+    }
+
+    /**
+     * Lanes this process occupies. Null (a record without lanes) is the exclusive wildcard lane;
+     * an empty list is a weights-only process that holds no lane.
+     */
+    public List<String> getLanes() {
+        return lanes == null ? List.of("*") : lanes;
     }
 
     /**

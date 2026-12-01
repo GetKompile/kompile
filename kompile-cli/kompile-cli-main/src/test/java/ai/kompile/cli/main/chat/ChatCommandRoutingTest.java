@@ -4,6 +4,7 @@ import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.exec.HeadlessAgentRunner;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.jline.keymap.KeyMap;
 import org.jline.reader.Binding;
 import org.jline.reader.Reference;
@@ -27,6 +28,7 @@ import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@TemporaryUserHome
 class ChatCommandRoutingTest {
 
     @Test
@@ -471,7 +473,8 @@ class ChatCommandRoutingTest {
         ChatConfig config = command.normalizeResumeConfig(direct, true);
 
         assertNotNull(config);
-        assertEquals("openai-codex", config.getProvider());
+        assertEquals("openai", config.getProvider());
+        assertTrue(config.isOpenAiCodexFormat());
         assertEquals("gpt-5.6-sol", config.getModel());
         assertEquals("standard", config.getChatMode());
         assertFalse(config.isKompileServer());
@@ -499,7 +502,8 @@ class ChatCommandRoutingTest {
             ChatConfig resumed = command.normalizeResumeConfig(fallback, true);
 
             assertNotNull(resumed);
-            assertEquals("openai-codex", resumed.getProvider());
+            assertEquals("openai", resumed.getProvider());
+            assertTrue(resumed.isOpenAiCodexFormat());
             assertEquals("oauth", resumed.getAuthenticationMethod());
             assertManagedOauthHasNoCopiedApiKey(resumed);
             assertEquals("https://chatgpt.test", resumed.getBaseUrl());
@@ -728,7 +732,8 @@ class ChatCommandRoutingTest {
             saved.bindSession("saved-session");
             ChatCommand command = parse("--resume", "saved-session", "--model", "override", "--credential", "work");
             ChatConfig resumed = command.normalizeResumeConfig(new ChatConfig("anthropic", null, "other", null), true);
-            assertEquals("openai-codex", resumed.getProvider());
+            assertEquals("openai", resumed.getProvider());
+            assertTrue(resumed.isOpenAiCodexFormat());
             assertEquals("personal", resumed.getCredentialName());
             command.applyCommandLineOverrides(resumed);
             assertEquals("override", resumed.getModel());
@@ -795,7 +800,8 @@ class ChatCommandRoutingTest {
 
         command.applyCommandLineOverrides(subscription);
 
-        assertEquals("openai-codex", subscription.getProvider());
+        assertEquals("openai", subscription.getProvider());
+        assertTrue(subscription.isOpenAiCodexFormat());
         assertEquals("gpt-next", subscription.getModel());
     }
 
@@ -812,7 +818,8 @@ class ChatCommandRoutingTest {
         oauthCommand.applyCommandLineOverrides(subscription);
 
         assertEquals("openai", api.getProvider());
-        assertEquals("openai-codex", subscription.getProvider());
+        assertEquals("openai", subscription.getProvider());
+        assertTrue(subscription.isOpenAiCodexFormat());
         assertEquals("api-key", api.getAuthenticationMethod());
         assertEquals("oauth", subscription.getAuthenticationMethod());
     }
@@ -905,7 +912,8 @@ class ChatCommandRoutingTest {
             ChatConfig candidate = ChatRepl.buildModelProviderCandidateFrom(
                     active, "openai-codex", "gpt-new", null);
 
-            assertEquals("openai-codex", candidate.getProvider());
+            assertEquals("openai", candidate.getProvider());
+            assertTrue(candidate.isOpenAiCodexFormat());
             assertEquals("gpt-new", candidate.getModel());
             assertEquals("oauth", candidate.getAuthenticationMethod());
             assertManagedOauthHasNoCopiedApiKey(candidate);

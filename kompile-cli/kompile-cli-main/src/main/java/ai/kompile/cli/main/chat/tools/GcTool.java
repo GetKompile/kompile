@@ -49,14 +49,114 @@ public class GcTool implements CliTool {
 
     private static final String SEARCH_INDEX = ".search-index.db";
     private static final Set<String> ACTIONS = Set.of("report", "run", "purge", "restore", "pin", "unpin");
-    private static final Set<String> EXTRA_TARGETS = Set.of("search-index", "memory");
+    private static final Set<String> EXTRA_TARGETS = Set.of("search-index", "memory", "drafts");
+    private static final Set<String> IRREVERSIBLE_PURGE_TARGETS = Set.of("trash", "journals");
+    private static final List<String> DEFAULT_PURGE_TARGETS = List.of("trash", "journals", "search-index");
 
     private final ObjectMapper mapper;
-    private final GcService service;
 
     public GcTool(ObjectMapper mapper) {
         this.mapper = mapper;
-        this.service = GcService.withDefaultTargets();
+    }
+
+    public static final String COMMAND_HELP = """
+            /gc                       sizes every store and reports what a run would reclaim (dry run)
+            /gc run [targets] [--yes]          clean default targets (chats, logs, temp, session-tmp, process-output, aux-state, compress)
+            /gc compress [--yes]               losslessly compress pre-existing archives & legacy stores in place
+            /gc chats [--older-than N] [--yes] archive+pack old sessions only
+            /gc purge [targets] [--grace N] [--yes] IRREVERSIBLE: delete packed archives past grace, compact journals/search-index
+            /gc memory [apply]        report or apply the memory dedupe plan
+            /gc pin|unpin|restore <session-id>""";
+
+    /**
+     * A parsed {@code /gc} command line: the tool parameters to run, or the text to show instead
+     * (help, usage, an unknown subcommand). {@code dryRunNotice} marks a run/purge/chats dry run.
+     */
+    public record Command(ObjectNode params, String message, boolean dryRunNotice) {
+        public boolean runs() { return params != null; }
+
+        /** Whether running it changes anything: an applied run/purge, or pin/unpin/restore. */
+        public boolean changes() {
+            if (params == null) return false;
+            String action = params.path("action").asText();
+            return Set.of("pin", "unpin", "restore").contains(action)
+                    || (Set.of("run", "purge").contains(action) && params.path("apply").asBoolean(false));
+        }
+    }
+
+    /** The {@code /gc} grammar shared by the terminal and web input. */
+    public static Command parseCommand(String rest) {
+        String[] parts = rest == null || rest.isBlank() ? new String[0] : rest.strip().split("\\s+");
+        String sub = parts.length == 0 ? "" : parts[0].toLowerCase(Locale.ROOT);
+        ObjectNode params = new ObjectMapper().createObjectNode();
+        boolean notice = false;
+        switch (sub) {
+            case "" -> params.put("action", "report");
+            case "run", "purge" -> {
+                boolean purge = sub.equals("purge");
+                params.put("action", purge ? "purge" : "run");
+                boolean apply = false;
+                List<String> targets = new ArrayList<>();
+                long grace = -1;
+                for (int i = 1; i < parts.length; i++) {
+                    String token = parts[i].toLowerCase(Locale.ROOT);
+                    if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
+                    else if (token.startsWith("--grace=")) grace = parseDays(token.substring("--grace=".length()));
+                    else if (token.equals("--grace") && i + 1 < parts.length) grace = parseDays(parts[++i]);
+                    else targets.add(token);
+                }
+                if (purge && targets.remove("chats") && targets.isEmpty()) {
+                    // Chats go through run; dropping the only target must not widen the purge to every store.
+                    return new Command(null, "/gc purge does not take chats: /gc chats archives old chats, and "
+                            + "/gc purge deletes packed archives past the grace period. Nothing was run.", false);
+                }
+                if (!targets.isEmpty()) targets.forEach(params.putArray("targets")::add);
+                if (grace > 0) params.put("grace_days", grace);
+                params.put("apply", apply);
+                notice = !apply;
+            }
+            case "chats" -> {
+                params.put("action", "run");
+                boolean apply = false;
+                long older = -1;
+                for (int i = 1; i < parts.length; i++) {
+                    String token = parts[i].toLowerCase(Locale.ROOT);
+                    if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
+                    else if (token.startsWith("--older-than=")) older = parseDays(token.substring("--older-than=".length()));
+                    else if (token.equals("--older-than") && i + 1 < parts.length) older = parseDays(parts[++i]);
+                }
+                params.putArray("targets").add("chats");
+                if (older > 0) params.put("older_than_days", older);
+                params.put("apply", apply);
+                notice = !apply;
+            }
+            case "compress" -> {
+                params.put("action", "run");
+                params.putArray("targets").add("compress");
+                boolean apply = List.of(parts).subList(1, parts.length).stream()
+                        .anyMatch(token -> Set.of("apply", "--yes", "-y").contains(token.toLowerCase(Locale.ROOT)));
+                params.put("apply", apply);
+                notice = !apply;
+            }
+            case "memory" -> {
+                params.put("action", "run");
+                params.putArray("targets").add("memory");
+                params.put("apply", List.of(parts).subList(1, parts.length).stream()
+                        .anyMatch(token -> Set.of("apply", "--yes", "-y").contains(token.toLowerCase(Locale.ROOT))));
+            }
+            case "pin", "unpin", "restore" -> {
+                if (parts.length < 2) return new Command(null, "Usage: /gc " + sub + " <session-id>", false);
+                params.put("action", sub);
+                params.put("session_id", parts[1]);
+            }
+            case "help", "--help", "-h" -> { return new Command(null, COMMAND_HELP, false); }
+            default -> { return new Command(null, "Unknown /gc subcommand '" + sub + "'. Try /gc help.", false); }
+        }
+        return new Command(params, null, notice);
+    }
+
+    private static long parseDays(String raw) {
+        try { return Long.parseLong(raw.strip()); } catch (NumberFormatException e) { return -1; }
     }
 
     @Override public String id() { return "gc"; }
@@ -64,13 +164,13 @@ public class GcTool implements CliTool {
     @Override
     public String description() {
         return "Garbage-collect the Kompile home. Actions: report (dry run, always safe), run "
-                + "(clean reversible targets: chats, trash, journals, logs, temp, session-tmp), purge "
+                + "(clean default targets: chats, logs, temp, session-tmp, process-output, aux-state), purge "
                 + "(IRREVERSIBLE: delete packed chat archives past the grace period and compact "
-                + "journals/index), restore <sessionId>, pin/unpin <sessionId>. session-tmp cleans "
+                + "journals/search-index), restore <sessionId>, pin/unpin <sessionId>. session-tmp cleans "
                 + "per-session scratch dirs (conversations/<id>/tmp) written by the /tmp write-ban "
                 + "redirect: pass session_id to empty one session's scratch now, otherwise scratch "
                 + "idle past sessionTmpMaxIdleDays is swept (the current session is protected). "
-                + "search-index and memory are optional targets. Without apply=true, run/purge is a "
+                + "search-index, memory, and drafts are optional targets. Without apply=true, run/purge is a "
                 + "dry run that only reports.";
     }
 
@@ -94,7 +194,8 @@ public class GcTool implements CliTool {
         ObjectNode props = schema.putObject("properties");
         addEnumProp(props, "action", "report | run | purge | restore | pin | unpin", true);
         addArrayProp(props, "targets", "Target ids to include in run/purge (chats, trash, journals, "
-                + "logs, temp, session-tmp, search-index, memory); omitted = all default-selected");
+                + "logs, temp, session-tmp, process-output, aux-state, compress, search-index, memory, drafts); "
+                + "omitted = default targets for the action");
         addBooleanProp(props, "apply", "Required true for run/purge to change anything; false = dry run (default)");
         addIntegerProp(props, "older_than_days", "Archive sessions idle longer than this (chats target)");
         addIntegerProp(props, "grace_days", "Purge only archives retired more than this many days ago (>=1)");
@@ -136,15 +237,18 @@ public class GcTool implements CliTool {
         }
     }
 
+    /** Outcome of executing run/purge across both core GcService targets and extra targets. */
+    public record ExecutionOutcome(String rendered, boolean hasFailures, List<String> targets) {}
+
     // ------------------------------------------------------------------ actions
 
     private ToolResult report(ToolContext context, Path kompileHome, Path workingDirectory) throws IOException {
         GcReport gcReport = GcService.withDefaultTargets().report(options(context, kompileHome, workingDirectory, null));
-        List<GcResult> results = new ArrayList<>(gcReport.results());
-        results.add(searchIndexResult(kompileHome, true, List.of()));
-        results.add(memoryResult(kompileHome, workingDirectory, true, false));
-        return ToolResult.success("gc report (dry run)", gcReport.render()
-                + renderExtra(results.subList(gcReport.results().size(), results.size())));
+        List<GcResult> extras = List.of(
+                runSearchIndexGc(kompileHome, true, List.of()),
+                runMemoryGc(workingDirectory, true, false),
+                runDraftsGc(workingDirectory, true));
+        return ToolResult.success("gc report (dry run)", gcReport.render() + renderExtraResults(extras));
     }
 
     private ToolResult runOrPurge(ToolContext context, JsonNode params, Path kompileHome, Path workingDirectory,
@@ -152,24 +256,93 @@ public class GcTool implements CliTool {
         boolean apply = params.path("apply").asBoolean(false);
         List<String> targetIds = stringList(params.path("targets"));
         GcOptions options = options(context, kompileHome, workingDirectory, params);
-        GcService service = serviceFor(targetIds);
 
-        GcReport gcReport = service.run(targetIds, options, !apply);
-        StringBuilder text = new StringBuilder(gcReport.render());
-
-        if (targetIds == null || targetIds.contains("search-index")) {
-            GcResult index = searchIndexResult(kompileHome, !apply,
-                    purge ? List.of("purge drops retired rows and rebuilds the projection; the index is rebuildable")
-                          : List.of());
-            text.append(renderExtra(List.of(index)));
-        }
-        if (targetIds == null || targetIds.contains("memory")) {
-            GcResult memory = memoryResult(kompileHome, workingDirectory, !apply, apply);
-            text.append(renderExtra(List.of(memory)));
-        }
+        ExecutionOutcome outcome = executeRunOrPurge(kompileHome, workingDirectory, options, targetIds, purge, apply);
+        StringBuilder text = new StringBuilder(outcome.rendered());
         if (!apply) text.append("Pass apply=true to actually clean.\n");
         return ToolResult.success((purge ? "gc purge" : "gc run") + (apply ? "" : " (dry run)"),
-                text.toString(), Map.of("targets", service.targets().stream().map(t -> t.id()).toList()));
+                text.toString(), Map.of("targets", outcome.targets()));
+    }
+
+    /**
+     * Shared executor for {@code GcTool} and standalone {@code kompile gc}.
+     *
+     * <ul>
+     *   <li>{@code purge=false} ({@code run}): rejects irreversible purge targets ({@code trash},
+     *       {@code journals}); omitting {@code targets} runs only {@code GcService} default targets.</li>
+     *   <li>{@code purge=true} ({@code purge}): omitting {@code targets} defaults to
+     *       {@code [trash, journals, search-index]}.</li>
+     *   <li>Extra targets ({@code search-index}, {@code memory}, {@code drafts}) are filtered out
+     *       before invoking {@link GcService#run}, so naming them alone never throws.</li>
+     * </ul>
+     */
+    public static ExecutionOutcome executeRunOrPurge(Path kompileHome, Path workingDirectory, GcOptions options,
+                                                     List<String> requestedTargets, boolean purge, boolean apply)
+            throws IOException {
+        GcService service = GcService.withDefaultTargets();
+        List<String> effective;
+        if (requestedTargets == null || requestedTargets.isEmpty()) {
+            effective = purge ? DEFAULT_PURGE_TARGETS : null;
+        } else {
+            validateTargets(service, requestedTargets, purge);
+            effective = requestedTargets;
+        }
+
+        List<String> serviceTargets = null;
+        List<String> extraTargets = new ArrayList<>();
+        if (effective != null) {
+            serviceTargets = new ArrayList<>();
+            for (String id : effective) {
+                if (EXTRA_TARGETS.contains(id)) extraTargets.add(id);
+                else serviceTargets.add(id);
+            }
+        }
+
+        StringBuilder text = new StringBuilder();
+        boolean hasFailures = false;
+        if (serviceTargets == null || !serviceTargets.isEmpty()) {
+            GcReport gcReport = service.run(serviceTargets, options, !apply);
+            text.append(gcReport.render());
+            hasFailures |= gcReport.hasFailures();
+        } else if (!apply) {
+            text.append("Dry run — nothing was deleted.\n");
+        }
+
+        List<GcResult> extraResults = new ArrayList<>();
+        if (extraTargets.contains("search-index")) {
+            extraResults.add(runSearchIndexGc(kompileHome, !apply,
+                    purge ? List.of("purge drops retired rows and atomically rebuilds a compact projection")
+                          : List.of()));
+        }
+        if (extraTargets.contains("memory")) {
+            extraResults.add(runMemoryGc(workingDirectory, !apply, apply));
+        }
+        if (extraTargets.contains("drafts")) {
+            extraResults.add(runDraftsGc(workingDirectory, !apply));
+        }
+        if (!extraResults.isEmpty()) {
+            text.append(renderExtraResults(extraResults));
+            for (GcResult r : extraResults) {
+                if (!r.failures().isEmpty()) hasFailures = true;
+            }
+        }
+        List<String> allIds = new ArrayList<>(service.targets().stream().map(t -> t.id()).toList());
+        allIds.addAll(EXTRA_TARGETS);
+        return new ExecutionOutcome(text.toString(), hasFailures, allIds);
+    }
+
+    private static void validateTargets(GcService service, List<String> targetIds, boolean purge) {
+        for (String id : targetIds) {
+            if (!purge && IRREVERSIBLE_PURGE_TARGETS.contains(id)) {
+                throw new IllegalArgumentException("Target '" + id
+                        + "' is irreversible and requires action=purge (not action=run).");
+            }
+            if (EXTRA_TARGETS.contains(id)) continue;
+            service.target(id).orElseThrow(() -> new IllegalArgumentException(
+                    "Unknown gc target: " + id + ". Valid: chats, trash, journals, logs, temp, "
+                            + "session-tmp, process-output, aux-state, compress, search-index, memory, drafts, "
+                            + "models, components, native-libs, code-index, lib, backups, cache"));
+        }
     }
 
     private ToolResult restore(JsonNode params, Path kompileHome) throws IOException {
@@ -197,59 +370,57 @@ public class GcTool implements CliTool {
         GcConfig config = GcConfig.load();
         String explicitSession = params != null ? params.path("session_id").asText("").trim() : "";
         if ("current".equalsIgnoreCase(explicitSession)) explicitSession = context.getSessionId();
-        GcOptions.GcOptionsBuilder builder = GcOptions.builder()
-                .kompileHome(kompileHome)
-                .workingDirectory(workingDirectory)
+        GcOptions.GcOptionsBuilder builder = config.toOptions(kompileHome, workingDirectory).toBuilder()
                 .chatMaxAgeDays(params != null && params.hasNonNull("older_than_days")
                         ? params.path("older_than_days").asLong() : config.chatMaxAgeDays)
-                .chatMaxTotalMb(config.chatMaxTotalMb)
-                .chatMaxPerSource(config.chatMaxPerSource)
                 .trashGraceDays(params != null && params.hasNonNull("grace_days")
                         ? Math.max(1, params.path("grace_days").asLong()) : config.trashGraceDays)
-                .sessionTmpMaxIdleDays(config.sessionTmpMaxIdleDays)
                 .explicitSessionTmpId(explicitSession.isEmpty() ? null : explicitSession)
                 .currentSessionId(context.getSessionId());
         return builder.build();
     }
 
-    /** The default service, restricted to names the caller listed; unknown names throw. */
-    private GcService serviceFor(List<String> targetIds) {
-        GcService service = GcService.withDefaultTargets();
-        if (targetIds != null) for (String id : targetIds) {
-            if (EXTRA_TARGETS.contains(id)) continue;
-            service.target(id).orElseThrow(() -> new IllegalArgumentException(
-                    "Unknown gc target: " + id + ". Valid: chats, trash, journals, logs, temp, "
-                            + "session-tmp, search-index, memory, models, components, native-libs, "
-                            + "code-index, lib, backups, cache"));
-        }
-        return service;
-    }
-
     /**
-     * search-index: projection rows and free pages of the SQLite index. A real run drops
-     * retired sessions' rows and rebuilds; VACUUM follows in the CLI command, not here,
-     * because the index may be open in this process.
+     * search-index: projection rows and dead SQLite pages of {@code .search-index.db}.
+     * On apply, moves the existing bloated DB aside, rebuilds a fresh compact DB from source
+     * files, and deletes the backup on success (restoring on failure) so space is actually reclaimed.
      */
-    private GcResult searchIndexResult(Path kompileHome, boolean dryRun, List<String> notes) throws IOException {
-        Path database = kompileHome.resolve("conversations").resolve(SEARCH_INDEX);
-        long bytes = Files.isRegularFile(database) ? Files.size(database) : 0;
+    public static GcResult runSearchIndexGc(Path kompileHome, boolean dryRun, List<String> notes) throws IOException {
+        Path conversations = kompileHome.resolve("conversations");
+        Path database = conversations.resolve(SEARCH_INDEX);
+        long before = Files.isRegularFile(database) ? Files.size(database) : 0;
         List<String> allNotes = new ArrayList<>(notes);
-        if (bytes == 0) {
+        if (before == 0) {
             allNotes.add("no search index present; it is rebuilt from conversation sources on demand");
             return new GcResult("search-index", dryRun, 0, 0, 0, allNotes, List.of());
         }
         if (dryRun) {
-            allNotes.add("the index is rebuildable; purge drops retired sessions' rows and the "
-                    + "space is reclaimed when the projection is next rebuilt or vacuumed");
-            return new GcResult("search-index", true, bytes, 0, 0, allNotes, List.of());
+            allNotes.add("rebuildable SQLite projection; apply compacts into a fresh DB to reclaim dead pages");
+            return new GcResult("search-index", true, before, 0, 0, allNotes, List.of());
         }
+        Path backup = conversations.resolve(SEARCH_INDEX + ".gc-backup-" + java.util.UUID.randomUUID());
+        boolean movedAside = false;
         try {
-            new ConversationSearchIndex(kompileHome.resolve("conversations")).rebuild();
-            allNotes.add("rebuilt projections; retired sessions' rows are dropped");
-            return new GcResult("search-index", false, bytes, 0, 0, allNotes, List.of());
+            try {
+                Files.move(database, backup, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(database, backup);
+            }
+            movedAside = true;
+            Files.deleteIfExists(conversations.resolve(SEARCH_INDEX + "-journal"));
+            new ConversationSearchIndex(conversations).rebuild();
+            Files.deleteIfExists(backup);
+            long after = Files.isRegularFile(database) ? Files.size(database) : 0;
+            long reclaimed = Math.max(0L, before - after);
+            allNotes.add("rebuilt compact projection: " + GcReport.formatBytes(before)
+                    + " -> " + GcReport.formatBytes(after));
+            return new GcResult("search-index", false, before, reclaimed, 1, allNotes, List.of());
         } catch (Exception failure) {
-            allNotes.add("rebuild skipped: " + failure.getMessage());
-            return new GcResult("search-index", false, bytes, 0, 0, allNotes, List.of());
+            if (movedAside && Files.exists(backup) && !Files.exists(database)) {
+                try { Files.move(backup, database); } catch (IOException ignored) { /* best effort */ }
+            }
+            return new GcResult("search-index", false, before, 0, 0, allNotes,
+                    List.of("rebuild skipped: " + failure.getMessage()));
         }
     }
 
@@ -257,7 +428,7 @@ public class GcTool implements CliTool {
      * memory: dedupe plan per scope via {@link MemoryCompactor}. A dry run reports the
      * plan; a real run applies it (the compactor keeps its own backup first).
      */
-    private GcResult memoryResult(Path kompileHome, Path workingDirectory, boolean dryRun, boolean apply)
+    public static GcResult runMemoryGc(Path workingDirectory, boolean dryRun, boolean apply)
             throws IOException {
         List<String> notes = new ArrayList<>();
         long scanned = 0;
@@ -286,6 +457,31 @@ public class GcTool implements CliTool {
         return new GcResult("memory", dryRun, scanned, 0, items, notes, failures);
     }
 
+    /** drafts: JGit repack/gc on {@code <project>/.kompile/drafts.git}. */
+    public static GcResult runDraftsGc(Path workingDirectory, boolean dryRun) throws IOException {
+        if (workingDirectory == null) {
+            return new GcResult("drafts", dryRun, 0, 0, 0, List.of("no project directory"), List.of());
+        }
+        Path draftsGit = workingDirectory.toAbsolutePath().normalize().resolve(".kompile").resolve("drafts.git");
+        long before = dirSize(draftsGit);
+        if (before == 0) {
+            return new GcResult("drafts", dryRun, 0, 0, 0, List.of("no drafts.git store present"), List.of());
+        }
+        if (dryRun) {
+            return new GcResult("drafts", true, before, 0, 0,
+                    List.of("repacks loose JGit objects in .kompile/drafts.git on apply"), List.of());
+        }
+        try (var store = ai.kompile.cli.main.chat.drafts.DraftStore.open(workingDirectory)) {
+            long reclaimed = store.gc();
+            return new GcResult("drafts", false, before, reclaimed, 1,
+                    List.of("repacked .kompile/drafts.git, reclaimed " + GcReport.formatBytes(reclaimed)),
+                    List.of());
+        } catch (Exception failure) {
+            return new GcResult("drafts", false, before, 0, 0, List.of(),
+                    List.of("drafts gc failed: " + failure.getMessage()));
+        }
+    }
+
     private static long dirSize(Path path) throws IOException {
         if (path == null || !Files.isDirectory(path)) return 0;
         try (var stream = Files.walk(path)) {
@@ -305,11 +501,12 @@ public class GcTool implements CliTool {
         return values.isEmpty() ? null : values;
     }
 
-    private static String renderExtra(List<GcResult> results) {
+    public static String renderExtraResults(List<GcResult> results) {
         StringBuilder text = new StringBuilder();
         for (GcResult result : results) {
-            text.append(String.format(Locale.ROOT, "%-14s scanned %10s   items %d%n",
-                    result.targetId(), GcReport.formatBytes(result.scannedBytes()), result.items()));
+            text.append(String.format(Locale.ROOT, "%-14s scanned %10s   reclaimed %10s   items %d%n",
+                    result.targetId(), GcReport.formatBytes(result.scannedBytes()),
+                    GcReport.formatBytes(result.reclaimedBytes()), result.items()));
             for (String note : result.notes()) text.append("    ").append(note).append('\n');
             for (String failure : result.failures()) text.append("    FAILED: ").append(failure).append('\n');
         }

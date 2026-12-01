@@ -17,6 +17,7 @@ package ai.kompile.cli.main.chat.exec;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.ChatCommandCatalog;
+import ai.kompile.cli.main.chat.ChatCompleter;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.agent.CustomAgentLoader;
@@ -240,7 +241,9 @@ public final class ChatHarnessCapabilities {
         webInput.putArray("requiredFields").add("version").add("rawInput");
         webInput.putArray("optionalFields").add("supplementalContext").add("sessionId").add("configQuery")
                 .add("modelVendor").add("workflowApprove").add("insightsQuery").add("insightsTopic")
-                .add("insightsQuestion");
+                .add("insightsQuestion").add("timelineFollow");
+        // timelineFollow streams NDJSON lines ({"type":"timeline"|"timeline_end"}) until the process ends.
+        webInput.put("timelineFollow", "ndjson");
         webInput.put("commandEvent", "command");
         webInput.putArray("commandLifecycle").add("session").add("command").add("result");
         webInput.putArray("commandStatuses").add("COMPLETED").add("UNKNOWN_COMMAND")
@@ -260,12 +263,25 @@ public final class ChatHarnessCapabilities {
                     + "to switch this chat to another native framework; /thinking takes the model's own effort levels. "
                     + "Both persist for this chat only.");
         }
+        // Also the browser's slash menu: description is the terminal menu's; live = answered mid-run.
         ArrayNode commands = root.putArray("commands");
         for (var entry : ChatCommandCatalog.entries()) {
             ObjectNode command = commands.addObject();
             command.put("name", entry.name());
             command.put("kind", "builtin");
             command.put("webSupport", entry.webSupport().name());
+            command.put("description", ChatCompleter.description(entry.name()));
+            command.put("live", ChatCommandCatalog.isLiveRunCommand(entry.name().substring(1)));
+            List<String[]> subArgs = ChatCompleter.subArguments(entry.name());
+            if (!subArgs.isEmpty()) {
+                ArrayNode subcommands = command.putArray("subcommands");
+                for (String[] sub : subArgs) {
+                    if (sub == null || sub.length == 0 || sub[0] == null || sub[0].isBlank()) continue;
+                    ObjectNode subNode = subcommands.addObject();
+                    subNode.put("name", sub[0]);
+                    subNode.put("description", sub.length > 1 && sub[1] != null ? sub[1] : "");
+                }
+            }
         }
         ArrayNode personas = root.putArray("personas");
         for (Persona persona : report.personas()) {

@@ -27,6 +27,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -256,6 +258,26 @@ class AgentChatControllerHarnessTest {
         var missing = assertThrows(ResponseStatusException.class,
                 () -> withoutHarness.sessionInsights("browser-1", null));
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, missing.getStatusCode());
+    }
+
+    @Test
+    void timelineFollowHandsTheStreamToTheHarnessAndNeedsOne() {
+        var emitter = controller.followTimeline("browser-1", "/project");
+        verify(harness).followTimeline(eq("browser-1"), eq("/project"), same(emitter));
+        verify(legacyChat, never()).executeChat(any(), any());
+
+        doThrow(new IllegalArgumentException("Timeline follow needs the chat session id"))
+                .when(harness).followTimeline(eq(" "), any(), any());
+        var invalid = assertThrows(ResponseStatusException.class, () -> controller.followTimeline(" ", null));
+        assertEquals(HttpStatus.BAD_REQUEST, invalid.getStatusCode());
+        // A client without follow (the interface default) and no harness at all are both 503.
+        doCallRealMethod().when(harness).followTimeline(eq("browser-2"), any(), any());
+        var unsupported = assertThrows(ResponseStatusException.class, () -> controller.followTimeline("browser-2", null));
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, unsupported.getStatusCode());
+        assertEquals("Timeline follow unavailable", unsupported.getReason());
+        var withoutHarness = new AgentChatController(legacyChat, mock(AgentRegistryService.class));
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                () -> withoutHarness.followTimeline("browser-1", null)).getStatusCode());
     }
 
     @Test

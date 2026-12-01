@@ -565,6 +565,48 @@ class NativeChatModelsTest {
         }
     }
 
+    @Test
+    void reusesSavedChatProfileAndInfersStoredOAuthRoutesWithoutNetwork() throws Exception {
+        // Active config is anthropic, but a saved custom profile exists in ~/.kompile/chat-profiles.json.
+        configure("anthropic", "https://api.anthropic.com");
+        ai.kompile.cli.main.chat.config.ChatConfig customCfg =
+                new ai.kompile.cli.main.chat.config.ChatConfig("custom", null, "profile-model", "http://127.0.0.1:9999/v1");
+        customCfg.setChatMode("standard");
+        ai.kompile.cli.main.chat.config.ChatProfiles.save(
+                root, ai.kompile.cli.main.chat.config.ChatProfiles.capture("local-vllm", customCfg), true);
+
+        NativeChatModels.Selection custom = NativeChatModels.resolve(root, "custom", null);
+        assertEquals("custom", custom.provider());
+        assertEquals("profile-model", custom.model());
+
+        // Stored Kompile OAuth credentials in ~/.kompile/auth.json are inferred automatically
+        // when switching to openai or gemini without an API key.
+        ai.kompile.cli.main.auth.CredentialStore store = ai.kompile.cli.main.auth.CredentialStore.create();
+        long futureExpiry = System.currentTimeMillis() + 3_600_000L;
+        store.putOAuth(ai.kompile.cli.main.chat.config.ChatConfig.OPENAI_SUBSCRIPTION_ROUTE,
+                "access-codex", "refresh-codex", futureExpiry);
+        store.putOAuth(ai.kompile.cli.main.auth.oauth.GeminiCodeAssistOAuthFlow.PROVIDER_ID,
+                "access-google", "refresh-google", futureExpiry);
+
+        if (System.getenv("OPENAI_API_KEY") == null || System.getenv("OPENAI_API_KEY").isBlank()) {
+            NativeChatModels.Selection openAiOAuth = NativeChatModels.resolve(root, "openai", "gpt-5.4");
+            assertEquals("OPENAI_RESPONSES", openAiOAuth.preview().get("protocol"));
+        }
+        if ((System.getenv("GEMINI_API_KEY") == null || System.getenv("GEMINI_API_KEY").isBlank())
+                && (System.getenv("GOOGLE_API_KEY") == null || System.getenv("GOOGLE_API_KEY").isBlank())) {
+            NativeChatModels.Selection geminiOAuth = NativeChatModels.resolve(root, "gemini", "gemini-2.5-pro");
+            assertEquals("CODE_ASSIST", geminiOAuth.preview().get("protocol"));
+            assertDoesNotThrow(() -> geminiOAuth.requireSupported("image"));
+            assertDoesNotThrow(() -> geminiOAuth.requireSupported("pdf"));
+        }
+        // Explicit gemini-code-assist always resolves to CODE_ASSIST and supports image/pdf.
+        NativeChatModels.Selection codeAssist = NativeChatModels.resolve(
+                root, ai.kompile.cli.main.chat.config.ChatConfig.GEMINI_CODE_ASSIST, "gemini-2.5-pro");
+        assertEquals("CODE_ASSIST", codeAssist.preview().get("protocol"));
+        assertDoesNotThrow(() -> codeAssist.requireSupported("image"));
+        assertDoesNotThrow(() -> codeAssist.requireSupported("pdf"));
+    }
+
     private Path configure(String provider, String baseUrl) throws Exception {
         Path path = Files.createDirectories(root.resolve(".kompile")).resolve("chat-config.json");
         // Deliberately legacy/in-memory auth: the resolver must not migrate this into the user's store.

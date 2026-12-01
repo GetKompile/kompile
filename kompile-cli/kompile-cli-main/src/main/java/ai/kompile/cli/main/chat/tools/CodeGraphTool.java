@@ -17,7 +17,6 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
-import ai.kompile.cli.main.chat.tools.grounding.CodeGraphLearningRunner;
 import ai.kompile.cli.main.codeindex.*;
 import ai.kompile.project.KompileCodingProject;
 import ai.kompile.project.KompileProjectManifest;
@@ -37,6 +36,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -221,7 +221,10 @@ public class CodeGraphTool implements CliTool {
                         .prepareForRead(new LocalCodeIndexer(), projectId, context.getWorkingDirectory());
             }
             ToolResult result = executeLocal(action, params, projectId, cwd, context);
-            return withBackend(result, "folder-local", refreshNote);
+            BackgroundIndexService.getInstance().noteIndexUsed(context.getWorkingDirectory(), projectId);
+            CodeIndexState indexState = BackgroundIndexService.getInstance()
+                    .stateForProject(projectId, context.getWorkingDirectory());
+            return withBackend(result, "folder-local", refreshNote, indexState);
         }
 
         try {
@@ -256,8 +259,16 @@ public class CodeGraphTool implements CliTool {
     }
 
     private ToolResult withBackend(ToolResult result, String backendName, String refreshNote) {
+        return withBackend(result, backendName, refreshNote, null);
+    }
+
+    private ToolResult withBackend(ToolResult result, String backendName, String refreshNote,
+                                   CodeIndexState indexState) {
         Map<String, Object> metadata = new java.util.LinkedHashMap<>(result.getMetadata());
         metadata.put("backend", backendName);
+        if (indexState != null) {
+            metadata.putAll(indexState.metadataMap());
+        }
         String output = "[backend: " + backendName + "]\n" + result.getOutput();
         if (refreshNote != null && !refreshNote.isBlank()) {
             output += "\n" + refreshNote;
@@ -1009,10 +1020,18 @@ public class CodeGraphTool implements CliTool {
         if (!config.triggersOn(trigger)) {
             return "DISABLED";
         }
+        Optional<CodeGraphLearningProvider> provider = CodeGraphLearningProvider.load();
+        if (provider.isEmpty()) {
+            sb.append("\nLearning (hybrid reasoner):\n")
+              .append("  - **Status**: UNAVAILABLE\n")
+              .append("  - **Reason**: Local learning runtime is not installed. ")
+              .append("Run `kompile install local-runtime` for local KGE/PSL/MEBN learning, ")
+              .append("or connect to a Kompile server with `--url <server>`.\n");
+            return "UNAVAILABLE";
+        }
         try {
-            CodeGraphLearningRunner runner = new CodeGraphLearningRunner();
-            CodeGraphLearningRunner.LearningSummary summary =
-                    runner.runAutomatic(graphPath, config, "local_code_index");
+            CodeGraphLearningProvider.LearningSummary summary =
+                    provider.get().runAutomatic(graphPath, config, "local_code_index");
             appendLearningSummary(sb, summary, config);
             return summary.status();
         } catch (Exception e) {
@@ -1024,7 +1043,7 @@ public class CodeGraphTool implements CliTool {
 
     /** Renders the learned-layers section of the build result. */
     private static void appendLearningSummary(
-            StringBuilder sb, CodeGraphLearningRunner.LearningSummary summary,
+            StringBuilder sb, CodeGraphLearningProvider.LearningSummary summary,
             CodeGraphReasoningConfig config) {
         sb.append("\nLearning (hybrid reasoner):\n");
         sb.append("  - **Status**: ").append(summary.status()).append("\n");
@@ -1049,6 +1068,15 @@ public class CodeGraphTool implements CliTool {
      * means now). Reports the same learned-layers section.
      */
     private ToolResult doLearnLocal(JsonNode params, String projectId, String cwd) {
+        Optional<CodeGraphLearningProvider> provider = CodeGraphLearningProvider.load();
+        if (provider.isEmpty()) {
+            return ToolResult.error(
+                    "Code graph learning is UNAVAILABLE in remote-only harness mode "
+                            + "(local runtime not installed). Structural code_graph queries "
+                            + "remain available; run `kompile install local-runtime` to enable "
+                            + "local KGE/PSL/MEBN learning or pass `--url <server>` to use a "
+                            + "remote Kompile server.");
+        }
         Path indexDir = LocalCodeIndexer.getIndexDir(projectId);
         if (!Files.exists(indexDir.resolve("index.db"))) {
             return ToolResult.error("No index found for project '" + projectId +
@@ -1062,8 +1090,7 @@ public class CodeGraphTool implements CliTool {
         try {
             CodeGraphReasoningConfig config = CodeGraphReasoningConfig.loadEffective(projectRoot);
             StringBuilder sb = new StringBuilder();
-            CodeGraphLearningRunner runner = new CodeGraphLearningRunner();
-            CodeGraphLearningRunner.LearningSummary summary = runner.run(graphPath, config);
+            CodeGraphLearningProvider.LearningSummary summary = provider.get().run(graphPath, config);
             appendLearningSummary(sb, summary, config);
             return ToolResult.success("learn: " + projectId, sb.toString());
         } catch (Exception e) {

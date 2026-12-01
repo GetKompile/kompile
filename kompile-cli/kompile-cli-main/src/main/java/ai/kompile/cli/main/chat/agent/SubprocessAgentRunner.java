@@ -29,6 +29,7 @@ import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import ai.kompile.cli.main.chat.render.ChatActivityPhase;
+import ai.kompile.cli.main.chat.render.SubagentTranscript;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.render.ThinkingStreamRenderer;
 import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
@@ -40,8 +41,13 @@ import ai.kompile.cli.main.chat.terminal.ScriptPtyProvider;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
+import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
+import ai.kompile.cli.common.metrics.ModelUsageScope;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -88,6 +94,18 @@ public class SubprocessAgentRunner {
         }
     }
 
+    private static final java.util.regex.Pattern TUI_CSI = java.util.regex.Pattern.compile("\033\\[[0-9;?><\\s]*[a-zA-Z~@]");
+    private static final java.util.regex.Pattern TUI_OSC = java.util.regex.Pattern.compile("\033\\][^\007\033]*(?:\007|\033\\\\)");
+    private static final java.util.regex.Pattern TUI_DCS = java.util.regex.Pattern.compile("\033P[^\033]*\033\\\\");
+    private static final java.util.regex.Pattern TUI_CHARSET = java.util.regex.Pattern.compile("\033[()][0-9A-B]");
+    private static final java.util.regex.Pattern TUI_MODE = java.util.regex.Pattern.compile("\033[>=<]");
+    private static final java.util.regex.Pattern TUI_ST = java.util.regex.Pattern.compile("\033\\\\");
+    private static final java.util.regex.Pattern TUI_ESC_ANY = java.util.regex.Pattern.compile("\033.");
+    private static final java.util.regex.Pattern TUI_CONTROL_CHARS = java.util.regex.Pattern.compile("[\\x00-\\x1F\\x7F]+");
+    private static final java.util.regex.Pattern TUI_DECORATIVE_UNICODE = java.util.regex.Pattern.compile(
+            "[\\u2500-\\u259F\\u2800-\\u28FF\u00b7\u2022\u25c6\u25c7\u25cb\u25cf\u25a1\u25a0\u25b8\u25b9\u25ba\u25bb\u25aa\u25ab\u2299\u2297\u2295]");
+    private static final java.util.regex.Pattern TUI_MULTI_SPACE = java.util.regex.Pattern.compile("\\s{2,}");
+
     private String agent;
     private final String workingDir;
     private volatile boolean skipPermissions;
@@ -100,6 +118,61 @@ public class SubprocessAgentRunner {
     /** Optional reminder decoration applied to outbound user prompts. */
     public void setReminderManager(ReminderManager reminderManager) {
         this.reminderManager = reminderManager;
+    }
+
+    /** E1: attach the run's budget; usage events feed it and a tripped budget stops the child. */
+    public void setBudget(SubagentBudget budget) {
+        this.budget = budget;
+    }
+
+    private volatile SubagentUsageJournal usageJournal;
+
+    /**
+     * A subagent run's project token journal: every settled usage report is also journaled
+     * there for the token dashboards. Main-chat passthrough leaves it unset (its session
+     * metrics journal the same usage already).
+     */
+    public void setUsageJournal(SubagentUsageJournal usageJournal) {
+        this.usageJournal = usageJournal;
+    }
+
+    /** Model-turn time this runner has charged so far (0 without a budget). */
+    public long activeMillis() {
+        SubagentBudget b = budget;
+        return b == null ? 0 : b.activeMillis();
+    }
+
+    private void journalUsage(long input, long output, long read, long creation) {
+        SubagentUsageJournal journal = usageJournal;
+        if (journal != null) journal.record(input, output, read, creation);
+    }
+
+    /** The budget termination marker when the run was stopped at its budget, else null. */
+    public String getBudgetNotice() {
+        return budgetNotice;
+    }
+
+    /** The no-output stall termination marker when the run was stopped as hung, else null. */
+    public String getStallNotice() {
+        return stallNotice;
+    }
+
+    /**
+     * True once the harness stopped this run (a token/runtime/session limit, or a no-output
+     * stall). A stopped run must not be restarted by follow-up turns: its limits are spent,
+     * and the termination marker already tells the orchestrator how to continue.
+     */
+    public boolean wasHarnessStopped() {
+        return budgetInterrupted || stallInterrupted;
+    }
+
+    /**
+     * {@link #getBudgetNotice()} with the actual report-posted state known to the caller;
+     * the marker names the limit that tripped (TIME_LIMIT for active runtime).
+     */
+    public String getBudgetNotice(boolean reportPosted) {
+        SubagentBudget b = budget;
+        return budgetInterrupted && b != null ? b.resultMarker(reportPosted) : null;
     }
 
     /** Longest unfinished response line held back for its newline before it streams anyway. */
@@ -136,6 +209,8 @@ public class SubprocessAgentRunner {
     // Multi-turn state
     private volatile boolean firstMessageSent = false;
     private volatile String agentSessionId = null;
+    /** agy's turns ride its ACP server: one long-lived process holds the conversation. */
+    private final AgyAcpSession agyAcp = new AgyAcpSession();
     /** Never use provider-global latest/continue fallbacks when another native session may be active. */
     private volatile boolean exactResumeRequired = false;
 
@@ -156,6 +231,20 @@ public class SubprocessAgentRunner {
     private volatile String blockingNotice;
     /** Why this turn's child was refused or stopped by {@link SubagentContainment}; null otherwise. */
     private volatile String containmentNotice;
+    /** E1: this run's budget; null when the dispatch carried no limits. */
+    private volatile SubagentBudget budget;
+    private volatile boolean budgetInterrupted;
+    private volatile boolean budgetWarned;
+    private volatile String budgetNotice;
+    /** Claude child: per-request usage, so the budget is charged before the closing result. */
+    private volatile ClaudeRequestUsageMeter claudeUsage = new ClaudeRequestUsageMeter();
+    /** Active-runtime clock (parse thread): last event time, and tools currently executing. */
+    private volatile long activeClockNanos;
+    private volatile int toolsRunning;
+    /** No-output backstop: a child that has produced no agent text at all for this long is hung. */
+    static final long NO_OUTPUT_STALL_MINUTES = 10;
+    private volatile boolean stallInterrupted;
+    private volatile String stallNotice;
     /** Whether this turn's response text reached the output consumer as it streamed. */
     private volatile boolean responseStreamed;
 
@@ -181,6 +270,17 @@ public class SubprocessAgentRunner {
 
     // Output consumer — when set, all text output goes through this instead of raw System.out
     private volatile Consumer<String> outputConsumer;
+
+    /**
+     * Typed child conversation fed from the parsed provider events, so a process
+     * view renders this agent through the main transcript projection rather than
+     * its plain log. Null unless the owner asked for one (see {@link #setTranscript}).
+     */
+    private volatile SubagentTranscript transcript;
+    private volatile Runnable transcriptChanged = () -> { };
+    /** Open tool parts as {id, name}, oldest first; only the reader thread touches it. */
+    private final Deque<String[]> openTranscriptTools = new ArrayDeque<>();
+    private long transcriptToolSequence;
 
     // ANSI
     private static final String RESET = "\033[0m";
@@ -208,6 +308,42 @@ public class SubprocessAgentRunner {
 
     public void setInputProvider(Function<String, String> inputProvider) {
         this.inputProvider = inputProvider;
+    }
+
+    /**
+     * Record this agent's prose, reasoning and tool calls into {@code transcript} as
+     * they stream; {@code changed} runs after each recorded event. Provider events
+     * carry no call ids, so tool results pair with the oldest open call of that name.
+     */
+    public void setTranscript(SubagentTranscript transcript, Runnable changed) {
+        this.transcript = transcript;
+        this.transcriptChanged = changed != null ? changed : () -> { };
+    }
+
+    private void recordTranscript(Consumer<SubagentTranscript> update) {
+        SubagentTranscript current = transcript;
+        if (current == null) return;
+        update.accept(current);
+        transcriptChanged.run();
+    }
+
+    private void recordToolStart(String name, String input) {
+        if (transcript == null) return;
+        String id = "tool-" + ++transcriptToolSequence;
+        openTranscriptTools.addLast(new String[]{id, name == null ? "tool" : name});
+        recordTranscript(t -> t.toolStart(id, name == null ? "tool" : name, input == null ? "" : input));
+    }
+
+    private String openTranscriptTool(String name, boolean remove) {
+        Iterator<String[]> open = openTranscriptTools.iterator();
+        String[] match = null;
+        while (open.hasNext()) {
+            String[] candidate = open.next();
+            if (name == null || candidate[1].equals(name)) { match = candidate; break; }
+        }
+        if (match == null) match = openTranscriptTools.peekFirst();
+        if (match != null && remove) openTranscriptTools.remove(match);
+        return match == null ? null : match[0];
     }
 
     /**
@@ -301,6 +437,7 @@ public class SubprocessAgentRunner {
         }
         String binary = resolveHeadlessBinary();
         if (binary == null) return new NativeResult(1, "Native agent not installed: " + agent, null);
+        if (runsOnAcp(agent)) return runHeadlessOnAcp(binary, prompt, timeoutMs, events);
         AtomicReference<String> failure = new AtomicReference<>();
         StringBuilder diagnostic = new StringBuilder();
         Thread stdout = null;
@@ -323,6 +460,7 @@ public class SubprocessAgentRunner {
                 if (closed.get()) return new NativeResult(130, "Native run cancelled", agentSessionId);
                 process = startHeadlessProcess(builder);
                 activeProcess = process;
+                startActiveClock();
             }
             Process child = process;
             // Native interactive input cannot be serviced by this one-turn transport.
@@ -723,6 +861,7 @@ public class SubprocessAgentRunner {
             killProcess(tuiProcess);
             tuiProcess = null;
         }
+        agyAcp.close();
         McpToolInjection.removeTools(injectedSettingsFile);
         injectedSettingsFile = null;
         managedLaunchConfig = null;
@@ -737,6 +876,7 @@ public class SubprocessAgentRunner {
      */
     public void cancel() {
         cancelSignal.set(true);
+        agyAcp.cancel();
         Process p = activeProcess;
         if (p != null && p.isAlive()) {
             killProcess(p);
@@ -776,15 +916,25 @@ public class SubprocessAgentRunner {
         return resolved;
     }
 
+    /**
+     * Forget cached PATH resolutions, so an agent installed moments ago (/install) is
+     * seen at once instead of after the cache TTL.
+     */
+    public static void invalidateAgentBinaryCache() {
+        AGENT_BINARY_CACHE.clear();
+    }
+
     private static String resolveAgentBinaryUncached(String name) {
         // Resolve command name from the registry (matches by name or command),
         // then fall back to using the input directly for unknown agents.
         String binary = requiresManagedOneShot(name) ? "dsh" : name.toLowerCase();
+        AgentProvider registered = null;
         for (AgentProvider agent : CliAgentRegistry.loadAll()) {
             if (agent.getName().equalsIgnoreCase(name)
                     || agent.getCommand().equalsIgnoreCase(name)
                     || agent.getDisplayName().equalsIgnoreCase(name)) {
                 binary = agent.getCommand();
+                registered = agent;
                 break;
             }
         }
@@ -800,7 +950,9 @@ public class SubprocessAgentRunner {
                 }
             }
         }
-        return null;
+        // A vendor installer's directory (e.g. ~/.opencode/bin) reaches PATH only through the
+        // user's shell profile, so a harness installed from this session is found there.
+        return HarnessInstaller.findInInstallDirs(registered);
     }
 
     /**
@@ -859,7 +1011,8 @@ public class SubprocessAgentRunner {
         }
 
         reinjectMissingLaunchConfig();
-        List<String> agentCmd = buildCommand(agentBinary, outboundMessage);
+        boolean acpTurn = runsOnAcp(agent);
+        List<String> agentCmd = acpTurn ? List.of() : buildCommand(agentBinary, outboundMessage);
         boolean managedOneShot = requiresManagedOneShot(agent);
         AtomicReference<String> managedOneShotDiagnostic = new AtomicReference<>();
 
@@ -872,15 +1025,32 @@ public class SubprocessAgentRunner {
         long turnStart = System.currentTimeMillis();
         AtomicBoolean spinnerStopped = new AtomicBoolean(false);
 
+        if (acpTurn) {
+            try {
+                // Over ACP the message leads with what the user typed; their reminders follow it.
+                runAcpTurn(agentBinary, ReminderManager.moveReminderBlockToEnd(outboundMessage),
+                        fullText, toolCalls, metrics, history,
+                        spinner, spinnerStopped, pendingText);
+            } catch (Exception e) {
+                if (!cancelSignal.get()) {
+                    emitLine(renderer.red("\n  Error running agent: " + e.getMessage()));
+                }
+            } finally {
+                spinner.stop();
+            }
+            return finishTurn(turnStart, fullText, toolCalls, history, metrics);
+        }
+
         try {
             // dsh headless has a deliberate stdout/stderr contract: final answer on
             // stdout, potentially sensitive reasoning on stderr. A PTY would merge
             // those streams, so run it directly and drain diagnostics separately.
-            List<String> processCommand = managedOneShot ? agentCmd : wrapWithPty(agentCmd);
+            boolean directStreams = managedOneShot;
+            List<String> processCommand = directStreams ? agentCmd : wrapWithPty(agentCmd);
 
             ProcessBuilder pb = new ProcessBuilder(processCommand);
             pb.directory(new File(workingDir).getAbsoluteFile());
-            pb.redirectErrorStream(!managedOneShot);
+            pb.redirectErrorStream(!directStreams);
 
             Map<String, String> env = pb.environment();
             inheritEnv(env, "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL",
@@ -901,6 +1071,7 @@ public class SubprocessAgentRunner {
                 if (closed.get()) return "";
                 process = pb.start();
                 activeProcess = process;
+                startActiveClock();
                 agentStdin = process.getOutputStream();
             }
             interactiveQueue.clear();
@@ -910,7 +1081,10 @@ public class SubprocessAgentRunner {
                             process, spinner, managedOneShotDiagnostic)
                     : null;
 
-            Thread outputReader = new Thread(() -> {
+            // Usage parsed on the reader thread belongs to the tool invocation that started
+            // this run; carry its scope so ChatSessionMetrics attributes it there.
+            ModelUsageScope.Handle usageScope = ModelUsageScope.current();
+            Thread outputReader = new Thread(ModelUsageScope.bind(usageScope, () -> {
                 try {
                     InputStreamReader isr = new InputStreamReader(
                             process.getInputStream(), StandardCharsets.UTF_8);
@@ -947,16 +1121,21 @@ public class SubprocessAgentRunner {
                 } catch (IOException e) {
                     // Stream closed — expected
                 }
-            }, "emulated-output-reader");
+            }), "emulated-output-reader");
             outputReader.setDaemon(true);
             outputReader.start();
 
             synchronized (waitingThreadLock) { waitingThread = Thread.currentThread(); }
 
+            long waitStart = System.currentTimeMillis();
             try {
                 while (!process.waitFor(200, TimeUnit.MILLISECONDS)) {
                     if (cancelSignal.get()) {
                         killProcess(process);
+                        break;
+                    }
+                    if (noOutputStallDue(waitStart, fullText.length())) {
+                        stopForNoOutputStall(process);
                         break;
                     }
                     PassthroughStreamParser.PassthroughEvent interactiveEvent = interactiveQueue.poll();
@@ -1013,7 +1192,12 @@ public class SubprocessAgentRunner {
             spinner.stop();
             activeProcess = null;
         }
+        return finishTurn(turnStart, fullText, toolCalls, history, metrics);
+    }
 
+    /** The end of every turn: stop notices, history and metrics, the idle prompt. */
+    private String finishTurn(long turnStart, StringBuilder fullText, List<String> toolCalls,
+                              ChatHistory history, ChatSessionMetrics metrics) {
         long turnDuration = System.currentTimeMillis() - turnStart;
 
         if (blockingNotice != null) {
@@ -1124,6 +1308,7 @@ public class SubprocessAgentRunner {
                 Process process = pb.start();
                 tuiProcess = process;
                 activeProcess = process;
+                startActiveClock();
                 agentStdin = process.getOutputStream();
 
                 // Persistent output reader — chunk-based (no line buffering).
@@ -1160,6 +1345,7 @@ public class SubprocessAgentRunner {
             agentStdin.write((outboundMessage + "\n").getBytes(StandardCharsets.UTF_8));
             agentStdin.flush();
             long messageSentAt = System.currentTimeMillis();
+            startActiveClock();
             lastOutputTime.set(messageSentAt);
 
             // Wait for response to complete (stall detection).
@@ -1175,6 +1361,13 @@ public class SubprocessAgentRunner {
                 long sinceLastOutput = System.currentTimeMillis() - lastOutputTime.get();
                 // Require: 15s minimum wait, meaningful text, and 5s of silence
                 if (elapsed > 15_000 && fullText.length() > 0 && sinceLastOutput > 5_000) {
+                    break;
+                }
+                // No-output backstop: the normal stall break needs text a hung child never
+                // produced, so a fully silent child must be stopped independently.
+                if (noOutputStallDue(messageSentAt, fullText.length())) {
+                    stopForNoOutputStall(tuiProcess);
+                    tuiProcess = null;
                     break;
                 }
                 Thread.sleep(200);
@@ -1236,23 +1429,22 @@ public class SubprocessAgentRunner {
     private synchronized void processTuiOutputChunk(String rawChunk) {
         // Aggressive ANSI stripping — covers TUI sequences with space params,
         // ~ terminators, DCS sequences, and stray single-char escapes
-        String stripped = rawChunk
-                .replaceAll("\033\\[[0-9;?><\\s]*[a-zA-Z~@]", "")  // CSI (incl. space params, ~ term)
-                .replaceAll("\033\\][^\007\033]*(?:\007|\033\\\\)", "") // OSC
-                .replaceAll("\033P[^\033]*\033\\\\", "")              // DCS
-                .replaceAll("\033[()][0-9A-B]", "")                  // Character sets
-                .replaceAll("\033[>=<]", "")                          // Mode set
-                .replaceAll("\033\\\\", "")                           // ST
-                .replaceAll("\033.", "");                              // Any remaining ESC + char
+        String stripped = TUI_CSI.matcher(rawChunk).replaceAll("");
+        stripped = TUI_OSC.matcher(stripped).replaceAll("");
+        stripped = TUI_DCS.matcher(stripped).replaceAll("");
+        stripped = TUI_CHARSET.matcher(stripped).replaceAll("");
+        stripped = TUI_MODE.matcher(stripped).replaceAll("");
+        stripped = TUI_ST.matcher(stripped).replaceAll("");
+        stripped = TUI_ESC_ANY.matcher(stripped).replaceAll("");
 
         // Strip control characters
-        stripped = stripped.replaceAll("[\\x00-\\x1F\\x7F]+", " ");
+        stripped = TUI_CONTROL_CHARS.matcher(stripped).replaceAll(" ");
 
         // Strip TUI decorative unicode (box drawing, block elements, braille, bullets)
-        stripped = stripped.replaceAll("[\\u2500-\\u259F\\u2800-\\u28FF\u00b7\u2022\u25c6\u25c7\u25cb\u25cf\u25a1\u25a0\u25b8\u25b9\u25ba\u25bb\u25aa\u25ab\u2299\u2297\u2295]", "");
+        stripped = TUI_DECORATIVE_UNICODE.matcher(stripped).replaceAll("");
 
         // Collapse whitespace and trim
-        stripped = stripped.replaceAll("\\s{2,}", " ").trim();
+        stripped = TUI_MULTI_SPACE.matcher(stripped).replaceAll(" ").trim();
 
         if (stripped.length() < 3) return; // Too short — TUI noise
 
@@ -1318,6 +1510,7 @@ public class SubprocessAgentRunner {
             return;
         }
 
+        if (isClaudeAgent(agentLower)) chargeClaudeRequest(claudeUsage.onLine(line));
         List<PassthroughStreamParser.PassthroughEvent> events = parseAgentLineMulti(agentLower, line);
 
         if (events.isEmpty()) {
@@ -1331,6 +1524,7 @@ public class SubprocessAgentRunner {
                     emitLine("  " + cleaned);
                     responseStreamed = true;
                     fullText.append(cleaned).append("\n");
+                    recordTranscript(t -> t.text("assistant", cleaned + "\n"));
                 }
             }
             return;
@@ -1348,6 +1542,7 @@ public class SubprocessAgentRunner {
                               TerminalRenderer.SpinnerHandle spinner,
                               AtomicBoolean spinnerStopped,
                               StringBuilder pendingText) {
+        accountActiveTime(event);
         if (event instanceof PassthroughStreamParser.SessionInit si) {
             if (si.sessionId() != null) {
                 agentSessionId = si.sessionId();
@@ -1375,6 +1570,7 @@ public class SubprocessAgentRunner {
                     emitLine("");
                 }
                 thinkingStream.accept(tc.text());
+                recordTranscript(t -> t.text("thinking", tc.text()));
             }
             return;
         }
@@ -1383,6 +1579,7 @@ public class SubprocessAgentRunner {
             flushThinkingBurst();
             pendingText.append(tc.text());
             fullText.append(tc.text());
+            recordTranscript(t -> t.text("assistant", tc.text()));
             MonitorDecision decision = evaluateRealtimeText(tc.text(), fullText.toString());
             if (decision.interrupt()) {
                 interruptForMonitor(decision);
@@ -1400,6 +1597,9 @@ public class SubprocessAgentRunner {
             if (stopOnNativeDelegation(tu.name())) {
                 return;
             }
+            // The model finished its response and asks for a tool: a clean turn boundary,
+            // so a limit reached during that response stops the child before the tool runs.
+            enforceAtTurnBoundary();
             MonitorDecision decision = evaluateRealtimeToolUse(tu.name(), tu.input());
             if (decision.interrupt()) {
                 interruptForMonitor(decision);
@@ -1410,6 +1610,7 @@ public class SubprocessAgentRunner {
                 emitLine("");
             }
             emitLine(renderer.renderToolCallStart(tu.name(), tu.input()));
+            recordToolStart(tu.name(), tu.input());
             toolCalls.add(tu.name());
             metrics.recordToolCall(tu.name(), false, 0);
             history.logToolCall(tu.name(), false, 0);
@@ -1427,6 +1628,10 @@ public class SubprocessAgentRunner {
                 emitLine("");
             }
             printExternalToolOutput(toolOutput.output());
+            String openId = openTranscriptTool(currentToolName, false);
+            if (openId != null && toolOutput.output() != null) {
+                recordTranscript(t -> t.toolOutput(openId, toolOutput.output()));
+            }
         } else if (event instanceof PassthroughStreamParser.ToolComplete toolComplete) {
             flushPendingText(pendingText, spinner, spinnerStopped);
             if (spinnerStopped.compareAndSet(false, true)) {
@@ -1438,6 +1643,11 @@ public class SubprocessAgentRunner {
                     ? "exit " + toolComplete.exitCode()
                     : "completed";
             emitLine(renderer.dim("  [" + toolComplete.name() + " " + status + "]"));
+            String completedId = openTranscriptTool(toolComplete.name(), true);
+            if (completedId != null) {
+                recordTranscript(t -> t.toolComplete(completedId,
+                        toolComplete.output() == null ? "" : toolComplete.output(), toolComplete.error()));
+            }
             currentToolName = null;
             updateActivity(getAgentDisplayName() + ": tool complete");
         } else if (event instanceof PassthroughStreamParser.TokenUsage tu) {
@@ -1445,6 +1655,9 @@ public class SubprocessAgentRunner {
                 metrics.recordTokenUsage(tu.inputTokens(), tu.outputTokens(),
                         tu.cacheReadTokens(), tu.cacheCreationTokens());
             }
+            journalUsage(tu.inputTokens(), tu.outputTokens(), tu.cacheReadTokens(), tu.cacheCreationTokens());
+            enforceBudget(tu.inputTokens(), tu.outputTokens(), tu.cacheReadTokens(),
+                    tu.cacheCreationTokens(), tu.inputTokens());
             emitLine("");
             emitLine(renderer.dim("  [tokens: " + FormatUtils.formatNumber(tu.inputTokens())
                     + " in / " + FormatUtils.formatNumber(tu.outputTokens()) + " out"
@@ -1461,6 +1674,18 @@ public class SubprocessAgentRunner {
                     metrics.recordTokenUsage(tc.inputTokens(), tc.outputTokens(),
                             tc.cacheReadTokens(), tc.cacheCreationTokens());
                 }
+                journalUsage(tc.inputTokens(), tc.outputTokens(), tc.cacheReadTokens(), tc.cacheCreationTokens());
+                if (isClaudeAgent(agent.toLowerCase(Locale.ROOT))) {
+                    // The per-request aggregates already charged most of this; the result adds the rest.
+                    chargeClaudeRequest(claudeUsage.onResult(tc.inputTokens(), tc.outputTokens(),
+                            tc.cacheReadTokens(), tc.cacheCreationTokens()));
+                    enforceAtTurnBoundary();
+                } else {
+                    enforceBudget(tc.inputTokens(), tc.outputTokens(), tc.cacheReadTokens(),
+                            tc.cacheCreationTokens(), tc.inputTokens());
+                }
+            } else {
+                enforceAtTurnBoundary();
             }
 
             StringBuilder stats = new StringBuilder();
@@ -1491,6 +1716,123 @@ public class SubprocessAgentRunner {
             currentToolName = null;
             updateActivity(getAgentDisplayName() + ": turn complete");
         }
+    }
+
+    /**
+     * E1 managed-path enforcement: usage events feed the budget on the parse thread; a
+     * WARN is surfaced as a log line, and a tripped budget soft-interrupts the child
+     * (SIGINT escalation — the proven monitor path) so its output up to that point is
+     * kept and the dispatch can report the budget marker.
+     */
+    private void enforceBudget(long input, long output, long read, long creation, long contextTokens) {
+        SubagentBudget b = budget;
+        if (b == null || budgetInterrupted) return;
+        b.recordUsage(input, output, read, creation);
+        if (contextTokens > 0) b.recordContext(contextTokens);
+        enforceAtTurnBoundary();
+    }
+
+    /**
+     * Limits are enforced only where a model turn has just ended (a usage report, a tool
+     * request, the turn's completion) — never mid-generation. A vendor CLI has no channel
+     * to be told to write its report, so at 100% of any limit it is soft-interrupted (the
+     * proven SIGINT path) at that boundary; its output so far is kept and the dispatch
+     * reports the limit's marker to the orchestrator.
+     */
+    private void enforceAtTurnBoundary() {
+        SubagentBudget b = budget;
+        if (b == null || budgetInterrupted) return;
+        SubagentBudget.State state = b.enforce(false);
+        if (state == SubagentBudget.State.WARN) {
+            if (!budgetWarned) {
+                budgetWarned = true;
+                emitLine(renderer.dim("  [budget: " + b.budgetPercent() + "% consumed]"));
+            }
+            return;
+        }
+        if (state.ordinal() >= SubagentBudget.State.CHECKPOINT.ordinal()) {
+            budgetInterrupted = true;
+            budgetNotice = b.resultMarker(false);
+            emitLine(renderer.dim("  [budget: limit reached — stopping the agent at the end of its turn]"));
+            updateActivity(getAgentDisplayName() + ": stopped at its limit");
+            Process p = activeProcess;
+            if (p != null && p.isAlive()) sendSigint(p);
+        }
+    }
+
+    /**
+     * Claude child: charge one request's newly known usage the moment its aggregate arrives,
+     * and enforce at once. Charging only from the closing result let a fast run finish before
+     * any limit was checked (a 60k budget ended at 322%); now the overshoot is one request.
+     */
+    private void chargeClaudeRequest(ClaudeRequestUsageMeter.Charge charge) {
+        SubagentBudget b = budget;
+        if (b == null || budgetInterrupted) return;
+        if (!charge.isEmpty()) b.recordUsage(charge.input(), charge.output(), charge.cacheRead(), charge.cacheCreation());
+        if (charge.contextTokens() > 0) b.recordContext(charge.contextTokens());
+        if (!charge.isEmpty() || charge.contextTokens() > 0) enforceAtTurnBoundary();
+    }
+
+    /** Same dispatch order as {@link #parseAgentLineMulti}: agy/antigravity is matched before claude. */
+    private static boolean isClaudeAgent(String agentLower) {
+        return agentLower.contains("claude")
+                && !agentLower.contains("agy") && !agentLower.contains("antigravity");
+    }
+
+    /** Restart the active-runtime clock: a run or message is starting; idle time before it is free. */
+    private void startActiveClock() {
+        activeClockNanos = System.nanoTime();
+        toolsRunning = 0;
+        // A turn stopped before its result must not shrink the next turn's remainder.
+        claudeUsage = new ClaudeRequestUsageMeter();
+    }
+
+    /**
+     * Active runtime for a vendor CLI: the time between parser events counts while no tool is
+     * running — i.e. the model was generating. Tool execution (ToolUse until its ToolComplete,
+     * or until the model visibly resumes output) is free, as is idle time between messages.
+     */
+    private void accountActiveTime(PassthroughStreamParser.PassthroughEvent event) {
+        SubagentBudget b = budget;
+        long now = System.nanoTime();
+        long since = activeClockNanos;
+        activeClockNanos = now;
+        if (b != null && since > 0 && toolsRunning == 0) b.recordActiveTime((now - since) / 1_000_000L);
+        if (event instanceof PassthroughStreamParser.ToolUse) {
+            toolsRunning++;
+        } else if (event instanceof PassthroughStreamParser.ToolComplete) {
+            toolsRunning = Math.max(0, toolsRunning - 1);
+        } else if (event instanceof PassthroughStreamParser.TextChunk
+                || event instanceof PassthroughStreamParser.ThinkingChunk
+                || event instanceof PassthroughStreamParser.TokenUsage
+                || event instanceof PassthroughStreamParser.TurnComplete) {
+            // The model is producing output again, so whatever tools it ran have finished
+            // (some vendors never emit a completion event).
+            toolsRunning = 0;
+        }
+    }
+
+    /**
+     * No-output backstop predicate: a child that has produced no agent text at all for
+     * {@link #NO_OUTPUT_STALL_MINUTES} minutes is treated as hung. Distinct from the
+     * active-runtime limit, which bounds model-turn time; this bounds the silent prefix,
+     * and unlike the TUI stall break it does not require text that never arrived.
+     */
+    static boolean noOutputStallDue(long sinceMillis, int textLength) {
+        if (textLength > 0) return false;
+        return System.currentTimeMillis() - sinceMillis >= NO_OUTPUT_STALL_MINUTES * 60_000L;
+    }
+
+    /** Fires the no-output backstop: marks the stall, emits the notice, soft-interrupts the child. */
+    private void stopForNoOutputStall(Process process) {
+        stallInterrupted = true;
+        stallNotice = "[subagent stopped: no output for " + NO_OUTPUT_STALL_MINUTES
+                + " minutes — child treated as hung; no progress report was posted; salvage from "
+                + "the transcript or output log]";
+        emitLine(renderer.dim("  [no output for " + NO_OUTPUT_STALL_MINUTES
+                + " minutes — stopping the agent]"));
+        updateActivity(getAgentDisplayName() + ": interrupted at no-output stall");
+        if (process != null && process.isAlive()) sendSigint(process);
     }
 
     private void printExternalToolOutput(String output) {
@@ -1974,6 +2316,146 @@ public class SubprocessAgentRunner {
                 : prependGlobalOptions(command, managedCommandPrefixArguments);
     }
 
+    // ========================================================================
+    // Antigravity (agy) over ACP
+    // ========================================================================
+
+    /**
+     * agy (Antigravity) turns ride its Agent Client Protocol server ({@link AgyAcpSession}):
+     * one long-lived {@code agy acp} process per runner, a {@code session/prompt} per turn.
+     * The prompt travels inside a JSON-RPC frame on stdin, never argv, so a seeded
+     * conversation of any size starts (no E2BIG).
+     */
+    public static boolean runsOnAcp(String agentName) {
+        if (agentName == null) return false;
+        String name = agentName.toLowerCase(Locale.ROOT);
+        return name.contains("agy") || name.contains("antigravity");
+    }
+
+    /**
+     * Ready the agy ACP session for a turn: the server for this runner's launch (permission
+     * bypass, a child's guard workspace, the MCP launch environment), then the conversation
+     * (resumed when this runner holds one, else fresh) on the selected model and thinking
+     * level. Returns the session id.
+     */
+    private String openAgyAcp(String binary) throws AgyAcpSession.NotStartedException {
+        List<String> arguments = new ArrayList<>(AgyAcpSession.serverArguments(skipPermissions));
+        try {
+            // agy's file, shell, search and web tools redirect to Kompile's.
+            arguments.addAll(AgyNativeToolGuard.launchArguments());
+        } catch (IOException e) {
+            throw new AgyAcpSession.NotStartedException("BLOCKED: could not prepare the guard that keeps '"
+                    + agent + "' on Kompile's tools, so it is not launched: " + e.getMessage());
+        }
+        if (SubagentContainment.isChild(extraEnvironment)) {
+            String refusal = SubagentContainment.refusal(agent);
+            if (refusal != null) throw new AgyAcpSession.NotStartedException(refusal);
+            try {
+                arguments.addAll(SubagentContainment.launchArguments(agent));
+            } catch (IOException e) {
+                throw new AgyAcpSession.NotStartedException("BLOCKED: could not prepare the subagent guard for '"
+                        + agent + "', so it is not launched: " + e.getMessage());
+            }
+        }
+        arguments.addAll(managedCommandPrefixArguments);
+        Map<String, String> environment = new TreeMap<>();
+        if (systemPromptManager != null) environment.putAll(systemPromptManager.getExtraEnv(agent));
+        environment.putAll(extraEnvironment);
+        Path launchConfig = mcpLaunchConfig();
+        String identity = String.join("\u0000", arguments) + "|" + environment + "|" + launchConfig;
+        AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, Path.of(workingDir), env -> {
+            env.put("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            env.putAll(environment);
+            McpToolInjection.applyLaunchEnvironment(env, launchConfig);
+            applyChildContainment(env);
+            return List.of();
+        }, identity, skipPermissions);
+        // agy connects the Kompile server in the background; a new server's first turn waits for it.
+        if (launchConfig != null) launch = launch.awaitingKompileTools();
+        boolean canResume = firstMessageSent && agentSessionId != null;
+        String sessionId = agyAcp.open(launch, canResume ? agentSessionId : null);
+        if (canResume && !Objects.equals(agentSessionId, sessionId)) {
+            throw new AgyAcpSession.NotStartedException("agy changed the exact resumed conversation id");
+        }
+        AgentLaunchDefaults.Selection selection = AgentLaunchDefaults.resolve(
+                agent, Path.of(workingDir), modelOverride, thinkingOverride);
+        agyAcp.selectOption("model", selection.model());
+        agyAcp.selectOption("thought_level", selection.thinking());
+        agentSessionId = sessionId;
+        return sessionId;
+    }
+
+    /** {@link #runHeadless} on agy's ACP server: the same events, exit codes and resume contract. */
+    private NativeResult runHeadlessOnAcp(String binary, String prompt, long timeoutMs,
+                                          Consumer<PassthroughStreamParser.PassthroughEvent> events) {
+        containmentNotice = null;
+        boolean childLaunch = SubagentContainment.isChild(extraEnvironment);
+        cancelSignal.set(false);
+        try {
+            reinjectMissingLaunchConfig();
+            String sessionId = openAgyAcp(binary);
+            events.accept(new PassthroughStreamParser.SessionInit(sessionId));
+            agyAcp.setRawLineObserver(childLaunch
+                    ? line -> failOnContainment(SubagentContainment.violationInLine(agent, line)) : null);
+            agyAcp.prompt(prompt, acpEvent -> {
+                PassthroughStreamParser.PassthroughEvent event = AgyAcpEvents.toPassthrough(acpEvent);
+                if (childLaunch && event instanceof PassthroughStreamParser.ToolUse use) {
+                    failOnContainment(SubagentContainment.violation(agent, use.name()));
+                }
+                events.accept(event);
+            }, cancelSignal::get, timeoutMs > 0 ? timeoutMs : 300_000L);
+            firstMessageSent = true;
+            return new NativeResult(0, null, agentSessionId);
+        } catch (AgyAcpSession.TurnFailedException e) {
+            String notice = containmentNotice;
+            boolean cancelled = e.kind() == AgyAcpSession.TurnFailedException.Kind.CANCELLED
+                    && cancelSignal.get() && notice == null;
+            return new NativeResult(cancelled ? 130 : 1, notice != null ? notice : e.getMessage(), agentSessionId);
+        } catch (AgyAcpSession.NotStartedException e) {
+            return new NativeResult(1, e.getMessage(), agentSessionId);
+        } catch (RuntimeException e) {
+            return new NativeResult(1, "Could not run native agent: " + e.getMessage(), agentSessionId);
+        } finally {
+            agyAcp.setRawLineObserver(null);
+        }
+    }
+
+    /**
+     * One rendered {@link #runMessage} turn on agy's ACP server. Events go through
+     * {@link #processEvent} exactly like a parsed stream line, so rendering, history,
+     * metrics and the native-delegation stop are the shared ones. A cancel, an enforcer
+     * interrupt, a containment stop or the no-output backstop sends {@code session/cancel}.
+     */
+    private void runAcpTurn(String binary, String message, StringBuilder fullText, List<String> toolCalls,
+                            ChatSessionMetrics metrics, ChatHistory history,
+                            TerminalRenderer.SpinnerHandle spinner, AtomicBoolean spinnerStopped,
+                            StringBuilder pendingText) throws Exception {
+        String sessionId = openAgyAcp(binary);
+        processEvent(new PassthroughStreamParser.SessionInit(sessionId), fullText, toolCalls, metrics,
+                history, spinner, spinnerStopped, pendingText);
+        boolean child = SubagentContainment.isChild(extraEnvironment);
+        ModelUsageScope.Handle usageScope = ModelUsageScope.current();
+        agyAcp.setRawLineObserver(line -> {
+            lastOutputTime.set(System.currentTimeMillis());
+            if (child) stopForContainment(SubagentContainment.violationInLine(agent, line));
+        });
+        try {
+            // No time limit and no no-output stop: the turn ends when agy ends it, the run is
+            // cancelled or interrupted, or agy exits (which ends the turn on its own).
+            agyAcp.prompt(message, event -> ModelUsageScope.bind(usageScope, () -> processEvent(
+                            AgyAcpEvents.toPassthrough(event), fullText, toolCalls, metrics, history, spinner,
+                            spinnerStopped, pendingText)).run(),
+                    () -> cancelSignal.get() || monitorSoftInterrupt || blockingNotice != null, 0L);
+        } catch (AgyAcpSession.TurnFailedException e) {
+            boolean stopped = cancelSignal.get() || monitorSoftInterrupt || blockingNotice != null;
+            if (!stopped) throw new IllegalStateException(e.getMessage(), e);
+        } finally {
+            agyAcp.setRawLineObserver(null);
+            thinkingStream.flush();
+            flushPendingText(pendingText, spinner, spinnerStopped);
+        }
+    }
+
     /**
      * Insert provider-global options immediately after the executable and before its subcommand.
      * Codex requires invocation-level {@code -c} overrides in this position for both
@@ -1994,7 +2476,8 @@ public class SubprocessAgentRunner {
      * Build the same provider-aware one-shot command used by managed terminals.
      * MCP subagents use this too so Codex/OpenCode/Gemini/Qwen receive the same
      * prompt flags, JSON output mode, permission bypass flags, and system-prompt
-     * arguments as the interactive managed UI path.
+     * arguments as the interactive managed UI path. agy has no per-turn command:
+     * its turns ride the ACP server ({@link #runsOnAcp}).
      */
     public static List<String> buildManagedCommand(String agentName, String binary, String message,
                                                    boolean firstMessageSent, String agentSessionId,
@@ -2022,21 +2505,10 @@ public class SubprocessAgentRunner {
             cmd.add("--profile");
             cmd.add("headless");
             cmd.add(message);
-        } else if (name.contains("agy") || name.contains("antigravity")) {
-            // Antigravity managed headless: `-p <message> --output-format stream-json`.
-            // Agy's usage/status metadata is cumulative per session, and each turn's
-            // text rides the result envelope — see PassthroughStreamParser.parseAgyLine.
-            cmd.addAll(AgentLaunchDefaults.commandArguments(
-                    agent, model, thinking, AgentLaunchDefaults.LaunchMode.MANAGED));
-            cmd.add("-p");
-            cmd.add(message);
-            cmd.add("--output-format");
-            cmd.add("stream-json");
-            AgentFlagOverrides.addPermissionBypassFlags(cmd, agent, skipPermissions, resolvedWorkingDir);
-            if (firstMessageSent && agentSessionId != null) {
-                cmd.add("--conversation");
-                cmd.add(agentSessionId);
-            }
+        } else if (runsOnAcp(name)) {
+            // No per-turn agy command exists: agy's turns are session/prompt calls on its
+            // ACP server (AgyAcpSession). Building one would bypass that transport.
+            throw new IllegalStateException("agy turns ride its ACP server (agy acp), not a per-turn command");
         } else if (name.contains("claude")) {
             cmd.addAll(AgentLaunchDefaults.commandArguments(
                     agent, model, thinking, AgentLaunchDefaults.LaunchMode.MANAGED));

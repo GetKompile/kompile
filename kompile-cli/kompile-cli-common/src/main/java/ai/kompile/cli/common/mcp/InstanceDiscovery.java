@@ -39,9 +39,8 @@ import java.util.List;
  */
 public class InstanceDiscovery {
 
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(2))
-            .build();
+    private static final HttpClient HTTP_CLIENT =
+            ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(Duration.ofSeconds(2));
 
     /**
      * Discovers a running kompile app instance with MCP support.

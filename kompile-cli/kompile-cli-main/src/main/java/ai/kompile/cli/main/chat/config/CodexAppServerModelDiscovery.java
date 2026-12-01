@@ -5,7 +5,10 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
+import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -33,6 +36,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /**
  * Discovers the authenticated Codex catalog from the official app-server
@@ -49,7 +53,10 @@ final class CodexAppServerModelDiscovery {
     }
 
     static ModelDiscovery.Result discover(ModelDiscovery.Context context) {
-        String executable = System.getProperty("kompile.codex.executable", "codex");
+        String executable = resolveCodexExecutable(
+                System.getProperty("kompile.codex.executable"),
+                SubprocessAgentRunner::resolveAgentBinary,
+                name -> HarnessInstaller.ensureInstalled(name, System.out::println));
         LaunchSpec launch = appServerCommand(executable);
         if (!launch.available()) {
             return ModelDiscovery.Result.failure(
@@ -58,6 +65,29 @@ final class CodexAppServerModelDiscovery {
                     List.of(ATTEMPTED_RESOURCE));
         }
         return discover(context, launch.command(), launch.environment());
+    }
+
+    /**
+     * Resolve the Codex executable for on-demand model discovery.
+     *
+     * <p>An explicit {@code kompile.codex.executable} property wins untouched (used by tests
+     * and custom installations). Otherwise we resolve an already-installed binary on PATH or
+     * in Codex's installer directory, and if it is not installed yet we trigger an in-harness
+     * download via {@link HarnessInstaller#ensureInstalled} so picking OpenAI/Codex in the
+     * setup or model wizard works without a separate manual install step.</p>
+     */
+    static String resolveCodexExecutable(
+            String configuredExecutable,
+            Function<String, String> binaryResolver,
+            Function<String, String> autoInstaller) {
+        if (configuredExecutable != null && !configuredExecutable.isBlank()) {
+            return configuredExecutable;
+        }
+        String resolved = binaryResolver.apply("codex");
+        if (resolved == null && autoInstaller != null) {
+            resolved = autoInstaller.apply("codex");
+        }
+        return resolved != null && !resolved.isBlank() ? resolved : "codex";
     }
 
     static LaunchSpec appServerCommand(String executable) {
@@ -271,7 +301,7 @@ final class CodexAppServerModelDiscovery {
             ProcessBuilder processBuilder = new ProcessBuilder(List.copyOf(command))
                     .redirectErrorStream(false);
             processBuilder.environment().putAll(environment);
-            discoveryHome = Files.createTempDirectory("kompile-codex-model-discovery-");
+            discoveryHome = SessionTmpPaths.createTempDirectory("kompile-codex-model-discovery-");
             processBuilder.environment().put(CODEX_HOME_ENV, discoveryHome.toString());
             process = processBuilder.start();
             BlockingQueue<ReadEvent> events = new LinkedBlockingQueue<>();

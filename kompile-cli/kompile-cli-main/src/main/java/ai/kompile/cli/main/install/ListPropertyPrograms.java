@@ -16,7 +16,6 @@
 
 package ai.kompile.cli.main.install;
 
-import org.nd4j.common.io.ClassPathResource;
 import picocli.CommandLine;
 
 import java.io.InputStream;
@@ -32,15 +31,15 @@ public class ListPropertyPrograms implements Callable<Integer> {
 
     @Override
     public Integer call() throws Exception {
-        ClassPathResource classPathResource = new ClassPathResource("programs." + platformName + ".properties");
-        if(!classPathResource.exists()) {
-            System.err.println("Unable to list programs for platform " + platformName);
-            return 1;
-        }
-        try(InputStream is = classPathResource.getInputStream()) {
+        String resourceName = "programs." + platformName + ".properties";
+        try (InputStream is = ListPropertyPrograms.class.getClassLoader().getResourceAsStream(resourceName)) {
+            if (is == null) {
+                System.err.println("Unable to list programs for platform " + platformName);
+                return 1;
+            }
             Properties properties = new Properties();
             properties.load(is);
-            if(properties.contains(platformName + ".programs")) {
+            if (properties.containsKey(platformName + ".programs")) {
                 System.out.println("Available programs are: " + properties.getProperty(platformName + ".programs"));
             }
         }

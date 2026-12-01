@@ -190,6 +190,122 @@ class DirectLlmClientFailureClassificationTest {
     }
 
     @Test
+    void zaiBare1210IsAlwaysAParameterDefectNeverAnInventedOverflow() throws Exception {
+        String bare = "{\"error\":{\"code\":\"1210\","
+                + "\"message\":\"Invalid API parameter, please check the documentation.\","
+                + "\"request_id\":\"req-1210\"}}";
+        // First turn of the session: no size history at all.
+        try (var fixture = new Fixture("zai", 400, bare, false)) {
+            var result = fixture.run();
+            assertEquals(PROVIDER_ERROR, result.failureKind, result.text);
+            assertTrue(result.text.contains("Invalid API parameter"), result.text);
+            assertEquals(1, fixture.requests.get());
+        }
+        // The retired heuristics reclassified a bare 1210 as an overflow once a
+        // large request had been accepted, or when the estimate reached the window
+        // it was measured against — i.e. on the normal growth path. Z.AI's live
+        // over-length rejection is code 1261 with its own wording, so no size
+        // signal may invent an overflow and compact away a real parameter defect.
+        String ok = event("{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}")
+                + event("[DONE]");
+        try (var fixture = new Fixture("zai", 200, ok, false)) {
+            fixture.client.setContextWindowTokens(8);
+            fixture.client.addToHistory("user", "z".repeat(40_000));
+            assertTrue(fixture.run().text.contains("ok"));
+            fixture.respond(400, bare);
+            var result = fixture.run();
+            assertEquals(PROVIDER_ERROR, result.failureKind, result.text);
+            assertTrue(result.text.contains("Invalid API parameter"), result.text);
+            assertFalse(result.canRetryAfterContextOverflow(), result.text);
+            assertEquals(0, fixture.client.learnedContextWindowTokens(),
+                    "a parameter defect teaches nothing about the enforced limit");
+        }
+    }
+
+    @Test
+    void zaiOverLengthRejectionIsLearnedAndSurvivesACompactionRebuild() throws Exception {
+        String bare = "{\"error\":{\"code\":\"1210\","
+                + "\"message\":\"Invalid API parameter, please check the documentation.\","
+                + "\"request_id\":\"req-1210-learned\"}}";
+        // Z.AI's real over-length rejection, verified live 2026-11-24 against the
+        // coding endpoint (a ~1.5M-token prompt): code 1261, "Prompt exceeds max
+        // length". The generic 1210 is a PARAMETER rejection instead.
+        String overLength = "{\"error\":{\"code\":\"1261\","
+                + "\"message\":\"Prompt exceeds max length\"}}";
+        String ok = event("{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}")
+                + event("[DONE]");
+        try (var fixture = new Fixture("zai", 200, ok, false)) {
+            fixture.client.setContextWindowTokens(1_000_000);
+            fixture.client.addToHistory("user", "z".repeat(40_000));
+            assertTrue(fixture.run().text.contains("ok"));
+            assertEquals(0, fixture.client.learnedContextWindowTokens(),
+                    "an accepted request teaches nothing about the enforced limit");
+
+            fixture.client.addToHistory("user", "q".repeat(40_000));
+            fixture.respond(400, overLength);
+            var rejected = fixture.run();
+            assertEquals(CONTEXT_OVERFLOW, rejected.failureKind, rejected.text);
+            assertTrue(rejected.canRetryAfterContextOverflow(), rejected.text);
+            long learned = fixture.client.learnedContextWindowTokens();
+            assertEquals(fixture.client.lastRequestEstimateTokens(), learned);
+            assertTrue(learned > 5_000, "the rejected request must be large: " + learned);
+
+            // A compaction rebuild keeps the learned bound: the limit is a
+            // property of the endpoint, not of the history.
+            fixture.client.clearHistoryForProviderSwitch();
+            assertEquals(learned, fixture.client.learnedContextWindowTokens());
+
+            // A bare 1210 is a parameter defect: it must surface verbatim, never
+            // as an invented overflow that would compact the session and hide the
+            // real cause, and it must not shrink the learned bound.
+            fixture.respond(400, bare);
+            var small = fixture.run();
+            assertEquals(PROVIDER_ERROR, small.failureKind, small.text);
+            assertTrue(small.text.contains("Invalid API parameter"), small.text);
+            assertEquals(learned, fixture.client.learnedContextWindowTokens(),
+                    "a parameter defect must not shrink the learned bound");
+
+            fixture.client.clearHistory();
+            assertEquals(0, fixture.client.learnedContextWindowTokens(),
+                    "a new session re-learns the limit");
+        }
+    }
+
+    @Test
+    void rejectedProviderExchangeIsDumpedForPostMortem() throws Exception {
+        String bare = "{\"error\":{\"code\":\"1210\","
+                + "\"message\":\"Invalid API parameter, please check the documentation.\","
+                + "\"request_id\":\"req-dump-1210\"}}";
+        try (var fixture = new Fixture("zai", 400, bare, false)) {
+            fixture.client.setContextWindowTokens(1_000_000);
+            assertEquals(PROVIDER_ERROR, fixture.run().failureKind);
+        }
+        java.nio.file.Path dir = ai.kompile.cli.common.KompileHome.homeDirectory().toPath()
+                .resolve("logs").resolve("llm-failures");
+        try (var dumps = java.nio.file.Files.list(dir)) {
+            var mine = dumps.filter(java.nio.file.Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith("-zai-400.json"))
+                    .filter(path -> {
+                        try {
+                            return java.nio.file.Files.readString(path, StandardCharsets.UTF_8)
+                                    .contains("req-dump-1210");
+                        } catch (java.io.IOException e) {
+                            return false;
+                        }
+                    })
+                    .toList();
+            assertEquals(1, mine.size(), mine.toString());
+            String dump = java.nio.file.Files.readString(mine.get(0), StandardCharsets.UTF_8);
+            // The wire body is what makes an unnamed provider code diagnosable.
+            assertTrue(dump.contains("\"messages\""), dump);
+            assertTrue(dump.contains("\"statusCode\" : 400"), dump);
+            assertTrue(dump.contains("\"provider\" : \"zai\""), dump);
+            assertTrue(dump.contains("Invalid API parameter"), dump);
+            assertFalse(dump.contains("Bearer "), "credentials must never reach the dump");
+        }
+    }
+
+    @Test
     void diagnosticMetadataIsOptionalBoundedAndAllowlisted() {
         var empty = java.net.http.HttpHeaders.of(Map.of(), (name, value) -> true);
         assertEquals("", ProviderResponseFailure.diagnostics("{\"error\":{\"message\":\"ordinary\"}}", empty));
@@ -336,18 +452,22 @@ class DirectLlmClientFailureClassificationTest {
         final AtomicInteger requests = new AtomicInteger();
         final AtomicInteger refreshes = new AtomicInteger();
         final java.util.List<String> requestBodies = new java.util.concurrent.CopyOnWriteArrayList<>();
+        volatile int status;
+        volatile String body;
         Fixture(String provider, int status, String body, boolean refreshFails) throws Exception {
             this(provider, status, body, refreshFails, Map.of());
         }
         Fixture(String provider, int status, String body, boolean refreshFails, Map<String, String> headers) throws Exception {
+            this.status = status;
+            this.body = body;
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/", exchange -> {
                 requests.incrementAndGet();
                 requestBodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().set("Content-Type", status == 200 ? "text/event-stream" : "application/json");
+                byte[] bytes = this.body.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", this.status == 200 ? "text/event-stream" : "application/json");
                 headers.forEach((name, value) -> exchange.getResponseHeaders().set(name, value));
-                exchange.sendResponseHeaders(status, bytes.length);
+                exchange.sendResponseHeaders(this.status, bytes.length);
                 try (var output = exchange.getResponseBody()) { output.write(bytes); }
             });
             server.start();
@@ -363,6 +483,11 @@ class DirectLlmClientFailureClassificationTest {
             };
             client = new DirectLlmClient(config, new ObjectMapper(), POLICY);
             client.setOutputConsumer(ignored -> {});
+        }
+        /** Swap the scripted response for the next request on the same session. */
+        void respond(int status, String body) {
+            this.status = status;
+            this.body = body;
         }
         DirectLlmClient.StreamResult run() { return client.streamChat("hello", "system", null, null); }
         @Override public void close() { client.close(); server.stop(0); }

@@ -16,7 +16,9 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.main.chat.config.ModelPriceCatalog;
 import ai.kompile.cli.main.chat.harness.TaskOutcome;
+import ai.kompile.cli.main.usage.QuotaReading;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -25,11 +27,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Comprehensive session metrics tracking for chat sessions.
@@ -42,6 +47,8 @@ public class ChatSessionMetrics {
     private final Instant sessionStart;
     private String provider;
     private String model;
+    /** The model the provider last said served a request (Claude Code's stream); null until it names one. */
+    private volatile String servedModel;
     private String agentName;
     private boolean ragEnabled;
     
@@ -128,11 +135,42 @@ public class ChatSessionMetrics {
     // Per-turn log for detailed analysis
     private final List<TurnMetric> turnLog = Collections.synchronizedList(new ArrayList<>());
 
+    /** Snapshot of the active user turn for child/judge journal attribution. */
+    public record UsageTurn(Instant at, String message) { }
+
     // Timestamped per-request usage for the project token timeline (null = not journaled)
     private volatile Path usageJournal;
     private volatile String usageProjectDirectory;
+    private volatile String usageParentSessionId;
+    private volatile String usageQuerySource;
+    private volatile Supplier<UsageTurn> usageTurnSupplier;
     private volatile boolean usageJournalWarned;
     private final Object usageJournalLock = new Object();
+    /** The user message the next journaled requests answer; guarded by {@link #usageJournalLock}. */
+    private Instant usageTurnAt;
+    private String usageTurnMessage;
+    // The route's journal source: claude-code for a Claude Code CLI chat, kompile otherwise.
+    private volatile String usageSource = TokenUsageJournal.Detail.SOURCE_KOMPILE;
+    // The vendor account the route's requests are charged to (UsageAccounts key); null = unknown.
+    private volatile String usageAccount;
+    // Cache-write lifetimes the provider reported for the next usage (see recordCacheWriteTtl).
+    private final AtomicLong pendingCacheWrite5m = new AtomicLong(0);
+    private final AtomicLong pendingCacheWrite1h = new AtomicLong(0);
+    /** The cost the provider reported for the next {@link #recordTokenUsage} call; null when none. */
+    private final AtomicReference<Double> pendingVendorCost = new AtomicReference<>();
+    private final AtomicReference<TokenUsageJournal.PlanCharge> pendingPlanCharge = new AtomicReference<>();
+    // What the priced requests cost. An unpriced request adds no dollars: it is counted, never shown as $0.
+    private final Object costLock = new Object();
+    private double costUsd;
+    private int pricedRequests;
+    private int unpricedRequests;
+    // The priced USD per account charged ("" = not known), so a plan's list-price estimate stays out of the $ shown.
+    private final Map<String, Double> costByAccount = new HashMap<>();
+    // Accounts a vendor reported quota windows for: they are on a plan, not charged per token.
+    private final Set<String> planAccounts = ConcurrentHashMap.newKeySet();
+    // The newest quota reading for the active route; null before the first or after a route switch.
+    private volatile QuotaReading quotaReading;
+    private volatile Runnable usageRecordedListener;
 
     public ChatSessionMetrics(String sessionId) {
         this.sessionId = sessionId;
@@ -145,7 +183,26 @@ public class ChatSessionMetrics {
 
     public void setProvider(String provider) { this.provider = provider; }
     public String getProvider() { return provider; }
-    public void setModel(String model) { this.model = model; }
+    public void setModel(String model) {
+        // A model switch asks for another model: the one served before no longer answers for it.
+        if (!Objects.equals(this.model, model)) this.servedModel = null;
+        this.model = model;
+    }
+
+    /**
+     * The model the provider says served the next usage, when it names one: a configured alias
+     * ({@code opus}, {@code default}) is journaled as the model that ran, with the alias kept as
+     * the requested name. Blank leaves it unchanged.
+     */
+    public void setServedModel(String served) {
+        if (served != null && !served.isBlank()) this.servedModel = served.strip();
+    }
+
+    /** The model usage is journaled and priced under: the served one when reported, else the configured one. */
+    private String usageModel() {
+        String served = servedModel;
+        return served != null ? served : model;
+    }
     public String getModel() { return model; }
     public void setAgentName(String agentName) { this.agentName = agentName; }
     public void setRagEnabled(boolean ragEnabled) { this.ragEnabled = ragEnabled; }
@@ -174,7 +231,64 @@ public class ChatSessionMetrics {
     // Turn tracking
     // ========================================================================
 
+    /**
+     * Stamps every request journaled from now on with this user message (its arrival time and a
+     * preview), so {@code /cost turns} can say what each message cost. Changes no counter: a route
+     * that counts its turns elsewhere calls this alone.
+     */
+    public void beginUsageTurn(String message) {
+        String preview = TokenUsageJournal.Detail.promptPreview(message);
+        synchronized (usageJournalLock) {
+            usageTurnAt = Instant.now();
+            usageTurnMessage = preview;
+        }
+    }
+
+    /** When the user message the current requests answer arrived; null before the first. */
+    public Instant getUsageTurnAt() {
+        synchronized (usageJournalLock) { return usageTurnAt; }
+    }
+
+    /**
+     * The vendor account later requests are charged to, as the route reports it: Claude Code's
+     * session log for its route, the credential's own ids for Kompile's client. Null clears it.
+     */
+    public void setUsageAccount(String account) {
+        this.usageAccount = account == null || account.isBlank() ? null : account;
+    }
+
+    public String getUsageAccount() { return usageAccount; }
+
+    /**
+     * The active route's newest quota reading (the sampler's, taken at each user message); null
+     * clears it. An account with quota windows is on a plan: its requests' list-price estimate
+     * leaves {@link #costSummary()}, and the live summary shows the vendor's own % instead.
+     */
+    public void setQuotaReading(QuotaReading reading) {
+        this.quotaReading = reading;
+        if (reading != null && !reading.windows().isEmpty()) {
+            String account = reading.account() != null ? reading.account() : usageAccount;
+            if (account != null) planAccounts.add(account);
+        }
+        fireChange();
+    }
+
+    public QuotaReading getQuotaReading() { return quotaReading; }
+
+    /**
+     * The quota the chat is spending right now, e.g. {@code max 5-hour 12% · 7-day 48% · 7-day resets
+     * Thu 14:00}; empty when the route has no quota reading or the reading is another account's.
+     */
+    public String quotaSummary() {
+        QuotaReading reading = quotaReading;
+        if (reading == null) return "";
+        String account = usageAccount;
+        if (reading.account() != null && account != null && !reading.account().equals(account)) return "";
+        return reading.liveSummary(ZoneId.systemDefault(), Instant.now());
+    }
+
     public void recordUserTurn(String message) {
+        beginUsageTurn(message);
         userTurns.incrementAndGet();
         estimatedInputChars.addAndGet(message.length());
         fireChange();
@@ -204,6 +318,18 @@ public class ChatSessionMetrics {
     // ========================================================================
 
     public void recordTokenUsage(long input, long output, long cacheRead, long cacheCreation) {
+        // A lifetime split the provider reported just before this usage belongs to it.
+        recordTokenUsage(input, output, cacheRead, cacheCreation,
+                pendingCacheWrite5m.getAndSet(0), pendingCacheWrite1h.getAndSet(0));
+    }
+
+    /**
+     * Usage whose cache writes the provider split by lifetime: {@code cacheWrite5m} and
+     * {@code cacheWrite1h} are the writes it reported with each lifetime (0 when it reported none).
+     * The writes not split are priced at the route's default lifetime.
+     */
+    public void recordTokenUsage(long input, long output, long cacheRead, long cacheCreation,
+                                 long cacheWrite5m, long cacheWrite1h) {
         if (input > 0) inputTokens.addAndGet(input);
         if (output > 0) outputTokens.addAndGet(output);
         if (cacheRead > 0) cacheReadTokens.addAndGet(cacheRead);
@@ -213,9 +339,118 @@ public class ChatSessionMetrics {
         // attributed to the active tool invocation. Without a scope this is a no-op —
         // the host conversation ledger stays the single source for unattributed usage.
         ai.kompile.cli.common.metrics.ModelUsageScope.capture(
-                provider, model, input, output, cacheRead, cacheCreation);
-        journalTokenUsage(input, output, cacheRead, cacheCreation);
+                provider, usageModel(), input, output, cacheRead, cacheCreation);
+        long write = Math.max(0, cacheCreation);
+        long w5 = Math.min(write, Math.max(0, cacheWrite5m));
+        long w1 = Math.min(write - w5, Math.max(0, cacheWrite1h));
+        Double vendorCost = pendingVendorCost.getAndSet(null);
+        TokenUsageJournal.PlanCharge planCharge = pendingPlanCharge.getAndSet(null);
+        journalTokenUsage(input, output, cacheRead, cacheCreation, w5, w1, vendorCost, planCharge);
+        accountCost(Math.max(0, input), Math.max(0, output), Math.max(0, cacheRead), write, w5, w1, vendorCost);
+        Runnable recorded = usageRecordedListener;
+        if (recorded != null) {
+            try {
+                recorded.run();
+            } catch (RuntimeException failed) {
+                // Accounting must never disturb the model call path.
+            }
+        }
         fireChange();
+    }
+
+    /**
+     * Called after each request's usage is recorded, on the thread that reported it (a provider's
+     * reader thread for Claude Code): the chat refreshes its quota reading during long turns.
+     */
+    public void setUsageRecordedListener(Runnable listener) {
+        this.usageRecordedListener = listener;
+    }
+
+    /**
+     * The cache writes of the next {@link #recordTokenUsage} call, split by the lifetime the
+     * provider reported. Called right before that usage; a usage without a split is priced at
+     * the route's default lifetime.
+     */
+    public void recordCacheWriteTtl(long cacheWrite5m, long cacheWrite1h) {
+        pendingCacheWrite5m.set(Math.max(0, cacheWrite5m));
+        pendingCacheWrite1h.set(Math.max(0, cacheWrite1h));
+    }
+
+    /**
+     * What the provider says the next {@link #recordTokenUsage} call cost, in USD. It is journaled
+     * with that usage, and prices it when the price table has no rule for the route.
+     */
+    public void recordVendorCost(double usd) {
+        if (Double.isFinite(usd) && usd >= 0) pendingVendorCost.set(usd);
+    }
+
+    /**
+     * Who paid for the next {@link #recordTokenUsage} call and what it counted against a plan's
+     * limits, as the provider reported it; journaled with that usage.
+     */
+    public void recordPlanCharge(String billingSource, Double allowanceUsd) {
+        pendingPlanCharge.set(TokenUsageJournal.PlanCharge.of(billingSource, allowanceUsd));
+    }
+
+    /** Where this chat's usage comes from for journal and pricing: {@code claude-code} or {@code kompile}. */
+    public void setUsageSource(String source) {
+        this.usageSource = source == null || source.isBlank() ? TokenUsageJournal.Detail.SOURCE_KOMPILE : source;
+    }
+
+    public String getUsageSource() { return usageSource; }
+
+    private void accountCost(long input, long output, long cacheRead, long cacheWrite, long w5, long w1,
+                             Double vendorCost) {
+        if (input + output + cacheRead + cacheWrite == 0) return;
+        Optional<ModelPriceCatalog.Cost> cost = ModelPriceCatalog.shared().price(provider, usageModel(), usageSource,
+                input, output, cacheRead, w5, w1, Math.max(0, cacheWrite - w5 - w1));
+        Double usd = cost.isPresent() ? Double.valueOf(cost.get().totalUsd()) : vendorCost;
+        String account = usageAccount == null ? "" : usageAccount;
+        synchronized (costLock) {
+            if (usd != null) {
+                costUsd += usd;
+                pricedRequests++;
+                costByAccount.merge(account, usd, Double::sum);
+            } else {
+                unpricedRequests++;
+            }
+        }
+    }
+
+    /** USD the priced requests cost; unpriced requests add nothing (see {@link #getUnpricedRequestCount()}). */
+    public double getCostUsd() {
+        synchronized (costLock) { return costUsd; }
+    }
+
+    public int getPricedRequestCount() {
+        synchronized (costLock) { return pricedRequests; }
+    }
+
+    /** Requests the price table has no rate for: their cost is unknown, never $0. */
+    public int getUnpricedRequestCount() {
+        synchronized (costLock) { return unpricedRequests; }
+    }
+
+    /**
+     * {@code $x.xxxx} of the priced requests charged per token, with {@code (+N unpriced)} when some
+     * had no price; empty when none priced. Requests on a plan account (one with quota windows) are
+     * left out: a subscription is not billed per token, so its list-price estimate is not a cost.
+     */
+    public String costSummary() {
+        double usd = 0;
+        boolean perToken = false;
+        int priced, unpriced;
+        synchronized (costLock) {
+            for (Map.Entry<String, Double> charged : costByAccount.entrySet()) {
+                if (planAccounts.contains(charged.getKey())) continue;
+                usd += charged.getValue();
+                perToken = true;
+            }
+            priced = pricedRequests;
+            unpriced = unpricedRequests;
+        }
+        if (priced == 0 || !perToken) return "";
+        return String.format(Locale.ROOT, "$%.4f", usd) + (unpriced > 0 ? " (+" + unpriced + " unpriced)" : "");
     }
 
     /**
@@ -229,15 +464,55 @@ public class ChatSessionMetrics {
         this.usageJournal = journal;
     }
 
-    private void journalTokenUsage(long input, long output, long cacheRead, long cacheCreation) {
+    /**
+     * Journal child/supervisory requests (such as judge lanes) under their owning session so
+     * {@code /cost} and {@code /judge cost} roll them up separately from main chat and subagents.
+     */
+    public void enableChildUsageJournal(Path journal, Path projectDirectory, String parentSessionId,
+                                        String querySource,
+                                        Supplier<UsageTurn> turnSupplier) {
+        this.usageParentSessionId = parentSessionId;
+        this.usageQuerySource = querySource;
+        this.usageTurnSupplier = turnSupplier;
+        enableUsageJournal(journal, projectDirectory);
+    }
+
+    /** Current user turn snapshot (safe for judge lanes to attribute verdicts to the active turn). */
+    public UsageTurn currentUsageTurn() {
+        synchronized (usageJournalLock) {
+            return usageTurnAt == null ? null : new UsageTurn(usageTurnAt, usageTurnMessage);
+        }
+    }
+
+    private void journalTokenUsage(long input, long output, long cacheRead, long cacheCreation,
+                                   long cacheWrite5m, long cacheWrite1h, Double vendorCost,
+                                   TokenUsageJournal.PlanCharge planCharge) {
         Path journal = usageJournal;
         if (journal == null || Math.max(0, input) + Math.max(0, output)
                 + Math.max(0, cacheRead) + Math.max(0, cacheCreation) == 0) return;
+        String served = usageModel();
+        // The name asked for is kept whenever the provider named what served it, the same model
+        // included: that pair is the evidence a later request under the name reads (ModelAliases).
+        String asked = servedModel != null ? model : null;
         try {
             synchronized (usageJournalLock) {
+                Instant turnAt = usageTurnAt;
+                String turnMessage = usageTurnMessage;
+                if (turnAt == null && usageTurnSupplier != null) {
+                    UsageTurn parentTurn = usageTurnSupplier.get();
+                    if (parentTurn != null) {
+                        turnAt = parentTurn.at();
+                        turnMessage = parentTurn.message();
+                    }
+                }
                 TokenUsageJournal.append(journal, new TokenUsageJournal.Entry(Instant.now(), sessionId,
-                        usageProjectDirectory, agentName, provider, model, Math.max(0, input), Math.max(0, output),
-                        Math.max(0, cacheRead), Math.max(0, cacheCreation)));
+                        usageProjectDirectory, agentName, provider, served, Math.max(0, input), Math.max(0, output),
+                        Math.max(0, cacheRead), Math.max(0, cacheCreation), usageParentSessionId, 0,
+                        new TokenUsageJournal.Detail(cacheWrite5m, cacheWrite1h, usageSource, null, null,
+                                usageQuerySource, null, vendorCost, null)
+                                .withTurn(turnAt, turnMessage).withAccount(usageAccount)
+                                .withRequestedModel(asked)
+                                .withPlanCharge(planCharge)));
             }
         } catch (IOException | RuntimeException e) {
             // Accounting must never disturb the model call path; say so once per session.
@@ -600,6 +875,11 @@ public class ChatSessionMetrics {
                 sb.append('~').append(formatNumber(est)).append(" est. tokens");
             }
         }
+        // What the tokens are spending: the plan's own quota %, then dollars for per-token accounts.
+        String quota = quotaSummary();
+        if (!quota.isEmpty()) sb.append(sb.length() > 0 ? " · " : "").append(quota);
+        String cost = hasActualTokenCounts() ? costSummary() : "";
+        if (!cost.isEmpty()) sb.append(" · ").append(cost);
         int compactions = compactionEvents.get();
         if (compactions > 0) {
             if (sb.length() > 0) sb.append(" \u00b7 ");

@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.utils.StringUtils;
 import java.io.*;
 import java.nio.file.*;
@@ -52,7 +54,7 @@ public class SemanticMemoryEngine {
     private static final int MAX_MEMORY_CONTENT_LENGTH = 2000;
     private static final String DEFAULT_MODEL_ID = "bge-base-en-v1.5";
 
-    private final List<MemoryEntry> memories = new CopyOnWriteArrayList<>();
+    private final Map<String, MemoryEntry> memories = new ConcurrentHashMap<>();
     private final Map<String, float[]> denseVectors = new ConcurrentHashMap<>();
     // Publish entries, document frequencies and sparse vectors together for lock-free queries.
     private volatile TfidfIndex tfidfIndex = new TfidfIndex(List.of(), Map.of(), Map.of(), 0);
@@ -64,9 +66,10 @@ public class SemanticMemoryEngine {
     /** When false (default) the ND4J/CUDA-backed dense encoder only starts on explicit request. */
     private final boolean denseAutostart;
     private final AtomicBoolean initialized = new AtomicBoolean(false);
+    private final AtomicBoolean shutdownCalled = new AtomicBoolean(false);
     /** Completes once the first directory scan after {@link #initialize()} has published its index. */
     private final CompletableFuture<Void> initialScan = new CompletableFuture<>();
-    private final ScheduledExecutorService refreshExecutor;
+    private volatile ScheduledExecutorService refreshExecutor;
     private volatile long lastRefreshTime = 0;
     private static final long REFRESH_INTERVAL_MS = 60_000; // Re-scan every 60s
 
@@ -99,11 +102,6 @@ public class SemanticMemoryEngine {
         this.projectDirectory = projectDirectory.toAbsolutePath().normalize();
         this.denseEnabled = denseEnabled;
         this.denseAutostart = denseAutostart;
-        this.refreshExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "semantic-memory-refresh");
-            t.setDaemon(true);
-            return t;
-        });
     }
 
     /** Only an explicit true opts in; explicit false wins over the environment. */
@@ -124,7 +122,7 @@ public class SemanticMemoryEngine {
      * Idempotent — safe to call multiple times.
      */
     public void initialize() {
-        if (initialized.getAndSet(true)) return;
+        if (shutdownCalled.get() || initialized.getAndSet(true)) return;
 
         // Keep the active project in scope so semantic retrieval is useful for
         // the session that requested it. Do not recursively mix every Claude
@@ -134,10 +132,22 @@ public class SemanticMemoryEngine {
         addWatchDir(home.resolve(".kompile").resolve("memory"));
         addWatchDir(new MemoryTool().resolveClaudeMemoryDir(projectDirectory));
 
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "semantic-memory-refresh");
+            t.setDaemon(true);
+            return t;
+        });
+        this.refreshExecutor = executor;
+        if (shutdownCalled.get()) {
+            executor.shutdownNow();
+            initialScan.complete(null);
+            return;
+        }
+
         // The first scan reads every memory file. It runs on the refresh thread so the
         // caller (an MCP server answering tools/list for a freshly launched subagent)
         // does not wait for it; readers wait for it instead (awaitInitialScan).
-        refreshExecutor.execute(() -> {
+        executor.execute(() -> {
             try {
                 refreshIndex();
             } finally {
@@ -146,13 +156,19 @@ public class SemanticMemoryEngine {
         });
 
         // Schedule periodic refresh
-        refreshExecutor.scheduleAtFixedRate(this::refreshIndex,
+        executor.scheduleAtFixedRate(this::refreshIndex,
                 REFRESH_INTERVAL_MS, REFRESH_INTERVAL_MS, TimeUnit.MILLISECONDS);
 
         // Do not even start the loader when disabled: class initialization can load
         // native libraries and model weights independently of an MCP tool request.
         if (!denseEnabled) {
             encoderMode = "tfidf (dense disabled)";
+            return;
+        }
+
+        if (!isDenseRuntimeAvailable()) {
+            encoderMode = "tfidf-only (local embeddings runtime not installed — run '"
+                    + OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT + "')";
             return;
         }
 
@@ -167,6 +183,27 @@ public class SemanticMemoryEngine {
     }
 
     /**
+     * Passive check whether the dense SameDiff encoder runtime is installed without
+     * initializing any ML classes or native backends.
+     */
+    public static boolean isDenseRuntimeInstalled() {
+        if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+            return false;
+        }
+        ClassLoader cl = SemanticMemoryEngine.class.getClassLoader();
+        return cl != null && cl.getResource(
+                "io/anserini/encoder/samediff/GenericDenseSameDiffEncoder.class") != null;
+    }
+
+    /**
+     * Passive check whether the dense SameDiff encoder runtime is available for this
+     * engine instance without initializing any ML classes or native backends.
+     */
+    public boolean isDenseRuntimeAvailable() {
+        return denseEnabled && isDenseRuntimeInstalled();
+    }
+
+    /**
      * Start the dense (SameDiff/ND4J-backed) encoder on demand and re-index
      * existing memories once it is ready. Idempotent: TF-IDF retrieval keeps
      * working before and while the encoder loads.
@@ -174,6 +211,11 @@ public class SemanticMemoryEngine {
     public synchronized void startDenseEncoder() {
         if (!denseEnabled) {
             encoderMode = "tfidf (dense disabled)";
+            return;
+        }
+        if (!isDenseRuntimeAvailable()) {
+            encoderMode = "tfidf-only (local embeddings runtime not installed — run '"
+                    + OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT + "')";
             return;
         }
         if (useDenseEmbeddings || denseStartRequested) return;
@@ -224,14 +266,14 @@ public class SemanticMemoryEngine {
         // Entries the first scan adds before the encoder was ready must be covered too.
         awaitInitialScan();
         int reindexed = 0;
-        for (MemoryEntry entry : memories) {
+        for (MemoryEntry entry : memories.values()) {
             if (denseVectors.containsKey(entry.id)) continue;
             float[] vec = denseEncode(entry.content);
             if (vec != null) {
                 synchronized (this) {
                     // Encoding runs outside the mutation lock. A replaced/deleted
                     // entry must not acquire the old snapshot's vector afterward.
-                    if (memories.contains(entry) && denseVectors.putIfAbsent(entry.id, vec) == null) {
+                    if (memories.get(entry.id) == entry && denseVectors.putIfAbsent(entry.id, vec) == null) {
                         reindexed++;
                     }
                 }
@@ -293,7 +335,7 @@ public class SemanticMemoryEngine {
         if (queryVec == null) return Collections.emptyList();
 
         List<RetrievedMemory> results = new ArrayList<>();
-        for (MemoryEntry entry : memories) {
+        for (MemoryEntry entry : memories.values()) {
             float[] memVec = denseVectors.get(entry.id);
             if (memVec == null) continue;
 
@@ -342,7 +384,7 @@ public class SemanticMemoryEngine {
     /** Return a human-readable summary of index statistics. */
     public String stats() {
         awaitInitialScan();
-        Map<String, Long> typeCounts = memories.stream()
+        Map<String, Long> typeCounts = memories.values().stream()
                 .collect(Collectors.groupingBy(m -> m.type, Collectors.counting()));
         if (useDenseEmbeddings) {
             return String.format("Indexed: %d memories, encoder: %s, types: %s",
@@ -367,7 +409,11 @@ public class SemanticMemoryEngine {
      * Shut down the background refresh executor and close the encoder.
      */
     public void shutdown() {
-        refreshExecutor.shutdownNow();
+        shutdownCalled.set(true);
+        ScheduledExecutorService executor = refreshExecutor;
+        if (executor != null) {
+            executor.shutdownNow();
+        }
         // shutdownNow drops a first scan that never started; nothing may wait on it after this.
         initialScan.complete(null);
         if (encoder != null) {
@@ -429,7 +475,7 @@ public class SemanticMemoryEngine {
         }
 
         Path normalizedDir = dir.toAbsolutePath().normalize();
-        Set<String> removedIds = memories.stream()
+        Set<String> removedIds = memories.values().stream()
                 .filter(entry -> entry.sourcePath != null
                         && entry.sourcePath.toAbsolutePath().normalize().startsWith(normalizedDir)
                         && !seenIds.contains(entry.id))
@@ -437,8 +483,10 @@ public class SemanticMemoryEngine {
                 .collect(Collectors.toSet());
         if (!removedIds.isEmpty()) {
             tfidfDirty = true;
-            memories.removeIf(entry -> removedIds.contains(entry.id));
-            removedIds.forEach(denseVectors::remove);
+            removedIds.forEach(id -> {
+                memories.remove(id);
+                denseVectors.remove(id);
+            });
         }
     }
 
@@ -451,16 +499,15 @@ public class SemanticMemoryEngine {
         String id = "file:" + normalizedFile;
         try {
             long lastModified = Files.getLastModifiedTime(file).toMillis();
-            // Skip if already indexed and file hasn't changed
-            for (MemoryEntry existing : memories) {
-                if (existing.id.equals(id) && existing.indexedAt == lastModified) {
-                    return;
-                }
+            // O(1) lookup: skip if already indexed and file hasn't changed.
+            MemoryEntry existing = memories.get(id);
+            if (existing != null && existing.indexedAt == lastModified) {
+                return;
             }
 
             String content = Files.readString(file);
             if (content.isBlank()) {
-                if (memories.removeIf(entry -> entry.id.equals(id))) {
+                if (memories.remove(id) != null) {
                     denseVectors.remove(id);
                     tfidfDirty = true;
                     if (rebuildTfidf) rebuildTfidfIndex();
@@ -507,7 +554,6 @@ public class SemanticMemoryEngine {
 
     private synchronized void addEntry(MemoryEntry entry, boolean rebuildTfidf) {
         tfidfDirty = true;
-        memories.removeIf(existing -> existing.id.equals(entry.id));
         denseVectors.remove(entry.id);
         if (useDenseEmbeddings) {
             float[] vec = denseEncode(entry.content);
@@ -516,13 +562,13 @@ public class SemanticMemoryEngine {
             }
         }
 
-        memories.add(entry);
+        memories.put(entry.id, entry);
         if (rebuildTfidf) rebuildTfidfIndex();
     }
 
     /** Publish one complete lexical snapshot, only after the corpus changes. */
     private synchronized void rebuildTfidfIndex() {
-        List<MemoryEntry> entries = List.copyOf(memories);
+        List<MemoryEntry> entries = List.copyOf(memories.values());
         Map<String, Integer> documentFrequency = new HashMap<>();
         Map<String, SparseVector> vectors = new HashMap<>();
 

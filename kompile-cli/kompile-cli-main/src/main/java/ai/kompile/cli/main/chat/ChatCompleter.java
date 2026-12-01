@@ -56,6 +56,8 @@ public class ChatCompleter implements Completer {
         // Chat & agents
         COMMANDS.put("/help", "Show help message");
         COMMANDS.put("/setup", "Run setup wizard");
+        COMMANDS.put("/onboard", "Guided onboarding wizard: detect/download harnesses, subagents, imports, peers");
+        COMMANDS.put("/explain", "Show overview of everything installed and configured (harnesses, subagents, auth, limits, LSP, peers)");
         COMMANDS.put("/auth", "Choose vendor, authentication route, credential, then model");
         COMMANDS.put("/provider", "Alias for /auth");
         COMMANDS.put("/status", "Connection and session info");
@@ -63,9 +65,12 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/agents", "List available agents");
         COMMANDS.put("/local-agent", "Switch local agent");
         COMMANDS.put("/local-agents", "List local agents");
+        COMMANDS.put("/install", "Install an agent harness CLI (claude, codex, opencode, agy)");
+        COMMANDS.put("/extension", "List, inspect, install (dir/.zip/URL), or remove CLI extensions");
         COMMANDS.put("/agent-chat", "Direct agent chat");
         COMMANDS.put("/subagents", "List available subagents");
         COMMANDS.put("/subagent-config", "Configure subagent concurrency, model bans and failover");
+        COMMANDS.put("/subagent-breakdown", "Where a subagent's tokens came from: startup, skills, tool loads, results");
         COMMANDS.put("/ask", "Ask a question");
         COMMANDS.put("/btw", "Side question answered outside the conversation (never added to history)");
 
@@ -86,6 +91,9 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/auto-compact", "Configure automatic model-aware compaction");
         COMMANDS.put("/memory", "Show, search or compact memory");
         COMMANDS.put("/gc", "Garbage-collect stores: report/run/chats/purge/memory/pin/unpin/restore");
+        COMMANDS.put("/blob-store", "Configure, sync, search, read, restore, or serve remote archive/transcript blob stores");
+        COMMANDS.put("/sources", "Unified harness sources (peers + blob stores + local dirs + harnesses) for memories, transcripts, skills, roles & configs");
+        COMMANDS.put("/source", "Alias for /sources");
         COMMANDS.put("/recall", "Recall from memory");
         COMMANDS.put("/transcript", "Show transcript");
         COMMANDS.put("/copy", "Copy the latest assistant response");
@@ -110,7 +118,7 @@ public class ChatCompleter implements Completer {
         // RAG & planning
         COMMANDS.put("/rag", "Toggle or configure RAG");
         COMMANDS.put("/plan", "Toggle plan mode");
-        COMMANDS.put("/todos", "Show todo list");
+        COMMANDS.put("/todos", "Show todo list; /todos done|cancel|reopen|start <id> changes a task");
         COMMANDS.put("/todos-ongoing", "Show pending + in-progress tasks");
         COMMANDS.put("/todos-completed", "Show completed tasks");
         COMMANDS.put("/todos-canceled", "Show cancelled tasks");
@@ -122,6 +130,7 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/config", "Show or edit configuration");
         COMMANDS.put("/permissions", "Manage permissions");
         COMMANDS.put("/model", "Choose a model for the current vendor (/auth switches vendors)");
+        COMMANDS.put("/thinking", "Show or set reasoning/thinking effort for this session");
         COMMANDS.put("/fast", "Toggle provider fast/priority mode");
         COMMANDS.put("/ultracode", "Toggle Claude Code ultracode workflows (Claude Code route only)");
         COMMANDS.put("/mcp", "Show or reconnect this session's MCP servers (Claude Code route only)");
@@ -143,13 +152,17 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/activity", "Show local work or the live project-agent dashboard");
         COMMANDS.put("/ui", "Display wizard: layout, sidebar and inline content");
         COMMANDS.put("/redraw", "Repaint the entire TUI without clearing the conversation");
+        COMMANDS.put("/cost", "Model requests and dollar cost (or quota windows), drillable by subagents/main and agent/model/vendor/account (default 24h)");
         COMMANDS.put("/usage", "Show vendor account credits, usage windows and reset times");
         COMMANDS.put("/resources", "Configure tool-argument resource rules or preview a call");
         COMMANDS.put("/resource-monitor", "Live per-chat CPU/RSS/GPU and managed subprocess controls");
         COMMANDS.put("/processes", "Show processes & subagents");
         COMMANDS.put("/process-monitors", "List or cancel process monitors");
+        COMMANDS.put("/process-config", "Background process timeouts and limits, for this session or global");
         COMMANDS.put("/process-kill", "Kill a running process");
         COMMANDS.put("/process-output", "View process output");
+        COMMANDS.put("/process-logs", "Browse, tail, page, search, or grep managed process & runtime logs");
+        COMMANDS.put("/process-log", "Tail or inspect a managed process/runtime log (alias for /process-logs)");
         COMMANDS.put("/process-status", "Show process or watcher status");
         COMMANDS.put("/statusbar", "Toggle status bar");
         COMMANDS.put("/auto-dequeue", "Toggle auto-dequeue");
@@ -193,6 +206,24 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/exit", "Exit the chat");
     }
 
+    /** Every completed slash command, in menu order (read-only). */
+    public static java.util.Set<String> commandNames() {
+        return java.util.Collections.unmodifiableSet(COMMANDS.keySet());
+    }
+
+    /** The menu description of {@code command} ("/name"), or "" when it has none. */
+    public static String description(String command) {
+        return COMMANDS.getOrDefault(command, "");
+    }
+
+    /** Subcommands/sub-arguments of {@code command} ("/name"), in menu order. */
+    public static List<String[]> subArguments(String command) {
+        if (command == null || command.isBlank()) {
+            return List.of();
+        }
+        return SUB_ARGS.getOrDefault(command.toLowerCase(Locale.ROOT), List.of());
+    }
+
     // ── Sub-argument definitions ────────────────────────────────────────────
 
     private static final Map<String, List<String[]>> SUB_ARGS = new LinkedHashMap<>();
@@ -221,10 +252,12 @@ public class ChatCompleter implements Completer {
                 new String[]{"reload", "Reload all project judge components"},
                 new String[]{"run", "Show standalone compatibility command"},
                 new String[]{"direction", "Configure goal-drift direction checks"},
+                new String[]{"memory", "Memory call before every response (on|off)"},
                 new String[]{"chat", "Talk with the judge"},
+                new String[]{"cost", "Dedicated judge token & cost breakdown (default: this session; or 24h|7d|all|models|agents|turns|quota)"},
                 new String[]{"feedback", "Durable guidance for every verdict"},
                 new String[]{"override", "Arm one-shot report-only turn"},
-                new String[]{"restart", "Restart the judge backend"},
+                new String[]{"restart", "Restart judge backends with fresh credentials"},
                 new String[]{"agent", "Switch the judge agent"}
         );
         // Legacy aliases remain parseable/completable when typed explicitly, but only
@@ -305,6 +338,27 @@ public class ChatCompleter implements Completer {
                 new String[]{"tool:", "Exact tool name"}, new String[]{"call:", "Exact call ID"},
                 new String[]{"session:", "Exact session ID"}, new String[]{"offset:", "Tool-token row offset only"},
                 new String[]{"last 2 hours", "Bound the report window"});
+        SUB_ARGS.put("/cost", List.of(
+                new String[]{"24h", "Last 24 hours (default)"}, new String[]{"7d", "Last 7 days"},
+                new String[]{"today", "Since local midnight"}, new String[]{"yesterday", "All of yesterday"},
+                new String[]{"session", "This chat and the subagents it launched"},
+                new String[]{"turns", "This chat, one row per message you sent (subagents included)"},
+                new String[]{"models", "By model; after turns or session, splits each row by model"},
+                new String[]{"vendors", "By vendor (the provider route)"},
+                new String[]{"accounts", "By the vendor account or API key each request was charged to"},
+                new String[]{"quota", "Quota windows: tokens per 1% fitted from vendor readings, share per row"},
+                new String[]{"subagents", "Only subagent requests (exclude the launching chat's own)"},
+                new String[]{"main", "Only this chat's own requests (exclude subagents)"},
+                new String[]{"agent=", "Only requests from an agent whose name contains this"},
+                new String[]{"model=", "Only requests whose model id contains this"},
+                new String[]{"vendor=", "Only requests on a provider route whose name contains this"},
+                new String[]{"account=", "Only requests charged to an account whose label contains this"},
+                new String[]{"--from", "Exact range start: 2026-11-21 or 2026-11-21T14:00"},
+                new String[]{"--to", "Exact range end (a bare date includes that day)"},
+                new String[]{"--by model", "Group by model (also: session, agent, day, turn, vendor, account, source)"},
+                new String[]{"--by turn,model", "Each message split by model (second: agent, model, day, vendor, account, source)"},
+                new String[]{"--all-projects", "Every project, not just this one"},
+                new String[]{"--json", "Output as JSON"}));
         SUB_ARGS.put("/dashboard-tools", tokenFilters);
         SUB_ARGS.put("/dashboard-tokens", tokenFilters);
         SUB_ARGS.put("/dashboard-timeline", List.of(
@@ -362,6 +416,46 @@ public class ChatCompleter implements Completer {
                 new String[]{"unpin", "Allow retention again: /gc unpin <session-id>"},
                 new String[]{"restore", "Restore an archived session: /gc restore <session-id>"},
                 new String[]{"help", "Show /gc usage"}));
+        SUB_ARGS.put("/extension", List.of(
+                new String[]{"list", "List composed and installed extensions"},
+                new String[]{"inspect", "Inspect an extension by id: /extension inspect <id> [--json]"},
+                new String[]{"install", "Install an extension from a local dir, .zip, or https:// URL"},
+                new String[]{"remove", "Deactivate an installed process extension: /extension remove <id>"},
+                new String[]{"help", "Show /extension usage"}));
+        SUB_ARGS.put("/blob-store", List.of(
+                new String[]{"status", "Show configured stores, cached shards, and serve state"},
+                new String[]{"setup", "Interactive blob store setup wizard (masked secret input)"},
+                new String[]{"list", "List configured blob stores"},
+                new String[]{"add", "Add a store: /blob-store add <name> provider=s3|filesystem|kompile-http ..."},
+                new String[]{"config", "Modify an existing store: /blob-store config <name> key=value ..."},
+                new String[]{"remove", "Remove a store: /blob-store remove <name> [--remove-credentials]"},
+                new String[]{"test", "Verify store connectivity and permissions"},
+                new String[]{"sync", "Push local packed archives & pull remote indexes (add --yes to apply)"},
+                new String[]{"search", "Search remote/archived transcripts: /blob-store search <query>"},
+                new String[]{"read", "Page a remote transcript or log: /blob-store read <session-id|key>"},
+                new String[]{"restore", "Restore a remote archived session: /blob-store restore <session-id> --yes"},
+                new String[]{"serve", "Expose this harness's transcripts over TLS: /blob-store serve start|stop|status"},
+                new String[]{"reset", "Clear blob store configuration (add --yes)"},
+                new String[]{"help", "Show /blob-store usage"}));
+        SUB_ARGS.put("/sources", List.of(
+                new String[]{"status", "Show configured sources and discovered attachable backends"},
+                new String[]{"list", "List configured harness sources"},
+                new String[]{"discover", "Discover attachable peers, blob stores, and external harnesses"},
+                new String[]{"auto-attach", "Attach all discovered backends (add --yes to apply)"},
+                new String[]{"add", "Add a source: /sources add <name> type=peer|blob-store|github-releases|local-dir|external-harness ref=..."},
+                new String[]{"config", "Modify a source: /sources config <name> mode=... components=... priority=N"},
+                new String[]{"remove", "Remove a configured source: /sources remove <name>"},
+                new String[]{"test", "Check connectivity and readability/writability"},
+                new String[]{"catalog", "List installable runtimes, backend libs & extensions in a source: /sources catalog <source> [--kind ...]"},
+                new String[]{"install", "Install local-runtime, backend-libs or extension from a source: /sources install <source> [artifactId] [--yes]"},
+                new String[]{"publish", "Publish a runtime/backend/extension artifact to a writable source: /sources publish <source> <file> --kind ... --yes"},
+                new String[]{"search", "Search across local + mixed sources: /sources search <query> [--component ...]"},
+                new String[]{"items", "List items in a source component: /sources items <source> <component>"},
+                new String[]{"read", "Read an item from any source: /sources read <source> <component> <path>"},
+                new String[]{"write", "Write an item to a writable source: /sources write <source> <component> <path> --file ... --yes"},
+                new String[]{"pull", "Pull/import components from a source into local Kompile home (--yes)"},
+                new String[]{"push", "Push/export local components to a writable source (--yes)"},
+                new String[]{"help", "Show /sources usage"}));
         SUB_ARGS.put("/auto-compact", List.of(
                 new String[]{"status", "Show active model limits and trigger"},
                 new String[]{"on", "Enable automatic compaction"},
@@ -476,6 +570,11 @@ public class ChatCompleter implements Completer {
                 new String[]{"ban", "Ban model ids matching a glob (* and ?)"},
                 new String[]{"unban", "Remove an exact model ban pattern"},
                 new String[]{"clear-bans", "Remove all model bans"},
+                new String[]{"budget", "Set the per-run token budget; unlimited disables"},
+                new String[]{"ceiling", "Set the request-context ceiling in tokens; off disables"},
+                new String[]{"time", "Set the per-run wall-clock limit in minutes; off disables"},
+                new String[]{"autoresume", "Resume a worker that died without posting its report"},
+                new String[]{"grace", "Delay in seconds before the worker auto-resume fires"},
                 new String[]{"failover", "Configure saved fallback routes and thinking"},
                 new String[]{"help", "Show subagent policy usage"}
         ));
@@ -495,6 +594,18 @@ public class ChatCompleter implements Completer {
                 new String[]{"json", "Export advanced policy JSON"},
                 new String[]{"help", "Show resource configuration help"}
         ));
+        SUB_ARGS.put("/process-config", List.of(
+                new String[]{"show", "Show the limits in effect and where each comes from"},
+                new String[]{"enable", "Enforce the configured limits"},
+                new String[]{"disable", "Stop enforcing the limits without forgetting them"},
+                new String[]{"exclude", "add|remove a regex for commands exempt from runtime limits"},
+                new String[]{"set", "Set maxRuntimeMinutes, testTimeoutMinutes, idleTimeoutMinutes or maxConcurrent"},
+                new String[]{"unset", "Clear one setting at this scope"},
+                new String[]{"reset", "Clear every setting at this scope"},
+                new String[]{"test-pattern", "add|remove a regex that marks a command as a test run"},
+                new String[]{"global", "Configure every session rather than this one"},
+                new String[]{"help", "Show process configuration help"}
+        ));
         SUB_ARGS.put("/workflow", List.of(
                 new String[]{"show", "Active team, its gates, and participant models"},
                 new String[]{"approve", "Approve the next gate, or a named one"},
@@ -507,6 +618,107 @@ public class ChatCompleter implements Completer {
         SUB_ARGS.put("/activity", activityArgs);
         SUB_ARGS.put("/processes", activityArgs);
         SUB_ARGS.put("/jobs", activityArgs);
+        List<String[]> processLogArgs = List.of(
+                new String[]{"list", "List recent managed process & runtime logs"},
+                new String[]{"tail", "Tail the last N lines of a log: tail <id> [lines]"},
+                new String[]{"read", "Read a line-numbered page: read <id> [offset] [limit]"},
+                new String[]{"search", "Literal search inside a log: search <id> <text>"},
+                new String[]{"grep", "Regex search with context: grep <id> <pattern> [--context N]"},
+                new String[]{"project", "Filter logs to current project .kompile/process-output"},
+                new String[]{"global", "Filter logs to ~/.kompile/process-output"},
+                new String[]{"runtime", "Filter logs to ~/.kompile/logs runtime logs"},
+                new String[]{"subprocess", "Filter logs to ~/.kompile/logs/subprocesses"},
+                new String[]{"lsp", "Filter logs to ~/.kompile/logs/lsp"},
+                new String[]{"help", "Show /process-logs usage"}
+        );
+        SUB_ARGS.put("/process-logs", processLogArgs);
+        SUB_ARGS.put("/process-log", processLogArgs);
+        SUB_ARGS.put("/source", SUB_ARGS.get("/sources"));
+        SUB_ARGS.put("/extensions", SUB_ARGS.get("/extension"));
+        SUB_ARGS.put("/plugin", SUB_ARGS.get("/extension"));
+        SUB_ARGS.put("/plugins", SUB_ARGS.get("/extension"));
+        SUB_ARGS.put("/explain", List.of(
+                new String[]{"all", "Full overview of everything installed and configured"},
+                new String[]{"install", "Kompile install path, variant, and version"},
+                new String[]{"harnesses", "Detected external CLI harnesses (claude, codex, opencode, agy)"},
+                new String[]{"auth", "Configured provider credentials and native CLI logins"},
+                new String[]{"subagents", "Subagent concurrency, budgets, bans, and failover"},
+                new String[]{"chat", "Active provider, model, thinking, and auto-compaction"},
+                new String[]{"harness", "Judge, performance harness, and edit coordination"},
+                new String[]{"processes", "Background process runtime and concurrency limits"},
+                new String[]{"enforcer", "Project resource and tool enforcement rules"},
+                new String[]{"mcp", "Configured MCP servers and injected tools"},
+                new String[]{"lsp", "Language server availability and config"},
+                new String[]{"federation", "TLS peer federation status and registered peers"},
+                new String[]{"sources", "Unified harness sources (peers, blob stores, local dirs, external harnesses)"},
+                new String[]{"commands", "Quick reference of CLI and chat commands"}
+        ));
+        SUB_ARGS.put("/onboard", List.of(
+                new String[]{"status", "Inspect detected harnesses, conversation sources, and peers"},
+                new String[]{"--probe-peers", "Also probe live reachability of registered TLS peers"}
+        ));
+        SUB_ARGS.put("/auth", List.of(
+                new String[]{"agy", "Open sign-in for Antigravity (Google Gemini)"},
+                new String[]{"claude-code", "Open sign-in for Claude Code (Anthropic subscription)"},
+                new String[]{"openai", "Open sign-in / API key management for OpenAI"},
+                new String[]{"openai-codex", "Open OAuth sign-in for OpenAI Codex / ChatGPT subscription"},
+                new String[]{"anthropic", "Open API key management for Anthropic"},
+                new String[]{"gemini", "Open API key / OAuth management for Google Gemini"},
+                new String[]{"github-copilot", "Open device-code sign-in for GitHub Copilot"}
+        ));
+        SUB_ARGS.put("/thinking", List.of(
+                new String[]{"status", "Show active thinking/effort setting and supported options"},
+                new String[]{"default", "Reset to provider/model default"},
+                new String[]{"off", "Disable thinking/reasoning effort (when supported)"},
+                new String[]{"low", "Low reasoning effort"},
+                new String[]{"medium", "Medium reasoning effort"},
+                new String[]{"high", "High reasoning effort"},
+                new String[]{"xhigh", "Extra-high reasoning effort (when supported)"},
+                new String[]{"max", "Maximum reasoning effort (when supported)"}
+        ));
+        SUB_ARGS.put("/status", List.<String[]>of(
+                new String[]{"context", "Inspect the live conversation context ledger during a run"}
+        ));
+        SUB_ARGS.put("/stats", List.<String[]>of(
+                new String[]{"tools", "Tool token drill-down: /stats tools [tool:NAME session:ID call:ID offset:N]"}
+        ));
+        SUB_ARGS.put("/process-monitors", List.of(
+                new String[]{"list", "List active process completion monitors"},
+                new String[]{"cancel", "Stop a completion monitor: /process-monitors cancel <id>"}
+        ));
+        SUB_ARGS.put("/test-milestones", List.of(
+                new String[]{"all", "Include milestones across sessions"},
+                new String[]{"session:", "Filter by session id: session:<id>"},
+                new String[]{"source:", "Filter by source: source:<name>"},
+                new String[]{"module:", "Filter by module: module:<name>"},
+                new String[]{"help", "Show /test-milestones usage"}
+        ));
+        SUB_ARGS.put("/subagents", List.of(
+                new String[]{"saved", "List durable child conversations in this workspace"},
+                new String[]{"show", "Read bounded history of a saved child: /subagents show <session-id>"},
+                new String[]{"resume", "Continue a saved child: /subagents resume <JSON>"}
+        ));
+        SUB_ARGS.put("/todos", List.of(
+                new String[]{"done", "Mark a task completed: /todos done <id>"},
+                new String[]{"start", "Mark a task in progress: /todos start <id>"},
+                new String[]{"reopen", "Reopen a task: /todos reopen <id>"},
+                new String[]{"cancel", "Cancel a task: /todos cancel <id>"}
+        ));
+        SUB_ARGS.put("/permissions", List.of(
+                new String[]{"list", "Show current tool permission rules"},
+                new String[]{"allow", "Allow a tool pattern: /permissions allow <tool>"},
+                new String[]{"deny", "Deny a tool pattern: /permissions deny <tool>"},
+                new String[]{"reset", "Reset tool permission rules"}
+        ));
+        SUB_ARGS.put("/crawl", List.of(
+                new String[]{"status", "Show active and recent crawl runs"},
+                new String[]{"events", "Show events for a crawl run: /crawl events <run>"},
+                new String[]{"pause", "Pause a running crawl: /crawl pause [run]"},
+                new String[]{"resume", "Resume a paused crawl: /crawl resume [run]"},
+                new String[]{"step", "Advance one step: /crawl step [run]"},
+                new String[]{"approve", "Approve a crawl gate: /crawl approve [run]"},
+                new String[]{"stop", "Stop a crawl run: /crawl stop [run]"}
+        ));
     }
 
     private static final Set<String> TOOL_COMMANDS = Set.of("/tool", "/local-tool");

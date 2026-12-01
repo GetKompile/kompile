@@ -7,10 +7,11 @@
 
 import { CommonModule } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
@@ -18,6 +19,8 @@ import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { Router } from '@angular/router';
 import { finalize } from 'rxjs/operators';
+import { isHarnessBackendMode } from '@shared/services/config.service';
+import { CliAuthDialogComponent } from '../cli-auth-dialog/cli-auth-dialog.component';
 
 interface ServiceEndpointsConfig {
   stagingUrl: string;
@@ -39,6 +42,7 @@ interface ServiceEndpointsConfig {
     FormsModule,
     MatButtonModule,
     MatCardModule,
+    MatDialogModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
@@ -50,6 +54,7 @@ interface ServiceEndpointsConfig {
 })
 export class ChatSettingsComponent implements OnInit {
   stagingUrl = 'http://localhost:8090';
+  harnessMode = false;
   loading = false;
   saving = false;
   error = '';
@@ -57,10 +62,13 @@ export class ChatSettingsComponent implements OnInit {
   constructor(
     private readonly http: HttpClient,
     private readonly snackBar: MatSnackBar,
-    private readonly router: Router
+    private readonly router: Router,
+    @Optional() private readonly dialog?: MatDialog
   ) {}
 
   ngOnInit(): void {
+    this.harnessMode = isHarnessBackendMode();
+    if (this.harnessMode) return;
     this.loading = true;
     this.error = '';
     this.http.get<ServiceEndpointsConfig>('/api/service-endpoints')
@@ -98,6 +106,18 @@ export class ChatSettingsComponent implements OnInit {
    */
   openCliChatConfiguration(): void {
     this.router.navigate(['/chat'], { queryParams: { openCliConfig: '1' } });
+  }
+
+  openProviderAuth(): void {
+    this.dialog?.open(CliAuthDialogComponent, { width: '760px', maxWidth: '95vw' });
+  }
+
+  openSourcesAndPeers(): void {
+    this.router.navigate(['/sources']);
+  }
+
+  openProcessesManager(): void {
+    this.router.navigate(['/processes']);
   }
 
   private normalizeHttpBaseUrl(value: string): string | null {

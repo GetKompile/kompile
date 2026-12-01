@@ -15,6 +15,9 @@
  */
 package ai.kompile.cli.main.chat.mcp;
 
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.CliProcessLauncher;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
@@ -43,6 +46,7 @@ import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -139,6 +143,70 @@ class McpToolInjectionTest {
                 assertEquals(2, brokenGate.exitValue(), "a failed hook launch must block, not use Claude's nonblocking exit code 1");
             } finally {
                 if (brokenGate.isAlive()) brokenGate.destroyForcibly();
+            }
+        } finally {
+            if (previousBinary == null) System.clearProperty("kompile.cli.binary");
+            else System.setProperty("kompile.cli.binary", previousBinary);
+        }
+    }
+
+    @Test
+    void claudeStopHookHoldsTheTurnUntilMemoryIsCalled() throws Exception {
+        assumeTrue(Files.exists(Path.of("/bin/sh")));
+        String previousBinary = System.getProperty("kompile.cli.binary");
+        Path binary = tempDir.resolve("kompile memory gate");
+        Path hookHome = Files.createDirectories(tempDir.resolve("hook-home"));
+        String javaExecutable = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        Files.writeString(binary, "#!/bin/sh\nexec '" + javaExecutable.replace("'", "'\"'\"'")
+                + "' -Duser.home='" + hookHome.toString().replace("'", "'\"'\"'")
+                + "' -cp '" + classpath.replace("'", "'\"'\"'")
+                + "' ai.kompile.cli.main.MainCommand \"$@\"\n");
+        Files.setPosixFilePermissions(binary, PosixFilePermissions.fromString("rwx------"));
+        try {
+            System.setProperty("kompile.cli.binary", binary.toString());
+            McpToolInjection.ensureHooksPreConfigured(tempDir);
+            McpToolInjection.ensureHooksPreConfigured(tempDir);
+            JsonNode settings = new ObjectMapper().readTree(tempDir.resolve(".claude/settings.local.json").toFile());
+            List<String> stopHooks = new ArrayList<>();
+            for (JsonNode entry : settings.path("hooks").path("Stop")) {
+                for (JsonNode hook : entry.path("hooks")) {
+                    String command = hook.path("command").asText();
+                    if (command.contains("--memory-response-hook")) stopHooks.add(command);
+                }
+            }
+            assertEquals(1, stopHooks.size(), "the memory Stop hook must be installed once: " + settings);
+
+            String prompt = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}";
+            String answer = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\","
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}";
+            String memory = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":"
+                    + "[{\"type\":\"tool_use\",\"id\":\"m\",\"name\":\"mcp__kompile__memory\",\"input\":{}}]}}";
+            Path withoutMemory = tempDir.resolve("no-memory.jsonl");
+            Files.write(withoutMemory, List.of(prompt, answer));
+            Path withMemory = tempDir.resolve("memory.jsonl");
+            Files.write(withMemory, List.of(prompt, memory, answer));
+
+            for (Path transcript : List.of(withoutMemory, withMemory)) {
+                var event = new ObjectMapper().createObjectNode()
+                        .put("session_id", "stop-hook-test").put("hook_event_name", "Stop")
+                        .put("cwd", tempDir.toString()).put("transcript_path", transcript.toString())
+                        .put("stop_hook_active", false);
+                Process process = new ProcessBuilder("/bin/sh", "-c", stopHooks.get(0)).start();
+                try {
+                    process.getOutputStream().write(event.toString().getBytes(StandardCharsets.UTF_8));
+                    process.getOutputStream().close();
+                    assertTrue(process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
+                    String error = new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
+                    if (transcript.equals(withoutMemory)) {
+                        assertEquals(2, process.exitValue(), error);
+                        assertTrue(error.contains("MEMORY MANDATE"), error);
+                    } else {
+                        assertEquals(0, process.exitValue(), error);
+                    }
+                } finally {
+                    if (process.isAlive()) process.destroyForcibly();
+                }
             }
         } finally {
             if (previousBinary == null) System.clearProperty("kompile.cli.binary");
@@ -516,19 +584,31 @@ class McpToolInjectionTest {
     }
 
     @Test
-    void piAdapterIsProvisionedFromClasspath() throws Exception {
+    void piAdapterIsBootstrappedOnDemandAndCached() throws Exception {
         String previousHome = System.getProperty("user.home");
         String previousAdapter = System.getProperty("kompile.pi.adapter.path");
         Path home = tempDir.resolve("pi-home");
         Files.createDirectories(home);
+        java.util.concurrent.atomic.AtomicInteger installs = new java.util.concurrent.atomic.AtomicInteger();
+        PiMcpAdapterProvisioner.AdapterInstaller fakeInstaller = (stagingDir, packageSpec) -> {
+            installs.incrementAndGet();
+            assertEquals(PiMcpAdapterProvisioner.ADAPTER_SPEC, packageSpec);
+            Path pkg = stagingDir.resolve("node_modules").resolve(PiMcpAdapterProvisioner.ADAPTER_PACKAGE);
+            Files.createDirectories(pkg);
+            Files.writeString(pkg.resolve("package.json"), "{\"name\":\"pi-mcp-adapter\",\"version\":\"2.21.0\"}");
+            Files.writeString(pkg.resolve("index.ts"), "export default function () {}\n");
+        };
         try {
             System.setProperty("user.home", home.toString());
             System.clearProperty("kompile.pi.adapter.path");
 
-            Path adapter = PiMcpAdapterProvisioner.ensureProvisioned();
+            Path adapter = PiMcpAdapterProvisioner.ensureProvisioned(fakeInstaller);
             assertTrue(Files.isRegularFile(adapter.resolve("package.json")));
             assertTrue(Files.isRegularFile(adapter.resolve("index.ts")));
-            assertEquals(adapter, PiMcpAdapterProvisioner.ensureProvisioned());
+            assertEquals(1, installs.get());
+
+            assertEquals(adapter, PiMcpAdapterProvisioner.ensureProvisioned(fakeInstaller));
+            assertEquals(1, installs.get(), "cached adapter must not re-run npm bootstrap");
         } finally {
             restoreProperty("user.home", previousHome);
             restoreProperty("kompile.pi.adapter.path", previousAdapter);
@@ -683,6 +763,10 @@ class McpToolInjectionTest {
             assertWorkerIdentity(legacy.path("env"));
             Map<String, String> untouched = new LinkedHashMap<>();
             McpToolInjection.applyLaunchEnvironment(untouched, written);
+            // Every launch gets Kompile's tmp as its temp dir; nothing else is set for this layout.
+            assertTrue(untouched.get("TMPDIR").startsWith(
+                    KompileHome.homeDirectory().toPath().toString()), untouched.toString());
+            untouched.keySet().removeAll(SessionTmpPaths.TMP_ENV_VARS);
             assertTrue(untouched.isEmpty(), untouched.toString());
 
             McpToolInjection.removeTools(written);
@@ -976,6 +1060,48 @@ class McpToolInjectionTest {
     }
 
     @Test
+    void anAgyWorkerRunsAsAToollessAgentOnTheSharedKompileServer() throws Exception {
+        Path workspace = McpToolInjection.agyWorkerWorkspace();
+
+        Path agent = workspace.resolve(".agents").resolve("agents").resolve(McpToolInjection.AGY_WORKER_AGENT + ".md");
+        String agentFile = Files.readString(agent);
+        assertTrue(agentFile.contains("name: kompile-worker"), agentFile);
+        assertTrue(agentFile.contains("\ntools: []\n"), "no Antigravity tool is declared: " + agentFile);
+        // agy loads an added directory's agent over ACP but not its MCP config: the worker's
+        // Kompile server is the shared entry, which names no session.
+        assertFalse(Files.exists(workspace.resolve(".agents").resolve("mcp_config.json")));
+        assertEquals(workspace, McpToolInjection.agyWorkerWorkspace(), "every worker shares the one agent");
+    }
+
+    @Test
+    void anAgyLaunchCarriesItsOwnTranscriptAndKeepsADelegatesWorkflowIdentity() {
+        String previousTranscript = System.getProperty(TranscriptLogScope.TRANSCRIPT_ID_PROPERTY);
+        String transcriptId = java.util.UUID.randomUUID().toString();
+        try {
+            System.setProperty(TranscriptLogScope.TRANSCRIPT_ID_PROPERTY, transcriptId);
+            Map<String, String> server = McpToolInjection.agyServerEnvironment(workerIdentity());
+            assertEquals(transcriptId, server.get(TranscriptLogScope.TRANSCRIPT_ID_ENV), server.toString());
+            assertEquals("worker", server.get(WorkflowTeamEnforcement.ENV_WORKFLOW_PARTICIPANT), server.toString());
+
+            // An inherited transcript is replaced; a workflow identity the launch already carries stays.
+            Map<String, String> launch = new LinkedHashMap<>();
+            launch.put(TranscriptLogScope.TRANSCRIPT_ID_ENV, "inherited-transcript");
+            launch.put(WorkflowTeamEnforcement.ENV_WORKFLOW_PARTICIPANT, "delegate");
+            McpToolInjection.applyAgyServerEnvironment(launch, server);
+            assertEquals(transcriptId, launch.get(TranscriptLogScope.TRANSCRIPT_ID_ENV));
+            assertEquals("delegate", launch.get(WorkflowTeamEnforcement.ENV_WORKFLOW_PARTICIPANT));
+            assertEquals("wf", launch.get(WorkflowTeamEnforcement.ENV_WORKFLOW_NAME), launch.toString());
+
+            // The launch environment of an agent on the shared Antigravity config gets the same.
+            Map<String, String> passthrough = new HashMap<>();
+            McpToolInjection.applyLaunchEnvironment(passthrough, McpToolInjection.agyMcpConfig());
+            assertEquals(transcriptId, passthrough.get(TranscriptLogScope.TRANSCRIPT_ID_ENV), passthrough.toString());
+        } finally {
+            restoreProperty(TranscriptLogScope.TRANSCRIPT_ID_PROPERTY, previousTranscript);
+        }
+    }
+
+    @Test
     void everyAgentOnASharedSettingsFileGetsItsToolsWhenTheFileDoesNotParse() throws Exception {
         String previousBinary = System.getProperty("kompile.cli.binary");
         Path binary = createExecutable("unparsed-lanes-kompile");
@@ -1137,20 +1263,34 @@ class McpToolInjectionTest {
             assertFalse(McpToolInjection.isLaunchConfig(written));
             assertEquals(List.of(), McpToolInjection.commandLineOverrides(workDir, "agy", written));
             JsonNode kompile = mapper.readTree(config.toFile()).path("mcpServers").path("kompile");
+            // The entry names no session: agy starts it in agy's own working directory and
+            // environment, so every live agy sharing the file gets its own server.
+            assertEquals(List.of("command", "args", "tools"), fieldNames(kompile), kompile.toString());
             assertEquals(binary.toString(), kompile.path("command").asText(), kompile.toString());
-            assertWorkerIdentity(kompile.path("env"));
+            assertEquals(List.of("mcp-stdio"), mapper.convertValue(kompile.path("args"), List.class), kompile.toString());
+            // The Kompile tools agy's denied built-ins redirect to are declared up front.
+            for (String tool : AgyNativeToolGuard.kompileTools()) {
+                assertTrue(kompile.path("tools").path(tool).path("eager").asBoolean(false), tool + ": " + kompile);
+            }
+            assertFalse(kompile.path("tools").has("progress"), "the rest stay lazy: " + kompile);
             assertFalse(Files.exists(home.resolve(".agy")), "Antigravity reads no ~/.agy/settings.json");
+
+            // Another session in another project writes the very same entry.
+            Path otherWork = Files.createDirectories(tempDir.resolve("agy-other-work"));
+            Path other = McpToolInjection.injectTools(otherWork, "agy", null);
+            assertEquals(kompile, mapper.readTree(config.toFile()).path("mcpServers").path("kompile"));
+            McpToolInjection.removeTools(other);
 
             McpToolInjection.removeTools(written);
             written = null;
             assertArrayEquals(new byte[0], Files.readAllBytes(config));
             assertEquals(List.of(), copiesBeside(config));
 
+            // agy takes no SSE server (only Streamable HTTP), so an SSE URL still gets the stdio one.
             written = McpToolInjection.injectTools(workDir, "antigravity", "http://localhost:8080/mcp/sse");
             assertEquals(config.toAbsolutePath().normalize(), written);
             JsonNode sse = mapper.readTree(config.toFile()).path("mcpServers").path("kompile");
-            assertEquals(List.of("serverUrl"), fieldNames(sse), sse.toString());
-            assertEquals("http://localhost:8080/mcp/sse", sse.path("serverUrl").asText());
+            assertEquals(kompile, sse, sse.toString());
 
             McpToolInjection.removeTools(written);
             written = null;

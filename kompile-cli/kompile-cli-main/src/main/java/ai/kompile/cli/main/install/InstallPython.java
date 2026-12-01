@@ -17,7 +17,6 @@
 package ai.kompile.cli.main.install;
 
 import ai.kompile.cli.main.Info;
-import org.nd4j.common.base.Preconditions;
 import org.zeroturnaround.exec.ProcessExecutor;
 import picocli.CommandLine;
 
@@ -44,13 +43,17 @@ public class InstallPython implements Callable<Integer> {
         }
 
         File newFile = InstallMain.downloadAndLoadFrom(PYTHON_URL,FILE_NAME,false);
-        Preconditions.checkState(newFile.setExecutable(true),"Unable to set file executable. Please ensure your user has proper permissions for installing anaconda.");
+        if (!newFile.setExecutable(true)) {
+            throw new IllegalStateException("Unable to set file executable. Please ensure your user has proper permissions for installing anaconda.");
+        }
         int exitValue =  new ProcessExecutor().environment(System.getenv())
                 .command(Arrays.asList(newFile.getAbsolutePath(), "-b","-p" ,pythonDir.getAbsolutePath()))
                 .readOutput(true)
                 .redirectOutput(System.out)
                 .start().getFuture().get().getExitValue();
-        Preconditions.checkState(exitValue == 0,"Anaconda failed to install.");
+        if (exitValue != 0) {
+            throw new IllegalStateException("Anaconda failed to install.");
+        }
         exitValue =  new ProcessExecutor().environment(System.getenv())
                 .command(Arrays.asList(pythonDir.getAbsolutePath() + "/bin/conda", "install" ,
                         "Cython","numpy"))

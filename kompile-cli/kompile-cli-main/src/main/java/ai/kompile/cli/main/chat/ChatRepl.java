@@ -42,6 +42,7 @@ import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.AttachmentInput;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
 import ai.kompile.cli.main.chat.config.FailureKind;
+import ai.kompile.cli.main.chat.config.OpenCodeAgentQuestions;
 import ai.kompile.cli.main.chat.config.ProviderActivityListener;
 import ai.kompile.cli.main.chat.config.ReplayedToolCallInput;
 import ai.kompile.cli.main.chat.config.TokenCountResult;
@@ -68,6 +69,9 @@ import ai.kompile.cli.main.chat.harness.JudgeBackend;
 import ai.kompile.cli.main.chat.harness.JudgeBackendFactory;
 import ai.kompile.cli.main.chat.harness.JudgeLlmEvaluator;
 import ai.kompile.cli.main.chat.harness.PerformanceHarness;
+import ai.kompile.cli.main.chat.harness.ResilientJudgeBackend;
+import ai.kompile.cli.main.usage.UsageCostCommand;
+import ai.kompile.cli.main.usage.UsageCostSummary;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
 import ai.kompile.cli.main.chat.mcp.McpDashboardController;
 import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
@@ -86,6 +90,8 @@ import ai.kompile.cli.main.chat.tools.*;
 import ai.kompile.cli.main.chat.tui.KompileTui;
 import ai.kompile.cli.main.chat.tui.StatusBar;
 import ai.kompile.utils.AnsiConstants;
+import ai.kompile.utils.FormatUtils;
+import java.util.concurrent.atomic.AtomicLong;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -118,9 +124,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -194,11 +202,14 @@ public class ChatRepl implements AutoCloseable {
     final AgenticChatLoop agenticLoop;
     private final DirectLlmClient directClient;
     private final PerformanceHarness performanceHarness;
-    private final JudgeLlmEvaluator directToolJudge;
+    private volatile JudgeLlmEvaluator directToolJudge;
     /** The only supervisory REPL exposed in the activity panel. */
-    private final AuxiliaryChatRepl judgeRepl;
+    private volatile AuxiliaryChatRepl judgeRepl;
     /** Optional model-backed enforcer transport; never registered as a second REPL view. */
     private volatile AuxiliaryChatRepl enforcerRepl;
+    private volatile ResilientJudgeBackend activeJudgeResilient;
+    private volatile ResilientJudgeBackend activeEnforcerResilient;
+    private final AtomicLong lastJudgeAuthRefreshMs = new AtomicLong(0L);
 
     /** User control over the judge: durable guidance + one-shot override (/judge). */
     private final ai.kompile.cli.main.chat.enforcer.JudgeControl judgeControl;
@@ -512,9 +523,7 @@ public class ChatRepl implements AutoCloseable {
             try { chatConfig.bindSession(sessionId); }
             catch (IOException e) { throw new IllegalStateException("Cannot persist session authentication", e); }
         }
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(Duration.ofSeconds(10));
 
         if (mcpClient != null) {
             this.objectMapper = mcpClient.getObjectMapper();
@@ -636,6 +645,10 @@ public class ChatRepl implements AutoCloseable {
         this.tui = new KompileTui(backgroundTaskManager, processManager, messageQueue, renderer);
         this.tui.setUiConfig(ChatUiConfig.loadEffective(workDir, sessionId));
         this.statusBar = tui.getStatusBar();
+        // Cross-agent build/lane indicator: the mirror polls coordination state once a
+        // second, so the top bar follows other sessions' builds without its own poll.
+        this.sharedProcessMirror.setLaneSummaryListener(sessionContext.wrapConsumer(summary ->
+                tui.setBuildActivitySummary(summary)));
         this.conversationActivityService = new ConversationActivityService();
         this.timelineLifecycle = new TimelineLifecycle(conversationActivityService, sessionId,
                 workDir, Files.isRegularFile(chatHistory.getTranscriptFile(), java.nio.file.LinkOption.NOFOLLOW_LINKS));
@@ -646,8 +659,11 @@ public class ChatRepl implements AutoCloseable {
         if (Files.isDirectory(taskRegistryRoot)) {
             this.conversationActivityService.addReader(identity -> new TaskActivityAdapter(() ->
                     new TaskRegistry(workDir).listAll().stream()
+                            // A subagent run belongs to the chat that launched it, not to its own id.
                             .map(record -> new TaskActivityAdapter.TaskObservation(
-                                    record.getSessionId(), record.getTaskId(),
+                                    record.getParentSessionId() != null && !record.getParentSessionId().isBlank()
+                                            ? record.getParentSessionId() : record.getSessionId(),
+                                    record.getTaskId(),
                                     record.getStatus() == TaskRecord.Status.FAILED))
                             .toList()));
         }
@@ -759,8 +775,10 @@ public class ChatRepl implements AutoCloseable {
         if (localMode && chatConfig != null) {
             sessionMetrics.setProvider(chatConfig.getProvider());
             sessionMetrics.setModel(chatConfig.getModel());
+            sessionMetrics.setUsageSource(chatConfig.isClaudeCliNative() ? "claude-code" : "kompile");
         }
-        sessionMetrics.setAgentName(agentName);
+        // A local chat runs as localAgentName; agentName is the server-mode agent (null locally).
+        sessionMetrics.setAgentName(localMode ? localAgentName : agentName);
         sessionMetrics.setRagEnabled(ragEnabled);
 
         // Wire metrics into agentic loop
@@ -778,6 +796,8 @@ public class ChatRepl implements AutoCloseable {
                         boundedJudgeBackend(judgeRepl, harnessConfig), objectMapper)
                 : null;
         this.agenticLoop.setInlineEnforcerActivityListener(sessionContext.wrapConsumer(this::recordSupervisorActivity));
+        // Which login each stretch of the transcript ran on: logged when a login takes effect.
+        this.agenticLoop.setLoginListener(sessionContext.wrapConsumer(chatHistory::logSystem));
         this.agenticLoop.setSupervisorFeedbackHandler((source, feedback, interrupt) ->
                 withSessionContext(() -> forwardSupervisorFeedback(source, feedback, interrupt)));
 
@@ -918,6 +938,7 @@ public class ChatRepl implements AutoCloseable {
             if (crawler != null) {
                 this.localAgentName = crawler.getName();
                 this.agenticLoop.setAgentConfig(crawler);
+                if (localMode) sessionMetrics.setAgentName(localAgentName);
             }
         }
     }
@@ -1107,18 +1128,53 @@ public class ChatRepl implements AutoCloseable {
         DirectLlmClient client = JudgeBackendFactory.createDirectJudgeClient(
                 baseChatConfig, providerOverride, apiKeyOverride, modelOverride, baseUrlOverride,
                 HarnessConfig.load(objectMapper).getJudgeEffort(), objectMapper, workingDirectory);
-        return client == null
-                ? AuxiliaryChatRepl.observer(kind, "model client unavailable")
-                : AuxiliaryChatRepl.modelBacked(kind, client, null);
+        if (client == null) {
+            return AuxiliaryChatRepl.observer(kind, "model client unavailable");
+        }
+        AuxiliaryChatRepl repl = AuxiliaryChatRepl.modelBacked(kind, client, null);
+        bindAuxiliaryUsageJournal(repl);
+        return repl;
+    }
+
+    private Path judgeConversationsDir() {
+        Path transcriptFile = chatHistory != null ? chatHistory.getTranscriptFile() : null;
+        return transcriptFile != null ? transcriptFile.getParent() : UsageCostCommand.defaultConversations();
+    }
+
+    private void bindAuxiliaryUsageJournal(AuxiliaryChatRepl repl) {
+        if (repl == null) return;
+        Path dir = judgeConversationsDir();
+        if (dir == null || sessionId == null || sessionId.isBlank()) return;
+        ChatSessionMetrics parentMetrics = sessionMetrics;
+        repl.bindUsageJournal(dir, workingDirectory, sessionId,
+                parentMetrics != null ? parentMetrics::currentUsageTurn : null);
     }
 
     private JudgeBackend boundedJudgeBackend(
             AuxiliaryChatRepl repl, HarnessConfig config) {
         ChatConfig effectiveChatConfig = chatConfig != null
                 ? chatConfig : ChatConfig.loadOrFromEnv(workingDirectory);
-        return JudgeBackendFactory.withResilience(
+        JudgeBackend wrapped = JudgeBackendFactory.withResilience(
                 repl.verdictBackend(), config, objectMapper,
                 effectiveChatConfig, workingDirectory);
+        if (wrapped instanceof ResilientJudgeBackend resilient) {
+            resilient.setAuthRefreshHook(this::maybeRefreshJudgeAfterAuthFailure);
+            if ("enforcer".equals(repl.id())) {
+                activeEnforcerResilient = resilient;
+            } else if ("judge".equals(repl.id())) {
+                activeJudgeResilient = resilient;
+            }
+        }
+        return wrapped;
+    }
+
+    private void maybeRefreshJudgeAfterAuthFailure() {
+        long now = System.currentTimeMillis();
+        long prev = lastJudgeAuthRefreshMs.get();
+        if (now - prev < 5_000L || !lastJudgeAuthRefreshMs.compareAndSet(prev, now)) {
+            return;
+        }
+        refreshJudgeBackends("auth-refresh");
     }
 
     private <T> T callInSession(java.util.concurrent.Callable<T> callback) {
@@ -1339,14 +1395,140 @@ public class ChatRepl implements AutoCloseable {
         return judge != null && judge.isAvailable();
     }
 
-    /** Restart the inline enforcer judge's backend (no-op when it is not loaded). */
-    public String restartJudge() {
-        EnforcerJudge judge = enforcerJudge;
-        if (judge == null) {
-            return "No policy judge is loaded — nothing to restart. "
-                    + "Use /judge on to load one.";
+    /** Non-secret description of the active judge credential route for /judge status. */
+    public String describeJudgeAuth() {
+        AuxiliaryChatRepl enforcer = enforcerRepl;
+        if (enforcer != null && enforcer.isAvailable()) {
+            return enforcer.authRoute();
         }
-        return judge.restartJudge();
+        AuxiliaryChatRepl judge = judgeRepl;
+        if (judge != null && judge.isAvailable()) {
+            return judge.authRoute();
+        }
+        return chatConfig != null ? chatConfig.describeAuthRoute() : "none";
+    }
+
+    /** Effective per-call deadline summary for /judge status. */
+    public String describeJudgeDeadline() {
+        ResilientJudgeBackend resilient = activeEnforcerResilient != null ? activeEnforcerResilient : activeJudgeResilient;
+        if (resilient != null && resilient.deadlineMs() > 0) {
+            return (resilient.deadlineMs() / 1000L) + "s";
+        }
+        HarnessConfig cfg = HarnessConfig.load(objectMapper);
+        return (cfg.getJudgeDeadlineMs() / 1000L) + "s (CLI process: " + (cfg.getJudgeProcessDeadlineMs() / 1000L) + "s)";
+    }
+
+    /** Live judge health counters (calls, timeouts, auth failures, last error) for /judge status. */
+    public String describeJudgeHealth() {
+        ResilientJudgeBackend resilient = activeEnforcerResilient != null ? activeEnforcerResilient : activeJudgeResilient;
+        if (resilient == null) {
+            return "idle";
+        }
+        ResilientJudgeBackend.HealthSnapshot h = resilient.healthSnapshot();
+        if (h.calls() == 0) {
+            return "ready (no calls yet)";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(h.successes()).append('/').append(h.calls()).append(" ok");
+        if (h.timeouts() > 0) sb.append(" · ").append(h.timeouts()).append(" timeout").append(h.timeouts() == 1 ? "" : "s");
+        if (h.authFailures() > 0) sb.append(" · ").append(h.authFailures()).append(" auth failure").append(h.authFailures() == 1 ? "" : "s");
+        if (h.otherFailures() > 0) sb.append(" · ").append(h.otherFailures()).append(" error").append(h.otherFailures() == 1 ? "" : "s");
+        if (h.lastLatencyMs() > 0) sb.append(" · last ").append(h.lastLatencyMs()).append("ms");
+        if (h.lastFailureReason() != null && !h.lastFailureReason().isBlank()) {
+            String snippet = h.lastFailureReason().replace('\n', ' ').trim();
+            if (snippet.length() > 100) snippet = snippet.substring(0, 100) + "...";
+            sb.append(" · last failure [").append(h.lastErrorKind()).append("]: ").append(snippet);
+        }
+        return sb.toString();
+    }
+
+    /** Compact in-session judge token & cost summary across all judge lanes. */
+    public String judgeSessionCostSummary() {
+        long calls = 0;
+        long input = 0;
+        long output = 0;
+        long cacheRead = 0;
+        long cacheWrite = 0;
+        double usd = 0.0;
+        boolean priced = false;
+        for (AuxiliaryChatRepl lane : new AuxiliaryChatRepl[]{judgeRepl, enforcerRepl, directionRepl}) {
+            if (lane == null || lane.metrics() == null) continue;
+            ChatSessionMetrics m = lane.metrics();
+            calls += m.getJudgeCallCount();
+            input += m.getInputTokens();
+            output += m.getOutputTokens();
+            cacheRead += m.getCacheReadTokens();
+            cacheWrite += m.getCacheCreationTokens();
+            if (m.getPricedRequestCount() > 0) {
+                priced = true;
+                usd += m.getCostUsd();
+            }
+        }
+        if (calls == 0 && input + output + cacheRead + cacheWrite == 0) {
+            return "no calls recorded yet (run /judge cost for full breakdown)";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(calls).append(calls == 1 ? " call" : " calls");
+        long total = input + output + cacheRead + cacheWrite;
+        if (total > 0) {
+            sb.append(" · ").append(FormatUtils.formatNumber(total)).append(" tokens")
+                    .append(" (in ").append(FormatUtils.formatNumber(input))
+                    .append(" · out ").append(FormatUtils.formatNumber(output)).append(")");
+        }
+        if (priced) {
+            sb.append(" · ").append(UsageCostSummary.usd(usd));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Rebuild all judge backends (harness judge, inline enforcer, direction judge, tool judge)
+     * from the current live {@link ChatConfig}, {@link HarnessConfig}, and {@code auth.json},
+     * evicting stale pooled subprocesses and credentials.
+     */
+    public synchronized void refreshJudgeBackends(String reason) {
+        PersistentJudgeProcessPool.invalidateAll();
+        HarnessConfig harnessConfig = HarnessConfig.load(objectMapper);
+        AuxiliaryChatRepl previousJudgeRepl = this.judgeRepl;
+        AuxiliaryChatRepl nextJudgeRepl = harnessConfig.isEnabled() && harnessConfig.isJudgeEnabled()
+                ? createModelAuxiliaryRepl(
+                        AuxiliaryChatRepl.Kind.JUDGE,
+                        harnessConfig.getJudgeProvider(), harnessConfig.getJudgeApiKey(),
+                        harnessConfig.getJudgeModel(), harnessConfig.getJudgeBaseUrl())
+                : AuxiliaryChatRepl.observer(AuxiliaryChatRepl.Kind.JUDGE, "disabled");
+        attachAuxiliaryRepl(nextJudgeRepl);
+        this.judgeRepl = nextJudgeRepl;
+        if (performanceHarness != null) {
+            performanceHarness.replaceJudgeBackend(boundedJudgeBackend(nextJudgeRepl, harnessConfig));
+        } else {
+            JudgeLlmEvaluator previousDirect = this.directToolJudge;
+            this.directToolJudge = nextJudgeRepl.isAvailable()
+                    ? new JudgeLlmEvaluator(boundedJudgeBackend(nextJudgeRepl, harnessConfig), objectMapper)
+                    : null;
+            if (previousDirect != null) {
+                try { previousDirect.close(); } catch (RuntimeException ignored) { }
+            }
+        }
+        if (previousJudgeRepl != null && previousJudgeRepl != nextJudgeRepl) {
+            saveAuxiliaryMetricsFile(previousJudgeRepl, "judge");
+            try { previousJudgeRepl.close(); } catch (RuntimeException ignored) { }
+        }
+        if (enforcerJudge != null || agenticLoop.isInlineEnforcerEnabled()) {
+            loadInlineEnforcer(workingDirectory, agenticLoop.isInlineEnforcerEnabled());
+        }
+        if (directionJudge != null) {
+            loadDirectionJudge(workingDirectory);
+        }
+        recordSupervisorActivity("[judge] refreshed backends (" + reason + ") · " + describeJudge()
+                + " · auth=" + describeJudgeAuth());
+    }
+
+    /** Restart and rebuild all judge backends with fresh credentials from live config and auth.json. */
+    public String restartJudge() {
+        refreshJudgeBackends("manual-restart");
+        EnforcerJudge judge = enforcerJudge;
+        String detail = judge != null ? judge.describe() : describeJudge();
+        return "Judge backends restarted with live credentials: " + detail + " · auth=" + describeJudgeAuth();
     }
 
     /** Switch the inline enforcer judge to another CLI agent (no-op when not loaded). */
@@ -1741,6 +1923,9 @@ public class ChatRepl implements AutoCloseable {
                 sessionId + ".metrics.json"), objectMapper);
         sessionMetrics.enableUsageJournal(TokenUsageJournal.pathFor(
                 chatHistory.getTranscriptFile().getParent(), sessionId), workingDirectory);
+        bindAuxiliaryUsageJournal(judgeRepl);
+        bindAuxiliaryUsageJournal(enforcerRepl);
+        bindAuxiliaryUsageJournal(directionRepl);
         lifecycleManager.registerSession();
         lifecycleManager.syncSessionTitle(currentSessionTitle());
         registerProjectActivityPresence();
@@ -1773,6 +1958,7 @@ public class ChatRepl implements AutoCloseable {
             if (crawlRunStore != null && runController != null) {
                 crawlRunStore.checkpoint(runController, "headless_closed");
                 crawlRunStore.event("session_closed", runController.state().name());
+                crawlRunStore.close();
             }
             lifecycleManager.printSessionSummary(false);
             chatHistory.close();
@@ -1869,6 +2055,9 @@ public class ChatRepl implements AutoCloseable {
                 sessionId + ".metrics.json"), objectMapper);
         sessionMetrics.enableUsageJournal(TokenUsageJournal.pathFor(
                 chatHistory.getTranscriptFile().getParent(), sessionId), workingDirectory);
+        bindAuxiliaryUsageJournal(judgeRepl);
+        bindAuxiliaryUsageJournal(enforcerRepl);
+        bindAuxiliaryUsageJournal(directionRepl);
         lifecycleManager.registerSession();
         lifecycleManager.syncSessionTitle(currentSessionTitle());
         registerProjectActivityPresence();
@@ -1982,9 +2171,8 @@ public class ChatRepl implements AutoCloseable {
             public boolean apply() {
                 if (modelPickerActive || tui.isTemporaryWindowActive()) {
                     // Escape is an interruption for the picker itself. If a model
-                    // turn is also active, apply the same scoped cancellation policy
-                    // before unwinding the nested picker read. Active subagents keep
-                    // running and remain Delete-targeted.
+                    // turn is also active, cancel it the same way before unwinding
+                    // the nested picker read.
                     requestCancelFromInput();
                     ChatCompleter.markInterrupted();
                     requestStatusRedraw();
@@ -2184,9 +2372,9 @@ public class ChatRepl implements AutoCloseable {
         activityPanel.refresh();
 
         // KompileTui.start() clears the terminal while establishing its bars and
-        // scroll region. Restore only after that clear, and route each line through
-        // the TUI so the prior transcript remains visible above the live prompt.
-        lifecycleManager.restoreSession(tui::printInScrollRegion);
+        // scroll region. Restore only after that clear, showing a single Loading...
+        // indicator and then committing the complete transcript in one frame.
+        lifecycleManager.restoreSession(tui);
         dashboardController.requestRefresh();
 
         // Wire activity changes into both the compact status line and the
@@ -2240,7 +2428,11 @@ public class ChatRepl implements AutoCloseable {
         });
         broadcastManager.startQueueBridge(messageQueue,
                 sessionContext.wrapConsumer(this::showBroadcastArrival),
-                this::dispatchQueuedMessageAfterTurnRelease);
+                sessionContext.wrap(this::dispatchQueuedMessageAfterTurnRelease));
+        // The served OpenCode agent's native question tool parks its turn on an
+        // ask that only an interactive client can answer: present it above the
+        // input editor and route the user's next line into the answer POST.
+        OpenCodeAgentQuestions.setPresenter(this::presentAgentQuestion);
         // Tool hosts launched for this chat route their wakes and mail here from now on.
         coordinationManager.advertiseWakeBridge(true);
         broadcastManager.drainNow(messageQueue);
@@ -2271,8 +2463,11 @@ public class ChatRepl implements AutoCloseable {
             this.subagentIdleWatchdog = idleWatchdog;
             idleWatchdog.start();
             runner.setLifecycleListener(new SubagentRunner.LifecycleListener() {
+                /** Each child counts once, however many follow-up or resumed runs it starts. */
+                private final Set<String> spawned = ConcurrentHashMap.newKeySet();
                 @Override
                 public void onSubagentStart(String id, String type, String description) {
+                    if (id != null && spawned.add(id)) sessionMetrics.recordSubagentSpawned();
                     idleWatchdog.onStart(id, type, description);
                     sessionContext.wrap(() -> {
                     statusBar.registerSubagent(id, type, description);
@@ -2398,7 +2593,8 @@ public class ChatRepl implements AutoCloseable {
     /** Queue edits retain priority over host slash commands. */
     boolean ownsInteractiveInput() {
         return editingQueuedMessageId != null || permissionService.hasPendingPrompt()
-                || QuestionTool.hasPendingQuestion() || !pendingHostQuestions.isEmpty();
+                || QuestionTool.hasPendingQuestion() || !pendingHostQuestions.isEmpty()
+                || OpenCodeAgentQuestions.hasPendingQuestion();
     }
 
     /**
@@ -2480,6 +2676,45 @@ public class ChatRepl implements AutoCloseable {
         }
     }
 
+    /**
+     * Render one question the served OpenCode agent asked with its native
+     * question tool. The panel mirrors the host-question one; the user's next
+     * line is routed into the answer by {@link OpenCodeAgentQuestions}.
+     */
+    private void presentAgentQuestion(OpenCodeAgentQuestions.PromptView view) {
+        List<OpenCodeAgentQuestions.Prompt> prompts = view.question().prompts();
+        OpenCodeAgentQuestions.Prompt prompt = prompts.get(
+                Math.min(view.promptIndex(), prompts.size() - 1));
+        StringBuilder body = new StringBuilder();
+        if (!prompt.header().isBlank()) {
+            body.append(prompt.header()).append("\n\n");
+        }
+        body.append(prompt.question());
+        for (int i = 0; i < prompt.options().size(); i++) {
+            OpenCodeAgentQuestions.QuestionOption option = prompt.options().get(i);
+            body.append("\n  ").append(i + 1).append(". ").append(option.label());
+            if (!option.description().isEmpty()) {
+                body.append(" — ").append(option.description());
+            }
+        }
+        if (prompts.size() > 1) {
+            body.append("\n\n  Prompt ").append(view.promptIndex() + 1).append(" of ")
+                    .append(prompts.size()).append('.');
+        }
+        if (!prompt.options().isEmpty()) {
+            body.append("\n\n  Reply with ").append(prompt.multiple()
+                    ? "number(s) or label(s) separated by commas" : "a number or label")
+                    .append(", or your own answer.");
+        }
+        try {
+            ChatCompleter.printAbove("");
+            ChatCompleter.printAbove(ascii.panel("Agent Question", body.toString()));
+            ChatCompleter.printAbove(renderer.dim("  Your next line answers this question."));
+        } catch (RuntimeException ignored) {
+            // A disposed view must never break the presentation.
+        }
+    }
+
     /** Route one submitted line to the oldest pending host question. False when none is pending. */
     private boolean submitHostQuestionAnswer(String line) {
         PendingHostQuestion pending = pendingHostQuestions.pollFirst();
@@ -2533,6 +2768,9 @@ public class ChatRepl implements AutoCloseable {
         if (permissionService.submitPromptResponse(line)) return true;
         if (QuestionTool.submitAnswer(line)) return true;
         if (submitHostQuestionAnswer(line)) return true;
+        // A question the served OpenCode agent asked with its native tool waits
+        // for exactly one line per prompt before the queued-message path runs.
+        if (OpenCodeAgentQuestions.submitAnswer(line)) return true;
         // A reconfiguration command queued mid-response (picker, auth, setup)
         // opens on Enter once the session is idle — before the blank-line
         // short-circuit, and always on this reader-owning main thread, the only
@@ -2633,7 +2871,7 @@ public class ChatRepl implements AutoCloseable {
     private static boolean replRequiresExclusiveTurn(String command) {
         String name = command.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
         return switch (name) {
-            case "/auth", "/provider", "/setup", "/model", "/thinking" -> true;
+            case "/auth", "/provider", "/setup", "/model", "/thinking", "/install", "/resume" -> true;
             default -> false;
         };
     }
@@ -2666,6 +2904,9 @@ public class ChatRepl implements AutoCloseable {
             }
             permissionService.cancelPendingPrompts();
             QuestionTool.cancelPendingQuestions();
+            // Reject the served OpenCode agent's stranded question asks: the
+            // waiting turn ends instead of parking for its full deadline.
+            OpenCodeAgentQuestions.cancelAll();
             cancelHostQuestions();
             try {
                 if (reader != null) reader.getHistory().save();
@@ -2681,6 +2922,7 @@ public class ChatRepl implements AutoCloseable {
             if (crawlRunStore != null && runController != null) {
                 crawlRunStore.checkpoint(runController, "session_closed");
                 crawlRunStore.event("session_closed", runController.state().name());
+                crawlRunStore.close();
             }
 
             // A cleared conversation remains resumable as its own transcript, but do
@@ -3129,21 +3371,10 @@ public class ChatRepl implements AutoCloseable {
             if (broadcastLoopManager == null) {
                 broadcastLoopManager = new ScheduledLoopManager(
                         sessionContext.wrapConsumer(this::dispatchBroadcastLoop),
-                        broadcastLoopStateFile(sessionId));
+                        ScheduledLoopManager.stateFileForBroadcasts(sessionId));
             }
             return broadcastLoopManager;
         }
-    }
-
-    /** Broadcast-loop state lives beside the session's ordinary loops, under its own name. */
-    private static Path broadcastLoopStateFile(String sessionId) {
-        String safeId = sessionId == null || sessionId.isBlank()
-                ? "unknown-session"
-                : sessionId.replaceAll("[^A-Za-z0-9._-]", "_");
-        return KompileHome.homeDirectory().toPath()
-                .resolve("conversations")
-                .resolve(safeId + ".broadcast-loops.json")
-                .toAbsolutePath().normalize();
     }
 
     void dispatchBroadcastLoop(String message) {
@@ -4651,6 +4882,7 @@ public class ChatRepl implements AutoCloseable {
                 () -> this.chatConfig.applyLlmSettingsFrom(config), true);
         sessionMetrics.setProvider(this.chatConfig.getProvider());
         sessionMetrics.setModel(this.chatConfig.getModel());
+        sessionMetrics.setUsageSource(this.chatConfig.isClaudeCliNative() ? "claude-code" : "kompile");
         chatHistory.logSystem("Failover switched LLM from " + previousProvider + "/" + previousModel
                 + " to " + this.chatConfig.getProvider() + "/" + this.chatConfig.getModel()
                 + (change.keptProviderSession()
@@ -4661,6 +4893,7 @@ public class ChatRepl implements AutoCloseable {
             directClient.syncClaudeIdleSettings(this.chatConfig.getModel(),
                     this.chatConfig.effectiveEffort(), this.chatConfig.isFastMode());
         }
+        refreshJudgeBackends("failover");
         return true;
     }
 
@@ -4714,6 +4947,7 @@ public class ChatRepl implements AutoCloseable {
                 () -> this.chatConfig.applyLlmSettingsFrom(config));
         sessionMetrics.setProvider(this.chatConfig.getProvider());
         sessionMetrics.setModel(this.chatConfig.getModel());
+        sessionMetrics.setUsageSource(this.chatConfig.isClaudeCliNative() ? "claude-code" : "kompile");
         chatHistory.logSystem("Switched LLM from " + previousProvider + "/" + previousModel
                 + " to " + this.chatConfig.getProvider() + "/" + this.chatConfig.getModel()
                 + (change.keptProviderSession()
@@ -4727,6 +4961,9 @@ public class ChatRepl implements AutoCloseable {
             // already sees this switch, not just the next send().
             directClient.syncClaudeIdleSettings(this.chatConfig.getModel(),
                     this.chatConfig.effectiveEffort(), this.chatConfig.isFastMode());
+        }
+        if (routeSwitch) {
+            refreshJudgeBackends("route-switch");
         }
         return true;
     }
@@ -4767,20 +5004,13 @@ public class ChatRepl implements AutoCloseable {
     }
 
     /**
-     * Handle the configured cancel key without turning it into an implicit
-     * subagent kill key. A blocking subagent keeps running until the user
-     * backgrounds it with Ctrl+B or targets its activity row with Delete. Any
-     * other blocking tool call (bash, an MCP tool) is cancelled like the turn.
+     * Handle the configured cancel key: cancel the active turn together with
+     * whatever tool call blocks it — bash, an MCP tool, or a blocking
+     * task/multi_task/quorum_task and the subagents it runs. To keep a blocking
+     * subagent running, background it with Ctrl+B first; a backgrounded child is
+     * no longer part of the turn and is stopped only from its activity row (Delete).
      */
     boolean requestCancelFromInput() {
-        if (agenticLoop.isSubagentToolPhaseActive()) {
-            String action = backgroundTaskManager.isCurrentTaskBackgroundable()
-                    ? "Ctrl+B backgrounds it; ↓ selects its row and Delete stops it"
-                    : "↓ selects its row and Delete stops it";
-            ChatCompleter.showNotice(renderer.dim("  Subagent continues · " + action));
-            requestStatusRedraw();
-            return false;
-        }
         if (messageHandler != null) {
             // The handler owns the active-turn thread; do not gate this on
             // llmBusy because synchronous tools may run between model phases.
@@ -4809,6 +5039,28 @@ public class ChatRepl implements AutoCloseable {
             tui.closeTemporaryWindow();
             refreshCurrentActivityView(tui, activityPanel);
         }
+    }
+
+    /**
+     * {@code /install [agent] [--force]}: install an agent harness CLI with its vendor
+     * installer. The picker for a bare {@code /install} uses the same modal as /resources;
+     * installer output streams above the prompt.
+     */
+    String installHarness(String args) {
+        LineReader reader = activeReader;
+        BiFunction<List<String>, String, String> prompt = reader == null ? null
+                : (lines, question) -> {
+                    try {
+                        ChatCompleter.setTemporaryWindowActive(true);
+                        tui.updateTemporaryWindow("Install agent harness", lines);
+                        return reader.readLine(question);
+                    } finally {
+                        ChatCompleter.setTemporaryWindowActive(false);
+                        tui.closeTemporaryWindow();
+                        refreshCurrentActivityView(tui, activityPanel);
+                    }
+                };
+        return HarnessInstaller.run(args, ChatCompleter::printAbove, prompt);
     }
 
     /** Run resume-all with a modal using the existing chat reader. */
@@ -4867,7 +5119,8 @@ public class ChatRepl implements AutoCloseable {
             return;
         }
 
-        String selectedProvider = chatConfig.getProvider();
+        // A route key: OpenAI's API key and ChatGPT login are different routes of one provider.
+        String selectedProvider = chatConfig.routeProvider();
         String selectedVendor = SetupWizard.vendorForProvider(selectedProvider);
         String selectedModel = chatConfig.getModel();
         ChatConfig discoveryConfig = chatConfig.copy();
@@ -4922,7 +5175,7 @@ public class ChatRepl implements AutoCloseable {
                         continue;
                     }
                     selectedVendor = providerChoice;
-                    selectedProvider = discoveryConfig.getProvider();
+                    selectedProvider = discoveryConfig.routeProvider();
                     selectedModel = discoveryConfig.getModel();
                     chooseProvider = false;
                     if (authenticationFlow) {
@@ -4986,8 +5239,9 @@ public class ChatRepl implements AutoCloseable {
                                     + SetupWizard.authMethodLabel(selectedVendor, selectedAuth)));
                     String authVendor = selectedVendor;
                     SetupWizard.AuthMethod oauthOrSelected = selectedAuth;
-                    // A chat on Claude Code's own login keeps it as the credential page's default.
-                    if (SetupWizard.isClaudeCodeRoute(authVendor, oauthOrSelected) && discoveryConfig.isClaudeCliNative()
+                    // A chat on Claude Code's or agy's own login keeps it as the credential page's default.
+                    if ((SetupWizard.isClaudeCodeRoute(authVendor, oauthOrSelected) && discoveryConfig.isClaudeCliNative()
+                            || SetupWizard.isAgyCliRoute(authVendor, oauthOrSelected) && discoveryConfig.isAgyCliNative())
                             && "native".equalsIgnoreCase(discoveryConfig.getAuthenticationMethod())) {
                         oauthOrSelected = SetupWizard.AuthMethod.NATIVE;
                     }
@@ -4996,13 +5250,20 @@ public class ChatRepl implements AutoCloseable {
                     // the Claude Code route selects stored setup tokens like any other vendor.
                     boolean globalScope = "global".equals(chatConfig.getAuthenticationScope())
                             && (authMethod != SetupWizard.AuthMethod.NATIVE
-                            || SetupWizard.isClaudeCodeRoute(authVendor, authMethod));
+                            || SetupWizard.isCliLoginRoute(authVendor, authMethod));
                     String sessionCredential = sessionCredentialFor(discoveryConfig, authVendor, authMethod);
-                    authentication = withNativeMouseDuringAuthentication(
-                            reader.getTerminal(), () -> globalScope
-                                    ? SetupWizard.authenticate(reader, authVendor, authMethod, tui::updateTemporaryWindow)
-                                    : SetupWizard.authenticateSession(reader, authVendor, authMethod,
-                                    tui::updateTemporaryWindow, sessionCredential));
+                    try {
+                        authentication = withNativeMouseDuringAuthentication(
+                                reader.getTerminal(), () -> globalScope
+                                        ? SetupWizard.authenticate(reader, authVendor, authMethod, tui::updateTemporaryWindow)
+                                        : SetupWizard.authenticateSession(reader, authVendor, authMethod,
+                                        tui::updateTemporaryWindow, sessionCredential));
+                    } catch (IllegalArgumentException unavailable) {
+                        notice.add("Authentication route unavailable: " + unavailable.getMessage());
+                        if (authMethods.size() > 1) changeCredentials = true;
+                        else chooseProvider = authBackToVendor;
+                        continue;
+                    }
                     if (authentication == null) {
                         notice.add("Authentication was not completed for "
                                 + SetupWizard.vendorLabel(selectedVendor) + ".");
@@ -5021,7 +5282,7 @@ public class ChatRepl implements AutoCloseable {
                         if (selectedBaseUrl == null || selectedBaseUrl.isBlank()) return;
                     }
 
-                    boolean sameProvider = selectedProvider.equalsIgnoreCase(discoveryConfig.getProvider());
+                    boolean sameProvider = selectedProvider.equalsIgnoreCase(discoveryConfig.routeProvider());
                     String previousThinking = sameProvider ? discoveryConfig.getThinking() : null;
                     discoveryConfig = buildModelProviderCandidateFrom(
                             discoveryConfig, selectedProvider, sameProvider ? selectedModel : null, selectedBaseUrl);
@@ -5301,9 +5562,9 @@ public class ChatRepl implements AutoCloseable {
                     + renderer.dim(" Use /model to browse, or retry when the provider is reachable."));
             return;
         }
-        ChatConfig candidate = buildModelProviderCandidate(chatConfig.getProvider(), selected);
+        ChatConfig candidate = buildModelProviderCandidate(chatConfig.routeProvider(), selected);
         candidate.setThinking(SetupWizard.compatibleThinking(
-                chatConfig.getProvider(), selected, chatConfig.getThinking(), discovery));
+                chatConfig.routeProvider(), selected, chatConfig.getThinking(), discovery));
         if (candidate.isUltracode() && SetupWizard.ultracodeOptions(
                 chatConfig.getProvider(), selected, discovery).isEmpty()) {
             candidate.setUltracode(false);
@@ -5339,11 +5600,13 @@ public class ChatRepl implements AutoCloseable {
             var store = ai.kompile.cli.main.auth.CredentialStore.create();
             if ("list".equals(args[0])) {
                 boolean claudeCode = chatConfig.isClaudeCliNative();
-                boolean ownLogin = claudeCode && "native".equalsIgnoreCase(chatConfig.getAuthenticationMethod());
+                boolean agy = chatConfig.isAgyCliNative();
+                boolean ownLogin = (claudeCode || agy) && "native".equalsIgnoreCase(chatConfig.getAuthenticationMethod());
                 ChatCompleter.printAbove("Authentication: " + chatConfig.getAuthenticationScope()
-                        + " / " + chatConfig.getProvider() + (claudeCode ? " (Claude Code)" : "") + " / "
-                        + (ownLogin ? "Claude Code's own login"
+                        + " / " + chatConfig.getProvider() + (claudeCode ? " (Claude Code)" : agy ? " (agy)" : "") + " / "
+                        + (ownLogin ? (claudeCode ? ChatConfig.CLAUDE_CODE_OWN_LOGIN : ChatConfig.AGY_OWN_LOGIN)
                         : chatConfig.getCredentialName() == null ? "vendor global default" : chatConfig.getCredentialName()));
+                if (agy) ChatCompleter.printAbove("  agy runs on: " + chatConfig.describeLogin());
                 if (claudeCode) {
                     String login;
                     try {
@@ -5367,8 +5630,7 @@ public class ChatRepl implements AutoCloseable {
                 if (defaults == null) defaults = new ChatConfig();
                 defaults.setAuthenticationScope(args[1]);
                 defaults.saveGlobal();
-                ChatCompleter.printAbove("New-session global authentication default: " + args[1]
-                        + " (project settings can override it).");
+                ChatCompleter.printAbove("New-session global authentication default: " + args[1] + ".");
                 return;
             }
             if (args.length == 3 && "global".equals(args[0])) {
@@ -5382,20 +5644,26 @@ public class ChatRepl implements AutoCloseable {
             ChatConfig candidate = chatConfig.copy();
             if ("session".equals(args[0]) && args.length <= 2) {
                 candidate.setAuthenticationScope("session");
-                // Pinning a setup token moves the Claude Code route off Claude Code's own login.
-                if (args.length == 2 && candidate.isClaudeCliNative()) candidate.setAuthenticationMethod("oauth");
+                // Pinning a stored credential moves Claude Code or agy off the CLI's own login.
+                if (args.length == 2 && (candidate.isClaudeCliNative() || candidate.isAgyCliNative())) {
+                    candidate.setAuthenticationMethod("oauth");
+                }
                 if (args.length == 2) candidate.setCredentialName(args[1]);
                 else candidate.pinActiveCredential();
             } else if ("global".equals(args[0]) && args.length == 1) {
                 candidate.setAuthenticationScope("global");
                 candidate.setApiKey(null);
             } else throw new IllegalArgumentException("Use /auth for authentication commands");
-            // Anthropic keeps its route: dropping the method would leave its two routes implicit.
-            if (!ChatConfig.isClaudeCliNativeProvider(candidate.getProvider())) {
+            // Anthropic, Gemini (agy/Code Assist), and OpenAI's ChatGPT login keep their route:
+            // dropping the method would leave multi-route vendors implicit.
+            if (!ChatConfig.isClaudeCliNativeProvider(candidate.getProvider())
+                    && !ChatConfig.isAgyCliNativeProvider(candidate.getProvider())
+                    && !candidate.isOpenAiCodexFormat()) {
                 candidate.setAuthenticationMethod(null);
             }
             // Fail closed before changing the active session.
             if (candidate.isClaudeCliNative()) candidate.resolveClaudeCodeToken();
+            else if (candidate.isAgyCliNative()) candidate.resolveAgyLogin();
             else candidate.resolveRequestAuth();
             if (updateChatConfig(candidate)) {
                 chatConfig.saveLoadedOrGlobal();
@@ -5484,19 +5752,19 @@ public class ChatRepl implements AutoCloseable {
         if ("oauth".equalsIgnoreCase(activeConfig.getAuthenticationMethod())) {
             candidate.setApiKey(null);
         }
+        // {@code provider} is a route key: OpenAI's API key and ChatGPT login are different routes.
+        boolean sameRoute = provider != null && provider.equalsIgnoreCase(activeConfig.routeProvider());
         candidate.setProvider(provider);
         candidate.setModel(model);
-        candidate.setFastMode(provider != null && provider.equalsIgnoreCase(activeConfig.getProvider())
-                && activeConfig.isFastMode() && candidate.supportsFastMode());
+        candidate.setFastMode(sameRoute && activeConfig.isFastMode() && candidate.supportsFastMode());
         // Model eligibility needs live discovery; callers recheck it for the selected model.
-        candidate.setUltracode(provider != null && provider.equalsIgnoreCase(activeConfig.getProvider())
-                && activeConfig.useUltracode());
+        candidate.setUltracode(sameRoute && activeConfig.useUltracode());
         // Thinking is resolved for the selected model below; never carry an
         // incompatible value through the candidate-building step.
         candidate.setThinking(null);
         // Never carry a credential across providers. Same-provider candidates
         // resolve the active managed credential lazily after model selection.
-        if (provider != null && provider.equalsIgnoreCase(activeConfig.getProvider())) {
+        if (sameRoute) {
             candidate.setBaseUrl(baseUrlOverride == null
                     ? activeConfig.getBaseUrl() : baseUrlOverride);
         } else {
@@ -5582,7 +5850,7 @@ public class ChatRepl implements AutoCloseable {
                 SetupWizard.authMethodForProvider(provider, selection));
         String credential = selection == null ? null : selection.getCredentialName();
         lines.add("Provider: " + SetupWizard.vendorLabel(vendor)
-                + " (" + provider + ")   Auth: " + auth + (credential == null ? "" : " · " + credential)
+                + " (" + ChatConfig.canonicalProvider(provider) + ")   Auth: " + auth + (credential == null ? "" : " · " + credential)
                 + "   Model: " + model);
         String commands = heading.startsWith("Choose a model")
                 ? "number/name, model id, provider, credentials, refresh, or Esc to cancel"
@@ -5636,7 +5904,7 @@ public class ChatRepl implements AutoCloseable {
 
     /** Called by SessionLifecycleManager's showMainMenu() to run the setup wizard. */
     void runSetupFromMenu() {
-        ChatConfig newConfig = SetupWizard.run(ChatConfig.Scope.PROJECT, workingDirectory);
+        ChatConfig newConfig = SetupWizard.run(ChatConfig.Scope.GLOBAL, workingDirectory);
         if (newConfig == null) {
             System.out.println("Setup cancelled.");
             return;

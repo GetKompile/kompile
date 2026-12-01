@@ -18,9 +18,12 @@ package ai.kompile.cli.main.coordination;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
+import ai.kompile.cli.main.chat.tools.ResourcePolicy;
+import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
 import ai.kompile.project.KompileProjectStore;
 import ai.kompile.utils.FormatUtils;
 import ai.kompile.utils.StringUtils;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -45,6 +48,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 /**
@@ -118,6 +122,13 @@ public class CoordinationStateManager {
     private final Path processesDir;
     private final Path messagesDir;
     /**
+     * Stop requests for published processes, one directory per owning session
+     * ({@code <owner>/<processId>.json}). See {@link #requestProcessCancel}.
+     */
+    private final Path cancelRequestsDir;
+    /** Stops one of this session's published processes by id; null until the owner installs it. */
+    private volatile Predicate<String> processCancelHandler;
+    /**
      * Ack journal root ({@code YYYY-MM.jsonl} per month). The mailbox deletes a message on
      * acknowledgment, so this is the only record that it was acked and how long that took; see
      * {@link #acknowledgeMessage(String)}.
@@ -135,6 +146,14 @@ public class CoordinationStateManager {
     private static final String RECEIVED_SEQUENCES = ".received.json";
     private static final int MAX_SEQUENCE_PEERS = 512;
     private final Object sequenceLock = new Object();
+    /**
+     * Broadcast topic subscriptions: {@code subscriptions.json} maps a mailbox id to the
+     * topic names it wants delivered. A {@code broadcast_message} with a topic reaches only
+     * subscribed mailboxes; without a topic it still reaches every active peer.
+     */
+    private final Path subscriptionsPath;
+    private static final int MAX_TOPIC_SUBSCRIPTIONS = 16;
+    private final Object subscriptionLock = new Object();
     /** Per sending identity (this session or a subagent it hosts): target → last sequence. */
     private final Map<String, Map<String, Long>> sentSequences = new HashMap<>();
     /** Per receiving mailbox (this session or a subagent it hosts): sender → last sequence. */
@@ -156,6 +175,8 @@ public class CoordinationStateManager {
     private final MessageDeliveryTracker deliveryTracker;
     /** How often this session follows up the mail it sent. */
     private static final int DELIVERY_SWEEP_SECONDS = 10;
+    /** How often this session looks for stop requests addressed to its published processes. */
+    private static final long CANCEL_REQUEST_POLL_MILLIS = 500L;
     private final CoordinationLockManager namedLocks;
     private final ScheduledExecutorService heartbeatExecutor;
     private final Object agentEntryLock = new Object();
@@ -252,8 +273,10 @@ public class CoordinationStateManager {
         this.agentsDir = coordinationDir.resolve("agents");
         this.processesDir = coordinationDir.resolve("processes");
         this.messagesDir = coordinationDir.resolve("messages");
+        this.cancelRequestsDir = coordinationDir.resolve("cancel-requests");
         this.messageAcksDir = coordinationDir.resolve("message-acks");
         this.messageSequenceDir = coordinationDir.resolve("message-seq");
+        this.subscriptionsPath = coordinationDir.resolve("subscriptions.json");
         this.corruptDir = coordinationDir.resolve("corrupt");
         this.lockFile = coordinationDir.resolve(".coordinator.lock");
         this.sessionId = requireSafeComponent(sessionId, "sessionId");
@@ -265,6 +288,13 @@ public class CoordinationStateManager {
         this.systemActivityCoordinator = new SystemActivityCoordinator(
                 Objects.requireNonNull(systemActivityStateRoot, "systemActivityStateRoot"),
                 projectRoot, this.sessionId, this.mapper, this::notifyWarning);
+        // A cancelled or expired last watch gives up this host's place in the user-wide line.
+        this.activityWaits.setDrainedListener(this.systemActivityCoordinator::leaveQueue);
+        // Weighted admission's measured rule: host MemAvailable and each admitted job's tree RSS.
+        this.systemActivityCoordinator.setMeasuredProbe(LocalSubprocessWatchdog::hostAvailableRamMb,
+                activity -> activity.getProcessPid() > 0
+                        ? ProcessHandle.of(activity.getProcessPid()).map(LocalSubprocessWatchdog::treeRssMb).orElse(-1L)
+                        : -1L);
         // Lock monitors read the ACTIVE lock ledger (path -> lockId); an unreadable read
         // returns null so a monitor fails closed instead of reporting a phantom release.
         this.editLockMonitors = new EditLockMonitorRegistry(this::readActiveLockLedger);
@@ -306,6 +336,13 @@ public class CoordinationStateManager {
                 DELIVERY_SWEEP_SECONDS,
                 DELIVERY_SWEEP_SECONDS,
                 TimeUnit.SECONDS
+        );
+        // A user's Delete on a mirrored row should stop the work within a second or so.
+        this.heartbeatExecutor.scheduleWithFixedDelay(
+                this::drainProcessCancelRequests,
+                CANCEL_REQUEST_POLL_MILLIS,
+                CANCEL_REQUEST_POLL_MILLIS,
+                TimeUnit.MILLISECONDS
         );
         // SIGTERM/System.exit do not unwind the REPL's finally blocks.
         this.shutdownHook = new Thread(this::shutdown, "coord-shutdown-" + sessionId);
@@ -2262,6 +2299,54 @@ public class CoordinationStateManager {
             targets.add(resolveMailTarget(sessionId));
             targets.remove(sender);
         }
+        return deliverToAll(sender, targets, kind, message, replyTo);
+    }
+
+    /**
+     * {@link #broadcastMessage} for a chat this manager only relays for, such as a web chat
+     * between runs that sends through a short-lived {@link #forCli} manager: it reaches every
+     * other active agent and never the sender or this relay. It is not hosted here, so unlike
+     * {@link #broadcastMessageAs} the relay's own mailbox gets no copy.
+     */
+    public List<CoordinationMessage> relayBroadcast(String senderSessionId, String kind,
+                                                    String message, String replyTo) {
+        String sender = requireSafeComponent(
+                Objects.requireNonNull(senderSessionId, "senderSessionId").trim(), "senderSessionId");
+        Set<String> targets = new LinkedHashSet<>();
+        for (String target : broadcastTargets()) {
+            if (target.equals(sender)) continue;
+            AgentEntry agent = readAgentEntry(target);
+            // The sender's own tool host is the sender, as broadcastTargets treats this session's.
+            if (agent != null && sender.equals(agent.getParentSessionId())
+                    && sender.equals(agent.getToolSessionId())) continue;
+            targets.add(target);
+        }
+        return deliverToAll(sender, targets, kind, message, replyTo);
+    }
+
+    /**
+     * {@code broadcast_message topic=<t>}: the same durable message to every active peer that
+     * subscribed to the topic with {@link #subscribeTopics(String, List)} — unrelated agents
+     * never receive it. The sender never receives its own broadcast, and a hosted subagent's
+     * host chat is included only when that chat subscribed.
+     */
+    public List<CoordinationMessage> broadcastToTopic(String senderSessionId, String topic,
+                                                      String kind, String message, String replyTo) {
+        String sender = senderSessionId == null || senderSessionId.isBlank()
+                ? sessionId : senderSessionId.trim();
+        Set<String> allowed = topicSubscribers(topic);
+        Set<String> targets = broadcastTargets();
+        targets.retainAll(allowed);
+        if (!sender.equals(sessionId)) {
+            String hostMailbox = resolveMailTarget(sessionId);
+            if (allowed.contains(hostMailbox)) targets.add(hostMailbox);
+            targets.remove(sender);
+        }
+        return deliverToAll(sender, targets, kind, message, replyTo);
+    }
+
+    private List<CoordinationMessage> deliverToAll(String sender, Set<String> targets,
+                                                   String kind, String message, String replyTo) {
         List<CoordinationMessage> delivered = new ArrayList<>();
         for (String target : targets) {
             try {
@@ -2272,6 +2357,66 @@ public class CoordinationStateManager {
             }
         }
         return List.copyOf(delivered);
+    }
+
+    // ── Broadcast topic subscriptions ────────────────────────────────────
+
+    /**
+     * Replace {@code mailbox}'s broadcast topic subscriptions and return the active list.
+     * Passing none clears the subscription; a mailbox without subscriptions only receives
+     * topic-less broadcasts and direct mail.
+     */
+    public List<String> subscribeTopics(String mailbox, List<String> topics) throws IOException {
+        String owner = mailbox == null || mailbox.isBlank()
+                ? sessionId : requireSafeComponent(mailbox.trim(), "mailbox");
+        List<String> cleaned = topics == null ? List.of() : topics.stream()
+                .filter(topic -> topic != null && !topic.isBlank())
+                .map(topic -> requireSafeComponent(topic.trim(), "topic"))
+                .distinct()
+                .limit(MAX_TOPIC_SUBSCRIPTIONS)
+                .toList();
+        synchronized (subscriptionLock) {
+            Map<String, List<String>> subscriptions = readSubscriptions();
+            if (cleaned.isEmpty()) {
+                subscriptions.remove(owner);
+            } else {
+                subscriptions.put(owner, cleaned);
+            }
+            writeJsonAtomically(subscriptionsPath, subscriptions);
+        }
+        return cleaned;
+    }
+
+    /** Topics {@code mailbox} is subscribed to; empty when it is not subscribed to any. */
+    public List<String> subscribedTopics(String mailbox) {
+        String owner = mailbox == null || mailbox.isBlank() ? sessionId : mailbox.trim();
+        synchronized (subscriptionLock) {
+            List<String> topics = readSubscriptions().get(owner);
+            return topics == null ? List.of() : List.copyOf(topics);
+        }
+    }
+
+    private Set<String> topicSubscribers(String topic) {
+        synchronized (subscriptionLock) {
+            Set<String> subscribers = new HashSet<>();
+            for (Map.Entry<String, List<String>> entry : readSubscriptions().entrySet()) {
+                if (entry.getValue().contains(topic)) {
+                    subscribers.add(entry.getKey());
+                }
+            }
+            return subscribers;
+        }
+    }
+
+    /** An unreadable subscription file costs the topic nothing but this one delivery. */
+    private Map<String, List<String>> readSubscriptions() {
+        if (!Files.exists(subscriptionsPath)) return new LinkedHashMap<>();
+        try {
+            return mapper.readValue(subscriptionsPath.toFile(),
+                    new TypeReference<LinkedHashMap<String, List<String>>>() { });
+        } catch (IOException | IllegalArgumentException corrupt) {
+            return new LinkedHashMap<>();
+        }
     }
 
     // ── User-wide High-memory Activity Coordination ───────────────────────
@@ -2311,8 +2456,21 @@ public class CoordinationStateManager {
 
     public SystemActivityCoordinator.ReservationResult reserveHighMemoryActivity(
             String agentName, String kind, String toolName, String description) {
+        return reserveHighMemoryActivity(agentName, kind, toolName, description, List.of("*"));
+    }
+
+    public SystemActivityCoordinator.ReservationResult reserveHighMemoryActivity(
+            String agentName, String kind, String toolName, String description, List<String> lanes) {
+        return reserveHighMemoryActivity(agentName, kind, toolName, description, lanes,
+                ResourceWeights.NONE, null);
+    }
+
+    /** Weighted admission: lanes plus declared weights against {@code budget} (null: lanes only). */
+    public SystemActivityCoordinator.ReservationResult reserveHighMemoryActivity(
+            String agentName, String kind, String toolName, String description, List<String> lanes,
+            ResourceWeights weights, ResourceBudget budget) {
         return systemActivityCoordinator.reserve(
-                resolvePublishedAgentName(agentName), kind, toolName, description);
+                resolvePublishedAgentName(agentName), kind, toolName, description, lanes, weights, budget);
     }
 
     public List<CoordinationActivity> queryHighMemoryActivities() {
@@ -2324,7 +2482,16 @@ public class CoordinationStateManager {
      * lane is free and the place is first. An unreadable lane reads as "not yet".
      */
     public boolean awaitHighMemoryTurn(String kind, String description) {
-        return systemActivityCoordinator.awaitTurn(kind, description);
+        return awaitHighMemoryTurn(kind, description, List.of("*"));
+    }
+
+    public boolean awaitHighMemoryTurn(String kind, String description, List<String> lanes) {
+        return systemActivityCoordinator.awaitTurn(kind, description, lanes);
+    }
+
+    public boolean awaitHighMemoryTurn(String kind, String description, List<String> lanes,
+                                       ResourceWeights weights, ResourceBudget budget) {
+        return systemActivityCoordinator.awaitTurn(kind, description, lanes, weights, budget);
     }
 
     /** Give up the place in line once this session's work has been admitted. */
@@ -2367,15 +2534,25 @@ public class CoordinationStateManager {
                                long pid, String state, String outputFile, String agentName,
                                String roleName, String kind, Instant startedAt,
                                Instant endedAt, Integer exitCode) {
+        ResourcePolicy.Decision decision = ResourcePolicy.classify(projectRoot,
+                "process", mapper.createObjectNode().put("action", "launch").put("command", command));
         publishProcess(processId, command, description, pid, state, outputFile, agentName, roleName, kind,
-                startedAt, endedAt, exitCode, ai.kompile.cli.main.chat.tools.ResourcePolicy.classify(projectRoot,
-                        "process", mapper.createObjectNode().put("action", "launch").put("command", command)).resourceClass());
+                startedAt, endedAt, exitCode, decision.resourceClass(), decision.lanes());
     }
 
     public void publishProcess(String processId, String command, String description,
                                long pid, String state, String outputFile, String agentName,
                                String roleName, String kind, Instant startedAt,
                                Instant endedAt, Integer exitCode, String resourceClass) {
+        publishProcess(processId, command, description, pid, state, outputFile, agentName, roleName, kind,
+                startedAt, endedAt, exitCode, resourceClass, null);
+    }
+
+    public void publishProcess(String processId, String command, String description,
+                               long pid, String state, String outputFile, String agentName,
+                               String roleName, String kind, Instant startedAt,
+                               Instant endedAt, Integer exitCode, String resourceClass,
+                               List<String> lanes) {
         String safeProcessId = requireSafeComponent(processId, "processId");
         String resolvedState = state == null || state.isBlank() ? "RUNNING" : state.trim();
         Instant now = Instant.now();
@@ -2390,6 +2567,7 @@ public class CoordinationStateManager {
                 entry.setRoleName(roleName == null || roleName.isBlank() ? null : roleName.trim());
                 entry.setKind(kind == null || kind.isBlank() ? null : kind.trim());
                 entry.setResourceClass(resourceClass);
+                entry.setLanes(lanes);
                 entry.setEndedAt(endedAt);
                 entry.setExitCode(exitCode);
                 entry.setParentSessionId(registeredParentSessionId);
@@ -2418,6 +2596,45 @@ public class CoordinationStateManager {
     public void updateProcessState(String processId, String state,
                                    Instant endedAt, Integer exitCode) {
         updateProcessState(processId, state, endedAt, exitCode, null);
+    }
+
+    /**
+     * Operator-initiated state update (e.g. kill from {@code kompile processes kill}) targeting
+     * a published process entry owned by another session in the same project coordination store.
+     */
+    public boolean updateForeignProcessState(String ownerSessionId, String processId, String state,
+                                             Instant endedAt, Integer exitCode) {
+        String safeOwner = requireSafeComponent(ownerSessionId, "ownerSessionId");
+        String safeProcessId = requireSafeComponent(processId, "processId");
+        try {
+            Path procFile = processFile(safeOwner, safeProcessId);
+            if (!Files.exists(procFile)) {
+                return false;
+            }
+            Boolean updated = withCoordinatorLock(PROCESS_LIFECYCLE_LOCK_WAIT_MS, () -> {
+                if (shutdown || !Files.exists(procFile)) {
+                    return false;
+                }
+                ProcessCoordEntry entry = mapper.readValue(procFile.toFile(), ProcessCoordEntry.class);
+                entry.setState(state);
+                Instant now = Instant.now();
+                if (entry.isTerminalState()) {
+                    entry.setEndedAt(endedAt != null ? endedAt : now);
+                    entry.setExitCode(exitCode);
+                    entry.setTtlSeconds(DEFAULT_TERMINAL_PROCESS_TTL_SECONDS);
+                }
+                entry.setLastHeartbeat(now);
+                writeJsonAtomically(procFile, entry);
+                return true;
+            });
+            if (!isRunningProcessState(state)) {
+                systemActivityCoordinator.releaseByProcess(safeProcessId);
+            }
+            return Boolean.TRUE.equals(updated);
+        } catch (Exception e) {
+            notifyWarning("[Coordination] Warning: Could not update process state: " + e.getMessage());
+            return false;
+        }
     }
 
     /** Publish child display metadata with the same ownership/locking rules as lifecycle state. */
@@ -2501,6 +2718,83 @@ public class CoordinationStateManager {
         } catch (IOException e) {
             notifyWarning("[Coordination] Warning: Could not unpublish process: " + e.getMessage());
             return false;
+        }
+    }
+
+    // ── Cross-session process cancellation ────────────────────────────────
+
+    /**
+     * Ask the session that published {@code processId} to stop it. A chat's MCP
+     * server runs its task/subagent/process work in its own JVM, so the chat that
+     * mirrors those rows cannot stop them itself; the owner drains these requests
+     * and stops its own entry, then publishes the terminal state as usual.
+     *
+     * @param requesterSessionId the chat asking; the owner honors only its registered parent
+     * @return whether the request was recorded (not whether the work has stopped yet)
+     */
+    public boolean requestProcessCancel(String ownerSessionId, String processId, String requesterSessionId) {
+        try {
+            String owner = requireSafeComponent(ownerSessionId, "ownerSessionId");
+            String process = requireSafeComponent(processId, "processId");
+            String requester = requesterSessionId == null || requesterSessionId.isBlank()
+                    ? sessionId : requesterSessionId.trim();
+            ObjectNode request = mapper.createObjectNode()
+                    .put("processId", process)
+                    .put("requesterSessionId", requester)
+                    .put("requestedAt", Instant.now().toString());
+            writeJsonAtomically(cancelRequestsDir.resolve(owner).resolve(process + ".json"), request);
+            return true;
+        } catch (IOException | IllegalArgumentException e) {
+            notifyWarning("[Coordination] Warning: Could not request process cancel: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Install how this session stops one of its own published processes when its
+     * parent chat asks (see {@link #requestProcessCancel}). Without a handler,
+     * requests addressed to this session are left for a later install.
+     */
+    public void setProcessCancelHandler(Predicate<String> handler) {
+        this.processCancelHandler = handler;
+    }
+
+    private void drainProcessCancelRequests() {
+        Predicate<String> handler = processCancelHandler;
+        if (shutdown || handler == null) return;
+        try {
+            Path inbox = cancelRequestsDir.resolve(sessionId);
+            if (!Files.isDirectory(inbox)) return;
+            List<Path> requests = new ArrayList<>();
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(inbox, "*.json")) {
+                stream.forEach(requests::add);
+            }
+            for (Path file : requests) {
+                JsonNode request = null;
+                try {
+                    request = mapper.readTree(file.toFile());
+                } catch (IOException malformed) {
+                    // Dropped below; a requester whose write was torn can press Delete again.
+                }
+                Files.deleteIfExists(file);
+                String processId = request == null ? "" : request.path("processId").asText("");
+                String requester = request == null ? "" : request.path("requesterSessionId").asText("");
+                if (processId.isBlank()) continue;
+                String parent = registeredParentSessionId;
+                if (!sessionId.equals(requester) && (parent == null || !parent.equals(requester))) {
+                    notifyWarning("[Coordination] Ignoring stop request for " + processId
+                            + " from " + requester + ": only this session's parent chat may stop its work");
+                    continue;
+                }
+                try {
+                    handler.test(processId);
+                } catch (RuntimeException failure) {
+                    notifyWarning("[Coordination] Warning: Could not stop " + processId + ": " + failure.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            // A scheduled task that throws is never run again; keep draining.
+            notifyWarning("[Coordination] Warning: Could not read stop requests: " + e.getMessage());
         }
     }
 
@@ -2690,6 +2984,16 @@ public class CoordinationStateManager {
             });
         } catch (Exception e) {
             notifyWarning("[Coordination] Warning: Could not clean up process entries: " + e.getMessage());
+        }
+        // Stop requests for processes that no longer exist.
+        Path cancelInbox = cancelRequestsDir.resolve(sessionId);
+        if (Files.isDirectory(cancelInbox)) {
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(cancelInbox)) {
+                for (Path file : stream) Files.deleteIfExists(file);
+                Files.deleteIfExists(cancelInbox);
+            } catch (IOException | DirectoryIteratorException e) {
+                notifyWarning("[Coordination] Warning: Could not clean up stop requests: " + e.getMessage());
+            }
         }
     }
 

@@ -48,6 +48,10 @@ export type ShellPersona = 'admin' | 'chat' | 'crawl';
 export interface ShellNavItem {
   /** Visible tab text. */
   label: string;
+  /** Optional concise label for the mobile bottom navigation bar. */
+  shortLabel?: string;
+  /** Optional Material icon name for the mobile bottom navigation bar. */
+  icon?: string;
   /** Router path, e.g. '/chat'. */
   route: string;
   /** Match the route exactly rather than by prefix (used for '/chat' so it does not stay lit). */
@@ -97,6 +101,10 @@ export class AppShellComponent implements OnInit, OnDestroy {
   /** Tab bar contents, in display order. */
   @Input({ required: true }) navItems: ShellNavItem[] = [];
 
+  get hasMobileBottomNav(): boolean {
+    return this.navItems.some(item => !!item.icon);
+  }
+
   /** Route behind the header gear icon, or null when this app hosts no settings surface. */
   @Input() settingsRoute: string | null = null;
 
@@ -111,6 +119,10 @@ export class AppShellComponent implements OnInit, OnDestroy {
 
   /** The project explorer sidebar is end-user navigation; admin surfaces can switch it off. */
   @Input() showProjectExplorer = true;
+
+  /** True when the backend serves the slim CLI chat harness (no local RAG/graph/ingest endpoints). */
+  harnessMode = false;
+  private fullBackendInitialized = false;
 
   // Fact sheet state
   factSheets: FactSheet[] = [];
@@ -148,6 +160,7 @@ export class AppShellComponent implements OnInit, OnDestroy {
     // Subscribe to config updates from the backend
     const configSub = this.configService.config$.subscribe(config => {
       this.updateFavicon(config.faviconUrl);
+      this.harnessMode = config.mode === 'harness';
     });
     this.subscriptions.push(configSub);
 
@@ -172,12 +185,21 @@ export class AppShellComponent implements OnInit, OnDestroy {
     });
     this.subscriptions.push(focusSub);
 
-    // Load initial data
-    this.loadFactSheets();
-
-    // Load initial active jobs and subscribe to updates
-    this.loadActiveJobs();
-    this.subscribeToJobUpdates();
+    // Gate full-server probes (fact sheets, ingest jobs, WS) on backend mode so slim CLI
+    // harness deployments never fire default requests to unmounted RAG/ingest endpoints.
+    const initFullBackend = (mode?: string) => {
+      this.harnessMode = mode === 'harness';
+      if (this.harnessMode || this.fullBackendInitialized) return;
+      this.fullBackendInitialized = true;
+      this.loadFactSheets();
+      this.loadActiveJobs();
+      this.subscribeToJobUpdates();
+    };
+    if (this.configService.configLoaded$) {
+      this.subscriptions.push(this.configService.configLoaded$.subscribe(cfg => initFullBackend(cfg.mode)));
+    } else {
+      initFullBackend(undefined);
+    }
   }
 
   /**

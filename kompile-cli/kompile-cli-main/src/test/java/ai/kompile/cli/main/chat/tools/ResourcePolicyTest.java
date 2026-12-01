@@ -1,10 +1,14 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.coordination.ResourceBudget;
+import ai.kompile.cli.main.coordination.ResourceWeights;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ResourcePolicyTest {
@@ -198,6 +202,166 @@ class ResourcePolicyTest {
         policy.put("unknownShellClass", "high");
         assertTrue(decide(policy, "bash -c 'git status'").high());
         assertTrue(decide(policy, "bash").high());
+    }
+
+    @Test void weightedRuleInterpolatesArgvIntoLanes() throws Exception {
+        var policy = (ObjectNode) JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"low","unknownShellClass":"high","rules":[
+                  {"id":"build","tool":"bash","class":"weighted","lanes":["build:${argv[0]}"],"all":[
+                    {"path":"/shell/executable","op":"eq","value":"native_build.sh"}
+                  ]}
+                ]}
+                """);
+        var decision = decide(policy, "bash tools/native_build.sh cuda t1");
+        assertEquals("weighted", decision.resourceClass());
+        assertTrue(decision.high());
+        assertEquals(List.of("build:cuda"), decision.lanes());
+    }
+
+    @Test void highRuleWithoutLanesIsExclusive() throws Exception {
+        var decision = decide(smallTestPolicy(), "mvn package");
+        assertEquals("high", decision.resourceClass());
+        assertTrue(decision.high());
+        assertEquals(List.of("*"), decision.lanes());
+    }
+
+    @Test void lowDecisionHasNoLanes() throws Exception {
+        var decision = decide(smallTestPolicy(), "mvn test -Dtest=SmallTest");
+        assertEquals("low", decision.resourceClass());
+        assertFalse(decision.high());
+        assertEquals(List.of(), decision.lanes());
+    }
+
+    @Test void missingArgvTokenSkipsRule() throws Exception {
+        var policy = (ObjectNode) JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"high","unknownShellClass":"high","rules":[
+                  {"id":"short","tool":"bash","class":"weighted","lanes":["x:${argv[5]}"],"all":[
+                    {"path":"/shell/executable","op":"eq","value":"native_build.sh"}
+                  ]}
+                ]}
+                """);
+        var decision = decide(policy, "bash tools/native_build.sh cuda t1");
+        assertEquals("high", decision.resourceClass());
+        assertTrue(decision.reason().startsWith("unmatched"));
+        assertEquals(List.of("*"), decision.lanes());
+    }
+
+    @Test void validationRejectsBadLanes() throws Exception {
+        var weightedWithoutLanes = JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"high","unknownShellClass":"high","rules":[
+                  {"id":"w","tool":"bash","class":"weighted","all":[]}
+                ]}
+                """);
+        var emptyLanes = JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"high","unknownShellClass":"high","rules":[
+                  {"id":"e","tool":"bash","class":"high","lanes":[],"all":[]}
+                ]}
+                """);
+        var lanesOnLow = JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"high","unknownShellClass":"high","rules":[
+                  {"id":"l","tool":"bash","class":"low","lanes":["x"],"all":[]}
+                ]}
+                """);
+        assertThrows(IllegalArgumentException.class, () -> ResourcePolicy.validate(weightedWithoutLanes));
+        assertThrows(IllegalArgumentException.class, () -> ResourcePolicy.validate(emptyLanes));
+        assertThrows(IllegalArgumentException.class, () -> ResourcePolicy.validate(lanesOnLow));
+    }
+
+    @Test void weightedRuleWithWeightsOnlyHoldsNoLane() throws Exception {
+        var policy = (ObjectNode) JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"low","unknownShellClass":"high","rules":[
+                  {"id":"gpu-batch","tool":"bash","class":"weighted",
+                   "weights":{"cores":4,"ramGb":12,"gpu":{"memGb":12}},"all":[
+                    {"path":"/shell/executable","op":"eq","value":"run_test_batch.sh"}
+                  ]}
+                ]}
+                """);
+        var decision = decide(policy, "bash tools/run_test_batch.sh cuda t1");
+        assertTrue(decision.weighted());
+        assertEquals(List.of(), decision.lanes());
+        assertEquals(new ResourceWeights(4, 12, ResourceWeights.ANY_DEVICE, 12, false), decision.weights());
+    }
+
+    @Test void starToolRuleMatchesBashAndProcess() throws Exception {
+        var policy = (ObjectNode) JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"low","unknownShellClass":"high","rules":[
+                  {"id":"build","tool":"*","class":"weighted","lanes":["build:${argv[0]}"],"all":[
+                    {"path":"/shell/executable","op":"eq","value":"native_build.sh"}
+                  ]}
+                ]}
+                """);
+        assertEquals(List.of("build:cpu"), decide(policy, "bash native_build.sh cpu").lanes());
+        var process = ResourcePolicy.classify(policy, "process", JsonUtils.standardMapper().createObjectNode()
+                .put("action", "launch").put("command", "bash native_build.sh cuda"));
+        assertEquals(List.of("build:cuda"), process.lanes());
+    }
+
+    @Test void buildToolCommandsAreShellParsedLikeBash() throws Exception {
+        var policy = (ObjectNode) JsonUtils.standardMapper().readTree("""
+                {"defaultClass":"low","unknownShellClass":"high","rules":[
+                  {"id":"mvn","tool":"*","class":"weighted","weights":{"cores":4,"ramGb":8},"all":[
+                    {"path":"/shell/executable","op":"eq","value":"mvn"}
+                  ]}
+                ]}
+                """);
+        var mvn = JsonUtils.standardMapper().createObjectNode()
+                .put("command", "/home/agibsonccc/dev-apps/mvn/bin/mvn -pl :module install").put("description", "d");
+        var decision = ResourcePolicy.classify(policy, "build", mvn);
+        assertEquals("weighted", decision.resourceClass(), decision.reason());
+        assertEquals(new ResourceWeights(4, 8, null, 0, false), decision.weights());
+        var gradle = JsonUtils.standardMapper().createObjectNode().put("command", "gradle build").put("description", "d");
+        assertFalse(ResourcePolicy.classify(policy, "build", gradle).high());
+
+        // A plain-text rule covers the build tool as well as bash and process, and removes from all three.
+        assertTrue(ResourcePolicy.command(root, "rule builds high mvn").contains("saved"));
+        assertTrue(ResourcePolicy.classify(root, "build", mvn).high());
+        assertTrue(ResourcePolicy.command(root, "remove builds").contains("saved"));
+        assertFalse(ResourcePolicy.classify(root, "build", mvn).high());
+    }
+
+    @Test void validationRejectsBadWeightsAndBudgets() throws Exception {
+        for (String bad : List.of(
+                // weights on a low rule
+                "{\"defaultClass\":\"low\",\"unknownShellClass\":\"low\",\"rules\":[{\"id\":\"a\",\"tool\":\"bash\",\"class\":\"low\",\"weights\":{\"cores\":1},\"all\":[]}]}",
+                // negative RAM
+                "{\"defaultClass\":\"low\",\"unknownShellClass\":\"low\",\"rules\":[{\"id\":\"a\",\"tool\":\"bash\",\"class\":\"weighted\",\"weights\":{\"ramGb\":-1},\"all\":[]}]}",
+                // gpu with neither memGb nor exclusive
+                "{\"defaultClass\":\"low\",\"unknownShellClass\":\"low\",\"rules\":[{\"id\":\"a\",\"tool\":\"bash\",\"class\":\"weighted\",\"weights\":{\"gpu\":{\"device\":\"0\"}},\"all\":[]}]}",
+                // unknown weights field
+                "{\"defaultClass\":\"low\",\"unknownShellClass\":\"low\",\"rules\":[{\"id\":\"a\",\"tool\":\"bash\",\"class\":\"weighted\",\"weights\":{\"disk\":1},\"all\":[]}]}",
+                // weighted as a fallback class
+                "{\"defaultClass\":\"weighted\",\"unknownShellClass\":\"low\",\"rules\":[]}",
+                // duplicate budget device
+                "{\"defaultClass\":\"low\",\"unknownShellClass\":\"low\",\"rules\":[],\"budget\":{\"gpus\":[{\"device\":\"0\",\"memGb\":1},{\"device\":\"0\",\"memGb\":2}]}}")) {
+            var node = JsonUtils.standardMapper().readTree(bad);
+            assertThrows(IllegalArgumentException.class, () -> ResourcePolicy.validate(node), bad);
+        }
+    }
+
+    @Test void projectBudgetMayLowerButNotRaiseTheUserBudget() throws Exception {
+        Path user = root.resolve("user-policy.json");
+        Path project = root.resolve("project-policy.json");
+        Files.writeString(user, """
+                {"budget":{"cores":28,"ramGb":96,"gpus":[{"device":"0","memGb":22},{"device":"1","memGb":7}]}}
+                """);
+        Files.writeString(project, """
+                {"budget":{"cores":40,"ramGb":64,"gpus":[{"device":"0","memGb":10},{"device":"9","memGb":99}]}}
+                """);
+        var config = ResourcePolicy.loadSources(user, project);
+        ResourceBudget budget = ResourcePolicy.resolveBudget(config.path("budget"),
+                new ResourceBudget(1, 1, List.of()));
+        assertEquals(28, budget.cores());
+        assertEquals(64, budget.ramGb());
+        assertEquals(List.of(new ResourceBudget.Gpu("0", 10), new ResourceBudget.Gpu("1", 7)), budget.gpus());
+    }
+
+    @Test void absentBudgetDimensionsComeFromTheHost() throws Exception {
+        var explicit = JsonUtils.standardMapper().readTree("{\"ramGb\":48}");
+        ResourceBudget host = new ResourceBudget(12, 80, List.of(new ResourceBudget.Gpu("0", 20)));
+        ResourceBudget budget = ResourcePolicy.resolveBudget(explicit, host);
+        assertEquals(12, budget.cores());
+        assertEquals(48, budget.ramGb());
+        assertEquals(host.gpus(), budget.gpus());
     }
 
     private ResourcePolicy.Decision decide(ObjectNode policy, String command) {

@@ -53,7 +53,7 @@ public class SyncPeerCommand implements Callable<Integer> {
         @Parameters(index = "0", description = "Peer name (letters, digits, dot, dash).")
         private String name;
 
-        @Option(names = {"--ssh", "-s"}, required = true, description = "SSH target, e.g. user@host")
+        @Option(names = {"--ssh", "-s"}, required = true, description = "SSH target (user@host or ~/.ssh/config alias).")
         private String sshTarget;
 
         @Option(names = "--port", defaultValue = "-1", description = "SSH port (default: ssh default).")
@@ -62,11 +62,17 @@ public class SyncPeerCommand implements Callable<Integer> {
         @Option(names = "--home", description = "Remote kompile home if non-default.")
         private String remoteHome;
 
+        @Option(names = "--backend", description = "Preferred remote backend profile (auto, cpu, cuda-12.9, vulkan, zluda, ...).")
+        private String backend;
+
         @Override
         public Integer call() throws Exception {
-            if (!sshTarget.matches("[A-Za-z0-9._-]+@[A-Za-z0-9._-]+")) {
-                System.err.println("Invalid --ssh target (expected user@host): " + sshTarget);
+            if (!SyncTransport.isValidSshTarget(sshTarget)) {
+                System.err.println("Invalid --ssh target (expected user@host or SSH host alias): " + sshTarget);
                 return 2;
+            }
+            if (backend != null && !backend.isBlank() && !"auto".equalsIgnoreCase(backend)) {
+                SyncArtifactDeployer.nd4jBackendFor(backend);
             }
             SyncPeerStore store = new SyncPeerStore(
                     ai.kompile.cli.common.KompileHome.homeDirectory().toPath());
@@ -79,9 +85,13 @@ public class SyncPeerCommand implements Callable<Integer> {
             if (remoteHome != null && !remoteHome.isBlank()) {
                 peer.put("remoteHome", remoteHome);
             }
+            if (backend != null && !backend.isBlank()) {
+                peer.put("backend", backend.trim());
+            }
             peer.put("addedAt", java.time.Instant.now().toString());
             store.savePeer(name, peer);
-            System.out.println("Peer '" + name + "' saved (" + sshTarget + ").");
+            System.out.println("Peer '" + name + "' saved (" + sshTarget
+                    + (backend != null && !backend.isBlank() ? ", backend=" + backend.trim() : "") + ").");
             return 0;
         }
     }

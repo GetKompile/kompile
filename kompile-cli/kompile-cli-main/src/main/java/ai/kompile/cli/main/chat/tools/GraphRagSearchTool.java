@@ -75,8 +75,8 @@ public class GraphRagSearchTool implements CliTool {
         ObjectNode searchType = props.putObject("search_type");
         searchType.put("type", "string");
         searchType.put("description", "Search type: 'local' (ranked entity lookup), 'hybrid' " +
-                "(ranked lookup plus one-hop expansion), or 'global' (two-hop structural expansion; " +
-                "managed services may add community summaries). Default: 'local'");
+                "(Personalized PageRank multi-hop expansion over entities and chunks), or 'global' " +
+                "(Louvain community summaries plus broad structural context). Default: 'local'");
         searchType.putArray("enum").add("local").add("hybrid").add("global");
 
         ObjectNode maxResults = props.putObject("max_results");

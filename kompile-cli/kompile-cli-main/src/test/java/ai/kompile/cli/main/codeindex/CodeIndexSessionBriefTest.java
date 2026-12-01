@@ -222,7 +222,8 @@ class CodeIndexSessionBriefTest {
             brief.settled().get(10, TimeUnit.SECONDS);
 
             assertEquals(List.of(), refreshed, "metadata '" + content + "'");
-            assertEquals(CodeIndexSessionBrief.GUIDANCE + "\n\nCode index: project_id=" + id
+            assertEquals(ai.kompile.cli.main.chat.agent.CodeNavigationGuidance.UNINDEXED_RULE
+                    + "\n\nCode index: project_id=" + id
                     + " (resolved via registration); " + REINDEX, brief.instructions(), "metadata '" + content + "'");
         }
     }
@@ -251,13 +252,14 @@ class CodeIndexSessionBriefTest {
         }, refreshed::add, 50);
 
         try {
-            assertEquals(CodeIndexSessionBrief.GUIDANCE, brief.instructions());
+            assertEquals(ai.kompile.cli.main.chat.agent.CodeNavigationGuidance.UNINDEXED_RULE, brief.instructions());
         } finally {
             release.countDown();
         }
         brief.settled().get(10, TimeUnit.SECONDS);
 
-        assertEquals(CodeIndexSessionBrief.GUIDANCE + "\n\nCode index: " + CodeIndexSessionBrief.NO_INDEX + ".",
+        assertEquals(ai.kompile.cli.main.chat.agent.CodeNavigationGuidance.UNINDEXED_RULE
+                        + "\n\nCode index: " + CodeIndexSessionBrief.NO_INDEX + ".",
                 brief.instructions());
         assertTrue(refreshed.isEmpty(), "a directory without an index is never refreshed");
     }
@@ -270,7 +272,7 @@ class CodeIndexSessionBriefTest {
                 dir -> { throw new IllegalStateException("resolver offline"); }, refreshed::add, 5_000);
         brief.settled().get(10, TimeUnit.SECONDS);
 
-        assertEquals(CodeIndexSessionBrief.GUIDANCE, brief.instructions());
+        assertEquals(ai.kompile.cli.main.chat.agent.CodeNavigationGuidance.UNINDEXED_RULE, brief.instructions());
         assertTrue(refreshed.isEmpty());
     }
 }

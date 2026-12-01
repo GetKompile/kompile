@@ -18,6 +18,12 @@ package ai.kompile.app.services.agent;
 
 import ai.kompile.app.services.ServerPortService;
 import ai.kompile.app.services.mcp.BuiltInToolDiscoveryService;
+import ai.kompile.cli.common.agent.acp.AcpEvent;
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
+import ai.kompile.cli.common.agent.acp.AgyAcpPool;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
+import ai.kompile.cli.common.agent.acp.AgyKompileServer;
+import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.ProcessStatus;
@@ -50,6 +56,9 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Low-level service for building CLI agent commands and executing agent subprocesses.
@@ -132,6 +141,12 @@ public class AgentSubprocessExecutor {
 
     // Track running processes by processId for interrupt support
     private final Map<String, Process> runningProcesses = new ConcurrentHashMap<>();
+
+    /** Antigravity turns: warm {@code agy acp} servers, a new conversation per turn. */
+    private final AgyAcpPool agyAcpPool = new AgyAcpPool(AGY_ACP_WARM_SERVERS);
+
+    /** {@code agy acp} servers kept warm between one-shot turns. */
+    static final int AGY_ACP_WARM_SERVERS = 2;
 
     /**
      * A command and what its launch needs besides the command line: environment variables to
@@ -582,6 +597,11 @@ public class AgentSubprocessExecutor {
                         "API agents are not supported for subprocess execution. Use CLI agents.");
             }
 
+            if (runsOnAcp(agent)) {
+                return executeAcpTurn(agent, prompt, skipPermissions, injectMcpTools, workingDirectory,
+                        timeoutSeconds, runningProcesses);
+            }
+
             prepared = prepareCommand(agent, skipPermissions, injectMcpTools, null, prompt, workingDirectory);
             List<String> command = prepared.command();
 
@@ -726,6 +746,192 @@ public class AgentSubprocessExecutor {
             return true;
         }
         return false;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // ANTIGRAVITY (agy) OVER ACP
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Antigravity ({@code agy}) turns ride its Agent Client Protocol server ({@code agy acp}),
+     * not a per-turn {@code agy -p}: the prompt travels in a JSON-RPC frame (no argv limit),
+     * the turn streams structured text, thought, tool and usage events, and this app's MCP
+     * server reaches agy through {@code session/new}. Gemini CLI keeps its own lane.
+     */
+    public boolean runsOnAcp(AgentProvider agent) {
+        if (agent == null || agent.getName() == null) {
+            return false;
+        }
+        String name = agent.getName().toLowerCase(Locale.ROOT);
+        String command = agent.getCommand() != null ? agent.getCommand().toLowerCase(Locale.ROOT) : "";
+        return name.contains("agy") || name.contains("antigravity")
+                || command.contains("agy") || command.contains("antigravity");
+    }
+
+    /**
+     * Why {@code lane}, unattended work such as crawl extraction or a model probe, may not run
+     * {@code agent} on the Google login it would use; null when it may, or when the agent is not
+     * a Google CLI. Google does not allow automated use of a personal Google login: agy needs a
+     * Gemini API key, Agent Platform or a business sign-in, Gemini CLI an API key or Vertex AI
+     * ({@link AgyAccountPolicy}).
+     */
+    public String automatedGoogleLoginRefusal(AgentProvider agent, String lane) {
+        if (agent == null) {
+            return null;
+        }
+        if (runsOnAcp(agent)) {
+            return AgyAccountPolicy.automationRefusal(agent.safeEnvironment(), lane);
+        }
+        if (isGeminiAgent(agent)) {
+            return AgyAccountPolicy.geminiCliAutomationRefusal(agent.safeEnvironment(), lane);
+        }
+        return null;
+    }
+
+    /**
+     * Run {@code prompt} as one agy turn over ACP, on a warm server when one fits. While the
+     * turn runs its server process is in {@code processes} under {@code processId}; removing
+     * it there (a cancel) sends {@code session/cancel}. A timeout of 0 means no limit: the
+     * turn ends when agy ends it, it is cancelled, or agy exits.
+     */
+    public AgyAcpSession.TurnResult runAcpTurn(AgentProvider agent, String prompt, boolean skipPermissions,
+                                               boolean injectMcpTools, String workingDirectory,
+                                               int timeoutSeconds, String processId,
+                                               Map<String, Process> processes, Consumer<AcpEvent> onEvent)
+            throws AgyAcpSession.NotStartedException, AgyAcpSession.TurnFailedException {
+        return runAcpTurn(agent, agent.getModelName(), prompt, skipPermissions, injectMcpTools, workingDirectory,
+                timeoutSeconds, processId, processes, onEvent);
+    }
+
+    /** {@link #runAcpTurn} on {@code model} (blank: the agent's configured model, else agy's default). */
+    public AgyAcpSession.TurnResult runAcpTurn(AgentProvider agent, String model, String prompt,
+                                               boolean skipPermissions, boolean injectMcpTools,
+                                               String workingDirectory, int timeoutSeconds, String processId,
+                                               Map<String, Process> processes, Consumer<AcpEvent> onEvent)
+            throws AgyAcpSession.NotStartedException, AgyAcpSession.TurnFailedException {
+        String selectedModel = model != null && !model.isBlank() ? model.trim() : agent.getModelName();
+        Map<String, String> environment = new TreeMap<>(agent.safeEnvironment());
+        List<String> arguments = new ArrayList<>(AgyAcpSession.serverArguments(skipPermissions));
+        Path directory = workingDirectory != null && !workingDirectory.isBlank()
+                && Files.isDirectory(Path.of(workingDirectory)) ? Path.of(workingDirectory) : Path.of(".");
+        List<AgyAcpSession.McpServer> mcpServers = new ArrayList<>();
+        AgyAcpSession.McpServer kompile = injectMcpTools && agent.isMcpSupported()
+                ? AgyKompileServer.forSession(kompileCliLauncher.get(), directory,
+                        serverPortService != null ? serverPortService.getBaseUrl() : null)
+                : null;
+        if (kompile != null) {
+            // agy takes no remote MCP server over ACP, so Kompile's tools ride a stdio server;
+            // with them attached, agy's own file, shell, search and web tools are redirected there.
+            mcpServers.add(kompile);
+            try {
+                arguments.addAll(AgyNativeToolGuard.launchArguments());
+            } catch (IOException e) {
+                throw new AgyAcpSession.NotStartedException("BLOCKED: could not prepare the guard that keeps agent '"
+                        + agent.getName() + "' on Kompile's tools, so it is not launched: " + e.getMessage());
+            }
+        } else if (injectMcpTools && agent.isMcpSupported()) {
+            log.warn("No kompile launcher is installed, so agent '{}' runs on agy without Kompile's tools",
+                    agent.getName());
+        }
+        String identity = agent.getCommand() + "\u0000" + String.join("\u0000", arguments) + "|" + environment;
+        AgyAcpSession.Launch launch = new AgyAcpSession.Launch(agent.getCommand(), arguments, directory, env -> {
+            env.putAll(environment);
+            return List.of();
+        }, identity, skipPermissions, mcpServers);
+        // agy connects the Kompile server in the background; a new server's first turn waits for it.
+        if (kompile != null) launch = launch.awaitingKompileTools();
+        AtomicBoolean registered = new AtomicBoolean(false);
+        BooleanSupplier cancelled = () -> registered.get() && !processes.containsKey(processId);
+        try {
+            return agyAcpPool.run(launch, selectedModel, prompt, onEvent, cancelled,
+                    timeoutSeconds > 0 ? TimeUnit.SECONDS.toMillis(timeoutSeconds) : 0L,
+                    session -> {
+                        Process process = session.process();
+                        if (process != null) {
+                            processes.put(processId, process);
+                            registered.set(true);
+                            diagnosticService.processStarted(processId, process.pid());
+                            diagnosticService.processStreaming(processId);
+                        }
+                    });
+        } finally {
+            processes.remove(processId);
+        }
+    }
+
+    /** The stats a settled ACP turn reports, in the shape the stream-json lanes report. */
+    public static Map<String, Object> acpTurnStats(AcpEvent.TurnUsage usage, String model) {
+        Map<String, Object> stats = new LinkedHashMap<>();
+        stats.put("durationMs", usage.durationMs());
+        stats.put("costUsd", 0.0);
+        stats.put("numTurns", 1);
+        stats.put("isError", false);
+        Map<String, Object> tokens = new LinkedHashMap<>();
+        tokens.put("outputTokens", usage.outputTokens());
+        tokens.put("inputTokens", usage.inputTokens());
+        tokens.put("cacheReadTokens", usage.cacheReadTokens());
+        tokens.put("cacheWriteTokens", usage.cacheWriteTokens());
+        tokens.put("thoughtTokens", usage.thoughtTokens());
+        tokens.put("totalGenerationMs", usage.durationMs());
+        tokens.put("tokensPerSecond", usage.durationMs() > 0
+                ? Math.round(usage.outputTokens() * 100_000.0 / usage.durationMs()) / 100.0 : 0.0);
+        tokens.put("model", model != null ? model : "unknown");
+        stats.put("tokenMetrics", tokens);
+        return stats;
+    }
+
+    /** The kompile launcher an agy session's Kompile server runs; null when none is installed. */
+    Supplier<String> kompileCliLauncher = AgyKompileServer::installedLauncher;
+
+    /**
+     * One blocking agy turn over ACP, reported like a finished subprocess: {@link #executeSync}
+     * and the synchronous chat lane. The server process is tracked in {@code processes} (the
+     * caller's cancel map) while the turn runs.
+     */
+    public SubprocessResult executeAcpTurn(AgentProvider agent, String prompt, boolean skipPermissions,
+                                           boolean injectMcpTools, String workingDirectory,
+                                           int timeoutSeconds, Map<String, Process> processes) {
+        long startTime = System.currentTimeMillis();
+        ProcessStatus processStatus = diagnosticService.startProcess(agent.getName(),
+                List.of(agent.getCommand(), "acp"));
+        String processId = processStatus.getId();
+        StringBuilder text = new StringBuilder();
+        Map<String, Object> chatStats = new LinkedHashMap<>();
+        try {
+            AgyAcpSession.TurnResult result = runAcpTurn(agent, prompt, skipPermissions, injectMcpTools,
+                    workingDirectory, timeoutSeconds, processId, processes, event -> {
+                        if (event instanceof AcpEvent.Text chunk) {
+                            text.append(chunk.text());
+                            diagnosticService.outputReceived(processId, chunk.text());
+                        } else if (event instanceof AcpEvent.TurnUsage usage) {
+                            chatStats.putAll(acpTurnStats(usage, agent.getModelName()));
+                        }
+                    });
+            diagnosticService.processCompleted(processId, 0);
+            return new SubprocessResult(result.text(), processId, 0, System.currentTimeMillis() - startTime,
+                    List.of(), chatStats, null);
+        } catch (AgyAcpSession.TurnFailedException e) {
+            String error = switch (e.kind()) {
+                case TIMED_OUT -> {
+                    diagnosticService.processTimedOut(processId);
+                    yield "Process timed out after " + timeoutSeconds + "s";
+                }
+                case CANCELLED -> {
+                    diagnosticService.processCancelled(processId);
+                    yield "Cancelled";
+                }
+                case FAILED -> {
+                    diagnosticService.processFailed(processId, e.getMessage());
+                    yield e.getMessage();
+                }
+            };
+            return new SubprocessResult(text.toString(), processId, -1, System.currentTimeMillis() - startTime,
+                    List.of(), chatStats, error);
+        } catch (AgyAcpSession.NotStartedException e) {
+            diagnosticService.processFailed(processId, e.getMessage());
+            return new SubprocessResult("", processId, -1, System.currentTimeMillis() - startTime,
+                    List.of(), null, e.getMessage());
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -1249,6 +1455,7 @@ public class AgentSubprocessExecutor {
 
     @PreDestroy
     public void shutdown() {
+        agyAcpPool.close();
         cleanupExecutor.shutdown();
         try {
             if (!cleanupExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {

@@ -48,12 +48,23 @@ class WebUsageCommandTest {
         assertTrue(resolve("/help", folder).text().contains("/usage"));
     }
 
+    @Test void costAnswersOverWebInputWithTheReportAndNeverReachesAModel() {
+        var result = resolve("/cost 7d", new ChatConfig("kompile-local", null, "local-model", null));
+        assertEquals(WebCommandResolver.Status.COMPLETED, result.status(), result.text());
+        assertEquals("/cost", result.command());
+        assertTrue(result.text().contains("Model usage"), result.text());
+        assertNull(result.modelPrompt());
+        assertTrue(resolve("/cost --bogus", new ChatConfig("kompile-local", null, "local-model", null))
+                .text().contains("Usage: /cost"));
+    }
+
     @Test void storedVendorSelectionAlsoAppliesToUsageAndDoesNotLeakIntoModelContext() {
         var store = new ChatSessionStateStore();
-        assertTrue(store.updateModel(session, directory, "gemini", "selected-model").applied());
+        // groq answers /usage with fixed guidance; a gemini selection is the agy route, which asks agy.
+        assertTrue(store.updateModel(session, directory, "groq", "selected-model").applied());
         var result = resolve("/usage", new ChatConfig("kompile-local", null, "local-model", null));
         assertEquals(WebCommandResolver.Status.COMPLETED, result.status(), result.text());
-        assertTrue(result.text().contains("Google AI Studio"), result.text());
+        assertTrue(result.text().contains("console.groq.com"), result.text());
         assertNull(result.modelPrompt());
     }
 

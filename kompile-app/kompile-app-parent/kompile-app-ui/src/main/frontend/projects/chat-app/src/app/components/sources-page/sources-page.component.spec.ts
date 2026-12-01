@@ -1,0 +1,457 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { NoopAnimationsModule } from '@angular/platform-browser/animations';
+import { SourcesPageComponent } from './sources-page.component';
+
+describe('SourcesPageComponent', () => {
+  let fixture: ComponentFixture<SourcesPageComponent>;
+  let component: SourcesPageComponent;
+  let http: HttpTestingController;
+
+  beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [SourcesPageComponent, HttpClientTestingModule, NoopAnimationsModule]
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(SourcesPageComponent);
+    component = fixture.componentInstance;
+    http = TestBed.inject(HttpTestingController);
+  });
+
+  afterEach(() => {
+    fixture.destroy();
+    http.verify();
+  });
+
+  function flushInitialLoad(): void {
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/sources').flush({
+      ok: true,
+      configuredCount: 1,
+      discoveredUnattachedCount: 1,
+      sources: [{
+        name: 'blob-team',
+        enabled: true,
+        type: 'blob-store',
+        ref: 'team-r2',
+        mode: 'read-write',
+        priority: 100,
+        autoIncludeInSearch: true,
+        components: ['memories', 'transcripts', 'skills']
+      }],
+      discovered: [{
+        suggestedName: 'peer-gpu',
+        type: 'peer',
+        ref: 'gpu',
+        mode: 'read-write',
+        detail: 'TLS peer gpu',
+        alreadyAttached: false,
+        components: ['memories', 'transcripts']
+      }]
+    });
+    http.expectOne('/api/agents/chat/sources/peers').flush({
+      ok: true,
+      localIdentityInitialized: true,
+      localFingerprint: 'deadbeef1234',
+      localTokenFile: '/home/u/.kompile/peer/identity/token',
+      peers: [{ name: 'gpu', address: 'tls://10.0.0.5:7337' }]
+    });
+    http.expectOne('/api/agents/chat/sources/peers/listener').flush({
+      ok: true,
+      listening: false,
+      localIdentityInitialized: true
+    });
+    http.expectOne('/api/agents/chat/sources/blob-stores').flush({
+      ok: true,
+      count: 1,
+      stores: [{ name: 'team-r2', enabled: true, provider: 's3', readOnly: false, endpoint: 'https://r2.example' }]
+    });
+    fixture.detectChanges();
+  }
+
+  it('loads sources, discovered backends, peers, and blob stores on init', () => {
+    flushInitialLoad();
+    expect(component.sources.length).toBe(1);
+    expect(component.discovered.length).toBe(1);
+    expect(component.peers?.length).toBe(1);
+    expect(component.localFingerprint).toBe('deadbeef1234');
+    expect(component.localPeerPairingCommand).toContain('deadbeef1234');
+    expect(component.blobStores.length).toBe(1);
+    expect(component.browseSource).toBe('blob-team');
+  });
+
+  it('browses items with pagination, reads content, and pulls a component into local home', () => {
+    flushInitialLoad();
+
+    component.loadBrowseItems();
+    http.expectOne('/api/agents/chat/sources/blob-team/items?component=memories&offset=0&limit=100').flush({
+      ok: true,
+      source: 'blob-team',
+      sourceType: 'blob-store',
+      component: 'memories',
+      count: 1,
+      totalCount: 150,
+      offset: 0,
+      limit: 100,
+      hasMore: true,
+      items: [{ path: 'rule.md', size: 42 }]
+    });
+    expect(component.browseItems.length).toBe(1);
+    expect(component.browseTotalCount).toBe(150);
+    expect(component.browseHasMore).toBeTrue();
+
+    component.nextBrowsePage();
+    http.expectOne('/api/agents/chat/sources/blob-team/items?component=memories&offset=100&limit=100').flush({
+      ok: true,
+      source: 'blob-team',
+      sourceType: 'blob-store',
+      component: 'memories',
+      count: 1,
+      totalCount: 150,
+      offset: 100,
+      limit: 100,
+      hasMore: false,
+      items: [{ path: 'rule2.md', size: 12 }]
+    });
+    expect(component.browseOffset).toBe(100);
+    expect(component.browseHasMore).toBeFalse();
+
+    component.readItem('rule.md');
+    http.expectOne('/api/agents/chat/sources/blob-team/read?component=memories&path=rule.md&offset=1&limit=200').flush({
+      ok: true,
+      source: 'blob-team',
+      sourceType: 'blob-store',
+      component: 'memories',
+      path: 'rule.md',
+      offset: 1,
+      returnedLines: 2,
+      totalLines: 2,
+      truncated: false,
+      content: '# Rule\nUse sources'
+    });
+    expect(component.selectedItem?.content).toContain('Use sources');
+
+    component.pullItems('blob-team', ['memories'], ['rule.md'], true);
+    const pullReq = http.expectOne('/api/agents/chat/sources/blob-team/pull');
+    expect(pullReq.request.body).toEqual({ components: ['memories'], paths: ['rule.md'], apply: true });
+    pullReq.flush({ ok: true, direction: 'pull', source: 'blob-team', dryRun: false, itemCount: 1, items: [] });
+    expect(component.lastTransfer?.itemCount).toBe(1);
+  });
+
+  it('runs federated search and pairs a new TLS peer', () => {
+    flushInitialLoad();
+
+    component.searchQuery = 'quantum';
+    component.runSearch();
+    const searchReq = http.expectOne(r => r.url === '/api/agents/chat/sources/search' && r.params.get('query') === 'quantum');
+    searchReq.flush({
+      ok: true,
+      query: 'quantum',
+      hitCount: 1,
+      sourcesQueried: ['local', 'blob-team'],
+      hits: [{ source: 'blob-team', sourceType: 'blob-store', component: 'memories', path: 'rule.md', title: 'Rule', snippet: 'quantum', line: 1, score: 1.5 }]
+    });
+    expect(component.searchResult?.hitCount).toBe(1);
+
+    component.peerName = 'box2';
+    component.peerAddress = 'tls://10.0.0.9:7337';
+    component.peerFingerprint = 'abcd';
+    component.peerTokenFile = '/home/u/.kompile/peer/box2.token';
+    component.peerAutoAttach = true;
+    component.connectPeer();
+    const addReq = http.expectOne('/api/agents/chat/sources/peers');
+    expect(addReq.request.method).toBe('POST');
+    expect(addReq.request.body.autoAttachSource).toBeTrue();
+    addReq.flush({ ok: true });
+    // connectPeer triggers refreshAll()
+    http.expectOne('/api/agents/chat/sources').flush({ ok: true, configuredCount: 1, discoveredUnattachedCount: 0, sources: [], discovered: [] });
+    http.expectOne('/api/agents/chat/sources/peers').flush({ ok: true, localIdentityInitialized: true, peers: [] });
+    http.expectOne('/api/agents/chat/sources/peers/listener').flush({ ok: true, listening: false, localIdentityInitialized: true });
+    http.expectOne('/api/agents/chat/sources/blob-stores').flush({ ok: true, count: 0, stores: [] });
+  });
+
+  it('starts and stops the local TLS peer listener and updates pairing command port', () => {
+    flushInitialLoad();
+
+    component.listenerBind = '0.0.0.0';
+    component.listenerPort = 7447;
+    component.listenerAllowArtifacts = true;
+    component.startPeerListener();
+
+    const startReq = http.expectOne('/api/agents/chat/sources/peers/listener/start');
+    expect(startReq.request.method).toBe('POST');
+    expect(startReq.request.body.bind).toBe('0.0.0.0');
+    expect(startReq.request.body.port).toBe(7447);
+    expect(startReq.request.body.allowArtifacts).toBeTrue();
+    startReq.flush({
+      ok: true,
+      listening: true,
+      pid: 9876,
+      bind: '0.0.0.0',
+      port: 7447,
+      components: ['skills', 'memories', 'roles', 'transcripts'],
+      allowSearch: true,
+      allowArtifacts: true,
+      localIdentityInitialized: true,
+      localFingerprint: 'deadbeef1234',
+      logTail: 'Peer listener started'
+    });
+    expect(component.peerListener?.listening).toBeTrue();
+    expect(component.localPeerPairingCommand).toContain(':7447');
+
+    component.stopPeerListener();
+    const stopReq = http.expectOne('/api/agents/chat/sources/peers/listener/stop');
+    expect(stopReq.request.method).toBe('POST');
+    stopReq.flush({ ok: true, listening: false, stopped: true, note: 'Stopped peer listener (PID 9876).' });
+    expect(component.peerListener?.listening).toBeFalse();
+  });
+
+  it('probes paired peer reachability automatically when opening the Peers & Stores tab', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+
+    component.onTabChange(3);
+    const statusReq = http.expectOne('/api/agents/chat/sources/peers/gpu/status');
+    statusReq.flush({ ok: true });
+    expect(component.peerStatusMap['gpu']?.ok).toBeTrue();
+  });
+
+  it('scans LAN peers and connects with 1-click without requiring manual fingerprint or tokenFile', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+
+    component.scanLanPeers(false);
+    const discReq = http.expectOne('/api/agents/chat/sources/peers/discover?timeoutMs=1200');
+    discReq.flush({
+      ok: true,
+      count: 1,
+      discovered: [{
+        suggestedName: 'bazzite',
+        hostname: 'bazzite',
+        host: '192.168.1.42',
+        port: 7337,
+        address: 'tls://192.168.1.42:7337',
+        alreadyPaired: false,
+        components: ['skills', 'memories']
+      }]
+    });
+    expect(component.discoveredPeers.length).toBe(1);
+
+    component.connectDiscoveredPeer(component.discoveredPeers[0]);
+    const addReq = http.expectOne('/api/agents/chat/sources/peers');
+    expect(addReq.request.method).toBe('POST');
+    expect(addReq.request.body).toEqual({
+      name: 'bazzite',
+      address: 'tls://192.168.1.42:7337',
+      autoAttachSource: true
+    });
+    addReq.flush({ ok: true, autoDiscovered: true });
+
+    // refreshAll + silent re-scan
+    http.expectOne('/api/agents/chat/sources').flush({ ok: true, configuredCount: 1, discoveredUnattachedCount: 0, sources: [], discovered: [] });
+    http.expectOne('/api/agents/chat/sources/peers').flush({ ok: true, localIdentityInitialized: true, peers: [] });
+    http.expectOne('/api/agents/chat/sources/peers/listener').flush({ ok: true, listening: false, localIdentityInitialized: true });
+    http.expectOne('/api/agents/chat/sources/blob-stores').flush({ ok: true, count: 0, stores: [] });
+    http.expectOne('/api/agents/chat/sources/peers/discover?timeoutMs=1200').flush({ ok: true, count: 1, discovered: [] });
+  });
+
+  it('inspects peer backend capabilities and pulls/pushes native runtime and plugins', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+
+    component.openPeerDistribution('gpu');
+    const probeReq = http.expectOne('/api/agents/chat/sources/peers/gpu/artifacts');
+    expect(probeReq.request.method).toBe('GET');
+    probeReq.flush({
+      ok: true,
+      peer: 'gpu',
+      local: {
+        platform: 'linux-x86_64',
+        backendProfile: 'cpu',
+        installedFamilies: ['cli-harness'],
+        installedBackends: [],
+        installedPlugins: [],
+        files: []
+      },
+      remote: {
+        platform: 'linux-x86_64',
+        backendProfile: 'cuda-12.9',
+        allowArtifacts: true,
+        installedFamilies: ['local-runtime', 'backend-libs', 'plugins'],
+        installedBackends: ['cuda-12.9'],
+        installedPlugins: ['hello@1.0.0'],
+        files: []
+      },
+      availableFamilies: ['local-runtime', 'backend-libs', 'plugins']
+    });
+    expect(component.peerArtifactsInfo?.remote.backendProfile).toBe('cuda-12.9');
+    expect(component.peerBackendLabel({ name: 'gpu' })).toBe('linux-x86_64 · cuda-12.9');
+
+    component.selectedArtifactFamilies['local-runtime'] = true;
+    component.selectedArtifactFamilies['plugins'] = true;
+    component.artifactBackendOverride = 'cuda-12.9';
+    component.transferPeerArtifacts('pull', false);
+
+    const transferReq = http.expectOne('/api/agents/chat/sources/peers/gpu/artifacts/transfer');
+    expect(transferReq.request.method).toBe('POST');
+    expect(transferReq.request.body).toEqual({
+      direction: 'pull',
+      artifacts: ['local-runtime', 'plugins'],
+      backend: 'cuda-12.9',
+      apply: false
+    });
+    transferReq.flush({
+      ok: true,
+      dryRun: true,
+      artifacts: {
+        direction: 'pull',
+        strategy: 'DIRECT_COPY',
+        targetPlatform: 'linux-x86_64',
+        targetBackend: 'cuda-12.9',
+        items: [{ family: 'local-runtime', dest: 'lib/kompile-local-runtime.jar', source: 'peer:lib/kompile-local-runtime.jar' }]
+      }
+    });
+    expect(component.lastArtifactTransfer?.artifacts?.direction).toBe('pull');
+  });
+
+  it('browses source artifact catalog and installs a runtime or extension from S3/GitHub sources', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+
+    expect(component.sourceTypes).toContain('github-releases');
+    component.openSourceCatalog('blob-team');
+    const catReq = http.expectOne('/api/agents/chat/sources/blob-team/catalog');
+    expect(catReq.request.method).toBe('GET');
+    catReq.flush({
+      ok: true,
+      source: 'blob-team',
+      sourceType: 'blob-store',
+      sourceRef: 'team-r2',
+      writable: true,
+      kind: 'all',
+      localPlatform: 'linux-x86_64',
+      localBackendProfile: 'cuda-12.9',
+      count: 1,
+      availableKinds: ['local-runtime', 'backend-libs', 'extension', 'distribution'],
+      items: [{
+        id: 'hello-ext-1.2.0',
+        kind: 'extension',
+        name: 'hello-ext',
+        version: '1.2.0',
+        platform: 'any',
+        backend: 'any',
+        sizeBytes: 4096,
+        hasSha256: true,
+        sha256: 'abcdef1234567890',
+        downloadRef: 'extensions/hello-ext/1.2.0/hello-ext-1.2.0.zip',
+        compatible: true
+      }]
+    });
+    expect(component.filteredCatalogItems.length).toBe(1);
+
+    component.installCatalogItem(component.filteredCatalogItems[0], false);
+    const instReq = http.expectOne('/api/agents/chat/sources/blob-team/install');
+    expect(instReq.request.method).toBe('POST');
+    expect(instReq.request.body).toEqual({
+      artifactId: 'hello-ext-1.2.0',
+      kind: 'extension',
+      backend: 'auto',
+      replace: true,
+      apply: false
+    });
+    instReq.flush({
+      ok: true,
+      source: 'blob-team',
+      sourceType: 'blob-store',
+      dryRun: true,
+      targetInstallRoot: '/home/u/.kompile',
+      item: component.filteredCatalogItems[0],
+      message: 'Preview install extension hello-ext-1.2.0'
+    });
+    expect(component.lastSourceInstall?.dryRun).toBeTrue();
+
+    // Incompatible platform item must be blocked from apply-install without issuing HTTP POST
+    component.installCatalogItem({
+      id: 'local-runtime/0.3.0/macosx-arm64/cpu/kompile-local-runtime.jar',
+      kind: 'local-runtime',
+      name: 'kompile-local-runtime.jar',
+      version: '0.3.0',
+      platform: 'macosx-arm64',
+      backend: 'cpu',
+      sizeBytes: 1024,
+      compatible: false
+    }, true);
+    http.expectNone('/api/agents/chat/sources/blob-team/install');
+    expect(component.error).toContain('incompatible');
+  });
+
+  it('loads local and peer models on Tab 5 and searches/downloads from HuggingFace', () => {
+    fixture.detectChanges();
+    flushInitialLoad();
+
+    component.onTabChange(4);
+    const stReq = http.expectOne('/api/agents/chat/sources/local-models/status');
+    stReq.flush({
+      ok: true,
+      hostPlatform: 'linux-x86_64',
+      detectedBackend: 'cuda-12.9',
+      effectiveBackend: 'cuda-12.9',
+      localRuntimeInstalled: true,
+      modelServingInstalled: true,
+      stagingUrl: 'http://127.0.0.1:8090',
+      stagingHealthy: false,
+      installedCount: 1,
+      runningServers: []
+    });
+    const lsReq = http.expectOne('/api/agents/chat/sources/local-models/list');
+    lsReq.flush({
+      ok: true,
+      count: 1,
+      models: [{
+        id: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF',
+        source: 'huggingface-cache',
+        sizeBytes: 400000000,
+        removable: true,
+        serving: false
+      }]
+    });
+    const pmReq = http.expectOne('/api/agents/chat/sources/peers/models');
+    pmReq.flush({
+      ok: true,
+      count: 1,
+      models: [{
+        id: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF',
+        peer: 'gpu-box',
+        remoteModelId: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF',
+        qualifiedId: 'gpu-box/Qwen/Qwen2.5-0.5B-Instruct-GGUF',
+        serving: true
+      }]
+    });
+    expect(component.localModels.length).toBe(1);
+    expect(component.peerModels.length).toBe(1);
+
+    component.hfQuery = 'Qwen2.5';
+    component.searchHuggingFace();
+    const hfReq = http.expectOne('/api/agents/chat/sources/local-models/search?ggufOnly=true&limit=20&q=Qwen2.5');
+    hfReq.flush({
+      ok: true,
+      query: 'Qwen2.5',
+      ggufOnly: true,
+      count: 1,
+      models: [{
+        id: 'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+        downloads: 90000,
+        likes: 300,
+        ggufReady: true,
+        cachedLocally: false
+      }]
+    });
+    expect(component.hfResults.length).toBe(1);
+  });
+});

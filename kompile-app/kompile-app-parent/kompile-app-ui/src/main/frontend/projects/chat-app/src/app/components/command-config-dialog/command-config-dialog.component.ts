@@ -4,34 +4,51 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  */
-import { Component, Inject, OnDestroy, OnInit } from '@angular/core';
+import { Component, Inject, OnDestroy, OnInit, Optional } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { MatDialogModule, MatDialogRef, MAT_DIALOG_DATA } from '@angular/material/dialog';
+import { MatDialog, MatDialogModule, MatDialogRef, MAT_DIALOG_DATA } from '@angular/material/dialog';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
-import { Subject, takeUntil } from 'rxjs';
+import { Observable, Subject, takeUntil } from 'rxjs';
 import {
   CommandEventData,
   CommandOutcome,
   CommandRoleEntry,
   ModelFailoverPolicy,
-  ModelRung
+  ModelRung,
+  SubagentRoute
 } from '@shared/models/api-models';
-import { LocalAgentChatService, SessionConfigSnapshot } from '@shared/services/local-agent-chat.service';
+import { LocalAgentChatService, SessionConfigSnapshot, TimelineFollowEvent } from '@shared/services/local-agent-chat.service';
 import {
   ChatRouteFieldsComponent, ChatSetupCatalog, ChatSetupSelection, Choice, clearRouteDependents, mergeRouteCatalog
 } from '../chat-route-fields/chat-route-fields.component';
 import { DurableSubagentsComponent, DurableSubagentsMenu, DurableSubagentsOutcome, durableSubagentsMenu }
   from '../durable-subagents/durable-subagents.component';
+import { TASK_REPORT_COMMANDS, TaskReportsComponent, TaskReportsOutcome } from '../task-reports/task-reports.component';
 import { SafetySettingsComponent, SafetySettingsOutcome } from '../safety-settings/safety-settings.component';
+import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
 
 /** What the session wizard's update answers: the CLI's ok/status plus the route it pinned. */
 interface RouteUpdate { ok?: boolean; status?: string; framework?: string; model?: string; }
 type FailoverTarget = 'lead' | 'child';
 interface FailoverDraft extends ModelFailoverPolicy { target: FailoverTarget; }
-interface SubagentDraft { maxConcurrent: number | null; bannedModels: string; }
+/** One subagent route being edited; every field is a reference (credential NAME), never a secret. */
+interface SubagentRouteDraft {
+  role: string; provider: string; model: string; authenticationMethod: string; credentialName: string; thinking: string;
+}
+interface SubagentDraft {
+  maxConcurrent: number | null; bannedModels: string;
+  /** Harness caps; null fields come from a CLI that does not report them. */
+  tokenBudget: number | null; contextCeiling: number | null; wallClockMinutes: number | null;
+  autoResume: boolean; resumeGraceSeconds: number | null;
+  /** Session total; undefined when the CLI does not report it (never sent back then). */
+  sessionTokenBudget?: number | null;
+  defaultRoute: SubagentRouteDraft; roleRoutes: SubagentRouteDraft[];
+}
+/** The auth routes a subagent route may name; blank keeps the provider's default route. */
+const SUBAGENT_AUTH_METHODS = ['oauth', 'native', 'api-key', 'none'];
 
 /**
  * Data for the command configuration modal. The parent owns all CLI
@@ -93,7 +110,7 @@ export interface CommandConfigDialogData {
   selector: 'app-command-config-dialog',
   standalone: true,
   imports: [CommonModule, FormsModule, MatDialogModule, MatButtonModule, MatIconModule, MatProgressBarModule,
-    ChatRouteFieldsComponent, DurableSubagentsComponent, SafetySettingsComponent],
+    ChatRouteFieldsComponent, DurableSubagentsComponent, TaskReportsComponent, SafetySettingsComponent],
   template: `
     <div class="command-config">
       <h2 mat-dialog-title>Session Configuration</h2>
@@ -135,7 +152,8 @@ export interface CommandConfigDialogData {
           <p class="cc-error" *ngIf="routeError" role="alert" data-testid="session-route-error">{{ routeError }}</p>
           <app-chat-route-fields *ngIf="routeCatalog" [catalog]="routeCatalog" [selection]="route"
             [disabled]="busy() || routeLoading || routeSaving" [nativeMode]="routeNative()"
-            [toggles]="false" (fieldChange)="routeChange($event)" (refresh)="loadRoute()"></app-chat-route-fields>
+            [toggles]="false" (fieldChange)="routeChange($event)" (refresh)="loadRoute()"
+            (authLogin)="openAuthLogin($event)"></app-chat-route-fields>
           <div class="cc-add-row" *ngIf="routeCatalog">
             <label class="cc-grow">Also save as
               <select class="cc-input" name="routeSaveScope" [(ngModel)]="route.saveScope" [disabled]="routeSaving">
@@ -150,6 +168,9 @@ export interface CommandConfigDialogData {
         <app-durable-subagents [menu]="durableMenu" [outcome]="durableOutcome"
           [disabled]="busy() || !!policySaving" (dispatch)="data.dispatch($event)"></app-durable-subagents>
 
+        <app-task-reports [outcome]="taskOutcome" [followTimeline]="timelineFollower"
+          [disabled]="busy() || !!policySaving" (dispatch)="data.dispatch($event)"></app-task-reports>
+
         <app-safety-settings [permissionMenu]="permissionMenu" [hooksMenu]="hooksMenu" [outcome]="safetyOutcome"
           [disabled]="busy() || !!policySaving" (dispatch)="data.dispatch($event)"></app-safety-settings>
 
@@ -161,6 +182,20 @@ export interface CommandConfigDialogData {
               ({{ concurrencyLabel(subagents.maxConcurrent) }}).</p>
             <p class="cc-hint">{{ subagents.activeCount == null ? (subagents.activeCountScope || 'See Activity for active children in the owning run.') : 'Active in owning process: ' + subagents.activeCount }}</p>
             <p>Saved model bans: {{ subagents.bannedModels?.join(', ') || 'None' }}</p>
+            <p *ngIf="subagents.harness as limits" data-testid="subagent-limits">Saved limits per subagent run:
+              token budget {{ limits.defaultTokenBudget | number }}, context ceiling {{ limits.defaultContextCeilingTok ? (limits.defaultContextCeilingTok | number) + ' tokens' : "the model's context window" }},
+              active runtime {{ limits.defaultWallClockMinutes ? limits.defaultWallClockMinutes + ' min of model time' : 'unlimited' }};
+              crash auto-resume {{ limits.workerAutoResume ? 'on after ' + limits.workerResumeGraceSeconds + ' s' : 'off' }}.
+              A dispatch can only lower these; usage and runtime carry across resumes.</p>
+            <p *ngIf="subagents.harness?.defaultSessionTokenBudget !== undefined" data-testid="subagent-session-total">
+              Saved session total for all subagents of one chat:
+              {{ subagents.harness?.defaultSessionTokenBudget ? (subagents.harness?.defaultSessionTokenBudget | number) + ' tokens' : 'unlimited' }}.</p>
+            <ng-container *ngIf="subagents.routes !== undefined">
+              <p data-testid="subagent-default-route">Default subagent route: {{ subagentRouteLabel(subagents.routes?.default) }}</p>
+              <ul data-testid="subagent-role-routes" *ngIf="savedRoleRoutes().length">
+                <li *ngFor="let entry of savedRoleRoutes()">{{ entry.role }}: {{ subagentRouteLabel(entry.route) }}</li></ul>
+              <p class="cc-error" *ngIf="subagents.routesError" data-testid="subagent-routes-error">{{ subagents.routesError }}</p>
+            </ng-container>
             <button mat-button type="button" data-testid="subagent-edit" [disabled]="policyLocked()"
               *ngIf="!subagentDraft" (click)="editSubagents()">Edit subagent policy</button>
             <fieldset *ngIf="subagentDraft as draft" [disabled]="busy() || !!policySaving">
@@ -171,12 +206,63 @@ export interface CommandConfigDialogData {
               <label>Model bans (one exact model ID per line)
                 <textarea class="cc-input" name="subagentBans" rows="3" data-testid="subagent-bans"
                   [(ngModel)]="draft.bannedModels"></textarea></label>
+              <ng-container *ngIf="subagents.harness">
+                <label>Token budget per subagent run (billed-equivalent tokens)
+                  <input class="cc-input" type="number" min="0" step="1" name="subagentTokenBudget"
+                    data-testid="subagent-token-budget" [(ngModel)]="draft.tokenBudget"></label>
+                <label>Context ceiling (request tokens before a forced checkpoint; 0 = the model's context window)
+                  <input class="cc-input" type="number" min="0" step="1" name="subagentContextCeiling"
+                    data-testid="subagent-context-ceiling" [(ngModel)]="draft.contextCeiling"></label>
+                <label>Active runtime per subagent, minutes of model time (0 = no limit)
+                  <input class="cc-input" type="number" min="0" step="1" name="subagentWallClock"
+                    data-testid="subagent-wall-clock" [(ngModel)]="draft.wallClockMinutes"></label>
+                <p class="cc-hint">Only time inside model turns counts; tool execution and waiting do not. At a limit the
+                  subagent finishes its turn, writes its report, then stops.</p>
+                <label *ngIf="draft.sessionTokenBudget !== undefined">Session total for all subagents of one chat
+                  (billed-equivalent tokens, 0 = no limit)
+                  <input class="cc-input" type="number" min="0" step="1" name="subagentSessionTotal"
+                    data-testid="subagent-session-total-input" [(ngModel)]="draft.sessionTokenBudget"></label>
+                <label><input type="checkbox" name="subagentAutoResume" data-testid="subagent-auto-resume"
+                  [(ngModel)]="draft.autoResume"> Resume a native worker that crashed before reporting</label>
+                <label>Auto-resume delay, seconds
+                  <input class="cc-input" type="number" min="0" step="1" name="subagentResumeGrace"
+                    data-testid="subagent-resume-grace" [(ngModel)]="draft.resumeGraceSeconds"></label>
+              </ng-container>
+              <ng-container *ngIf="subagents.routes !== undefined">
+                <p class="cc-hint">Subagent routes: which login a Kompile subagent bills. A child never borrows this chat's
+                  login. Credential is a stored credential name (<code>kompile auth list</code>), never a key; leave the
+                  provider blank to keep the chat's provider.</p>
+                <ng-container *ngTemplateOutlet="routeFields; context: {$implicit: draft.defaultRoute, key: 'default'}"></ng-container>
+                <div *ngFor="let route of draft.roleRoutes; let i = index" data-testid="subagent-role-route">
+                  <label>Role <input class="cc-input" [name]="'subagentRole' + i" [attr.data-testid]="'subagent-role-name-' + i"
+                    [(ngModel)]="route.role"></label>
+                  <ng-container *ngTemplateOutlet="routeFields; context: {$implicit: route, key: 'role-' + i}"></ng-container>
+                  <button mat-button type="button" [attr.data-testid]="'subagent-role-remove-' + i" (click)="removeRoleRoute(i)">Remove role route</button>
+                </div>
+                <button mat-button type="button" data-testid="subagent-role-add" (click)="addRoleRoute()">Add role route</button>
+              </ng-container>
               <button mat-flat-button type="button" data-testid="subagent-save" [disabled]="!canSaveSubagents()"
                 (click)="saveSubagents()">{{ policySaving === 'subagents' ? 'Saving…' : 'Save' }}</button>
               <button mat-button type="button" data-testid="subagent-cancel" (click)="cancelPolicy()">Cancel</button>
             </fieldset>
           </ng-container>
           <ng-template #subagentsUnavailable><p class="cc-empty">Subagent policy is unavailable from the CLI.</p></ng-template>
+          <ng-template #routeFields let-route let-key="key">
+            <fieldset class="cc-route" [attr.data-testid]="'subagent-route-' + key">
+              <legend>{{ key === 'default' ? 'Default subagent route' : 'Route' }}</legend>
+              <label>Provider <input class="cc-input" [name]="key + '-provider'" [attr.data-testid]="'subagent-route-provider-' + key"
+                [(ngModel)]="route.provider" placeholder="chat's provider"></label>
+              <label>Authentication <select class="cc-input" [name]="key + '-auth'" [attr.data-testid]="'subagent-route-auth-' + key"
+                [(ngModel)]="route.authenticationMethod"><option value="">provider default</option>
+                <option *ngFor="let method of subagentAuthMethods" [value]="method">{{ method }}</option></select></label>
+              <label>Credential name <input class="cc-input" [name]="key + '-credential'" [attr.data-testid]="'subagent-route-credential-' + key"
+                [(ngModel)]="route.credentialName" autocomplete="off"></label>
+              <label>Model <input class="cc-input" [name]="key + '-model'" [attr.data-testid]="'subagent-route-model-' + key"
+                [(ngModel)]="route.model" placeholder="provider default"></label>
+              <label>Effort <input class="cc-input" [name]="key + '-thinking'" [attr.data-testid]="'subagent-route-thinking-' + key"
+                [(ngModel)]="route.thinking"></label>
+            </fieldset>
+          </ng-template>
         </section>
 
         <ng-container *ngTemplateOutlet="ladder; context: {$implicit: 'lead'}"></ng-container>
@@ -684,6 +770,7 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   policyError: string | null = null;
   durableMenu: DurableSubagentsMenu | null = null;
   durableOutcome: DurableSubagentsOutcome | null = null;
+  taskOutcome: TaskReportsOutcome | null = null;
   permissionMenu: unknown;
   hooksMenu: unknown;
   safetyOutcome: SafetySettingsOutcome | null = null;
@@ -710,12 +797,19 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   /** Human-readable error when the quiet snapshot could not be fetched. */
   loadError: string | null = null;
   private readonly destroyed = new Subject<void>();
+  /** The Tasks panel's Follow: this chat's journal over SSE; none without a session id. */
+  readonly timelineFollower: (() => Observable<TimelineFollowEvent>) | null;
 
   constructor(
     public dialogRef: MatDialogRef<CommandConfigDialogComponent, void>,
     @Inject(MAT_DIALOG_DATA) public data: CommandConfigDialogData,
-    private agentChat: LocalAgentChatService
+    private agentChat: LocalAgentChatService,
+    @Optional() private dialogs?: MatDialog
   ) {
+    const sessionId = data.sessionId;
+    this.timelineFollower = sessionId
+      ? () => agentChat.followTimeline(sessionId, data.workingDirectory)
+      : null;
     this.modelMenu = data.modelMenu;
     this.roleMenu = data.roleMenu;
     this.fastMenu = data.fastMenu;
@@ -826,6 +920,18 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
     clearRouteDependents(this.route, field);
     this.loadRoute();
   }
+  openAuthLogin(provider?: string): void {
+    if (!this.dialogs) return;
+    this.dialogs.open<CliAuthDialogComponent, { provider?: string }, CliAuthDialogResult>(CliAuthDialogComponent, {
+      data: { provider: provider?.trim() || undefined },
+      width: '760px',
+      maxWidth: '95vw'
+    }).afterClosed().subscribe(result => {
+      if (!result?.changed) return;
+      this.loadRoute();
+      this.data.routeUpdated?.();
+    });
+  }
   /** The chat's route fields only: the CLI keeps its workflow team and the dialog's own fast/ultracode toggles. */
   private routeSelection(): ChatSetupSelection {
     const { apiKey, workflow, leadMode, profile, saveProfile, replaceProfile, judges, fastMode, ultracode, ...selection }
@@ -888,13 +994,67 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   editSubagents(): void {
     if (this.policyLocked() || this.subagents?.maxConcurrent === undefined) return;
     this.policyError = null;
+    const limits = this.subagents.harness;
     this.subagentDraft = { maxConcurrent: this.subagents.maxConcurrent,
-      bannedModels: (this.subagents.bannedModels || []).join('\n') };
+      bannedModels: (this.subagents.bannedModels || []).join('\n'),
+      tokenBudget: limits?.defaultTokenBudget ?? null, contextCeiling: limits?.defaultContextCeilingTok ?? null,
+      wallClockMinutes: limits?.defaultWallClockMinutes ?? null, autoResume: limits?.workerAutoResume ?? true,
+      resumeGraceSeconds: limits?.workerResumeGraceSeconds ?? null,
+      sessionTokenBudget: limits?.defaultSessionTokenBudget,
+      defaultRoute: this.routeDraft(this.subagents.routes?.default),
+      roleRoutes: this.savedRoleRoutes().map(entry => this.routeDraft(entry.route, entry.role)) };
+  }
+
+  readonly subagentAuthMethods = SUBAGENT_AUTH_METHODS;
+
+  savedRoleRoutes(): { role: string; route: SubagentRoute }[] {
+    return Object.entries(this.subagents?.routes?.roles || {})
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([role, route]) => ({ role, route }));
+  }
+
+  subagentRouteLabel(route: SubagentRoute | null | undefined): string {
+    if (!route) return 'none (dispatches must name a credential)';
+    return [route.provider || "chat's provider", route.model, route.authenticationMethod,
+      route.credentialName ? 'account: ' + route.credentialName : null, route.thinking ? 'effort: ' + route.thinking : null]
+      .filter(Boolean).join(' · ');
+  }
+
+  addRoleRoute(): void {
+    if (!this.busy() && !this.policySaving && this.subagentDraft) this.subagentDraft.roleRoutes.push(this.routeDraft(null));
+  }
+
+  removeRoleRoute(index: number): void {
+    if (!this.busy() && !this.policySaving && this.subagentDraft && index >= 0) this.subagentDraft.roleRoutes.splice(index, 1);
   }
 
   canSaveSubagents(): boolean {
-    const max = this.subagentDraft?.maxConcurrent;
-    return !this.busy() && !this.policySaving && typeof max === 'number' && Number.isInteger(max) && max >= -1;
+    const draft = this.subagentDraft;
+    const max = draft?.maxConcurrent;
+    if (this.busy() || this.policySaving || !draft || typeof max !== 'number' || !Number.isInteger(max) || max < -1) return false;
+    const count = (value: number | null) => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+    if (this.subagents?.harness && ![draft.tokenBudget, draft.contextCeiling, draft.wallClockMinutes,
+      draft.resumeGraceSeconds].every(count)) return false;
+    if (draft.sessionTokenBudget !== undefined && !count(draft.sessionTokenBudget)) return false;
+    // Role names are unique, and a role route must name something.
+    const roles = draft.roleRoutes.map(route => route.role.trim().toLowerCase());
+    return roles.every(role => /^[a-z0-9][a-z0-9_.-]*$/.test(role)) && new Set(roles).size === roles.length
+      && draft.roleRoutes.every(route => this.routePayload(route) !== null);
+  }
+
+  private routeDraft(route: SubagentRoute | null | undefined, role = ''): SubagentRouteDraft {
+    return { role, provider: route?.provider || '', model: route?.model || '',
+      authenticationMethod: route?.authenticationMethod || '', credentialName: route?.credentialName || '',
+      thinking: route?.thinking || '' };
+  }
+
+  /** Explicit allowlist of reference fields; an all-blank route clears it. */
+  private routePayload(route: SubagentRouteDraft): SubagentRoute | null {
+    const text = (value: string) => value.trim() || null;
+    const payload: SubagentRoute = { provider: text(route.provider), model: text(route.model),
+      credentialName: text(route.credentialName), label: null, thinking: text(route.thinking),
+      authenticationMethod: text(route.authenticationMethod) };
+    return payload.provider || payload.model || payload.credentialName || payload.authenticationMethod ? payload : null;
   }
 
   saveSubagents(): void {
@@ -903,10 +1063,26 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
     // A full policy save must not silently erase a ladder the CLI could not return.
     if (!child) { this.policyError = 'Reload the child failover policy before saving.'; return; }
     const bannedModels = [...new Set(this.subagentDraft.bannedModels.split('\n').map(id => id.trim()).filter(Boolean))];
+    const draft = this.subagentDraft;
+    const payload: Record<string, unknown> = { maxConcurrent: draft.maxConcurrent,
+      bannedModels, failoverEnabled: child.enabled, failoverRungs: child.rungs.map(rung => this.cleanRung(rung)) };
+    // Only a CLI that reports the harness caps and routes accepts them back.
+    if (this.subagents?.harness) {
+      const harness: Record<string, unknown> = { defaultTokenBudget: draft.tokenBudget,
+        defaultContextCeilingTok: draft.contextCeiling, defaultWallClockMinutes: draft.wallClockMinutes,
+        workerAutoResume: draft.autoResume, workerResumeGraceSeconds: draft.resumeGraceSeconds };
+      // Sent back only to a CLI that reported it; an older CLI keeps its own default.
+      if (draft.sessionTokenBudget !== undefined) harness['defaultSessionTokenBudget'] = draft.sessionTokenBudget;
+      payload['harness'] = harness;
+    }
+    if (this.subagents?.routes !== undefined) {
+      const roles: Record<string, SubagentRoute> = {};
+      for (const route of draft.roleRoutes) roles[route.role.trim().toLowerCase()] = this.routePayload(route)!;
+      payload['routes'] = { default: this.routePayload(draft.defaultRoute), roles };
+    }
     this.policySaving = 'subagents';
     this.policyError = null;
-    this.data.dispatch('/subagent-config save ' + JSON.stringify({ maxConcurrent: this.subagentDraft.maxConcurrent,
-      bannedModels, failoverEnabled: child.enabled, failoverRungs: child.rungs.map(rung => this.cleanRung(rung)) }));
+    this.data.dispatch('/subagent-config save ' + JSON.stringify(payload));
   }
 
   savedFailover(target: FailoverTarget): ModelFailoverPolicy | null {
@@ -1208,6 +1384,9 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
       this.queueEditSaving = false;
       if (outcome.ok) { this.queueEditId = null; this.queueEditContent = ''; this.queueEditError = ''; }
       else this.queueEditError = outcome.text || 'Queued message was not changed.';
+    }
+    if (command && TASK_REPORT_COMMANDS.includes(command)) {
+      this.taskOutcome = { command, ok: outcome.ok, text: outcome.text || '', data: outcome.data };
     }
     if (command === 'subagents') {
       const children = durableSubagentsMenu(outcome.data);

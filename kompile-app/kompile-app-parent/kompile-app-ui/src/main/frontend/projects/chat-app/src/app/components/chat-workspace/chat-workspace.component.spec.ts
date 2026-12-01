@@ -25,6 +25,7 @@ class StubChat {
   @Input() workspaceChat?: { id: string; name: string };
   @Input() viewActive = true;
   @Output() workspaceNewChat = new EventEmitter<void>();
+  @Output() cliAuthRequested = new EventEmitter<string>();
   /** Like a new workspace chat, which starts loading its transcript while it is first checked. */
   static busyOnInit = false;
   lifecycleBusy = false;
@@ -33,13 +34,16 @@ class StubChat {
     if (StubChat.busyOnInit) { this.lifecycleBusy = true; this.activityIndicator = { active: true, label: 'Loading', tone: 'work' }; }
   }
   refreshWorkspaceTranscript(): void { }
+  refreshModelCatalog(): void { }
 }
 
 @Component({ selector: 'app-cli-terminal-console', standalone: false, template: '' })
 class StubTerminal {
   @Input() workingDirectory = '';
   @Input() visible = true;
+  @Input() launchRequest?: unknown;
   @Output() hidden = new EventEmitter<void>();
+  @Output() commandExited = new EventEmitter<unknown>();
 }
 
 describe('Chat workspace', () => {
@@ -373,6 +377,27 @@ describe('Chat workspace', () => {
     expect(workspace.activeId).toBe('c1');
     expect(workspace.opened.length).toBe(1);
     expect(workspace.error).toBe('Unknown native chat session');
+  });
+
+  it('skips native-folder probes for offline projects whose directory is missing', () => {
+    const extra = TestBed.createComponent(ChatWorkspaceComponent);
+    extra.detectChanges();
+    http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({
+      enabled: true,
+      projects: [
+        { id: 'p1', name: 'Live', workingDirectory: '/projects/live', chats: [], available: true },
+        { id: 'p-gone', name: 'Gone', workingDirectory: '/tmp/deleted', chats: [], available: false }
+      ]
+    });
+    http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([
+      { source: 'claude-code', name: 'Claude Code' }, { source: 'pi', name: 'Pi' }
+    ]);
+    http.expectOne(r => r.url.endsWith('/projects/p1/native-folders/claude-code')).flush({ source: 'claude-code', name: 'Claude Code', chats: [] });
+    http.expectOne(r => r.url.endsWith('/projects/p1/native-folders/pi')).flush({ source: 'pi', name: 'Pi', chats: [] });
+    http.expectNone(r => r.url.includes('/projects/p-gone/native-folders/'));
+    extra.detectChanges();
+    expect(extra.nativeElement.textContent).toContain('Gone (offline)');
+    extra.destroy();
   });
 
   it('persists full renamed titles and updates the same mounted chat', () => {

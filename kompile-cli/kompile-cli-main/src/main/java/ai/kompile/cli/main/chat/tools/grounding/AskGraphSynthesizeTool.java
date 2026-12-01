@@ -51,8 +51,8 @@ public class AskGraphSynthesizeTool implements CliTool {
 
     @Override
     public String compactHint() {
-        return "Answer a plain-English question from the KB. Locally returns unverified lexical candidates only, "
-                + "so confirm each with ask_graph_verify. expectedType narrows the class (person, organization).";
+        return "Synthesize ranked, grounded answers to a plain-English question from the KB (retrieval + ontology + "
+                + "KB verification + KGE/PPR). expectedType narrows the class (person, organization).";
     }
 
     @Override
@@ -60,9 +60,9 @@ public class AskGraphSynthesizeTool implements CliTool {
 
     @Override
     public String description() {
-        return "Locally retrieves unverified lexical candidates, not inferred answers. Managed backends "
-                + "synthesize ranked answers to a question from the knowledge base. The configured graph "
-                + "backend supplies retrieval, verification and any available ontology/KGE signals. "
+        return "Synthesize ranked, evidence-grounded answers to a natural-language question from the knowledge base "
+                + "by fusing retrieval, ontology type matching, KB verification, and available KGE/PPR signals "
+                + "(runs in-process locally via AnswerSynthesizer or remotely against a managed backend). "
                 + "Optional chatModel.provider/modelId uses native chat to interpret the returned evidence; "
                 + "model answers do not replace engine scores, rankings or verification.";
     }

@@ -95,10 +95,13 @@ public class AskGraphRetractTool implements CliTool {
                 .put("description", "Project-local knowledge-base id returned in crawlResult; selects that crawl's graph.");
         props.putObject("mode")
                 .put("type", "string")
-                .put("description", "Local: 'retract' only, exact-fact removal without dependency analysis or cascade. " +
-                        "Managed retraction mode: 'retract' (default) = retraction + dependency " +
-                        "analysis, re-reasoning runs in background; 'revise' = also removes sole-dependent atoms " +
-                        "before returning.");
+                .put("description", "Retraction mode: 'retract' (default) = remove matching fact + report TMS/ATMS " +
+                        "dependency impact (dependentAtomsUnsupported, dependentAtomsWeakened, atmsRetractionImpact); " +
+                        "'revise' = also synchronously remove sole-dependent facts.");
+        props.putObject("dryRun")
+                .put("type", "boolean")
+                .put("default", false)
+                .put("description", "Preview ATMS/TMS retraction impact without modifying the graph.");
 
         schema.putArray("required").add("atomKey");
         return schema;

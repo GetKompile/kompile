@@ -4,7 +4,10 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.SessionModelLadder;
 import ai.kompile.cli.main.chat.SessionModelLadder.ModelRung;
 import ai.kompile.cli.main.chat.SubagentConfigCommands;
+import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 import ai.kompile.cli.main.chat.config.SubagentConfig;
+import ai.kompile.cli.main.chat.config.SubagentHarnessConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -13,15 +16,18 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static ai.kompile.cli.main.chat.exec.WebCommandResolver.Status.*;
 
 /** Browser adapter to the CLI's authoritative subagent policy and session ladder stores. */
-final class WebHarnessSettings {
+public final class WebHarnessSettings {
     private WebHarnessSettings() { }
 
-    static ObjectNode subagents() throws IOException {
+    public static ObjectNode subagents() throws IOException {
         SubagentConfig config = SubagentConfig.load();
         ObjectNode data = JsonUtils.standardMapper().createObjectNode();
         data.put("menu", "subagent-config");
@@ -31,6 +37,39 @@ final class WebHarnessSettings {
         data.put("activeCountScope", "See the owning run's Activity panel; admission is per JVM.");
         data.set("bannedModels", JsonUtils.standardMapper().valueToTree(config.bannedModels()));
         data.set("failover", ladderData(config.failoverEnabled(), config.failoverRungs()));
+        data.set("harness", harnessData(SubagentHarnessConfig.load()));
+        try {
+            data.set("routes", routesData(SubagentRoutes.load()));
+        } catch (IOException unreadable) {
+            // Dispatch refuses unreadable routes; the editor says so instead of hiding the policy.
+            data.putNull("routes");
+            data.put("routesError", "Subagent routes in " + SubagentRoutes.path()
+                    + " are unreadable; saving routes here replaces them.");
+        }
+        return data;
+    }
+
+    /**
+     * The harness caps every dispatch can only lower: token budget, context ceiling, active
+     * runtime minutes (model time only; key name kept), session total, and auto-resume.
+     */
+    private static ObjectNode harnessData(SubagentHarnessConfig harness) {
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+        data.put("defaultTokenBudget", harness.defaultTokenBudget());
+        data.put("defaultContextCeilingTok", harness.defaultContextCeilingTok());
+        data.put("defaultWallClockMinutes", harness.defaultWallClockMinutes());
+        data.put("workerAutoResume", harness.workerAutoResume());
+        data.put("workerResumeGraceSeconds", harness.workerResumeGraceSeconds());
+        data.put("defaultSessionTokenBudget", harness.defaultSessionTokenBudget());
+        return data;
+    }
+
+    /** Subagent logins by reference only: provider, auth route and stored credential NAME, never a secret. */
+    private static ObjectNode routesData(SubagentRoutes routes) {
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+        if (routes.defaultRoute() == null) data.putNull("default");
+        else data.set("default", JsonUtils.standardMapper().valueToTree(routes.defaultRoute()));
+        data.set("roles", JsonUtils.standardMapper().valueToTree(new TreeMap<>(routes.roleRoutes())));
         return data;
     }
 
@@ -47,7 +86,7 @@ final class WebHarnessSettings {
         return data;
     }
 
-    static WebCommandResolver.Resolution subagents(String arguments) {
+    public static WebCommandResolver.Resolution subagents(String arguments) {
         String rest = arguments == null ? "" : arguments.strip();
         try {
             String text;
@@ -55,7 +94,8 @@ final class WebHarnessSettings {
             if (rest.equals("failover") || rest.startsWith("failover ")) {
                 return ladder(rest.substring("failover".length()).strip(), null, null, true);
             } else if (rest.startsWith("save ")) {
-                JsonNode draft = object(rest.substring(5), Set.of("maxConcurrent", "bannedModels", "failoverEnabled", "failoverRungs"));
+                JsonNode draft = object(rest.substring(5), Set.of("maxConcurrent", "bannedModels", "failoverEnabled",
+                        "failoverRungs", "harness", "routes"));
                 JsonNode max = draft.path("maxConcurrent");
                 if (!max.isIntegralNumber() || !max.canConvertToInt()) throw new IllegalArgumentException("maxConcurrent must be an integer");
                 if (!draft.path("bannedModels").isArray()) throw new IllegalArgumentException("bannedModels must be an array");
@@ -66,7 +106,12 @@ final class WebHarnessSettings {
                 }
                 SubagentConfig config = new SubagentConfig(max.intValue(), bans,
                         bool(draft, "failoverEnabled"), rungs(draft.path("failoverRungs")));
+                // Validate every part before writing any: a rejected draft changes nothing.
+                SubagentHarnessConfig harness = draft.has("harness") ? harness(draft.get("harness")) : null;
+                SubagentRoutes routes = draft.has("routes") ? routes(draft.get("routes")) : null;
                 config.save(SubagentConfig.path());
+                if (harness != null) harness.save(SubagentHarnessConfig.path());
+                if (routes != null) routes.save(SubagentRoutes.path());
                 text = "Subagent configuration saved; applies to new children.";
             } else {
                 text = menu ? "Subagent configuration loaded. Running children are shown in Activity; concurrency is per JVM."
@@ -169,6 +214,77 @@ final class WebHarnessSettings {
             routes.add(rung);
         }
         return routes;
+    }
+
+    private static SubagentHarnessConfig harness(JsonNode node) {
+        Set<String> fields = Set.of("defaultTokenBudget", "defaultContextCeilingTok", "defaultWallClockMinutes",
+                "workerAutoResume", "workerResumeGraceSeconds", "defaultSessionTokenBudget");
+        if (node == null || !node.isObject()) throw new IllegalArgumentException("Expected harness object");
+        node.fieldNames().forEachRemaining(field -> {
+            if (!fields.contains(field)) throw new IllegalArgumentException("Unexpected harness field");
+        });
+        long grace = count(node, "workerResumeGraceSeconds");
+        if (grace > Integer.MAX_VALUE) throw new IllegalArgumentException("Grace too large");
+        // A settings page that predates the session total omits it: keep the saved value.
+        long sessionBudget = node.has("defaultSessionTokenBudget")
+                ? count(node, "defaultSessionTokenBudget")
+                : SubagentHarnessConfig.load().defaultSessionTokenBudget();
+        return new SubagentHarnessConfig(count(node, "defaultTokenBudget"), count(node, "defaultContextCeilingTok"),
+                count(node, "defaultWallClockMinutes"), bool(node, "workerAutoResume"), (int) grace, sessionBudget);
+    }
+
+    /** A non-negative whole number: every harness limit is a cap, and 0 disables the wall clock. */
+    private static long count(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 0) {
+            throw new IllegalArgumentException("Expected a non-negative integer");
+        }
+        return value.longValue();
+    }
+
+    private static SubagentRoutes routes(JsonNode node) {
+        if (node == null || !node.isObject()) throw new IllegalArgumentException("Expected routes object");
+        node.fieldNames().forEachRemaining(field -> {
+            if (!field.equals("default") && !field.equals("roles")) throw new IllegalArgumentException("Unexpected routes field");
+        });
+        SubagentRoutes routes = SubagentRoutes.none().withDefault(route(node.get("default")));
+        JsonNode roles = node.get("roles");
+        if (roles != null && !roles.isNull()) {
+            if (!roles.isObject()) throw new IllegalArgumentException("Expected roles object");
+            Set<String> names = new HashSet<>();
+            for (var entries = roles.fields(); entries.hasNext(); ) {
+                Map.Entry<String, JsonNode> role = entries.next();
+                String name = role.getKey().strip().toLowerCase(Locale.ROOT);
+                if (!name.matches("[a-z0-9][a-z0-9_.-]*")) throw new IllegalArgumentException("Invalid role name");
+                if (!names.add(name)) throw new IllegalArgumentException("Duplicate role");
+                ModelRung route = route(role.getValue());
+                if (route == null) throw new IllegalArgumentException("Role route required");
+                routes = routes.withRole(name, route);
+            }
+        }
+        return routes;
+    }
+
+    /** One subagent route, or null to clear it. Its model is optional: the provider's default applies. */
+    private static ModelRung route(JsonNode node) {
+        if (node == null || node.isNull()) return null;
+        if (!node.isObject()) throw new IllegalArgumentException("Expected route object");
+        Set<String> fields = Set.of("provider", "model", "credentialName", "label", "thinking", "authenticationMethod");
+        node.fieldNames().forEachRemaining(field -> {
+            if (!fields.contains(field)) throw new IllegalArgumentException("Unexpected route field");
+        });
+        ModelRung route = new ModelRung(text(node, "provider"), text(node, "model"), text(node, "credentialName"),
+                text(node, "label"), text(node, "thinking"), text(node, "authenticationMethod"));
+        if (route.provider() == null && route.model() == null && route.credentialName() == null
+                && route.authenticationMethod() == null) throw new IllegalArgumentException("Empty route");
+        if (route.provider() != null && ChatProviderRegistry.find(route.provider()) == null) {
+            throw new IllegalArgumentException("Unknown provider");
+        }
+        String auth = route.authenticationMethod();
+        if (auth != null && !Set.of("api-key", "oauth", "native", "none").contains(auth.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("Unsupported authentication route");
+        }
+        return route;
     }
 
     private static String text(JsonNode node, String field) {

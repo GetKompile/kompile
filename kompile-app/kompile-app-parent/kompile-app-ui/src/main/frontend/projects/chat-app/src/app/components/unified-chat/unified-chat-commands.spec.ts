@@ -1,10 +1,11 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
+import { ChangeDetectorRef, CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { MatDialog } from '@angular/material/dialog';
 import { MatMenuModule } from '@angular/material/menu';
+import { MatSnackBar } from '@angular/material/snack-bar';
 import { of, Subject } from 'rxjs';
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
@@ -19,6 +20,7 @@ import { AgentProvider, CommandEventData, CommandOutcome, LocalAgentSession } fr
 import { UnifiedChatComponent } from './unified-chat.component';
 import { CommandConfigDialogComponent, CommandConfigDialogData } from '../command-config-dialog/command-config-dialog.component';
 import { ChatModelSelectorComponent } from '../chat-model-selector/chat-model-selector.component';
+import { CostReportComponent } from '../cost-report/cost-report.component';
 
 /** Fixture-mounted TestBed harness (mirrors unified-chat-rag.spec.ts) for DOM assertions. */
 function createMenuTestBed() {
@@ -407,6 +409,57 @@ describe('UnifiedChat command outcomes', () => {
       expect(component.messages[1].commandOutcome?.data?.menu).toBeUndefined();
     });
 
+    it('/config and /provider answers open Session configuration once the answer completes', async () => {
+      const open = spyOn(component, 'openCommandConfig');
+      const configOutcome: CommandOutcome = {
+        command: '/config', status: 'COMPLETED', text: 'Chat configuration', ok: true, exit: 0,
+        data: { menu: 'session-config', section: 'route' }
+      };
+      fetchSpy.and.resolveTo(response(event('command', configOutcome)
+        + event('complete', { content: configOutcome.text, commandOutcome: configOutcome })));
+      component.userInput = '/config';
+      component.sendMessage();
+      await send.calls.mostRecent().returnValue;
+      expect(open).toHaveBeenCalledTimes(1);
+
+      // Other menus keep their inline pickers and open nothing.
+      fetchSpy.and.resolveTo(response(event('command', menuOutcome)
+        + event('complete', { content: menuOutcome.text, commandOutcome: menuOutcome })));
+      component.userInput = '/model';
+      component.sendMessage();
+      await send.calls.mostRecent().returnValue;
+      expect(open).toHaveBeenCalledTimes(1);
+    });
+
+    it('/title <text> renames the chat like a chat-list rename; reading the title renames nothing', async () => {
+      const read: CommandOutcome = {
+        command: '/title', status: 'COMPLETED', text: 'Session title: Old name', ok: true, exit: 0,
+        data: { title: 'Old name' }
+      };
+      fetchSpy.and.resolveTo(response(event('command', read)
+        + event('complete', { content: read.text, commandOutcome: read })));
+      component.userInput = '/title';
+      component.sendMessage();
+      await send.calls.mostRecent().returnValue;
+      const session = component.currentSession!;
+      expect(session).toBeTruthy();
+      expect(session.name).not.toBe('Old name');
+      expect(session.titleManuallySet).toBeFalsy();
+
+      const renamed: CommandOutcome = {
+        command: '/title', status: 'COMPLETED', text: 'Session title updated: Release checklist', ok: true, exit: 0,
+        data: { title: 'Release checklist', renamed: true }
+      };
+      fetchSpy.and.resolveTo(response(event('command', renamed)
+        + event('complete', { content: renamed.text, commandOutcome: renamed })));
+      component.userInput = '/title Release checklist';
+      component.sendMessage();
+      await send.calls.mostRecent().returnValue;
+      expect(component.currentSession!.name).toBe('Release checklist');
+      expect(component.currentSession!.titleManuallySet).toBeTrue();
+      expect(component.activeChatTitle()).toBe('Release checklist');
+    });
+
     it('selection is refused while a turn streams', async () => {
       let release!: (r: Response) => void;
       const pending = new Promise<Response>(resolve => { release = resolve; });
@@ -494,7 +547,8 @@ describe('UnifiedChat session configuration modal', () => {
     savedStorage = localStorage.getItem('unified_chat_sessions');
     spies = createMenuTestBed();
     await TestBed.configureTestingModule({
-      imports: [FormsModule, NoopAnimationsModule, HttpClientTestingModule, MatMenuModule, ChatModelSelectorComponent],
+      imports: [FormsModule, NoopAnimationsModule, HttpClientTestingModule, MatMenuModule, ChatModelSelectorComponent,
+        CostReportComponent],
       declarations: [UnifiedChatComponent],
       providers: spies.providers,
       schemas: [CUSTOM_ELEMENTS_SCHEMA]
@@ -728,10 +782,10 @@ describe('UnifiedChat session configuration modal', () => {
     const input = typeInput('/');
     expect(slashMenu(fixture)).not.toBeNull();
     expect(slashMenu(fixture)!.querySelectorAll('[role="option"]').length)
-      .toBe(component.liveSlashCommands.length + component.slashCommands.length);
+      .toBe(component.liveSlashCommands.length + component.slashCommands.length + component.reportSlashCommands.length);
     expect(input.getAttribute('aria-expanded')).toBe('true');
     expect(component.slashCommands.map(item => item.command))
-      .toEqual(['/help', '/usage', '/model', '/role', '/fast', '/ultracode', '/skills']);
+      .toEqual(['/help', '/usage', '/cost', '/model', '/role', '/fast', '/ultracode', '/skills']);
     typeInput('/Mo');
     const options = slashMenu(fixture)!.querySelectorAll('[role="option"]');
     expect(options.length).toBe(1);
@@ -744,7 +798,8 @@ describe('UnifiedChat session configuration modal', () => {
     const send = spyOn(component, 'sendMessage');
     const input = typeInput('/');
     expect(key(input, 'ArrowUp').defaultPrevented).toBeTrue();
-    expect(component.slashSelectedIndex).toBe(component.liveSlashCommands.length + component.slashCommands.length - 1);
+    expect(component.slashSelectedIndex).toBe(component.liveSlashCommands.length + component.slashCommands.length
+      + component.reportSlashCommands.length - 1);
     key(input, 'ArrowDown');
     expect(component.slashSelectedIndex).toBe(0);
     key(input, 'ArrowDown');
@@ -757,6 +812,83 @@ describe('UnifiedChat session configuration modal', () => {
     expect(send).not.toHaveBeenCalled();
     key(input, 'Enter');
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers task, progress and subagent reports in autocomplete but not as welcome chips', () => {
+    fixture.detectChanges();
+    typeInput('/todos-');
+    expect(component.slashSuggestions.map(item => item.command))
+      .toEqual(['/todos-ongoing', '/todos-completed', '/todos-canceled']);
+    typeInput('/subagent');
+    expect(component.slashSuggestions.map(item => item.command))
+      .toEqual(['/subagents', '/subagent-config', '/subagent-breakdown']);
+    const chips = component.slashCommands.map(item => item.command);
+    for (const report of component.reportSlashCommands) expect(chips).not.toContain(report.command);
+  });
+
+  it('builds the menu from the harness command catalog when the capabilities carry one', () => {
+    (TestBed.inject(AgentService) as any).harnessCommands = [
+      { command: '/todos', description: 'Show todo list; edits', live: false },
+      { command: '/processes', description: 'Show processes & subagents', live: true },
+      { command: '/dashboard-tokens', description: 'Token report', live: false }];
+    fixture.detectChanges();
+    typeInput('/');
+    expect(component.slashSuggestions.map(item => item.command)).toEqual(['/processes', '/todos', '/dashboard-tokens']);
+    typeInput('/da');
+    expect(component.slashSuggestions.map(item => item.command)).toEqual(['/dashboard-tokens']);
+    expect(component.slashSuggestions[0].description).toBe('Token report');
+  });
+
+  it('lists and filters harness subcommands after a command space, Tab, or subcommands pill click', () => {
+    (TestBed.inject(AgentService) as any).harnessCommands = [
+      {
+        command: '/sources',
+        description: 'Inspect or configure external conversation/memory sources',
+        live: false,
+        subcommands: [
+          { name: 'list', description: 'Show discovered external sources' },
+          { name: 'add', description: 'Register an external source path' },
+          { name: 'sync', description: 'Run a source sync pass' }
+        ]
+      },
+      { command: '/help', description: 'Show help message', live: false }
+    ];
+    fixture.detectChanges();
+    const input = typeInput('/sou');
+    expect(component.slashSuggestions.length).toBe(1);
+    const subBtn = slashMenu(fixture)!.querySelector('[data-testid="slash-subcommands-btn"]') as HTMLButtonElement | null;
+    expect(subBtn).not.toBeNull();
+
+    // Tab on a command with subcommands drills straight into its subcommands.
+    expect(key(input, 'Tab').defaultPrevented).toBeTrue();
+    expect(component.userInput).toBe('/sources ');
+    expect(component.slashSubcommandParent).toBe('/sources');
+    expect(component.slashSuggestions.map(item => item.command))
+      .toEqual(['/sources list', '/sources add', '/sources sync']);
+
+    // Typing a subcommand prefix filters the subcommands live.
+    typeInput('/sources a');
+    expect(component.slashSuggestions.map(item => item.command)).toEqual(['/sources add']);
+
+    // Selecting a subcommand inserts the full command + subcommand and closes the menu.
+    expect(key(input, 'Enter').defaultPrevented).toBeTrue();
+    expect(component.userInput).toBe('/sources add ');
+    expect(slashMenu(fixture)).toBeNull();
+  });
+
+  it('announces each progress report the agent posts mid-run once, and View fills the input', () => {
+    fixture.detectChanges();
+    const view = new Subject<void>();
+    const open = spyOn(TestBed.inject(MatSnackBar), 'open').and.returnValue({ onAction: () => view } as any);
+    const posted = { tool: 'progress', toolName: 'progress', callId: 'p1', status: 'completed' as const, ok: true,
+      input: JSON.stringify({ title: 'Parser done', summary: 'All green' }) };
+    (component as any).announceProgressReports([posted]);
+    // The card stream re-sends completed calls; reads are not reports.
+    (component as any).announceProgressReports([posted, { ...posted, callId: 'r1', input: '{"action":"read"}' }]);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.calls.mostRecent().args[0]).toBe('Progress report posted: Parser done');
+    view.next();
+    expect(component.userInput).toBe('/progress-reports ');
   });
 
   it('completes with Tab or pointer selection without executing a command', () => {
@@ -801,19 +933,22 @@ describe('UnifiedChat session configuration modal', () => {
     TestBed.inject(LocalAgentChatService).liveControlsReady = true;
     const offered = () =>
       Array.from(slashMenu(fixture)!.querySelectorAll('[role="option"] strong'), option => option.textContent);
-    const all = [...component.liveSlashCommands, ...component.slashCommands].map(item => item.command);
+    const all = [...component.liveSlashCommands, ...component.slashCommands, ...component.reportSlashCommands]
+      .map(item => item.command);
     expect(new Set(all).size).toBe(all.length);
+    const pro = ['/processes', '/process-output', '/process-status', '/process-kill', '/process-monitors',
+      '/progress-reports', '/progress-reports-subagents'];
     typeInput('/');
     expect(offered()).toEqual(all);
     typeInput('/pro');
-    expect(offered()).toEqual(['/processes', '/process-output', '/process-status', '/process-kill', '/process-monitors']);
+    expect(offered()).toEqual(pro);
     // Between runs the CLI answers them from the session's recorded and shared processes.
     component.isStreaming = false;
     TestBed.inject(LocalAgentChatService).liveControlsReady = false;
     typeInput('/');
     expect(offered()).toEqual(all);
     typeInput('/pro');
-    expect(offered()).toEqual(['/processes', '/process-output', '/process-status', '/process-kill', '/process-monitors']);
+    expect(offered()).toEqual(pro);
     typeInput('/jobs-');
     expect(offered()).toEqual(['/jobs-remove', '/jobs-clear']);
   });
@@ -1019,5 +1154,66 @@ describe('UnifiedChat session configuration modal', () => {
     component.toggleUltracode(false);
     expect(component.userInput).toBe('/ultracode off');
     expect(send).toHaveBeenCalledTimes(4);
+  });
+
+  describe('/cost report', () => {
+    // UsageCostCommand's plan-only row format: "  %-Ws %6s %9s %9s %9s %9s %10s %11s".
+    const line = (label: string, values: string[]) => '  ' + label.padEnd(24) + ' ' + values[0].padStart(6)
+      + values.slice(1, 5).map(value => ' ' + value.padStart(9)).join('') + ' ' + values[5].padStart(10) + ' ' + values[6].padStart(11);
+    const figures = ['39837', '494.5K', '15.9M', '5570.9M', '93.9M', '5681.1M', '62.06%'];
+    const header = line('MODEL', ['REQ', 'INPUT', 'OUTPUT', 'CACHE R', 'CACHE W', 'TOTAL', 'QUOTA']);
+    const row = line('claude-opus-5-5', figures);
+    const total = line('TOTAL', figures);
+    const text = ['claude 67505738  (subscription)', '  7-day       73% used · resets 2026-11-27 14:00', '',
+      'Model usage · /work · 2026-11-17 13:56 → 2026-11-24 13:56 (UTC)', 'Requests   39,837  (39,837 on a plan)', '',
+      'By model', header, row, total].join('\n');
+    const outcome: CommandOutcome = { command: '/cost', status: 'COMPLETED', text, ok: true, exit: 0 };
+    // The view is OnPush: state set directly (not through a DOM event) needs an explicit check.
+    const render = () => {
+      fixture.componentRef.injector.get(ChangeDetectorRef).markForCheck();
+      fixture.detectChanges();
+    };
+
+    it('renders a /cost outcome as a neutral report card with a real table instead of raw system text', () => {
+      fixture.detectChanges();
+      component.messages = [
+        { id: 'u1', role: 'user', content: '/cost 7d models', timestamp: new Date(), commandOnly: true, commandOutcome: outcome },
+        { id: 's1', role: 'system', kind: 'notice', content: text, timestamp: new Date(), commandOnly: true, commandOutcome: outcome },
+        { id: 's2', role: 'system', kind: 'notice', content: 'Vendor usage', timestamp: new Date(), commandOnly: true,
+          commandOutcome: { command: '/usage', status: 'COMPLETED', text: 'Vendor usage', ok: true, exit: 0 } }
+      ] as any[];
+      render();
+      const bubbles = Array.from(fixture.nativeElement.querySelectorAll('[data-testid="message-bubble"]') as NodeListOf<HTMLElement>);
+      const cost = bubbles.find(bubble => bubble.querySelector('app-cost-report'))!;
+      expect(cost.classList).toContain('cost-report-message');
+      expect(cost.querySelector('pre')).toBeNull();
+      const cells = Array.from(cost.querySelectorAll('[data-testid="cost-table"] tbody tr:first-child td')).map(td => td.textContent?.trim());
+      expect(cells).toEqual(['claude-opus-5-5', '39837', '494.5K', '15.9M', '5570.9M', '93.9M', '5681.1M', '62.06%']);
+      expect(cost.querySelector('[role="meter"]')?.getAttribute('aria-valuenow')).toBe('73');
+      // Other command outcomes and the user's own command line keep their existing rendering.
+      const usage = bubbles.find(bubble => bubble.textContent?.includes('Vendor usage'))!;
+      expect(usage.classList).not.toContain('cost-report-message');
+      expect(usage.querySelector('pre')?.textContent).toBe('Vendor usage');
+      expect(fixture.nativeElement.querySelectorAll('app-cost-report').length).toBe(1);
+    });
+
+    it('renders /cost answered during a live run as the same report', () => {
+      fixture.detectChanges();
+      component.liveCommandOutput = { command: '/cost session', text, ok: true };
+      render();
+      const panel: HTMLElement = fixture.nativeElement.querySelector('[data-testid="live-command-output"]');
+      expect(panel.querySelector('app-cost-report [data-testid="cost-table"]')).not.toBeNull();
+      component.liveCommandOutput = { command: '/processes', text: 'bash-1  RUNNING', ok: true };
+      render();
+      expect(panel.querySelector('app-cost-report')).toBeNull();
+      expect(fixture.nativeElement.querySelector('[data-testid="live-command-output"] pre')?.textContent).toBe('bash-1  RUNNING');
+    });
+
+    it('offers /cost in the slash menu with the CLI description', () => {
+      fixture.detectChanges();
+      component.userInput = '/co';
+      component.slashMenuOpen = true;
+      expect(component.slashSuggestions.map(item => item.command)).toContain('/cost');
+    });
   });
 });

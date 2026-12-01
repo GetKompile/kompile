@@ -43,7 +43,8 @@ public final class WorkflowTeamStore {
     private WorkflowTeamStore() {}
 
     public static Path path(Path projectRoot) {
-        return ChatConfig.projectConfigPath(projectRoot).resolveSibling("chat-workflows.json");
+        Path root = projectRoot != null ? projectRoot : ChatConfig.defaultProjectRoot();
+        return root.toAbsolutePath().normalize().resolve(".kompile").resolve("chat-workflows.json");
     }
 
     public static List<WorkflowTeam> list(Path projectRoot) throws IOException {

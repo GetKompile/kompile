@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat.exec;
 
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -32,6 +33,10 @@ class HeadlessWebRoleTest {
 
     @Test
     void localSubprocessOutputReachesTheWebBeforeItsCompletion(@TempDir Path project) throws Exception {
+        // This scripted model runs bash first; the memory-first tool gate is covered elsewhere.
+        EnforcerConfig optOut = new EnforcerConfig();
+        optOut.setMemoryBeforeResponse(false);
+        optOut.save(project);
         var requests = new java.util.concurrent.atomic.AtomicInteger();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/chat/completions", exchange -> {

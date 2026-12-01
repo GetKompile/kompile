@@ -39,9 +39,17 @@ public class CoordinationMessage {
     /** Kind of the notice a session delivers to a sender whose message expired unread. */
     public static final String EXPIRY_NOTICE_KIND = "expiry.notice";
 
+    /**
+     * Kind of a {@code broadcast_message requires_ack=false} delivery: the recipient's bridge
+     * shows it and acknowledges it without queueing a model turn, so unrelated agents never
+     * pay for it beyond one notice line.
+     */
+    public static final String BROADCAST_INFO_KIND = "broadcast.info";
+
     /** Kinds that only report peer activity; they never ask the recipient to stop and act. */
     public static final Set<String> INFORMATIONAL_KINDS =
-            Set.of("activity.intent", "activity.complete", "activity.blocked", EXPIRY_NOTICE_KIND);
+            Set.of("activity.intent", "activity.complete", "activity.blocked",
+                    BROADCAST_INFO_KIND, EXPIRY_NOTICE_KIND);
 
     /** Kind prefix of host-raised wakes: a watched process ended, resources freed, a lock was released. */
     public static final String WAKE_KIND_PREFIX = "wake.";

@@ -110,6 +110,7 @@ public class SemanticMemoryTool implements CliTool {
     @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         context.checkPermission(permissionKey(), "Semantic memory access");
+        engine.initialize();
 
         String action = params.path("action").asText("search");
 
@@ -150,13 +151,22 @@ public class SemanticMemoryTool implements CliTool {
 
             case "stats": {
                 return ToolResult.success("semantic_memory: stats",
-                        engine.stats() + "\nencoder running: " + engine.isDenseMode());
+                        engine.stats()
+                                + "\ndense runtime available: " + engine.isDenseRuntimeAvailable()
+                                + "\nencoder running: " + engine.isDenseMode());
             }
 
             case "load_encoder": {
                 if (engine.isDenseMode()) {
                     return ToolResult.success("semantic_memory: load_encoder",
                             "Dense encoder already running: " + engine.getEncoderMode());
+                }
+                if (!engine.isDenseRuntimeAvailable()) {
+                    return ToolResult.error("Dense embeddings are unavailable in this session ("
+                            + engine.getEncoderMode() + "). Retrieval continues to work using TF-IDF. "
+                            + "To enable bge-base-en-v1.5 dense embeddings, run '"
+                            + ai.kompile.cli.main.extensions.OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT
+                            + "' (or unset KOMPILE_CLI_REMOTE_ONLY).");
                 }
                 String before = engine.getEncoderMode();
                 engine.startDenseEncoder();

@@ -29,10 +29,26 @@ public record ScriptConfig(
         String name,
         String description,
         String interpreter,
-        Integer timeoutSeconds) {
+        Integer timeoutSeconds,
+        Boolean cacheResults) {
 
     /** Default run timeout in seconds when the manifest omits one. */
     public static final int DEFAULT_TIMEOUT_SECONDS = 120;
+
+    /** Four-argument form kept for existing call sites; caching stays unset (off). */
+    public ScriptConfig(String name, String description, String interpreter, Integer timeoutSeconds) {
+        this(name, description, interpreter, timeoutSeconds, null);
+    }
+
+    /**
+     * True when the {@code script} tool may answer a repeat run from the verification
+     * ledger: same script content, same args, unchanged file inputs, within the TTL.
+     * Opt-in because only the script's author knows it is a pure check; a build or a
+     * benchmark must declare nothing (or {@code false}) and always really run.
+     */
+    public boolean cachesResults() {
+        return Boolean.TRUE.equals(cacheResults);
+    }
 
     public int effectiveTimeoutSeconds() {
         return timeoutSeconds == null || timeoutSeconds <= 0 ? DEFAULT_TIMEOUT_SECONDS : timeoutSeconds;

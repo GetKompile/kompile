@@ -15,6 +15,12 @@
  */
 package ai.kompile.orchestrator.integration.cli;
 
+import ai.kompile.cli.common.agent.acp.AcpEvent;
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
+import ai.kompile.cli.common.agent.acp.AgyAcpPool;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
+import ai.kompile.cli.common.agent.acp.AgyKompileServer;
+import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.logs.AgentLogRecord;
 import ai.kompile.cli.common.logs.AgentLogWriter;
 import ai.kompile.orchestrator.model.event.LlmTokenEvent;
@@ -32,12 +38,15 @@ import reactor.core.publisher.Sinks;
 import jakarta.annotation.PreDestroy;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * Executor for CLI-based LLM agents with proper process management.
@@ -66,6 +75,12 @@ public class CliAgentExecutor {
 
     // Track running processes
     private final Map<String, ProcessInfo> runningProcesses = new ConcurrentHashMap<>();
+
+    /** Antigravity turns: warm {@code agy acp} servers, a new conversation per turn. */
+    private final AgyAcpPool agyAcpPool = new AgyAcpPool(2);
+
+    /** The kompile launcher an agy turn's Kompile server runs; null when none is installed. */
+    Supplier<String> kompileCliLauncher = AgyKompileServer::installedLauncher;
 
     // Thread pool for async process execution
     private final ExecutorService executorService = Executors.newCachedThreadPool(r -> {
@@ -172,6 +187,21 @@ public class CliAgentExecutor {
                     .state(ProcessState.FAILED)
                     .errorMessage("Agent CLI not available: " + agent.getCommand())
                     .build();
+        }
+        String googleRefusal = googleLoginRefusal(agent);
+        if (googleRefusal != null) {
+            return ExecutionResult.builder()
+                    .processId(processId)
+                    .state(ProcessState.FAILED)
+                    .errorMessage(googleRefusal)
+                    .build();
+        }
+
+        if (agent.runsOnAcp()) {
+            ProcessInfo acpInfo = new ProcessInfo(processId, agent.getName(), List.of(agent.getCommand(), "acp"));
+            acpInfo.setOutputSink(Sinks.many().multicast().onBackpressureBuffer());
+            runningProcesses.put(processId, acpInfo);
+            return executeOverAcp(request, agent, acpInfo, startTime);
         }
 
         // Build command
@@ -357,6 +387,20 @@ public class CliAgentExecutor {
         if (!agent.checkAvailability()) {
             return Flux.error(new IllegalStateException("Agent CLI not available: " + agent.getCommand()));
         }
+        String googleRefusal = googleLoginRefusal(agent);
+        if (googleRefusal != null) {
+            return Flux.error(new IllegalStateException(googleRefusal));
+        }
+
+        if (agent.runsOnAcp()) {
+            ProcessInfo acpInfo = new ProcessInfo(processId, agent.getName(), List.of(agent.getCommand(), "acp"));
+            Sinks.Many<String> acpSink = Sinks.many().multicast().onBackpressureBuffer();
+            acpInfo.setOutputSink(acpSink);
+            runningProcesses.put(processId, acpInfo);
+            long startTime = System.currentTimeMillis();
+            executorService.submit(() -> executeOverAcp(request, agent, acpInfo, startTime));
+            return acpSink.asFlux();
+        }
 
         // Build command
         List<String> command = agent.buildCommand(
@@ -492,6 +536,153 @@ public class CliAgentExecutor {
         }
     }
 
+    /** Who a refused orchestrated run names in its message. */
+    static final String ORCHESTRATED_LANE = "An orchestrated agent run";
+
+    /**
+     * Why an orchestrated run, which is unattended work, may not run {@code agent} on the Google
+     * login it would use; null when it may or when the agent is not a Google CLI. Google does not
+     * allow automated use of a personal Google login ({@link AgyAccountPolicy}).
+     */
+    static String googleLoginRefusal(CliAgentConfig agent) {
+        String name = (agent.getName() + " " + agent.getCommand()).toLowerCase(Locale.ROOT);
+        if (agent.runsOnAcp()) {
+            return AgyAccountPolicy.automationRefusal(agent.safeEnvironment(), ORCHESTRATED_LANE);
+        }
+        if (name.contains("gemini")) {
+            return AgyAccountPolicy.geminiCliAutomationRefusal(agent.safeEnvironment(), ORCHESTRATED_LANE);
+        }
+        return null;
+    }
+
+    /** The {@code agy acp} arguments and the MCP servers of an orchestrated agy turn. */
+    record AcpSetup(List<String> arguments, List<AgyAcpSession.McpServer> mcpServers) {
+    }
+
+    /**
+     * An orchestrated agy turn's launch in {@code workingDirectory}: agy takes no remote MCP
+     * server over ACP, so Kompile's tools ride the project-local stdio server {@code launcher}
+     * runs, and with them attached agy's own file, shell, search and web tools are redirected
+     * there ({@link AgyNativeToolGuard}). Without a launcher agy keeps its own tools.
+     */
+    static AcpSetup acpSetup(String launcher, Path workingDirectory, boolean skipPermissions, String agentName)
+            throws AgyAcpSession.NotStartedException {
+        List<String> arguments = new ArrayList<>(AgyAcpSession.serverArguments(skipPermissions));
+        AgyAcpSession.McpServer kompile = AgyKompileServer.forSession(launcher, workingDirectory, null);
+        if (kompile == null) {
+            log.warn("No kompile launcher is installed, so {} runs on agy without Kompile's tools", agentName);
+            return new AcpSetup(arguments, List.of());
+        }
+        try {
+            arguments.addAll(AgyNativeToolGuard.launchArguments());
+        } catch (IOException e) {
+            throw new AgyAcpSession.NotStartedException("BLOCKED: could not prepare the guard that keeps "
+                    + agentName + " on Kompile's tools, so it is not launched: " + e.getMessage());
+        }
+        return new AcpSetup(arguments, List.of(kompile));
+    }
+
+    /**
+     * One agy turn on its ACP server (a warm one when it fits): text streams to the process's
+     * sink and as token events, and the server process is tracked under the process id so
+     * {@link #cancelProcess} stops the turn.
+     */
+    private ExecutionResult executeOverAcp(ExecutionRequest request, CliAgentConfig agent, ProcessInfo processInfo,
+                                           long startTime) {
+        String processId = processInfo.getId();
+        Sinks.Many<String> sink = processInfo.getOutputSink();
+        StringBuilder fullOutput = new StringBuilder();
+        AgentLogWriter logWriter = openLogWriter(request, agent.getName(), processId);
+        // An agy turn has no time limit unless the request sets one: it ends when agy ends it,
+        // it is cancelled, or agy exits.
+        int timeoutSecs = Math.max(0, request.getTimeoutSeconds());
+        Path workingDirectory = request.getWorkingDirectory() != null
+                ? Path.of(request.getWorkingDirectory()) : Path.of(".");
+        Map<String, String> environment = new TreeMap<>(agent.safeEnvironment());
+        try {
+            AcpSetup setup = acpSetup(kompileCliLauncher.get(), workingDirectory, request.isSkipPermissions(),
+                    agent.getName());
+            List<String> arguments = setup.arguments();
+            AgyAcpSession.Launch launch = new AgyAcpSession.Launch(agent.getCommand(), arguments, workingDirectory,
+                    env -> {
+                        env.putAll(environment);
+                        return List.of();
+                    }, agent.getCommand() + "\u0000" + String.join("\u0000", arguments) + "|" + environment,
+                    request.isSkipPermissions(), setup.mcpServers());
+            // agy connects the Kompile server in the background; a new server's first turn waits for it.
+            if (!setup.mcpServers().isEmpty()) launch = launch.awaitingKompileTools();
+            agyAcpPool.run(launch, null, request.getPrompt(), event -> {
+                if (event instanceof AcpEvent.Text text) {
+                    fullOutput.append(text.text());
+                    processInfo.getLinesReceived().incrementAndGet();
+                    processInfo.addRecentOutput(text.text());
+                    processInfo.getTokensStreamed().incrementAndGet();
+                    appendLogLine(logWriter, AgentLogRecord.Stream.STDOUT, text.text());
+                    sink.tryEmitNext(text.text());
+                    if (request.getSessionId() != null) {
+                        eventPublisher.publishEvent(LlmTokenEvent.token(this, request.getOrchestratorInstanceId(),
+                                request.getSessionId(), text.text(), processInfo.getTokensStreamed().get(),
+                                agent.getName()));
+                    }
+                }
+            }, () -> !runningProcesses.containsKey(processId), TimeUnit.SECONDS.toMillis(timeoutSecs), session -> {
+                Process process = session.process();
+                if (process != null) {
+                    processInfo.setProcess(process);
+                    processInfo.setPid(process.pid());
+                    startLogWriter(logWriter, new AgentLogWriter.AgentRunContext(request.getSessionId(),
+                            processInfo.getCommand(), request.getWorkingDirectory(), process.pid()));
+                }
+                processInfo.setState(ProcessState.STREAMING);
+            });
+            processInfo.setExitCode(0);
+            processInfo.setState(ProcessState.COMPLETED);
+            sink.tryEmitComplete();
+        } catch (AgyAcpSession.TurnFailedException e) {
+            processInfo.setExitCode(-1);
+            switch (e.kind()) {
+                case TIMED_OUT -> {
+                    processInfo.setState(ProcessState.TIMEOUT);
+                    processInfo.setErrorMessage("Process timed out after " + timeoutSecs + " seconds");
+                    sink.tryEmitError(new TimeoutException("Process timed out"));
+                }
+                case CANCELLED -> {
+                    processInfo.setState(ProcessState.CANCELLED);
+                    sink.tryEmitComplete();
+                }
+                case FAILED -> {
+                    processInfo.setState(ProcessState.FAILED);
+                    processInfo.setErrorMessage(e.getMessage());
+                    sink.tryEmitError(e);
+                }
+            }
+        } catch (AgyAcpSession.NotStartedException e) {
+            processInfo.setExitCode(-1);
+            processInfo.setState(ProcessState.FAILED);
+            processInfo.setErrorMessage(e.getMessage());
+            sink.tryEmitError(e);
+        } finally {
+            runningProcesses.remove(processId);
+            processInfo.setEndTime(LocalDateTime.now());
+            if (request.getSessionId() != null) {
+                eventPublisher.publishEvent(LlmTokenEvent.complete(this, request.getOrchestratorInstanceId(),
+                        request.getSessionId(), processInfo.getTokensStreamed().get(), agent.getName()));
+            }
+            finishLogWriter(logWriter, new AgentLogWriter.AgentRunResult(
+                    processInfo.getState() == null ? null : processInfo.getState().name(),
+                    processInfo.getExitCode(), processInfo.getErrorMessage(), null, null));
+        }
+        return ExecutionResult.builder()
+                .processId(processId)
+                .state(processInfo.getState())
+                .output(fullOutput.toString())
+                .exitCode(processInfo.getExitCode())
+                .errorMessage(processInfo.getErrorMessage())
+                .durationMs(System.currentTimeMillis() - startTime)
+                .modifiedFiles(processInfo.getModifiedFiles())
+                .build();
+    }
+
     /**
      * Cancel a running process.
      */
@@ -588,6 +779,7 @@ public class CliAgentExecutor {
         for (String processId : new ArrayList<>(runningProcesses.keySet())) {
             cancelProcess(processId);
         }
+        agyAcpPool.close();
 
         executorService.shutdown();
         try {

@@ -1,15 +1,26 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.coordination.ProcessCoordEntry;
+import ai.kompile.cli.main.coordination.ResourceBudget;
+import ai.kompile.cli.main.coordination.ResourceWeights;
+import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
+import ai.kompile.project.KompileProjectStore;
+import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Project-local admission rules. No command substring matching or model-supplied cost labels. */
 public final class ResourcePolicy {
@@ -18,13 +29,41 @@ public final class ResourcePolicy {
     // The synchronous launch must publish the admission decision, even if config changes during a permission prompt.
     static final ThreadLocal<Decision> ACTIVE_LAUNCH = new ThreadLocal<>();
 
-    public record Decision(String resourceClass, String reason) {
-        public boolean high() { return "high".equals(resourceClass); }
+    // A lane string may reference argv tokens, e.g. "build:${argv[0]}".
+    private static final Pattern ARGV_TOKEN = Pattern.compile("\\$\\{argv\\[(\\d+)\\]\\}");
+
+    /**
+     * Admission decision. {@code lanes}: low holds none; high without rule lanes holds the exclusive
+     * {@code "*"}; weighted holds exactly the rule's lanes (possibly none). {@code weights} is the
+     * rule's declared cost, budgeted only for weighted decisions.
+     */
+    public record Decision(String resourceClass, String reason, List<String> lanes, ResourceWeights weights) {
+        public Decision(String resourceClass, String reason) {
+            this(resourceClass, reason, "high".equals(resourceClass) ? List.of("*") : List.of());
+        }
+
+        public Decision(String resourceClass, String reason, List<String> lanes) {
+            this(resourceClass, reason, lanes, ResourceWeights.NONE);
+        }
+
+        public Decision {
+            lanes = lanes == null ? List.of() : List.copyOf(lanes);
+            weights = weights == null ? ResourceWeights.NONE : weights;
+        }
+
+        public boolean high() { return "high".equals(resourceClass) || "weighted".equals(resourceClass); }
+
+        /** Admission by lanes and declared weights against the host budget. */
+        public boolean weighted() { return "weighted".equals(resourceClass); }
     }
+
+    private static final long BUDGET_DEFAULTS_TTL_MILLIS = 60_000L;
+    private static volatile ResourceBudget cachedHostDefaults;
+    private static volatile long cachedHostDefaultsAt;
 
     private static Path file(Path root) {
         Path normalized = root.toAbsolutePath().normalize();
-        Path project = new ai.kompile.project.KompileProjectStore().findProjectRoot(normalized).orElse(normalized);
+        Path project = new KompileProjectStore().findProjectRoot(normalized).orElse(normalized);
         return project.resolve(".kompile/resource-policy.json");
     }
 
@@ -60,13 +99,95 @@ public final class ResourcePolicy {
     }
 
     // Fields inherit independently. An explicit rules array replaces the inherited ordered list.
+    // The budget describes the machine: a later (narrower) source may lower it, never raise it.
     static ObjectNode loadSources(Path... sources) throws Exception {
         ObjectNode config = defaults();
         for (Path source : sources) {
-            config.setAll(readOverrides(source));
+            ObjectNode overrides = readOverrides(source);
+            JsonNode earlierBudget = config.get("budget");
+            config.setAll(overrides);
             validate(config);
+            if (earlierBudget != null && overrides.has("budget")) {
+                config.set("budget", lowerBudget(earlierBudget, overrides.get("budget")));
+            }
         }
         return config;
+    }
+
+    /** Per-dimension minimum of two validated budget objects; a dimension one side omits is the other's. */
+    private static ObjectNode lowerBudget(JsonNode earlier, JsonNode later) {
+        ObjectNode merged = JsonUtils.standardMapper().createObjectNode();
+        for (String field : List.of("cores", "ramGb")) {
+            if (earlier.has(field) && later.has(field)) {
+                merged.put(field, Math.min(earlier.get(field).asDouble(), later.get(field).asDouble()));
+            } else if (earlier.has(field)) {
+                merged.set(field, earlier.get(field));
+            } else if (later.has(field)) {
+                merged.set(field, later.get(field));
+            }
+        }
+        if (earlier.has("gpus")) {
+            ArrayNode gpus = merged.putArray("gpus");
+            for (JsonNode gpu : earlier.get("gpus")) {
+                double memGb = gpu.path("memGb").asDouble();
+                for (JsonNode narrower : later.path("gpus")) {
+                    if (narrower.path("device").asText().equals(gpu.path("device").asText())) {
+                        memGb = Math.min(memGb, narrower.path("memGb").asDouble());
+                    }
+                }
+                gpus.addObject().put("device", gpu.path("device").asText()).put("memGb", memGb);
+            }
+        } else if (later.has("gpus")) {
+            merged.set("gpus", later.get("gpus"));
+        }
+        return merged;
+    }
+
+    /**
+     * The machine budget for weighted admission: the policy's explicit dimensions, with absent ones
+     * defaulted from the host (cores = online CPUs - 4, RAM = 80% of MemTotal, each NVIDIA GPU at
+     * 90% of its memory). Host defaults are sampled at most once a minute.
+     */
+    public static ResourceBudget budget(Path root) throws Exception {
+        return resolveBudget(load(root).path("budget"), hostDefaults());
+    }
+
+    static ResourceBudget resolveBudget(JsonNode explicit, ResourceBudget defaults) {
+        if (explicit == null || !explicit.isObject()) return defaults;
+        double cores = explicit.has("cores") ? explicit.get("cores").asDouble() : defaults.cores();
+        double ramGb = explicit.has("ramGb") ? explicit.get("ramGb").asDouble() : defaults.ramGb();
+        List<ResourceBudget.Gpu> gpus = new ArrayList<>();
+        if (explicit.has("gpus")) {
+            for (JsonNode gpu : explicit.get("gpus")) {
+                gpus.add(new ResourceBudget.Gpu(gpu.path("device").asText(), gpu.path("memGb").asDouble()));
+            }
+        } else {
+            gpus.addAll(defaults.gpus());
+        }
+        return new ResourceBudget(cores, ramGb, gpus);
+    }
+
+    static ResourceBudget hostDefaults() {
+        ResourceBudget cached = cachedHostDefaults;
+        long now = System.currentTimeMillis();
+        if (cached != null && now - cachedHostDefaultsAt < BUDGET_DEFAULTS_TTL_MILLIS) return cached;
+        double cores = Math.max(1, Runtime.getRuntime().availableProcessors() - 4);
+        long totalRamMb = LocalSubprocessWatchdog.hostTotalRamMb();
+        double ramGb = totalRamMb > 0 ? totalRamMb * 0.8 / 1024.0 : 0;
+        List<ResourceBudget.Gpu> gpus = new ArrayList<>();
+        try {
+            for (LocalSubprocessWatchdog.GpuCapacity gpu : LocalSubprocessWatchdog.hostSnapshot().gpus()) {
+                gpus.add(new ResourceBudget.Gpu(Integer.toString(gpu.index()), gpu.totalMb() * 0.9 / 1024.0));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            // Not cached: the next admission samples the GPUs again.
+            return new ResourceBudget(cores, ramGb, gpus);
+        }
+        ResourceBudget resolved = new ResourceBudget(cores, ramGb, gpus);
+        cachedHostDefaults = resolved;
+        cachedHostDefaultsAt = now;
+        return resolved;
     }
 
     private static ObjectNode readOverrides(Path source) throws Exception {
@@ -81,15 +202,16 @@ public final class ResourcePolicy {
         var fields = node.fieldNames();
         while (fields.hasNext()) {
             String field = fields.next();
-            if (!Set.of("defaultClass", "unknownShellClass", "rules").contains(field))
+            if (!Set.of("defaultClass", "unknownShellClass", "rules", "budget").contains(field))
                 throw new IllegalArgumentException(source + ": unknown field " + field);
         }
     }
 
-    public static String processClass(Path root, ai.kompile.cli.main.coordination.ProcessCoordEntry process) {
+    public static String processClass(Path root, ProcessCoordEntry process) {
         if (process.getResourceClass() != null) return "low".equals(process.getResourceClass()) ? "low" : "high";
+        // Callers compare against "high": a weighted (laned) process is admission-controlled work too.
         return classify(root, "process", JsonUtils.standardMapper().createObjectNode()
-                .put("action", "launch").put("command", process.getCommand())).resourceClass();
+                .put("action", "launch").put("command", process.getCommand())).high() ? "high" : "low";
     }
 
     public static Decision classify(Path root, String tool, JsonNode arguments) {
@@ -102,12 +224,13 @@ public final class ResourcePolicy {
 
     public static Decision classify(JsonNode config, String tool, JsonNode arguments) {
         validate(config);
-        tool = tool.replaceFirst("^mcp_+kompile_+", "").toLowerCase(java.util.Locale.ROOT);
+        tool = tool.replaceFirst("^mcp_+kompile_+", "").toLowerCase(Locale.ROOT);
         if (HighMemoryToolCallGuard.classify(tool, arguments) == null)
             return new Decision("low", "non-launch/read-only action: no resource admission required");
         ObjectNode input = JsonUtils.standardMapper().createObjectNode();
         input.set("arguments", arguments);
-        if (tool.equals("bash") || tool.equals("process") && arguments.path("action").asText().equals("launch")) {
+        if (tool.equals("bash") || tool.equals("build")
+                || tool.equals("process") && arguments.path("action").asText().equals("launch")) {
             List<List<String>> commands = shell(arguments.path("command").asText());
             if (commands == null || commands.isEmpty()) {
                 return new Decision(config.path("unknownShellClass").asText(), "unsupported or empty shell syntax");
@@ -129,7 +252,8 @@ public final class ResourcePolicy {
 
     private static Decision match(JsonNode config, String tool, JsonNode input) {
         for (JsonNode rule : config.path("rules")) {
-            if (!rule.path("tool").asText().equals(tool)) continue;
+            String ruleTool = rule.path("tool").asText();
+            if (!ruleTool.equals(tool) && !"*".equals(ruleTool)) continue;
             boolean matches = true;
             for (JsonNode condition : rule.path("all")) {
                 JsonNode actual = input.at(condition.path("path").asText());
@@ -147,9 +271,43 @@ public final class ResourcePolicy {
                 };
                 if (!ok) { matches = false; break; }
             }
-            if (matches) return new Decision(rule.path("class").asText(), "rule " + rule.path("id").asText());
+            if (!matches) continue;
+            String reason = "rule " + rule.path("id").asText();
+            String resourceClass = rule.path("class").asText();
+            if (!rule.has("lanes") && !rule.has("weights")) return new Decision(resourceClass, reason);
+            List<String> lanes = rule.has("lanes")
+                    ? interpolateLanes(rule.path("lanes"), input.at("/shell/argv"))
+                    : "high".equals(resourceClass) ? List.of("*") : List.of();
+            // A lane referencing a missing argv token means this rule does not apply.
+            if (lanes != null) return new Decision(resourceClass, reason, lanes, weights(rule.path("weights")));
         }
         return new Decision(config.path("defaultClass").asText(), "unmatched tool/arguments: configured default");
+    }
+
+    /** A validated rule {@code weights} object; NONE when absent. A gpu without a device means any device. */
+    static ResourceWeights weights(JsonNode node) {
+        if (node == null || !node.isObject()) return ResourceWeights.NONE;
+        JsonNode gpu = node.path("gpu");
+        String device = gpu.isObject() ? gpu.path("device").asText(ResourceWeights.ANY_DEVICE) : null;
+        return new ResourceWeights(node.path("cores").asDouble(0), node.path("ramGb").asDouble(0), device,
+                gpu.path("memGb").asDouble(0), gpu.path("exclusive").asBoolean(false));
+    }
+
+    /** Replaces ${argv[N]} in each lane with argv token N; null when a referenced token is missing. */
+    private static List<String> interpolateLanes(JsonNode lanes, JsonNode argv) {
+        List<String> result = new ArrayList<>();
+        for (JsonNode lane : lanes) {
+            Matcher matcher = ARGV_TOKEN.matcher(lane.asText());
+            StringBuilder out = new StringBuilder();
+            while (matcher.find()) {
+                String digits = matcher.group(1);
+                if (!argv.isArray() || digits.length() > 9 || Integer.parseInt(digits) >= argv.size()) return null;
+                matcher.appendReplacement(out, Matcher.quoteReplacement(argv.get(Integer.parseInt(digits)).asText()));
+            }
+            matcher.appendTail(out);
+            result.add(out.toString());
+        }
+        return result;
     }
 
     private static boolean contains(JsonNode array, JsonNode value) {
@@ -176,21 +334,37 @@ public final class ResourcePolicy {
     public static void validate(JsonNode config) {
         if (config == null || !config.isObject()) throw new IllegalArgumentException("policy must be an object");
         validateFields(config, "policy");
-        checkClass(config.path("defaultClass").asText());
-        checkClass(config.path("unknownShellClass").asText());
+        checkFallbackClass(config.path("defaultClass").asText());
+        checkFallbackClass(config.path("unknownShellClass").asText());
+        if (config.has("budget")) validateBudget(config.get("budget"));
         if (!config.path("rules").isArray()) throw new IllegalArgumentException("rules must be an ordered array");
-        Set<String> ids = new java.util.HashSet<>();
+        Set<String> ids = new HashSet<>();
         for (JsonNode rule : config.path("rules")) {
             if (rule.path("id").asText().isBlank() || !ids.add(rule.path("id").asText()))
                 throw new IllegalArgumentException("rule ids must be nonempty and unique");
             checkClass(rule.path("class").asText());
+            if (rule.has("lanes")) {
+                JsonNode lanes = rule.get("lanes");
+                if (!lanes.isArray() || lanes.isEmpty()) throw new IllegalArgumentException("lanes must be a nonempty array");
+                for (JsonNode lane : lanes)
+                    if (!lane.isTextual() || lane.asText().isBlank()) throw new IllegalArgumentException("lanes must be nonblank strings");
+                if (rule.path("class").asText().equals("low")) throw new IllegalArgumentException("lanes are only allowed on high or weighted rules");
+            }
+            if (rule.has("weights")) {
+                if (rule.path("class").asText().equals("low"))
+                    throw new IllegalArgumentException("weights are only allowed on high or weighted rules");
+                validateWeights(rule.get("weights"));
+            }
+            if (rule.path("class").asText().equals("weighted") && !rule.has("lanes")
+                    && weights(rule.get("weights")).isNone())
+                throw new IllegalArgumentException("a weighted rule needs lanes or nonzero weights");
             if (rule.path("tool").asText().isBlank() || !rule.path("all").isArray())
                 throw new IllegalArgumentException("each rule needs tool and all[]");
             for (JsonNode condition : rule.path("all")) {
                 String path = condition.path("path").asText();
                 if (!path.startsWith("/arguments/") && !path.startsWith("/shell/"))
                     throw new IllegalArgumentException("condition path must start /arguments/ or /shell/");
-                com.fasterxml.jackson.core.JsonPointer.compile(path);
+                JsonPointer.compile(path);
                 String op = condition.path("op").asText();
                 if (!Set.of("eq", "exists", "contains", "sequence", "prefix", "gte", "lte").contains(op) || !condition.has("value"))
                     throw new IllegalArgumentException("condition needs eq/exists/contains/sequence/gte/lte and value");
@@ -204,7 +378,66 @@ public final class ResourcePolicy {
     }
 
     private static void checkClass(String value) {
-        if (!Set.of("low", "high").contains(value)) throw new IllegalArgumentException("class must be low or high");
+        if (!Set.of("low", "high", "weighted").contains(value)) throw new IllegalArgumentException("class must be low, high or weighted");
+    }
+
+    /** A weighted class needs a rule's lanes or weights; a fallback class has neither. */
+    private static void checkFallbackClass(String value) {
+        if (!Set.of("low", "high").contains(value))
+            throw new IllegalArgumentException("defaultClass and unknownShellClass must be low or high");
+    }
+
+    private static void validateWeights(JsonNode weights) {
+        if (!weights.isObject()) throw new IllegalArgumentException("weights must be an object");
+        fieldsWithin(weights, Set.of("cores", "ramGb", "gpu"), "weights");
+        nonNegative(weights, "cores", "weights");
+        nonNegative(weights, "ramGb", "weights");
+        if (weights.has("gpu")) {
+            JsonNode gpu = weights.get("gpu");
+            if (!gpu.isObject()) throw new IllegalArgumentException("weights.gpu must be an object");
+            fieldsWithin(gpu, Set.of("device", "memGb", "exclusive"), "weights.gpu");
+            if (gpu.has("device") && (!gpu.get("device").isTextual() || gpu.get("device").asText().isBlank()))
+                throw new IllegalArgumentException("weights.gpu.device must be a nonblank string (index, uuid or any)");
+            nonNegative(gpu, "memGb", "weights.gpu");
+            if (gpu.has("exclusive") && !gpu.get("exclusive").isBoolean())
+                throw new IllegalArgumentException("weights.gpu.exclusive must be a boolean");
+            if (!gpu.path("exclusive").asBoolean(false) && !gpu.has("memGb"))
+                throw new IllegalArgumentException("weights.gpu needs memGb or exclusive: true");
+        }
+    }
+
+    private static void validateBudget(JsonNode budget) {
+        if (!budget.isObject()) throw new IllegalArgumentException("budget must be an object");
+        fieldsWithin(budget, Set.of("cores", "ramGb", "gpus"), "budget");
+        nonNegative(budget, "cores", "budget");
+        nonNegative(budget, "ramGb", "budget");
+        if (budget.has("gpus")) {
+            if (!budget.get("gpus").isArray()) throw new IllegalArgumentException("budget.gpus must be an array");
+            Set<String> devices = new HashSet<>();
+            for (JsonNode gpu : budget.get("gpus")) {
+                if (!gpu.isObject()) throw new IllegalArgumentException("budget.gpus entries must be objects");
+                fieldsWithin(gpu, Set.of("device", "memGb"), "budget.gpus[]");
+                if (!gpu.path("device").isTextual() || gpu.path("device").asText().isBlank()
+                        || !devices.add(gpu.path("device").asText()))
+                    throw new IllegalArgumentException("budget.gpus[].device must be a unique nonblank string");
+                if (!gpu.has("memGb")) throw new IllegalArgumentException("budget.gpus[] needs memGb");
+                nonNegative(gpu, "memGb", "budget.gpus[]");
+            }
+        }
+    }
+
+    private static void fieldsWithin(JsonNode node, Set<String> allowed, String where) {
+        var names = node.fieldNames();
+        while (names.hasNext()) {
+            String name = names.next();
+            if (!allowed.contains(name)) throw new IllegalArgumentException(where + ": unknown field " + name);
+        }
+    }
+
+    private static void nonNegative(JsonNode node, String field, String where) {
+        if (node.has(field) && (!node.get(field).isNumber() || !(node.get(field).asDouble() >= 0)
+                || Double.isInfinite(node.get(field).asDouble())))
+            throw new IllegalArgumentException(where + "." + field + " must be a non-negative number");
     }
 
     /** Literal shell subset only. Expansions, redirection and control syntax use the explicit fallback. */
@@ -393,9 +626,10 @@ public final class ResourcePolicy {
                 if (words.get(0).isBlank() || basename(words.get(2)).isBlank())
                     throw new IllegalArgumentException("rule id and executable must not be empty");
                 ObjectNode config = effective.deepCopy();
-                var rules = (com.fasterxml.jackson.databind.node.ArrayNode) config.path("rules");
-                // Match both launch surfaces. Explicit prefixes avoid substring matches.
-                for (String tool : List.of("process", "bash")) {
+                var rules = (ArrayNode) config.path("rules");
+                // Match every launch surface (build is the enforcer-mandated path for build tools).
+                // Explicit prefixes avoid substring matches.
+                for (String tool : List.of("process", "bash", "build")) {
                     ObjectNode rule = JsonUtils.standardMapper().createObjectNode();
                     rule.put("id", words.get(0) + "-" + tool).put("tool", tool).put("class", words.get(1));
                     var conditions = rule.putArray("all");
@@ -417,13 +651,13 @@ public final class ResourcePolicy {
                     config.put(action.equals("default") ? "defaultClass" : "unknownShellClass", parts[1]);
                 } else if (action.equals("add")) {
                     // New rules take priority over existing defaults. Duplicate ids are rejected.
-                    ((com.fasterxml.jackson.databind.node.ArrayNode) config.path("rules"))
+                    ((ArrayNode) config.path("rules"))
                             .insert(0, JsonUtils.standardMapper().readTree(parts[1]));
                 } else {
-                    var rules = (com.fasterxml.jackson.databind.node.ArrayNode) config.path("rules");
+                    var rules = (ArrayNode) config.path("rules");
                     boolean removed = false;
                     for (int i = rules.size() - 1; i >= 0; i--) {
-                        if (Set.of(parts[1], parts[1] + "-bash", parts[1] + "-process")
+                        if (Set.of(parts[1], parts[1] + "-bash", parts[1] + "-process", parts[1] + "-build")
                                 .contains(rules.get(i).path("id").asText())) { rules.remove(i); removed = true; }
                     }
                     if (!removed) throw new IllegalArgumentException("No rule named " + parts[1]);
@@ -464,7 +698,7 @@ public final class ResourcePolicy {
                     + "Sources: built-in < ~/.kompile/resource-policy.json < project .kompile/resource-policy.json.\n"
                     + "Fields inherit independently; an explicit rules list replaces the inherited list.\n"
                     + "Advanced: json | add <rule JSON> | set <policy JSON> | preview <tool> <arguments JSON>\n"
-                    + "Policy: defaultClass, unknownShellClass (low/high), ordered rules[]. First match wins per shell command; highest class wins across chains.\n"
+                    + "Policy: defaultClass, unknownShellClass (low/high/weighted), ordered rules[]. First match wins per shell command; highest class wins across chains.\n"
                     + "Rule: {id, tool, class, all:[{path, op, value}]}. Paths: /arguments/<name>, /shell/executable (basename), /shell/argv (exact argument array), /shell/options/<flag> (flag=value), /shell/environment/<name> (literal assignments).\n"
                     + "Operators: eq (typed equality), contains (array member), sequence (consecutive tokens, e.g. [-pl, module]), prefix (initial tokens), exists (boolean), gte/lte (number).\n"
                     + "low: no exclusive resource lane or heavy-capacity check. high: existing exclusive lane and capacity checks. Other permissions and subprocess limits still apply.\n"

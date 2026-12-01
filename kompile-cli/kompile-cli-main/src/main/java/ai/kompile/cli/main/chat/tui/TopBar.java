@@ -30,19 +30,23 @@ import static ai.kompile.utils.AnsiConstants.*;
  * Persistent top bar pinned to the first row of the terminal.
  * Shows the current agent name, session ID, mode, and key shortcuts.
  *
- * The top bar reserves 3 base rows plus wrapped, scrollable chat-title rows:
+ * The top bar draws {@value #BASE_ROWS} base rows, the build/lane row when the layout grants
+ * it, and wrapped, scrollable chat-title rows:
  * <pre>
  *   Row 1:  kompile  [claude]  session: cli-a1b2c3d4  passthrough  [plan]
- *   Row 2:  ⚠ transient alert (blank when idle)
- *   Row 3:  ─────────────────────────────────────────  (dim separator)
+ *   Row 2:  ⚠ transient alert / idle: context + session tokens (right-aligned)
+ *   Row 3:  ⚒ build/lane indicator (right-aligned; blank when idle) — only when granted
+ *   then:   chat-title rows
+ *   last:   ─────────────────────────────────────────  (dim separator)
  * </pre>
  *
- * The scroll region starts after the dynamically sized top bar.
+ * {@link #getHeight(int)} is the rows actually drawn; the TUI's layout pass decides whether the
+ * lane row fits ({@link #setActivityRowShown(boolean)}) and the scroll region starts after it.
  */
 public class TopBar {
 
-    /** Number of terminal rows reserved for the top bar (content + separator). */
-    public static final int TOP_HEIGHT = 3;
+    /** Rows drawn whatever the terminal size: the brand row, the alert/token row and the separator. */
+    public static final int BASE_ROWS = 3;
 
     private volatile String agentName = "";
     private volatile String sessionId = "";
@@ -53,6 +57,9 @@ public class TopBar {
     private volatile String tokenSummary = "";
     private volatile String contextSummary = "";
     private volatile String judgeTokenSummary = "";
+    private volatile String buildActivitySummary = "";
+    /** Whether the build/lane row is drawn; a standalone bar draws it, the TUI layout may drop it. */
+    private volatile boolean activityRowShown = true;
     private volatile int terminalWidth = 80;
     private volatile Supplier<String> chatTitleSupplier = () -> "";
     private int maxTitleRows = Integer.MAX_VALUE;
@@ -96,8 +103,28 @@ public class TopBar {
         return allTitleRows(width).size() > maxTitleRows;
     }
 
+    /** The rows drawn at {@code width}: base rows, the lane row when shown, and the title rows. */
     public int getHeight(int width) {
-        return TOP_HEIGHT + titleRows(width).size();
+        return heightWithoutActivityRow(width) + (activityRowShown ? 1 : 0);
+    }
+
+    /** The rows drawn at {@code width} if the lane row were dropped. */
+    public int heightWithoutActivityRow(int width) {
+        return BASE_ROWS + titleRows(width).size();
+    }
+
+    /** Whether the build/lane row is drawn (the layout drops it when the transcript needs the row). */
+    public void setActivityRowShown(boolean shown) {
+        this.activityRowShown = shown;
+    }
+
+    public boolean isActivityRowShown() {
+        return activityRowShown;
+    }
+
+    /** The 1-based row the first chat-title row is drawn on. */
+    public int firstTitleRow() {
+        return BASE_ROWS + (activityRowShown ? 1 : 0);
     }
 
     private final Object drawLock;
@@ -151,6 +178,15 @@ public class TopBar {
         this.judgeTokenSummary = summary == null ? "" : summary.strip();
     }
 
+    /**
+     * Which agents are running builds or holding a build lane (the high-memory
+     * activity lane or a named coordination lock), right-aligned on row 3.
+     * Empty means idle: the row renders blank and keeps its space while it is shown.
+     */
+    public void setBuildActivitySummary(String summary) {
+        this.buildActivitySummary = summary == null ? "" : summary.strip();
+    }
+
     public void setTerminalWidth(int width) {
         this.terminalWidth = width > 0 ? width : 80;
     }
@@ -180,7 +216,11 @@ public class TopBar {
                 .append(clipRow(buildContent(w), drawWidth));
         frame.append(ESC).append("2;1H").append(ESC).append("2K")
                 .append(clipRow(buildAlert(w), drawWidth));
-        int row = 3;
+        if (activityRowShown) {
+            frame.append(ESC).append("3;1H").append(ESC).append("2K")
+                    .append(clipRow(buildActivityRow(w), drawWidth));
+        }
+        int row = firstTitleRow();
         for (AttributedString titleRow : titleRows(w)) {
             frame.append(ESC).append(row++).append(";1H").append(ESC).append("2K")
                     .append(BOLD).append(titleRow.toAnsi()).append(RESET);
@@ -289,6 +329,27 @@ public class TopBar {
             return plain.substring(0, Math.max(0, drawWidth - 1)) + "…";
         }
         int lead = drawWidth - visible;
+        return " ".repeat(lead) + content;
+    }
+
+    /**
+     * Row 3, right-aligned under the session-token row: which agents are running
+     * builds or holding a build lane. Count cells, not UTF-16 chars, and leave
+     * the final column unused so the row never wraps into the transcript.
+     */
+    private String buildActivityRow(int width) {
+        if (buildActivitySummary.isBlank()) {
+            return " ".repeat(Math.max(1, width - 1));
+        }
+        int drawWidth = Math.max(1, width - 1);
+        String singleLine = AnsiConstants.stripAnsi(buildActivitySummary)
+                .replaceAll("[\\p{Cntrl}]", " ").replaceAll("\\s+", " ").strip();
+        int available = Math.max(0, drawWidth - 3); // room for the " ⚒ " prefix
+        AttributedString text = new AttributedString(singleLine);
+        String body = text.columnLength() <= available ? singleLine
+                : text.columnSubSequence(0, Math.max(0, available - 1)).toString() + "\u2026";
+        String content = YELLOW + BOLD + " \u2692 " + RESET + YELLOW + body + RESET;
+        int lead = Math.max(0, drawWidth - AnsiConstants.visibleLength(content));
         return " ".repeat(lead) + content;
     }
 

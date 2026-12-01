@@ -19,8 +19,11 @@ package ai.kompile.cli.main.chat.tools;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
+import ai.kompile.cli.main.chat.agent.SubagentBudget;
 import ai.kompile.cli.main.chat.agent.SubagentRunner;
+import ai.kompile.cli.main.chat.agent.SubagentToolPreload;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.SubagentRoutes;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
@@ -161,8 +164,9 @@ public class TaskTool implements CliTool {
         props.putObject("provider").put("type", "string").put("description",
                 "Request-local provider override; use resolve_model to correct an ambiguous route.");
         props.putObject("authentication_method").put("type", "string").put("description",
-                "Auth route: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ". Omitted, the child inherits the session's login; a rejected or exhausted login fails over to the /subagent-config fallback routes, else the route's other logins, each switch reported.")
+                "Auth route: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ". Omitted, the child uses its /subagent-config route; it never borrows the session's login. A rejected or exhausted login fails over only to the /subagent-config fallback routes, each switch reported.")
                 .putArray("enum").add("oauth").add("native").add("api-key");
+        props.putObject("credential").put("type", "string").put("description", SubagentRoutes.CREDENTIAL_PARAM);
         ObjectNode agentType = props.putObject("agent_type");
         agentType.put("type", "string");
 
@@ -202,6 +206,24 @@ public class TaskTool implements CliTool {
         props.putObject("name").put("type", "string").put("description",
                 "Unique short slug for a resumable run (lowercase letters, digits, '-' and '_'). "
                         + "Implies resumable=true. Later turns address the run by this name.");
+        props.putObject("token_budget").put("type", "integer").put("minimum", 0).put("description",
+                "Cumulative billed-equivalent token ceiling for this run (input + cache-write + output + 0.1x cache-read; "
+                        + "budget_components=RAW sums raw counters). Can only LOWER the harness limit (never raise or disable it); "
+                        + "omit or 0 = harness limit. "
+                        + "At 100% the run stops after posting its progress report.");
+        props.putObject("cost_budget_usd").put("type", "number").put("minimum", 0).put("description",
+                "Dollar ceiling on priced spend for this run (priced requests only). Can only LOWER the harness cost limit "
+                        + "(never raise or disable it); omit or 0 = harness limit. Checkpoints before the next request would cross it.");
+        props.putObject("context_ceiling_tok").put("type", "integer").put("minimum", 0).put("description",
+                "Max request-context size before a forced checkpoint. Can only LOWER the harness limit; omit or 0 = harness limit.");
+        var preload = props.putObject("preload_tools");
+        preload.put("type", "array");
+        preload.putObject("items").put("type", "string");
+        preload.put("description", SubagentToolPreload.ARGUMENT_DESCRIPTION);
+        var budgetComponents = props.putObject("budget_components");
+        budgetComponents.put("type", "string");
+        budgetComponents.putArray("enum").add("BILLED_EQUIVALENT").add("RAW");
+        budgetComponents.put("description", "Usage accounting for the budget: BILLED_EQUIVALENT (default) or RAW.");
         schema.putArray("required").add("description").add("prompt");
         return schema;
     }
@@ -227,7 +249,7 @@ public class TaskTool implements CliTool {
         if (params.hasNonNull("agent")) {
             return ToolResult.error("Chat task uses agent_type/role for a Kompile-managed child, with provider/authentication_method for routing; CLI agent selection requires the MCP task tool.");
         }
-        for (String selector : List.of("model", "thinking", "provider", "authentication_method", "role", "purpose", "name")) {
+        for (String selector : List.of("model", "thinking", "provider", "authentication_method", "credential", "role", "purpose", "name")) {
             if (params.hasNonNull(selector) && !params.get(selector).isTextual()) {
                 return ToolResult.error(selector + " must be a string");
             }
@@ -236,8 +258,22 @@ public class TaskTool implements CliTool {
         String thinking = params.path("thinking").asText("").trim();
         String provider = params.path("provider").asText("").trim();
         String auth = params.path("authentication_method").asText("").trim();
+        String credential = params.path("credential").asText("").trim();
         String roleName = params.path("role").asText("").trim();
         String name = params.path("name").asText("").trim();
+        Long tokenBudget = params.hasNonNull("token_budget") && params.get("token_budget").isNumber()
+                ? params.get("token_budget").asLong() : null;
+        var costNode = params.get("cost_budget_usd");
+        Double costBudgetUsd = SubagentBudget.parseCostBudgetUsd(costNode == null || costNode.isNull()
+                ? null : costNode.isNumber() ? costNode.numberValue() : costNode.asText());
+        Long contextCeilingTok = params.hasNonNull("context_ceiling_tok") && params.get("context_ceiling_tok").isNumber()
+                ? params.get("context_ceiling_tok").asLong() : null;
+        String budgetComponents = params.path("budget_components").asText("").trim();
+        if (!budgetComponents.isEmpty()
+                && !"BILLED_EQUIVALENT".equalsIgnoreCase(budgetComponents)
+                && !"RAW".equalsIgnoreCase(budgetComponents)) {
+            return ToolResult.error("budget_components must be BILLED_EQUIVALENT or RAW");
+        }
         boolean resumableRequested = params.path("resumable").asBoolean(false) || !name.isEmpty();
         if (!name.isEmpty()) {
             String nameError = ai.kompile.cli.main.chat.agent.SubagentResumeMetadata.nameError(name);
@@ -301,6 +337,12 @@ public class TaskTool implements CliTool {
         if (!thinking.isEmpty()) child.thinkingOverride(thinking);
         if (!provider.isEmpty()) child.providerOverride(provider);
         if (!auth.isEmpty()) child.authenticationMethodOverride(auth);
+        if (!credential.isEmpty()) child.credentialOverride(credential);
+        if (tokenBudget != null) child.tokenBudget(tokenBudget);
+        if (costBudgetUsd != null) child.costBudgetUsd(costBudgetUsd);
+        if (contextCeilingTok != null) child.contextCeilingTok(contextCeilingTok);
+        if (!budgetComponents.isEmpty()) child.budgetComponents(budgetComponents.toUpperCase(java.util.Locale.ROOT));
+        child.preloadTools(SubagentToolPreload.fromArgument(params.get("preload_tools")));
         subagentConfig = child.build();
 
         ai.kompile.cli.main.chat.agent.SubagentRunOptions runOptions =
@@ -347,6 +389,10 @@ public class TaskTool implements CliTool {
             if (runOptions.effectiveResumable()) metadata.put("resumable", true);
             if (!name.isEmpty()) metadata.put("name", name);
             if (subagentConfig.getModelOverride() != null) metadata.put("model", subagentConfig.getModelOverride());
+            if (tokenBudget != null) metadata.put("token_budget", tokenBudget);
+            if (costBudgetUsd != null) metadata.put("cost_budget_usd", costBudgetUsd);
+            if (contextCeilingTok != null) metadata.put("context_ceiling_tok", contextCeilingTok);
+            if (!budgetComponents.isEmpty()) metadata.put("budget_components", budgetComponents);
             if (subagentConfig.getThinkingOverride() != null) metadata.put("thinking", subagentConfig.getThinkingOverride());
             if (subagentConfig.getProviderOverride() != null) metadata.put("provider", subagentConfig.getProviderOverride());
             if (subagentConfig.getAuthenticationMethodOverride() != null) metadata.put("authentication_method", subagentConfig.getAuthenticationMethodOverride());

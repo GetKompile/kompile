@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -162,5 +163,23 @@ class ProviderThinkingConfigTest {
         assertFalse(ProviderThinkingConfig.forProvider("anthropic").resolve(
                 new LiveModelDiscovery.Model("unknown-claude", List.of())).supported());
         assertTrue(SetupWizard.thinkingOptions("openai", "gpt-4o").isEmpty());
+    }
+
+    @Test
+    void zaiModalitiesComeFromTheDocumentedProfiles() {
+        // GLM-5.3-flash family is the vision-capable line (chat-completion
+        // OpenAPI, verified 2026-11-20); plain glm-5.3 and older families are
+        // text-only.
+        assertEquals(Set.of("text", "image"),
+                ProviderThinkingConfig.modalities("zai", "glm-5.3-flash"));
+        assertEquals(Set.of("text", "image"),
+                ProviderThinkingConfig.modalities("zai", "glm-5.3-flashx-legal"));
+        assertEquals(Set.of("text"),
+                ProviderThinkingConfig.modalities("zai", "glm-5.3"));
+        assertEquals(Set.of("text"),
+                ProviderThinkingConfig.modalities("zai", "glm-5.2"));
+        // No match is UNKNOWN, never a negative: empty keeps send-and-see.
+        assertTrue(ProviderThinkingConfig.modalities("zai", "glm-9.9").isEmpty());
+        assertTrue(ProviderThinkingConfig.modalities("no-such-provider", "glm-5.3").isEmpty());
     }
 }

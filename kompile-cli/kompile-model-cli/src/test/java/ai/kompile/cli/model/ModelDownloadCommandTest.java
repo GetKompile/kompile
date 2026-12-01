@@ -41,4 +41,22 @@ class ModelDownloadCommandTest {
 
         assertEquals(1, exit);
     }
+
+    @Test
+    void directDryRunSupportsHuggingFaceRepoAndCatalogEncoder() {
+        Path hfOutput = tempDir.resolve("hf-cache");
+        int hfExit = new CommandLine(new ModelDownloadCommand()).execute(
+                "--repo=Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+                "--output=" + hfOutput,
+                "--dry-run");
+        assertEquals(0, hfExit);
+
+        Path catalogOutput = tempDir.resolve("catalog-cache");
+        int encoderExit = new CommandLine(new ModelDownloadCommand()).execute(
+                "--model-id=bge-base-en-v1.5",
+                "--output=" + catalogOutput,
+                "--dry-run");
+        assertEquals(0, encoderExit);
+        assertFalse(Files.exists(catalogOutput.resolve("encoders/bge-base-en-v1.5")));
+    }
 }

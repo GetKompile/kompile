@@ -5,8 +5,8 @@
  */
 package ai.kompile.cli.main.chat.testing;
 
-import org.junit.jupiter.api.extension.AfterAllCallback;
-import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.AfterEachCallback;
+import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -24,11 +24,12 @@ import java.util.Comparator;
 import java.util.stream.Stream;
 
 /**
- * Runs a test class with {@code user.home} set to a new temporary directory. Chat
- * loops, clients, ledgers and session configs keep their state (conversation
+ * Runs each test method in a test class with {@code user.home} set to a new temporary
+ * directory. Chat loops, clients, ledgers and session configs keep their state (conversation
  * ledgers, credentials, settings) under {@code ~/.kompile}, so without this a test
- * writes into the developer's real home. JavaCPP's native-library cache stays in the
- * real home so native libraries are not extracted again into every temporary one.
+ * writes into the developer's real home or leaks state across test methods. JavaCPP's
+ * native-library cache stays in the real home so native libraries are not extracted again
+ * into every temporary one.
  */
 @Target(ElementType.TYPE)
 @Retention(RetentionPolicy.RUNTIME)
@@ -36,14 +37,14 @@ import java.util.stream.Stream;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 public @interface TemporaryUserHome {
 
-    /** Swaps {@code user.home} before the class's first test and restores it after its last. */
-    final class Callbacks implements BeforeAllCallback, AfterAllCallback {
+    /** Swaps {@code user.home} before each test method and restores it afterward. */
+    final class Callbacks implements BeforeEachCallback, AfterEachCallback {
         private static final ExtensionContext.Namespace NAMESPACE =
                 ExtensionContext.Namespace.create(TemporaryUserHome.class);
         private static final String JAVACPP_CACHE = "org.bytedeco.javacpp.cachedir";
 
         @Override
-        public void beforeAll(ExtensionContext context) throws IOException {
+        public void beforeEach(ExtensionContext context) throws IOException {
             ExtensionContext.Store store = context.getStore(NAMESPACE);
             Path home = Files.createTempDirectory("kompile-test-home-");
             String original = System.getProperty("user.home");
@@ -58,7 +59,7 @@ public @interface TemporaryUserHome {
         }
 
         @Override
-        public void afterAll(ExtensionContext context) {
+        public void afterEach(ExtensionContext context) {
             ExtensionContext.Store store = context.getStore(NAMESPACE);
             String original = store.remove("original", String.class);
             if (original == null) System.clearProperty("user.home");

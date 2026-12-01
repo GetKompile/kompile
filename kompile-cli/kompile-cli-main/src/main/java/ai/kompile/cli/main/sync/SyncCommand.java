@@ -15,6 +15,7 @@
  */
 package ai.kompile.cli.main.sync;
 
+import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -54,12 +55,56 @@ import java.util.concurrent.Callable;
         subcommands = {SyncPeerCommand.class, SyncServeCommand.class, SyncCommand.Status.class})
 public class SyncCommand implements Callable<Integer> {
 
-    @Parameters(index = "0", arity = "0..1", description = "Peer name (omit for the wizard).")
+    @Parameters(index = "0", arity = "0..1", description = "Registered peer name or ad-hoc user@host (omit for the wizard).")
     private String peerName;
 
     @Option(names = {"--only", "-o"}, split = ",",
-            description = "Component subset: skills,memories,roles,prompts,provider-skills,harness-settings,harness-credentials,cli-settings,credentials,transcripts,judge-records,all (includes secrets).")
+            description = "State components or presets: skills,memories,roles,prompts,provider-skills,agents,config,extensions,harness-settings,harness-credentials,cli-settings,credentials,transcripts,judge-records; presets: default,portable,harnesses,cli-state,all.")
     private List<String> only;
+
+    @Option(names = {"--exclude", "-x"}, split = ",",
+            description = "State components or presets to exclude after expanding --only.")
+    private List<String> exclude;
+
+    @Option(names = "--artifacts", split = ",",
+            description = "Runtime artifacts, backend libraries, and plugins to pull/push: launcher,cli,cli-harness,local-runtime,backend-libs,plugins,agent-cli,app-cli,model-cli,component-cli,remote-cli,chat,chat-harness,serving,runtime,harness,cli-all,all.")
+    private List<String> artifacts;
+
+    @Option(names = "--bootstrap",
+            description = "Bootstrap an empty or missing remote Kompile install (defaults to --artifacts cli-all when --artifacts is omitted).")
+    private boolean bootstrap;
+
+    @Option(names = "--artifacts-only",
+            description = "Deploy selected runtime artifacts only and skip state sync.")
+    private boolean artifactsOnly;
+
+    @Option(names = "--backend", defaultValue = "auto",
+            description = "Target backend profile for runtime artifacts: auto (detect remote), cpu, cuda-12.9, cuda-13.1, vulkan, zluda, ...")
+    private String backend;
+
+    @Option(names = "--from-repo",
+            description = "Local Kompile repository checkout to build target-backend jars when local and remote backends differ.")
+    private Path fromRepo;
+
+    @Option(names = "--from-release",
+            description = "Bootstrap/update remote runtime via install.sh instead of pushing local jars.")
+    private boolean fromRelease;
+
+    @Option(names = "--ssh",
+            description = "Ad-hoc SSH target (user@host or ~/.ssh/config alias) without requiring 'sync peer add'.")
+    private String sshTarget;
+
+    @Option(names = "--port", defaultValue = "-1",
+            description = "SSH port for ad-hoc --ssh targets.")
+    private int sshPort;
+
+    @Option(names = "--save-peer",
+            description = "With --ssh or ad-hoc user@host: save the target as a named peer.")
+    private String savePeerName;
+
+    @Option(names = "--reset-baseline",
+            description = "Clear the saved sync baseline for this peer and scope before syncing (recovers from mount path changes).")
+    private boolean resetBaseline;
 
     @Option(names = "--direction", defaultValue = "both", description = "push | pull | both (default: both).")
     private String direction;
@@ -82,7 +127,7 @@ public class SyncCommand implements Callable<Integer> {
     @Option(names = "--local", description = "Sync with another home on this machine (subprocess transport).")
     private boolean localMode;
 
-    @Option(names = "--home", description = "With --local: the other kompile home (or project root).")
+    @Option(names = "--home", description = "With --local or SSH: the other kompile home (or project root).")
     private Path localHome;
 
     @Option(names = "--user-home", description = "Local external harness user home (default: current profile; explicit values ignore provider home overrides).")
@@ -97,29 +142,42 @@ public class SyncCommand implements Callable<Integer> {
     @Option(names = "--yes", description = "Authorize the transfer and skip confirmation (including secrets when harness families are selected).")
     private boolean assumeYes;
 
+    private String resolvedRemoteBinary;
+
     @Override
     public Integer call() throws Exception {
         if (SyncCommand.Status.STATUS.equals(peerName)) {
             return new Status().call();
         }
 
-        if (peerName == null || peerName.isBlank()) {
+        if ((peerName == null || peerName.isBlank()) && (sshTarget == null || sshTarget.isBlank())) {
             if (System.console() == null) {
-                System.err.println("kompile sync requires a peer name in noninteractive contexts.");
+                System.err.println("kompile sync requires a peer name or --ssh target in noninteractive contexts.");
                 return 2;
             }
             return SyncWizard.run();
         }
 
         List<String> components;
+        List<String> artifactFamilies;
         SyncScope scope;
         SyncSession.Direction dir;
         try {
-            components = SyncCatalog.validate(only);
+            components = artifactsOnly ? List.of() : SyncCatalog.validate(only, exclude);
+            artifactFamilies = SyncCatalog.validateArtifacts(artifacts);
+            if (bootstrap && artifactFamilies.isEmpty()) {
+                artifactFamilies = SyncCatalog.CLI_ARTIFACTS;
+            }
+            if (artifactsOnly && artifactFamilies.isEmpty()) {
+                throw new IllegalArgumentException("--artifacts-only requires --artifacts or --bootstrap.");
+            }
             scope = SyncScope.parse(scopeToken);
+            if (!artifactFamilies.isEmpty() && scope.isProject()) {
+                throw new IllegalArgumentException("Runtime artifact sync and --bootstrap require --scope global.");
+            }
             dir = parseDirection(direction);
             if (forceLocal && forceRemote) throw new IllegalArgumentException("Choose only one conflict winner.");
-            if (SyncCatalog.includesSensitive(components)) {
+            if (!components.isEmpty() && SyncCatalog.includesSensitive(components)) {
                 System.err.println(SyncCatalog.HARNESS_WARNING);
                 System.err.println("CLI transcripts, credentials, judge records and settings may contain secrets. Close writers before applying whole-file snapshots.");
                 if (scope.isProject()) throw new IllegalArgumentException("Harness sync requires --scope global.");
@@ -139,31 +197,206 @@ public class SyncCommand implements Callable<Integer> {
         }
 
         SyncPeerStore store = new SyncPeerStore(ai.kompile.cli.common.KompileHome.homeDirectory().toPath());
-        var peerOpt = store.loadPeer(peerName);
-        if (peerOpt.isEmpty()) {
-            System.err.println("Unknown peer '" + peerName + "'. Register it first:");
-            System.err.println("  kompile sync peer add " + peerName + " --ssh user@host");
-            return 2;
+        ObjectNode peer;
+        String effectivePeerName;
+        if (sshTarget != null && !sshTarget.isBlank()) {
+            if (!SyncTransport.isValidSshTarget(sshTarget)) {
+                System.err.println("Invalid --ssh target (expected user@host or SSH host alias): " + sshTarget);
+                return 2;
+            }
+            peer = adHocSshPeer(sshTarget, sshPort, localHome, backend);
+            effectivePeerName = resolvePeerKey(savePeerName != null && !savePeerName.isBlank()
+                    ? savePeerName : (peerName != null && !peerName.isBlank() ? peerName : sshTarget));
+            if (savePeerName != null && !savePeerName.isBlank()) {
+                peer.put("name", effectivePeerName);
+                store.savePeer(effectivePeerName, peer);
+                System.out.println("Peer '" + effectivePeerName + "' saved (" + sshTarget + ").");
+            }
+        } else {
+            var peerOpt = SyncPeerStore.isValidPeerName(peerName) ? store.loadPeer(peerName) : java.util.Optional.<ObjectNode>empty();
+            if (peerOpt.isPresent()) {
+                peer = peerOpt.get();
+                effectivePeerName = peerName;
+            } else if (peerName.contains("@") && SyncTransport.isValidSshTarget(peerName)) {
+                peer = adHocSshPeer(peerName, sshPort, localHome, backend);
+                effectivePeerName = resolvePeerKey(savePeerName != null && !savePeerName.isBlank() ? savePeerName : peerName);
+                if (savePeerName != null && !savePeerName.isBlank()) {
+                    peer.put("name", effectivePeerName);
+                    store.savePeer(effectivePeerName, peer);
+                    System.out.println("Peer '" + effectivePeerName + "' saved (" + peerName + ").");
+                }
+            } else {
+                System.err.println("Unknown peer '" + peerName + "'. Register a TLS peer (no SSH) or SSH peer first:");
+                System.err.println("  kompile peer add " + peerName + " --address tls://host:7337 --fingerprint <sha256> --token-file <path> --yes");
+                System.err.println("  kompile sync peer add " + peerName + " --ssh user@host");
+                return 2;
+            }
         }
-        ObjectNode peer = peerOpt.get();
+
+        // Phase 1/2: Probe remote install + optional empty-install bootstrap / artifact deployment.
+        resolvedRemoteBinary = null;
+        boolean tlsPeerMode = !localMode && peer.hasNonNull("address");
+        boolean realSshMode = !localMode && !tlsPeerMode && getClass() == SyncCommand.class;
+        boolean needArtifacts = !artifactFamilies.isEmpty();
+        RemoteInstallProbe targetProbe = null;
+        if (needArtifacts || realSshMode) {
+            targetProbe = probeTarget(peer);
+            if (targetProbe != null && targetProbe.kompileBinary() != null) {
+                resolvedRemoteBinary = targetProbe.kompileBinary();
+            }
+            if (targetProbe != null && targetProbe.emptyInstall() && !needArtifacts) {
+                printEmptyInstallHelp(effectivePeerName, peer, targetProbe);
+                if (System.console() != null && !dryRun && confirm("Bootstrap this empty install now with CLI artifacts?")) {
+                    artifactFamilies = SyncCatalog.CLI_ARTIFACTS;
+                    needArtifacts = true;
+                } else {
+                    return 4;
+                }
+            }
+        }
+
+        if (needArtifacts) {
+            Path localInstallRoot = ai.kompile.cli.common.KompileHome.installDirectory().toPath();
+            RemoteInstallProbe localProbe = RemoteInstallProbe.probeLocal(localInstallRoot);
+            String requestedBackend = (backend != null && !backend.isBlank() && !"auto".equalsIgnoreCase(backend))
+                    ? backend
+                    : peer.path("backend").asText("auto");
+            Path repoRoot = fromRelease ? null : SyncArtifactDeployer.detectLocalRepo(fromRepo);
+
+            if (tlsPeerMode) {
+                boolean isPull = "pull".equalsIgnoreCase(direction);
+                try (PeerConnection peerConn = openPeerConnection(peer)) {
+                    SyncArtifactDeployer.PeerProbeResult probeResult = SyncArtifactDeployer.probePeer(peerConn);
+                    targetProbe = probeResult.probe();
+                    SyncArtifactDeployer.DeploymentPlan artifactPlan = isPull
+                            ? SyncArtifactDeployer.planPullFromPeer(artifactFamilies, requestedBackend, localProbe, probeResult)
+                            : SyncArtifactDeployer.plan(
+                                    artifactFamilies, requestedBackend, localInstallRoot, localProbe, targetProbe, repoRoot, fromRelease);
+                    printArtifactPlan(artifactPlan, targetProbe);
+
+                    if (dryRun) {
+                        if (!isPull && !probeResult.allowArtifacts()) {
+                            System.err.println("Note: peer listener currently has remote artifact writes disabled (restart with --allow-artifacts before applying).");
+                        }
+                        System.out.println(isPull
+                                ? "Dry run: no runtime artifacts were pulled."
+                                : "Dry run: no runtime artifacts were deployed.");
+                        if (artifactsOnly) {
+                            return 0;
+                        }
+                    } else if (isPull) {
+                        if (!assumeYes && System.console() != null && !confirm("Pull these runtime artifacts from peer over TLS?")) {
+                            System.out.println("Cancelled.");
+                            return 0;
+                        }
+                        SyncArtifactDeployer.executePeerPull(artifactPlan, localInstallRoot, peerConn, System.out::println);
+                        System.out.println("Runtime artifacts pulled over TLS.");
+                    } else {
+                        if (!probeResult.allowArtifacts()) {
+                            System.err.println("Peer listener does not allow runtime artifact writes; restart the peer listener with --allow-artifacts.");
+                            return 2;
+                        }
+                        if (!assumeYes && System.console() != null && !confirm("Deploy these runtime artifacts over TLS?")) {
+                            System.out.println("Cancelled.");
+                            return 0;
+                        }
+                        SyncArtifactDeployer.executePeer(artifactPlan, targetProbe, peerConn, repoRoot, System.out::println);
+                        System.out.println("Runtime artifacts deployed over TLS.");
+                    }
+                }
+                if (artifactsOnly) {
+                    return 0;
+                }
+            } else {
+                if (targetProbe == null) {
+                    targetProbe = probeTarget(peer);
+                }
+                if (targetProbe == null) {
+                    System.err.println("Could not probe target for runtime artifact deployment.");
+                    return 2;
+                }
+                SyncArtifactDeployer.DeploymentPlan artifactPlan = SyncArtifactDeployer.plan(
+                        artifactFamilies, requestedBackend, localInstallRoot, localProbe, targetProbe, repoRoot, fromRelease);
+                printArtifactPlan(artifactPlan, targetProbe);
+
+                if (dryRun) {
+                    System.out.println("Dry run: no runtime artifacts were deployed.");
+                    if (artifactsOnly || targetProbe.emptyInstall()) {
+                        return 0;
+                    }
+                } else {
+                    if (!assumeYes && System.console() != null && !confirm("Deploy these runtime artifacts?")) {
+                        System.out.println("Cancelled.");
+                        return 0;
+                    }
+                    if (localMode) {
+                        Path targetHome = localHome != null
+                                ? localHome
+                                : ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+                        SyncArtifactDeployer.executeLocal(artifactPlan, targetHome, System.out::println);
+                        resolvedRemoteBinary = targetHome.resolve("bin/kompile").toAbsolutePath().normalize().toString();
+                    } else {
+                        String ssh = peer.path("ssh").asText();
+                        int port = peer.path("port").asInt(-1);
+                        SyncArtifactDeployer.executeSsh(artifactPlan, targetProbe, ssh, port, Path.of("ssh"), repoRoot, System.out::println);
+                        resolvedRemoteBinary = targetProbe.kompileHome() + "/bin/kompile";
+                    }
+                    System.out.println("Runtime artifacts deployed.");
+                }
+                if (artifactsOnly) {
+                    return 0;
+                }
+            }
+        }
 
         Path scopeRoot = scopeRoot(scope);
+        if (localMode) {
+            Path targetHome = localHome != null
+                    ? localHome
+                    : ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+            if (scope.isProject() && localHome == null) {
+                targetHome = Path.of(scope.projectId());
+            }
+            if (KompileHomeIdentity.isSameKompileHome(scopeRoot, targetHome)) {
+                System.err.println("Refusing to sync: local target '" + targetHome
+                        + "' resolves to the same Kompile home as this instance (" + scopeRoot + ").");
+                return 2;
+            }
+        }
+        if (peer.hasNonNull("fingerprint")) {
+            PeerIdentityGuard.Validation preCheck = PeerIdentityGuard.evaluateRemotePeer(
+                    scopeRoot, peer.path("fingerprint").asText(""), peer.path("remoteHomeId").asText(""));
+            if (!preCheck.valid()) {
+                System.err.println("Refusing to sync with '" + effectivePeerName + "': " + preCheck.reason());
+                return 2;
+            }
+        }
         SyncPaths paths = SyncPaths.configured(scopeRoot, scope.kind(), userHome);
         var localInventory = SyncInventoryScanner.scan(paths, components);
         reportMissingCredentials("Local", localInventory, components);
-        Map<String, String> baseline = store.loadBaseline(peerName, scope);
+        if (resetBaseline) {
+            store.resetBaseline(effectivePeerName, scope);
+            System.out.println("Reset sync baseline for " + effectivePeerName + " [" + scope + "].");
+        }
+        Map<String, String> baseline = store.loadBaseline(effectivePeerName, scope);
 
         try (SyncSession session = new SyncSession(buildTransport(peer, components, scope), localInventory, baseline,
                 paths::read, System.out::println)) {
             String peerHost = session.handshake();
-            System.out.println("Connected to " + peerHost + " (" + transportDescription(peer) + ")");
+            String peerMeta = formatPeerMetadata(session);
+            System.out.println("Connected to " + peerHost + " (" + transportDescription(peer) + ")" + peerMeta);
+            PeerIdentityGuard.Validation liveCheck = PeerIdentityGuard.evaluateRemotePeer(
+                    scopeRoot, peer.path("fingerprint").asText(""), session.remoteHomeId());
+            if (!liveCheck.valid()) {
+                throw new IOException("Refusing to sync with '" + effectivePeerName + "': " + liveCheck.reason());
+            }
             if (SyncCatalog.includesHarness(components) && session.remoteMountIdentity().isBlank()) {
                 throw new IOException("Peer does not identify its harness mounts; update both Kompile installs.");
             }
             String mountIdentity = SyncSession.sha256((paths.mountIdentity() + "\n" + session.remoteMountIdentity()
                     + (peer.hasNonNull("fingerprint") ? "\n" + peer.path("fingerprint").asText().toLowerCase(java.util.Locale.ROOT) : ""))
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            store.validateBaselineMounts(peerName, scope, mountIdentity);
+            store.validateBaselineMounts(effectivePeerName, scope, mountIdentity);
 
             var remoteInventory = session.remoteInventory(scope.kind(), components);
             reportMissingCredentials("Peer", remoteInventory, components);
@@ -195,7 +428,7 @@ public class SyncCommand implements Callable<Integer> {
                 return 0;
             }
             if (plan.isNoop()) {
-                saveBaseline(plan, dir, allowDelete, baseline, peerName, scope, store, mountIdentity);
+                saveBaseline(plan, dir, allowDelete, baseline, effectivePeerName, scope, store, mountIdentity);
                 System.out.println("Already in sync.");
                 return 0;
             }
@@ -207,9 +440,77 @@ public class SyncCommand implements Callable<Integer> {
                 }
             }
 
-            apply(session, paths, plan, dir, allowDelete, baseline, peerName, scope, store, mountIdentity);
+            apply(session, paths, plan, dir, allowDelete, baseline, effectivePeerName, scope, store, mountIdentity);
             return 0;
         }
+    }
+
+    RemoteInstallProbe probeTarget(ObjectNode peer) throws IOException {
+        if (localMode) {
+            Path targetHome = localHome != null
+                    ? localHome
+                    : ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+            return RemoteInstallProbe.probeLocal(targetHome);
+        }
+        if (peer.hasNonNull("address")) {
+            return null;
+        }
+        String ssh = peer.path("ssh").asText("");
+        if (ssh.isBlank()) return null;
+        int port = peer.path("port").asInt(-1);
+        String remoteHome = peer.path("remoteHome").asText("");
+        return RemoteInstallProbe.probeSsh(ssh, port, Path.of("ssh"), remoteHome);
+    }
+
+    private static ObjectNode adHocSshPeer(String ssh, int port, Path remoteHome, String backend) {
+        ObjectNode node = SyncProtocol.mapper().createObjectNode();
+        node.put("ssh", ssh);
+        if (port > 0) node.put("port", port);
+        if (remoteHome != null) node.put("remoteHome", remoteHome.toString());
+        if (backend != null && !backend.isBlank() && !"auto".equalsIgnoreCase(backend)) {
+            node.put("backend", backend.trim());
+        }
+        return node;
+    }
+
+    private static String resolvePeerKey(String raw) {
+        String sanitized = raw.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (sanitized.isEmpty() || !Character.isLetterOrDigit(sanitized.charAt(0))) {
+            sanitized = "p" + sanitized;
+        }
+        return sanitized;
+    }
+
+    private static void printEmptyInstallHelp(String peerName, ObjectNode peer, RemoteInstallProbe probe) {
+        System.err.println("Target '" + peerName + "' does not have Kompile installed yet:");
+        System.err.println("  Home:     " + probe.kompileHome() + " (real home: " + probe.realHome() + ")");
+        System.err.println("  Platform: " + probe.platform());
+        System.err.println("  Backend:  " + probe.effectiveBackend() + " (hardware detected)");
+        System.err.println("  Java:     " + (probe.javaVersion().isBlank() ? "NOT FOUND (install Java 17+ or use --from-release)" : probe.javaVersion()));
+        String targetFlag = peer.hasNonNull("name") ? peerName : "--ssh " + peer.path("ssh").asText();
+        System.err.println("Bootstrap it in one command:");
+        System.err.println("  kompile sync " + targetFlag + " --bootstrap --backend " + probe.effectiveBackend() + " --yes");
+    }
+
+    private static void printArtifactPlan(SyncArtifactDeployer.DeploymentPlan plan, RemoteInstallProbe probe) {
+        System.out.println();
+        System.out.println("Runtime artifact plan (" + plan.strategy() + "):");
+        System.out.println("  Target:   " + probe.kompileHome() + " (" + plan.targetPlatform() + ", backend=" + plan.targetBackend() + ")");
+        System.out.println("  Local:    " + plan.localPlatform() + ", backend=" + plan.localBackend());
+        System.out.println("  Reason:   " + plan.reason());
+        for (var item : plan.items()) {
+            String src = item.localSource() != null ? item.localSource().toString()
+                    : (plan.strategy() == SyncArtifactDeployer.Strategy.REMOTE_INSTALL_SCRIPT ? "<install.sh>" : "<build for " + plan.targetBackend() + ">");
+            System.out.println("  + " + item.spec().relativeDest() + "  ←  " + src);
+        }
+    }
+
+    private static String formatPeerMetadata(SyncSession session) {
+        List<String> parts = new java.util.ArrayList<>();
+        if (!session.remotePlatform().isBlank()) parts.add(session.remotePlatform());
+        if (!session.remoteBackendProfile().isBlank()) parts.add("backend=" + session.remoteBackendProfile());
+        if (!session.remoteCliVersion().isBlank()) parts.add("v" + session.remoteCliVersion());
+        return parts.isEmpty() ? "" : " [" + String.join(", ", parts) + "]";
     }
 
     SyncTransport buildTransport(ObjectNode peer, List<String> components, SyncScope scope) {
@@ -222,17 +523,14 @@ public class SyncCommand implements Callable<Integer> {
         if (localMode) {
             Path home = localHome != null
                     ? localHome
-                    : Path.of(System.getProperty("user.home"), ".kompile");
+                    : ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
             Path binary = localBinary != null ? localBinary : defaultBinary();
             if (scope.isProject() && localHome == null) home = Path.of(scope.projectId());
             return SyncTransport.localSubprocess(binary, home, Map.of(), options);
         }
         if (peer.hasNonNull("address")) {
             if (scope.isProject()) throw new IllegalArgumentException("Address-based peers expose a fixed global profile; use SSH for project sync.");
-            try {
-                return new PeerConnection(peer.path("address").asText(), peer.path("fingerprint").asText(),
-                        PeerTls.readSecret(Path.of(peer.path("tokenFile").asText())));
-            } catch (IOException e) { throw new IllegalArgumentException("Cannot read peer token file.", e); }
+            return openPeerConnection(peer);
         }
         String ssh = peer.path("ssh").asText();
         int port = peer.path("port").asInt(-1);
@@ -244,7 +542,16 @@ public class SyncCommand implements Callable<Integer> {
             options.add("--home");
             options.add(scope.projectId());
         }
-        return SyncTransport.ssh(ssh, port, Path.of("ssh"), Map.of(), options);
+        return SyncTransport.ssh(ssh, port, Path.of("ssh"), Map.of(), options, resolvedRemoteBinary);
+    }
+
+    private static PeerConnection openPeerConnection(ObjectNode peer) {
+        try {
+            return new PeerConnection(peer.path("address").asText(), peer.path("fingerprint").asText(),
+                    PeerTls.readSecret(Path.of(peer.path("tokenFile").asText())));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Cannot read peer token file.", e);
+        }
     }
 
     private String transportDescription(ObjectNode peer) {

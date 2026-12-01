@@ -61,6 +61,7 @@ node_modules/
 .next/
 .angular/
 dist/
+playwright-report*/
 *.pack
 
 # Binary/model files
@@ -185,7 +186,7 @@ gcc-4.9.4/
 # Static output files
 anserini/src/main/frontend/out/
 kompile-app/kompile-data/kompile-search/anserini/src/main/frontend/out/
-kompile-app/kompile-model-staging/src/main/resources/staging-static/
+kompile-app/kompile-models/kompile-model-staging/src/main/resources/staging-static/
 
 # Lock files
 *.lock
@@ -205,6 +206,7 @@ kompile-app/kompile-model-staging/src/main/resources/staging-static/
 
 # Log files
 *.log
+*.log.*
 logfile
 screenlog.*
 
@@ -241,8 +243,10 @@ gcc-*/
 
 # Compiled shared libraries at root
 *.so
+*.so.*
 *.dylib
 *.dll
+kompile-local-sdk/lib/
 
 # Java class files outside target
 *.class
@@ -334,6 +338,8 @@ glibc-*/
 *.bak
 *.orig
 *.tmp
+*.tmp.*
+/kompile-dogfood-*/
 
 # Session reports / scratch artifacts
 /GPU_*.md

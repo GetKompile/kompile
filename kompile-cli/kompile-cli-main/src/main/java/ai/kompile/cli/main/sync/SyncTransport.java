@@ -33,6 +33,18 @@ public interface SyncTransport extends AutoCloseable {
         return "'" + value.replace("'", "'\"'\"'") + "'";
     }
 
+    /**
+     * Validates an SSH target (either {@code user@host}, an {@code ~/.ssh/config} host alias
+     * such as {@code bazzite}, IPv4, or bracketed IPv6). Rejects leading dashes (SSH option
+     * injection), whitespace, and shell/control characters.
+     */
+    static boolean isValidSshTarget(String target) {
+        if (target == null || target.isBlank() || target.startsWith("-") || target.length() > 255) {
+            return false;
+        }
+        return target.matches("(?:[A-Za-z0-9._-]+@)?(?:[A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])");
+    }
+
     /** Starts the peer endpoint and returns its stdin for writing. */
     java.io.OutputStream stdin() throws IOException;
 
@@ -121,6 +133,17 @@ public interface SyncTransport extends AutoCloseable {
 
     static SyncTransport ssh(String sshTarget, int port, java.nio.file.Path sshExecutable,
                              Map<String, String> extraEnv, List<String> endpointOptions) {
+        return ssh(sshTarget, port, sshExecutable, extraEnv, endpointOptions, null);
+    }
+
+    /**
+     * SSH transport with optional explicit remote {@code kompile} binary path. When no
+     * explicit path is supplied, non-interactive SSH resolves {@code ${REAL_HOME}/.kompile/bin/kompile}
+     * before falling back to {@code kompile} on {@code PATH}.
+     */
+    static SyncTransport ssh(String sshTarget, int port, java.nio.file.Path sshExecutable,
+                             Map<String, String> extraEnv, List<String> endpointOptions,
+                             String remoteKompileBinary) {
         return new SyncTransport() {
             private Process process;
 
@@ -136,10 +159,19 @@ public interface SyncTransport extends AutoCloseable {
                     command.add("BatchMode=yes");
                     command.add("--");
                     command.add(sshTarget);
-                    List<String> remoteCommand = new java.util.ArrayList<>(List.of("kompile", "sync", "serve"));
-                    remoteCommand.addAll(endpointOptions);
-                    command.add(remoteCommand.stream().map(SyncTransport::shellQuote)
-                            .collect(java.util.stream.Collectors.joining(" ")));
+                    String quotedArgs = java.util.stream.Stream.concat(
+                                    java.util.stream.Stream.of("sync", "serve"),
+                                    endpointOptions.stream())
+                            .map(SyncTransport::shellQuote)
+                            .collect(java.util.stream.Collectors.joining(" "));
+                    if (remoteKompileBinary != null && !remoteKompileBinary.isBlank()) {
+                        command.add(shellQuote(remoteKompileBinary) + " " + quotedArgs);
+                    } else {
+                        command.add("REAL_HOME=\"$(cd \"${HOME}\" 2>/dev/null && pwd -P || printf '%s' \"${HOME}\")\"; "
+                                + "if [ -x \"${REAL_HOME}/.kompile/bin/kompile\" ]; then "
+                                + "exec \"${REAL_HOME}/.kompile/bin/kompile\" " + quotedArgs + "; "
+                                + "else exec kompile " + quotedArgs + "; fi");
+                    }
                     ProcessBuilder builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT);
                     builder.environment().putAll(extraEnv);
                     process = builder.start();

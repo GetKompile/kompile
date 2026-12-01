@@ -1,9 +1,13 @@
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.jline.terminal.Size;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.impl.LineDisciplineTerminal;
@@ -14,6 +18,8 @@ import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -21,6 +27,7 @@ import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EmulatedPassthroughReminderTest {
@@ -293,6 +300,56 @@ class EmulatedPassthroughReminderTest {
 
         assertTrue(first.contains("[system] " + ReminderManager.SESSION_RESUMED_REMINDER));
         assertTrue(first.endsWith("Continue the task"));
-        assertEquals("Next message", command.preparePromptForAgent("Next message"));
+        String next = command.preparePromptForAgent("Next message");
+        assertFalse(next.contains(ReminderManager.SESSION_RESUMED_REMINDER),
+                "restart awareness applies to the first prompt only");
+        assertTrue(next.endsWith("Next message"));
+    }
+
+    @Test
+    void managedPassthroughLoadsRulesAndRecallBeforeSendingToVendor(@TempDir Path project) throws Exception {
+        EmulatedPassthroughCommand command = new EmulatedPassthroughCommand();
+        command.agent = "opencode";
+        command.workingDir = project.toString();
+        EnforcerConfig settings = new EnforcerConfig();
+        settings.setMemoryBeforeResponse(true);
+        settings.setWorkflowMode("enforced");
+        settings.setWorkflowRequiredMemories(List.of("release.md"));
+        settings.save(project);
+        Path memory = Files.createDirectories(project.resolve(".kompile/memory"));
+        Path rule = memory.resolve("release.md");
+        Files.writeString(rule, "Use the preview deployment for release verification.\n"
+                + "Never deploy from chat.\n");
+        command.setReminderManager(ReminderManager.inMemory(List.of("Keep project context"), List.of()));
+
+        String prompt = command.preparePromptForAgent("Inspect quasarxyzzy");
+        assertTrue(prompt.startsWith("<kompile_reminders>"), "reminders stay first");
+        assertTrue(prompt.contains("Never deploy from chat."));
+        assertTrue(prompt.contains(MemoryTool.TASK_MEMORY_HEADER));
+        assertFalse(prompt.contains(MemoryResponseMandate.TURN_DIRECTIVE_HEADER));
+        assertTrue(prompt.endsWith("Inspect quasarxyzzy"));
+
+        command.agent = "claude";
+        assertTrue(command.preparePromptForAgent("Inspect quasarxyzzy")
+                .contains(MemoryResponseMandate.TURN_DIRECTIVE_HEADER));
+
+        String correction = MemoryResponseMandate.correctionPrompt(1, 2);
+        assertFalse(command.preparePromptForAgent(correction).contains(MemoryResponseMandate.TURN_DIRECTIVE_HEADER));
+        settings.setMemoryBeforeResponse(false);
+        settings.save(project);
+        String optedOut = command.preparePromptForAgent("Inspect quasarxyzzy");
+        assertFalse(optedOut.contains(MemoryTool.TASK_MEMORY_HEADER));
+        assertTrue(optedOut.contains("Never deploy from chat."));
+        Files.delete(rule);
+        assertThrows(IllegalStateException.class, () -> command.preparePromptForAgent("Inspect quasarxyzzy"));
+    }
+
+    @Test
+    void replayHidesTheMemoryDirectiveEnvelope() throws Exception {
+        String prompt = MemoryResponseMandate.withTurnDirective("Inspect the build");
+        String rendered = replay(new ChatHistory.Turn("user", prompt));
+        assertTrue(rendered.contains("Inspect the build"), rendered);
+        assertFalse(rendered.contains("memory_context"), rendered);
+        assertFalse(rendered.contains(MemoryResponseMandate.TURN_DIRECTIVE_HEADER.strip()), rendered);
     }
 }

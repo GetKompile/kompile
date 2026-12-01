@@ -66,6 +66,7 @@ public class IndexFileWatcher {
     private Thread debounceThread;
     private volatile long lastChangeTime = 0;
     private volatile long firstChangeTime = 0;
+    private volatile boolean fullRefreshRequired = false;
 
     /**
      * Callback interface for index update events.
@@ -179,7 +180,16 @@ public class IndexFileWatcher {
 
             for (WatchEvent<?> event : key.pollEvents()) {
                 WatchEvent.Kind<?> kind = event.kind();
-                if (kind == StandardWatchEventKinds.OVERFLOW) continue;
+                if (kind == StandardWatchEventKinds.OVERFLOW) {
+                    synchronized (changeLock) {
+                        fullRefreshRequired = true;
+                        changedFiles.add(".");
+                        long now = System.currentTimeMillis();
+                        lastChangeTime = now;
+                        if (firstChangeTime == 0) firstChangeTime = now;
+                    }
+                    continue;
+                }
 
                 @SuppressWarnings("unchecked")
                 WatchEvent<Path> pathEvent = (WatchEvent<Path>) event;
@@ -190,6 +200,15 @@ public class IndexFileWatcher {
                     try {
                         registerRecursive(child);
                     } catch (IOException ignored) {}
+                    if (!tree.skipsDirectory(child)) {
+                        synchronized (changeLock) {
+                            fullRefreshRequired = true;
+                            changedFiles.add(rootDir.relativize(child).toString());
+                            long now = System.currentTimeMillis();
+                            lastChangeTime = now;
+                            if (firstChangeTime == 0) firstChangeTime = now;
+                        }
+                    }
                     continue;
                 }
 
@@ -197,7 +216,11 @@ public class IndexFileWatcher {
                 if (startsRefresh(kind, child)) {
                     try {
                         String relPath = rootDir.relativize(child).toString();
+                        boolean deletedDirectoryCandidate = kind == StandardWatchEventKinds.ENTRY_DELETE
+                                && child.getFileName() != null
+                                && child.getFileName().toString().indexOf('.') < 0;
                         synchronized (changeLock) {
+                            if (deletedDirectoryCandidate) fullRefreshRequired = true;
                             changedFiles.add(relPath);
                             long now = System.currentTimeMillis();
                             lastChangeTime = now;
@@ -261,11 +284,14 @@ public class IndexFileWatcher {
 
     private void triggerIncrementalIndex() {
         Set<String> pending;
+        boolean doFullRefresh;
         synchronized (changeLock) {
             pending = new HashSet<>(changedFiles);
             changedFiles.clear();
             lastChangeTime = 0;
             firstChangeTime = 0;
+            doFullRefresh = fullRefreshRequired;
+            fullRefreshRequired = false;
         }
 
         if (pending.isEmpty()) return;
@@ -274,15 +300,45 @@ public class IndexFileWatcher {
         if (l != null) l.onFilesChanged(pending);
 
         try {
-            LocalCodeIndexer.IndexResult result = indexer.refreshRecordedScope(
-                    rootDir, projectId, new PrintStream(OutputStream.nullOutputStream()));
+            PrintStream silent = new PrintStream(OutputStream.nullOutputStream());
+            LocalCodeIndexer.IndexResult result;
+            if (doFullRefresh) {
+                result = indexer.refreshRecordedScope(rootDir, projectId, silent);
+            } else {
+                List<Path> paths = new ArrayList<>(pending.size());
+                for (String rel : pending) {
+                    paths.add(rootDir.resolve(rel));
+                }
+                result = indexer.indexChangedFiles(rootDir, projectId, paths, silent);
+            }
             if (l != null) l.onIndexUpdated(result);
             out.println("[watch] Re-indexed " + pending.size() + " changed file(s), " +
                     result.entitiesFound() + " entities total");
         } catch (IOException e) {
+            if (isLockContention(e)) {
+                // Another session holds project.lock; keep pending paths so the next debounce tick retries.
+                synchronized (changeLock) {
+                    changedFiles.addAll(pending);
+                    if (doFullRefresh) fullRefreshRequired = true;
+                    long now = System.currentTimeMillis();
+                    lastChangeTime = now;
+                    if (firstChangeTime == 0) firstChangeTime = now;
+                }
+            }
             if (l != null) l.onError("Re-index failed", e);
             out.println("[watch] Re-index error: " + e.getMessage());
         }
+    }
+
+    private static boolean isLockContention(Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("Index is locked by another process")
+                    || msg.contains("Index is locked by another thread"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // -----------------------------------------------------------------------

@@ -53,13 +53,14 @@ public final class LogRetentionManager {
     /** A run still marked RUNNING is only considered in-flight if touched this recently. */
     private static final long ACTIVE_GRACE_MS = 6L * 60 * 60 * 1000;
 
+    private final File logsRootOverride;
     private final LogRetentionPolicy policy;
     private final LogArchiver archiver;
     private final boolean skipRunning;
 
     /** Delete-only retention, skipping in-flight runs. */
     public LogRetentionManager(LogRetentionPolicy policy) {
-        this(policy, null, true);
+        this(null, policy, null, true);
     }
 
     /**
@@ -69,14 +70,25 @@ public final class LogRetentionManager {
      *                    modified recently (in-flight runs)
      */
     public LogRetentionManager(LogRetentionPolicy policy, LogArchiver archiver, boolean skipRunning) {
+        this(null, policy, archiver, skipRunning);
+    }
+
+    /** Explicit logs root (for non-default {@code kompileHome} runs and tests). */
+    public LogRetentionManager(File logsRootOverride, LogRetentionPolicy policy,
+                               LogArchiver archiver, boolean skipRunning) {
+        this.logsRootOverride = logsRootOverride;
         this.policy = policy;
         this.archiver = archiver;
         this.skipRunning = skipRunning;
     }
 
+    private File logsRoot() {
+        return logsRootOverride != null ? logsRootOverride : LogPaths.logsDirectory();
+    }
+
     /** Applies retention to every agent log directory under {@code logs/agents}. */
     public RetentionResult applyToAgents() {
-        File agentsRoot = LogPaths.agentsRoot();
+        File agentsRoot = logsRootOverride != null ? new File(logsRootOverride, "agents") : LogPaths.agentsRoot();
         if (!agentsRoot.isDirectory()) {
             return RetentionResult.empty();
         }
@@ -98,6 +110,9 @@ public final class LogRetentionManager {
      * reinterpreted as a per-type cap.
      */
     public RetentionResult applyToSubprocesses() {
+        if (logsRootOverride != null) {
+            return applyToSubprocessesRoot(new File(logsRootOverride, "subprocesses"));
+        }
         return applyToSubprocesses((Path) null);
     }
 
@@ -106,7 +121,10 @@ public final class LogRetentionManager {
      * Falls back to {@code ~/.kompile/logs/subprocesses} via {@link LogPaths#subprocessesRoot(Path)}.
      */
     public RetentionResult applyToSubprocesses(Path workingDirectory) {
-        File subprocessesRoot = LogPaths.subprocessesRoot(workingDirectory);
+        return applyToSubprocessesRoot(LogPaths.subprocessesRoot(workingDirectory));
+    }
+
+    private RetentionResult applyToSubprocessesRoot(File subprocessesRoot) {
         if (!subprocessesRoot.isDirectory()) {
             return RetentionResult.empty();
         }
@@ -127,7 +145,7 @@ public final class LogRetentionManager {
      * The per-agent cap is reinterpreted as a per-crawls-directory cap.
      */
     public RetentionResult applyToCrawls() {
-        File crawlsRoot = LogPaths.crawlsRoot();
+        File crawlsRoot = logsRootOverride != null ? new File(logsRootOverride, "crawls") : LogPaths.crawlsRoot();
         if (!crawlsRoot.isDirectory()) {
             return RetentionResult.empty();
         }
@@ -142,6 +160,31 @@ public final class LogRetentionManager {
         return new RetentionResult(retiredByAge, retiredByCap, retiredBySize);
     }
 
+    /** Applies retention to flat log files under {@code logs/lsp/}. */
+    public RetentionResult applyToLspLogs() {
+        return applyToFlatDirectory(new File(logsRoot(), "lsp"), "lsp");
+    }
+
+    /** Applies retention to rolled CLI log files under {@code logs/cli/}. */
+    public RetentionResult applyToCliLogs() {
+        return applyToFlatDirectory(new File(logsRoot(), "cli"), "cli");
+    }
+
+    private RetentionResult applyToFlatDirectory(File dir, String destination) {
+        if (!dir.isDirectory()) {
+            return RetentionResult.empty();
+        }
+        List<File> allLogs = collectRootLogFiles(dir);
+        int retiredByAge = deleteByAge(allLogs, destination);
+        int retiredByCap = capLeafDirectory(dir, destination);
+        long currentSize = totalSize(collectRootLogFiles(dir));
+        int retiredBySize = 0;
+        if (currentSize > policy.maxTotalBytes()) {
+            retiredBySize = deleteBySize(collectRootLogFiles(dir), currentSize, destination);
+        }
+        return new RetentionResult(retiredByAge, retiredByCap, retiredBySize);
+    }
+
     /**
      * Applies retention to flat log files sitting directly under {@code logs/} (e.g.
      * {@code mcp-activity.log}, {@code mcp-stderr.log}, stray {@code *.out.log} /
@@ -152,7 +195,7 @@ public final class LogRetentionManager {
      * actively-written file has a fresh modification time and is never retired.
      */
     public RetentionResult applyToRootFiles() {
-        File logsRoot = LogPaths.logsDirectory();
+        File logsRoot = logsRoot();
         if (!logsRoot.isDirectory()) {
             return RetentionResult.empty();
         }

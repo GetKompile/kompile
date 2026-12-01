@@ -22,6 +22,9 @@ import ai.kompile.cli.main.chat.ChatSessionMetrics;
 import ai.kompile.cli.main.chat.ForegroundRequestProgress;
 import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.chat.ToolCallIndex;
+import ai.kompile.cli.main.chat.ToolUsageAccounting;
+import ai.kompile.cli.common.metrics.ModelUsageScope;
+import ai.kompile.cli.common.metrics.ToolCallUsage;
  
 import ai.kompile.cli.main.chat.config.AttachmentInput;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
@@ -47,6 +50,8 @@ import ai.kompile.cli.main.chat.enforcer.EnforcerJudge;
 import ai.kompile.cli.main.chat.enforcer.EnforcerPolicy;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
 import ai.kompile.cli.main.chat.enforcer.JudgeToolPolicy;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.main.chat.workflow.TodoAutopilot;
 import ai.kompile.cli.main.chat.harness.LoopDetector;
 import ai.kompile.cli.main.chat.harness.PerformanceHarness;
 import ai.kompile.cli.main.chat.permission.PermissionService;
@@ -98,7 +103,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.time.Instant;
+import java.util.Objects;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.usage.QuotaSampler;
 
 /**
  * Agentic chat loop with proper terminal rendering, output truncation,
@@ -227,6 +235,68 @@ public class AgenticChatLoop {
     private ToolResultStore toolResultStore; // persists tool outputs to disk
     private ai.kompile.cli.main.chat.context.ReviewedContextRetirement.Plan reviewedRetirementPlan;
     private ai.kompile.cli.main.chat.ChatSessionMetrics sessionMetrics; // session metrics
+    // The user message, route and time of the last quota reading (guarded by quotaLock: the loop
+    // thread samples at each request, a provider's reader thread with each journaled usage).
+    private final Object quotaLock = new Object();
+    private Instant quotaSampledTurn;
+    private String quotaSampledRoute;
+    private Instant quotaSampledAt;
+    // The login the transcript last recorded (guarded likewise).
+    private String loggedLogin;
+    private volatile Consumer<String> loginListener;
+
+    /** Receives a transcript line each time the login this chat's requests run on takes effect. */
+    public void setLoginListener(Consumer<String> listener) {
+        this.loginListener = listener;
+    }
+
+    /**
+     * One quota reading per user message and per route, credential or model switch, and during a
+     * long turn again with its requests ({@code midTurn}, at most once per
+     * {@link QuotaSampler#SPACING}): the live readout follows the quota the turn is spending, not
+     * the value at its start. The sampler spaces and shares readings across processes. A route or
+     * credential switch forgets the account: the next one says its own, and the transcript records
+     * the login now in effect.
+     */
+    private void sampleQuota(ChatConfig config, boolean midTurn) {
+        synchronized (quotaLock) {
+            sampleQuotaLocked(config, midTurn);
+        }
+    }
+
+    private void sampleQuotaLocked(ChatConfig config, boolean midTurn) {
+        ai.kompile.cli.main.chat.ChatSessionMetrics metrics = sessionMetrics;
+        if (metrics == null || config == null) return;
+        Instant now = Instant.now();
+        // Mid-turn calls come with every request: cheap until the spacing has passed.
+        if (midTurn && (quotaSampledAt == null || now.isBefore(quotaSampledAt.plus(QuotaSampler.SPACING)))) return;
+        Instant turn = metrics.getUsageTurnAt();
+        String login = config.getProvider() + "|" + config.getAuthenticationMethod() + "|" + credentialOf(config);
+        String route = login + "|" + config.getModel();
+        Consumer<String> listener = loginListener;
+        if (listener != null && !login.equals(loggedLogin)) {
+            loggedLogin = login;
+            QuotaSampler.describeLogin(config, listener);
+        }
+        if (!midTurn && Objects.equals(turn, quotaSampledTurn) && route.equals(quotaSampledRoute)) return;
+        if (quotaSampledRoute != null && !route.equals(quotaSampledRoute)) {
+            metrics.setUsageAccount(null);
+            metrics.setQuotaReading(null);
+        }
+        quotaSampledTurn = turn;
+        quotaSampledRoute = route;
+        quotaSampledAt = now;
+        QuotaSampler.sample(config, metrics::setUsageAccount, metrics::setQuotaReading);
+    }
+
+    /** The stored credential the route sends, by name; "" when none or unresolvable. */
+    private static String credentialOf(ChatConfig config) {
+        try {
+            return Objects.toString(config.effectiveCredentialName(), "");
+        } catch (RuntimeException unresolved) {
+            return "";
+        }
+    }
     private volatile PerformanceHarness performanceHarness; // optional multi-signal agent evaluation
     private volatile ToolCallInterceptor judgeToolCallInterceptor;
     private volatile ToolCallInterceptor enforcerToolCallInterceptor;
@@ -308,8 +378,6 @@ public class AgenticChatLoop {
     }
     private final AtomicReference<Consumer<String>> backgroundOutputConsumer = new AtomicReference<>();
     private final AtomicBoolean backgroundableToolPhase = new AtomicBoolean(false);
-    // Narrower than backgroundable: only a subagent survives the cancel key.
-    private final AtomicBoolean subagentToolPhase = new AtomicBoolean(false);
     private volatile Runnable backgroundEligibilityListener = () -> { };
 
     // Inline enforcer: deterministic or LLM-backed checker applied to every turn.
@@ -348,6 +416,18 @@ public class AgenticChatLoop {
     // count proposed or denied calls, and never carry receipts into a new turn.
     private final StringBuffer executedDeflectionReceipts = new StringBuffer();
     private final AtomicLong deflectionReceiptTurn = new AtomicLong();
+
+    // Memory mandate (MemoryResponseMandate): on by default, opt out per project config.
+    // Set from the same completion receipts as deflection, so native and provider-run
+    // (Claude Code, OpenCode, ...) memory calls both count, and never carry into a new turn.
+    private final AtomicBoolean memoryCalledThisTurn = new AtomicBoolean();
+    private volatile boolean memoryRecalledInSession;
+    private volatile int memoryMandateCorrections;
+    private volatile boolean memoryMandateAllowed = true;
+    // Whether the mandate binds the current turn; while it is unmet, streamed response text
+    // waits in responseHold so the user never sees an answer no memory call preceded.
+    private volatile boolean memoryMandateActive;
+    private final MemoryMandateResponseHold responseHold = new MemoryMandateResponseHold();
 
     // Host-applied workflow state is deterministic and independent from probabilistic
     // judge verdicts. The one-shot judge override therefore never bypasses this gate.
@@ -410,9 +490,7 @@ public class AgenticChatLoop {
                             ai.kompile.cli.main.chat.tools.BackgroundProcessManager processManager,
                             SkillRegistry skillRegistry) {
         this.baseUrl = baseUrl;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(Duration.ofSeconds(10));
         this.objectMapper = objectMapper;
         this.toolRegistry = toolRegistry;
         this.permissionService = permissionService;
@@ -480,6 +558,8 @@ public class AgenticChatLoop {
     public void setSessionMetrics(ai.kompile.cli.main.chat.ChatSessionMetrics metrics) {
         this.sessionMetrics = metrics;
         if (metrics != null && directLlmClient != null) {
+            // A long turn (a Claude Code turn is one provider call) refreshes its quota with its requests.
+            metrics.setUsageRecordedListener(() -> sampleQuota(directLlmClient.getChatConfig(), true));
             refreshContextDisplayWindow(resolvedContextWindowTokens());
             restoreClaudeContextUsageIfCurrent();
         }
@@ -598,6 +678,15 @@ public class AgenticChatLoop {
         return deflectionMonitor;
     }
 
+    /**
+     * Allow or suppress the memory-before-response mandate for this loop regardless of the
+     * project config. Only for loops whose turns never answer a user (evaluation harnesses);
+     * user-facing chats leave it allowed and opt out through {@code /enforcer memory off}.
+     */
+    public void setMemoryMandateAllowed(boolean allowed) {
+        this.memoryMandateAllowed = allowed;
+    }
+
     public void setInlineEnforcerActivityListener(Consumer<String> listener) {
         this.inlineEnforcerActivityListener = listener;
     }
@@ -697,7 +786,6 @@ public class AgenticChatLoop {
     private final Object backgroundTransferLock = new Object();
     /** Claude owns these calls; they need its native control, not a local worker transfer. */
     private final java.util.Set<String> claudeBackgroundableCalls = new java.util.HashSet<>();
-    private final java.util.Set<String> claudeSubagentCalls = new java.util.HashSet<>();
     private boolean claudeBackgroundRequestPending;
     private final java.util.Set<Runnable> detachedInvocations = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
@@ -751,19 +839,6 @@ public class AgenticChatLoop {
         }
     }
 
-    /**
-     * True only while a subagent invocation blocks the turn — the one case the
-     * cancel key leaves running (Ctrl+B backgrounds it, Delete stops it). A
-     * blocking bash or MCP tool call is backgroundable too, but the cancel key
-     * must still interrupt it.
-     */
-    public boolean isSubagentToolPhaseActive() {
-        synchronized (backgroundTransferLock) {
-            return subagentToolPhase.get()
-                    || (!claudeBackgroundRequestPending && !claudeSubagentCalls.isEmpty());
-        }
-    }
-
     /** Submit native Ctrl+B without surrendering the provider turn's single owner. */
     public boolean requestClaudeBackground(Runnable accepted, Consumer<String> notice) {
         java.util.Set<String> requested;
@@ -779,7 +854,6 @@ public class AgenticChatLoop {
                 claudeBackgroundRequestPending = false;
                 if (failure == null) {
                     claudeBackgroundableCalls.removeAll(requested);
-                    claudeSubagentCalls.removeAll(requested);
                 }
             }
             if (failure == null) accepted.run();
@@ -804,19 +878,8 @@ public class AgenticChatLoop {
             // which rejects it when its CLI cannot detach the call.
             changed = started && isClaudeBackgroundableName(name)
                     ? claudeBackgroundableCalls.add(callId) : claudeBackgroundableCalls.remove(callId);
-            if (started && isSubagentToolName(name)) claudeSubagentCalls.add(callId);
-            else claudeSubagentCalls.remove(callId);
         }
         if (changed) notifyBackgroundEligibility();
-    }
-
-    /** Subagent launches on either route: Claude's Agent/Task, Kompile's task family (bare or MCP-prefixed). */
-    static boolean isSubagentToolName(String name) {
-        if (name == null || name.isBlank()) return false;
-        if ("Agent".equals(name) || "Task".equals(name)) return true;
-        String tool = name.startsWith("mcp__kompile__") ? name.substring("mcp__kompile__".length()) : name;
-        return "task".equalsIgnoreCase(tool) || "multi_task".equals(tool)
-                || "quorum_task".equals(tool) || "subagent_resume".equals(tool);
     }
 
     /** Background-offer names on the Claude route, including Kompile's MCP namespaced tools. */
@@ -2278,7 +2341,14 @@ public class AgenticChatLoop {
                 null, modelOverride, pendingAttachments);
         // This counter has no attachment input. Do not label a text-only count as
         // authoritative for a request that will also send pending media/documents.
-        TokenCountResult exact = pendingAttachments == null || pendingAttachments.isEmpty()
+        // The provider-reported occupancy recorded after every completed send is
+        // the total context input (uncached + cache-read + cache-write), so the
+        // anchored projection is already authoritative mid-conversation; the
+        // count_tokens HTTP round trip over the full request is only needed when
+        // no anchor exists (first turn after a replay/restore), and at ~500K
+        // tokens it otherwise adds a full server-side tokenization pass per turn.
+        TokenCountResult exact = lastReportedInputTokens <= 0L
+                && (pendingAttachments == null || pendingAttachments.isEmpty())
                 ? directLlmClient.countInputTokens(
                         pendingRequestMessage, systemPrompt, toolDefs, null, modelOverride)
                 : TokenCountResult.unsupported();
@@ -2640,6 +2710,23 @@ public class AgenticChatLoop {
         synchronized (executedDeflectionReceipts) {
             deflectionReceiptTurn.incrementAndGet();
             executedDeflectionReceipts.setLength(0);
+            memoryCalledThisTurn.set(false);
+        }
+        memoryMandateCorrections = 0;
+        memoryMandateActive = memoryMandateApplies();
+        if (memoryMandateActive) {
+            MemoryResponseMandate.Settings mandateSettings = MemoryResponseMandate.Settings.load(workingDirectory);
+            if (mandateSettings.mode() == MemoryResponseMandate.Mode.SMART
+                    && MemoryResponseMandate.isSmartSatisfied(message, memoryRecalledInSession)) {
+                memoryCalledThisTurn.set(true);
+            }
+        }
+        responseHold.discard();
+        // Ask for the memory call up front; the hold and the turn-end gate enforce it.
+        if (memoryMandateActive && !memoryCalledThisTurn.get()
+                && !DirectLlmClient.isProviderFollowUp(message)
+                && !TodoAutopilot.isHarnessReminder(message)) {
+            message = MemoryResponseMandate.withTurnDirective(message);
         }
         compileFixAttempts = 0;
         compileFixFindings[0] = null;
@@ -2652,9 +2739,36 @@ public class AgenticChatLoop {
             return chatInternal(
                     message, originalUserPrompt, sessionId, agent, serverAgent, ragEnabled);
         } finally {
+            // However the turn ended, text still held is the last thing the agent said.
+            releaseHeldResponse();
+            if (directLlmClient != null) directLlmClient.setMemoryToolGate(false);
             turnAgentConfig = null;
             workflowController.completeTurn();
         }
+    }
+
+    /** Whether the memory mandate binds a turn of this loop. */
+    private boolean memoryMandateApplies() {
+        if (!memoryMandateAllowed || SubagentDelegationGuard.isSubagent()) return false;
+        // A session without the memory tool cannot satisfy the mandate.
+        if (toolRegistry != null && toolRegistry.get(MemoryResponseMandate.MEMORY_TOOL) == null) {
+            return false;
+        }
+        return MemoryResponseMandate.Settings.load(workingDirectory).enabled();
+    }
+
+    /** Response text is held while the turn's memory mandate is unmet. */
+    private boolean holdingResponse() {
+        return memoryMandateActive && !memoryCalledThisTurn.get();
+    }
+
+    /** Render the held response text, if any. */
+    private void releaseHeldResponse() {
+        String held = responseHold.release();
+        if (held == null) return;
+        StreamingMarkdownRenderer markdown = presentationMarkdownRenderer();
+        markdown.accept(held);
+        markdown.flush();
     }
 
     private String chatWithPlanning(String message, String originalUserPrompt,
@@ -2898,6 +3012,7 @@ public class AgenticChatLoop {
                         TurnTransition finalDecision = host.resolveWorkflowFinal();
                         if (finalDecision == TurnTransition.STOP) break;
                         if (finalDecision == TurnTransition.CONTINUE) continue;
+                        if (host.resolveMemoryMandate() == TurnTransition.CONTINUE) continue;
                         if (host.resolveTextOnlyCompletion() == TurnTransition.CONTINUE) continue;
                         break;
                     }
@@ -2998,6 +3113,9 @@ public class AgenticChatLoop {
         }
 
         TurnTransition prepareIteration() {
+            // The turn goes on without its memory call yet: text from before it stays unseen.
+            responseHold.discard();
+            if (directLlmClient != null) directLlmClient.setMemoryToolGate(holdingResponse());
             // Check cancellation and external crawl controls before each iteration.
             if (isCancelled()) {
                 String label = stopLabel;
@@ -3090,7 +3208,7 @@ public class AgenticChatLoop {
 
         TurnTransition recoverAttempt() {
                     emitLine(renderer.yellow(
-                            "  ↻ Provider context limit reached; compacting and retrying once"));
+                            "  ↻ Provider context limit reached; compacting and retrying"));
                     CompactionProgressIndicator recoveryProgress =
                             CompactionProgressIndicator.start(
                                     "compact:recovery:" + System.nanoTime(), renderer,
@@ -3099,8 +3217,11 @@ public class AgenticChatLoop {
                                             conversationLedger.snapshot().activeEntries()),
                                     AgenticChatLoop.this::emitLine,
                                     AgenticChatLoop.this::setForegroundActivity);
-                    recoveryProgress.phase("Recovering from the context-window rejection");
-                    ForceCompactResult recovery;
+            recoveryProgress.phase("Recovering from the context-window rejection");
+            // The rejection taught us the window this endpoint really enforces;
+            // size the recovery compaction against that, not the catalog's.
+            refreshCompactionBudget(agent);
+            ForceCompactResult recovery;
                     try {
                         recovery = compactForContextOverflow(
                                 currentMessage, pendingToolResults, activeModelOverride());
@@ -3117,6 +3238,10 @@ public class AgenticChatLoop {
                         // Failed/NOOP recovery: publish the reason. Other routes continue
                         // the turn normally (no retry).
                         recoveryProgress.abandonIfActive(recovery.getMessage());
+                        String enforcedHint = enforcedWindowHint();
+                        if (enforcedHint != null) {
+                            emitLine(renderer.yellow("  " + enforcedHint));
+                        }
                         // A Claude Code session that held the conversation also holds tool
                         // output Kompile's history never saw, so a new session restored from
                         // that history is smaller even when the history cannot be compacted.
@@ -3133,6 +3258,23 @@ public class AgenticChatLoop {
                         }
                     }
                     return retry ? TurnTransition.RETRY : TurnTransition.PROCEED;
+        }
+
+        /**
+         * What the endpoint really enforces, once a rejection has taught us: the
+         * catalog window is wrong for routes like Z.AI's coding endpoint, and an
+         * opaque 400 that names no field is undiagnosable without the two numbers.
+         * Null until a size-justified rejection has been seen.
+         */
+        private String enforcedWindowHint() {
+            if (directLlmClient == null) return null;
+            long learned = directLlmClient.learnedContextWindowTokens();
+            if (learned <= 0) return null;
+            return directLlmClient.getConfiguredModel() + " rejected ~"
+                    + directLlmClient.lastRequestEstimateTokens()
+                    + " estimated input tokens and has already refused ~" + learned
+                    + " on this endpoint. /compact harder or switch model; wire dump:"
+                    + " ~/.kompile/logs/llm-failures/";
         }
 
         void retryRecoveredAttempt() {
@@ -3214,6 +3356,13 @@ public class AgenticChatLoop {
                 }
                 String failure = result.providerFailureMessage;
                 if (failure == null || failure.isBlank()) failure = result.text;
+                if (result.contextOverflow) {
+                    // The provider's own words are useless here (Z.AI answers an
+                    // oversized request with a bare "Invalid API parameter"), so
+                    // say what it cost and where the wire bytes are.
+                    String enforcedHint = enforcedWindowHint();
+                    if (enforcedHint != null) emitLine(renderer.yellow("  " + enforcedHint));
+                }
                 throw new ProviderChatFailure(failure == null || failure.isBlank()
                         ? "Standard Chat provider request failed" : failure,
                         result.failureKind, result.failureStatusCode, result.replaySafe);
@@ -3508,6 +3657,40 @@ public class AgenticChatLoop {
                 return TurnTransition.PROCEED;
         }
 
+        /**
+         * Memory mandate: a final response with no memory call this turn is held, and the
+         * agent is told to call memory and answer again (bounded). Vendor routes count the
+         * memory calls their own tool loop made, reported through the provider listener.
+         */
+        TurnTransition resolveMemoryMandate() {
+                if (!memoryMandateActive || memoryCalledThisTurn.get()
+                        || isCancelled() || providerCancelledTurn) {
+                    releaseHeldResponse();
+                    return TurnTransition.PROCEED;
+                }
+                MemoryResponseMandate.Settings settings = MemoryResponseMandate.Settings.load(workingDirectory);
+                if (!settings.enabled()) {
+                    releaseHeldResponse();
+                    return TurnTransition.PROCEED;
+                }
+                if (memoryMandateCorrections >= settings.maxCorrections()) {
+                    releaseHeldResponse();
+                    emitLine(renderer.red("[memory] "
+                            + MemoryResponseMandate.exhaustedNotice(settings.maxCorrections())));
+                    return TurnTransition.PROCEED;
+                }
+                // The agent answers again after its memory call; the held answer is not shown.
+                responseHold.discard();
+                memoryMandateCorrections++;
+                emitLine(renderer.yellow("[memory] no memory call this turn — holding the response (correction "
+                        + memoryMandateCorrections + "/" + settings.maxCorrections() + ")"));
+                currentMessage = MemoryResponseMandate.correctionPrompt(
+                        memoryMandateCorrections, settings.maxCorrections());
+                pendingToolResults = null;
+                conversationLedger.append(CompactionService.ConversationEntry.user(currentMessage));
+                return TurnTransition.CONTINUE;
+        }
+
         TurnTransition resolveTextOnlyCompletion() {
                 pendingQueuedInput = claimQueuedMessage();
                 if (pendingQueuedInput != null
@@ -3659,6 +3842,18 @@ public class AgenticChatLoop {
         TurnTransition admitTool(ToolAttempt attempt) {
                 ToolCallRequest call = attempt.call;
                 String rawToolInput = attempt.rawToolInput;
+                // Memory mandate: the turn's first action is a memory call.
+                if (holdingResponse() && !MemoryResponseMandate.passesToolGate(call.name, rawToolInput)) {
+                    String denied = MemoryResponseMandate.toolGateRefusal(call.name);
+                    fireFirstOutput();
+                    notifyToolDenied(call, rawToolInput, denied);
+                    emitToolDenied(call, rawToolInput, "call memory first");
+                    toolResults.add(new ToolCallResult(call.id, call.name, denied, true));
+                    conversationLedger.append(CompactionService.ConversationEntry.toolResult(
+                            call.name, call.id, denied));
+                    if (sessionMetrics != null) sessionMetrics.recordToolCall(call.name, true, 0);
+                    return TurnTransition.CONTINUE;
+                }
                 if (runController != null) {
                     AgentRunController.Decision decision = runController.beforeTool(call.name, call.arguments);
                     if (!decision.allowed()) {
@@ -3718,6 +3913,9 @@ public class AgenticChatLoop {
                     spinner = renderer.startSpinner(call.name);
                 }
 
+                // Per-call usage: model usage made inside the tool (a subagent's requests, a
+                // model-backed guard) is charged to this call in the tool dashboards.
+                ToolUsageAccounting.Invocation usage = null;
                 try {
                     CliTool tool = toolRegistry.get(call.name);
                     if (tool == null) {
@@ -3736,23 +3934,27 @@ public class AgenticChatLoop {
 
                     long toolStart = System.currentTimeMillis();
                     boolean backgroundableTool = tool.isBackgroundable();
-                    boolean subagentTool = backgroundableTool && isSubagentToolName(call.name);
                     if (backgroundableTool) {
-                        subagentToolPhase.set(subagentTool);
                         setBackgroundableToolPhase(true);
                     }
                     ToolResult toolResult;
                     String completionSession = sessionId + "-background-" + java.util.UUID.randomUUID();
                     String completionInput = rawToolInput;
+                    usage = ToolUsageAccounting.shared().begin(toolContext.getSessionId(), call.name,
+                            toolContext.getAgent() != null ? toolContext.getAgent().getName() : "kompile-agent",
+                            "local-chat", call.arguments, call.id);
+                    final ToolUsageAccounting.Invocation accounted = usage;
+                    if (accounted != null) accounted.open();
                     try {
                         toolResult = executeToolInterruptibly(
                                 tool, call.arguments, callToolContext, call.name,
                                 completed -> new ToolResultStore(completionSession).save(
                                         call.name, call.id, completionInput,
-                                        completed.getOutput(), completed.isError()));
+                                        completed.getOutput(), completed.isError()),
+                                accounted == null ? null : accounted::markDetached);
                     } finally {
+                        if (accounted != null) accounted.close();
                         if (backgroundableTool) {
-                            subagentToolPhase.set(false);
                             setBackgroundableToolPhase(false);
                         }
                     }
@@ -3799,7 +4001,9 @@ public class AgenticChatLoop {
                     }
 
                     // Persist exact call content before special tools can terminate the loop.
-                    recordToolDetails(toolContext, call, toolResult, rawToolResult, toolDurationMs);
+                    recordToolDetails(toolContext, call, toolResult, rawToolResult, toolDurationMs, usage,
+                            rewriteNotice != null ? ToolCallUsage.ExecutionOutcome.REWRITTEN
+                                    : ToolCallUsage.ExecutionOutcome.EXECUTED);
 
                     // Check if exit_plan_mode was called — stop tool loop
                     if ("exit_plan_mode".equals(call.name) && exitPlanModeTool != null
@@ -3859,7 +4063,10 @@ public class AgenticChatLoop {
                                 call.name, call.arguments, ToolResult.error(errMsg));
                     }
                     toolResultStore.save(call.name, call.id, null, errMsg, true);
-                    recordToolDetails(toolContext, call, ToolResult.error(errMsg), ToolResult.error(errMsg), 0);
+                    recordToolDetails(toolContext, call, ToolResult.error(errMsg), ToolResult.error(errMsg), 0, usage,
+                            e.isPermissionDenied() ? ToolCallUsage.ExecutionOutcome.DENIED
+                                    : isCancelled() || toolContext.isAborted() ? ToolCallUsage.ExecutionOutcome.CANCELLED
+                                    : ToolCallUsage.ExecutionOutcome.EXECUTION_FAILED);
                     toolResults.add(new ToolCallResult(call.id, call.name, errMsg, true));
                     conversationLedger.append(CompactionService.ConversationEntry.toolResult(
                             call.name, call.id, errMsg));
@@ -3879,7 +4086,8 @@ public class AgenticChatLoop {
                     String errMsg = "Error: " + failure;
                     workflowController.afterTool(call.name, call.arguments, failed);
                     toolResultStore.save(call.name, call.id, null, errMsg, true);
-                    recordToolDetails(toolContext, call, ToolResult.error(errMsg), ToolResult.error(errMsg), 0);
+                    recordToolDetails(toolContext, call, ToolResult.error(errMsg), ToolResult.error(errMsg), 0, usage,
+                            ToolCallUsage.ExecutionOutcome.EXECUTION_FAILED);
                     toolResults.add(new ToolCallResult(call.id, call.name, errMsg, true));
                     conversationLedger.append(CompactionService.ConversationEntry.toolResult(
                             call.name, call.id, errMsg));
@@ -4059,7 +4267,20 @@ public class AgenticChatLoop {
                         : "");
     }
 
-    private void recordDeflectionReceipt(String name, String input, long receiptTurn) {
+    private void recordDeflectionReceipt(String name, String input, long receiptTurn, boolean success) {
+        if (success && MemoryResponseMandate.isRecall(name, input)) {
+            boolean thisTurn;
+            synchronized (executedDeflectionReceipts) {
+                thisTurn = receiptTurn == deflectionReceiptTurn.get();
+                if (thisTurn) {
+                    memoryCalledThisTurn.set(true);
+                    memoryRecalledInSession = true;
+                }
+            }
+            // The provider's own tool gate (OpenCode's guard plugin) opens with it.
+            DirectLlmClient client = directLlmClient;
+            if (thisTurn && client != null) client.setMemoryToolGate(false);
+        }
         if (deflectionMonitor == null) return;
         synchronized (executedDeflectionReceipts) {
             if (receiptTurn != deflectionReceiptTurn.get()) return;
@@ -4710,12 +4931,12 @@ public class AgenticChatLoop {
      */
     private ToolResult executeToolInterruptibly(
             CliTool tool, JsonNode arguments, ToolContext context, String toolName,
-            java.util.function.Function<ToolResult, Path> saveCompletion)
+            java.util.function.Function<ToolResult, Path> saveCompletion, Runnable onDetached)
             throws ToolExecutionException {
         long executionReceiptTurn = deflectionReceiptTurn.get();
         if (toolRegistry != null && toolRegistry.isProductMode()) {
             ToolResult result = executeProductToolAwaitingCompletion(tool, arguments, context, toolName);
-            recordDeflectionReceipt(toolName, String.valueOf(arguments), executionReceiptTurn);
+            recordDeflectionReceipt(toolName, String.valueOf(arguments), executionReceiptTurn, !result.isError());
             return result;
         }
         ToolContext executionContext = context.forkForToolExecution();
@@ -4730,13 +4951,16 @@ public class AgenticChatLoop {
             Consumer<String> sink = output.get();
             if (sink != null) sink.accept(line);
         }));
-        FutureTask<ToolResult> execution = new FutureTask<>(sessionContext.wrapCallable(() -> {
+        // The worker inherits the call's usage scope (opened on this thread) so model usage the
+        // tool makes there is charged to the call.
+        FutureTask<ToolResult> execution = new FutureTask<>(ModelUsageScope.bind(ModelUsageScope.current(),
+                sessionContext.wrapCallable(() -> {
             ToolResult result = toolRegistry.execute(toolName, arguments, executionContext);
             // Record real completion, never a detached acknowledgement. A late
             // old-turn worker cannot lend evidence to a newer user request.
-            recordDeflectionReceipt(toolName, String.valueOf(arguments), executionReceiptTurn);
+            recordDeflectionReceipt(toolName, String.valueOf(arguments), executionReceiptTurn, !result.isError());
             return result;
-        }));
+        })));
         Thread worker = new Thread(execution,
                 "chat-tool-" + (toolName == null ? "unknown"
                         : toolName.replaceAll("[^A-Za-z0-9_.-]", "_")));
@@ -4749,7 +4973,6 @@ public class AgenticChatLoop {
                 if (transfer != null) {
                     detached.set(true);
                     output.set(transfer.output());
-                    subagentToolPhase.set(false);
                     setBackgroundableToolPhase(false);
                     Runnable cancelDetached = () -> {
                         output.set(ignored -> { });
@@ -4757,6 +4980,7 @@ public class AgenticChatLoop {
                         execution.cancel(true);
                     };
                     detachedInvocations.add(cancelDetached);
+                    if (onDetached != null) onDetached.run();
                     transfer.detached().run();
                     Thread completion = new Thread(sessionContext.wrap(() -> {
                         ToolResult result;
@@ -5318,17 +5542,22 @@ public class AgenticChatLoop {
         return new CompactionService.ToolOutcome(rawResult.isError(), false, executed, null, null, 0);
     }
 
-    private void recordToolDetails(ToolContext toolContext, ToolCallRequest call, ToolResult result, ToolResult rawResult, long durationMs) {
+    private void recordToolDetails(ToolContext toolContext, ToolCallRequest call, ToolResult result, ToolResult rawResult,
+                                   long durationMs, ToolUsageAccounting.Invocation usage,
+                                   ToolCallUsage.ExecutionOutcome outcome) {
         try {
+            // The catalog row and the usage record share one id, so a call's detail view
+            // finds the tokens charged to it.
             ToolCallIndex.getInstance().recordWithDetails(toolContext.getSessionId(), call.name,
                     call.arguments != null ? call.arguments.toString() : "{}",
                     toolContext.getAgent() != null ? toolContext.getAgent().getName() : "kompile-agent",
                     "local-chat", result.isError(), durationMs,
                     toolContext.getWorkingDirectory() != null ? toolContext.getWorkingDirectory().toString() : null,
-                    call.id, result, rawResult);
+                    call.id, result, rawResult, usage == null ? null : usage.invocationId());
         } catch (RuntimeException ignored) {
             // Optional diagnostic persistence must not turn a completed tool into a failure.
         }
+        if (usage != null) usage.finish(result, rawResult, outcome);
     }
 
     /** Display observers are not execution gates, including on native-provider paths. */
@@ -5476,15 +5705,26 @@ public class AgenticChatLoop {
                 directLlmClient.getProviderActivityListener();
         BooleanSupplier previousCancellationCheck = directLlmClient.getCancellationCheck();
         boolean claudeCliRoute = directLlmClient.getChatConfig().isClaudeCliNative();
+        // The usage this chat journals and prices: a Claude Code CLI route is claude-code, else kompile.
+        if (sessionMetrics != null) {
+            sessionMetrics.setUsageSource(claudeCliRoute ? "claude-code" : "kompile");
+            sampleQuota(directLlmClient.getChatConfig(), false);
+        }
         // Rich provider-activity surfaces (thinking rendering, tool transcript
         // blocks, foreground tool states) work for any lane that emits the tool
         // and thinking callbacks; today that is Claude Code and OpenCode's
         // native turn bus, not the plain HTTP streaming routes.
         boolean openCodeRoute = directLlmClient.getChatConfig().isOpenCodeNative();
-        boolean providerRichActivity = claudeCliRoute || openCodeRoute;
+        // The agy (Gemini OAuth) native route streams tool and thinking callbacks
+        // like the other native lanes; without the rich surfaces its long agentic
+        // turns show nothing between "Thinking" and the answer, which reads as a
+        // dead TUI.
+        boolean agyCliRoute = directLlmClient.getChatConfig().isAgyCliNative();
+        boolean providerRichActivity = claudeCliRoute || openCodeRoute || agyCliRoute;
         String providerWaitingLabel = claudeCliRoute ? "Waiting for Claude response"
-                : openCodeRoute ? "Responding" : null;
-        DirectLlmClient.StreamResult directResult;
+                : openCodeRoute ? "Responding"
+                : agyCliRoute ? "Waiting for agy response" : null;
+        DirectLlmClient.StreamResult directResult = null;
         AtomicBoolean reconnecting = new AtomicBoolean();
         AtomicReference<CompactionProgressIndicator> providerCompaction = new AtomicReference<>();
         AtomicLong providerContextInput = new AtomicLong(lastReportedInputTokens);
@@ -5515,7 +5755,8 @@ public class AgenticChatLoop {
             if (requestProgress != null) requestProgress.recordTextDelta(progressSequence, chunk);
             thinkingRenderer.flush();
             thinkingBlock.finish();
-            markdownRenderer.accept(chunk);
+            String shown = responseHold.offer(chunk, holdingResponse());
+            if (shown != null) markdownRenderer.accept(shown);
         }));
         directLlmClient.setThinkingConsumer(sessionContext.wrapConsumer(chunk -> {
             if (chunk == null || chunk.isEmpty()) return;
@@ -5577,6 +5818,9 @@ public class AgenticChatLoop {
                     public void onToolStart(String callId, String name, String input) {
                         sessionContext.wrap(() -> {
                             if (reconnecting.getAndSet(false)) setForegroundActivity("Thinking");
+                            // Text before the turn's memory call is never shown; the agent
+                            // says it again once memory has run.
+                            responseHold.beforeTool();
                             if (providerRichActivity) {
                                 ((PresentationMarkdownRenderer) markdownRenderer).boundary();
                                 thinkingRenderer.flush();
@@ -5660,7 +5904,7 @@ public class AgenticChatLoop {
                             if (rawInput == null) rawInput = "";
                             String toolName = providerToolNames.remove(callId);
                             if (toolName == null || toolName.isBlank()) toolName = name;
-                            recordDeflectionReceipt(toolName, rawInput, requestReceiptTurn);
+                            recordDeflectionReceipt(toolName, rawInput, requestReceiptTurn, !error && exitCode == 0);
                             if (providerRichActivity) {
                                 ((PresentationMarkdownRenderer) markdownRenderer).boundary();
                                 thinkingRenderer.flush();
@@ -5732,6 +5976,46 @@ public class AgenticChatLoop {
                                 previousProviderActivityListener.onModelLimits(window, maxOutputTokens);
                             }
                         }).run();
+                    }
+
+                    @Override
+                    public void onCacheWriteTtl(long cacheWrite5m, long cacheWrite1h) {
+                        if (sessionMetrics != null) sessionMetrics.recordCacheWriteTtl(cacheWrite5m, cacheWrite1h);
+                        if (previousProviderActivityListener != null) {
+                            previousProviderActivityListener.onCacheWriteTtl(cacheWrite5m, cacheWrite1h);
+                        }
+                    }
+
+                    @Override
+                    public void onVendorCost(double usd) {
+                        if (sessionMetrics != null) sessionMetrics.recordVendorCost(usd);
+                        if (previousProviderActivityListener != null) {
+                            previousProviderActivityListener.onVendorCost(usd);
+                        }
+                    }
+
+                    @Override
+                    public void onPlanCharge(String billingSource, Double planAllowanceUsd) {
+                        if (sessionMetrics != null) sessionMetrics.recordPlanCharge(billingSource, planAllowanceUsd);
+                        if (previousProviderActivityListener != null) {
+                            previousProviderActivityListener.onPlanCharge(billingSource, planAllowanceUsd);
+                        }
+                    }
+
+                    @Override
+                    public void onUsageAccount(String account) {
+                        if (sessionMetrics != null) sessionMetrics.setUsageAccount(account);
+                        if (previousProviderActivityListener != null) {
+                            previousProviderActivityListener.onUsageAccount(account);
+                        }
+                    }
+
+                    @Override
+                    public void onServedModel(String model) {
+                        if (sessionMetrics != null) sessionMetrics.setServedModel(model);
+                        if (previousProviderActivityListener != null) {
+                            previousProviderActivityListener.onServedModel(model);
+                        }
                     }
 
                     @Override
@@ -5864,6 +6148,18 @@ public class AgenticChatLoop {
                             }
                         }).run();
                     }
+
+                    @Override
+                    public void onModelEndedTurn() {
+                        sessionContext.wrap(() -> {
+                            // If the provider keeps the turn going (a blocking Stop hook),
+                            // the held text is superseded by the answer that follows.
+                            responseHold.modelEndedTurn();
+                            if (previousProviderActivityListener != null) {
+                                previousProviderActivityListener.onModelEndedTurn();
+                            }
+                        }).run();
+                    }
                 });
         try {
             directResult = directLlmClient.streamChat(message, systemPrompt, toolDefs, directToolResults, modelOverride, attachments);
@@ -5876,6 +6172,15 @@ public class AgenticChatLoop {
             if (reconnecting.getAndSet(false)) setForegroundActivity("Thinking");
             thinkingRenderer.flush();
             thinkingBlock.finish();
+            // A failed or cancelled call ends the turn on whatever the agent said. Text before
+            // tool calls the loop runs next precedes the memory call, so it is dropped; a final
+            // answer waits for the memory mandate's verdict.
+            if (directResult == null || directResult.failed || directResult.cancelled || isCancelled()) {
+                String held = responseHold.release();
+                if (held != null) markdownRenderer.accept(held);
+            } else if (!directResult.toolCalls.isEmpty()) {
+                responseHold.discard();
+            }
             markdownRenderer.flush();
             // A cancelled turn ends before Claude Code reports the tools it interrupted.
             String unfinished = isCancelled() ? stopLabel
@@ -5891,7 +6196,6 @@ public class AgenticChatLoop {
             providerToolBlocks.clear();
             synchronized (backgroundTransferLock) {
                 claudeBackgroundableCalls.clear();
-                claudeSubagentCalls.clear();
             }
             notifyBackgroundEligibility();
             } finally {

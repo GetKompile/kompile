@@ -48,9 +48,24 @@ public class AgentConfig {
     private final String thinkingOverride; // explicit provider-native thinking/effort override
     private final String providerOverride; // explicit Kompile chat provider override (null = configured route)
     private final String authenticationMethodOverride; // request-local auth route, not a credential
+    private final String credentialOverride; // stored credential NAME this subagent bills (never a secret)
     private final boolean isCustom; // loaded from .kompile/agents/ file
     private final String roleName; // optional role to apply to this agent
     private final String workflowParticipant; // workflow participant this subagent runs as (null = none)
+    /** E1: cumulative billed-equivalent token ceiling for this subagent run (null = harness default). */
+    private final Long tokenBudget;
+    /** Dollar ceiling on priced spend for this subagent run (null = harness default; 0 = off). */
+    private final Double costBudgetUsd;
+    /** E1: max request-context size before a forced checkpoint (null = harness default). */
+    private final Long contextCeilingTok;
+    /** E1: BILLED_EQUIVALENT (default) or RAW usage accounting. */
+    private final String budgetComponents;
+    /**
+     * Tools the dispatcher chose to have loaded from the first request (null = the configured
+     * default, {@code /subagent-config preload-tools}). Every other tool stays behind the route's
+     * tool loader. See {@link SubagentToolPreload}.
+     */
+    private final List<String> preloadTools;
 
     private AgentConfig(Builder builder) {
         this.name = builder.name;
@@ -67,9 +82,15 @@ public class AgentConfig {
         this.thinkingOverride = builder.thinkingOverride;
         this.providerOverride = builder.providerOverride;
         this.authenticationMethodOverride = builder.authenticationMethodOverride;
+        this.credentialOverride = builder.credentialOverride;
         this.isCustom = builder.isCustom;
         this.roleName = builder.roleName;
         this.workflowParticipant = builder.workflowParticipant;
+        this.tokenBudget = builder.tokenBudget;
+        this.costBudgetUsd = builder.costBudgetUsd;
+        this.contextCeilingTok = builder.contextCeilingTok;
+        this.budgetComponents = builder.budgetComponents;
+        this.preloadTools = builder.preloadTools;
     }
 
     public String getName() { return name; }
@@ -86,9 +107,15 @@ public class AgentConfig {
     public String getThinkingOverride() { return thinkingOverride; }
     public String getProviderOverride() { return providerOverride; }
     public String getAuthenticationMethodOverride() { return authenticationMethodOverride; }
+    public String getCredentialOverride() { return credentialOverride; }
     public boolean isCustom() { return isCustom; }
     public String getRoleName() { return roleName; }
     public String getWorkflowParticipant() { return workflowParticipant; }
+    public Long getTokenBudget() { return tokenBudget; }
+    public Double getCostBudgetUsd() { return costBudgetUsd; }
+    public Long getContextCeilingTok() { return contextCeilingTok; }
+    public String getBudgetComponents() { return budgetComponents; }
+    public List<String> getPreloadTools() { return preloadTools; }
 
     /**
      * Check if a specific model is allowed for this agent.
@@ -130,8 +157,12 @@ public class AgentConfig {
                 .allowedModels(allowedModels).modelOverride(modelOverride)
                 .thinkingOverride(thinkingOverride).providerOverride(providerOverride)
                 .authenticationMethodOverride(authenticationMethodOverride)
+                .credentialOverride(credentialOverride)
                 .isCustom(isCustom).roleName(roleName)
-                .workflowParticipant(workflowParticipant);
+                .workflowParticipant(workflowParticipant)
+                .tokenBudget(tokenBudget).costBudgetUsd(costBudgetUsd).contextCeilingTok(contextCeilingTok)
+                .budgetComponents(budgetComponents)
+                .preloadTools(preloadTools);
     }
 
     public static class Builder {
@@ -149,9 +180,15 @@ public class AgentConfig {
         private String thinkingOverride = null;
         private String providerOverride = null;
         private String authenticationMethodOverride = null;
+        private String credentialOverride = null;
         private boolean isCustom = false;
         private String roleName = null;
         private String workflowParticipant = null;
+        private Long tokenBudget = null;
+        private Double costBudgetUsd = null;
+        private Long contextCeilingTok = null;
+        private String budgetComponents = null;
+        private List<String> preloadTools = null;
 
         public Builder(String name) {
             this.name = name;
@@ -223,6 +260,11 @@ public class AgentConfig {
             return this;
         }
 
+        public Builder credentialOverride(String credentialName) {
+            this.credentialOverride = credentialName == null || credentialName.isBlank() ? null : credentialName.trim();
+            return this;
+        }
+
         public Builder isCustom(boolean isCustom) {
             this.isCustom = isCustom;
             return this;
@@ -237,6 +279,35 @@ public class AgentConfig {
             this.workflowParticipant = workflowParticipant;
             return this;
         }
+
+        /** E1 dispatch fields: null values fall back to the harness config defaults. */
+        public Builder tokenBudget(Long tokenBudget) {
+            this.tokenBudget = tokenBudget;
+            return this;
+        }
+
+        /** Dollar ceiling dispatch field: null falls back to the harness default; can only lower it. */
+        public Builder costBudgetUsd(Double costBudgetUsd) {
+            this.costBudgetUsd = costBudgetUsd;
+            return this;
+        }
+
+        public Builder contextCeilingTok(Long contextCeilingTok) {
+            this.contextCeilingTok = contextCeilingTok;
+            return this;
+        }
+
+        public Builder budgetComponents(String budgetComponents) {
+            this.budgetComponents = budgetComponents;
+            return this;
+        }
+
+        /** The dispatcher's preload choice; null keeps the configured default. */
+        public Builder preloadTools(List<String> preloadTools) {
+            this.preloadTools = preloadTools == null ? null : List.copyOf(preloadTools);
+            return this;
+        }
+
 
         public AgentConfig build() {
             return new AgentConfig(this);

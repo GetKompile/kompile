@@ -4,6 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { Subscription } from 'rxjs';
 import { CommandEventData, CommandModelEntry, CommandOutcome } from '@shared/models/api-models';
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
+import { suggestedCliAuthProvider } from '../cli-terminal-console/cli-terminal-console.component';
 
 /** The former configuration-dialog model picker, kept on the conversation surface. */
 @Component({
@@ -39,6 +40,12 @@ import { LocalAgentChatService } from '@shared/services/local-agent-chat.service
       </label>
       <span *ngIf="thinkingMenu?.note">{{ thinkingMenu?.note }}</span>
       <span *ngIf="modelMenu?.note && !loading" role="status" data-testid="model-catalog-note">{{ modelMenu?.note }}</span>
+      <button *ngIf="!loading && disconnectedAuthProvider !== null && authRequested.observed"
+        type="button" class="auth-action-btn" data-testid="model-catalog-auth-btn"
+        (click)="requestAuth()" [disabled]="busy"
+        [title]="'Open Provider Accounts & Sign-In' + (disconnectedAuthProvider ? ' for ' + disconnectedAuthProvider : '')">
+        {{ disconnectedAuthProvider ? 'Sign in (' + disconnectedAuthProvider + ')' : 'Sign in' }}
+      </button>
       <button type="button" (click)="refreshModels()" [disabled]="busy || loading" aria-label="Refresh model catalog">↻</button>
       <span *ngIf="loading" role="status">Loading models…</span>
       <span *ngIf="loadError" role="alert">{{ loadError }}</span>
@@ -73,6 +80,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   @Input() outcome: CommandOutcome | null = null;
   @Output() modelSelected = new EventEmitter<string>();
   @Output() thinkingSelected = new EventEmitter<string>();
+  @Output() authRequested = new EventEmitter<string>();
   thinkingMenu: CommandEventData | null = null;
   thinkingChoice = '';
   @ViewChild('modelSelect') private modelSelect?: ElementRef<HTMLSelectElement>;
@@ -170,6 +178,19 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   }
 
   refreshModels(): void { this.fetchModels(); }
+
+  get disconnectedAuthProvider(): string | null {
+    const vendor = this.selectedVendor || this.currentVendor();
+    const fromNote = suggestedCliAuthProvider(this.modelMenu?.note, vendor);
+    if (fromNote !== null) return fromNote;
+    return suggestedCliAuthProvider(this.loadError, vendor);
+  }
+
+  requestAuth(): void {
+    const provider = this.disconnectedAuthProvider;
+    if (provider === null) return;
+    this.authRequested.emit(provider);
+  }
 
   /** Reuse the same vendor-scoped /model argument as the former dialog; ids come only from the live catalog. */
   selectModel(modelId: string): void {

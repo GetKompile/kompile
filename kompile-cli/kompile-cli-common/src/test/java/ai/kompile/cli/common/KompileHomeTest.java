@@ -39,7 +39,7 @@ class KompileHomeTest {
     @Test
     void configDirectoryDefaultsToHomeWhenPropertyUnset() {
         System.clearProperty("kompile.data.dir");
-        File expected = new File(new File(System.getProperty("user.home"), ".kompile"), "config");
+        File expected = new File(KompileHome.homeDirectory(), "config");
         assertEquals(expected, KompileHome.configDirectory());
         assertEquals(KompileHome.homeDirectory(), KompileHome.resolvedHomeDirectory());
     }
@@ -105,5 +105,27 @@ class KompileHomeTest {
         System.setProperty("kompile.data.dir", "/tmp/kompile-proj");
         System.setProperty("kompile.llm.cache.dir", "/tmp/custom-llm-cache");
         assertEquals(new File("/tmp/custom-llm-cache"), KompileHome.llmCacheDirectory());
+    }
+
+    @Test
+    void resolvesTrustedOsMountSymlinkInUserHomeLikeBazzite(@TempDir Path tempDir) throws Exception {
+        Path varHome = Files.createDirectories(tempDir.resolve("var/home"));
+        Path realUserHome = Files.createDirectories(varHome.resolve("bazzite"));
+        Path homeMount = Files.createSymbolicLink(tempDir.resolve("home"), varHome);
+
+        Path resolved = KompileHome.resolveUserHome(
+                homeMount.resolve("bazzite").toString(),
+                realUserHome.toString(),
+                homeMount::equals);
+        assertEquals(realUserHome.toRealPath(), resolved);
+
+        // Fallback to $HOME only when user.home is missing or Java's "?" sentinel.
+        assertEquals(realUserHome.toRealPath(),
+                KompileHome.resolveUserHome("?", homeMount.resolve("bazzite").toString(), homeMount::equals));
+
+        // Synthetic non-existent test user.home must NOT leak into real $HOME.
+        Path synthetic = tempDir.resolve("synthetic-home-not-created");
+        assertEquals(synthetic.toAbsolutePath().normalize(),
+                KompileHome.resolveUserHome(synthetic.toString(), realUserHome.toString(), homeMount::equals));
     }
 }

@@ -62,10 +62,15 @@ public final class ChatSessionStateStore {
      * a provider predates vendor switching and applies to the configured provider).
      */
     public record SessionState(int schemaVersion, String sessionId, String workingDirectory,
-                               String model, String role, String updatedAt, String provider, String thinking) {
+                               String model, String role, String updatedAt, String provider, String thinking,
+                               Boolean planMode) {
         public SessionState(int schemaVersion, String sessionId, String workingDirectory,
                             String model, String role, String updatedAt, String provider) {
-            this(schemaVersion, sessionId, workingDirectory, model, role, updatedAt, provider, null);
+            this(schemaVersion, sessionId, workingDirectory, model, role, updatedAt, provider, null, null);
+        }
+        public SessionState(int schemaVersion, String sessionId, String workingDirectory,
+                            String model, String role, String updatedAt, String provider, String thinking) {
+            this(schemaVersion, sessionId, workingDirectory, model, role, updatedAt, provider, thinking, null);
         }
     }
 
@@ -126,7 +131,46 @@ public final class ChatSessionStateStore {
                 ? root.path("provider").asText() : null;
         return new SessionState(root.path("schemaVersion").asInt(), root.path("sessionId").asText(),
                 recordedDirectory, model, role, updatedAt, provider,
-                root.path("thinking").isTextual() ? root.path("thinking").asText() : null);
+                root.path("thinking").isTextual() ? root.path("thinking").asText() : null,
+                root.path("planMode").isBoolean() ? root.get("planMode").asBoolean() : null);
+    }
+
+    /** Whether web {@code /plan} turned planning mode on for this session (off when never set). */
+    public boolean loadPlanMode(String sessionId, Path workingDirectory) {
+        SessionState state = load(sessionId, workingDirectory);
+        return state != null && Boolean.TRUE.equals(state.planMode());
+    }
+
+    /** Atomically persist the session's planning-mode toggle, preserving every other field. */
+    public SaveResult updatePlanMode(String sessionId, Path workingDirectory, boolean planMode) {
+        Objects.requireNonNull(workingDirectory, "workingDirectory");
+        Path file = stateFile(sessionId);
+        if (file == null) return new SaveResult(false, null);
+        try {
+            Files.createDirectories(stateDirectory);
+        } catch (IOException e) {
+            return new SaveResult(false, load(sessionId, workingDirectory));
+        }
+        Path lockFile = stateDirectory.resolve(sessionId + ".lock");
+        try (FileChannel lockChannel = FileChannel.open(lockFile,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
+            FileLock lock = tryLockWithRetry(lockChannel);
+            if (lock == null) return new SaveResult(false, load(sessionId, workingDirectory));
+            try {
+                SessionState current = load(sessionId, workingDirectory);
+                SessionState next = new SessionState(SCHEMA_VERSION, sessionId,
+                        current != null ? current.workingDirectory() : normalize(workingDirectory).toString(),
+                        current == null ? null : current.model(), current == null ? null : current.role(),
+                        java.time.Instant.now().toString(), current == null ? null : current.provider(),
+                        current == null ? null : current.thinking(), planMode);
+                writeAtomically(file, next);
+                return new SaveResult(true, next);
+            } finally {
+                lock.release();
+            }
+        } catch (Exception ignored) {
+            return new SaveResult(false, load(sessionId, workingDirectory));
+        }
     }
 
     private static boolean isKnownSchemaVersion(int version) {
@@ -215,7 +259,8 @@ public final class ChatSessionStateStore {
                         java.time.Instant.now().toString(),
                         preservedProvider,
                         current != null && model.trim().equals(current.model())
-                                && Objects.equals(preservedProvider, current.provider()) ? current.thinking() : null);
+                                && Objects.equals(preservedProvider, current.provider()) ? current.thinking() : null,
+                        current == null ? null : current.planMode());
                 writeAtomically(file, next);
                 return new SaveResult(true, next);
             } finally {
@@ -266,7 +311,7 @@ public final class ChatSessionStateStore {
                     return new SaveResult(true, null);
                 }
                 SessionState next = new SessionState(SCHEMA_VERSION, sessionId, current.workingDirectory(),
-                        null, current.role(), java.time.Instant.now().toString(), null, null);
+                        null, current.role(), java.time.Instant.now().toString(), null, null, current.planMode());
                 writeAtomically(file, next);
                 return new SaveResult(true, next);
             } finally {
@@ -311,7 +356,8 @@ public final class ChatSessionStateStore {
                         thinking ? (current == null ? null : current.role()) : selection,
                         java.time.Instant.now().toString(),
                         current == null ? null : current.provider(),
-                        thinking ? selection : (current == null ? null : current.thinking()));
+                        thinking ? selection : (current == null ? null : current.thinking()),
+                        current == null ? null : current.planMode());
                 writeAtomically(file, next);
                 return new SaveResult(true, next);
             } finally {
@@ -333,6 +379,7 @@ public final class ChatSessionStateStore {
         root.put("updatedAt", next.updatedAt());
         root.put("provider", next.provider() == null ? "" : next.provider());
         if (next.thinking() != null) root.put("thinking", next.thinking());
+        if (next.planMode() != null) root.put("planMode", next.planMode());
         writeAtomically(file, root);
     }
 

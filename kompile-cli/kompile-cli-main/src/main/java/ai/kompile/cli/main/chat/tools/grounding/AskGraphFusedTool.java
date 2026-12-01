@@ -55,9 +55,10 @@ public class AskGraphFusedTool implements CliTool {
 
     @Override
     public String description() {
-        return "Explain a target from the graph backend's evidence. Managed backends fuse applicable reasoning "
-                + "engines; locally it reports retrieval-only evidence, never a fused confidence. Optional "
-                + "chatModel.provider/modelId adds host-native interpretation, clearly separate from engine results.";
+        return "Explain a target by fusing multi-modal graph evidence (5-channel dossier, QBAF argumentation, "
+                + "Belnap inconsistency detection, and Subjective Logic / PCR5 high-conflict fusion locally; "
+                + "all server engines in managed mode). Optional chatModel.provider/modelId adds host-native "
+                + "interpretation, clearly separate from engine results.";
     }
 
     @Override
@@ -94,8 +95,8 @@ public class AskGraphFusedTool implements CliTool {
 
     @Override
     public String compactHint() {
-        return "Explain a target (atom key, entity id or question). Managed backends fuse all applicable reasoning "
-                + "engines; locally it returns retrieval evidence only, never a fused confidence.";
+        return "Fused multi-modal explanation for an atom, entity, or question (local QBAF + PCR5/SL fusion "
+                + "and Belnap conflict check; server fuses all backend engines).";
     }
 
     @Override

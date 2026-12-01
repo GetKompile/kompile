@@ -25,6 +25,8 @@ import { ProjectPageComponent } from './components/project-page/project-page.com
 import { GraphPageComponent } from './components/graph-page/graph-page.component';
 import { ChatSettingsComponent } from './components/settings/chat-settings.component';
 import { InsightsPageComponent } from './components/insights-page/insights-page.component';
+import { ProcessesPageComponent } from './components/processes-page/processes-page.component';
+import { SourcesPageComponent } from './components/sources-page/sources-page.component';
 import { FactSheetPageComponent } from '@shared/components/fact-sheet-page/fact-sheet-page.component';
 
 /**
@@ -51,6 +53,8 @@ export const routes: Routes = [
   { path: 'fact-sheets', component: FactSheetPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Fact Sheets' },
   { path: 'graph',       component: GraphPageComponent,    canActivate: [productChatRouteGuard], title: 'Kompile Chat — Graph' },
   { path: 'insights',    component: InsightsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Insights' },
+  { path: 'processes',   component: ProcessesPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Processes & Subagents' },
+  { path: 'sources',     component: SourcesPageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Sources & Peers' },
   { path: 'settings',    component: ChatSettingsComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Connections' },
 
   // ── Legacy path redirects ────────────────────────────────────────────────

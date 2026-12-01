@@ -63,6 +63,22 @@ class LspServerManagerCleanupTest {
         }
     }
 
+    @Test void childThatDiesDuringStartupFailsFastWithItsExitCode() throws Exception {
+        try (var fixture = new Fixture()) {
+            when(fixture.server.initialize(any())).thenReturn(new CompletableFuture<>());
+            when(fixture.child.isAlive()).thenReturn(false);
+            when(fixture.child.exitValue()).thenReturn(1);
+
+            long started = System.nanoTime();
+            var failure = assertThrows(LspException.class, () -> startConnection(60_000));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+
+            assertTrue(failure.getMessage().contains("exited during startup (code 1)"), failure.getMessage());
+            assertTrue(elapsedMs < 10_000, "must not wait out the 60s startup budget: " + elapsedMs + "ms");
+            verify(fixture.listening).cancel(true);
+        }
+    }
+
     @Test void cleanupFailureIsSuppressedOnInitializeFailure() throws Exception {
         try (var fixture = new Fixture()) {
             when(fixture.server.initialize(any())).thenReturn(
@@ -93,12 +109,16 @@ class LspServerManagerCleanupTest {
     }
 
     private LspServerConnection startConnection() throws Throwable {
+        return startConnection(1);
+    }
+
+    private LspServerConnection startConnection(long startupTimeoutMs) throws Throwable {
         // Invoke just the private ownership boundary: no singleton, reaper or shutdown hook.
         var manager = mock(LspServerManager.class);
         var method = LspServerManager.class.getDeclaredMethod("startConnection", LspServerConfig.class, Path.class);
         method.setAccessible(true);
         var cfg = LspServerConfig.builder("java").command(List.of("mock-lsp"))
-                .startupTimeoutMs(1).build();
+                .startupTimeoutMs(startupTimeoutMs).build();
         try {
             return (LspServerConnection) method.invoke(manager, cfg, tmp);
         } catch (InvocationTargetException e) {
@@ -126,6 +146,8 @@ class LspServerManagerCleanupTest {
             when(child.getOutputStream()).thenReturn(OutputStream.nullOutputStream());
             when(child.getErrorStream()).thenReturn(InputStream.nullInputStream());
             when(child.waitFor(3, TimeUnit.SECONDS)).thenReturn(true);
+            // A live child unless a test says otherwise (startup watches for an early exit).
+            when(child.isAlive()).thenReturn(true);
             builders = mockConstruction(ProcessBuilder.class, (builder, context) -> when(builder.start()).thenReturn(child));
             launchers = mockStatic(LSPLauncher.class);
             launchers.when(() -> LSPLauncher.createClientLauncher(any(), any(), any())).thenReturn(launcher);

@@ -61,8 +61,16 @@ public final class SyncSession implements AutoCloseable {
     private SyncPlan plan;
     private int nextRequestId = 10;
     private String remoteMountIdentity;
+    private String remoteHomeId = "";
+    private String remotePlatform = "";
+    private String remoteBackendProfile = "";
+    private String remoteCliVersion = "";
 
     String remoteMountIdentity() { return remoteMountIdentity; }
+    String remoteHomeId() { return remoteHomeId; }
+    String remotePlatform() { return remotePlatform; }
+    String remoteBackendProfile() { return remoteBackendProfile; }
+    String remoteCliVersion() { return remoteCliVersion; }
 
     public SyncSession(SyncTransport transport,
                        Map<String, List<SyncEntry>> localInventory,
@@ -107,6 +115,10 @@ public final class SyncSession implements AutoCloseable {
                     + " (expected " + SyncCatalog.PROTOCOL + " v" + SyncCatalog.PROTOCOL_VERSION + ")");
         }
         remoteMountIdentity = response.path("mountIdentity").asText("");
+        remoteHomeId = response.path("homeId").asText("");
+        remotePlatform = response.path("platform").asText("");
+        remoteBackendProfile = response.path("backendProfile").asText("");
+        remoteCliVersion = response.path("cliVersion").asText("");
         return response.path("hostname").asText(transport.describe());
     }
 
@@ -223,6 +235,9 @@ public final class SyncSession implements AutoCloseable {
         } else {
             node.put("sha256", entry.sha256());
             node.put("size", entry.size());
+            if (entry.executable()) {
+                node.put("executable", true);
+            }
         }
         return node;
     }

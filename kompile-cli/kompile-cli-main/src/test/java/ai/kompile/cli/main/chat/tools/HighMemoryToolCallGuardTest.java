@@ -40,6 +40,7 @@ import java.util.function.Function;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HighMemoryToolCallGuardTest {
@@ -53,6 +54,18 @@ class HighMemoryToolCallGuardTest {
     @AfterEach
     void tearDown() {
         managers.forEach(CoordinationStateManager::shutdown);
+    }
+
+    @Test
+    void blockReasonKindTellsLaneFromCapacityFromQueue() {
+        assertEquals("capacity", HighMemoryToolCallGuard.reservationBlockKind("ram: needs 8 GB, 4 GB of 16 GB free under budget"));
+        assertEquals("capacity", HighMemoryToolCallGuard.reservationBlockKind("gpu 1: needs 5 GB, 2 GB free under budget"));
+        assertEquals("reservation", HighMemoryToolCallGuard.reservationBlockKind(
+                "blocked by the reservation of s (BUILD, queued 12 min): ram: needs 4 GB"));
+        assertEquals("queue", HighMemoryToolCallGuard.reservationBlockKind(
+                "1 session(s) are queued ahead for the high-memory lane; next is s"));
+        assertEquals("lane", HighMemoryToolCallGuard.reservationBlockKind(
+                "a conflicting high-memory activity holds lane(s) build:cuda"));
     }
 
     @Test
@@ -446,6 +459,110 @@ class HighMemoryToolCallGuardTest {
         assertFalse(guard.inspectToolCall("bash", args, context(mine)).isError());
         var ready = mine.activityWaits().await(mine.getSessionId(), wait.waitId(), 5_000L, () -> false);
         assertEquals(ai.kompile.cli.main.coordination.ActivityWaitRegistry.State.READY, ready.state());
+    }
+
+    @Test
+    void processOnDifferentLaneDoesNotBlock() throws Exception {
+        CoordinationStateManager peer = manager("peer", tempDir.resolve("project"));
+        CoordinationStateManager mine = manager("mine", tempDir.resolve("project"));
+        writeLanePolicy(tempDir.resolve("project"));
+        peer.publishProcess("proc-cuda", "bash tools/native_build.sh cuda t", "cuda build",
+                ProcessHandle.current().pid(), "RUNNING", null, "peer-agent",
+                null, null, Instant.now(), null, null, "high", List.of("build:cuda"));
+        AtomicInteger executions = new AtomicInteger();
+        CliTool guarded = guard(mine, admittedCapacity()).wrap(
+                tool("bash", ignored -> {
+                    executions.incrementAndGet();
+                    return ToolResult.success("cpu build ran");
+                }));
+
+        ToolResult result = guarded.execute(
+                mapper.createObjectNode().put("command", "bash tools/native_build.sh cpu t"), context(mine));
+
+        assertFalse(result.isError());
+        assertEquals(1, executions.get());
+    }
+
+    @Test
+    void processOnSameLaneBlocks() throws Exception {
+        CoordinationStateManager peer = manager("peer", tempDir.resolve("project"));
+        CoordinationStateManager mine = manager("mine", tempDir.resolve("project"));
+        writeLanePolicy(tempDir.resolve("project"));
+        peer.publishProcess("proc-cuda", "bash tools/native_build.sh cuda t", "cuda build",
+                ProcessHandle.current().pid(), "RUNNING", null, "peer-agent",
+                null, null, Instant.now(), null, null, "high", List.of("build:cuda"));
+        AtomicInteger executions = new AtomicInteger();
+        CliTool guarded = guard(mine, admittedCapacity()).wrap(
+                tool("bash", ignored -> {
+                    executions.incrementAndGet();
+                    return ToolResult.success("should not run");
+                }));
+
+        ToolResult result = guarded.execute(
+                mapper.createObjectNode().put("command", "bash tools/native_build.sh cuda t"), context(mine));
+
+        assertTrue(result.isError());
+        assertTrue(result.getOutput().contains("before any work started"));
+        assertEquals(0, executions.get());
+    }
+
+    @Test
+    void legacyProcessWithoutLanesBlocksEverything() throws Exception {
+        CoordinationStateManager peer = manager("peer", tempDir.resolve("project"));
+        CoordinationStateManager mine = manager("mine", tempDir.resolve("project"));
+        writeLanePolicy(tempDir.resolve("project"));
+        // The 13-argument publish carries no lanes, the shape of a legacy entry: it normalizes to "*".
+        peer.publishProcess("proc-legacy", "bash tools/native_build.sh cuda t", "legacy build",
+                ProcessHandle.current().pid(), "RUNNING", null, "peer-agent",
+                null, null, Instant.now(), null, null, "high");
+        AtomicInteger executions = new AtomicInteger();
+        CliTool guarded = guard(mine, admittedCapacity()).wrap(
+                tool("bash", ignored -> {
+                    executions.incrementAndGet();
+                    return ToolResult.success("should not run");
+                }));
+
+        ToolResult result = guarded.execute(
+                mapper.createObjectNode().put("command", "bash tools/native_build.sh cpu t"), context(mine));
+
+        assertTrue(result.isError());
+        assertTrue(result.getOutput().contains("before any work started"));
+        assertEquals(0, executions.get());
+    }
+
+    @Test
+    void buildToolIsAdmittedLikeBash() throws Exception {
+        // The build enforcer bans mvn/gradle through bash/process and sends them to the build tool;
+        // an unguarded build tool would run every Maven build past every lane and budget.
+        CoordinationStateManager peer = manager("peer", tempDir.resolve("project"));
+        CoordinationStateManager mine = manager("mine", tempDir.resolve("project"));
+        peer.publishProcess("proc-legacy", "bash tools/native_build.sh cuda t", "legacy build",
+                ProcessHandle.current().pid(), "RUNNING", null, "peer-agent",
+                null, null, Instant.now(), null, null, "high");
+        AtomicInteger executions = new AtomicInteger();
+        CliTool build = tool("build", ignored -> {
+            executions.incrementAndGet();
+            return ToolResult.success("should not run");
+        });
+        CliTool guarded = guard(mine, admittedCapacity()).wrap(build);
+
+        ToolResult result = guarded.execute(mapper.createObjectNode()
+                .put("command", "mvn -pl :module install").put("description", "install"), context(mine));
+
+        assertNotSame(build, guarded);
+        assertTrue(result.isError());
+        assertTrue(result.getOutput().contains("before any work started"));
+        assertEquals(0, executions.get());
+    }
+
+    /** Overrides the manager's default-high policy with a lane-producing bash rule for this project. */
+    private static void writeLanePolicy(Path project) throws Exception {
+        Path policyDir = project.resolve(".kompile");
+        Files.createDirectories(policyDir);
+        Files.writeString(policyDir.resolve("resource-policy.json"),
+                "{\"defaultClass\":\"high\",\"unknownShellClass\":\"high\",\"rules\":["
+                        + "{\"id\":\"native-build-lanes\",\"tool\":\"bash\",\"class\":\"weighted\","
+                        + "\"lanes\":[\"build:${argv[0]}\"],\"all\":[]}]}");
     }
 
     private CoordinationStateManager manager(String session, Path project) throws Exception {

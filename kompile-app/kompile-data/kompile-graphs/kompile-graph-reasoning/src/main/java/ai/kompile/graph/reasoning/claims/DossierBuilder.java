@@ -68,7 +68,7 @@ import java.util.Objects;
  *   <li>Ciampaglia et al. (2015) "Computational Fact-Checking from Knowledge Networks,"
  *       <em>PLoS ONE</em> — Knowledge Linker PATH evidence.</li>
  *   <li>Shiralkar et al. (2017) "Finding Streams in Knowledge Graphs to Support Fact-Checking,"
- *       <em>WSDM 2019</em> — ExFaKT supporting + refuting chains framing.</li>
+ *       <em>IEEE ICDM 2017</em> (doi:10.1109/ICDM.2017.105) — supporting + refuting chains framing.</li>
  * </ul>
  */
 public final class DossierBuilder {

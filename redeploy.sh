@@ -4,6 +4,9 @@
 #
 #   ./redeploy.sh                          # installed lane, CLI jars only
 #   ./redeploy.sh cuda-12.9                # switch lane, CLI jars only
+#   ./redeploy.sh --harness                # fast slim backend-agnostic CLI harness only
+#   ./redeploy.sh --harness --chat-harness # slim CLI harness + slim chat webapp (no ND4J)
+#   ./redeploy.sh --local-runtime          # backend-coupled local runtime companion jar
 #   ./redeploy.sh --chat --serving         # installed lane, add chat/serving
 #   ./redeploy.sh --all                    # cli + chat + serving
 #   ./redeploy.sh --check                  # dry-run: show plan, build nothing
@@ -58,6 +61,10 @@ BACKUP_DIR="${INSTALL_DIR}/backups/lib"
 KEEP_BACKUPS="${KOMPILE_REDEPLOY_KEEP_BACKUPS:-1}"
 BACKEND_ARG=""
 DO_CLI=true
+EXPLICIT_SCOPE=false
+DO_HARNESS=false
+DO_CHAT_HARNESS=false
+DO_LOCAL_RUNTIME=false
 DO_CHAT=false
 DO_SERVING=false
 SKIP_BUILD=false
@@ -75,12 +82,15 @@ usage() {
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --cli)          DO_CLI=true; shift ;;
-        --chat)         DO_CHAT=true; shift ;;
-        --serving)      DO_SERVING=true; shift ;;
-        --all)          DO_CLI=true; DO_CHAT=true; DO_SERVING=true; shift ;;
-        --skip-build)   SKIP_BUILD=true; shift ;;
-        --check)        DRY_RUN=true; shift ;;
+        --cli)           DO_CLI=true; EXPLICIT_SCOPE=true; shift ;;
+        --harness)       DO_HARNESS=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
+        --chat-harness)  DO_CHAT_HARNESS=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
+        --local-runtime) DO_LOCAL_RUNTIME=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
+        --chat)          DO_CHAT=true; EXPLICIT_SCOPE=true; shift ;;
+        --serving)       DO_SERVING=true; EXPLICIT_SCOPE=true; shift ;;
+        --all)           DO_CLI=true; DO_CHAT=true; DO_SERVING=true; EXPLICIT_SCOPE=true; shift ;;
+        --skip-build)    SKIP_BUILD=true; shift ;;
+        --check)         DRY_RUN=true; shift ;;
         --allow-lane-switch) ALLOW_LANE_SWITCH=true; shift ;;
         -D*)            EXTRA_MVN_ARGS+=("$1"); shift ;;
         -h|--help)      usage 0 ;;
@@ -112,9 +122,17 @@ esac
 
 # ── Lane selection ───────────────────────────────────────────────────────────
 
+NEEDS_BACKEND=false
+if [ "${DO_CLI}" = true ] || [ "${DO_LOCAL_RUNTIME}" = true ] || [ "${DO_CHAT}" = true ] || [ "${DO_SERVING}" = true ]; then
+    NEEDS_BACKEND=true
+fi
+
 # Explicit backend wins. Otherwise the installed dist tells us the truth: this
 # script must NEVER build a lane the launcher would refuse to run.
-if [ -n "${BACKEND_ARG}" ]; then
+if [ "${NEEDS_BACKEND}" = false ]; then
+    BACKEND_PROFILE="${BACKEND_ARG:-none}"
+    ND4J_BACKEND=""
+elif [ -n "${BACKEND_ARG}" ]; then
     BACKEND_PROFILE="${BACKEND_ARG}"
 elif [ -f "${DIST_INFO}" ]; then
     BACKEND_PROFILE="$(sed -n 's/.*"backendProfile"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${DIST_INFO}" | head -1)"
@@ -131,6 +149,7 @@ else
     echo "NOTE: no backend argument and no ${DIST_INFO} — defaulting to cpu (nd4j-native)." >&2
 fi
 
+if [ "${NEEDS_BACKEND}" = true ]; then
 case "${BACKEND_PROFILE}" in
     ""|cpu)            ND4J_BACKEND="nd4j-native" ;;
     cpu-*)             ND4J_BACKEND="nd4j-native" ;;
@@ -148,6 +167,7 @@ case "${BACKEND_PROFILE}" in
         exit 1
         ;;
 esac
+fi
 
 # When the caller picks an explicit lane, refuse to overlay a differently-laned
 # installation by default (mixed lanes in ~/.kompile/lib are how CUDA jars end
@@ -182,6 +202,21 @@ if [ "${DO_CLI}" = true ]; then
         "kompile-cli/kompile-cli-remote/target|*-exec.jar|kompile-remote.jar|remote"
     )
 fi
+if [ "${DO_HARNESS}" = true ]; then
+    JAR_SPECS+=(
+        "kompile-cli/kompile-cli-harness/target|*-shaded.jar|kompile-cli.jar|remote"
+    )
+fi
+if [ "${DO_CHAT_HARNESS}" = true ]; then
+    JAR_SPECS+=(
+        "kompile-app/kompile-app-parent/kompile-app-chat-harness/target|*-exec.jar|kompile-chat-harness.jar|server"
+    )
+fi
+if [ "${DO_LOCAL_RUNTIME}" = true ]; then
+    JAR_SPECS+=(
+        "kompile-cli/kompile-local-runtime/target|*-shaded.jar|kompile-local-runtime.jar|companion"
+    )
+fi
 if [ "${DO_CHAT}" = true ]; then
     JAR_SPECS+=(
         "kompile-app/kompile-app-parent/kompile-app-chat/target|*-exec.jar|kompile-chat.jar|server"
@@ -204,7 +239,7 @@ echo "  Repo:        ${REPO}"
 echo "  Install:     ${INSTALL_DIR}"
 echo "  Backend:     ${BACKEND_PROFILE:-cpu (none)}  →  ${ND4J_BACKEND:-<no nd4j>}"
 [ "${LANE_SWITCH}" = true ] && echo "  ⚠ lane switch: installed lane is ${INSTALLED_PROFILE}; pass --allow-lane-switch if intended" && exit 1
-echo "  Scope:       cli=$DO_CLI chat=$DO_CHAT serving=$DO_SERVING"
+echo "  Scope:       cli=$DO_CLI harness=$DO_HARNESS chat-harness=$DO_CHAT_HARNESS local-runtime=$DO_LOCAL_RUNTIME chat=$DO_CHAT serving=$DO_SERVING"
 echo ""
 
 # ── Module derivation ────────────────────────────────────────────────────────
@@ -222,11 +257,14 @@ done
 
 # ── Build ────────────────────────────────────────────────────────────────────
 
-MAVEN_LANE_ARGS=(
-    "-Dnd4j.backend=${ND4J_BACKEND}"
-    "-Dkompile.backend=${BACKEND_PROFILE}"
-    "-Djavacpp.platform=${PLATFORM}"
-)
+MAVEN_LANE_ARGS=()
+if [ -n "${ND4J_BACKEND}" ]; then
+    MAVEN_LANE_ARGS+=(
+        "-Dnd4j.backend=${ND4J_BACKEND}"
+        "-Dkompile.backend=${BACKEND_PROFILE}"
+        "-Djavacpp.platform=${PLATFORM}"
+    )
+fi
 
 # ── One redeploy per checkout at a time ──────────────────────────────────────
 
@@ -464,6 +502,7 @@ deploy_one() {
     echo "  deployed: ${INSTALL_DIR}/lib/${name} ($(du -h "${INSTALL_DIR}/lib/${name}" | cut -f1))"
 }
 
+mkdir -p "${INSTALL_DIR}/lib" "${INSTALL_DIR}/bin"
 echo ""
 echo "── Deploying (atomic swap; running sessions keep the old inode) ──"
 for entry in "${PLAN[@]}"; do
@@ -472,17 +511,20 @@ for entry in "${PLAN[@]}"; do
 done
 
 # A JVM-tier install's bin/kompile is the dist launcher script, which carries the
-# CLI's JVM flags (heap policy, class-data sharing). Swapping only the jars left it
-# stale. A native install's bin/kompile is the native binary and is left alone.
+# CLI's JVM flags (heap policy, class-data sharing, local-runtime companion lookup).
+# Swapping only the jars left it stale. A native install's bin/kompile is the native
+# binary and is left alone. Fresh isolated installs (e.g. KOMPILE_INSTALL_DIR=/tmp/kompile-slim)
+# get bin/kompile bootstrapped automatically.
 LAUNCHER_SRC="${REPO}/kompile-dist/src/main/scripts/kompile.sh"
 LAUNCHER_DEST="${INSTALL_DIR}/bin/kompile"
-if [ "${DO_CLI}" = true ] && [ -f "${LAUNCHER_SRC}" ] && [ -f "${LAUNCHER_DEST}" ] \
-        && [ "$(head -c 2 "${LAUNCHER_DEST}")" = "#!" ] \
-        && ! cmp -s "${LAUNCHER_SRC}" "${LAUNCHER_DEST}"; then
-    # Same-dir temp + rename: a running launcher keeps reading its old inode.
-    install -m 755 "${LAUNCHER_SRC}" "${INSTALL_DIR}/bin/.kompile.tmp.$$"
-    mv -f "${INSTALL_DIR}/bin/.kompile.tmp.$$" "${LAUNCHER_DEST}"
-    echo "  deployed: ${LAUNCHER_DEST} (launcher script)"
+if { [ "${DO_CLI}" = true ] || [ "${DO_HARNESS}" = true ]; } && [ -f "${LAUNCHER_SRC}" ]; then
+    if [ ! -f "${LAUNCHER_DEST}" ] \
+            || { [ "$(head -c 2 "${LAUNCHER_DEST}")" = "#!" ] && ! cmp -s "${LAUNCHER_SRC}" "${LAUNCHER_DEST}"; }; then
+        # Same-dir temp + rename: a running launcher keeps reading its old inode.
+        install -m 755 "${LAUNCHER_SRC}" "${INSTALL_DIR}/bin/.kompile.tmp.$$"
+        mv -f "${INSTALL_DIR}/bin/.kompile.tmp.$$" "${LAUNCHER_DEST}"
+        echo "  deployed: ${LAUNCHER_DEST} (launcher script)"
+    fi
 fi
 
 # Swapped exec jars invalidate any previously extracted subprocess classpath

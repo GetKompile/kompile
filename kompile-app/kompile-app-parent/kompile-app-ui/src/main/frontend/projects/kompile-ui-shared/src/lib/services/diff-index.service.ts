@@ -35,6 +35,12 @@ export interface DiffIndexEntry {
   timestamp: string;
   linesAdded: number;
   linesRemoved: number;
+  /** Model that produced the change, when known (always recorded for drafts). */
+  model?: string | null;
+  /** Version-controlled draft (diffType draft, draft-apply, draft-revert). */
+  draftId?: string | null;
+  /** Draft-store commit of the revision, apply or revert. */
+  commitId?: string | null;
 }
 
 export interface DiffProject {

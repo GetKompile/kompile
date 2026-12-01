@@ -53,7 +53,7 @@ public class DynamicToolManager {
      */
     private static final List<String> CORE_TOOL_ORDER = List.of(
             "read", "file_context", "write", "edit", "grep", "glob", "list", "bash",
-            "fetch_result", "fetch_result_batch", "poll", "mcp_tool_search", "mcp_tool_call",
+            "memory", "fetch_result", "fetch_result_batch", "poll", "mcp_tool_search", "mcp_tool_call",
             "activate_tools", "exit_plan_mode", "progress");
     private static final Set<String> CORE_TOOLS =
             Collections.unmodifiableSet(new LinkedHashSet<>(CORE_TOOL_ORDER));
@@ -64,7 +64,7 @@ public class DynamicToolManager {
     static {
         GROUPS.put("files", new ToolGroup("files",
                 "Batch file reads, searches, edits, patches, and file activity",
-                Set.of("read_batch", "edit_batch", "edit_patch", "patch", "grep_batch",
+                Set.of("read_batch", "edit_batch", "edit_patch", "patch", "draft", "draft_batch", "grep_batch",
                         "explore", "file_activity", "file_note")));
 
         GROUPS.put("code", new ToolGroup("code",
@@ -73,8 +73,8 @@ public class DynamicToolManager {
                         "graph_search", "graph_reasoning_query")));
 
         GROUPS.put("workflow", new ToolGroup("workflow",
-                "Todo tracking, hooks, project/enforcer/policy-audit configuration, archives, side panels, and ambient capture",
-                Set.of("todowrite", "todoread", "todo_apply_batch", "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
+                "Todo tracking, hooks, onboarding/harness setup, project/enforcer/policy-audit configuration, archives, side panels, and ambient capture",
+                Set.of("todowrite", "todoread", "todo_apply_batch", "onboarding", "harness_manager", "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
                         "config_archive", "side_panel", "dictation", "ambient_garden", "incident")));
 
         GROUPS.put("web", new ToolGroup("web",
@@ -82,8 +82,8 @@ public class DynamicToolManager {
                 Set.of("webfetch", "websearch", "browser")));
 
         GROUPS.put("integrations", new ToolGroup("integrations",
-                "Provider login, channel delivery, encrypted CLI peer sync and agent messaging",
-                Set.of("channel", "peer")));
+                "Provider login, channel delivery, harness detection/install, onboarding, unified harness sources (peers + blob stores), encrypted CLI peer sync, federated search, and agent messaging",
+                Set.of("channel", "peer", "sources", "blob_store", "harness_manager", "onboarding")));
 
         GROUPS.put("process", new ToolGroup("process",
                 "Background processes, subprocess memory watchdog, result polling, server control, process mining, and agent coordination",
@@ -95,13 +95,13 @@ public class DynamicToolManager {
                 Set.of("task", "multi_task", "quorum_task", "subagent_resume", "task_transcript", "resolve_model", "role_manager", "skill_manager")));
 
         GROUPS.put("history", new ToolGroup("history",
-                "Conversation search, import/resume, prior tool-call lookup, and judge/tool/test/crawl/graph insights",
-                Set.of("transcript_search", "conversation_import", "resume", "tool_call_catalog",
+                "Conversation search, import/resume, unified transcript sources, prior tool-call lookup, and judge/tool/test/crawl/graph insights",
+                Set.of("transcript_search", "conversation_import", "sources", "blob_store", "resume", "tool_call_catalog",
                         "insights")));
 
         GROUPS.put("memory", new ToolGroup("memory",
-                "Persistent memory plus semantic, RAG, and knowledge-base search",
-                Set.of("memory", "incident", "semantic_memory", "rag_search", "knowledge_search")));
+                "Persistent memory plus unified memory sources, semantic, RAG, and knowledge-base search",
+                Set.of("memory", "sources", "incident", "semantic_memory", "rag_search", "knowledge_search")));
 
         GROUPS.put("crawl", new ToolGroup("crawl",
                 "Build and maintain pipelines, then run and inspect folder-local model-backed crawls",
@@ -115,9 +115,9 @@ public class DynamicToolManager {
                         "ask_graph_explain_fused", "ask_graph_synthesize", "ask_graph_claim", "insights")));
 
         GROUPS.put("graph_analysis", new ToolGroup("graph_analysis",
-                "Graph aggregation, embeddings, centrality, simulation, forecasting, and Bayesian analysis",
+                "Graph aggregation, embeddings, centrality, simulation, forecasting, PSL, and Bayesian analysis",
                 Set.of("graph_aggregate", "graph_bayes", "graph_centrality", "graph_embeddings",
-                        "graph_forecast", "graph_simulate", "ask_graph_mebn")));
+                        "graph_forecast", "graph_psl", "graph_simulate", "ask_graph_mebn")));
 
         GROUPS.put("graph_write", new ToolGroup("graph_write",
                 "Assert, retract, subscribe, import, or export graph state",
@@ -146,6 +146,29 @@ public class DynamicToolManager {
     private final Map<String, ToolInfo> allTools = new LinkedHashMap<>();
 
     private boolean dynamicMode = true;
+
+    /**
+     * A worker's preload set: when present it replaces {@link #CORE_TOOL_ORDER} as the
+     * always-listed base, so the dispatcher's choice (plus {@code activate_tools}, the
+     * loader for everything else) is all the worker starts with. Null = the core set.
+     */
+    private volatile Set<String> pinnedTools;
+
+    /** Pin the always-listed base to {@code toolIds} plus {@code activate_tools}; null restores the core set. */
+    public void pinTools(Collection<String> toolIds) {
+        if (toolIds == null) {
+            pinnedTools = null;
+            return;
+        }
+        Set<String> pinned = new LinkedHashSet<>(toolIds);
+        pinned.add("activate_tools");
+        pinnedTools = Collections.unmodifiableSet(pinned);
+    }
+
+    /** The pinned preload base, or null when the core set applies. */
+    public Set<String> pinnedTools() {
+        return pinnedTools;
+    }
 
     /**
      * Register a tool with the manager.
@@ -179,16 +202,20 @@ public class DynamicToolManager {
         }
 
         Set<String> active = new LinkedHashSet<>();
-        for (String id : CORE_TOOL_ORDER) {
+        Collection<String> base = pinnedTools != null ? pinnedTools : CORE_TOOL_ORDER;
+        for (String id : base) {
             if (allTools.containsKey(id)) {
                 active.add(id);
             }
         }
 
-        // Add tools from activated groups
+        // Add tools from activated groups (intersected with actually registered tools)
         for (Map.Entry<String, ToolGroup> entry : GROUPS.entrySet()) {
             if (activatedGroups.contains(entry.getKey())) {
-                entry.getValue().toolIds.stream().sorted().forEach(active::add);
+                entry.getValue().toolIds.stream()
+                        .filter(allTools::containsKey)
+                        .sorted()
+                        .forEach(active::add);
             }
         }
 
@@ -376,6 +403,7 @@ public class DynamicToolManager {
         sb.append("Tool groups:\n");
         boolean anyAvailable = false;
 
+        List<String> unavailableRuntimeGroups = new ArrayList<>();
         for (Map.Entry<String, ToolGroup> entry : GROUPS.entrySet()) {
             String name = entry.getKey();
             ToolGroup group = entry.getValue();
@@ -384,7 +412,12 @@ public class DynamicToolManager {
             // Count how many tools in this group are actually registered
             long registered = group.toolIds.stream()
                     .filter(allTools::containsKey).count();
-            if (registered == 0) continue;
+            if (registered == 0) {
+                if (ai.kompile.cli.main.extensions.OptionalToolAvailability.OPTIONAL_RUNTIME_GROUPS.contains(name)) {
+                    unavailableRuntimeGroups.add(name);
+                }
+                continue;
+            }
 
             sb.append("- ").append(name);
             if (activated) {
@@ -406,6 +439,13 @@ public class DynamicToolManager {
             }
             sb.append(": Newly registered or uncategorized tools (")
                     .append(other.size()).append(" tools)\n");
+        }
+
+        if (!unavailableRuntimeGroups.isEmpty()) {
+            sb.append("\nInactive optional runtime groups (require ")
+                    .append(ai.kompile.cli.main.extensions.OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT)
+                    .append(" or --url <server-url>): ")
+                    .append(String.join(", ", unavailableRuntimeGroups)).append("\n");
         }
 
         if (!anyAvailable) {

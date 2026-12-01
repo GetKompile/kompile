@@ -236,6 +236,51 @@ class ProcessManagerTest {
     }
 
     // ===================================================================
+    // FULL capture (build tool): the tail past the 30k head window survives
+    // ===================================================================
+
+    @Nested
+    @DisabledOnOs(OS.WINDOWS)
+    class FullCapture {
+
+        private static final String NOISY_FAILURE =
+                "for i in $(seq 1 3000); do echo \"preamble line $i padding padding padding\"; done; "
+                        + "echo 'TAIL-CAUSE: nvcc error at the very end'; exit 1";
+
+        @Test
+        void executeCapturing_keepsOutputBeyondHeadWindow() {
+            ProcessManager.ProcessResult result = ProcessManager.executeCapturing(
+                    NOISY_FAILURE, workDir, 30_000, () -> false, null);
+            try {
+                assertEquals(1, result.getExitCode());
+                assertTrue(result.isOutputTruncated(), "inline output is still the bounded head");
+                assertFalse(result.getOutput().contains("TAIL-CAUSE"), "head window must not reach the tail");
+                String full = result.getFullOutput();
+                assertTrue(full.length() > 100_000, "full output length was " + full.length());
+                assertTrue(full.contains("preamble line 1 "), "full output keeps the head");
+                assertTrue(full.contains("TAIL-CAUSE: nvcc error at the very end"), "full output keeps the tail");
+                assertNull(result.getCaptureWarning());
+                assertNotNull(result.getFullOutputFile());
+                assertTrue(Files.exists(result.getFullOutputFile()));
+            } finally {
+                result.discardFullOutput();
+            }
+            assertFalse(Files.exists(result.getFullOutputFile()), "discard deletes the spool");
+            assertDoesNotThrow(result::discardFullOutput, "discard is idempotent");
+        }
+
+        @Test
+        void executeInterruptibly_keepsHeadContract() {
+            ProcessManager.ProcessResult result = ProcessManager.executeInterruptibly(
+                    NOISY_FAILURE, workDir, 30_000, () -> false, null);
+            assertTrue(result.isOutputTruncated());
+            assertNull(result.getFullOutputFile(), "HEAD capture never spools");
+            assertEquals(result.getOutput(), result.getFullOutput());
+            assertFalse(result.getFullOutput().contains("TAIL-CAUSE"));
+        }
+    }
+
+    // ===================================================================
     // ProcessResult accessors
     // ===================================================================
 

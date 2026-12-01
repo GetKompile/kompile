@@ -10,7 +10,6 @@
       {"pattern": "application.*"},
       {"pattern": "\\Qmodel-sources.yml\\E"},
       {"pattern": "static/.*"},
-      {"pattern": "staging-static/.*"},
       {"pattern": "META-INF/services/.*"},
       {"pattern": "META-INF/spring/.*"},
       {"pattern": "META-INF/spring\\.factories"},

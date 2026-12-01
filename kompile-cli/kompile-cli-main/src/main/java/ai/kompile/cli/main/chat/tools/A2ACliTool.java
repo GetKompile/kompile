@@ -78,9 +78,7 @@ public class A2ACliTool implements CliTool {
 
     public A2ACliTool() {
         this.mapper = JsonUtils.standardMapper();
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
         this.configPath = Path.of(System.getProperty("user.home"),
                 ".kompile", "config", "a2a-agents.json");
     }

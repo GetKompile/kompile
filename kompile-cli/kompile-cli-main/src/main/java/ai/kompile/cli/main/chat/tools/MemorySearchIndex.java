@@ -15,12 +15,17 @@
  */
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * SQLite FTS5-backed search index for memory files.
@@ -35,6 +40,9 @@ import java.util.*;
 public class MemorySearchIndex implements AutoCloseable {
 
     private static final String DB_NAME = ".memory-index.db";
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+    private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
+    static final Set<String> INACTIVE_STATUSES = Set.of("superseded", "archived");
 
     private final Path memDir;
     private Connection conn;
@@ -86,6 +94,26 @@ public class MemorySearchIndex implements AutoCloseable {
                     lang,
                     tokenize='unicode61 remove_diacritics 2'
                 )""");
+
+            // Lifecycle and action-time scope metadata parsed from frontmatter
+            stmt.execute("""
+                CREATE TABLE IF NOT EXISTS memory_meta (
+                    file_name TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    paths_json TEXT NOT NULL DEFAULT '[]',
+                    commands_json TEXT NOT NULL DEFAULT '[]',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    supersedes TEXT NOT NULL DEFAULT ''
+                )""");
+
+            // Durable usage telemetry (preserved across file content updates)
+            stmt.execute("""
+                CREATE TABLE IF NOT EXISTS memory_usage (
+                    file_name TEXT PRIMARY KEY,
+                    times_surfaced INTEGER NOT NULL DEFAULT 0,
+                    times_recalled INTEGER NOT NULL DEFAULT 0,
+                    last_used_at INTEGER NOT NULL DEFAULT 0
+                )""");
         }
     }
 
@@ -111,12 +139,21 @@ public class MemorySearchIndex implements AutoCloseable {
             }
         }
 
+        // Track files that already have memory_meta rows (upgrades older DBs cleanly)
+        Set<String> hasMeta = new HashSet<>();
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT file_name FROM memory_meta")) {
+            while (rs.next()) {
+                hasMeta.add(rs.getString(1));
+            }
+        }
+
         conn.setAutoCommit(false);
         try {
             // Delete removed files
             for (String fn : indexed.keySet()) {
                 if (!currentFiles.containsKey(fn)) {
-                    removeFile(fn);
+                    removeFile(fn, true);
                 }
             }
 
@@ -128,7 +165,7 @@ public class MemorySearchIndex implements AutoCloseable {
                 long size = Files.size(path);
 
                 long[] prev = indexed.get(fn);
-                if (prev != null && prev[0] == mtime && prev[1] == size) {
+                if (prev != null && prev[0] == mtime && prev[1] == size && hasMeta.contains(fn)) {
                     continue; // unchanged
                 }
 
@@ -146,7 +183,7 @@ public class MemorySearchIndex implements AutoCloseable {
         }
     }
 
-    private void removeFile(String fileName) throws SQLException {
+    private void removeFile(String fileName, boolean dropUsage) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(
                 "DELETE FROM memory_fts WHERE file_name = ?")) {
             ps.setString(1, fileName);
@@ -157,17 +194,34 @@ public class MemorySearchIndex implements AutoCloseable {
             ps.setString(1, fileName);
             ps.executeUpdate();
         }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "DELETE FROM memory_meta WHERE file_name = ?")) {
+            ps.setString(1, fileName);
+            ps.executeUpdate();
+        }
+        if (dropUsage) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM memory_usage WHERE file_name = ?")) {
+                ps.setString(1, fileName);
+                ps.executeUpdate();
+            }
+        }
     }
 
     private void indexFile(String fileName, String content, long mtime, long size)
             throws SQLException {
-        // Remove old entry if exists
-        removeFile(fileName);
+        // Remove old index entry if exists, preserving usage counters across edits
+        removeFile(fileName, false);
 
         // Parse frontmatter if present
         String name = "";
         String description = "";
         String type = "";
+        String status = "active";
+        String supersedes = "";
+        List<String> paths = new ArrayList<>();
+        List<String> commands = new ArrayList<>();
+        List<String> tags = new ArrayList<>();
         String body = content;
 
         if (content.startsWith("---")) {
@@ -183,21 +237,39 @@ public class MemorySearchIndex implements AutoCloseable {
                     }
                     body = content.substring(bodyStart);
 
-                    for (String line : fmBlock.split("\n")) {
-                        int colon = line.indexOf(':');
-                        if (colon < 0) continue;
-                        String key = line.substring(0, colon).trim();
-                        String val = line.substring(colon + 1).trim();
-                        // Strip quotes
-                        if (val.length() >= 2
-                                && ((val.charAt(0) == '"' && val.charAt(val.length() - 1) == '"')
-                                || (val.charAt(0) == '\'' && val.charAt(val.length() - 1) == '\''))) {
-                            val = val.substring(1, val.length() - 1);
+                    String currentListKey = null;
+                    for (String rawLine : fmBlock.split("\n")) {
+                        String trimmed = rawLine.trim();
+                        if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+                        if (currentListKey != null && trimmed.startsWith("- ")) {
+                            String item = stripQuotes(trimmed.substring(2).trim());
+                            if (!item.isEmpty()) addListValue(currentListKey, item, paths, commands, tags);
+                            continue;
                         }
+                        currentListKey = null;
+                        int colon = rawLine.indexOf(':');
+                        if (colon < 0) continue;
+                        String key = rawLine.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                        String val = rawLine.substring(colon + 1).trim();
                         switch (key) {
-                            case "name" -> name = val;
-                            case "description" -> description = val;
-                            case "type" -> type = val.toLowerCase();
+                            case "name" -> name = stripQuotes(val);
+                            case "description" -> description = stripQuotes(val);
+                            case "type" -> type = stripQuotes(val).toLowerCase(Locale.ROOT);
+                            case "status" -> {
+                                String parsed = stripQuotes(val).toLowerCase(Locale.ROOT);
+                                if (!parsed.isEmpty()) status = parsed;
+                            }
+                            case "supersedes" -> supersedes = stripQuotes(val);
+                            case "paths", "commands", "tags" -> {
+                                if (val.isEmpty()) {
+                                    currentListKey = key;
+                                } else {
+                                    for (String item : parseInlineList(val)) {
+                                        addListValue(key, item, paths, commands, tags);
+                                    }
+                                }
+                            }
+                            default -> { }
                         }
                     }
                 }
@@ -224,6 +296,72 @@ public class MemorySearchIndex implements AutoCloseable {
             ps.setLong(3, size);
             ps.executeUpdate();
         }
+
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT OR REPLACE INTO memory_meta(file_name, status, paths_json, commands_json, tags_json, supersedes) "
+                        + "VALUES (?, ?, ?, ?, ?, ?)")) {
+            ps.setString(1, fileName);
+            ps.setString(2, status);
+            ps.setString(3, toJsonArray(paths));
+            ps.setString(4, toJsonArray(commands));
+            ps.setString(5, toJsonArray(tags));
+            ps.setString(6, supersedes);
+            ps.executeUpdate();
+        }
+    }
+
+    private static String stripQuotes(String val) {
+        if (val == null) return "";
+        String s = val.trim();
+        if (s.length() >= 2
+                && ((s.charAt(0) == '"' && s.charAt(s.length() - 1) == '"')
+                || (s.charAt(0) == '\'' && s.charAt(s.length() - 1) == '\''))) {
+            return s.substring(1, s.length() - 1);
+        }
+        return s;
+    }
+
+    private static List<String> parseInlineList(String raw) {
+        String s = raw.trim();
+        if (s.startsWith("[") && s.endsWith("]")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        if (s.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>();
+        for (String part : s.split(",")) {
+            String cleaned = stripQuotes(part);
+            if (!cleaned.isEmpty()) out.add(cleaned);
+        }
+        return out;
+    }
+
+    private static void addListValue(String key, String item, List<String> paths,
+                                     List<String> commands, List<String> tags) {
+        switch (key) {
+            case "paths" -> paths.add(item);
+            case "commands" -> commands.add(item);
+            case "tags" -> tags.add(item);
+            default -> { }
+        }
+    }
+
+    private static String toJsonArray(List<String> list) {
+        if (list == null || list.isEmpty()) return "[]";
+        try {
+            return MAPPER.writeValueAsString(list);
+        } catch (IOException e) {
+            return "[]";
+        }
+    }
+
+    private static List<String> fromJsonArray(String json) {
+        if (json == null || json.isBlank() || "[]".equals(json)) return List.of();
+        try {
+            List<String> parsed = MAPPER.readValue(json, STRING_LIST_TYPE);
+            return parsed == null ? List.of() : parsed;
+        } catch (IOException e) {
+            return List.of();
+        }
     }
 
     /**
@@ -232,52 +370,92 @@ public class MemorySearchIndex implements AutoCloseable {
      * <p>Name and description matches are boosted via BM25 column weights.
      * Falls back to LIKE if the query can't be parsed by FTS5.</p>
      *
+     * <p>Relevance comes first; ties and the unranked fallbacks break by recency,
+     * newest file first, so a {@code top_k} cut never drops the newest memory
+     * in favour of an older one. Every row carries {@code last_modified}.</p>
+     *
      * @param query      search query
      * @param typeFilter optional memory type filter (user/feedback/project/reference)
      * @param maxResults max results to return
-     * @return ranked list of matches with file_name, name, description, type, body, score
+     * @return ranked list of matches with file_name, name, description, type, body, score, last_modified
      */
     public List<Map<String, Object>> search(String query, String typeFilter, int maxResults)
+            throws SQLException, IOException {
+        return search(query, typeFilter, maxResults, false);
+    }
+
+    public List<Map<String, Object>> search(String query, String typeFilter, int maxResults,
+                                            boolean includeInactive)
             throws SQLException, IOException {
         syncIndex(); // ensure up to date
 
         if (query == null || query.isBlank()) {
             if (typeFilter != null && !typeFilter.isBlank()) {
-                return searchByType(typeFilter, maxResults);
+                return searchByType(typeFilter, maxResults, includeInactive);
             }
             return List.of();
         }
 
         // Try FTS5 first
-        List<Map<String, Object>> results = searchFts(query, typeFilter, maxResults);
+        List<Map<String, Object>> results = searchFts(query, typeFilter, maxResults, includeInactive);
         if (!results.isEmpty()) return results;
 
         // Fallback to LIKE for queries FTS5 can't handle
-        return searchLike(query, typeFilter, maxResults);
+        return searchLike(query, typeFilter, maxResults, includeInactive);
     }
 
-    private List<Map<String, Object>> searchFts(String query, String typeFilter, int maxResults)
+    private List<Map<String, Object>> searchFts(String query, String typeFilter, int maxResults,
+                                                boolean includeInactive)
             throws SQLException {
         // FTS5 query — search all content columns
         // BM25 weights: file_name=0, name=10, description=5, mem_type=0, body=1, lang=0
+        // bm25() is smaller (more negative) for better matches, so relevance sorts
+        // ascending; recency, newest first, decides ties.
         String escaped = escapeFts5(query);
+        String activeClause = includeInactive ? "" : " AND COALESCE(m.status, 'active') = 'active'";
 
         String sql;
         if (typeFilter != null && !typeFilter.isBlank()) {
             sql = """
-                SELECT file_name, name, description, mem_type, body, lang,
-                       bm25(memory_fts, 0, 10, 5, 0, 1, 0) AS score
-                FROM memory_fts
-                WHERE memory_fts MATCH ? AND mem_type = ?
-                ORDER BY score
+                SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang,
+                       bm25(memory_fts, 0, 10, 5, 0, 1, 0) AS score,
+                       COALESCE(s.last_modified, 0) AS last_modified,
+                       COALESCE(m.status, 'active') AS status,
+                       COALESCE(m.paths_json, '[]') AS paths_json,
+                       COALESCE(m.commands_json, '[]') AS commands_json,
+                       COALESCE(m.tags_json, '[]') AS tags_json,
+                       COALESCE(m.supersedes, '') AS supersedes,
+                       COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                       COALESCE(u.times_recalled, 0) AS times_recalled,
+                       COALESCE(u.last_used_at, 0) AS last_used_at
+                FROM memory_fts f
+                LEFT JOIN file_status s ON s.file_name = f.file_name
+                LEFT JOIN memory_meta m ON m.file_name = f.file_name
+                LEFT JOIN memory_usage u ON u.file_name = f.file_name
+                WHERE memory_fts MATCH ? AND f.mem_type = ?""" + activeClause + """
+                
+                ORDER BY score, last_modified DESC, f.rowid DESC
                 LIMIT ?""";
         } else {
             sql = """
-                SELECT file_name, name, description, mem_type, body, lang,
-                       bm25(memory_fts, 0, 10, 5, 0, 1, 0) AS score
-                FROM memory_fts
-                WHERE memory_fts MATCH ?
-                ORDER BY score
+                SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang,
+                       bm25(memory_fts, 0, 10, 5, 0, 1, 0) AS score,
+                       COALESCE(s.last_modified, 0) AS last_modified,
+                       COALESCE(m.status, 'active') AS status,
+                       COALESCE(m.paths_json, '[]') AS paths_json,
+                       COALESCE(m.commands_json, '[]') AS commands_json,
+                       COALESCE(m.tags_json, '[]') AS tags_json,
+                       COALESCE(m.supersedes, '') AS supersedes,
+                       COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                       COALESCE(u.times_recalled, 0) AS times_recalled,
+                       COALESCE(u.last_used_at, 0) AS last_used_at
+                FROM memory_fts f
+                LEFT JOIN file_status s ON s.file_name = f.file_name
+                LEFT JOIN memory_meta m ON m.file_name = f.file_name
+                LEFT JOIN memory_usage u ON u.file_name = f.file_name
+                WHERE memory_fts MATCH ?""" + activeClause + """
+                
+                ORDER BY score, last_modified DESC, f.rowid DESC
                 LIMIT ?""";
         }
 
@@ -302,22 +480,57 @@ public class MemorySearchIndex implements AutoCloseable {
         return results;
     }
 
-    private List<Map<String, Object>> searchLike(String query, String typeFilter, int maxResults)
+    /**
+     * Substring fallback for queries FTS5 cannot match. All rows score 0, so the
+     * order is purely recency, newest file first: without it the {@code LIMIT}
+     * kept whichever rows came first in insertion order, i.e. the oldest.
+     */
+    private List<Map<String, Object>> searchLike(String query, String typeFilter, int maxResults,
+                                                 boolean includeInactive)
             throws SQLException {
         String pattern = "%" + query.toLowerCase() + "%";
+        String activeClause = includeInactive ? "" : " AND COALESCE(m.status, 'active') = 'active'";
         String sql;
         if (typeFilter != null && !typeFilter.isBlank()) {
             sql = """
-                SELECT file_name, name, description, mem_type, body, lang, 0.0 AS score
-                FROM memory_fts
-                WHERE (LOWER(name) LIKE ? OR LOWER(description) LIKE ? OR LOWER(body) LIKE ?)
-                  AND mem_type = ?
+                SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang, 0.0 AS score,
+                       COALESCE(s.last_modified, 0) AS last_modified,
+                       COALESCE(m.status, 'active') AS status,
+                       COALESCE(m.paths_json, '[]') AS paths_json,
+                       COALESCE(m.commands_json, '[]') AS commands_json,
+                       COALESCE(m.tags_json, '[]') AS tags_json,
+                       COALESCE(m.supersedes, '') AS supersedes,
+                       COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                       COALESCE(u.times_recalled, 0) AS times_recalled,
+                       COALESCE(u.last_used_at, 0) AS last_used_at
+                FROM memory_fts f
+                LEFT JOIN file_status s ON s.file_name = f.file_name
+                LEFT JOIN memory_meta m ON m.file_name = f.file_name
+                LEFT JOIN memory_usage u ON u.file_name = f.file_name
+                WHERE (LOWER(f.name) LIKE ? OR LOWER(f.description) LIKE ? OR LOWER(f.body) LIKE ?)
+                  AND f.mem_type = ?""" + activeClause + """
+                
+                ORDER BY last_modified DESC, f.rowid DESC
                 LIMIT ?""";
         } else {
             sql = """
-                SELECT file_name, name, description, mem_type, body, lang, 0.0 AS score
-                FROM memory_fts
-                WHERE LOWER(name) LIKE ? OR LOWER(description) LIKE ? OR LOWER(body) LIKE ?
+                SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang, 0.0 AS score,
+                       COALESCE(s.last_modified, 0) AS last_modified,
+                       COALESCE(m.status, 'active') AS status,
+                       COALESCE(m.paths_json, '[]') AS paths_json,
+                       COALESCE(m.commands_json, '[]') AS commands_json,
+                       COALESCE(m.tags_json, '[]') AS tags_json,
+                       COALESCE(m.supersedes, '') AS supersedes,
+                       COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                       COALESCE(u.times_recalled, 0) AS times_recalled,
+                       COALESCE(u.last_used_at, 0) AS last_used_at
+                FROM memory_fts f
+                LEFT JOIN file_status s ON s.file_name = f.file_name
+                LEFT JOIN memory_meta m ON m.file_name = f.file_name
+                LEFT JOIN memory_usage u ON u.file_name = f.file_name
+                WHERE (LOWER(f.name) LIKE ? OR LOWER(f.description) LIKE ? OR LOWER(f.body) LIKE ?)""" + activeClause + """
+                
+                ORDER BY last_modified DESC, f.rowid DESC
                 LIMIT ?""";
         }
 
@@ -341,11 +554,29 @@ public class MemorySearchIndex implements AutoCloseable {
         return results;
     }
 
-    private List<Map<String, Object>> searchByType(String typeFilter, int maxResults)
+    private List<Map<String, Object>> searchByType(String typeFilter, int maxResults,
+                                                   boolean includeInactive)
             throws SQLException {
+        String activeClause = includeInactive ? "" : " AND COALESCE(m.status, 'active') = 'active'";
         String sql = """
-            SELECT file_name, name, description, mem_type, body, lang, 0.0 AS score
-            FROM memory_fts WHERE mem_type = ? LIMIT ?""";
+            SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang, 0.0 AS score,
+                   COALESCE(s.last_modified, 0) AS last_modified,
+                   COALESCE(m.status, 'active') AS status,
+                   COALESCE(m.paths_json, '[]') AS paths_json,
+                   COALESCE(m.commands_json, '[]') AS commands_json,
+                   COALESCE(m.tags_json, '[]') AS tags_json,
+                   COALESCE(m.supersedes, '') AS supersedes,
+                   COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                   COALESCE(u.times_recalled, 0) AS times_recalled,
+                   COALESCE(u.last_used_at, 0) AS last_used_at
+            FROM memory_fts f
+            LEFT JOIN file_status s ON s.file_name = f.file_name
+            LEFT JOIN memory_meta m ON m.file_name = f.file_name
+            LEFT JOIN memory_usage u ON u.file_name = f.file_name
+            WHERE f.mem_type = ?""" + activeClause + """
+            
+            ORDER BY last_modified DESC, f.rowid DESC
+            LIMIT ?""";
         List<Map<String, Object>> results = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, typeFilter.toLowerCase());
@@ -359,6 +590,284 @@ public class MemorySearchIndex implements AutoCloseable {
         return results;
     }
 
+    /** Fast check for whether this directory has any active path- or command-scoped memories. */
+    public boolean hasScopedTriggers() throws SQLException {
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT 1 FROM memory_meta WHERE status = 'active' "
+                             + "AND (paths_json != '[]' OR commands_json != '[]') LIMIT 1")) {
+            return rs.next();
+        }
+    }
+
+    /** Active memories whose frontmatter {@code paths} globs match {@code relativePath}. */
+    public List<Map<String, Object>> matchByPath(String relativePath, int maxResults)
+            throws SQLException {
+        if (relativePath == null || relativePath.isBlank() || maxResults <= 0) return List.of();
+        String normalized = normalizeRelativePath(relativePath);
+        List<Map<String, Object>> matches = new ArrayList<>();
+        String sql = """
+            SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang, 0.0 AS score,
+                   COALESCE(s.last_modified, 0) AS last_modified,
+                   COALESCE(m.status, 'active') AS status,
+                   COALESCE(m.paths_json, '[]') AS paths_json,
+                   COALESCE(m.commands_json, '[]') AS commands_json,
+                   COALESCE(m.tags_json, '[]') AS tags_json,
+                   COALESCE(m.supersedes, '') AS supersedes,
+                   COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                   COALESCE(u.times_recalled, 0) AS times_recalled,
+                   COALESCE(u.last_used_at, 0) AS last_used_at
+            FROM memory_fts f
+            JOIN memory_meta m ON m.file_name = f.file_name
+            LEFT JOIN file_status s ON s.file_name = f.file_name
+            LEFT JOIN memory_usage u ON u.file_name = f.file_name
+            WHERE m.status = 'active' AND m.paths_json != '[]'
+            ORDER BY CASE f.mem_type WHEN 'feedback' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,
+                     last_modified DESC""";
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                List<String> patterns = fromJsonArray(rs.getString("paths_json"));
+                for (String pattern : patterns) {
+                    if (matchesGlob(pattern, normalized)) {
+                        Map<String, Object> row = rowToMap(rs);
+                        row.put("matched_trigger", "path:" + pattern);
+                        matches.add(row);
+                        break;
+                    }
+                }
+                if (matches.size() >= maxResults) break;
+            }
+        }
+        return matches;
+    }
+
+    /** Active memories whose frontmatter {@code commands} patterns match {@code command}. */
+    public List<Map<String, Object>> matchByCommand(String command, int maxResults)
+            throws SQLException {
+        if (command == null || command.isBlank() || maxResults <= 0) return List.of();
+        String normalizedCmd = command.trim().toLowerCase(Locale.ROOT);
+        String head = extractCommandHead(normalizedCmd);
+        List<Map<String, Object>> matches = new ArrayList<>();
+        String sql = """
+            SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang, 0.0 AS score,
+                   COALESCE(s.last_modified, 0) AS last_modified,
+                   COALESCE(m.status, 'active') AS status,
+                   COALESCE(m.paths_json, '[]') AS paths_json,
+                   COALESCE(m.commands_json, '[]') AS commands_json,
+                   COALESCE(m.tags_json, '[]') AS tags_json,
+                   COALESCE(m.supersedes, '') AS supersedes,
+                   COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                   COALESCE(u.times_recalled, 0) AS times_recalled,
+                   COALESCE(u.last_used_at, 0) AS last_used_at
+            FROM memory_fts f
+            JOIN memory_meta m ON m.file_name = f.file_name
+            LEFT JOIN file_status s ON s.file_name = f.file_name
+            LEFT JOIN memory_usage u ON u.file_name = f.file_name
+            WHERE m.status = 'active' AND m.commands_json != '[]'
+            ORDER BY CASE f.mem_type WHEN 'feedback' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,
+                     last_modified DESC""";
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                List<String> patterns = fromJsonArray(rs.getString("commands_json"));
+                for (String pattern : patterns) {
+                    if (matchesCommand(pattern, normalizedCmd, head)) {
+                        Map<String, Object> row = rowToMap(rs);
+                        row.put("matched_trigger", "command:" + pattern);
+                        matches.add(row);
+                        break;
+                    }
+                }
+                if (matches.size() >= maxResults) break;
+            }
+        }
+        return matches;
+    }
+
+    /** Record that these memory files were surfaced to a model via host/JIT delivery. */
+    public void recordSurfaced(Collection<String> fileNames) throws SQLException {
+        recordUsage(fileNames, true);
+    }
+
+    /** Record that these memory files were explicitly recalled or read by a model. */
+    public void recordRecalled(Collection<String> fileNames) throws SQLException {
+        recordUsage(fileNames, false);
+    }
+
+    private void recordUsage(Collection<String> fileNames, boolean surfacedOnly) throws SQLException {
+        if (fileNames == null || fileNames.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        String sql = surfacedOnly
+                ? """
+                    INSERT INTO memory_usage(file_name, times_surfaced, times_recalled, last_used_at)
+                    VALUES (?, 1, 0, ?)
+                    ON CONFLICT(file_name) DO UPDATE SET
+                        times_surfaced = times_surfaced + 1,
+                        last_used_at = excluded.last_used_at"""
+                : """
+                    INSERT INTO memory_usage(file_name, times_surfaced, times_recalled, last_used_at)
+                    VALUES (?, 0, 1, ?)
+                    ON CONFLICT(file_name) DO UPDATE SET
+                        times_recalled = times_recalled + 1,
+                        last_used_at = excluded.last_used_at""";
+        conn.setAutoCommit(false);
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (String fileName : new LinkedHashSet<>(fileNames)) {
+                if (fileName == null || fileName.isBlank()) continue;
+                ps.setString(1, fileName);
+                ps.setLong(2, now);
+                ps.addBatch();
+            }
+            ps.executeBatch();
+            conn.commit();
+        } catch (SQLException e) {
+            conn.rollback();
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
+        }
+    }
+
+    public record UsageEntry(String fileName, String name, String type, String status,
+                             long lastModified, int timesSurfaced, int timesRecalled, long lastUsedAt) {}
+
+    public record UsageSummary(int activeCount, int supersededCount, int archivedCount, int scopedCount,
+                               List<UsageEntry> topUsed, List<UsageEntry> staleUnused) {}
+
+    /**
+     * Collect lifecycle & usage telemetry for typed memories in this directory.
+     * {@code staleUnused} includes active {@code project} memories older than {@code staleCutoffMillis}
+     * that have never been explicitly recalled (or whose last use is older than the cutoff).
+     */
+    public UsageSummary usageSummary(long staleCutoffMillis, int topLimit) throws SQLException {
+        int active = 0, superseded = 0, archived = 0, scoped = 0;
+        List<UsageEntry> all = new ArrayList<>();
+        String sql = """
+            SELECT f.file_name, f.name, f.mem_type,
+                   COALESCE(m.status, 'active') AS status,
+                   COALESCE(m.paths_json, '[]') AS paths_json,
+                   COALESCE(m.commands_json, '[]') AS commands_json,
+                   COALESCE(s.last_modified, 0) AS last_modified,
+                   COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                   COALESCE(u.times_recalled, 0) AS times_recalled,
+                   COALESCE(u.last_used_at, 0) AS last_used_at
+            FROM memory_fts f
+            LEFT JOIN file_status s ON s.file_name = f.file_name
+            LEFT JOIN memory_meta m ON m.file_name = f.file_name
+            LEFT JOIN memory_usage u ON u.file_name = f.file_name
+            WHERE f.mem_type IN ('user', 'feedback', 'project', 'reference')""";
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                String status = rs.getString("status");
+                switch (status) {
+                    case "superseded" -> superseded++;
+                    case "archived" -> archived++;
+                    default -> {
+                        active++;
+                        if (!"[]".equals(rs.getString("paths_json"))
+                                || !"[]".equals(rs.getString("commands_json"))) {
+                            scoped++;
+                        }
+                    }
+                }
+                all.add(new UsageEntry(
+                        rs.getString("file_name"),
+                        rs.getString("name"),
+                        rs.getString("mem_type"),
+                        status,
+                        rs.getLong("last_modified"),
+                        rs.getInt("times_surfaced"),
+                        rs.getInt("times_recalled"),
+                        rs.getLong("last_used_at")));
+            }
+        }
+        List<UsageEntry> topUsed = all.stream()
+                .filter(e -> e.timesRecalled() > 0 || e.timesSurfaced() > 0)
+                .sorted(Comparator.comparingInt((UsageEntry e) -> e.timesRecalled() * 3 + e.timesSurfaced())
+                        .reversed().thenComparing(Comparator.comparingLong(UsageEntry::lastUsedAt).reversed()))
+                .limit(Math.max(1, topLimit))
+                .toList();
+        List<UsageEntry> staleUnused = all.stream()
+                .filter(e -> "active".equals(e.status()) && "project".equals(e.type()))
+                .filter(e -> e.lastModified() > 0 && e.lastModified() < staleCutoffMillis)
+                .filter(e -> e.timesRecalled() == 0 && (e.lastUsedAt() == 0 || e.lastUsedAt() < staleCutoffMillis))
+                .sorted(Comparator.comparingLong(UsageEntry::lastModified))
+                .toList();
+        return new UsageSummary(active, superseded, archived, scoped, topUsed, staleUnused);
+    }
+
+    static String normalizeRelativePath(String path) {
+        String p = path.replace('\\', '/').trim();
+        while (p.startsWith("./")) p = p.substring(2);
+        while (p.startsWith("/")) p = p.substring(1);
+        return p;
+    }
+
+    static boolean matchesGlob(String glob, String relativePath) {
+        if (glob == null || glob.isBlank() || relativePath == null || relativePath.isBlank()) return false;
+        String g = normalizeRelativePath(glob);
+        String p = normalizeRelativePath(relativePath);
+        if (!g.contains("*") && !g.contains("?")) {
+            return p.equals(g) || p.startsWith(g + "/") || p.endsWith("/" + g);
+        }
+        StringBuilder regex = new StringBuilder("^");
+        for (int i = 0; i < g.length(); i++) {
+            char c = g.charAt(i);
+            if (c == '*') {
+                if (i + 1 < g.length() && g.charAt(i + 1) == '*') {
+                    i++;
+                    if (i + 1 < g.length() && g.charAt(i + 1) == '/') {
+                        i++;
+                        regex.append("(?:.*/)?");
+                    } else {
+                        regex.append(".*");
+                    }
+                } else {
+                    regex.append("[^/]*");
+                }
+            } else if (c == '?') {
+                regex.append("[^/]");
+            } else if ("\\.[]{}()+-^$|".indexOf(c) >= 0) {
+                regex.append('\\').append(c);
+            } else {
+                regex.append(c);
+            }
+        }
+        regex.append('$');
+        return Pattern.compile(regex.toString()).matcher(p).matches();
+    }
+
+    static String extractCommandHead(String normalizedCmd) {
+        String[] parts = normalizedCmd.split("\\s+");
+        for (String part : parts) {
+            if (part.isEmpty() || part.contains("=")) continue;
+            int slash = part.lastIndexOf('/');
+            return slash >= 0 ? part.substring(slash + 1) : part;
+        }
+        return "";
+    }
+
+    static boolean matchesCommand(String pattern, String normalizedCmd, String head) {
+        if (pattern == null || pattern.isBlank()) return false;
+        String p = pattern.trim().toLowerCase(Locale.ROOT);
+        if (p.equals(head)) return true;
+        if (p.contains("*") || p.contains("?")) {
+            StringBuilder regex = new StringBuilder("^");
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (c == '*') regex.append(".*");
+                else if (c == '?') regex.append('.');
+                else if ("\\.[]{}()+-^$|".indexOf(c) >= 0) regex.append('\\').append(c);
+                else regex.append(c);
+            }
+            regex.append('$');
+            return Pattern.compile(regex.toString()).matcher(normalizedCmd).matches();
+        }
+        return normalizedCmd.contains(p);
+    }
+
     private Map<String, Object> rowToMap(ResultSet rs) throws SQLException {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("file", rs.getString("file_name"));
@@ -368,6 +877,15 @@ public class MemorySearchIndex implements AutoCloseable {
         m.put("body", rs.getString("body"));
         m.put("lang", rs.getString("lang"));
         m.put("score", rs.getDouble("score"));
+        m.put("last_modified", rs.getLong("last_modified"));
+        m.put("status", rs.getString("status"));
+        m.put("paths", fromJsonArray(rs.getString("paths_json")));
+        m.put("commands", fromJsonArray(rs.getString("commands_json")));
+        m.put("tags", fromJsonArray(rs.getString("tags_json")));
+        m.put("supersedes", rs.getString("supersedes"));
+        m.put("times_surfaced", rs.getInt("times_surfaced"));
+        m.put("times_recalled", rs.getInt("times_recalled"));
+        m.put("last_used_at", rs.getLong("last_used_at"));
         return m;
     }
 

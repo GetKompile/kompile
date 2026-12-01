@@ -58,6 +58,30 @@ CHAT_JAR_VARIANTS = {
     "cli-only",
 }
 
+# Slim backend-agnostic harness variant: ships kompile-chat-harness.jar (Angular chat SPA
+# backed by the CLI harness, with zero ND4J, Hibernate, Anserini, or GraphReasoning) and a
+# slim kompile-cli.jar free of ML/Hibernate classes.
+CHAT_HARNESS_JAR_VARIANTS = {
+    "cli-harness",
+}
+
+CHAT_HARNESS_CONTRACT = {
+    "jar": "kompile-chat-harness.jar",
+    "start_class": "ai.kompile.app.chat.harness.HarnessChatApplication",
+    "required": ("kompile-app-web-chat-harness",),
+    "forbidden": (
+        "nd4j-",
+        "hibernate-core",
+        "kompile-embedding-anserini",
+        "kompile-graph-reasoning",
+        "kompile-app-web-admin",
+        "kompile-app-web-crawl",
+        "kompile-app-web-graph",
+    ),
+    "spa": "chat",
+    "binary": "kompile-chat-harness",
+}
+
 
 def fail(message: str) -> None:
     raise AssertionError(message)
@@ -85,8 +109,9 @@ def manifest_attributes(archive: zipfile.ZipFile) -> dict[str, str]:
     return attributes
 
 
-def verify_exec_jar(path: Path, persona: str) -> None:
-    contract = PERSONAS[persona]
+def verify_exec_jar(path: Path, persona: str, contract: dict | None = None) -> None:
+    if contract is None:
+        contract = PERSONAS[persona]
     if not path.is_file():
         fail(f"missing {persona} exec JAR: {path}")
     try:
@@ -167,6 +192,35 @@ def verify_dist(dist_root: Path, variant: str, platform: str, require_native: bo
                 if component.get("native") is not True:
                     fail(f"metadata does not mark {persona} native binary as present")
     else:
+        if variant in CHAT_HARNESS_JAR_VARIANTS:
+            jar_relative = f"lib/{CHAT_HARNESS_CONTRACT['jar']}"
+            verify_exec_jar(dist_root / jar_relative, "chat-harness", CHAT_HARNESS_CONTRACT)
+            required_files.append(jar_relative)
+            component = info.get("components", {}).get("chat-harness", {})
+            if component.get("jar") is not True:
+                fail("metadata does not mark chat-harness JAR as present")
+            suffix = ".exe" if platform.startswith("windows-") else ""
+            has_native_chat_harness = component.get("native") is True or require_native
+            if has_native_chat_harness:
+                chat_bin = f"bin/kompile-chat{suffix}"
+                cli_bin = f"bin/kompile{suffix}"
+                if not (dist_root / chat_bin).is_file():
+                    fail(f"missing required native chat-harness binary: {chat_bin}")
+                if not (dist_root / cli_bin).is_file():
+                    fail(f"missing required native cli-harness binary: {cli_bin}")
+                required_files.extend([cli_bin, chat_bin])
+                if component.get("native") is not True:
+                    fail("metadata does not mark chat-harness native binary as present")
+                if info.get("components", {}).get("cli", {}).get("native") is not True:
+                    fail("metadata does not mark cli native binary as present")
+            cli_jar = dist_root / "lib" / "kompile-cli.jar"
+            if not cli_jar.is_file():
+                fail(f"missing slim CLI harness JAR: {cli_jar}")
+            with zipfile.ZipFile(cli_jar) as archive:
+                for entry in archive.namelist():
+                    if entry.startswith(("org/nd4j/", "org/hibernate/", "io/anserini/")):
+                        fail(f"{cli_jar}: slim CLI harness must not contain heavy entry {entry}")
+            required_files.append("lib/kompile-cli.jar")
         if variant in CHAT_JAR_VARIANTS:
             chat = PERSONAS["chat"]
             jar_relative = f"lib/{chat['jar']}"
@@ -183,6 +237,12 @@ def verify_dist(dist_root: Path, variant: str, platform: str, require_native: bo
             if (dist_root / "lib" / contract["jar"]).exists():
                 fail(f"{variant} distribution unexpectedly contains {persona} JAR")
         for persona, contract in PERSONAS.items():
+            if (
+                persona == "chat"
+                and variant in CHAT_HARNESS_JAR_VARIANTS
+                and (require_native or info.get("components", {}).get("chat-harness", {}).get("native") is True)
+            ):
+                continue
             if (dist_root / "bin" / contract["binary"]).exists() or (
                 dist_root / "bin" / f"{contract['binary']}.exe"
             ).exists():

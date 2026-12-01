@@ -22,18 +22,63 @@ class CliProcessLauncherTest {
 
     @Test
     void jvmCliDefaultsToSmallStartupHeapIdleCollectionAndBoundedMax() {
-        // min(8 GiB, 25% of RAM)
-        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000", "-Xmx8192m"),
+        // min(2 GiB, 25% of RAM) + tighter G1 free ratios + bounded GC/JIT threads
+        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000",
+                        "-XX:MinHeapFreeRatio=15", "-XX:MaxHeapFreeRatio=30",
+                        "-XX:ParallelGCThreads=2", "-XX:ConcGCThreads=1",
+                        "-XX:G1ConcRefinementThreads=2", "-XX:CICompilerCount=2", "-Xmx2048m"),
                 CliProcessLauncher.jvmMemoryArguments(Map.of(), 128 * 1024));
-        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000", "-Xmx4096m"),
-                CliProcessLauncher.jvmMemoryArguments(Map.of(), 16 * 1024));
-        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000"),
+        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000",
+                        "-XX:MinHeapFreeRatio=15", "-XX:MaxHeapFreeRatio=30",
+                        "-XX:ParallelGCThreads=2", "-XX:ConcGCThreads=1",
+                        "-XX:G1ConcRefinementThreads=2", "-XX:CICompilerCount=2", "-Xmx1024m"),
+                CliProcessLauncher.jvmMemoryArguments(Map.of(), 4 * 1024));
+        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000",
+                        "-XX:MinHeapFreeRatio=15", "-XX:MaxHeapFreeRatio=30",
+                        "-XX:ParallelGCThreads=2", "-XX:ConcGCThreads=1",
+                        "-XX:G1ConcRefinementThreads=2", "-XX:CICompilerCount=2"),
                 CliProcessLauncher.jvmMemoryArguments(Map.of(), 0));
-        assertEquals(List.of("-Xms128m", "-XX:G1PeriodicGCInterval=0", "-Xmx4g"),
+        assertEquals(List.of("-Xms128m", "-XX:G1PeriodicGCInterval=0",
+                        "-XX:MinHeapFreeRatio=15", "-XX:MaxHeapFreeRatio=30",
+                        "-XX:ParallelGCThreads=4", "-XX:ConcGCThreads=1",
+                        "-XX:G1ConcRefinementThreads=4", "-XX:CICompilerCount=2", "-Xmx4g"),
                 CliProcessLauncher.jvmMemoryArguments(Map.of("KOMPILE_CLI_INITIAL_HEAP", "128m",
-                        "KOMPILE_CLI_IDLE_GC_MS", "0", "KOMPILE_CLI_MAX_HEAP", "4g"), 128 * 1024));
-        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000"),
-                CliProcessLauncher.jvmMemoryArguments(Map.of("KOMPILE_CLI_MAX_HEAP", "off"), 128 * 1024));
+                        "KOMPILE_CLI_IDLE_GC_MS", "0", "KOMPILE_CLI_GC_THREADS", "4",
+                        "KOMPILE_CLI_MAX_HEAP", "4g"), 128 * 1024));
+        assertEquals(List.of("-Xms64m", "-XX:G1PeriodicGCInterval=60000",
+                        "-XX:MinHeapFreeRatio=15", "-XX:MaxHeapFreeRatio=30"),
+                CliProcessLauncher.jvmMemoryArguments(Map.of(
+                        "KOMPILE_CLI_MAX_HEAP", "off",
+                        "KOMPILE_CLI_GC_THREADS", "off"), 128 * 1024));
+    }
+
+    @Test
+    void jvmAcceptsDefaultCliMemoryAndThreadFlags() throws Exception {
+        List<String> cmd = new java.util.ArrayList<>();
+        cmd.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        cmd.addAll(CliProcessLauncher.jvmMemoryArguments(Map.of(), 128 * 1024));
+        cmd.add("-version");
+        ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+        CliProcessLauncher.applyChildMemoryEnvironment(pb.environment());
+        assertEquals("2", pb.environment().get("MALLOC_ARENA_MAX"));
+        assertEquals("131072", pb.environment().get("MALLOC_TRIM_THRESHOLD_"));
+        Process process = pb.start();
+        try {
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS), "JVM -version must terminate");
+            String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(0, process.exitValue(), output);
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    @Test
+    void sharedHttpClientsReuseSingletonPerTimeoutAndRedirectPolicy() {
+        var c1 = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient();
+        var c2 = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(java.time.Duration.ofSeconds(10));
+        var c3 = ai.kompile.cli.common.http.KompileHttpClient.sharedRedirectingHttpClient(java.time.Duration.ofSeconds(10));
+        assertTrue(c1 == c2, "identical connect timeout must reuse the same HttpClient instance");
+        assertTrue(c1 != c3, "redirecting policy must use its own shared HttpClient instance");
     }
 
     @Test
@@ -47,7 +92,8 @@ class CliProcessLauncherTest {
         Files.createDirectories(tempDir.resolve("lib"));
         Files.createFile(tempDir.resolve("lib/kompile-cli.jar"));
         Path script = Files.copy(repository.resolve("kompile-dist/src/main/scripts/kompile.sh"), bin.resolve("kompile"));
-        Path fakeJava = Files.writeString(tempDir.resolve("fake-java"), "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n");
+        Path fakeJava = Files.writeString(tempDir.resolve("fake-java"),
+                "#!/usr/bin/env bash\nprintf 'ENV_MALLOC_ARENA_MAX=%s\\nENV_MALLOC_TRIM_THRESHOLD_=%s\\n' \"$MALLOC_ARENA_MAX\" \"$MALLOC_TRIM_THRESHOLD_\"\nprintf '%s\\n' \"$@\"\n");
         assertTrue(fakeJava.toFile().setExecutable(true));
         for (boolean scoped : List.of(false, true)) {
             List<String> command = scoped
@@ -56,7 +102,10 @@ class CliProcessLauncherTest {
             ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
             builder.environment().put("HOME", tempDir.toString());
             builder.environment().put("KOMPILE_JAVA", fakeJava.toString());
-            for (String key : List.of("KOMPILE_CLI_INITIAL_HEAP", "KOMPILE_CLI_IDLE_GC_MS", "KOMPILE_CLI_MAX_HEAP", "KOMPILE_TRANSCRIPT_UUID")) {
+            for (String key : List.of("KOMPILE_CLI_INITIAL_HEAP", "KOMPILE_CLI_IDLE_GC_MS",
+                    "KOMPILE_CLI_MAX_HEAP", "KOMPILE_CLI_GC_THREADS", "KOMPILE_CLI_MALLOC_ARENA_MAX",
+                    "KOMPILE_CLI_MALLOC_TRIM_THRESHOLD", "MALLOC_ARENA_MAX", "MALLOC_TRIM_THRESHOLD_",
+                    "KOMPILE_TRANSCRIPT_UUID")) {
                 builder.environment().remove(key);
             }
             Process process = builder.start();
@@ -64,15 +113,64 @@ class CliProcessLauncherTest {
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS), "fake JVM launcher must terminate");
                 String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
                 assertEquals(0, process.exitValue(), output);
+                assertTrue(output.contains("ENV_MALLOC_ARENA_MAX=2\n"), output);
+                assertTrue(output.contains("ENV_MALLOC_TRIM_THRESHOLD_=131072\n"), output);
                 assertTrue(output.contains("-Xms64m\n"), output);
                 assertTrue(output.contains("-XX:G1PeriodicGCInterval=60000\n"), output);
+                assertTrue(output.contains("-XX:MinHeapFreeRatio=15\n"), output);
+                assertTrue(output.contains("-XX:MaxHeapFreeRatio=30\n"), output);
+                assertTrue(output.contains("-XX:ParallelGCThreads=2\n"), output);
+                assertTrue(output.contains("-XX:ConcGCThreads=1\n"), output);
+                assertTrue(output.contains("-XX:G1ConcRefinementThreads=2\n"), output);
+                assertTrue(output.contains("-XX:CICompilerCount=2\n"), output);
                 long quarterMb = Long.parseLong(Files.readAllLines(Path.of("/proc/meminfo")).stream()
                         .filter(line -> line.startsWith("MemTotal:")).findFirst().orElseThrow()
                         .replaceAll("[^0-9]", "")) / 1024 / 4;
-                assertTrue(output.contains("-Xmx" + Math.min(8192, quarterMb) + "m\n"), output);
+                assertTrue(output.contains("-Xmx" + Math.min(2048, quarterMb) + "m\n"), output);
             } finally {
                 process.destroyForcibly();
             }
+        }
+    }
+
+    @Test
+    void distributionLauncherSupervisesChatRestartsInShell() throws Exception {
+        Path repository = Path.of("").toAbsolutePath();
+        while (repository != null && !Files.isRegularFile(repository.resolve("kompile-dist/src/main/scripts/kompile.sh"))) {
+            repository = repository.getParent();
+        }
+        assertTrue(repository != null, "repository launcher must be available");
+        Path bin = Files.createDirectories(tempDir.resolve("bin-restart"));
+        Files.createDirectories(tempDir.resolve("lib"));
+        Files.createFile(tempDir.resolve("lib/kompile-cli.jar"));
+        Path script = Files.copy(repository.resolve("kompile-dist/src/main/scripts/kompile.sh"), bin.resolve("kompile"));
+        Path targetDir = Files.createDirectories(tempDir.resolve("target dir"));
+        Path mailboxRecorder = tempDir.resolve("mailbox-path.txt");
+        Path replacement = Files.writeString(tempDir.resolve("replacement"),
+                "#!/usr/bin/env bash\nprintf 'REPLACED cwd=%s args=%s\\n' \"$PWD\" \"$*\"\nexit 7\n");
+        assertTrue(replacement.toFile().setExecutable(true));
+        Path fakeJava = Files.writeString(tempDir.resolve("fake-java-restart"),
+                "#!/usr/bin/env bash\n"
+                        + "printf '%s' \"$KOMPILE_RESTART_SHELL_MAILBOX\" > '" + mailboxRecorder + "'\n"
+                        + "printf '%s\\0%s\\0%s\\0%s\\0' '" + targetDir + "' '" + replacement + "' 'resume' '--session-id=abc' > \"$KOMPILE_RESTART_SHELL_MAILBOX\"\n"
+                        + "exit 75\n");
+        assertTrue(fakeJava.toFile().setExecutable(true));
+
+        ProcessBuilder builder = new ProcessBuilder("bash", script.toString(), "chat").redirectErrorStream(true);
+        builder.environment().put("HOME", tempDir.toString());
+        builder.environment().put("KOMPILE_JAVA", fakeJava.toString());
+        builder.environment().remove("KOMPILE_RESTART_SHELL_MAILBOX");
+        builder.environment().remove("KOMPILE_TRANSCRIPT_UUID");
+        Process process = builder.start();
+        try {
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS), "shell restart supervisor must finish");
+            String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(7, process.exitValue(), output);
+            assertTrue(output.contains("REPLACED cwd=" + targetDir + " args=resume --session-id=abc"), output);
+            Path mailbox = Path.of(Files.readString(mailboxRecorder).trim());
+            assertFalse(Files.exists(mailbox), "shell supervisor must delete its mailbox on exit");
+        } finally {
+            process.destroyForcibly();
         }
     }
 

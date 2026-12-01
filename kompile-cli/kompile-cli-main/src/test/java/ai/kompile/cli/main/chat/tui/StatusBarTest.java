@@ -11,6 +11,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.stream.IntStream;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -236,5 +237,25 @@ class StatusBarTest {
             ChatCompleter.setActivity(null);
             processes.close();
         }
+    }
+
+    @Test
+    void subagentRowsShowTokensAndModelTimeFromTelemetry() {
+        assertEquals("", StatusBar.subagentUsage(Map.of()));
+        assertEquals("", StatusBar.subagentUsage(null));
+
+        String usage = StatusBar.subagentUsage(Map.of(
+                "input_tokens", "12340",
+                "output_tokens", "800",
+                "cache_read_tokens", "2000",
+                "cache_creation_tokens", "500",
+                "active_ms", "64000",
+                "budget_pct", "45"));
+        assertEquals(" · in 12.3K · out 800 · cache 2.5K · model time 1m 4s · budget 45%", usage);
+
+        // Time alone (no usage reported yet) and malformed counts never break the row.
+        assertEquals(" · model time 8s", StatusBar.subagentUsage(Map.of("active_ms", "8000")));
+        assertEquals(" · in 5 · out 0", StatusBar.subagentUsage(Map.of(
+                "input_tokens", "5", "output_tokens", "n/a", "active_ms", "-3")));
     }
 }

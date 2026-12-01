@@ -84,7 +84,11 @@ public final class ProcessExtensionStore {
         Path from = Objects.requireNonNull(source, "source").toAbsolutePath().normalize();
         ProcessExtensionManifest.noSymlinks(from);
         if (!Files.isDirectory(from, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Source must be a local directory");
-        if (root.startsWith(from) || from.startsWith(root)) throw new IOException("Source and package store must be separate");
+        Path canonicalRoot = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(root);
+        Path canonicalFrom = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(from);
+        if (canonicalRoot.startsWith(canonicalFrom) || canonicalFrom.startsWith(canonicalRoot)) {
+            throw new IOException("Source and package store must be separate");
+        }
         return withWriterLock(() -> {
             Path staging = Files.createTempDirectory(root, ".stage-");
             try {

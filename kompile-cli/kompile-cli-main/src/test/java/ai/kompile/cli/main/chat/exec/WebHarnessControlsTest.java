@@ -420,14 +420,15 @@ class WebHarnessControlsTest {
         var eligible = AgenticChatLoop.class.getDeclaredMethod("setBackgroundableToolPhase", boolean.class);
         eligible.setAccessible(true);
         var execute = AgenticChatLoop.class.getDeclaredMethod("executeToolInterruptibly", CliTool.class,
-                com.fasterxml.jackson.databind.JsonNode.class, ToolContext.class, String.class, Function.class);
+                com.fasterxml.jackson.databind.JsonNode.class, ToolContext.class, String.class, Function.class,
+                Runnable.class);
         execute.setAccessible(true);
         assertFalse(loop.requestBackgroundActiveTurn(s -> {}, () -> {}, r -> {}, () -> {}));
         eligible.invoke(loop, true);
         var executor = Executors.newSingleThreadExecutor();
         try {
             var parent = executor.submit(() -> (ToolResult) execute.invoke(loop, tool, mapper.createObjectNode(),
-                    new ToolContext("s", agents.getDefault(), permission, directory, registry), "task", (Function<ToolResult, Path>) result -> null));
+                    new ToolContext("s", agents.getDefault(), permission, directory, registry), "task", (Function<ToolResult, Path>) result -> null, (Runnable) null));
             assertTrue(entered.await(2, TimeUnit.SECONDS));
             assertTrue(loop.requestBackgroundActiveTurn(s -> {}, detached::countDown, completed::complete, () -> fail("unexpected rejection")));
             assertTrue(detached.await(2, TimeUnit.SECONDS));
@@ -1084,7 +1085,9 @@ class WebHarnessControlsTest {
         var child = new AtomicReference<BackgroundProcessManager.ProcessEntry>();
         try (var processes = new BackgroundProcessManager("typed-web-child", directory);
              var controls = new WebHarnessControls(new ProcessStdin())) {
-            controls.run(mock(AgenticChatLoop.class), processes, "s", "first", 4000, new AtomicBoolean(), prompt -> {
+            // The deadline only bounds a hang: the run ends as soon as the child completes. At 4 s a
+            // busy machine timed the run out, and a timed-out run publishes no final snapshot.
+            String answer = controls.run(mock(AgenticChatLoop.class), processes, "s", "first", 15_000, new AtomicBoolean(), prompt -> {
                 var entry = processes.registerVirtual(BackgroundProcessManager.ProcessKind.COMMAND, "claude", "native child",
                         Map.of("kind", "subagent", "source", "claude-code", "model", "child-model", "input_tokens", "100"));
                 child.set(entry);
@@ -1106,6 +1109,7 @@ class WebHarnessControlsTest {
                     if (item != null && item.path("transcript").size() == 3) shown.countDown();
                 }
             });
+            assertEquals("parent answer only", answer, "the run must complete, not time out");
             var activity = events.stream().filter(e -> e.type() == HeadlessRunEvent.Type.ACTIVITY).map(HeadlessRunEvent::data).toList();
             var last = process(activity.get(activity.size() - 1), child.get().getId());
             assertNotNull(last, "completed native child must remain inspectable in Recent");
@@ -1141,12 +1145,18 @@ class WebHarnessControlsTest {
         var replies = new ConcurrentHashMap<String, JsonNode>();
         var launched = new AtomicReference<BackgroundProcessManager.ProcessEntry>();
         var cancelSent = new AtomicBoolean();
+        // The command exits only once the browser's cancel is acknowledged (or ~5 s pass, so a lost
+        // cancel fails the assertions instead of hanging). A fixed sleep raced the cancel: on a busy
+        // machine the first monitor-bearing snapshot plus the three queued frames outlasted it.
+        Path cancelAcknowledged = directory.resolve("cancel-acknowledged");
+        String command = "for i in $(seq 100); do [ -f '" + cancelAcknowledged + "' ] && break; sleep 0.05; done;"
+                + " echo finished-quietly";
         try (var processes = new BackgroundProcessManager("web-controls-unmonitor", directory);
              var controls = new WebHarnessControls(stdin)) {
             var processControl = WebHarnessControls.processControl(new ProcessManagementTool(processes), autoApproved());
             assertEquals("launched", controls.run(mock(AgenticChatLoop.class), processes, "s", "first", 8000, new AtomicBoolean(), prompt -> {
                 prompts.add(prompt);
-                launched.set(processes.launchMonitored("sleep 1; echo finished-quietly", "quiet build", directory, "check the build"));
+                launched.set(processes.launchMonitored(command, "quiet build", directory, "check the build"));
                 return "launched";
             }, processControl, event -> {
                 events.add(event);
@@ -1160,7 +1170,14 @@ class WebHarnessControlsTest {
                         stdin.send(command("c2", "/process-monitors cancel " + entry.getId()));
                     }
                 }
-                if (event.type() == HeadlessRunEvent.Type.CONTROL) replies.put(event.data().path("requestId").asText(), event.data());
+                if (event.type() == HeadlessRunEvent.Type.CONTROL) {
+                    String requestId = event.data().path("requestId").asText();
+                    replies.put(requestId, event.data());
+                    if (requestId.equals("u1")) {
+                        try { Files.writeString(cancelAcknowledged, "ok"); }
+                        catch (IOException e) { throw new UncheckedIOException(e); }
+                    }
+                }
             }));
 
             String id = launched.get().getId();

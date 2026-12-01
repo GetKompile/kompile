@@ -96,6 +96,32 @@ class BackgroundProcessManagerTest {
         }
 
         @Test
+        void terminalVirtualTransitionsReleaseStopHandler() throws Exception {
+            var stopField = ProcessEntry.class.getDeclaredField("stopHandler");
+            stopField.setAccessible(true);
+
+            ProcessEntry completed = manager.registerVirtual(
+                    ProcessKind.COMMAND, "task-1", "Complete me", Map.of(), () -> {});
+            assertNotNull(stopField.get(completed));
+            assertTrue(manager.complete(completed.getId()));
+            assertNull(stopField.get(completed), "complete() must release stopHandler closure");
+
+            ProcessEntry failed = manager.registerVirtual(
+                    ProcessKind.COMMAND, "task-2", "Fail me", Map.of(), () -> {});
+            assertNotNull(stopField.get(failed));
+            assertTrue(manager.fail(failed.getId(), 1));
+            assertNull(stopField.get(failed), "fail() must release stopHandler closure");
+
+            AtomicBoolean stopped = new AtomicBoolean();
+            ProcessEntry killed = manager.registerVirtual(
+                    ProcessKind.COMMAND, "task-3", "Kill me", Map.of(), () -> stopped.set(true));
+            assertNotNull(stopField.get(killed));
+            assertTrue(manager.kill(killed.getId()));
+            assertTrue(stopped.get(), "kill() must invoke stopHandler before releasing it");
+            assertNull(stopField.get(killed), "kill() must release stopHandler closure");
+        }
+
+        @Test
         void registerVirtual_shouldAppearInListAll() {
             manager.registerVirtual(ProcessKind.COMMAND, "cmd1", "First", Map.of());
             manager.registerVirtual(ProcessKind.JUDGE, "cmd2", "Second", Map.of());

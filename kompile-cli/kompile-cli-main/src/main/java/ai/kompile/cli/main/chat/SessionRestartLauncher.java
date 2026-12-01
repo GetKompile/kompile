@@ -17,14 +17,19 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+import ai.kompile.cli.main.usage.ClaudeAccountBackfill;
+import ai.kompile.core.llm.CliModelCatalog;
 import sun.misc.Signal;
 import sun.misc.SignalHandler;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -57,6 +62,7 @@ public final class SessionRestartLauncher {
     private static final Duration PROCESS_START_TOLERANCE = Duration.ofSeconds(5);
     private static final String MAIN_CLASS = "ai.kompile.cli.main.MainCommand";
     static final String SUPERVISOR_ARGUMENT = "--internal-restart-supervisor-file=";
+    static final String SHELL_MAILBOX_ENV = "KOMPILE_RESTART_SHELL_MAILBOX";
     static final int RESTART_EXIT_CODE = 75;
     private static final RestartHandoff HANDOFF = new RestartHandoff();
 
@@ -75,6 +81,7 @@ public final class SessionRestartLauncher {
     static final class RestartHandoff {
         private PendingRestart pending;
         private Path supervisorFile;
+        private Path shellMailbox;
         private final List<Runnable> cleanups = new ArrayList<>();
 
         synchronized boolean isPending() {
@@ -98,6 +105,11 @@ public final class SessionRestartLauncher {
         }
 
         String[] prepare(String[] args) {
+            return prepare(args, System.getenv(SHELL_MAILBOX_ENV));
+        }
+
+        String[] prepare(String[] args, String shellMailboxPath) {
+            shellMailbox = resolveShellMailbox(shellMailboxPath);
             List<String> remaining = new ArrayList<>();
             for (String arg : args == null ? new String[0] : args) {
                 if (arg != null && arg.startsWith(SUPERVISOR_ARGUMENT)) {
@@ -113,6 +125,16 @@ public final class SessionRestartLauncher {
                 }
             }
             return remaining.toArray(String[]::new);
+        }
+
+        private static Path resolveShellMailbox(String raw) {
+            if (raw == null || raw.isBlank()) return null;
+            try {
+                Path path = Path.of(raw.trim());
+                return path.isAbsolute() && Files.isRegularFile(path) ? path : null;
+            } catch (RuntimeException ignored) {
+                return null;
+            }
         }
 
         int finish(int exitCode, ForegroundRunner runner) throws IOException, InterruptedException {
@@ -132,11 +154,22 @@ public final class SessionRestartLauncher {
                 writeRequest(supervisorFile, next);
                 return RESTART_EXIT_CODE;
             }
+            // Prefer the lightweight shell launcher supervisor (kompile.sh) so this JVM
+            // exits completely and releases 100% of its heap/RSS instead of idling in waitFor().
+            if (shellMailbox != null && Files.isRegularFile(shellMailbox) && canWriteShellRequest(next)) {
+                writeShellRequest(shellMailbox, next);
+                return RESTART_EXIT_CODE;
+            }
+
+            // Fallback JVM supervisor when launched directly without kompile.sh.
+            // Drop process-wide static caches so the waiting JVM retains minimal heap.
+            ClaudeAccountBackfill.clearCaches();
+            CliModelCatalog.clearCache();
 
             // Keep the original foreground process alive so the invoking shell
             // cannot take the TTY back. inheritIO uses the same SSH/tmux/console
             // terminal without a desktop launcher. Child exit includes all hooks.
-            Path mailbox = Files.createTempFile("kompile-restart-", ".bin");
+            Path mailbox = SessionTmpPaths.createTempFile("kompile-restart-", ".bin");
             Thread mailboxCleanup = new Thread(() -> {
                 try { Files.deleteIfExists(mailbox); } catch (IOException ignored) { }
             }, "restart-mailbox-cleanup");
@@ -165,6 +198,25 @@ public final class SessionRestartLauncher {
                 catch (IllegalStateException shuttingDown) { /* hook owns cleanup */ }
                 Files.deleteIfExists(mailbox);
             }
+        }
+
+        private static boolean canWriteShellRequest(PendingRestart request) {
+            if (request.directory().toString().indexOf('\0') >= 0) return false;
+            for (String arg : request.command()) {
+                if (arg == null || arg.indexOf('\0') >= 0) return false;
+            }
+            return !request.command().isEmpty();
+        }
+
+        private static void writeShellRequest(Path mailbox, PendingRestart request) throws IOException {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.write(request.directory().toString().getBytes(StandardCharsets.UTF_8));
+            out.write(0);
+            for (String arg : request.command()) {
+                out.write(arg.getBytes(StandardCharsets.UTF_8));
+                out.write(0);
+            }
+            Files.write(mailbox, out.toByteArray());
         }
 
         private static void writeRequest(Path mailbox, PendingRestart request) throws IOException {
@@ -303,6 +355,16 @@ public final class SessionRestartLauncher {
         return systemLauncher().restart(sessionId, workingDirectory);
     }
 
+    /**
+     * Queue an in-place foreground handoff to resume a target session in the current
+     * terminal using an explicit Kompile CLI command (for example, mid-session
+     * {@code /resume <id> --mode standard} or pasted {@code kompile chat --resume ...}).
+     */
+    public static LaunchResult resumeSessionInPlace(String sessionId, Path workingDirectory,
+                                                    List<String> sessionCommand) {
+        return systemLauncher().resumeInPlace(sessionId, workingDirectory, sessionCommand);
+    }
+
     public static LaunchResult restartManagedSession(String sessionId, Path workingDirectory,
                                                      String agent) {
         return systemLauncher().restartManaged(sessionId, workingDirectory, agent);
@@ -335,6 +397,16 @@ public final class SessionRestartLauncher {
         }
         return restart(sessionId, workingDirectory,
                 List.of("resume", "--session-id", sessionId));
+    }
+
+    LaunchResult resumeInPlace(String sessionId, Path workingDirectory, List<String> sessionCommand) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return LaunchResult.failed("A session ID is required to resume.");
+        }
+        if (sessionCommand == null || sessionCommand.isEmpty()) {
+            return LaunchResult.failed("A resume command is required.");
+        }
+        return restart(sessionId, workingDirectory, sessionCommand);
     }
 
     LaunchResult restartManaged(String sessionId, Path workingDirectory, String agent) {

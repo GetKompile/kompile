@@ -678,8 +678,11 @@ public final class ProductContentSession {
                 ai.kompile.cli.main.chat.config.ChatConfig.globalConfigPath());
         for (int i = 0; i < paths.size(); i++) {
             Path config = paths.get(i);
-            for (Path ancestor = config; ancestor != null; ancestor = ancestor.getParent())
-                require(!Files.isSymbolicLink(ancestor), "Symlinked native settings are unsupported");
+            try {
+                ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(config, "Symlinked native settings are unsupported");
+            } catch (IOException e) {
+                throw new SecurityException("Symlinked native settings are unsupported", e);
+            }
             pins.put(i == 0 ? "project" : "global", Files.exists(config, LinkOption.NOFOLLOW_LINKS)
                     ? sha(readAnchored(config, JSON_LIMIT)) : "ABSENT");
         }
@@ -751,15 +754,21 @@ public final class ProductContentSession {
     private static Path path(String value) { Path p = Path.of(value); require(p.isAbsolute() && p.normalize().equals(p) && p.toString().equals(value), "Canonical absolute path required"); return p; }
     private static Path relative(String value) { Path p = Path.of(value); require(!p.isAbsolute() && !value.contains("\\") && !value.contains(":") && p.normalize().equals(p) && p.toString().equals(value) && !p.startsWith(".."), "Canonical relative path required"); return p; }
     private void safe(Path file) throws IOException {
-        require(file.toAbsolutePath().normalize().startsWith(workspace), "Workspace containment required");
-        for (Path cursor = file; cursor != null; cursor = cursor.getParent()) require(!Files.isSymbolicLink(cursor), "Symlink forbidden");
+        Path resolvedWorkspace = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(workspace);
+        Path resolvedFile = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(file);
+        require(resolvedFile.startsWith(resolvedWorkspace), "Workspace containment required");
+        try {
+            ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(file, "Symlink forbidden");
+        } catch (IOException e) {
+            throw new SecurityException("Symlink forbidden", e);
+        }
     }
     /** Anchored NOFOLLOW handles: no follow-the-link fallback on non-POSIX filesystems. */
     private byte[] read(Path file, int limit) throws IOException { safe(file); return readAnchored(file, limit); }
     private byte[] readAnchored(Path file, int limit) throws IOException {
         List<SecureDirectoryStream<Path>> handles = new ArrayList<>();
         try {
-            Path absolute = file.toAbsolutePath();
+            Path absolute = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(file, "Symlink forbidden");
             DirectoryStream<Path> opened = Files.newDirectoryStream(absolute.getRoot());
             if (!(opened instanceof SecureDirectoryStream<Path> root)) { opened.close(); throw new IOException("Secure directory handles required"); }
             handles.add(root); SecureDirectoryStream<Path> current = root;

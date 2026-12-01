@@ -362,6 +362,77 @@ describe('Session configuration: the CLI setup wizard for this chat', () => {
     }
   });
 
+  it('edits the subagent harness limits and routes and saves only references', async () => {
+    const withHarness = (): SessionConfigSnapshot => {
+      const snapshot = policySnapshot();
+      snapshot.subagents!.harness = { defaultTokenBudget: 30000000, defaultContextCeilingTok: 160000,
+        defaultWallClockMinutes: 30, workerAutoResume: true, workerResumeGraceSeconds: 30,
+        defaultSessionTokenBudget: 100000000 };
+      snapshot.subagents!.routes = { default: null, roles: { reviewer: { provider: 'anthropic', model: null,
+        credentialName: 'review-key', label: null, thinking: null, authenticationMethod: 'api-key' } } };
+      return snapshot;
+    };
+    await open({ menu: 'model', provider: 'openai' }, fallbackCatalog, undefined, () => of(withHarness()));
+    expect(element('[data-testid="subagent-limits"]').textContent).toContain('30 min of model time');
+    expect(element('[data-testid="subagent-session-total"]').textContent).toContain('100,000,000 tokens');
+    expect(element('[data-testid="subagent-default-route"]').textContent).toContain('none');
+    expect(element('[data-testid="subagent-role-routes"]').textContent).toContain('account: review-key');
+    element('[data-testid="subagent-edit"]').click();
+    await settle();
+    for (const invalid of ['', '-1', '2.5']) {
+      await input('[data-testid="subagent-token-budget"]', invalid);
+      expect(element('[data-testid="subagent-save"]').disabled).toBeTrue();
+    }
+    await input('[data-testid="subagent-token-budget"]', '5000000');
+    for (const invalid of ['', '-1', '2.5']) {
+      await input('[data-testid="subagent-session-total-input"]', invalid);
+      expect(element('[data-testid="subagent-save"]').disabled).toBeTrue();
+    }
+    await input('[data-testid="subagent-session-total-input"]', '250000000');
+    await input('[data-testid="subagent-wall-clock"]', '0');
+    element('[data-testid="subagent-auto-resume"]').click();
+    await input('[data-testid="subagent-route-provider-default"]', ' openai ');
+    await choose('[data-testid="subagent-route-auth-default"]', 'oauth');
+    await input('[data-testid="subagent-route-credential-default"]', 'team-login');
+    element('[data-testid="subagent-role-add"]').click();
+    await settle();
+    // A new role route must be named and name something before the draft saves.
+    expect(element('[data-testid="subagent-save"]').disabled).toBeTrue();
+    await input('[data-testid="subagent-role-name-1"]', 'Coder');
+    await input('[data-testid="subagent-route-credential-role-1"]', 'coder-login');
+    element('[data-testid="subagent-save"]').click();
+    await settle();
+    const command = (data.dispatch as jasmine.Spy).calls.mostRecent().args[0] as string;
+    const payload = JSON.parse(command.substring('/subagent-config save '.length));
+    expect(payload.harness).toEqual({ defaultTokenBudget: 5000000, defaultContextCeilingTok: 160000,
+      defaultWallClockMinutes: 0, workerAutoResume: false, workerResumeGraceSeconds: 30,
+      defaultSessionTokenBudget: 250000000 });
+    expect(payload.routes.default).toEqual({ provider: 'openai', model: null, credentialName: 'team-login',
+      label: null, thinking: null, authenticationMethod: 'oauth' });
+    expect(payload.routes.roles.reviewer.credentialName).toBe('review-key');
+    expect(payload.routes.roles.coder.credentialName).toBe('coder-login');
+    expect(payload.maxConcurrent).toBe(2);
+  });
+
+  it('never sends a session total back to a CLI that did not report one', async () => {
+    const olderCli = (): SessionConfigSnapshot => {
+      const snapshot = policySnapshot();
+      snapshot.subagents!.harness = { defaultTokenBudget: 30000000, defaultContextCeilingTok: 160000,
+        defaultWallClockMinutes: 30, workerAutoResume: true, workerResumeGraceSeconds: 30 };
+      return snapshot;
+    };
+    await open({ menu: 'model', provider: 'openai' }, fallbackCatalog, undefined, () => of(olderCli()));
+    expect(element('[data-testid="subagent-session-total"]')).toBeNull();
+    element('[data-testid="subagent-edit"]').click();
+    await settle();
+    expect(element('[data-testid="subagent-session-total-input"]')).toBeNull();
+    element('[data-testid="subagent-save"]').click();
+    await settle();
+    const command = (data.dispatch as jasmine.Spy).calls.mostRecent().args[0] as string;
+    const payload = JSON.parse(command.substring('/subagent-config save '.length));
+    expect('defaultSessionTokenBudget' in payload.harness).toBeFalse();
+  });
+
   it('uses canonical catalog routes, orders a main draft and saves only credential references', async () => {
     await openPolicies();
     element('[data-testid="failover-edit-lead"]').click();

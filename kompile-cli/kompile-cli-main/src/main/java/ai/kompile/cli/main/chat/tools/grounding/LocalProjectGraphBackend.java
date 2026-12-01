@@ -535,6 +535,8 @@ public final class LocalProjectGraphBackend {
             crawlJobId,
             request,
             persistedSchemaSeed);
+    LocalGraphEnhancedDispatcher.materializeEntityChunkLinks(graph, knowledgeBaseId);
+    LocalGraphEnhancedDispatcher.normalizeRelationTimestamps(graph);
     if (Files.isRegularFile(graphPath)) {
       try (UnifiedGraphArchive previous = UnifiedGraphArchive.open(graphPath)) {
         if (previous.hasCompactTopology()) {
@@ -646,6 +648,9 @@ public final class LocalProjectGraphBackend {
     // Preserve the already-published code slices before the single atomic replacement.
     // Do not re-read a newer SQLite generation and label it with an older archive receipt.
     codeEntityCount += preserveUnselectedCode(graphPath, graph, codeProjects);
+    if (!graph.relations().isEmpty()) {
+      ai.kompile.graph.reasoning.community.GraphCommunitySummary.computeAndAttach(graph);
+    }
     Files.createDirectories(directory);
     this.saveAtomic(graph, graphPath);
     this.updateCrawlSummary(
@@ -1093,8 +1098,8 @@ public final class LocalProjectGraphBackend {
     if (usesNativeChat(request)) rejectNativeCredentials(params);
     preflightNativeChat(root, request);
     GraphExtractionConfig extraction = mapper.treeToValue(config, GraphExtractionConfig.class);
-    ProcessingRouteConfig route = configuredProcessingRoute(request, extraction);
-    if (route == null) return ToolResult.error("No extraction route; use model_provider=chat[:provider], a CLI alias, or serving");
+    ProcessingRouteConfig route = configuredProcessingRoute(root, request, extraction);
+    if (route == null) return ToolResult.error("No extraction route; configure Kompile chat auth or pass model_provider=chat[:provider], a remote provider, a CLI alias, or serving");
     RuntimeConfig runtime = new RuntimeConfig();
     runtime.setLlmCallTimeoutSeconds(Math.max(10, Math.min(300, params.path("timeout_seconds").asInt(60))));
     HeadlessUnifiedCorpusExtractor.Result result;
@@ -4842,7 +4847,7 @@ public final class LocalProjectGraphBackend {
                 : GraphExtractionConfig.builder().build();
         extraction.setEntityResolution(false);
         preflightNativeChat(projectRoot, request);
-        ProcessingRouteConfig route = this.configuredProcessingRoute(request, extraction);
+        ProcessingRouteConfig route = this.configuredProcessingRoute(projectRoot, request, extraction);
         if (route != null && route.getBackends() != null && !route.getBackends().isEmpty()) {
           List<Document> corpus = new ArrayList<>();
           this.forEachJsonLine(
@@ -5091,7 +5096,7 @@ public final class LocalProjectGraphBackend {
         throw new IOException("Native graph chat is text-only and does not accept tool requests");
       }
     }
-    ProcessingRouteConfig route = configuredProcessingRoute(request, extraction);
+    ProcessingRouteConfig route = configuredProcessingRoute(root, request, extraction);
     if (route == null || route.getBackends() == null) return List.of();
     ProcessingBackend pinned = route.isFallbackEnabled() ? null : route.getBackends().stream()
         .filter(Objects::nonNull).filter(ProcessingBackend::isEnabled)
@@ -5142,14 +5147,20 @@ public final class LocalProjectGraphBackend {
   /** The CHAT_MODEL route is owned by the MCP host even when a managed URL is configured. */
   public static boolean usesNativeChat(JsonNode request) {
     if (request == null || !request.isObject()) return false;
-    if (ProcessingRouteConfig.isNativeChatProvider(request.path("graphExtraction").path("llmProvider").asText(null))
-        || ProcessingRouteConfig.isNativeChatProvider(request.path("llmProvider").asText(null))
-        || ProcessingRouteConfig.isNativeChatProvider(request.path("provider").asText(null))
-        || ProcessingRouteConfig.isNativeChatProvider(request.path("model_provider").asText(null))) return true;
+    if (isNativeOrDirectRemoteProvider(request.path("graphExtraction").path("llmProvider").asText(null))
+        || isNativeOrDirectRemoteProvider(request.path("llmProvider").asText(null))
+        || isNativeOrDirectRemoteProvider(request.path("provider").asText(null))
+        || isNativeOrDirectRemoteProvider(request.path("model_provider").asText(null))) return true;
     for (JsonNode backend : request.path("processingRoute").path("backends")) {
       if ("CHAT_MODEL".equalsIgnoreCase(backend.path("type").asText())) return true;
     }
     return usesNativeChat(request.get("config"));
+  }
+
+  private static boolean isNativeOrDirectRemoteProvider(String provider) {
+    if (ProcessingRouteConfig.isNativeChatProvider(provider)) return true;
+    if (provider == null || provider.isBlank() || cliAgentForProvider(provider) != null) return false;
+    return NativeChatModels.isDirectRemoteProvider(provider);
   }
 
   private NativeChatCompletion nativeChatCompletion(Path root) {
@@ -5235,6 +5246,11 @@ public final class LocalProjectGraphBackend {
 
   ProcessingRouteConfig configuredProcessingRoute(
       JsonNode request, GraphExtractionConfig extraction) throws IOException {
+    return configuredProcessingRoute(null, request, extraction);
+  }
+
+  ProcessingRouteConfig configuredProcessingRoute(
+      Path projectRoot, JsonNode request, GraphExtractionConfig extraction) throws IOException {
     if (ProcessingRouteConfig.isNativeChatProvider(extraction.getLlmProvider())) {
       if (request.path("processingRoute").path("backends").isArray()
           && !request.path("processingRoute").path("backends").isEmpty()) {
@@ -5257,6 +5273,7 @@ public final class LocalProjectGraphBackend {
           if (backend != null && (backend.getThinking() == null || backend.getThinking().isBlank())) {
             backend.setThinking(extraction.getThinking());
           }
+          promoteCredentialLessApiBackendToNativeChat(backend);
         }
         return route;
       }
@@ -5264,40 +5281,98 @@ public final class LocalProjectGraphBackend {
 
     String provider = extraction.getLlmProvider();
     if (this.isServingProvider(provider)) {
+      return localServingRoute(extraction.getModelName());
+    }
+    String agent = cliAgentForProvider(provider);
+    if (agent != null) {
       return ProcessingRouteConfig.builder()
-          .fallbackEnabled(false)
-          .servingLaneEnabled(true)
+          .fallbackEnabled(true)
+          .servingLaneEnabled(false)
           .backends(
               List.of(
                   ProcessingBackend.builder()
-                      .id("serving")
-                      .displayName("Kompile local serving subprocess")
-                      .type(ProcessingBackendType.LOCAL_MODEL)
-                      .agentName("serving")
+                      .id(agent)
+                      .displayName(agent)
+                      .type(ProcessingBackendType.CLI_AGENT)
+                      .agentName(agent)
                       .modelName(extraction.getModelName())
                       .priority(1)
                       .capabilities(List.of("llm"))
                       .build()))
           .build();
-    } else {
-      String agent = cliAgentForProvider(provider);
-      return agent == null
-          ? null
-          : ProcessingRouteConfig.builder()
-              .fallbackEnabled(true)
-              .servingLaneEnabled(false)
-              .backends(
-                  List.of(
-                      ProcessingBackend.builder()
-                          .id(agent)
-                          .displayName(agent)
-                          .type(ProcessingBackendType.CLI_AGENT)
-                          .agentName(agent)
-                          .modelName(extraction.getModelName())
-                          .priority(1)
-                          .capabilities(List.of("llm"))
-                          .build()))
-              .build();
+    }
+    if (provider != null && !provider.isBlank() && !"default".equalsIgnoreCase(provider.trim())) {
+      if (NativeChatModels.isDirectRemoteProvider(provider)) {
+        return ProcessingRouteConfig.nativeChatRoute(
+            "chat:" + provider.trim(), extraction.getModelName(), extraction.getThinking());
+      }
+      return null;
+    }
+
+    // No explicit llmProvider/processingRoute was given: reuse Kompile's existing authenticated
+    // chat configuration (parent session → spin project → ~/.kompile/chat-config.json).
+    ai.kompile.cli.main.chat.config.ChatConfig configured =
+        NativeChatModels.configuredDefault(projectRoot);
+    if (configured != null && !"passthrough".equalsIgnoreCase(configured.getChatMode())) {
+      if (configured.isKompileLocalServing()) {
+        return localServingRoute(firstNonBlank(extraction.getModelName(), configured.getModel()));
+      }
+      if (NativeChatModels.isDirectRemoteProvider(configured.getProvider()) && configured.isValid()) {
+        return ProcessingRouteConfig.nativeChatRoute(
+            "chat", extraction.getModelName(), extraction.getThinking());
+      }
+    }
+    return null;
+  }
+
+  private static ProcessingRouteConfig localServingRoute(String modelName) {
+    return ProcessingRouteConfig.builder()
+        .fallbackEnabled(false)
+        .servingLaneEnabled(true)
+        .backends(
+            List.of(
+                ProcessingBackend.builder()
+                    .id("serving")
+                    .displayName("Kompile local serving subprocess")
+                    .type(ProcessingBackendType.LOCAL_MODEL)
+                    .agentName("serving")
+                    .modelName(modelName)
+                    .priority(1)
+                    .capabilities(List.of("llm"))
+                    .build()))
+        .build();
+  }
+
+  /**
+   * When a crawl route declares an {@code API_AGENT} backend without inline {@code endpointUrl}
+   * or {@code apiKey}, route it through Kompile's host-owned {@code CHAT_MODEL} auth if its
+   * provider or id matches a direct remote Kompile provider.
+   */
+  private static void promoteCredentialLessApiBackendToNativeChat(ProcessingBackend backend) {
+    if (backend == null || backend.getType() != ProcessingBackendType.API_AGENT) {
+      return;
+    }
+    boolean hasEndpoint = backend.getEndpointUrl() != null && !backend.getEndpointUrl().isBlank();
+    boolean hasApiKey = backend.getApiKey() != null && !backend.getApiKey().isBlank();
+    if (hasEndpoint || hasApiKey) {
+      return;
+    }
+    String candidate = backend.getProvider();
+    if (candidate == null || candidate.isBlank()) {
+      String id = backend.getId();
+      if (id != null && !id.isBlank()) {
+        candidate = id.trim().toLowerCase(Locale.ROOT)
+            .replaceAll("[-_](api|chat|remote)$", "");
+      }
+    }
+    if (candidate != null && NativeChatModels.isDirectRemoteProvider(candidate)) {
+      backend.setType(ProcessingBackendType.CHAT_MODEL);
+      backend.setProvider(candidate.trim());
+      backend.setMaxConcurrent(0);
+      backend.setRequestsPerMinute(0);
+      if (backend.getCapabilities() == null || backend.getCapabilities().isEmpty()) {
+        backend.setCapabilities(List.of("llm"));
+      }
     }
   }
 
@@ -6425,8 +6500,7 @@ public final class LocalProjectGraphBackend {
     if (!this.projectStore.findProjectRoot(root).orElse(root).equals(root))
       throw new IOException("Foreign product project root");
     Path graph = root.resolve("data/crawls").resolve(selected.textValue()).resolve("graph.kgraph");
-    for (Path path = graph; path != null; path = path.getParent())
-      if (Files.isSymbolicLink(path)) throw new IOException("Symbolic-link product graph");
+    ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(graph, "Symbolic-link product graph");
     if (!Files.isRegularFile(graph, java.nio.file.LinkOption.NOFOLLOW_LINKS))
       throw new IOException("NATIVE_KNOWLEDGE_NOT_READY: pinned graph is unavailable; no crawl was started");
     return graph;

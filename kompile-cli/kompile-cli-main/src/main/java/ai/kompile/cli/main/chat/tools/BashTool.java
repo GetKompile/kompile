@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
 import ai.kompile.cli.main.chat.enforcer.ShellMandatePolicy;
@@ -223,25 +224,16 @@ public class BashTool implements CliTool {
             return ToolResult.error("command is required");
         }
 
-        // The mandate runs before anything needs a context: a call without one is still checked.
+        // /tmp write ban: rewrite OS-temp path tokens into the session scratch dir, reads
+        // and writes alike, so write-then-read shell scripts keep working after the ban. It
+        // runs before the mandate, whose OS-temp rule then only sees what no rewrite can fix.
+        command = redirectSessionTmp(command, context);
+
+        // The mandate needs no context: a call without one is still checked.
         EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateCommand(
                 id(), command, context == null ? null : context.getWorkingDirectory());
         if (mandate != null) {
             return ToolResult.error(mandate.getCorrectionPrompt());
-        }
-
-        // /tmp write ban: rewrite OS-temp path tokens into the session scratch dir, reads
-        // and writes alike, so write-then-read shell scripts keep working after the ban.
-        String rewrittenCommand = ai.kompile.cli.common.gc.SessionTmpPaths.rewriteCommand(
-                context.getSessionId(), command, context.getWorkingDirectory());
-        if (!rewrittenCommand.equals(command)) {
-            // cp/mv-class commands do not create parents; give every redirected destination
-            // its session scratch parent before the command runs.
-            ai.kompile.cli.common.gc.SessionTmpPaths.ensureRedirectParents(
-                    context.getSessionId(), command, context.getWorkingDirectory());
-            context.noteTmpRedirect("/tmp redirected in shell command:\n  was: " + command
-                    + "\n  now: " + rewrittenCommand);
-            command = rewrittenCommand;
         }
 
         // Edit-coordination enforcement: a shell file-write (redirect, tee, in-place edit,
@@ -296,7 +288,7 @@ public class BashTool implements CliTool {
                         outputStreamed.set(true);
                         liveOutput.accept(line);
                     }
-                });
+                }, SessionTmpPaths.tmpEnvironment(context.getSessionId()));
 
         String outputStr = result.getOutput();
 
@@ -322,6 +314,22 @@ public class BashTool implements CliTool {
         }
 
         return ToolResult.success("exit 0", outputStr, meta);
+    }
+
+    /**
+     * Rewrite a shell command's OS-temp path tokens into the session scratch dir (creating the
+     * redirected parents cp/mv-class commands need) and note the rewrite for the tool result.
+     * Shared by {@code bash} and {@code process action=launch}. Unchanged without a context.
+     */
+    static String redirectSessionTmp(String command, ToolContext context) {
+        if (context == null) return command;
+        String rewritten = SessionTmpPaths.rewriteCommand(
+                context.getSessionId(), command, context.getWorkingDirectory());
+        if (rewritten.equals(command)) return command;
+        SessionTmpPaths.ensureRedirectParents(context.getSessionId(), command, context.getWorkingDirectory());
+        context.noteTmpRedirect("/tmp redirected in shell command:\n  was: " + command
+                + "\n  now: " + rewritten);
+        return rewritten;
     }
 
     /** The coordinator behind a registered edit_coordinator tool, via its public accessor. */

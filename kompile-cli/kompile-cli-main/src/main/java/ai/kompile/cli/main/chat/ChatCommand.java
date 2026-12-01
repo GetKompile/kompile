@@ -47,6 +47,7 @@ import ai.kompile.cli.main.chat.exec.HeadlessRunEvent;
 import ai.kompile.cli.main.chat.exec.PromptResolver;
 import ai.kompile.cli.main.chat.exec.WebChatInput;
 import ai.kompile.cli.main.chat.exec.WebCommandResolver;
+import ai.kompile.cli.main.chat.exec.WebTimelineFollow;
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
@@ -61,6 +62,8 @@ import ai.kompile.cli.main.chat.workflow.WorkflowTeam;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeamSnapshot;
 import ai.kompile.cli.main.chat.workflow.WorkflowTeamStore;
 import ai.kompile.cli.main.chat.workflow.WorkflowWizard;
+import ai.kompile.cli.main.codeindex.BackgroundIndexService;
+import ai.kompile.cli.main.usage.OtlpUsageReceiver;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -353,7 +356,7 @@ public class ChatCommand implements Callable<Integer> {
     @CommandLine.Option(names = {"--setup"}, description = "Run chat configuration setup wizard", defaultValue = "false")
     private boolean runSetup;
 
-    @CommandLine.Option(names = {"--global-config"}, description = "Use global ~/.kompile/chat-config.json instead of project-local .kompile/chat-config.json", defaultValue = "false")
+    @CommandLine.Option(names = {"--global-config"}, description = "Compatibility flag; chat configuration is stored globally in ~/.kompile/chat-config.json", defaultValue = "false")
     private boolean globalConfig;
 
     @CommandLine.Option(names = {"--mode"}, description = "Chat mode: 'standard' or 'passthrough' (overrides config)")
@@ -454,6 +457,7 @@ public class ChatCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
+        OtlpUsageReceiver.startShared();
         boolean productRequested = productProfile != null || ai.kompile.cli.common.ProductChatPolicy.configuredPath().isPresent();
         if (webSessionWorker && !productRequested) return headlessError("--web-session-worker requires --product-profile", 2);
         if (productRequested) {
@@ -519,6 +523,12 @@ public class ChatCommand implements Callable<Integer> {
                         throw new IllegalArgumentException("Unsupported --input-format: " + inputFormat);
                     }
                     webInput = WebChatInput.parse(resolvedPrompt);
+                    if (webInput.timelineFollow()) {
+                        // A long-lived read of the journal, for either lane: no model, no route, no live controls.
+                        if (liveControls != null) { liveControls.close(); liveControls = null; }
+                        return WebTimelineFollow.run(webInput, effectiveWorkingDirectory(),
+                                new WebCommandResolver.RunPermissions(null, null, false), System.out);
+                    }
                     ChatConfig nativeConfig = resolveWebRouteConfig(webInput.sessionId());
                     String webCommand = webInput.rawInput().stripLeading().split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
                     // Harness-owned reads and explicit child actions must not reach a vendor CLI
@@ -697,8 +707,7 @@ public class ChatCommand implements Callable<Integer> {
             if (selection.cancelled()) return printError("Profile selection cancelled.", 1);
             if (selection.config() != null) {
                 config = selection.config();
-                config.save(globalConfig ? ChatConfig.Scope.GLOBAL : ChatConfig.Scope.PROJECT,
-                        effectiveWorkingDirectory());
+                config.saveGlobal();
                 configSelectedInThisRun = true;
                 // A profile switch re-opens the launch choices; the wizard's workflow
                 // choice belonged to the replaced configuration.
@@ -858,9 +867,8 @@ public class ChatCommand implements Callable<Integer> {
 
     /** The saved config, or the web wizard's result with the team picked there; null when setup was cancelled. */
     SetupWizard.SetupResult selectWebConfig(Path directory) {
-        ChatConfig.Scope scope = globalConfig ? ChatConfig.Scope.GLOBAL : ChatConfig.Scope.PROJECT;
         ChatConfig saved = globalConfig ? ChatConfig.loadGlobalOrFromEnv() : ChatConfig.loadOrFromEnv(directory);
-        return runSetup || saved == null ? SetupWizard.runForWeb(scope, directory, webPort)
+        return runSetup || saved == null ? SetupWizard.runForWeb(ChatConfig.Scope.GLOBAL, directory, webPort)
                 : new SetupWizard.SetupResult(saved, SetupWizard.Destination.BROWSER);
     }
 
@@ -1343,13 +1351,12 @@ public class ChatCommand implements Callable<Integer> {
     }
 
     SetupWizard.SetupResult runSetupWizard() {
-        ChatConfig.Scope scope = globalConfig ? ChatConfig.Scope.GLOBAL : ChatConfig.Scope.PROJECT;
         // Resume and other terminal-only flags cannot be carried into a fresh browser chat.
         if (webOptionError() != null) {
-            ChatConfig config = SetupWizard.run(scope, effectiveWorkingDirectory());
+            ChatConfig config = SetupWizard.run(ChatConfig.Scope.GLOBAL, effectiveWorkingDirectory());
             return config == null ? null : new SetupWizard.SetupResult(config, SetupWizard.Destination.TERMINAL);
         }
-        return SetupWizard.runWithDestination(scope, effectiveWorkingDirectory(), webPort);
+        return SetupWizard.runWithDestination(ChatConfig.Scope.GLOBAL, effectiveWorkingDirectory(), webPort);
     }
 
     ChatConfig normalizeResumeConfig(ChatConfig config, boolean isResume) {
@@ -1399,7 +1406,9 @@ public class ChatCommand implements Callable<Integer> {
             }
             ChatConfig recorded = new ChatConfig(provider, null, model, null);
             recorded.setChatMode("standard");
-            if (fallback != null && provider.equalsIgnoreCase(fallback.getProvider())) {
+            // Older metrics recorded OpenAI's ChatGPT login by its route key.
+            if (fallback != null && (provider.equalsIgnoreCase(fallback.getProvider())
+                    || provider.equalsIgnoreCase(fallback.routeProvider()))) {
                 // Preserve the provider-owned auth route and resolve its managed
                 // credential lazily. Copying getApiKey() would flatten OAuth into
                 // a plain API key and discard subscription headers/metadata.
@@ -1691,10 +1700,12 @@ public class ChatCommand implements Callable<Integer> {
                         }
 
                         System.out.println("Type /help for commands, /quit to exit.\n");
+                        Path chatWorkDir = effectiveWorkingDirectory();
 
                         try (ChatRepl repl = new ChatRepl(
                                 client, targetUrl, sessionId, rag, agentName, memory, null,
-                                effectiveWorkingDirectory())) {
+                                chatWorkDir)) {
+                            BackgroundIndexService.getInstance().ensureSessionIndex(chatWorkDir);
                             repl.setDangerouslySkipPermissions(dangerouslySkipPermissions);
 
                             if (assignedRole != null && !assignedRole.isBlank()) {
@@ -1708,6 +1719,7 @@ public class ChatCommand implements Callable<Integer> {
 
             return 0;
         } catch (Exception e) {
+            if (System.getenv("KOMPILE_CHAT_DEBUG") != null) e.printStackTrace(System.err);
             System.err.println("Error: " + e.getMessage());
             return 1;
         }
@@ -1755,6 +1767,8 @@ public class ChatCommand implements Callable<Integer> {
                             System.out.println("New conversation: " + sessionId);
                         }
 
+                        Path chatWorkDir = effectiveWorkingDirectory();
+
                         try (ChatRepl repl = new ChatRepl(
                                 null,       // no MCP client
                                 null,       // no base URL
@@ -1763,8 +1777,9 @@ public class ChatCommand implements Callable<Integer> {
                                 agentName,
                                 memory,
                                 currentConfig.get(), // active selection for direct calls
-                                effectiveWorkingDirectory()
+                                chatWorkDir
                         )) {
+                            BackgroundIndexService.getInstance().ensureSessionIndex(chatWorkDir);
                             repl.setDangerouslySkipPermissions(dangerouslySkipPermissions);
 
                             if (assignedRole != null && !assignedRole.isBlank()) {
@@ -1783,6 +1798,7 @@ public class ChatCommand implements Callable<Integer> {
                     });
             return 0;
         } catch (Exception e) {
+            if (System.getenv("KOMPILE_CHAT_DEBUG") != null) e.printStackTrace(System.err);
             System.err.println("Error: " + e.getMessage());
             return 1;
         }
@@ -1834,11 +1850,14 @@ public class ChatCommand implements Callable<Integer> {
         try {
             // Delegate to EmulatedPassthroughCommand — the single REPL implementation
             // that has full slash-command completion, auto-trigger, MCP tools, etc.
+            Path chatWorkDir = effectiveWorkingDirectory();
+            ai.kompile.cli.main.codeindex.BackgroundIndexService.getInstance()
+                    .ensureSessionIndex(chatWorkDir);
             EmulatedPassthroughCommand passthrough = new EmulatedPassthroughCommand();
             passthrough.transcriptId = sessionId;
             passthrough.resumeSessionId = isResume ? resumeSessionId : null;
             passthrough.agent = agent;
-            passthrough.workingDir = effectiveWorkingDirectory().toString();
+            passthrough.workingDir = chatWorkDir.toString();
             passthrough.skipPermissions = true;
             passthrough.injectTools = true;
             passthrough.kompileUrl = "";
@@ -2027,6 +2046,8 @@ public class ChatCommand implements Callable<Integer> {
 
         try {
             // Delegate to the single REPL with enforcer fields set
+            ai.kompile.cli.main.codeindex.BackgroundIndexService.getInstance()
+                    .ensureSessionIndex(wd);
             EmulatedPassthroughCommand passthrough = new EmulatedPassthroughCommand();
             passthrough.transcriptId = sessionId;
             passthrough.resumeSessionId = isResume ? resumeSessionId : null;

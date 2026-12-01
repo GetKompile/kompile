@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.usage.UsageCostSummary;
 import ai.kompile.utils.FormatUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,11 +26,13 @@ import picocli.CommandLine;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -91,6 +94,18 @@ public class ChatStatsCommand implements Callable<Integer> {
             s.projectDirectory = sessionToProject.getOrDefault(s.sessionId, null);
         }
 
+        // Subagent runs keep their own token journals (never a chat's .metrics.json).
+        List<TokenUsageJournal.Entry> subagentEntries = TokenUsageJournal.read(conversationsDir, null,
+                Instant.EPOCH, Instant.now().plusSeconds(1)).entries().stream()
+                .filter(TokenUsageJournal.Entry::subagent).toList();
+        for (SessionData s : sessions) {
+            SubagentTotals totals = SubagentTotals.of(subagentEntries, e -> s.sessionId.equals(e.parentSessionId()));
+            if (totals.runs() > 0) {
+                s.subagentUsage = totals;
+                s.subagentCosts = SubagentCosts.of(subagentEntries, e -> s.sessionId.equals(e.parentSessionId()));
+            }
+        }
+
         // Single session detail
         if (sessionId != null && !sessionId.isBlank()) {
             SessionData match = sessions.stream()
@@ -126,16 +141,27 @@ public class ChatStatsCommand implements Callable<Integer> {
             sessions = sessions.subList(0, lastN);
         }
 
+        // The overview's subagents: those of the listed chats under --last, else the project's.
+        Set<String> listed = sessions.stream().map(s -> s.sessionId).collect(Collectors.toSet());
+        String filter = projectFilter == null || projectFilter.isBlank() ? null : projectFilter.toLowerCase();
+        boolean limited = lastN > 0;
+        Predicate<TokenUsageJournal.Entry> overviewKeep = e -> limited
+                ? listed.contains(e.parentSessionId())
+                : filter == null || (e.projectDirectory() != null && e.projectDirectory().toLowerCase().contains(filter));
+        SubagentTotals subagents = SubagentTotals.of(subagentEntries, overviewKeep);
+        SubagentCosts subagentCosts = SubagentCosts.of(subagentEntries, overviewKeep);
+
         if (jsonOutput) {
-            printJsonOverview(sessions, providerUsage);
+            printJsonOverview(sessions, providerUsage, subagents, subagentCosts);
         } else {
-            printOverview(sessions, providerUsage);
+            printOverview(sessions, providerUsage, subagents, subagentCosts);
         }
 
         return 0;
     }
 
-    private void printOverview(List<SessionData> sessions, List<ProviderUsageData> providerUsage) {
+    private void printOverview(List<SessionData> sessions, List<ProviderUsageData> providerUsage,
+                               SubagentTotals subagents, SubagentCosts subagentCosts) {
         // Global totals from kompile metrics
         long totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheCreation = 0;
         int totalToolCalls = 0, totalToolErrors = 0;
@@ -199,6 +225,7 @@ public class ChatStatsCommand implements Callable<Integer> {
             System.out.printf("  Cache New:   %s%s%s%n", CYAN,
                     FormatUtils.formatNumber(totalCacheCreation + provCacheCreation), RESET);
         }
+        printSubagents(subagents, subagentCosts);
 
         // Per-provider breakdown
         if (!providerUsage.isEmpty()) {
@@ -374,8 +401,20 @@ public class ChatStatsCommand implements Callable<Integer> {
             if (s.thinkingTokens > 0) System.out.printf("  Thinking:    %s tokens%n", FormatUtils.formatNumber(s.thinkingTokens));
             if (s.subagentsSpawned > 0) System.out.printf("  Subagents:   %d%n", s.subagentsSpawned);
         }
+        if (s.subagentUsage != null) printSubagents(s.subagentUsage, s.subagentCosts);
 
         System.out.println();
+    }
+
+    /** The subagent runs' own usage, reported apart from the chats' totals above. */
+    private static void printSubagents(SubagentTotals subagents, SubagentCosts costs) {
+        if (subagents == null || subagents.runs() == 0) return;
+        System.out.println();
+        System.out.println(BOLD + "  Subagents" + RESET + DIM + "  (token journal; not in the totals above)" + RESET);
+        for (String line : subagents.lines()) System.out.println("  " + line);
+        if (costs != null) {
+            for (String line : costs.lines()) System.out.println("  " + line);
+        }
     }
 
     private void printJson(SessionData s) {
@@ -386,7 +425,8 @@ public class ChatStatsCommand implements Callable<Integer> {
         }
     }
 
-    private void printJsonOverview(List<SessionData> sessions, List<ProviderUsageData> providerUsage) {
+    private void printJsonOverview(List<SessionData> sessions, List<ProviderUsageData> providerUsage,
+                                   SubagentTotals subagents, SubagentCosts subagentCosts) {
         Map<String, Object> output = new LinkedHashMap<>();
 
         long totalInput = sessions.stream().mapToLong(s -> s.inputTokens).sum();
@@ -414,6 +454,10 @@ public class ChatStatsCommand implements Callable<Integer> {
         output.put("sessionCount", sessions.size());
         output.put("providerSessionCount", providerUsage.size());
         output.put("tokens", tokens);
+        if (subagents.runs() > 0) {
+            output.put("subagents", subagents);
+            output.put("subagentCost", subagentCosts);
+        }
         output.put("totalToolCalls", totalToolCalls);
 
         // By provider
@@ -653,6 +697,78 @@ public class ChatStatsCommand implements Callable<Integer> {
         public int compactions;
         public long thinkingTokens;
         public int subagentsSpawned;
+        /** The usage of the subagents this chat launched; null when it launched none that reported. */
+        public SubagentTotals subagentUsage;
+        /** The dollars of {@link #subagentUsage}; null when the chat launched no subagent that reported. */
+        public SubagentCosts subagentCosts;
+    }
+
+    /** Subagent usage summed from the token journal: runs, tokens and model-turn time. */
+    public record SubagentTotals(int runs, long inputTokens, long outputTokens, long cacheReadTokens,
+                                 long cacheCreationTokens, long totalTokens, long modelTimeMs) {
+        static SubagentTotals of(List<TokenUsageJournal.Entry> entries,
+                                 Predicate<TokenUsageJournal.Entry> keep) {
+            Set<String> runs = new HashSet<>();
+            long in = 0, out = 0, read = 0, write = 0, total = 0, time = 0;
+            for (TokenUsageJournal.Entry entry : entries) {
+                if (!entry.subagent() || !keep.test(entry)) continue;
+                runs.add(entry.sessionId());
+                in += entry.input();
+                out += entry.output();
+                read += entry.cacheRead();
+                write += entry.cacheWrite();
+                total += entry.total();
+                time += entry.activeMs();
+            }
+            return new SubagentTotals(runs.size(), in, out, read, write, total, time);
+        }
+
+        List<String> lines() {
+            List<String> lines = new ArrayList<>();
+            lines.add(String.format("Runs:        %d", runs));
+            lines.add(String.format("Tokens:      %s  (in %s / out %s / cache read %s / cache new %s)",
+                    FormatUtils.formatNumber(totalTokens), FormatUtils.formatNumber(inputTokens),
+                    FormatUtils.formatNumber(outputTokens), FormatUtils.formatNumber(cacheReadTokens),
+                    FormatUtils.formatNumber(cacheCreationTokens)));
+            if (modelTimeMs > 0) lines.add("Model time:  " + FormatUtils.formatDuration(modelTimeMs));
+            return lines;
+        }
+    }
+
+    /**
+     * The subagent runs' dollars, in total and per agent and model. A request the price table does not
+     * price is counted as unpriced, never as $0.
+     */
+    public record SubagentCosts(UsageCostSummary total, Map<String, UsageCostSummary> byAgentAndModel) {
+        static SubagentCosts of(List<TokenUsageJournal.Entry> entries, Predicate<TokenUsageJournal.Entry> keep) {
+            List<TokenUsageJournal.Entry> kept = entries.stream()
+                    .filter(entry -> entry.subagent() && keep.test(entry)).toList();
+            Map<String, List<TokenUsageJournal.Entry>> groups = new TreeMap<>();
+            for (TokenUsageJournal.Entry entry : kept) {
+                String agent = entry.agent() == null || entry.agent().isBlank() ? "(agent not reported)" : entry.agent().strip();
+                String model = entry.model() == null || entry.model().isBlank() ? "(model not reported)" : entry.model().strip();
+                groups.computeIfAbsent(agent + " / " + model, key -> new ArrayList<>()).add(entry);
+            }
+            Map<String, UsageCostSummary> byKey = new LinkedHashMap<>();
+            groups.forEach((key, list) -> byKey.put(key, UsageCostSummary.of(list)));
+            return new SubagentCosts(UsageCostSummary.of(kept), byKey);
+        }
+
+        List<String> lines() {
+            List<String> lines = new ArrayList<>();
+            if (total.priced() == 0) {
+                lines.add("Cost:        unpriced (no request matched a price rule; never $0)");
+            } else {
+                lines.add(String.format(Locale.ROOT, "Cost:        %s  (%s)%s", UsageCostSummary.usd(total.totalUsd()),
+                        total.componentsLine(),
+                        total.unpriced() > 0 ? " · " + total.unpriced() + " unpriced, excluded" : ""));
+            }
+            byAgentAndModel.forEach((key, cost) -> lines.add(String.format(Locale.ROOT, "  %-40s %s", key,
+                    cost.priced() == 0 ? "unpriced"
+                            : UsageCostSummary.usd(cost.totalUsd())
+                              + (cost.unpriced() > 0 ? " (" + cost.unpriced() + " unpriced)" : ""))));
+            return lines;
+        }
     }
 
     public static class ProviderUsageData {

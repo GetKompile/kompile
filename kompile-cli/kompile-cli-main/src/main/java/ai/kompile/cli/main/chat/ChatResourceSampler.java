@@ -1,7 +1,6 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
-import ai.kompile.cli.main.chat.tools.grounding.LocalEmbeddingRuntime;
 import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
 import com.sun.management.OperatingSystemMXBean;
 
@@ -32,8 +31,8 @@ final class ChatResourceSampler {
     private long lastServingPoll;
     private static final com.fasterxml.jackson.databind.ObjectMapper TELEMETRY_MAPPER =
             ai.kompile.cli.common.util.JsonUtils.standardMapper();
-    private static final java.net.http.HttpClient TELEMETRY_HTTP = java.net.http.HttpClient.newBuilder()
-            .connectTimeout(java.time.Duration.ofSeconds(1)).build();
+    private static final java.net.http.HttpClient TELEMETRY_HTTP =
+            ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(java.time.Duration.ofSeconds(1));
 
     ChatResourceSampler(Path root, String sessionId, BackgroundProcessManager processes) {
         this.root = new ai.kompile.project.KompileProjectStore().findProjectRoot(root)
@@ -112,15 +111,29 @@ final class ChatResourceSampler {
         return out.toString();
     }
 
+    private static LocalChildTelemetryProvider discoverTelemetryProvider() {
+        for (LocalChildTelemetryProvider provider : ServiceLoader.load(LocalChildTelemetryProvider.class)) {
+            return provider;
+        }
+        return null;
+    }
+
     private void updateChildTelemetry(long now) {
+        LocalChildTelemetryProvider provider = discoverTelemetryProvider();
         // Loading can hold the embedding lifecycle monitor for minutes; the UI never waits for it.
         if (embeddingStatus != null && embeddingStatus.isDone()) {
             try { lastEmbeddingStatus = embeddingStatus.join(); }
             catch (RuntimeException failure) { lastEmbeddingStatus = Map.of("state", "telemetry unavailable"); }
             embeddingStatus = null;
         }
-        if (embeddingStatus == null) embeddingStatus = java.util.concurrent.CompletableFuture.supplyAsync(
-                () -> LocalEmbeddingRuntime.runtimeStatus(root));
+        if (embeddingStatus == null) {
+            if (provider == null) {
+                lastEmbeddingStatus = Map.of("running", false, "state", "local-runtime not installed");
+            } else {
+                embeddingStatus = java.util.concurrent.CompletableFuture.supplyAsync(
+                        () -> provider.embeddingStatus(root));
+            }
+        }
         if (servingStatus != null && servingStatus.isDone()) {
             try { lastServingStatus = servingStatus.join(); }
             catch (RuntimeException failure) { lastServingStatus = List.of(); }
@@ -129,20 +142,32 @@ final class ChatResourceSampler {
         if (servingStatus == null && (lastServingPoll == 0 || now - lastServingPoll > TimeUnit.SECONDS.toNanos(2))) {
             lastServingPoll = now;
             // Inventory is passive: no lease, launch, model load, or keep-warm extension.
-            var residents = LocalServingRuntimePool.residentRuntimes();
-            servingStatus = java.util.concurrent.CompletableFuture.supplyAsync(() -> fetchServingTelemetry(residents));
+            List<LocalChildTelemetryProvider.ServingEndpoint> endpoints =
+                    provider == null ? List.of() : provider.residentServingEndpoints();
+            servingStatus = java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> fetchServingEndpointTelemetry(endpoints));
         }
     }
 
     static List<ChildTelemetry> fetchServingTelemetry(List<KompileLocalServingBootstrap.StartupResult> residents) {
-        List<ChildTelemetry> result = new ArrayList<>();
-        if (residents.isEmpty()) return result;
+        if (residents == null || residents.isEmpty()) return List.of();
+        List<LocalChildTelemetryProvider.ServingEndpoint> endpoints = new ArrayList<>();
         for (var runtime : residents) {
             Process child = runtime.process();
-            if (child == null || !child.isAlive()) continue;
+            if (child != null && child.isAlive() && runtime.baseUrl() != null) {
+                endpoints.add(new LocalChildTelemetryProvider.ServingEndpoint(child.pid(), runtime.baseUrl()));
+            }
+        }
+        return fetchServingEndpointTelemetry(endpoints);
+    }
+
+    static List<ChildTelemetry> fetchServingEndpointTelemetry(List<LocalChildTelemetryProvider.ServingEndpoint> endpoints) {
+        List<ChildTelemetry> result = new ArrayList<>();
+        if (endpoints == null || endpoints.isEmpty()) return result;
+        for (var endpoint : endpoints) {
             Map<String, Object> snapshot = Map.of();
             try {
-                var request = java.net.http.HttpRequest.newBuilder(runtime.baseUrl().resolve("/api/llm/status"))
+                var request = java.net.http.HttpRequest.newBuilder(endpoint.baseUrl().resolve("/api/llm/status"))
                         .timeout(java.time.Duration.ofSeconds(1)).GET().build();
                 var response = TELEMETRY_HTTP.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
                 if (response.statusCode() == 200 && response.body().length() <= 65536) {
@@ -153,7 +178,7 @@ final class ChatResourceSampler {
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt(); break;
             } catch (Exception unavailable) { /* Old child/offline endpoint remains explicitly unavailable. */ }
-            result.add(new ChildTelemetry(child.pid(), "serving", snapshot));
+            result.add(new ChildTelemetry(endpoint.pid(), "serving", snapshot));
         }
         return result;
     }

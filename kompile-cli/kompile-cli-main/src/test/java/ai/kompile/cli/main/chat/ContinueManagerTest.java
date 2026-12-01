@@ -181,6 +181,40 @@ class ContinueManagerTest {
     }
 
     @Test
+    void quotedKeywordTokensAreStoredUnquotedAndMatch() throws IOException {
+        ContinueManager manager = ContinueManager.inMemory();
+
+        // Users group multi-word keywords in quotes; the quotes are grouping,
+        // not trigger text — storing them literally made the keyword unmatchable.
+        assertTrue(manager.handleCommand("add \"say go\", 'approve this'")
+                .contains("Added 2 keywords"));
+        assertTrue(manager.effectiveKeywords().contains("say go"));
+        assertTrue(manager.effectiveKeywords().contains("approve this"));
+        assertFalse(manager.effectiveKeywords().contains("\"say go\""));
+
+        assertTrue(manager.handleCommand("test say go").contains("WOULD be auto-replied"));
+        assertTrue(manager.handleCommand("test approve this").contains("WOULD be auto-replied"));
+        ContinueManager.Decision decision = manager.decide("Reply say go when ready.", true, false);
+        assertTrue(decision.fire());
+
+        // A phrase that merely contains quotes mid-keyword is preserved.
+        assertTrue(manager.handleCommand("add say \"go\" now").contains("Added 1 keyword"));
+        assertTrue(manager.effectiveKeywords().contains("say \"go\" now"));
+
+        // File-backed storage heals previously-stored quoted keywords on read.
+        Path project = tempDir.resolve("quoted-project");
+        Files.createDirectories(project.resolve(".kompile"));
+        ObjectMapper mapper = new ObjectMapper();
+        Files.writeString(project.resolve(".kompile/chat-continue.json"),
+                "{\"schemaVersion\":1,\"enabled\":true,"
+                        + "\"keywords\":[\"\\\"say go\\\"\",\"plain\"]}");
+        ContinueManager healed = new ContinueManager(mapper, project);
+        assertTrue(healed.effectiveKeywords().contains("say go"));
+        assertFalse(healed.effectiveKeywords().contains("\"say go\""));
+        assertTrue(healed.decide("You can say go now.", true, false).fire());
+    }
+
+    @Test
     void fileBackedConfigPersistsAcrossInstances() throws IOException {
         Path project = tempDir.resolve("project");
         Files.createDirectories(project);

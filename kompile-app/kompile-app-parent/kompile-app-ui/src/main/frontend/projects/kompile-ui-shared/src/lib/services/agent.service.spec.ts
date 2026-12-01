@@ -179,6 +179,26 @@ describe('AgentService', () => {
       expect(loading).toBeFalse();
     });
 
+    it('keeps the web-answerable slash commands from the harness catalog', () => {
+      expect(service.harnessCommands).toEqual([]);
+      service.getChatHarnessAgents().subscribe();
+      httpMock.expectOne(r => r.url.endsWith('/agents/chat/capabilities')).flush({
+        available: true, status: 'ready', personas: [], commands: [
+          { name: '/todos', kind: 'builtin', webSupport: 'SUPPORTED', description: 'Show todo list', live: false,
+            subcommands: [{ name: 'done', description: 'Mark task done' }, { name: '  ', description: 'ignored' }] },
+          { name: '/processes', kind: 'builtin', webSupport: 'LIVE_SESSION_REQUIRED', description: 'Show processes', live: true },
+          { name: '/quit', kind: 'builtin', webSupport: 'TERMINAL_REQUIRED', description: 'Exit', live: false },
+          { name: '/timeline', kind: 'builtin', webSupport: 'NOT_YET_SUPPORTED', description: 'Timeline', live: false },
+          { name: 'todos', webSupport: 'SUPPORTED' }, { name: '/x<y', webSupport: 'SUPPORTED' },
+          { name: '/stats', webSupport: 'SUPPORTED', description: 7 }]
+      });
+      expect(service.harnessCommands.map(item => item.command)).toEqual(['/todos', '/processes', '/stats']);
+      expect(service.harnessCommands[0].subcommands).toEqual([{ name: 'done', description: 'Mark task done' }]);
+      expect(service.harnessCommands[1].subcommands).toBeUndefined();
+      expect(service.harnessCommands[1].live).toBeTrue();
+      expect(service.harnessCommands[2].description).toBe('');
+    });
+
     it('maps CLI harness personas and forwards project/refresh selectors', () => {
       service.getChatHarnessAgents(true, '/workspace/project').subscribe(agents => {
         expect(agents.length).toBe(2);

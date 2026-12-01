@@ -17,6 +17,7 @@ import ai.kompile.cli.main.chat.context.ConversationLedger;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.render.CompactionService;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
+import ai.kompile.cli.main.chat.testing.SubagentTestLogins;
 import ai.kompile.cli.main.chat.tools.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -47,9 +48,10 @@ class AgentLoopDetectionTest {
     private volatile java.util.concurrent.CountDownLatch stubbornRelease;
 
     @BeforeEach
-    void isolateHome() {
+    void isolateHome() throws Exception {
         previousHome = System.getProperty("user.home");
         System.setProperty("user.home", directory.toString());
+        SubagentTestLogins.install("custom");
     }
 
     @AfterEach

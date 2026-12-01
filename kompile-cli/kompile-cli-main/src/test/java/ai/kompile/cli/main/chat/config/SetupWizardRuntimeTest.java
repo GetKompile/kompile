@@ -199,13 +199,16 @@ class SetupWizardRuntimeTest {
 
         assertEquals(List.of("OAuth / subscription sign-in"),
                 SetupWizard.authOptions("github-copilot"));
-        // Gemini's OAuth route is the built-in Google Code Assist browser flow:
-        // the credential is stored like Claude Code's setup tokens and the
-        // vendor stays the provider.
-        assertEquals(List.of("OAuth / subscription sign-in", "API key"),
+        // Gemini is one vendor with every route under it, like Anthropic: OAuth through agy
+        // (the vendor stays the provider), the stored Google login on Kompile's own loop
+        // (Code Assist), and the API key.
+        assertEquals(List.of("OAuth / subscription sign-in via agy (Antigravity CLI)",
+                        "OAuth / subscription sign-in, Kompile's own loop (Code Assist)", "API key"),
                 SetupWizard.authOptions("gemini"));
         assertEquals("gemini",
                 SetupWizard.resolveProviderForAuth("gemini", SetupWizard.AuthMethod.OAUTH));
+        assertEquals(ChatConfig.GEMINI_CODE_ASSIST,
+                SetupWizard.resolveProviderForAuth("gemini", SetupWizard.AuthMethod.OAUTH_KOMPILE));
         assertEquals(List.of("API key (subscription)", "API key (credits)"),
                 SetupWizard.authOptions("zai"));
         assertEquals("zai",
@@ -366,7 +369,8 @@ class SetupWizardRuntimeTest {
     }
 
     @Test
-    void pickerReusesSetupVendorAuthenticationAndModelSources() {
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void pickerReusesSetupVendorAuthenticationAndModelSources(@TempDir Path home) {
         List<String> pickerProviders = SetupWizard.providerPickerOrder();
         assertTrue(pickerProviders.containsAll(SetupWizard.directVendorOrder()));
         assertFalse(pickerProviders.contains("openai-codex"));
@@ -377,13 +381,20 @@ class SetupWizardRuntimeTest {
         assertEquals(List.of(SetupWizard.AuthMethod.NONE),
                 SetupWizard.authMethodsForPicker("kompile-local"));
         assertTrue(pickerProviders.contains("opencode"));
-        // Two routes now: the machine-global CLI login and a Kompile-stored key.
-        assertEquals(List.of(SetupWizard.AuthMethod.NATIVE, SetupWizard.AuthMethod.API_KEY),
-                SetupWizard.authMethodsForPicker("opencode"));
-        assertEquals(List.of("Native CLI authentication (requires installed provider CLI)",
-                "API key"), SetupWizard.authOptions("opencode"));
-        assertEquals(SetupWizard.AuthMethod.NATIVE,
-                SetupWizard.authMethodForProvider("opencode"));
+        // Two routes: the machine-global CLI login and a Kompile-stored key. With no stored
+        // key (an empty credential store) the CLI login comes first.
+        String previousHome = System.getProperty("user.home");
+        System.setProperty("user.home", home.toString());
+        try {
+            assertEquals(List.of(SetupWizard.AuthMethod.NATIVE, SetupWizard.AuthMethod.API_KEY),
+                    SetupWizard.authMethodsForPicker("opencode"));
+            assertEquals(List.of("Native CLI authentication (requires installed provider CLI)",
+                    "API key"), SetupWizard.authOptions("opencode"));
+            assertEquals(SetupWizard.AuthMethod.NATIVE,
+                    SetupWizard.authMethodForProvider("opencode"));
+        } finally {
+            System.setProperty("user.home", previousHome);
+        }
         assertEquals(0, ChatConfig.getDefaultModels("openai").length);
         assertTrue(ChatProviderRegistry.directProviders().stream()
                 .anyMatch(provider -> "opencode".equals(provider.id())));

@@ -188,7 +188,8 @@ class MessageDeliveryTrackerTest {
         ObjectNode params = mapper.createObjectNode()
                 .put("action", "send_message")
                 .put("target_session_id", "signing-peer")
-                .put("message", "Are you done with ChatRepl.java?");
+                .put("message", "Are you done with ChatRepl.java?")
+                .put("expect_reply", true);
         ToolResult result = tool.execute(params, context);
         assertFalse(result.isError(), result.getOutput());
 
@@ -196,7 +197,8 @@ class MessageDeliveryTrackerTest {
         assertEquals(1, received.size());
         assertEquals("signing-chat", received.get(0).getSenderSessionId(),
                 "the reply must go to the chat, not to this per-launch host id");
-        assertTrue(received.get(0).requiresReply(), "a direct message expects an answer by default");
+        assertTrue(received.get(0).requiresReply(),
+                "an explicitly requested reply reaches the recipient as one");
     }
 
     private CoordinationStateManager manager(String sessionId) {

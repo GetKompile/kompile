@@ -20,6 +20,7 @@ import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -64,6 +65,10 @@ class ChatMessageHandlerFailoverTest {
         fakeHome = tmp;
         System.setProperty("user.home", tmp.toString());
         java.nio.file.Files.createDirectories(tmp.resolve(".kompile/conversations"));
+        // Request counts here are failover's; the memory mandate's corrections are tested elsewhere.
+        EnforcerConfig optOut = new EnforcerConfig();
+        optOut.setMemoryBeforeResponse(false);
+        optOut.saveUser();
     }
 
     @org.junit.jupiter.api.AfterEach

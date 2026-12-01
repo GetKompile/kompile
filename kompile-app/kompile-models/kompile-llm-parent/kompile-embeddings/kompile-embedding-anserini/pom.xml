@@ -54,6 +54,28 @@
                     <groupId>org.slf4j</groupId>
                     <artifactId>slf4j-simple</artifactId>
                 </exclusion>
+                <!-- Avoid dragging multi-OS -platform native jars and compile-scope test artifacts
+                     transitively through samediff-import-onnx / samediff-import-api. -->
+                <exclusion>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>onnx-platform</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp-platform</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.junit.vintage</groupId>
+                    <artifactId>junit-vintage-engine</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>junit</groupId>
+                    <artifactId>junit</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.jetbrains.kotlin</groupId>
+                    <artifactId>kotlin-test</artifactId>
+                </exclusion>
             </exclusions>
         </dependency>
 

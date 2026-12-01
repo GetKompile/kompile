@@ -7,7 +7,9 @@ package ai.kompile.cli.common.metrics;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.concurrent.Callable;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -31,7 +33,25 @@ public final class ModelUsageScope {
     private static final ThreadLocal<Deque<OpenScope>> STACK = ThreadLocal.withInitial(ArrayDeque::new);
     private static final AtomicLong EVENT_SEQ = new AtomicLong(0);
 
+    /** Events are appended from every thread the invocation's work runs on (see {@link #bind}). */
     private record OpenScope(String invocationId, List<ModelUsageEvent> events) {}
+
+    /**
+     * Opaque reference to an open scope. Work an invocation hands to another thread (a
+     * subagent batch's worker pool, a child process's output reader) carries it so the
+     * usage that thread observes is attributed to the invocation that caused it.
+     */
+    public static final class Handle {
+        private final OpenScope scope;
+
+        private Handle(OpenScope scope) {
+            this.scope = scope;
+        }
+
+        public String invocationId() {
+            return scope.invocationId();
+        }
+    }
 
     private ModelUsageScope() {
     }
@@ -41,7 +61,65 @@ public final class ModelUsageScope {
         if (invocationId == null || invocationId.isBlank()) {
             return;
         }
-        STACK.get().push(new OpenScope(invocationId, new ArrayList<>()));
+        STACK.get().push(new OpenScope(invocationId, Collections.synchronizedList(new ArrayList<>())));
+    }
+
+    /** The innermost scope open on this thread, or {@code null} when none is. */
+    public static Handle current() {
+        OpenScope top = STACK.get().peek();
+        return top == null ? null : new Handle(top);
+    }
+
+    /**
+     * Run {@code task} with {@code handle}'s scope as the innermost scope on whatever thread
+     * runs it, so {@link #capture} there attributes to that invocation. A null handle
+     * returns the task unchanged (uninstrumented stays unavailable).
+     */
+    public static Runnable bind(Handle handle, Runnable task) {
+        if (handle == null || task == null) return task;
+        return () -> {
+            Deque<OpenScope> stack = STACK.get();
+            stack.push(handle.scope);
+            try {
+                task.run();
+            } finally {
+                unbind(stack, handle.scope);
+            }
+        };
+    }
+
+    /** {@link #bind(Handle, Runnable)} for value-returning work. */
+    public static <T> Callable<T> bind(Handle handle, Callable<T> task) {
+        if (handle == null || task == null) return task;
+        return () -> {
+            Deque<OpenScope> stack = STACK.get();
+            stack.push(handle.scope);
+            try {
+                return task.call();
+            } finally {
+                unbind(stack, handle.scope);
+            }
+        };
+    }
+
+    private static void unbind(Deque<OpenScope> stack, OpenScope scope) {
+        stack.removeFirstOccurrence(scope);
+        if (stack.isEmpty()) STACK.remove(); // pooled threads keep no stale scope
+    }
+
+    /**
+     * Attribute provider usage to an explicit scope from any thread. For callbacks whose
+     * thread is not under the caller's control (provider stream readers). No-op on null.
+     */
+    public static void capture(Handle handle, String provider, String modelId,
+                               long inputTokens, long outputTokens,
+                               long cacheReadTokens, long cacheWriteTokens) {
+        if (handle == null) return;
+        try {
+            append(handle.scope, provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+        } catch (Exception ignored) {
+            // never disturb the model call path
+        }
     }
 
     /**
@@ -57,29 +135,34 @@ public final class ModelUsageScope {
             if (stack.isEmpty()) {
                 return; // uninstrumented path: unavailable, not zero
             }
-            OpenScope top = stack.peek();
-            long seq = EVENT_SEQ.incrementAndGet();
-            top.events().add(new ModelUsageEvent(
-                    top.invocationId() + "-evt-" + seq,
-                    top.invocationId(),
-                    provider,
-                    modelId,
-                    "generation",
-                    inputTokens > 0 ? inputTokens : null,
-                    outputTokens > 0 ? outputTokens : null,
-                    null,                       // reasoning split unavailable at this boundary
-                    cacheReadTokens > 0 ? cacheReadTokens : null,
-                    cacheWriteTokens > 0 ? cacheWriteTokens : null,
-                    null,                       // inclusion semantics unknown here — honest nulls
-                    null,
-                    false,                      // boundary delivers per-request totals (not cumulative)
-                    inputTokens + outputTokens > 0 ? inputTokens + outputTokens : null,
-                    null, null,                 // latency/timestamp not carried by this boundary
-                    null,                       // provider request id unavailable at this boundary
-                    ModelUsageEvent.UsageReporting.PROVIDER_REPORTED));
+            append(stack.peek(), provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
         } catch (Exception ignored) {
             // never disturb the model call path
         }
+    }
+
+    private static void append(OpenScope top, String provider, String modelId,
+                               long inputTokens, long outputTokens,
+                               long cacheReadTokens, long cacheWriteTokens) {
+        long seq = EVENT_SEQ.incrementAndGet();
+        top.events().add(new ModelUsageEvent(
+                top.invocationId() + "-evt-" + seq,
+                top.invocationId(),
+                provider,
+                modelId,
+                "generation",
+                inputTokens > 0 ? inputTokens : null,
+                outputTokens > 0 ? outputTokens : null,
+                null,                       // reasoning split unavailable at this boundary
+                cacheReadTokens > 0 ? cacheReadTokens : null,
+                cacheWriteTokens > 0 ? cacheWriteTokens : null,
+                null,                       // inclusion semantics unknown here — honest nulls
+                null,
+                false,                      // boundary delivers per-request totals (not cumulative)
+                inputTokens + outputTokens > 0 ? inputTokens + outputTokens : null,
+                null, null,                 // latency/timestamp not carried by this boundary
+                null,                       // provider request id unavailable at this boundary
+                ModelUsageEvent.UsageReporting.PROVIDER_REPORTED));
     }
 
     /**
@@ -90,7 +173,13 @@ public final class ModelUsageScope {
     public static List<ModelUsageEvent> closeAndCollect() {
         Deque<OpenScope> stack = STACK.get();
         OpenScope scope = stack.poll();
-        return scope == null ? List.of() : List.copyOf(scope.events());
+        return scope == null ? List.of() : snapshot(scope);
+    }
+
+    private static List<ModelUsageEvent> snapshot(OpenScope scope) {
+        synchronized (scope.events()) {
+            return List.copyOf(scope.events());
+        }
     }
 
     /**
@@ -103,7 +192,7 @@ public final class ModelUsageScope {
         List<ModelUsageEvent> innermost = List.of();
         OpenScope scope = stack.poll();
         if (scope != null) {
-            innermost = List.copyOf(scope.events());
+            innermost = snapshot(scope);
         }
         stack.clear();
         STACK.remove();

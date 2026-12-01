@@ -9,6 +9,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
+import ai.kompile.cli.main.chat.tools.ProgressTool;
 import ai.kompile.utils.HashUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
@@ -2634,6 +2635,7 @@ class ClaudeCliClientTest {
             startup() {
               printf '[%s]' "${args[@]}" > "$DIR/args.tmp" && mv "$DIR/args.tmp" "$DIR/args"
               printf '%s' "${KOMPILE_SUBAGENT_DEPTH:-}" > "$DIR/depth"
+              printf '%s|%s|%s' "${KOMPILE_PARENT_TASK_ID:-}" "${KOMPILE_AGENT_NAME:-}" "${KOMPILE_PROGRESS_SESSION_ID:-}" > "$DIR/run"
             }
             """;
 
@@ -2645,8 +2647,12 @@ class ClaudeCliClientTest {
         Path workspace = Files.createDirectories(tempDir.resolve("child-workspace"));
         try (ClaudeCliClient client = new ClaudeCliClient(workspace, null, child.binary())) {
             client.setSubagentDepth(1);
+            client.setSubagentEnvironment(ProgressTool.subagentEnvironment("orchestrator-1", "subagent-general-1234", "researcher"));
             assertEquals("ok", client.send("sonnet", null, false, "be terse", "hi", "", null, null));
         }
+        // Its Kompile MCP server tags the child's progress posts with the run.
+        assertEquals("subagent-general-1234|researcher|orchestrator-1",
+                Files.readString(child.path("run"), StandardCharsets.UTF_8).strip());
         String args = Files.readString(child.path("args"), StandardCharsets.UTF_8);
         assertTrue(args.contains("[--disallowedTools]"), args);
         for (String tool : ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.CLAUDE_DISALLOWED) {
@@ -2655,5 +2661,84 @@ class ClaudeCliClientTest {
         // Claude Code hands its environment to the Kompile MCP server it starts, which
         // then refuses delegation tools as well.
         assertEquals("1", Files.readString(child.path("depth"), StandardCharsets.UTF_8).strip());
+    }
+
+    /** {@link #LOGS_ARGUMENTS}, and each process writes the worker tool surface it was started with. */
+    private static final String LOGS_ARGUMENTS_AND_SURFACE = """
+            startup() {
+              printf '[%s]' "${args[@]}" > "$DIR/args.tmp" && mv "$DIR/args.tmp" "$DIR/args"
+              printf '%s|%s' "${KOMPILE_WORKER_PRELOAD_TOOLS:-}" "${KOMPILE_WORKER_TOOL_LOADER:-}" > "$DIR/surface"
+            }
+            """;
+
+    @Test
+    void aKompileWorkerLoadsNoClaudeCodeToolButToolSearchAndItsServerPreloadsTheChosenTools() throws Exception {
+        FakeClaudeCode worker = new FakeClaudeCode(tempDir.resolve("worker-claude"), LOGS_ARGUMENTS_AND_SURFACE);
+        Path workspace = Files.createDirectories(tempDir.resolve("worker-workspace"));
+        Path kompile = Files.createFile(tempDir.resolve("kompile-worker")).toAbsolutePath();
+        assertTrue(kompile.toFile().setExecutable(true));
+        String previousBinary = System.getProperty("kompile.cli.binary");
+        System.setProperty("kompile.cli.binary", kompile.toString());
+        try (ClaudeCliClient client = new ClaudeCliClient(workspace, null, worker.binary())) {
+            client.setSubagentDepth(1);
+            client.setWorkerPreloadTools(List.of("read", "grep", "progress"));
+            assertEquals("ok", client.send("sonnet", null, false, "be terse", "hi", "", null, null));
+        } finally {
+            if (previousBinary == null) {
+                System.clearProperty("kompile.cli.binary");
+            } else {
+                System.setProperty("kompile.cli.binary", previousBinary);
+            }
+        }
+        String args = Files.readString(worker.path("args"), StandardCharsets.UTF_8);
+        assertTrue(args.contains("[--mcp-config="), "the worker's Kompile server is injected: " + args);
+        // Only the loader its deferred Kompile tools need; no skill listing.
+        assertTrue(args.contains("[--tools][ToolSearch]"), args);
+        assertTrue(args.contains("[--disable-slash-commands]"), args);
+        // The Kompile server Claude Code starts inherits this and marks these tools always-load.
+        assertEquals("read,grep,progress|defer",
+                Files.readString(worker.path("surface"), StandardCharsets.UTF_8).strip());
+        // vendor-prompt include: Claude Code's own prompt and auto-memory stay, Kompile's is appended.
+        assertTrue(args.contains("[--append-system-prompt-file]"), args);
+        assertEquals(List.of("unset"), worker.autoMemoryDisabled());
+        // The server-side advisor (an Opus route) is a Claude Code tool too: never on a worker.
+        assertEquals(List.of("1"), worker.advisorDisabled());
+    }
+
+    @Test
+    void aWorkerWhoseVendorPromptIsReplacedGetsKompilesPromptAloneAndNoAutoMemory() throws Exception {
+        FakeClaudeCode worker = new FakeClaudeCode(tempDir.resolve("replaced-claude"), LOGS_ARGUMENTS_AND_SURFACE);
+        FakeClaudeCode chat = new FakeClaudeCode(tempDir.resolve("chat-claude"), LOGS_ARGUMENTS_AND_SURFACE);
+        Path workspace = Files.createDirectories(tempDir.resolve("replaced-workspace"));
+        Path kompile = Files.createFile(tempDir.resolve("kompile-replaced")).toAbsolutePath();
+        assertTrue(kompile.toFile().setExecutable(true));
+        String previousBinary = System.getProperty("kompile.cli.binary");
+        System.setProperty("kompile.cli.binary", kompile.toString());
+        try (ClaudeCliClient client = new ClaudeCliClient(workspace, null, worker.binary());
+             ClaudeCliClient notAWorker = new ClaudeCliClient(workspace, null, chat.binary())) {
+            client.setSubagentDepth(1);
+            client.setWorkerPreloadTools(List.of("read", "progress"));
+            client.setReplaceVendorPrompt(true);
+            assertEquals("ok", client.send("sonnet", null, false, "be terse", "hi", "", null, null));
+            // Replacing applies to workers only: a chat's Claude Code keeps its own prompt.
+            notAWorker.setReplaceVendorPrompt(true);
+            assertEquals("ok", notAWorker.send("sonnet", null, false, "be terse", "hi", "", null, null));
+        } finally {
+            if (previousBinary == null) {
+                System.clearProperty("kompile.cli.binary");
+            } else {
+                System.setProperty("kompile.cli.binary", previousBinary);
+            }
+        }
+        String args = Files.readString(worker.path("args"), StandardCharsets.UTF_8);
+        assertTrue(args.contains("[--system-prompt-file]"), args);
+        assertFalse(args.contains("[--append-system-prompt-file]"), args);
+        assertEquals(List.of("1"), worker.autoMemoryDisabled());
+        assertEquals(List.of("1"), worker.advisorDisabled());
+
+        String chatArgs = Files.readString(chat.path("args"), StandardCharsets.UTF_8);
+        assertTrue(chatArgs.contains("[--append-system-prompt-file]"), chatArgs);
+        assertEquals(List.of("unset"), chat.autoMemoryDisabled());
+        assertEquals(List.of("unset"), chat.advisorDisabled());
     }
 }

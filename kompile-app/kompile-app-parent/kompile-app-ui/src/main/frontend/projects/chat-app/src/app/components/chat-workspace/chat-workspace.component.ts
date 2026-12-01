@@ -1,6 +1,7 @@
 import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, Input, Output, EventEmitter, OnDestroy, OnInit, QueryList, ViewChild, ViewChildren } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpContext } from '@angular/common/http';
 import { BaseService } from '@shared/services/base.service';
+import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
 import { AgentService } from '@shared/services/agent.service';
 import { FolderService } from '@shared/services/folder.service';
@@ -10,6 +11,8 @@ import { ChatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/cha
 import { Subscription } from 'rxjs';
 import { MatDialog } from '@angular/material/dialog';
 import { NewChatDialogComponent, NewChatDialogResult } from '../new-chat-dialog/new-chat-dialog.component';
+import { CliTerminalLaunchRequest, CliTerminalView } from '../cli-terminal-console/cli-terminal-console.component';
+import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
 
 /** framework/model are the launch selection; route is where the chat runs now, after any vendor switch. */
 export interface WorkspaceChat { id: string; name: string; framework?: string | null; model?: string | null; nativeSource?: string | null; route?: string | null; }
@@ -17,7 +20,7 @@ interface NativeChat { sessionId: string; title: string; workingDirectory?: stri
 interface NativeSource { source: string; name: string; }
 interface NativeFolder extends NativeSource { chats: NativeChat[]; error?: string | null; loading: boolean; }
 interface NativeFramework { id: string; displayName: string; available: boolean; }
-export interface WorkspaceProject { id: string; name: string; workingDirectory: string; chats: WorkspaceChat[]; }
+export interface WorkspaceProject { id: string; name: string; workingDirectory: string; chats: WorkspaceChat[]; available?: boolean; }
 interface WorkspaceView { enabled: boolean; workingDirectory?: string; projects: WorkspaceProject[]; }
 interface OpenChat { project: WorkspaceProject; chat: WorkspaceChat; }
 
@@ -26,7 +29,8 @@ interface OpenChat { project: WorkspaceProject; chat: WorkspaceChat; }
   selector: 'app-workspace-chat-pane', standalone: false,
   providers: [LocalAgentChatService, AgentService, FolderService, ConversationalRagService],
   template: `<app-unified-chat [workingDirectory]="project.workingDirectory"
-    [workspaceChat]="chat" [viewActive]="active" (workspaceNewChat)="newChatRequested.emit()"></app-unified-chat>`,
+    [workspaceChat]="chat" [viewActive]="active" (workspaceNewChat)="newChatRequested.emit()"
+    (cliAuthRequested)="cliAuthRequested.emit($event)"></app-unified-chat>`,
   styles: [':host { display:block; height:100%; min-height:0; }',
     '@media(max-width:768px), (max-height:560px) { :host { height:auto; } }']
 })
@@ -35,6 +39,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
   @Input() chat!: WorkspaceChat;
   @Input() active = true;
   @Output() newChatRequested = new EventEmitter<void>();
+  @Output() cliAuthRequested = new EventEmitter<string>();
   @ViewChild(UnifiedChatComponent) view?: UnifiedChatComponent;
   /**
    * A new chat view starts loading while the workspace is mid-check, after its tabs already read this pane.
@@ -50,16 +55,32 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
 @Component({
   selector: 'app-chat-workspace', standalone: false,
   template: `
-    <div class="terminal-launcher" *ngIf="!loading && (enabled || parentDirectory)">
-      <button mat-stroked-button type="button" (click)="terminalMounted = true; terminalVisible = !terminalVisible"
+    <div class="terminal-launcher" *ngIf="!loading">
+      <button *ngIf="enabled || parentDirectory" mat-stroked-button type="button" (click)="terminalMounted = true; terminalVisible = !terminalVisible"
         [attr.aria-expanded]="terminalVisible" aria-controls="workspace-cli-terminal">
         <mat-icon>terminal</mat-icon> CLI terminal
       </button>
+      <button mat-stroked-button type="button" (click)="openCliAuth()"
+        title="Sign in or manage provider credentials through the local Kompile CLI">
+        <mat-icon>vpn_key</mat-icon> Accounts &amp; Sign-In
+      </button>
+      <a mat-stroked-button routerLink="/sources"
+        title="Browse & search harness sources, external transcripts, TLS peers, and blob stores">
+        <mat-icon>hub</mat-icon> Sources &amp; Peers
+      </a>
+      <a mat-stroked-button routerLink="/insights" [queryParams]="{ topic: 'cost' }"
+        title="Run /cost, /usage, and /dashboard queries with interactive charts and tables">
+        <mat-icon>insights</mat-icon> Dashboard &amp; Cost
+      </a>
+      <a mat-stroked-button routerLink="/processes"
+        title="Inspect and manage background processes, live logs, subagents, and runtime limits">
+        <mat-icon>memory</mat-icon> Processes &amp; Subagents
+      </a>
     </div>
     <p *ngIf="loading" role="status">Loading chats…</p>
     <p *ngIf="!loading && !enabled && error" role="alert">{{ error }}</p>
     <!-- Hosted/single-folder launches keep their original chat without granting folder management. -->
-    <app-unified-chat *ngIf="!loading && !enabled && !error"></app-unified-chat>
+    <app-unified-chat #singleChat *ngIf="!loading && !enabled && !error" (cliAuthRequested)="openCliAuth($event)"></app-unified-chat>
     <div class="workspace" *ngIf="enabled" (keydown.escape)="closeFolders()">
       <div class="mobile-folder-toolbar">
         <button #folderToggle mat-stroked-button type="button" (click)="foldersOpen = !foldersOpen"
@@ -100,9 +121,10 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
           <button mat-button type="button" *ngIf="titleSearch" (click)="titleSearch = ''">Clear search</button>
         </div>
         <section *ngFor="let project of projects; trackBy: trackProject">
-          <h3 [title]="project.workingDirectory">{{ project.name }}</h3>
+          <h3 [title]="project.workingDirectory">{{ project.name }}<span *ngIf="project.available === false"> (offline)</span></h3>
           <small>{{ project.workingDirectory }}</small>
-          <button mat-stroked-button type="button" (click)="beginChat(project)" [disabled]="saving"
+          <small *ngIf="project.available === false" role="status">Folder is no longer available on disk.</small>
+          <button mat-stroked-button type="button" (click)="beginChat(project)" [disabled]="saving || project.available === false"
             title="Configure a new chat; open chats keep running"><mat-icon>add</mat-icon> New chat</button>
           <details class="vendor-folder kompile-folder" [open]="!vendorCollapsed(project.id, 'kompile')"
             (toggle)="rememberVendorCollapse(project.id, 'kompile', $event)">
@@ -124,7 +146,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
           </ng-container>
             <small *ngIf="!workspaceChats(project).length" role="status">{{ titleSearch.trim() ? 'No matching chat titles.' : 'No Kompile chats for this project.' }}</small>
           </details>
-          <button mat-stroked-button type="button" (click)="refreshNativeFolders(project)" [disabled]="nativeLoading || saving">Refresh vendor chats</button>
+          <button mat-stroked-button type="button" (click)="refreshNativeFolders(project)" [disabled]="nativeLoading || saving || project.available === false">Refresh vendor chats</button>
           <p *ngIf="nativeLoading" role="status">Loading vendor folders…</p>
           <p *ngIf="nativeError" role="alert">{{ nativeError }}</p>
           <details *ngFor="let folder of nativeFolders[project.id]; trackBy: trackVendor" class="vendor-folder native-folder"
@@ -159,12 +181,16 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
         <app-workspace-chat-pane *ngFor="let item of opened; trackBy: trackChat"
           [style.display]="activeId === item.chat.id ? 'block' : 'none'"
           [project]="item.project" [chat]="item.chat" [active]="activeId === item.chat.id"
-          (newChatRequested)="beginChat(item.project)">
+          (newChatRequested)="beginChat(item.project)"
+          (cliAuthRequested)="openCliAuth($event)">
         </app-workspace-chat-pane>
       </main>
     </div>
     <app-cli-terminal-console id="workspace-cli-terminal" *ngIf="terminalMounted"
-      [visible]="terminalVisible" [workingDirectory]="terminalDirectory" (hidden)="terminalVisible = false">
+      [visible]="terminalVisible" [workingDirectory]="terminalDirectory"
+      [launchRequest]="terminalLaunchRequest"
+      (commandExited)="onTerminalCommandExited($event)"
+      (hidden)="terminalVisible = false">
     </app-cli-terminal-console>`,
   styles: [`
     :host {
@@ -252,11 +278,30 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
 })
 export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDestroy {
   @ViewChildren(WorkspaceChatPaneComponent) panes!: QueryList<WorkspaceChatPaneComponent>;
+  @ViewChild('singleChat') singleChat?: UnifiedChatComponent;
   @ViewChild('folderToggle', { read: ElementRef }) folderToggle?: ElementRef<HTMLButtonElement>;
   terminalMounted = false;
   terminalVisible = false;
+  terminalLaunchRequest: CliTerminalLaunchRequest | null = null;
+  private terminalLaunchNonce = 0;
   get terminalDirectory(): string {
     return this.opened.find(item => item.chat.id === this.activeId)?.project.workingDirectory || this.parentDirectory;
+  }
+  openCliAuth(provider?: string): void {
+    this.dialogs.open<CliAuthDialogComponent, { provider?: string }, CliAuthDialogResult>(CliAuthDialogComponent, {
+      data: { provider: provider?.trim() || undefined },
+      width: '760px',
+      maxWidth: '95vw'
+    }).afterClosed().subscribe(result => {
+      if (!result?.changed) return;
+      this.panes?.forEach(pane => pane.view?.refreshModelCatalog());
+      this.singleChat?.refreshModelCatalog();
+    });
+  }
+  onTerminalCommandExited(view: CliTerminalView): void {
+    if (view.action !== 'auth-login' || view.exitCode !== 0) return;
+    this.panes?.forEach(pane => pane.view?.refreshModelCatalog());
+    this.singleChat?.refreshModelCatalog();
   }
   foldersOpen = false;
   closeFolders(): void {
@@ -309,7 +354,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         if (this.enabled) this.loadNativeSources();
         this.restoreOpen();
         if (this.enabled && !this.opened.length) {
-          const project = this.projects.find(p => p.workingDirectory === view.workingDirectory);
+          const project = this.projects.find(p => p.workingDirectory === view.workingDirectory && p.available !== false);
           if (project) {
             if (project.chats.length) this.open(project, project.chats[0]);
             else this.beginChat(project);
@@ -339,6 +384,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           const project = this.projects.find(p => p.id === incoming.id);
           if (!project) return incoming;
           project.name = incoming.name;
+          project.available = incoming.available;
           project.chats = incoming.chats.map(chat => {
             const existing = project.chats.find(c => c.id === chat.id);
             if (existing) { existing.name = chat.name; existing.route = chat.route; return existing; }
@@ -370,6 +416,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private syncNativeProjects(): void {
     if (!this.nativeSourcesLoaded) return;
     for (const project of this.projects) {
+      if (project.available === false) continue;
       if (!this.nativeFolders[project.id]) this.refreshNativeFolders(project);
     }
   }
@@ -377,12 +424,14 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     if (!this.enabled) return;
     if (!this.nativeSourcesLoaded) { this.loadNativeSources(); return; }
     for (const target of project ? [project] : this.projects) {
+      if (target.available === false) continue;
       const folders = this.nativeFolders[target.id] ||= this.nativeSources.map(source => ({ ...source, chats: [], loading: false }));
       for (const folder of folders) {
         if (folder.loading) continue;
         folder.loading = true; folder.error = '';
         this.subscriptions.add(this.http.get<NativeFolder>(
-          `${this.url}/projects/${encodeURIComponent(target.id)}/native-folders/${encodeURIComponent(folder.source)}`).subscribe({
+          `${this.url}/projects/${encodeURIComponent(target.id)}/native-folders/${encodeURIComponent(folder.source)}`,
+          { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }).subscribe({
           next: result => {
             // Preserve the last successful list on failure, and keep live panes mounted.
             if (!result.error) folder.chats = result.chats;

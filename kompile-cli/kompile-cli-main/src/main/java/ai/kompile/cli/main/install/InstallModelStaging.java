@@ -54,8 +54,8 @@ public class InstallModelStaging implements Callable<Integer> {
 
     @CommandLine.Option(names = {"--port"}, 
             description = "Default port for the staging service",
-            defaultValue = "8081")
-    private int port = 8081;
+            defaultValue = "8090")
+    private int port = 8090;
 
     @CommandLine.Option(names = {"--build-from-source"},
             description = "Build from local source instead of downloading")

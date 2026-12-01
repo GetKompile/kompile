@@ -31,15 +31,15 @@ import java.util.Set;
  * {@code agent=kompile} children on the project's configured provider, but a
  * request-scoped {@code model} names a vendor's model family, not a route.
  * ModelRouting infers the route: {@code claude-sonnet-4-5} goes to
- * {@code anthropic}, {@code gpt-5.2} stays on {@code openai} or
- * {@code openai-codex}, {@code glm-*} goes to {@code zai}, and so on.</p>
+ * {@code anthropic}, {@code gpt-5.2} stays on {@code openai} (API key or ChatGPT
+ * login alike), {@code glm-*} goes to {@code zai}, and so on.</p>
  *
  * <p>Decision rules, in order:</p>
  * <ol>
  *   <li>The configured route already hosts the model's family — keep it
- *       ({@code gpt-*} on the Codex route, {@code claude-*} on github-copilot).</li>
+ *       ({@code gpt-*} on OpenAI's ChatGPT login, {@code claude-*} on github-copilot).</li>
  *   <li>The family's first-party owner is a configured provider — switch to it
- *       deterministically ({@code claude-*} on the Codex route → anthropic).</li>
+ *       deterministically ({@code claude-*} on OpenAI → anthropic).</li>
  *   <li>The owner is not configured but exactly one hosting provider is — switch
  *       to that one.</li>
  *   <li>Several hosting providers are configured and none is the owner — refuse
@@ -71,12 +71,12 @@ public final class ModelRouting {
      */
     private static final List<Family> FAMILIES = List.of(
             new Family("claude-", "anthropic", List.of("github-copilot", "openrouter")),
-            new Family("gpt-", "openai", List.of("openai-codex", "github-copilot", "openrouter")),
+            new Family("gpt-", "openai", List.of("github-copilot", "openrouter")),
             new Family("o1-", "openai", List.of("github-copilot", "openrouter")),
             new Family("o3-", "openai", List.of("github-copilot", "openrouter")),
             new Family("o4-", "openai", List.of("github-copilot", "openrouter")),
-            new Family("chatgpt-", "openai", List.of("openai-codex")),
-            new Family("codex-", "openai-codex", List.of()),
+            new Family("chatgpt-", "openai", List.of()),
+            new Family("codex-", "openai", List.of()),
             new Family("gemini-", "gemini", List.of("openrouter", "github-copilot")),
             new Family("gemma-", "gemini", List.of("openrouter")),
             new Family("grok-", "xai", List.of("github-copilot", "openrouter")),
@@ -143,7 +143,8 @@ public final class ModelRouting {
             return new Route(configured, model, "unrecognized model family; kept configured route");
         }
         List<String> hosts = hostsFor(owner);
-        if (!configured.isEmpty() && hosts.contains(configured.toLowerCase(Locale.ROOT))) {
+        if (!configured.isEmpty()
+                && hosts.contains(ChatConfig.canonicalProvider(configured).toLowerCase(Locale.ROOT))) {
             return new Route(configured, model, "configured route hosts this family");
         }
         List<String> configuredHosts = new ArrayList<>();

@@ -51,6 +51,15 @@ public final class ManagedModelArtifactDownloader {
             Path targetDirectory,
             boolean force,
             boolean dryRun) throws IOException {
+        return acquire(definition, targetDirectory, force, dryRun, defaultHuggingFaceToken());
+    }
+
+    public Acquisition acquire(
+            ManagedModelArtifactCatalog.Definition definition,
+            Path targetDirectory,
+            boolean force,
+            boolean dryRun,
+            String bearerToken) throws IOException {
         Path directory = targetDirectory.toAbsolutePath().normalize();
         Map<String, Path> components = new LinkedHashMap<>();
         boolean downloaded = false;
@@ -72,7 +81,7 @@ public final class ManagedModelArtifactDownloader {
                 continue;
             }
             URL url = componentUrl(definition, component);
-            download(url, target, component.sha256(), component.expectedBytes(), 0);
+            download(url, target, component.sha256(), component.expectedBytes(), bearerToken, 0);
             downloaded = true;
         }
         return new Acquisition(definition, directory, components, downloaded);
@@ -89,7 +98,7 @@ public final class ManagedModelArtifactDownloader {
     }
 
     private void download(
-            URL url, Path target, String expectedSha256, long expectedBytes, int redirects)
+            URL url, Path target, String expectedSha256, long expectedBytes, String bearerToken, int redirects)
             throws IOException {
         if (redirects > MAX_REDIRECTS) {
             throw new IOException("Too many redirects downloading " + url);
@@ -99,6 +108,9 @@ public final class ManagedModelArtifactDownloader {
         connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(READ_TIMEOUT_MS);
         connection.setRequestProperty("User-Agent", "Kompile-ModelManager/1.0");
+        if (bearerToken != null && !bearerToken.isBlank() && isHuggingFaceAuthHost(url)) {
+            connection.setRequestProperty("Authorization", "Bearer " + bearerToken.trim());
+        }
         int status = connection.getResponseCode();
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
             String location = connection.getHeaderField("Location");
@@ -107,7 +119,7 @@ public final class ManagedModelArtifactDownloader {
                 throw new IOException("Redirect without Location downloading " + url);
             }
             download(resolveRedirect(url, location), target, expectedSha256, expectedBytes,
-                    redirects + 1);
+                    bearerToken, redirects + 1);
             return;
         }
         if (status != HttpURLConnection.HTTP_OK) {
@@ -183,6 +195,20 @@ public final class ManagedModelArtifactDownloader {
             throw new IOException("Refusing managed model redirect to untrusted host: " + resolved);
         }
         return resolved;
+    }
+
+    static boolean isHuggingFaceAuthHost(URL url) {
+        String host = url == null || url.getHost() == null ? "" : url.getHost().toLowerCase();
+        return host.equals("huggingface.co") || host.equals("hf.co");
+    }
+
+    private static String defaultHuggingFaceToken() {
+        String token = System.getenv("HF_TOKEN");
+        if (token != null && !token.isBlank()) {
+            return token.trim();
+        }
+        token = System.getenv("HUGGING_FACE_HUB_TOKEN");
+        return token != null && !token.isBlank() ? token.trim() : null;
     }
 
     private static boolean validCached(

@@ -16,12 +16,14 @@
 
 package ai.kompile.cli.main.chat.harness;
 
+import ai.kompile.cli.main.chat.agent.PersistentJudgeProcessPool;
 import ai.kompile.cli.main.chat.enforcer.EnforcerDiagnostics;
 import ai.kompile.cli.main.chat.ChatSessionContext;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -29,6 +31,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Resilience decorator over a {@link JudgeBackend}. It makes real-time LLM judge calls robust in
@@ -53,6 +57,17 @@ public class ResilientJudgeBackend implements JudgeBackend {
         void onSwap(String fromBackend, String toBackend, String reason);
     }
 
+    /** Structured health counters for /judge status diagnostics. */
+    public record HealthSnapshot(
+            long calls,
+            long successes,
+            long timeouts,
+            long authFailures,
+            long otherFailures,
+            String lastErrorKind,
+            String lastFailureReason,
+            long lastLatencyMs) { }
+
     private final ChatSessionContext sessionContext = ChatSessionContext.current();
     private final JudgeBackend primary;
     private final List<JudgeBackend> backups;
@@ -61,7 +76,15 @@ public class ResilientJudgeBackend implements JudgeBackend {
     private final ExecutorService executor;
     private final ConcurrentHashMap<String, Long> cooldownUntil = new ConcurrentHashMap<>();
     private final List<String> swapHistory = Collections.synchronizedList(new ArrayList<>());
+    private final AtomicReference<Runnable> authRefreshHook = new AtomicReference<>();
+    private final AtomicLong totalCalls = new AtomicLong();
+    private final AtomicLong totalSuccesses = new AtomicLong();
+    private final AtomicLong totalTimeouts = new AtomicLong();
+    private final AtomicLong totalAuthFailures = new AtomicLong();
+    private final AtomicLong totalOtherFailures = new AtomicLong();
+    private final AtomicLong lastLatencyMs = new AtomicLong();
     private volatile SwapSink swapSink;
+    private volatile String lastErrorKind = "";
     private volatile String lastFailureReason = "";
 
     public ResilientJudgeBackend(JudgeBackend primary, List<JudgeBackend> backups,
@@ -79,6 +102,27 @@ public class ResilientJudgeBackend implements JudgeBackend {
 
     public void setSwapSink(SwapSink sink) {
         this.swapSink = sink;
+    }
+
+    /** Optional callback invoked once on an auth error to reload credentials before retrying. */
+    public void setAuthRefreshHook(Runnable hook) {
+        this.authRefreshHook.set(hook);
+    }
+
+    public long deadlineMs() {
+        return deadlineMs;
+    }
+
+    public HealthSnapshot healthSnapshot() {
+        return new HealthSnapshot(
+                totalCalls.get(),
+                totalSuccesses.get(),
+                totalTimeouts.get(),
+                totalAuthFailures.get(),
+                totalOtherFailures.get(),
+                lastErrorKind,
+                lastFailureReason,
+                lastLatencyMs.get());
     }
 
     public List<String> getSwapHistory() {
@@ -108,6 +152,7 @@ public class ResilientJudgeBackend implements JudgeBackend {
     }
 
     private String generateWithFallback(BackendCall call) throws Exception {
+        totalCalls.incrementAndGet();
         List<JudgeBackend> chain = new ArrayList<>();
         chain.add(primary);
         chain.addAll(backups);
@@ -115,6 +160,7 @@ public class ResilientJudgeBackend implements JudgeBackend {
         Exception lastError = null;
         String lastErrorText = null;
         JudgeBackend prevTried = null;
+        boolean authRefreshTried = false;
 
         for (JudgeBackend backend : chain) {
             if (isInCooldown(backend)) {
@@ -124,20 +170,60 @@ public class ResilientJudgeBackend implements JudgeBackend {
                 recordSwap(prevTried, backend, lastError != null ? lastError.getMessage() : "judge error");
             }
             prevTried = backend;
-            try {
-                String text = callWithDeadline(backend, call);
-                if (!isErrorResponse(text)) {
-                    lastFailureReason = "";
-                    return text;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long startNs = System.nanoTime();
+                try {
+                    String text = callWithDeadline(backend, call);
+                    lastLatencyMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
+                    if (!isErrorResponse(text)) {
+                        totalSuccesses.incrementAndGet();
+                        lastErrorKind = "";
+                        lastFailureReason = "";
+                        return text;
+                    }
+                    lastErrorText = text;
+                    String reason = text == null ? "judge returned no response" : text.strip();
+                    lastFailureReason = reason;
+                    if (isAuthError(reason)) {
+                        if (!authRefreshTried && attempt == 0 && tryRefreshAuth(backend)) {
+                            authRefreshTried = true;
+                            continue;
+                        }
+                        totalAuthFailures.incrementAndGet();
+                        lastErrorKind = "AUTH";
+                        markCooldown(backend, reason);
+                        break;
+                    }
+                    totalOtherFailures.incrementAndGet();
+                    lastErrorKind = "ERROR";
+                    markCooldown(backend, reason);
+                    break;
+                } catch (Exception e) {
+                    lastLatencyMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
+                    lastError = e;
+                    String reason = e.getMessage() == null || e.getMessage().isBlank()
+                            ? e.getClass().getSimpleName() : e.getMessage();
+                    lastFailureReason = reason;
+                    if (isAuthError(reason)) {
+                        if (!authRefreshTried && attempt == 0 && tryRefreshAuth(backend)) {
+                            authRefreshTried = true;
+                            continue;
+                        }
+                        totalAuthFailures.incrementAndGet();
+                        lastErrorKind = "AUTH";
+                        markCooldown(backend, reason);
+                        break;
+                    }
+                    if (isTimeoutError(e, reason)) {
+                        totalTimeouts.incrementAndGet();
+                        lastErrorKind = "TIMEOUT";
+                    } else {
+                        totalOtherFailures.incrementAndGet();
+                        lastErrorKind = "ERROR";
+                    }
+                    markCooldown(backend, reason);
+                    break;
                 }
-                lastErrorText = text;
-                lastFailureReason = text == null ? "judge returned no response" : text.strip();
-                markCooldown(backend, lastFailureReason);
-            } catch (Exception e) {
-                lastError = e;
-                lastFailureReason = e.getMessage() == null || e.getMessage().isBlank()
-                        ? e.getClass().getSimpleName() : e.getMessage();
-                markCooldown(backend, lastFailureReason);
             }
         }
 
@@ -149,8 +235,25 @@ public class ResilientJudgeBackend implements JudgeBackend {
         if (lastError != null) {
             throw lastError;
         }
+        lastErrorKind = "COOLDOWN";
         lastFailureReason = "all judge backends are in cooldown";
         return "[Error: all judge backends are in cooldown]";
+    }
+
+    private boolean tryRefreshAuth(JudgeBackend backend) {
+        try {
+            cooldownUntil.remove(backend.describe());
+            PersistentJudgeProcessPool.invalidateAll();
+            Runnable hook = authRefreshHook.get();
+            if (hook != null) {
+                hook.run();
+                return true;
+            }
+            backend.restart();
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private String callWithDeadline(JudgeBackend backend, BackendCall call) throws Exception {
@@ -182,14 +285,39 @@ public class ResilientJudgeBackend implements JudgeBackend {
     }
 
     private void markCooldown(JudgeBackend backend, String reason) {
-        String normalized = reason == null ? "" : reason.toLowerCase(java.util.Locale.ROOT);
+        String normalized = reason == null ? "" : reason.toLowerCase(Locale.ROOT);
         boolean rateLimited = normalized.contains("429")
                 || normalized.contains("rate limit") || normalized.contains("rate_limit")
                 || normalized.contains("usage limit") || normalized.contains("quota")
                 || normalized.contains("hit your limit")
                 || normalized.contains("weekly/monthly limit exhausted");
-        long duration = rateLimited ? cooldownMs : Math.min(cooldownMs, 30_000L);
+        boolean authError = isAuthError(reason);
+        long duration = (rateLimited || authError) ? cooldownMs : Math.min(cooldownMs, 30_000L);
         cooldownUntil.put(backend.describe(), System.currentTimeMillis() + duration);
+    }
+
+    /** True when the failure text indicates expired, missing, or rejected credentials. */
+    public static boolean isAuthError(String reason) {
+        if (reason == null || reason.isBlank()) return false;
+        String n = reason.toLowerCase(Locale.ROOT);
+        return n.contains(" 401") || n.contains("(401)") || n.contains("http 401") || n.contains("status 401")
+                || n.contains(" 403") || n.contains("(403)") || n.contains("http 403") || n.contains("status 403")
+                || n.contains("invalid_api_key") || n.contains("invalid x-api-key")
+                || n.contains("authentication_error") || n.contains("authentication failed")
+                || n.contains("unauthorized") || n.contains("token has expired")
+                || n.contains("expired token") || n.contains("oauth token")
+                || n.contains("re-authenticate") || n.contains("login required")
+                || n.contains("invalid credentials") || n.contains("credential") && n.contains("expired")
+                || n.contains("refresh token");
+    }
+
+    /** True when the exception or message indicates a deadline or transport timeout. */
+    public static boolean isTimeoutError(Throwable error, String reason) {
+        if (error instanceof TimeoutException) return true;
+        if (error != null && error.getCause() instanceof TimeoutException) return true;
+        if (reason == null || reason.isBlank()) return false;
+        String n = reason.toLowerCase(Locale.ROOT);
+        return n.contains("timed out") || n.contains("timeout") || n.contains("exceeded ") && n.contains("ms");
     }
 
     private void recordSwap(JudgeBackend from, JudgeBackend to, String reason) {
@@ -228,7 +356,8 @@ public class ResilientJudgeBackend implements JudgeBackend {
                 || normalized.contains("hit your limit")
                 || normalized.contains("usage limit")
                 || normalized.contains("weekly/monthly limit exhausted")
-                || normalized.contains("subscription access disabled");
+                || normalized.contains("subscription access disabled")
+                || isAuthError(t);
     }
 
     @Override

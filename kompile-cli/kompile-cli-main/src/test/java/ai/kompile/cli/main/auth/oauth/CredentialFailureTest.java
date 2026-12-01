@@ -90,7 +90,7 @@ class CredentialFailureTest {
     @Test
     void preparationFailureDoesNotClaimARefreshOccurred() {
         var error = new ChatConfig.AuthenticationException("openai-codex", new IOException(SECRET));
-        assertTrue(error.getMessage().startsWith("Could not prepare credentials for openai-codex."));
+        assertTrue(error.getMessage().startsWith("Could not prepare credentials for openai (ChatGPT login)."));
         assertFalse(error.getMessage().contains("refresh"));
         assertFalse(error.getMessage().contains("HTTP 401"));
     }

@@ -14,10 +14,10 @@ import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.ProviderConnectivityPolicy;
+import ai.kompile.cli.main.chat.config.VendorAgentRoutes;
 
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Locale;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -69,17 +69,8 @@ public final class ChatTitleGenerator implements AutoCloseable {
      */
     public static ChatConfig vendorRoute(ChatConfig passthrough, String framework) {
         if (passthrough == null) return null;
-        ChatConfig route = passthrough.copy();
-        route.setChatMode("standard");
-        route.setPassthroughManaged(false);
-        switch (framework == null ? "" : framework.toLowerCase(Locale.ROOT)) {
-            case "claude" -> { route.setProvider("anthropic"); route.setAuthenticationMethod("native"); }
-            case "opencode" -> route.setProvider("opencode");
-            case "gemini", "agy", "antigravity" -> { route.setProvider("gemini"); route.setAuthenticationMethod("native"); }
-            case "codex" -> route.setProvider("openai-codex");
-            default -> { return null; }
-        }
-        return route;
+        VendorAgentRoutes.Route route = VendorAgentRoutes.forAgent(framework);
+        return route == null ? null : route.applyTo(passthrough);
     }
 
     private ChatTitleGenerator(ChatConfig config, String prompt, Consumer<String> onTitle,

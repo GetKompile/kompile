@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.utils.StringUtils;
 import com.fasterxml.jackson.annotation.JsonCreator;
@@ -471,8 +472,8 @@ public class MessageQueue {
             try {
                 Files.createDirectories(queuesDir);
             } catch (IOException e) {
-                // Fall back to temp directory
-                queuesDir = Path.of(System.getProperty("java.io.tmpdir"), "kompile-queues");
+                // Fall back to Kompile's tmp, never the system temp directory
+                queuesDir = SessionTmpPaths.kompileTmpRoot().resolve("queues");
                 try {
                     Files.createDirectories(queuesDir);
                 } catch (IOException ex) {

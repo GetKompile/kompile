@@ -128,9 +128,12 @@ public class CrawlSourceTool implements CliTool {
                 .put("type", "string")
                 .put("description", "Override the extraction model name.");
         props.putObject("provider").put("type", "string")
-                .put("description", "Graph extraction provider: chat or chat:<provider> selects native text chat "
-                        + "with configured credentials and no CLI/tools; bare codex/claude remain legacy CLI aliases. "
-                        + "Forwarded as graphExtraction.llmProvider locally or llmProvider to the manager.");
+                .put("description", "Graph extraction provider: chat, chat:<provider>, or a direct remote provider "
+                        + "(e.g. openrouter, xai, zai, custom, gemini-code-assist) selects native text chat with "
+                        + "Kompile's existing auth; omit to default to the active configured Kompile chat provider; "
+                        + "bare codex/claude remain legacy CLI aliases. Forwarded as graphExtraction.llmProvider locally.");
+        props.putObject("pipelineId").put("type", "string")
+                .put("description", "Optional document pipeline id (e.g. standard-text, chat-model-document, vlm-document, code).");
         props.putObject("thinking").put("type", "string")
                 .put("description", "Optional request-scoped provider-native thinking/effort value for native CHAT_MODEL; omission inherits host chat policy.");
         ObjectNode graphExtraction = props.putObject("graphExtraction");

@@ -2,12 +2,14 @@ package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
+import ai.kompile.cli.main.chat.SessionModelLadder;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -46,7 +48,7 @@ class ChatConfigTest {
     }
 
     @Test
-    void projectConfigTakesPrecedenceOverGlobalConfig() throws Exception {
+    void globalConfigWinsOverLegacyProjectConfigAndSpinManagedWorkspaceStillApplies() throws Exception {
         String originalHome = System.getProperty("user.home");
         String originalDir = System.getProperty("user.dir");
         Path home = tempDir.resolve("home");
@@ -56,15 +58,35 @@ class ChatConfigTest {
         System.setProperty("user.home", home.toString());
         System.setProperty("user.dir", project.toString());
         try {
+            Path legacyProject = ChatConfig.projectConfigPath(project);
+            Files.createDirectories(legacyProject.getParent());
+            Files.writeString(legacyProject, """
+                    {"chatMode":"passthrough","passthroughAgent":"codex","passthroughManaged":false}
+                    """);
+
+            // Before any global config exists, a legacy project file serves as a read-only fallback
+            // and saving promotes it under ~/.kompile/chat-config.json.
+            ChatConfig fallback = ChatConfig.loadOrFromEnv();
+            assertNotNull(fallback);
+            assertEquals("codex", fallback.getPassthroughAgent());
+            assertEquals(ChatConfig.globalConfigPath().toAbsolutePath().normalize(), fallback.getLoadedFrom());
+
+            // Once ~/.kompile/chat-config.json exists, it wins across projects over legacy project files.
             passthroughConfig("opencode", true).saveGlobal();
-            passthroughConfig("codex", false).saveProject(project);
-
             ChatConfig loaded = ChatConfig.loadOrFromEnv();
-
             assertNotNull(loaded);
-            assertEquals("codex", loaded.getPassthroughAgent());
-            assertFalse(loaded.isPassthroughManaged());
-            assertEquals(ChatConfig.projectConfigPath(project).toAbsolutePath().normalize(), loaded.getLoadedFrom());
+            assertEquals("opencode", loaded.getPassthroughAgent());
+            assertTrue(loaded.isPassthroughManaged());
+            assertEquals(ChatConfig.globalConfigPath().toAbsolutePath().normalize(), loaded.getLoadedFrom());
+
+            // Curated spin workspaces (managedBySpin) still supply local model/role routing.
+            Files.writeString(legacyProject, """
+                    {"managedBySpin":"demo-spin","provider":"kompile-local","model":"spin-model","chatMode":"standard"}
+                    """);
+            ChatConfig spin = ChatConfig.loadOrFromEnv();
+            assertNotNull(spin);
+            assertTrue(spin.isManagedBySpin());
+            assertEquals("spin-model", spin.getModel());
         } finally {
             System.setProperty("user.home", originalHome);
             System.setProperty("user.dir", originalDir);
@@ -96,6 +118,34 @@ class ChatConfigTest {
     }
 
     @Test
+    void retiredOpenAiCodexProviderIdIsOpenAiOnItsChatGptLogin() throws Exception {
+        // A saved file lists authenticationMethod after the provider, as null: still the ChatGPT login.
+        Path saved = tempDir.resolve("legacy-chat-config.json");
+        Files.writeString(saved, "{\"provider\":\"openai-codex\",\"authenticationMethod\":null,\"model\":\"gpt-5.5\"}");
+        for (ChatConfig config : List.of(ChatConfig.read(saved),
+                new ChatConfig("openai-codex", null, "gpt-5.5", null))) {
+            assertEquals("openai", config.getProvider());
+            assertEquals("oauth", config.getAuthenticationMethod());
+            assertTrue(config.isOpenAiCodexFormat());
+            assertEquals("openai-codex", config.routeProvider());
+            assertEquals("openai-codex", config.credentialProvider());
+            assertEquals("https://chatgpt.com/backend-api", config.resolveBaseUrl(null));
+        }
+        // Plain openai keeps its API-key route, unchanged.
+        ChatConfig api = new ChatConfig("openai", null, "gpt-5.5", null);
+        assertFalse(api.isOpenAiCodexFormat());
+        assertEquals("openai", api.routeProvider());
+        assertEquals("openai", api.credentialProvider());
+        api.setAuthenticationMethod("api-key");
+        assertFalse(api.isOpenAiCodexFormat());
+        assertEquals("oauth", ChatConfig.authenticationMethodAfterProviderSwitch("openai-codex"));
+        assertNull(ChatConfig.authenticationMethodAfterProviderSwitch("openai"));
+        var rung = new SessionModelLadder.ModelRung("openai-codex", "gpt-5.5", "work", null, null, null);
+        assertEquals("openai", rung.provider());
+        assertEquals("oauth", rung.authenticationMethod());
+    }
+
+    @Test
     void expiredProjectOauthDoesNotFallBackToGlobalAccount() throws Exception {
         String originalHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.toString());
@@ -103,13 +153,14 @@ class ChatConfigTest {
             new ChatConfig("custom", null, "global-model", "http://localhost:9000/v1").saveGlobal();
             // A Kompile-managed OAuth vendor: anthropic oauth is now the claude
             // CLI route (credential owned by Claude Code), so the managed-store
-            // guarantee is exercised on openai-codex instead.
-            ChatConfig project = new ChatConfig("openai-codex", null, "project-model", null);
+            // guarantee is exercised on OpenAI's ChatGPT login instead.
+            ChatConfig project = new ChatConfig("openai", null, "project-model", null);
             project.setAuthenticationMethod("oauth");
             project.saveProject(tempDir);
             ai.kompile.cli.main.auth.CredentialStore.create().putOAuth("openai-codex", "expired", "", 1L);
             ChatConfig loaded = ChatConfig.loadOrFromEnv(tempDir);
-            assertEquals("openai-codex", loaded.getProvider());
+            assertEquals("openai", loaded.getProvider());
+            assertTrue(loaded.isOpenAiCodexFormat());
             assertFalse(loaded.isValid());
             assertThrows(ChatConfig.AuthenticationException.class, loaded::resolveRequestAuth);
             assertEquals(ModelDiscovery.Status.AUTH_REQUIRED,
@@ -134,8 +185,8 @@ class ChatConfigTest {
                     .oauth("synthetic", null, java.util.Map.of()).withCredential("work", "identity");
             var recovery = assertThrows(ChatConfig.AuthenticationException.class,
                     () -> config.refreshRequestAuthAfterUnauthorized(rejected));
-            assertTrue(preparation.getMessage().startsWith("Could not prepare credentials for openai-codex."));
-            assertTrue(recovery.getMessage().startsWith("Credential recovery after HTTP 401 failed for openai-codex."));
+            assertTrue(preparation.getMessage().startsWith("Could not prepare credentials for openai (ChatGPT login)."));
+            assertTrue(recovery.getMessage().startsWith("Credential recovery after HTTP 401 failed for openai (ChatGPT login)."));
             for (var error : java.util.List.of(preparation, recovery)) {
                 assertEquals(ai.kompile.cli.main.auth.oauth.CredentialFailure.Kind.LOCAL_OR_PROTOCOL,
                         error.failure().kind());
@@ -150,14 +201,15 @@ class ChatConfigTest {
     }
 
     @Test
-    void saveProjectWritesUnderProjectDotKompile() throws Exception {
+    void saveProjectCollapsesUnderKompileHome() throws Exception {
         Path project = tempDir.resolve("project-save");
         ChatConfig config = passthroughConfig("codex", false);
 
         config.saveProject(project);
 
-        assertTrue(Files.isRegularFile(project.resolve(".kompile").resolve("chat-config.json")));
-        assertEquals(ChatConfig.projectConfigPath(project).toAbsolutePath().normalize(), config.getLoadedFrom());
+        assertFalse(Files.exists(project.resolve(".kompile").resolve("chat-config.json")));
+        assertTrue(Files.isRegularFile(ChatConfig.globalConfigPath()));
+        assertEquals(ChatConfig.globalConfigPath().toAbsolutePath().normalize(), config.getLoadedFrom());
     }
 
     @Test
@@ -319,7 +371,7 @@ class ChatConfigTest {
 
         assertNotNull(loaded);
         assertTrue(loaded.getModelCatalog().isEmpty());
-        assertFalse(Files.readString(ChatConfig.projectConfigPath(project))
+        assertFalse(Files.readString(ChatConfig.globalConfigPath())
                 .contains("manual-model-id"));
     }
 
@@ -446,6 +498,29 @@ class ChatConfigTest {
         String guidance = ChatConfig.missingCredential("anthropic").getMessage();
         assertTrue(guidance.contains("API-key route") && guidance.contains("Claude Code route"), guidance);
         assertFalse(ChatConfig.missingCredential("openai").getMessage().contains("Claude Code"));
+    }
+
+    @Test
+    void openCodeLandsOnTheKeyKompileHoldsAndOtherwiseOnItsOwnLogin() throws Exception {
+        String originalHome = System.getProperty("user.home");
+        System.setProperty("user.home", tempDir.toString());
+        try {
+            assertNull(ChatConfig.authenticationMethodAfterProviderSwitch("opencode"),
+                    "with no stored key a switch lands on OpenCode's own login");
+            assertEquals(List.of(SetupWizard.AuthMethod.NATIVE, SetupWizard.AuthMethod.API_KEY),
+                    SetupWizard.authMethodsForPicker("opencode"));
+
+            CredentialStore.create().putApiKey("opencode", "go", "stored-go-key", true);
+            assertEquals("api-key", ChatConfig.authenticationMethodAfterProviderSwitch("opencode"));
+            assertEquals(List.of(SetupWizard.AuthMethod.API_KEY, SetupWizard.AuthMethod.NATIVE),
+                    SetupWizard.authMethodsForPicker("opencode"));
+            ChatConfig chat = new ChatConfig("opencode", null, "opencode-go/glm-5.3-flash", null);
+            chat.setAuthenticationMethod(ChatConfig.authenticationMethodAfterProviderSwitch("opencode"));
+            assertEquals("stored-go-key", chat.resolveRequestAuth().token());
+            assertNull(ChatConfig.authenticationMethodAfterProviderSwitch("openai"), "other providers are unchanged");
+        } finally {
+            System.setProperty("user.home", originalHome);
+        }
     }
 
     @Test

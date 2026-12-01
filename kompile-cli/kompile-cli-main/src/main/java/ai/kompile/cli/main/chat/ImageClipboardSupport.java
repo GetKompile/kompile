@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -143,7 +145,7 @@ public final class ImageClipboardSupport {
     }
 
     private static Path newTempFile(String suffix) throws IOException {
-        Path target = Files.createTempFile("kompile-clipboard-", suffix);
+        Path target = SessionTmpPaths.createTempFile("kompile-clipboard-", suffix);
         Files.deleteIfExists(target); // helpers must create/write it themselves
         target.toFile().deleteOnExit();
         return target;

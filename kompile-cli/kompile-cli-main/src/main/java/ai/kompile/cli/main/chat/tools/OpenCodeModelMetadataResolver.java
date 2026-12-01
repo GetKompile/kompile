@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.common.util.NativeCliProcess;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -66,7 +67,7 @@ final class OpenCodeModelMetadataResolver {
     private static Optional<ModelMetadata> fetch(String providerId, String modelId, Duration timeout) {
         Path outputFile = null;
         try {
-            outputFile = Files.createTempFile("kompile-opencode-models-", ".txt");
+            outputFile = SessionTmpPaths.createTempFile("kompile-opencode-models-", ".txt");
             ProcessBuilder pb = NativeCliProcess.processBuilder(
                     List.of(
                             opencodeExecutable(),

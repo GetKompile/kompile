@@ -1,5 +1,6 @@
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@TemporaryUserHome
 class SetupWizardProfilesTest {
     @TempDir Path project;
 
@@ -27,7 +29,8 @@ class SetupWizardProfilesTest {
         SetupWizard.ProfileSelection selected = SetupWizard.selectProjectProfile(
                 reader("yes", "2", "1"), project, "standard");
         assertFalse(selected.cancelled());
-        assertEquals("openai-codex", selected.config().getProvider());
+        assertEquals("openai", selected.config().getProvider());
+        assertTrue(selected.config().isOpenAiCodexFormat());
         assertEquals("gpt", selected.config().getModel());
         assertEquals("high", selected.config().getThinking());
         assertEquals("oauth", selected.config().getAuthenticationMethod());
@@ -159,17 +162,23 @@ class SetupWizardProfilesTest {
     @Test
     void browserRequiresSuccessfulPersistenceWhileTerminalRetainsFallback() throws Exception {
         ChatConfig config = new ChatConfig("custom", null, "model", "http://127.0.0.1:9000/v1");
+        String originalHome = System.getProperty("user.home");
         Path blocked = project.resolve("blocked");
         Files.writeString(blocked, "not a directory");
-        assertThrows(java.io.IOException.class, () -> SetupWizard.saveConfiguration(config,
-                SetupWizard.Destination.BROWSER, ChatConfig.Scope.PROJECT, blocked));
-        assertFalse(SetupWizard.saveConfiguration(config, SetupWizard.Destination.TERMINAL,
-                ChatConfig.Scope.PROJECT, blocked));
+        try {
+            System.setProperty("user.home", blocked.toString());
+            assertThrows(java.io.IOException.class, () -> SetupWizard.saveConfiguration(config,
+                    SetupWizard.Destination.BROWSER, ChatConfig.Scope.GLOBAL, blocked));
+            assertFalse(SetupWizard.saveConfiguration(config, SetupWizard.Destination.TERMINAL,
+                    ChatConfig.Scope.GLOBAL, blocked));
+        } finally {
+            System.setProperty("user.home", originalHome);
+        }
         assertTrue(SetupWizard.saveConfiguration(config, SetupWizard.Destination.BROWSER,
-                ChatConfig.Scope.PROJECT, project));
-        String saved = Files.readString(ChatConfig.configPath(ChatConfig.Scope.PROJECT, project));
+                ChatConfig.Scope.GLOBAL, project));
+        String saved = Files.readString(ChatConfig.globalConfigPath());
         assertFalse(saved.contains("destination"));
-        assertEquals("model", ChatConfig.loadProject(project).getModel());
+        assertEquals("model", ChatConfig.loadGlobal().getModel());
     }
 
     private static LineReader reader(String... answers) {

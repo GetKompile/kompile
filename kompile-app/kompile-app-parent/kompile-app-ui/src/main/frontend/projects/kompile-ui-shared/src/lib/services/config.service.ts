@@ -15,11 +15,12 @@
  */
 
 import { Injectable } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
-import { BehaviorSubject, Observable, of } from 'rxjs';
+import { HttpClient, HttpContext } from '@angular/common/http';
+import { BehaviorSubject, Observable, ReplaySubject, of } from 'rxjs';
 import { catchError, tap } from 'rxjs/operators';
 import { environment } from '../../environments/environment';
 import { backendUrl } from './base.service';
+import { SKIP_ERROR_SNACKBAR } from './http-error.interceptor';
 
 export interface AppConfig {
   appTitle: string;
@@ -29,6 +30,26 @@ export interface AppConfig {
   logoAlt?: string;
   showLogo?: boolean;
   faviconUrl?: string;
+  /** Backend runtime mode: 'harness' for slim CLI-backed chat webapp, undefined/other for full server. */
+  mode?: string;
+  ragAvailable?: boolean;
+  graphAvailable?: boolean;
+  installHint?: string;
+}
+
+/**
+ * Passive read-only backend mode state populated by {@link ConfigService} when `/api/config`
+ * resolves. Leaf components can check this without injecting `ConfigService` (and without
+ * triggering `/api/config` in isolated HTTP unit tests).
+ */
+let _runtimeBackendMode: string | undefined;
+
+export function isHarnessBackendMode(): boolean {
+  return _runtimeBackendMode === 'harness';
+}
+
+export function setRuntimeBackendModeForTests(mode: string | undefined): void {
+  _runtimeBackendMode = mode;
 }
 
 @Injectable({
@@ -43,8 +64,11 @@ export class ConfigService {
     showLogo: environment.branding.showLogo,
     faviconUrl: environment.branding.faviconUrl
   });
+  private configLoadedSubject = new ReplaySubject<AppConfig>(1);
 
   public config$ = this.configSubject.asObservable();
+  /** Emits once `/api/config` has resolved (or fallen back), so shell/views can skip unavailable backend probes. */
+  public configLoaded$ = this.configLoadedSubject.asObservable();
 
   constructor(private http: HttpClient) {
     this.loadConfig();
@@ -55,20 +79,30 @@ export class ConfigService {
    * Falls back to environment defaults if the API call fails.
    */
   loadConfig(): void {
-    this.http.get<AppConfig>(`${environment.apiUrl}/config`)
+    this.http.get<AppConfig>(`${environment.apiUrl}/config`, {
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    })
       .pipe(
         tap(config => {
           // Merge backend values over the current defaults so a backend that
           // omits branding fields doesn't wipe the bundled white-label defaults.
-          this.configSubject.next({ ...this.configSubject.getValue(), ...config });
+          const merged = { ...this.configSubject.getValue(), ...config };
+          _runtimeBackendMode = merged.mode;
+          this.configSubject.next(merged);
+          this.configLoadedSubject.next(merged);
         }),
         catchError(error => {
           console.warn('Failed to load app config from backend, using defaults:', error);
-          // Keep the default values from environment
-          return of(this.configSubject.getValue());
+          const fallback = this.configSubject.getValue();
+          this.configLoadedSubject.next(fallback);
+          return of(fallback);
         })
       )
       .subscribe();
+  }
+
+  isHarnessMode(): boolean {
+    return this.configSubject.getValue().mode === 'harness';
   }
 
   /**

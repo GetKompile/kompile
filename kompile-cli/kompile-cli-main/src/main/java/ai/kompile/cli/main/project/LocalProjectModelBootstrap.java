@@ -5,6 +5,8 @@
 package ai.kompile.cli.main.project;
 
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
+import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.chat.config.KompileLocalModels;
 import ai.kompile.modelmanager.ManagedModelRuntimeRegistrar;
 import ai.kompile.cli.main.CliProcessLauncher;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
@@ -90,14 +92,28 @@ public final class LocalProjectModelBootstrap {
         }
 
         KompileProjectStore store = new KompileProjectStore();
-        if (!Files.isRegularFile(root.resolve(KompileProjectStore.MANIFEST_FILE))) {
-            throw new IOException("Read-only pipeline resolution cannot proceed because the project has no "
-                    + KompileProjectStore.MANIFEST_FILE
-                    + "; initialize the project and provision the model with model_runtime first.");
+        boolean hasManifest = Files.isRegularFile(root.resolve(KompileProjectStore.MANIFEST_FILE));
+        KompileProjectModel model = null;
+        if (hasManifest) {
+            KompileProjectManifest manifest = store.load(root);
+            model = selectModel(manifest, selection, options, false);
         }
-        KompileProjectManifest manifest = store.load(root);
-        KompileProjectModel model = selectModel(manifest, selection, options, false);
         if (model == null) {
+            // Fall back cleanly to Kompile's normal shared/installed models and HuggingFace
+            // owner/model repositories when the requested model is not registered in a project
+            // manifest (without mutating kompile.project.json or invoking staging).
+            String requested = firstNonBlank(selection, stringOption(options, "modelId", null));
+            if (requested != null && !booleanOption(options, "forceBootstrap", false)) {
+                ResolvedProjectModel shared = resolveSharedOrHuggingFaceModel(requested, options);
+                if (shared != null) {
+                    return shared;
+                }
+            }
+            if (!hasManifest) {
+                throw new IOException("Read-only pipeline resolution cannot proceed because the project has no "
+                        + KompileProjectStore.MANIFEST_FILE
+                        + "; initialize the project and provision the model with model_runtime first.");
+            }
             throw new IOException("Read-only pipeline resolution cannot use project model '"
                     + firstNonBlank(selection, DEFAULT_CATALOG_MODEL)
                     + "' is not registered; provision it with model_runtime first.");
@@ -120,6 +136,34 @@ public final class LocalProjectModelBootstrap {
         throw new IOException("Read-only runtime resolution failed because " + reason
                 + " for project model '" + modelId(model)
                 + "'; use model_runtime bootstrap/import/convert first.");
+    }
+
+    private static ResolvedProjectModel resolveSharedOrHuggingFaceModel(
+            String requested, Map<String, Object> options) throws IOException {
+        Map<String, String> env = new LinkedHashMap<>(System.getenv());
+        Object extraEnv = options.get("environment");
+        if (extraEnv instanceof Map<?, ?> configuredEnv) {
+            configuredEnv.forEach((k, v) -> {
+                if (k != null && v != null) env.put(String.valueOf(k), String.valueOf(v));
+            });
+        }
+        boolean isHfRepo = KompileLocalModels.isHuggingFaceRepoId(requested);
+        try {
+            KompileLocalServingBootstrap.ResolvedModel resolved =
+                    KompileLocalServingBootstrap.resolveModel(requested, null, null, env);
+            if (resolved != null && resolved.modelPath() != null && Files.exists(resolved.modelPath())) {
+                return new ResolvedProjectModel(
+                        resolved.modelId(), resolved.modelPath(), resolved.tokenizerPath(),
+                        isHfRepo ? "huggingface" : "shared");
+            }
+        } catch (IOException e) {
+            if (isHfRepo) {
+                throw e;
+            }
+            // Non-HF id not installed in shared caches: let caller surface the project-local
+            // model_runtime guidance.
+        }
+        return null;
     }
 
     private static boolean modelDefinitionChanged(
@@ -623,9 +667,12 @@ public final class LocalProjectModelBootstrap {
         candidates.add(root.resolve("data/models").resolve(typeDirectory).resolve(id));
         candidates.add(root.resolve("data/models").resolve(id));
 
+        boolean explicitAbsolute = configured != null && Path.of(configured).isAbsolute();
         for (Path candidate : candidates) {
-            Path artifact = findArtifact(candidate.toAbsolutePath().normalize(), vlmPipeline);
-            if (artifact != null && artifact.startsWith(root)) {
+            Path normalizedCandidate = candidate.toAbsolutePath().normalize();
+            Path artifact = findArtifact(normalizedCandidate, vlmPipeline);
+            if (artifact != null && (artifact.startsWith(root)
+                    || (explicitAbsolute && normalizedCandidate.equals(Path.of(configured).toAbsolutePath().normalize())))) {
                 return artifact;
             }
         }

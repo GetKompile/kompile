@@ -1,11 +1,12 @@
-import { Component, Inject, OnDestroy, OnInit } from '@angular/core';
+import { Component, Inject, OnDestroy, OnInit, Optional } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
-import { MAT_DIALOG_DATA, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
+import { MAT_DIALOG_DATA, MatDialog, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
 import { MatButtonModule } from '@angular/material/button';
 import { Subscription } from 'rxjs';
-import { CliTerminalConsoleComponent } from '../cli-terminal-console/cli-terminal-console.component';
+import { CliTerminalConsoleComponent, CliTerminalLaunchRequest, CliTerminalView } from '../cli-terminal-console/cli-terminal-console.component';
+import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
 import {
   ChatRouteFieldsComponent, ChatSetupCatalog, ChatSetupSelection, Profile, clearRouteDependents, mergeRouteCatalog
 } from '../chat-route-fields/chat-route-fields.component';
@@ -35,7 +36,8 @@ export interface NewChatDialogResult { chat?: { id: string; name: string; framew
           workflow templates and team creation (roles, permissions, lead, routing, delegation, approval gates and participant models),
           saved profiles, judge creation/replacement/deletion and fallback defaults, resume and bulk resume, and terminal/browser destination.
           Browser-form selections are not submitted to this separate wizard.</p>
-        <app-cli-terminal-console [workingDirectory]="data.workingDirectory" [visible]="fullWizard"></app-cli-terminal-console>
+        <app-cli-terminal-console [workingDirectory]="data.workingDirectory" [visible]="fullWizard"
+          [launchRequest]="terminalLaunchRequest" (commandExited)="onTerminalExited($event)"></app-cli-terminal-console>
         <button mat-button type="button" (click)="reload()" [disabled]="loading || saving">Reload saved profiles and teams</button>
       </section>
       <form [hidden]="fullWizard" (ngSubmit)="create()">
@@ -55,7 +57,8 @@ export interface NewChatDialogResult { chat?: { id: string; name: string; framew
           </select></label>
         </fieldset>
         <app-chat-route-fields *ngIf="!resumeMode" [catalog]="catalog" [selection]="selection" [disabled]="loading || saving"
-          [nativeMode]="nativeMode" [firstStep]="2" (fieldChange)="change($event)" (refresh)="reload()" (wizard)="openWizard()"></app-chat-route-fields>
+          [nativeMode]="nativeMode" [firstStep]="2" (fieldChange)="change($event)" (refresh)="reload()"
+          (wizard)="openWizard()" (authLogin)="openAuthLogin($event)"></app-chat-route-fields>
         <fieldset *ngIf="selection.mode === 'workflow'" [disabled]="loading || saving || !catalog">
           <legend>4 · Workflow</legend>
           <label>Saved team<select name="workflow" [(ngModel)]="selection.workflow"><option value="">Choose a team</option>
@@ -98,10 +101,13 @@ export class NewChatDialogComponent implements OnInit, OnDestroy {
   error = '';
   fullWizard = false;
   wizardMounted = false;
+  terminalLaunchRequest: CliTerminalLaunchRequest | null = null;
+  private terminalLaunchNonce = 0;
   private catalogRequest?: Subscription;
   private createRequest?: Subscription;
   constructor(@Inject(MAT_DIALOG_DATA) public data: NewChatDialogData, private http: HttpClient,
-    private dialog: MatDialogRef<NewChatDialogComponent, NewChatDialogResult>) { this.name = data.name; }
+    private dialog: MatDialogRef<NewChatDialogComponent, NewChatDialogResult>,
+    @Optional() private dialogs?: MatDialog) { this.name = data.name; }
   ngOnInit(): void { this.reload(); }
   ngOnDestroy(): void { this.catalogRequest?.unsubscribe(); this.createRequest?.unsubscribe(); delete this.selection.apiKey; }
   get nativeMode(): boolean { return this.selection.mode === 'passthrough' || (this.selection.mode === 'workflow' && this.selection.leadMode === 'passthrough'); }
@@ -112,6 +118,28 @@ export class NewChatDialogComponent implements OnInit, OnDestroy {
   judgeProfiles(provider: string): Profile[] { return this.catalog?.judgeProfiles.filter(j => j.provider === provider) || []; }
   get canCreate(): boolean { return !!this.name.trim() && (this.nativeMode ? !!this.selection.passthroughAgent : !!this.selection.model?.trim()) && (this.selection.mode !== 'workflow' || !!this.selection.workflow); }
   openWizard(): void { if (this.saving) return; this.fullWizard = true; this.wizardMounted = true; delete this.selection.apiKey; }
+  openAuthLogin(provider?: string): void {
+    if (this.saving) return;
+    if (this.dialogs) {
+      this.dialogs.open<CliAuthDialogComponent, { provider?: string }, CliAuthDialogResult>(CliAuthDialogComponent, {
+        data: { provider: provider?.trim() || undefined },
+        width: '760px',
+        maxWidth: '95vw'
+      }).afterClosed().subscribe(result => {
+        if (result?.changed) this.reload();
+      });
+      return;
+    }
+    this.openWizard();
+    this.terminalLaunchRequest = {
+      action: 'auth-login',
+      provider: provider?.trim() || undefined,
+      nonce: ++this.terminalLaunchNonce
+    };
+  }
+  onTerminalExited(view: CliTerminalView): void {
+    if (view.action === 'auth-login' && view.exitCode === 0) this.reload();
+  }
   close(): void { this.dialog.close(this.wizardMounted ? {refresh: true} : undefined); }
   change(field: string): void {
     if (field === 'mode' && this.resumeMode) { this.catalogRequest?.unsubscribe(); this.loading = false; return; }

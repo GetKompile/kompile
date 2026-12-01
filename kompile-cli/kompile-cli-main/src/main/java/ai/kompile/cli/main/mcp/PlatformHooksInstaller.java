@@ -187,7 +187,7 @@ public class PlatformHooksInstaller {
                   * update — put custom plugins in files of their own.
                   *
                   * - tool.execute.before: shell lockout for Kompile launches, sub-agent lockout
-                  *   for Kompile subagents + tool telemetry.
+                  *   for Kompile subagents, memory-first gate for Kompile chat turns + tool telemetry.
                   * - tool.execute.after: timing telemetry + elapsed in the tool metadata.
                   * - experimental.session.compacting: hands OpenCode's summarizer the memory files
                   *   and skills the Kompile launch used, so the summary keeps them.
@@ -212,6 +212,14 @@ public class PlatformHooksInstaller {
                   + "subagents must not launch other agents. Do the work directly with your own "
                   + "tools and report the result."
 
+                // Memory mandate: while the Kompile chat's turn has no memory call, this file
+                // holds {"gate":true} and every tool but memory and its loaders is refused.
+                const MEMORY_GATE_ENV = "KOMPILE_MEMORY_MANDATE_STATE"
+                const MEMORY_GATE_EXEMPT = new Set(["memory", "activate_tools", "edit_coordinator"])
+                const MEMORY_BLOCKED = "[kompile] MEMORY MANDATE: this tool was not run. Every turn "
+                  + "starts with a `memory` call (kompile_memory), before any other tool and before "
+                  + "any text to the user. Call memory now (action=recall query=<topic>), then retry."
+
                 // Kompile keeps the session's memory files and skills here (JSON {context}).
                 const RELOAD_ENV = "KOMPILE_COMPACTION_RELOAD_FILE"
 
@@ -235,6 +243,21 @@ public class PlatformHooksInstaller {
                   throw new Error(SHELL_BLOCKED)
                 }
 
+                function enforceMemoryMandate(input: { tool: string }) {
+                  const file = process.env[MEMORY_GATE_ENV]
+                  if (!file) return
+                  let closed = false
+                  try {
+                    closed = JSON.parse(readFileSync(file, "utf8")).gate === true
+                  } catch {
+                    return
+                  }
+                  if (!closed) return
+                  const tool = (input.tool ?? "").toLowerCase().replace(/^mcp_+kompile_+/, "").replace(/^kompile_/, "")
+                  if (MEMORY_GATE_EXEMPT.has(tool)) return
+                  throw new Error(MEMORY_BLOCKED)
+                }
+
                 function enforceDelegationGuard(input: { tool: string }) {
                   if (!DELEGATION_TOOLS.has((input.tool ?? "").toLowerCase())) return
                   if (!(Number.parseInt(process.env[DEPTH_ENV] ?? "0", 10) >= 1)) return
@@ -249,6 +272,7 @@ public class PlatformHooksInstaller {
                       console.error(`[kompile] ${short} | ${params}`)
                       enforceShellMandate(input)
                       enforceDelegationGuard(input)
+                      enforceMemoryMandate(input)
                       startTimes.set(input.callID, Date.now())
                     },
 

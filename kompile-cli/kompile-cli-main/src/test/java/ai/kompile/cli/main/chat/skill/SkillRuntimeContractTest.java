@@ -146,6 +146,19 @@ class SkillRuntimeContractTest {
     }
 
     @Test
+    void defaultBuiltInSkillsNeverCollideWithReservedChatCommands() {
+        SkillRegistry registry = new SkillRegistry();
+        assertFalse(registry.all().isEmpty());
+        for (SkillConfig skill : registry.all()) {
+            assertTrue(SkillRegistry.isInvokableName(skill.getName()),
+                    "Built-in skill collides with reserved chat command or invalid name: " + skill.getName());
+        }
+        assertTrue(registry.get("explain-code") != null);
+        assertFalse(SkillRegistry.isInvokableName("explain"),
+                "/explain is a reserved chat command and must not be registered as a skill");
+    }
+
+    @Test
     void registryRejectsNamesThatCouldEscapeProviderDirectories() {
         SkillRegistry registry = new SkillRegistry();
         SkillConfig unsafe = SkillConfig.builder("../outside")

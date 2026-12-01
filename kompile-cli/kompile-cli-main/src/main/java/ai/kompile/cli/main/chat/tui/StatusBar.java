@@ -27,6 +27,8 @@ import ai.kompile.cli.main.chat.MessageQueue;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager.ProcessEntry;
+import ai.kompile.cli.main.codeindex.BackgroundIndexService;
+import ai.kompile.cli.main.codeindex.CodeIndexState;
 import org.jline.terminal.Terminal;
 import org.jline.utils.AttributedString;
 
@@ -36,9 +38,11 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 import static ai.kompile.utils.AnsiConstants.*;
 
@@ -81,6 +85,15 @@ public class StatusBar {
     private volatile Thread refreshThread;
     private int spinnerFrame = 0;
     private volatile boolean enforcerActive = false;
+    private volatile Supplier<CodeIndexState> codeIndexStateSupplier =
+            () -> BackgroundIndexService.getInstance().harnessIndicator();
+
+    /** Public test seam for deterministic code-index indicator rendering. */
+    public void setCodeIndexStateSupplierForTests(Supplier<CodeIndexState> supplier) {
+        this.codeIndexStateSupplier = supplier == null
+                ? () -> BackgroundIndexService.getInstance().harnessIndicator() : supplier;
+        requestRedraw();
+    }
 
     /** Lock object for synchronized drawing to prevent interleaved ANSI output. */
     private final Object drawLock;
@@ -106,9 +119,9 @@ public class StatusBar {
         private final String type;
         private final String description;
         private final Instant startedAt;
-        private volatile java.util.Map<String, String> metadata = java.util.Map.of();
+        private volatile Map<String, String> metadata = Map.of();
 
-        public java.util.Map<String, String> getMetadata() { return metadata; }
+        public Map<String, String> getMetadata() { return metadata; }
         private final StringBuilder transcript = new StringBuilder();
         /** Bounded one-line activity tail for the collapsed inline block (oldest first). */
         private final List<String> recentSummaries = new ArrayList<>();
@@ -559,16 +572,16 @@ public class StatusBar {
     }
 
     /** Retain metadata across completion and interactive follow-ups, without transcript noise. */
-    public void updateSubagentMetadata(String id, java.util.Map<String, String> metadata) {
+    public void updateSubagentMetadata(String id, Map<String, String> metadata) {
         for (SubagentEntry entry : getActiveSubagents()) {
             if (entry.getId().equals(id)) {
-                entry.metadata = java.util.Map.copyOf(metadata);
+                entry.metadata = Map.copyOf(metadata);
                 return;
             }
         }
         for (SubagentEntry entry : getRecentSubagents()) {
             if (entry.getId().equals(id)) {
-                entry.metadata = java.util.Map.copyOf(metadata);
+                entry.metadata = Map.copyOf(metadata);
                 return;
             }
         }
@@ -891,6 +904,19 @@ public class StatusBar {
             segments.add(DIM + "(" + current + "/" + total + ")" + RESET);
         }
 
+        // --- Code index state (shown while indexing/refreshing or once used in session) ---
+        CodeIndexState codeIndexState = safeCodeIndexState();
+        if (codeIndexState != null) {
+            if (codeIndexState.isActive()) {
+                String spinner = CYAN + SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length] + RESET;
+                segments.add(spinner + " " + CYAN + codeIndexState.statusBarLabel() + RESET);
+            } else if (codeIndexState.phase() == CodeIndexState.Phase.READY) {
+                segments.add(DIM + "[" + codeIndexState.statusBarLabel() + "]" + RESET);
+            } else {
+                segments.add(YELLOW + "[" + codeIndexState.statusBarLabel() + "]" + RESET);
+            }
+        }
+
         // --- Judge active ---
         if (enforcerActive) {
             segments.add(MAGENTA + "[judge]" + RESET);
@@ -1055,7 +1081,7 @@ public class StatusBar {
                 if (sa.getDescription() != null && !sa.getDescription().isEmpty()) {
                     body.append(DIM + " \u2014 " + sa.getDescription() + RESET);
                 }
-                body.append(DIM + " (" + sa.getElapsed() + ")" + RESET)
+                body.append(DIM + " (" + sa.getElapsed() + subagentUsage(sa.getMetadata()) + ")" + RESET)
                         .append("\n");
             }
         }
@@ -1073,7 +1099,7 @@ public class StatusBar {
                 if (sa.getStatus() != null && !sa.getStatus().isBlank()) {
                     body.append(DIM + " · " + sa.getStatus() + RESET);
                 }
-                body.append(DIM + " (" + sa.getElapsed() + ")" + RESET)
+                body.append(DIM + " (" + sa.getElapsed() + subagentUsage(sa.getMetadata()) + ")" + RESET)
                         .append("\n");
             }
         }
@@ -1193,11 +1219,22 @@ public class StatusBar {
     // ========================================================================
 
     private boolean hasActiveItems() {
+        CodeIndexState idx = safeCodeIndexState();
         return (uiSession.getActivity() != null && !uiSession.isActivityTerminal())
                 || processManager.listRunning().stream()
                         .anyMatch(p -> p.getKind() != BackgroundProcessManager.ProcessKind.MCP)
                 || !taskManager.getActiveTasks().isEmpty()
-                || activeSubagents.stream().anyMatch(sa -> !isIdleStatus(sa.getStatus()));
+                || activeSubagents.stream().anyMatch(sa -> !isIdleStatus(sa.getStatus()))
+                || (idx != null && idx.isActive());
+    }
+
+    private CodeIndexState safeCodeIndexState() {
+        try {
+            Supplier<CodeIndexState> supplier = codeIndexStateSupplier;
+            return supplier == null ? null : supplier.get();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     private static boolean isIdleStatus(String status) {
@@ -1225,6 +1262,38 @@ public class StatusBar {
         }
     }
 
+    /**
+     * A subagent's tokens and model-turn time from its telemetry, e.g.
+     * {@code " · in 12.3K · out 1.1K · cache 40.2K · model time 1m 4s · budget 45%"};
+     * empty before any usage arrives.
+     */
+    static String subagentUsage(Map<String, String> metadata) {
+        if (metadata == null || metadata.isEmpty()) return "";
+        long input = count(metadata.get("input_tokens"));
+        long output = count(metadata.get("output_tokens"));
+        long cache = count(metadata.get("cache_read_tokens")) + count(metadata.get("cache_creation_tokens"));
+        long activeMs = count(metadata.get("active_ms"));
+        StringBuilder usage = new StringBuilder();
+        if (input + output + cache > 0) {
+            usage.append(" · in ").append(FormatUtils.formatCompactNumber(input))
+                    .append(" · out ").append(FormatUtils.formatCompactNumber(output));
+            if (cache > 0) usage.append(" · cache ").append(FormatUtils.formatCompactNumber(cache));
+        }
+        if (activeMs > 0) usage.append(" · model time ").append(FormatUtils.formatDuration(activeMs));
+        String budget = metadata.get("budget_pct");
+        if (budget != null && !budget.isBlank()) usage.append(" · budget ").append(budget.strip()).append('%');
+        return usage.toString();
+    }
+
+    private static long count(String value) {
+        if (value == null || value.isBlank()) return 0;
+        try {
+            return Math.max(0, Long.parseLong(value.strip()));
+        } catch (NumberFormatException notACount) {
+            return 0;
+        }
+    }
+
     private static String formatProcessDetails(ProcessEntry p) {
         List<String> parts = new ArrayList<>();
         if (p.getKind() == BackgroundProcessManager.ProcessKind.SHARED) {
@@ -1243,7 +1312,9 @@ public class StatusBar {
         p.getMetadata().forEach((key, value) -> {
             if (value != null && !value.isBlank()
                     && !key.equals("ownerAgent") && !key.equals("ownerSessionId")) {
-                parts.add(key + ": " + value);
+                parts.add(key.equals("active_ms") && count(value) > 0
+                        ? "model time: " + FormatUtils.formatDuration(count(value))
+                        : key + ": " + value);
             }
         });
         return String.join("  ", parts);

@@ -146,6 +146,11 @@ class SubagentResumeToolTest {
         assertTrue(tool.execute(resume("same-one").put("prompt", " "), context()).isError());
         assertTrue(tool.execute(resume("same-one").put("agent", 2), context()).isError());
         assertTrue(tool.execute(resume("same-one").put("action", "delete"), context()).isError());
+        // A dispatch can never buy fresh budget or time; only the user's /subagent-config refresh can.
+        var refresh = tool.execute(resume("same-one").put("token_budget_refresh", true), context());
+        assertTrue(refresh.isError());
+        assertTrue(refresh.getOutput().contains("/subagent-config refresh"), refresh.getOutput());
+        assertFalse(tool.parameterSchema().path("properties").has("token_budget_refresh"));
     }
 
     @Test void cliHandoffCannotEscalateAFilteredNativeCaller() {

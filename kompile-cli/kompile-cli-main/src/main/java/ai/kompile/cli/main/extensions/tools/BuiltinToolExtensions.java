@@ -65,7 +65,8 @@ public final class BuiltinToolExtensions {
                     plain(new GraphImportTool(c.graphBaseUrl(), m)), plain(new GraphExportTool(c.graphBaseUrl(), m)),
                     plain(new ProcessMiningCliTool(url, m)), plain(new AskGraphClaimTool(url, m)),
                     plain(new GraphReasoningQueryTool(c.graphBaseUrl(), m)), plain(new GraphBayesTool(url, m)),
-                    guarded(new GraphEmbeddingsTool(url, m)), plain(new GraphSimulateTool(url, m)));
+                    guarded(new GraphEmbeddingsTool(url, m)), plain(new GraphSimulateTool(url, m)),
+                    plain(new GraphPslTool(m)));
         }
     }
 
@@ -146,7 +147,8 @@ public final class BuiltinToolExtensions {
                 "graph_centrality", "knowledge_graph", "ask_graph_query", "ask_graph_verify", "ask_graph_assert",
                 "ask_graph_retract", "ask_graph_mebn", "ask_graph_explain", "ask_graph_explain_fused",
                 "ask_graph_synthesize", "ask_graph_subscribe", "graph_reason", "graph_import", "graph_export",
-                "process_mining", "ask_graph_claim", "graph_reasoning_query", "graph_bayes", "graph_simulate"));
+                "process_mining", "ask_graph_claim", "graph_reasoning_query", "graph_bayes", "graph_simulate",
+                "graph_psl"));
         result.add(new CliToolDescriptor("graph_embeddings", Set.of("graph.local"), Map.of(),
                 Map.of("invoke", Set.of("graph.learning"))));
         return List.copyOf(result);

@@ -22,9 +22,11 @@ import ai.kompile.cli.common.logs.LogRetentionManager;
 import ai.kompile.cli.common.logs.LogRetentionPolicy;
 import ai.kompile.cli.common.logs.RetentionSweeper;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.function.BiFunction;
 import java.util.function.ToIntFunction;
 
 /**
@@ -36,7 +38,7 @@ public final class LogsGcTarget implements GcTarget {
 
     public static final String ID = "logs";
 
-    private final ToIntFunction<Path> sweep;
+    private final BiFunction<Path, Path, Integer> sweep;
 
     public LogsGcTarget() {
         this(LogsGcTarget::sweepConfiguredLogs);
@@ -44,12 +46,16 @@ public final class LogsGcTarget implements GcTarget {
 
     /** @param sweep runs retention for the home logs and the given project (may be null); returns runs retired */
     public LogsGcTarget(ToIntFunction<Path> sweep) {
+        this((homeLogs, workingDirectory) -> sweep.applyAsInt(workingDirectory));
+    }
+
+    public LogsGcTarget(BiFunction<Path, Path, Integer> sweep) {
         this.sweep = sweep;
     }
 
     @Override public String id() { return ID; }
 
-    @Override public String description() { return "Apply log retention to agent, subprocess and crawl logs now"; }
+    @Override public String description() { return "Apply log retention (with gzip archival) to agent, subprocess, crawl, lsp and cli logs"; }
 
     @Override public boolean reversible() { return true; }
 
@@ -65,18 +71,22 @@ public final class LogsGcTarget implements GcTarget {
         if (dryRun)
             return new GcResult(ID, true, before, 0, 0,
                     List.of("log retention has no preview mode: sizes only, nothing was evaluated"), List.of());
-        int retired = sweep.applyAsInt(options.getWorkingDirectory());
+        int retired = sweep.apply(homeLogs, options.getWorkingDirectory());
         long after = GcFiles.size(homeLogs) + GcFiles.size(projectLogs);
         return new GcResult(ID, false, before, Math.max(0, before - after), retired,
                 List.of("retired " + retired + " log run(s) under the configured log retention policy"), List.of());
     }
 
-    private static int sweepConfiguredLogs(Path workingDirectory) {
+    private static int sweepConfiguredLogs(Path homeLogs, Path workingDirectory) {
         LogRetentionPolicy policy = LogRetentionConfig.load().toPolicy();
-        int retired = RetentionSweeper.runNow(policy).totalRetired();
-        if (workingDirectory != null)
-            retired += new LogRetentionManager(policy, new LogArchiver(), true)
-                    .applyToSubprocesses(workingDirectory).totalDeleted();
+        File homeLogsDir = homeLogs != null ? homeLogs.toFile() : null;
+        int retired = RetentionSweeper.runNow(homeLogsDir, policy).totalRetired();
+        if (workingDirectory != null) {
+            Path projectLogs = workingDirectory.resolve(".kompile").resolve("logs").toAbsolutePath().normalize();
+            if (homeLogs == null || !homeLogs.equals(projectLogs)) {
+                retired += RetentionSweeper.runNow(projectLogs.toFile(), policy).totalRetired();
+            }
+        }
         return retired;
     }
 }

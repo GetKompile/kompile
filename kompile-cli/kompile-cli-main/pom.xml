@@ -30,8 +30,6 @@
     <description>Command Line Interface for Kompile Pipelines</description>
 
     <properties>
-        <!-- Ant's exec task must use npm.cmd on Windows; Unix uses npm. -->
-        <npm.executable>npm</npm.executable>
         <!-- Man-page/asciidoc generation dominates test-run output; -DskipManPages=true quiets it. -->
         <skipManPages>false</skipManPages>
     </properties>
@@ -40,6 +38,11 @@
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-utils</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-agent-catalog</artifactId>
+            <version>${project.version}</version>
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
@@ -145,11 +148,6 @@
         </dependency>
 
         <dependency>
-            <groupId>org.conscrypt</groupId>
-            <artifactId>conscrypt-openjdk-uber</artifactId>
-            <version>${conscrypt.version}</version>
-        </dependency>
-        <dependency>
             <groupId>org.eclipse.jgit</groupId>
             <artifactId>org.eclipse.jgit</artifactId>
             <version>${jgit.version}</version>
@@ -230,16 +228,6 @@
         </dependency>
 
         <dependency>
-            <groupId>io.netty</groupId>
-            <artifactId>netty-transport-native-unix-common</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>io.github.microutils</groupId>
-            <artifactId>kotlin-logging-jvm</artifactId>
-            <version>3.0.5</version> </dependency>
-
-        <dependency>
             <groupId>commons-io</groupId>
             <artifactId>commons-io</artifactId>
         </dependency>
@@ -253,29 +241,11 @@
         </dependency>
 
         <dependency>
-            <groupId>io.github.classgraph</groupId>
-            <artifactId>classgraph</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>com.google.flatbuffers</groupId>
-            <artifactId>flatbuffers-java</artifactId>
-            <version>${flatbuffers.version}</version>
-        </dependency>
-
-
-        <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
             <artifactId>nd4j-common</artifactId>
             <version>${nd4j.version}</version>
         </dependency>
 
-
-        <dependency>
-            <groupId>com.github.oshi</groupId>
-            <artifactId>oshi-core</artifactId>
-            <version>5.2.0</version>
-        </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-model-manager</artifactId>
@@ -351,7 +321,7 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-diff</artifactId>
+            <artifactId>kompile-diff-core</artifactId>
             <version>${project.version}</version>
         </dependency>
 
@@ -382,6 +352,14 @@
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-params</artifactId>
             <version>${junit.jupiter.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- FakeAcpServer: the scripted `agy acp` the agy lanes are tested against. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-common</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
             <scope>test</scope>
         </dependency>
         <!-- ND4J host backend: the fat CLI jar doubles as the MCP host JVM. Crawl
@@ -582,7 +560,6 @@
                                 <buildArg>--initialize-at-build-time=org.sqlite.util.ProcessRunner</buildArg>
                                 <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
                                 <buildArg>-H:IncludeResources=cli-agents\.json</buildArg>
-                                <buildArg>-H:IncludeResources=pi-mcp-adapter/.*</buildArg>
                                 <buildArg>-H:IncludeResources=version\.properties</buildArg>
                                 <buildArg>-H:IncludeResources=kompile-cli-versions\.properties</buildArg>
                                 <buildArg>-H:IncludeResources=installer/install\.sh</buildArg>
@@ -611,55 +588,8 @@
                             </buildArgs>
                         </configuration>
                     </plugin>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-antrun-plugin</artifactId>
-                        <version>3.1.0</version>
-                        <executions>
-                            <execution>
-                                <id>bundle-pi-mcp-adapter</id>
-                                <phase>generate-resources</phase>
-                                <goals>
-                                    <goal>run</goal>
-                                </goals>
-                                <configuration>
-                                    <target>
-                                        <mkdir dir="${project.build.directory}/pi-mcp-adapter-build"/>
-                                        <exec executable="${npm.executable}"
-                                              dir="${project.build.directory}/pi-mcp-adapter-build"
-                                              failifexecutionfails="true"
-                                              failonerror="true">
-                                            <arg value="--prefix"/>
-                                            <arg value="${project.build.directory}/pi-mcp-adapter-build"/>
-                                            <arg value="install"/>
-                                            <arg value="--no-save"/>
-                                            <arg value="--omit=dev"/>
-                                            <arg value="pi-mcp-adapter@2.21.0"/>
-                                        </exec>
-                                        <mkdir dir="${project.build.directory}/generated-pi-mcp-adapter/pi-mcp-adapter"/>
-                                        <zip destfile="${project.build.directory}/generated-pi-mcp-adapter/pi-mcp-adapter/adapter.zip">
-                                            <zipfileset dir="${project.build.directory}/pi-mcp-adapter-build/node_modules/pi-mcp-adapter"/>
-                                            <zipfileset dir="${project.build.directory}/pi-mcp-adapter-build/node_modules"
-                                                        prefix="node_modules"/>
-                                        </zip>
-                                    </target>
-                                </configuration>
-                            </execution>
-                        </executions>
-                    </plugin>
                 </plugins>
             </build>
-        </profile>
-        <profile>
-            <id>windows-npm</id>
-            <activation>
-                <os>
-                    <family>Windows</family>
-                </os>
-            </activation>
-            <properties>
-                <npm.executable>npm.cmd</npm.executable>
-            </properties>
         </profile>
     </profiles>
 
@@ -680,11 +610,6 @@
                     <include>version.properties</include>
                     <include>kompile-cli-versions.properties</include>
                 </includes>
-            </resource>
-            <!-- Release/native builds add the complete pi-mcp-adapter archive here. -->
-            <resource>
-                <directory>${project.build.directory}/generated-pi-mcp-adapter</directory>
-                <filtering>false</filtering>
             </resource>
             <!-- Bundle the canonical installer so self-update never executes a freshly downloaded script. -->
             <resource>
@@ -732,7 +657,7 @@
                             <artifactItems>
                                 <artifactItem>
                                     <groupId>ai.kompile</groupId>
-                                    <artifactId>kompile-app-core</artifactId>
+                                    <artifactId>kompile-agent-catalog</artifactId>
                                     <version>${project.version}</version>
                                     <includes>cli-agents.json</includes>
                                     <outputDirectory>${project.build.directory}/cli-agents-gate</outputDirectory>
@@ -767,7 +692,7 @@
                                         <resourcecontains resource="${project.build.directory}/cli-agents-gate/cli-agents.json" substring="&quot;agy-cli&quot;"/>
                                     </and>
                                 </condition>
-                                <fail unless="cliAgentsRosterComplete">The cli-agents.json resolved from the kompile-app-core jar is missing part of the required agent roster (claude-cli, codex-cli, gemini-cli, opencode-cli, pi-cli, agy-cli). The kompile-app-core artifact in the reactor/~/.m2 is stale or was built from a gutted registry. Rebuild it from a correct tree first: mvn -f kompile-app/kompile-app-parent/kompile-app-core/pom.xml install -DskipTests. If the roster is genuinely changing, update this gate, kompile-app-core's gate, and CliAgentRegistryTest in the same commit.</fail>
+                                <fail unless="cliAgentsRosterComplete">The cli-agents.json resolved from the kompile-agent-catalog jar is missing part of the required agent roster (claude-cli, codex-cli, gemini-cli, opencode-cli, pi-cli, agy-cli). The kompile-agent-catalog artifact in the reactor/~/.m2 is stale or was built from a gutted registry. Rebuild it from a correct tree first: mvn -f kompile-app/kompile-app-parent/kompile-agent-catalog/pom.xml install -DskipTests. If the roster is genuinely changing, update this gate, kompile-agent-catalog's gate, and CliAgentRegistryTest in the same commit.</fail>
                             </target>
                         </configuration>
                     </execution>
@@ -862,6 +787,13 @@
                              the box-wide watchdog's view) away from the developer's live sessions. -->
                         <kompile.process.leases.dir>${project.build.directory}/process-leases</kompile.process.leases.dir>
                     </systemPropertyVariables>
+                    <excludedEnvironmentVariables>
+                        <!-- Set on the kompile MCP server Claude Code launches (Claude loads the
+                             project's .mcp.json itself). A build run from inside that server would
+                             hand it to the tests, and McpBundleToolLoader.load would then skip every
+                             project .mcp.json the tests write. -->
+                        <excludedEnvironmentVariable>KOMPILE_MCP_HOST_LOADS_PROJECT</excludedEnvironmentVariable>
+                    </excludedEnvironmentVariables>
                 </configuration>
             </plugin>
 

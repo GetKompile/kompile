@@ -89,6 +89,7 @@ public class PermissionService {
         d.put("knowledge_status", PermissionLevel.ALLOW);
         d.put("knowledge_search", PermissionLevel.ALLOW);
         d.put("graph_reasoning_query", PermissionLevel.ALLOW);
+        d.put("graph_psl", PermissionLevel.ALLOW);
 
         // Standard chat is permissive by default. The enforcer and explicit
         // agent/user rules own policy; this transport-level service must not
@@ -101,6 +102,8 @@ public class PermissionService {
         d.put("edit", PermissionLevel.ALLOW);
         d.put("write", PermissionLevel.ALLOW);
         d.put("patch", PermissionLevel.ALLOW);
+        // Drafting writes only the project's draft repository; applying a draft re-checks "edit".
+        d.put("draft", PermissionLevel.ALLOW);
         d.put("bash", PermissionLevel.ALLOW);
         d.put("bash.readonly", PermissionLevel.ALLOW);
         d.put("bash.write", PermissionLevel.ALLOW);

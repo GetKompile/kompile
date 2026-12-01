@@ -763,8 +763,7 @@ public final class LocalCorpusPublication {
 
     private static List<Pin> pins(Path root, JsonNode request, Budget budget) throws IOException {
         JsonNode document = request.path("documents").get(0);
-        Path directory = absolute(text(document, "path"));
-        root(directory);
+        Path directory = root(absolute(text(document, "path")));
         require(directory.equals(directory.toRealPath()), "Source directory is not canonical realpath");
         List<Pin> pins = new ArrayList<>(); Set<String> basenames = new HashSet<>();
         Set<Object> fileKeys = new HashSet<>();
@@ -849,7 +848,8 @@ public final class LocalCorpusPublication {
 
     private static Path root(Path path) throws IOException {
         require(path != null && path.isAbsolute(), "Absolute projectRoot required");
-        Path root = path.normalize(); directory(root.getRoot(), root);
+        Path root = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path.normalize(), "Unsafe symlink");
+        directory(root.getRoot(), root);
         require(root.equals(root.toRealPath()), "Project root must be a canonical nonsymlink realpath");
         require("file".equals(root.getFileSystem().provider().getScheme())
                 && Files.getFileStore(root).supportsFileAttributeView("posix"), "Unsafe/non-POSIX filesystem");
@@ -897,12 +897,15 @@ public final class LocalCorpusPublication {
     private static void directory(Path anchor, Path path) throws IOException { checked(anchor, path, true); }
     private static void regular(Path anchor, Path path) throws IOException { checked(anchor, path, false); }
     private static void checked(Path anchor, Path path, boolean directory) throws IOException {
-        require(path.isAbsolute() && path.normalize().equals(path) && path.startsWith(anchor), "Unanchored path");
-        Path cursor = path.getRoot();
-        for (Path part : path) {
+        Path resolvedAnchor = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(anchor);
+        Path resolvedPath = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Unsafe symlink");
+        require(resolvedPath.isAbsolute() && resolvedPath.normalize().equals(resolvedPath)
+                && resolvedPath.startsWith(resolvedAnchor), "Unanchored path");
+        Path cursor = resolvedPath.getRoot();
+        for (Path part : resolvedPath) {
             cursor = cursor.resolve(part);
             BasicFileAttributes attrs = attributes(cursor);
-            boolean last = cursor.equals(path);
+            boolean last = cursor.equals(resolvedPath);
             require((!last || directory) ? attrs.isDirectory() : attrs.isRegularFile(), "Unsafe path type: " + cursor);
         }
     }

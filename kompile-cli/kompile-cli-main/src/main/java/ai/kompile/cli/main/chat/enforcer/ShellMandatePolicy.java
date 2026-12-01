@@ -71,6 +71,9 @@ import java.util.regex.Pattern;
  *   <li><b>Build tools</b> — mvn/gradle/make/npm/cargo/... invoked through shell tools, per
  *       the {@link BuildEnforcerPolicy} (default on, user-toggleable). Builds run via the
  *       {@code build} tool, which validates the command and records build provenance.</li>
+ *   <li><b>System temp writes</b> — native file mutations and non-read-only shell commands
+ *       that target {@code /tmp}, per the {@link OsTmpWritePolicy}. Scratch files go to the
+ *       Kompile tmp directory Kompile exports as {@code $TMPDIR}.</li>
  *   <li><b>Hand-rolled locks and queues</b> — {@code flock} and its siblings in a tool call,
  *       and private scripts that take such a lock, per the {@link LaneEnforcerPolicy} (default
  *       on, user-toggleable). Waiting for shared capacity goes through the harness lane.</li>
@@ -150,6 +153,15 @@ public final class ShellMandatePolicy {
             "usleep", "process monitor",
             "snooze", "process monitor",
             "at", "process monitor");
+
+    /**
+     * Timing/bounding wrappers banned as invocations: wrapping a command in
+     * {@code timeout <duration> <cmd>} blind-waits on it — launch through the
+     * {@code process} tool instead, whose completion {@code monitor} wakes the caller on
+     * exit. {@code timeout} stays in {@link #COMMAND_PREFIXES} so head resolution still
+     * sees through it and the underlying command's own bans keep firing.
+     */
+    private static final Set<String> TIMEOUT_HEADS = Set.of("timeout", "gtimeout");
 
     /** Shell reserved words, not arbitrary occurrences in arguments or quoted text. */
     private static final Set<String> LOOP_HEADS = Set.of("for", "while", "until", "select");
@@ -285,6 +297,15 @@ public final class ShellMandatePolicy {
                 if (target != null) {
                     return memoryMutationDecision("Direct file mutation of managed memory is blocked: " + target);
                 }
+                String draftViolation = DraftEnforcerPolicy.mutationViolation(args, workingDirectory);
+                if (draftViolation != null) {
+                    return draftDecision(draftViolation);
+                }
+                String tmpViolation = OsTmpWritePolicy.mutationViolation(args, workingDirectory);
+                if (tmpViolation != null) {
+                    return new EnforcerToolCallDecision(EnforcerToolCallDecision.Action.BLOCK,
+                            tmpViolation, List.of(tmpViolation), "STOP. " + tmpViolation + ".", null);
+                }
             } catch (JsonProcessingException | InvalidPathException e) {
                 return memoryMutationDecision("Cannot inspect file mutation arguments");
             }
@@ -293,6 +314,11 @@ public final class ShellMandatePolicy {
             return null;
         }
         return evaluateCommand(toolName, extractCommandFromJson(toolInput), workingDirectory);
+    }
+
+    private static EnforcerToolCallDecision draftDecision(String reason) {
+        return new EnforcerToolCallDecision(EnforcerToolCallDecision.Action.BLOCK,
+                reason, List.of(reason), "STOP. " + reason + ".\n\n" + DraftEnforcerPolicy.CORRECTION, null);
     }
 
     private static EnforcerToolCallDecision memoryMutationDecision(String reason) {
@@ -472,6 +498,22 @@ public final class ShellMandatePolicy {
             return;
         }
 
+        // Draft enforcer: overlays, backup trees, out-of-tree copies and diff3 merges belong in the
+        // version-controlled `draft` tool (default on, see DraftEnforcerPolicy).
+        String draftBan = DraftEnforcerPolicy.shellViolation(head,
+                tokens.stream().map(token -> token.text).toList(), workingDirectory);
+        if (draftBan != null) {
+            violations.add(draftBan + (text.length() > 120 ? "" : ": `" + text + "`"));
+            return;
+        }
+
+        // OS temp ban: scratch files go to the Kompile tmp dir ($TMPDIR), see OsTmpWritePolicy.
+        String tmpBan = OsTmpWritePolicy.shellViolation(head, text, workingDirectory);
+        if (tmpBan != null) {
+            violations.add(tmpBan);
+            return;
+        }
+
         // Dedicated-tool commands are banned before any pipe/stdin exceptions.
         if ("cat".equals(head)) {
             violations.add("Shell `cat` is banned, including pipelines and stdin — use the kompile"
@@ -497,6 +539,12 @@ public final class ShellMandatePolicy {
                     + "or poll `process action=status`/`output` — never `sleep`"
                     + (text.length() > 120 ? "" : ": `" + text + "`"));
             return;
+        }
+        if (isTimeoutInvocation(tokens)) {
+            violations.add("Shell `timeout` wraps a command in a blind bounded wait — use the `process` tool instead: "
+                    + "launch with `process action=launch`, then `process action=monitor` (wake me on exit), "
+                    + "or poll `process action=status`/`output` — the harness enforces timeouts host-side, never `timeout`"
+                    + (text.length() > 120 ? "" : ": `" + text + "`"));
         }
         if (head != null && NESTED_SHELL_HEADS.contains(head)) {
             for (String embedded : collectNestedShellBodies(tokens)) {
@@ -744,6 +792,57 @@ public final class ShellMandatePolicy {
                 return true;
             }
             return false;
+        }
+        return false;
+    }
+
+    /**
+     * True when a {@code timeout}-family wrapper really wraps a command: a duration argument
+     * followed by the command it bounds. A bare {@code timeout} (no duration or no command,
+     * e.g. `--help`) stays allowed — the mandate blocks the pattern, not names.
+     */
+    private static boolean isTimeoutInvocation(List<Token> tokens) {
+        boolean seenHead = false;
+        boolean seenDuration = false;
+        boolean skipNext = false;
+        for (Token token : tokens) {
+            String text = token.text;
+            if (!seenHead) {
+                if (!token.quotedStart && (ENV_ASSIGNMENT.matcher(text).matches()
+                        || CONTROL_PREFIXES.contains(text))) {
+                    continue;
+                }
+                String base = basename(text);
+                if (TIMEOUT_HEADS.contains(base)) {
+                    seenHead = true;
+                    continue;
+                }
+                if (COMMAND_PREFIXES.contains(base)) {
+                    continue;
+                }
+                return false;
+            }
+            if (skipNext) {
+                skipNext = false;
+                continue;
+            }
+            if (text.startsWith("-")) {
+                Set<String> valueOptions = WRAPPER_VALUE_OPTIONS.getOrDefault("timeout", Set.of());
+                int eq = text.indexOf('=');
+                if (valueOptions.contains(text)
+                        || (eq > 0 && valueOptions.contains(text.substring(0, eq)))) {
+                    skipNext = eq < 0; // --opt=value carries its own value
+                }
+                continue;
+            }
+            if (!seenDuration) {
+                if (SLEEP_SUFFIX.matcher(text).matches()) {
+                    seenDuration = true;
+                    continue;
+                }
+                return false;
+            }
+            return true; // the bounded command follows the duration
         }
         return false;
     }
@@ -1170,6 +1269,8 @@ public final class ShellMandatePolicy {
         correction.append("- Creating/replacing files → `write`/`patch` (never shell redirects, `tee`, `cp`, `mv`, etc.)\n");
         correction.append("- Persistent memory → `memory` tool (`todowrite` for task state); never generic file tools\n");
         correction.append("- Listing directories → `list` tool; finding files by pattern → `glob` tool\n");
+        correction.append("- Changes not ready to land (overlays, backup copies, draft/hunk notes, manifests, diff3 merges)"
+                + " → `draft` tool (create/revise/rebase/apply/revert); never out-of-tree copies\n");
         correction.append("- Waiting for a shared build/test lane → `process action=launch` admission (the harness queues"
                 + " and wakes); never `flock`, lock files or private waiter scripts\n");
         correction.append("`bash`/`process` remain available for git and other system commands.\n");
@@ -1187,6 +1288,9 @@ public final class ShellMandatePolicy {
         correction.append("   launch work with `process action=launch` and add\n");
         correction.append("   `action=monitor` (or rely on the default completion monitor) so the harness wakes you\n");
         correction.append("   when the process exits; poll `action=status`/`output`/`stream` between other work instead.\n");
+        correction.append("4. NEVER bound a command with `timeout <duration> <cmd>`: launch it with\n");
+        correction.append("   `process action=launch` and wait on `action=monitor` — the harness enforces\n");
+        correction.append("   timeouts host-side and wakes you when the process exits.\n");
         return new EnforcerToolCallDecision(
                 EnforcerToolCallDecision.Action.BLOCK, reason, list, correction.toString(), null);
     }

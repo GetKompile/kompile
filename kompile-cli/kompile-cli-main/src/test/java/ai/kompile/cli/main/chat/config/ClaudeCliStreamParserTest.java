@@ -225,6 +225,33 @@ class ClaudeCliStreamParserTest {
     }
 
     @Test
+    void eachRequestsUsageNamesTheModelThatServedItNotTheAliasAskedFor() {
+        ClaudeCliStreamParser parser = new ClaudeCliStreamParser();
+        List<ClaudeCliStreamParser.Event> events = new ArrayList<>();
+        for (String line : List.of(
+                // Started as `--model default`: init names what that resolved to.
+                """
+                {"type":"system","subtype":"init","session_id":"s-1","model":"claude-opus-5-5[1m]"}""",
+                """
+                {"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-1","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}},"parent_tool_use_id":null}""",
+                // The request's final output: the delta names no model, the request's start did.
+                """
+                {"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}},"parent_tool_use_id":null}""",
+                // A frame naming no model falls back to the session's.
+                """
+                {"type":"assistant","message":{"id":"msg-2","content":[],"usage":{"input_tokens":4,"output_tokens":2}},"parent_tool_use_id":null}""",
+                // Claude Code's own subagent runs another model.
+                """
+                {"type":"assistant","message":{"id":"msg-sub","model":"claude-haiku-5-5","content":[],"usage":{"input_tokens":900,"output_tokens":5}},"parent_tool_use_id":"toolu_task"}""")) {
+            events.addAll(parser.parse(line));
+        }
+        List<String> models = events.stream()
+                .filter(ClaudeCliStreamParser.RequestUsage.class::isInstance)
+                .map(event -> ((ClaudeCliStreamParser.RequestUsage) event).model()).toList();
+        assertEquals(List.of("claude-opus-5-5", "claude-opus-5-5", "claude-opus-5-5[1m]", "claude-haiku-5-5"), models);
+    }
+
+    @Test
     void aggregatesMeasureTheRequestWhenNoStreamEventsArrive() {
         String result = """
                 {"type":"result","subtype":"success","num_turns":1,"result":"answer"}""";
@@ -271,6 +298,21 @@ class ClaudeCliStreamParserTest {
                 .filter(event -> !(event instanceof ClaudeCliStreamParser.SubagentEvent)).toList());
         assertEquals(2, events.stream().filter(ClaudeCliStreamParser.SubagentEvent.class::isInstance).count(),
                 "child snapshots also reach the child viewer, not parent billing");
+    }
+
+    @Test
+    void aMainThreadResponseEndingTheTurnIsReported() {
+        ClaudeCliStreamParser parser = new ClaudeCliStreamParser();
+        parser.parse("""
+                {"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-1"}}}""");
+        assertEquals(List.of(new ClaudeCliStreamParser.ModelEndedTurn()), parser.parse("""
+                {"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}}"""));
+        assertEquals(List.of(), parser.parse("""
+                {"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":0}}}"""),
+                "a response that asks for a tool does not end the turn");
+        assertEquals(List.of(), parser.parse("""
+                {"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}},"parent_tool_use_id":"toolu_task"}"""),
+                "a subagent ending its own turn is not the main turn");
     }
 
     @Test

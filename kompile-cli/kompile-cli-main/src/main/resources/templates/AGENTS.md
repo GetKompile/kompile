@@ -21,18 +21,21 @@ You MUST use kompile MCP tools for ALL file I/O, search, and web operations. Thi
 | `ls`                                     | `list`                         |
 | `curl`, `wget`, `httpie`                 | `webfetch`                     |
 | Web search via shell                     | `websearch`                    |
+| Overlay/backup copies, `*-draft.md` hunks, sha256 manifests, save scripts, `diff3` | `draft` |
 
 The `bash` and `process` tools are RESTRICTED to system commands only: git operations, package managers, direct compilers (`gcc`, `javac`), and starting services. Build tools are NOT system commands — see below. Direct shell file writes are hard-blocked, including output redirection, heredoc-to-file, `tee`, and filesystem mutation commands.
 
 Build-tool commands (`mvn`, `gradle`, `make`, `cmake`, `npm`, `cargo`, …), including their test runs, are BANNED through `bash`/`process` by the build enforcer. Run them with the `build` tool — `build {"command": "mvn -pl :module install", "description": "what and why"}` — which validates the command and records build provenance (commit, session, exit code, duration) under `.kompile/build-provenance/`. Plain shell wrappers (`bash build.sh`) stay allowed; hiding a build-tool invocation inside one to dodge the enforcer is not.
 
-Waiting is monitor-only. NEVER use `until` loops (even without `sleep`), other shell loops (`while`/`for`/`select`), or `sleep`/`usleep`/`at` in `bash`/`process` — the harness hard-blocks them. Launch work with `process action=launch` (a completion monitor is installed automatically) or add `action=monitor` for an existing process; the harness wakes you when the process exits. Poll `action=status`/`output`/`stream` between other work. Sleep-waiting wastes a whole turn for nothing.
+Waiting is monitor-only. NEVER use `until` loops (even without `sleep`), other shell loops (`while`/`for`/`select`), `sleep`/`usleep`/`at`, or `timeout <duration> <cmd>` in `bash`/`process` — the harness hard-blocks them. Launch work with `process action=launch` (a completion monitor is installed automatically) or add `action=monitor` for an existing process; the harness wakes you when the process exits. Poll `action=status`/`output`/`stream` between other work. Sleep-waiting wastes a whole turn for nothing.
 
 `cat` (use `read`), `sed`, and `grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack` are hard-blocked in `bash`/`process`, including after `cd`, in command chains, behind wrappers, on pipelines, and on stdin. Capture build/process output with `process`, then search its output file using the `grep` tool. Use the Kompile `grep` tool for searching/filtering, `read` with offset/limit for line ranges, and `edit` for file rewrites. Do not retry with a shell workaround.
 
 `head`/`tail` are banned as bash commands — both on files (use `read`) and as pipeline filters (`| head`/`| tail` is hard-blocked). Page large results with `fetch_result` (offset/limit), read command output via `process action=output` with `tail_lines` or `action=stream`, limit sources natively (`git log -5`), and search with the `grep` tool.
 
 Managed memory is hard-routed. NEVER target `.kompile/memory/**` or provider memory directories with generic `write`, `edit`, `edit_batch`, `edit_patch`, or `patch`; use `memory` for Kompile memory (`todowrite` for task state). Provider memory is read-only through the `memory` scan/read actions.
+
+Changes that are not ready to land (waiting for a build window, awaiting review, drafted by a worker) go in the `draft` tool: `create`/`revise` record JGit revisions tied to your session, agent and model; `rebase` three-way merges onto the current files; `apply` writes a revision all or nothing (refuses drifted files and files another agent has locked) and is recorded; `revert` undoes an apply. Pass `model=<your model id>` when asked. NEVER copy project files into overlay/backup directories, write hunks into markdown, keep sha256 manifests or save/restore scripts, or merge with `diff3` — the draft enforcer hard-blocks them.
 
 <!-- BEGIN KOMPILE CODE NAVIGATION -->
 ## CODE NAVIGATION
@@ -115,6 +118,10 @@ traps that compaction hides — everything else is discoverable from the tool's 
   sweeps in one call (`queries=[{pattern,path?,glob?,…}]`, same rules as grep), several
   cached-result slices in one call (`requests=[{result_id,offset?,limit?,pattern?}]`).
   Per-entry sections; one bad entry never fails the rest.
+- **draft_batch** runs several `draft` operations in one call
+  (`operations=[{action,draft_id?,revision?,apply_id?,…}]`, same params as draft; top-level
+  `model`/`agent_name` fill entries that omit them) — e.g. apply a set of drafts, or show/log
+  several. Each apply stays all-or-nothing; `stop_on_error=true` skips the rest after a failure.
 - **read_batch / edit_batch / edit_patch** are the multi-file fast path: ONE read_batch
   (`files=[…]`, satisfies read-before-edit for every file) then ONE edit_batch
   (`edits=[{file_path,old_string,new_string,replace_all?}]`, same rules as edit) or ONE
@@ -138,7 +145,8 @@ Analyze and refactor code through real language servers (no grep). One `lsp` too
 | `symbols` | `file_path` (or `symbol`) | document outline (kinds + line ranges) |
 | `workspace_symbols` | `query` + (`file_path` or `language`) | project-wide symbol search |
 | `rename` | target + `new_name` | a WorkspaceEdit — **`dry_run=true` by default** (diff preview) |
-| `diagnostics` | `file_path` (or `symbol`) | compile/lint problems (empty = clean, not an error) |
+| `diagnostics` | `file_path` (or `symbol`) | compile/lint problems; a server that never answered is reported as such, not as clean |
+| `check` | `file_paths=[...]` | **fail-closed edit gate**: PASS/FAIL/NOT_CHECKED/NOT_APPLICABLE per file per context, then `OVERALL` |
 | `servers` | `server_action` = list\|status\|start\|stop\|restart | availability + lifecycle |
 
 **Addressing a target** (definition/references/hover/rename): either
@@ -148,12 +156,28 @@ Analyze and refactor code through real language servers (no grep). One `lsp` too
 **rename** never writes unless you pass `dry_run=false` (which also requires the `edit` permission); a dry run
 renders a per-file diff plus a summary.
 
-**Languages / servers** — install the binary (a missing one yields an install hint via `servers server_action=list`):
-- java → `jdtls` (JDK 17+). First start is slow — jdt.ls indexes the project, so early requests may return partial results.
-- c/c++/cuda → `clangd`. CUDA (`.cu/.cuh` → `cuda-cpp`) needs the nvcc/clang flags in the project's `compile_commands.json`.
-- rust → `rust-analyzer`; python → `pyright-langserver`; typescript/javascript → `typescript-language-server`; go → `gopls`.
+**check** — verify every touched file with `lsp action=check file_paths=[...]`. `OVERALL PASS` needs every file to have at
+least one PASS and no FAIL/NOT_CHECKED; a file nothing checked FAILS. NOT_CHECKED (TIMEOUT, CHANGED_DURING_CHECK, NO_SERVER,
+SERVER_ERROR, BUSY) proves nothing either way. C/C++/CUDA run one clangd per compile database listed in
+`<project>/.kompile/lsp-check.json` (`{"compileDatabases":{name:path}, "defaultBackends":[...]}`; else `compile_commands.json`
+at the root or `build/`): EXACT = the file's own row, INCLUDER = a header checked through translation units that directly
+include it (`max_dependents`, 0 = all), INFERRED = a header nothing includes or a new source not yet in the database
+(provisional), NOT_APPLICABLE = that build compiles nothing there. `backend=[...]` makes those databases and a verdict on
+each mandatory; `compile_db=["NAME=PATH"]` adds one. nvcc rows are rewritten to clang CUDA flags (clang's frontend, not nvcc
+device codegen). `overlay=<dir> overlay_root=<dir>` checks staged files as unsaved buffers without touching the tree. Other
+languages use their project server (PROJECT). Syntax/semantic only — no build inclusion, link or runtime proof.
 
-Override the table per-user in `~/.kompile/lsp-servers.json` (`{"servers":{"<lang>":{ … }}}`; `"enabled":false` disables one).
+**Languages / servers** — the first installed command in each entry wins; `servers server_action=list` shows which are
+installed and how to install the rest: java (jdtls), kotlin (kotlin-lsp | kotlin-language-server), scala (metals), groovy,
+clojure, c/c++/cuda/objc (clangd | ccls), rust (rust-analyzer), go (gopls), zig (zls), swift (sourcekit-lsp), fortran (fortls),
+c# (csharp-ls | OmniSharp), f# (fsautocomplete), python (pyright | basedpyright | pylsp | jedi-language-server), ruby (ruby-lsp |
+solargraph), php (intelephense | phpactor), lua, perl, r, julia, bash, powershell, haskell (hls), ocaml (ocamllsp), elixir,
+erlang (elp | erlang_ls), gleam, elm, dart, typescript/javascript (typescript-language-server | vtsls), vue, svelte, astro, html,
+css/scss/less, graphql, json, yaml, toml (taplo), xml (lemminx), markdown (marksman), latex (texlab), sql, Dockerfile, terraform,
+nix (nil | nixd), cmake (incl. CMakeLists.txt), protobuf. jdtls's first start is slow (it indexes the project).
+
+Override the table per-user in `~/.kompile/lsp-servers.json` (`{"servers":{"<lang>":{ … }}}`; `"enabled":false` disables one;
+`"command"` replaces the built-in fallbacks unless `"alternatives"` lists its own; `"filenames"` matches extension-less files).
 Server stderr is drained to `~/.kompile/logs/lsp/`.
 
 ## Large results & reference handles — do NOT work around these

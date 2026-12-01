@@ -110,4 +110,88 @@ class GcToolTest {
         ToolResult result = run(subContext, OM.createObjectNode().put("action", "report"));
         assertTrue(result.isError(), "subagent use must be refused: " + result.getOutput());
     }
+
+    @Test
+    void memoryAndSearchIndexTargetsDoNotThrowUnknownTarget(@TempDir Path project) {
+        GcTool.Command memCmd = GcTool.parseCommand("memory");
+        ToolResult memRes = run(context(project), memCmd.params());
+        assertFalse(memRes.isError(), "memory target must work: " + memRes.getOutput());
+        assertTrue(memRes.getOutput().contains("memory"), memRes.getOutput());
+
+        ObjectNode idxParams = OM.createObjectNode().put("action", "run");
+        idxParams.putArray("targets").add("search-index");
+        ToolResult idxRes = run(context(project), idxParams);
+        assertFalse(idxRes.isError(), "search-index target must work: " + idxRes.getOutput());
+        assertTrue(idxRes.getOutput().contains("search-index"), idxRes.getOutput());
+    }
+
+    @Test
+    void purgeWithoutTargetsSelectsTrashJournalsAndSearchIndex(@TempDir Path project) {
+        ToolResult result = run(context(project), OM.createObjectNode().put("action", "purge"));
+        assertFalse(result.isError(), result.getOutput());
+        String out = result.getOutput();
+        assertTrue(out.contains("trash"), "purge must select trash: " + out);
+        assertTrue(out.contains("journals"), "purge must select journals: " + out);
+        assertTrue(out.contains("search-index"), "purge must select search-index: " + out);
+        assertFalse(out.contains("chats "), "purge must not silently archive chats: " + out);
+        assertFalse(out.contains("memory "), "purge must not silently compact memory: " + out);
+    }
+
+    @Test
+    void runRejectsIrreversiblePurgeTargetsAndDoesNotSilentlyCompactMemory(@TempDir Path project) {
+        ObjectNode bad = OM.createObjectNode().put("action", "run");
+        bad.putArray("targets").add("trash");
+        ToolResult rejected = run(context(project), bad);
+        assertTrue(rejected.isError(), "action=run must reject trash: " + rejected.getOutput());
+
+        ToolResult bareRun = run(context(project), OM.createObjectNode().put("action", "run"));
+        assertFalse(bareRun.isError(), bareRun.getOutput());
+        assertTrue(bareRun.getOutput().contains("process-output"), bareRun.getOutput());
+        assertTrue(bareRun.getOutput().contains("aux-state"), bareRun.getOutput());
+        assertFalse(bareRun.getOutput().contains("memory "), "bare run must not silently compact memory");
+    }
+
+    @Test
+    void searchIndexApplyRebuildsCompactDatabaseAndReclaimsDeadPages(@TempDir Path project) throws Exception {
+        Path conversations = Files.createDirectories(Path.of(System.getProperty("user.home"), ".kompile", "conversations"));
+        Path db = conversations.resolve(".search-index.db");
+        // Seed a bloated database with 1 MiB of padding that a fresh rebuild will drop.
+        Files.write(db, new byte[1024 * 1024]);
+        Files.writeString(conversations.resolve("s1.txt"), "hello world\n");
+
+        ObjectNode params = OM.createObjectNode().put("action", "run").put("apply", true);
+        params.putArray("targets").add("search-index");
+        ToolResult res = run(context(project), params);
+        assertFalse(res.isError(), res.getOutput());
+        assertTrue(Files.isRegularFile(db), "rebuilt db must exist");
+        assertTrue(Files.size(db) < 512 * 1024, "rebuilt db must reclaim bloated space, was " + Files.size(db));
+        assertTrue(res.getOutput().contains("rebuilt compact projection"), res.getOutput());
+    }
+
+    @Test
+    void standaloneGcCommandAndRegistrarWork(@TempDir Path project) throws Exception {
+        picocli.CommandLine root = new picocli.CommandLine(picocli.CommandLine.Model.CommandSpec.create());
+        new ai.kompile.cli.main.GcCommandRegistrar().registerCommands(root);
+        assertTrue(root.getSubcommands().containsKey("gc"), "GcCommandRegistrar must register gc");
+        int exit = root.execute("gc", "report");
+        assertEquals(0, exit);
+        assertEquals(0, root.execute("gc", "compress"));
+
+        GcTool.Command compressCmd = GcTool.parseCommand("compress --yes");
+        assertTrue(compressCmd.runs());
+        assertTrue(compressCmd.changes());
+        ToolResult compressRes = run(context(project), compressCmd.params());
+        assertFalse(compressRes.isError(), compressRes.getOutput());
+        assertTrue(compressRes.getOutput().contains("compress"), compressRes.getOutput());
+
+        // Also exercise DraftStore.gc() through the drafts GC target.
+        try (var drafts = ai.kompile.cli.main.chat.drafts.DraftStore.open(project)) {
+            assertTrue(drafts.gc() >= 0L);
+        }
+        ObjectNode draftParams = OM.createObjectNode().put("action", "run").put("apply", true);
+        draftParams.putArray("targets").add("drafts");
+        ToolResult draftRes = run(context(project), draftParams);
+        assertFalse(draftRes.isError(), draftRes.getOutput());
+        assertTrue(draftRes.getOutput().contains("drafts"), draftRes.getOutput());
+    }
 }

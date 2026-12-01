@@ -15,13 +15,21 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** Named, credential-free launch selections. Profiles never fall back to another project or global scope. */
+/** Named, credential-free launch selections stored under {@code ~/.kompile/chat-profiles.json}. */
 public final class ChatProfiles {
     private static final ObjectMapper MAPPER = JsonUtils.newStandardMapper();
 
     private ChatProfiles() {}
 
+    public static Path path() {
+        return ChatConfig.globalConfigPath().resolveSibling("chat-profiles.json");
+    }
+
     public static Path path(Path projectRoot) {
+        return path();
+    }
+
+    public static Path legacyProjectPath(Path projectRoot) {
         return ChatConfig.projectConfigPath(projectRoot).resolveSibling("chat-profiles.json");
     }
 
@@ -39,6 +47,11 @@ public final class ChatProfiles {
             }
             if ("standard".equals(mode) || "judge".equals(mode)) provider = required(provider, "Provider");
             else agent = required(agent, "Agent");
+            if ("standard".equals(mode) && ChatConfig.isLegacyOpenAiSubscriptionProvider(provider)) {
+                // Saved under OpenAI's retired ChatGPT provider id: that login is openai + oauth.
+                authenticationMethod = ChatConfig.canonicalAuthenticationMethod(provider, authenticationMethod);
+                provider = ChatConfig.canonicalProvider(provider);
+            }
             if ("judge".equals(mode)) {
                 provider = JudgeDefaults.capabilityProvider(provider);
                 model = required(model, "Judge model");
@@ -164,7 +177,7 @@ public final class ChatProfiles {
     }
 
     private static void write(Path projectRoot, ObjectNode root) throws IOException {
-        Path destination = path(projectRoot);
+        Path destination = path();
         Files.createDirectories(destination.getParent());
         Path temporary = Files.createTempFile(destination.getParent(), "chat-profiles-", ".tmp");
         try {
@@ -180,8 +193,19 @@ public final class ChatProfiles {
     }
 
     private static ObjectNode read(Path projectRoot) throws IOException {
-        Path file = path(projectRoot);
-        if (!Files.exists(file)) return MAPPER.createObjectNode();
+        Path file = path();
+        if (!Files.exists(file)) {
+            if (projectRoot != null) {
+                Path legacy = legacyProjectPath(projectRoot);
+                if (Files.exists(legacy)) {
+                    file = legacy;
+                } else {
+                    return MAPPER.createObjectNode();
+                }
+            } else {
+                return MAPPER.createObjectNode();
+            }
+        }
         JsonNode root = MAPPER.readTree(file.toFile());
         if (!(root instanceof ObjectNode object)) throw new IOException("Invalid chat profiles: " + file);
         // Refuse malformed stores rather than overwriting unreadable profiles on the next save.

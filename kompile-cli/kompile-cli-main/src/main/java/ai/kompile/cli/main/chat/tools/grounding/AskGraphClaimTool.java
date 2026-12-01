@@ -53,12 +53,9 @@ public class AskGraphClaimTool implements CliTool {
     @Override
     public String description() {
         return "Assess a (subject, predicate, object) claim against the knowledge base. " +
-                "Locally this is ask_graph_verify (SUPPORTED/REFUTED/UNKNOWN) without fusion; " +
-                "heuristic code calls are not verified facts. Managed backends fuse five evidence lines of attack — direct connections in the graph, verified " +
-                "facts from logical inference, connecting path scores, link plausibility from " +
-                "embeddings, and learned rules — into a single fused confidence score and a " +
-                "per-signal verdict breakdown. Useful when you need to know not just WHETHER a " +
-                "claim holds but WHICH evidence types support or attack it.";
+                "Fuses multi-channel evidence — direct connections (excluding heuristic code calls), inferred facts, " +
+                "Knowledge Linker paths, fresh KGE link plausibility, and explicit counter-evidence — using QBAF " +
+                "gradual argumentation (DF-QuAD or QE) plus Belnap neighborhood inconsistency measurement.";
     }
 
     @Override
@@ -80,6 +77,9 @@ public class AskGraphClaimTool implements CliTool {
         props.putObject("factSheetId")
                 .put("type", "integer")
                 .put("description", "Optional remote/legacy graph selector; omit locally to use the current folder's knowledge base.");
+        props.putObject("semantics")
+                .put("type", "string")
+                .put("description", "Optional QBAF gradual-argumentation semantics for local claim adjudication: 'DF_QUAD' (default, Rago et al. 2016) or 'QE' (Potyka 2018).");
         props.putObject("sessionId")
                 .put("type", "string")
                 .put("description", "Optional correlation id echoed in the response meta.");

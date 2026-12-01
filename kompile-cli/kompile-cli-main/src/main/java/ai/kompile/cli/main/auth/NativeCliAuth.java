@@ -5,18 +5,12 @@
  */
 package ai.kompile.cli.main.auth;
 
-import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.IOException;
 import java.net.URI;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -40,9 +34,6 @@ public final class NativeCliAuth {
 
     private NativeCliAuth() {
     }
-
-    /** The OAuth provider id the agy sign-in flow stores its Google credential under. */
-    private static final String GEMINI_OAUTH_PROVIDER = "gemini";
 
     public static boolean isSupported(String providerId) {
         return resolve(providerId).isPresent();
@@ -83,6 +74,20 @@ public final class NativeCliAuth {
     /** The CLI's current Antigravity account state (see {@link AgyAccountState}). */
     public static AgyAccountState agyState(String providerId) {
         return agySignInState(providerId);
+    }
+
+    /**
+     * Drive agy's own Google login ({@code agy acp --login}) with the given interaction, so
+     * the CLI terminal and the chat wizard share one sign-in that surfaces agy's link and
+     * switches the active account. Kompile stores no credential; agy owns the token.
+     */
+    public static AgyNativeLogin.Result loginAgyOwn(String providerId, OAuthProviderFlow.Interaction interaction) {
+        return AgyNativeLogin.login(List.of(definitionCommand(providerId), "acp", "--login"), interaction);
+    }
+
+    /** agy's known Google accounts (active plus previously used), emails only. */
+    public static AgyNativeLogin.Accounts agyAccounts() {
+        return AgyNativeLogin.accounts();
     }
 
     private static int execute(String providerId, Action action) {
@@ -128,52 +133,67 @@ public final class NativeCliAuth {
     }
 
     /**
-     * Antigravity's authentication actions. LOGIN always opens Kompile's own
-     * Google OAuth flow — a login URL, a local callback, and a stored Gemini
-     * credential — the same surface every other subscription vendor gets; it
-     * never merely attaches to a TUI. LOGOUT clears the stored credential by
-     * pointing at {@code kompile auth logout gemini}; agy's own cached login
-     * clears inside its TUI ({@code /logout}). LIST probes the CLI's cached
-     * credential state with its zero-cost {@code agy models} report.
+     * Antigravity's authentication actions, driven through agy's own login. LOGIN runs
+     * {@code agy acp --login} ({@link AgyNativeLogin}): it surfaces the Google link agy
+     * emits, takes the pasted code back, and switches the active Google account to whoever
+     * completes the browser sign-in — the account a personal Google AI subscription runs on.
+     * LIST reports the active account and the others agy knows. LOGOUT points at agy's own
+     * {@code /logout}. No credential is stored in Kompile; agy owns the token.
      */
     private static int executeAgy(String providerId, Action action) {
         switch (action) {
             case LOGIN -> {
-                try {
-                    OAuthCredentialManager.create().login(GEMINI_OAUTH_PROVIDER,
-                            new OAuthProviderFlow.LoginOptions(null, false, null, null),
-                            terminalInteraction());
-                    System.out.println("Signed in — the Google OAuth credential is stored for the"
-                            + " Gemini vendor; chat turns run through the `agy` CLI.");
-                    return 0;
-                } catch (IOException e) {
-                    System.err.println("Google sign-in failed: " + e.getMessage());
-                    return 1;
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    System.err.println("Google sign-in was interrupted.");
-                    return 130;
-                }
+                printAgyAccounts(AgyNativeLogin.accounts());
+                AgyNativeLogin.Result result = loginAgyOwn(providerId, terminalInteraction());
+                System.out.println(result.message());
+                return result.exitCode();
             }
             case LOGOUT -> {
-                System.out.println("Clear the stored Google OAuth credential with"
-                        + " `kompile auth logout gemini`.");
-                System.out.println("agy's own cached login clears inside its TUI:"
-                        + " run `agy`, type /logout, quit.");
+                AgyNativeLogin.Accounts accounts = AgyNativeLogin.accounts();
+                if (accounts.active() != null) {
+                    System.out.println("agy is signed in as " + accounts.active() + ".");
+                }
+                System.out.println("agy's own login signs out inside its TUI: run `agy`, type /logout, quit.");
                 return 0;
             }
             case LIST -> {
                 AgyAccountState session = agySignInState(providerId);
                 if (!session.signedIn()) {
-                    System.out.println("agy: not authenticated — run `kompile auth login agy`");
-                    System.out.println("(Google sign-in), or choose the Gemini OAuth route in the wizard.");
+                    System.out.println("agy: not authenticated — run `kompile auth login agy` to sign in"
+                            + " (its Google link is shown so you can complete it in any browser).");
                     return 3;
                 }
-                System.out.println("agy: authenticated (Google account: " + session.summary() + ")");
+                System.out.println("agy: authenticated (active Google account: " + session.summary() + ")");
+                printAgyOtherAccounts(AgyNativeLogin.accounts());
                 return 0;
             }
         }
         return 2;
+    }
+
+    /** Before a sign-in: the accounts agy already knows, so the user sees what switching changes. */
+    private static void printAgyAccounts(AgyNativeLogin.Accounts accounts) {
+        if (accounts.isEmpty()) {
+            System.out.println("No agy account is signed in yet; completing this sign-in adds one.");
+            return;
+        }
+        System.out.println("agy accounts (completing this sign-in switches the active one):");
+        for (String account : accounts.all()) {
+            boolean active = account.equalsIgnoreCase(accounts.active());
+            System.out.println("  " + (active ? "* " : "  ") + account + (active ? "  (active)" : ""));
+        }
+    }
+
+    /** After LIST: the other Google accounts agy has, each a candidate to switch to by signing in. */
+    private static void printAgyOtherAccounts(AgyNativeLogin.Accounts accounts) {
+        List<String> others = accounts.all().stream()
+                .filter(account -> !account.equalsIgnoreCase(accounts.active()))
+                .toList();
+        if (others.isEmpty()) {
+            return;
+        }
+        System.out.println("Other agy accounts (run `kompile auth login agy` to switch): "
+                + String.join(", ", others));
     }
 
     /**
@@ -203,7 +223,7 @@ public final class NativeCliAuth {
             if (process.exitValue() != 0 || output.isEmpty()) {
                 return new AgyAccountState(false, null);
             }
-            return new AgyAccountState(true, agyCachedAccount());
+            return new AgyAccountState(true, agyActiveAccount());
         } catch (IOException spawnOrReadFailure) {
             return new AgyAccountState(false, null);
         } catch (InterruptedException interrupted) {
@@ -212,21 +232,14 @@ public final class NativeCliAuth {
         }
     }
 
-    /** The Google account label agy caches for this user, or null. */
-    private static String agyCachedAccount() {
-        try {
-            Path accounts = Path.of(System.getProperty("user.home"),
-                    ".gemini", "google_accounts.json");
-            if (!Files.isRegularFile(accounts)) {
-                return null;
-            }
-            JsonNode root = new ObjectMapper().readTree(Files.readString(accounts));
-            JsonNode active = root.path("active");
-            return active.isValueNode() && !active.asText().isBlank()
-                    ? active.asText() : null;
-        } catch (Exception readFailure) {
-            return null;
-        }
+    /**
+     * The Google account (email) agy's own login is active on, or null; no token is read.
+     * The authoritative record is agy's own login log ({@code authenticated successfully as});
+     * {@code agy acp --login} writes no readable account file and keeps the token in the OS
+     * keyring, so the long-stale {@code google_accounts.json} is only a last-resort fallback.
+     */
+    public static String agyActiveAccount() {
+        return AgyNativeLogin.activeAccount();
     }
 
     /** Terminal interaction for the Google OAuth flow: prints the URL, opens the browser. */

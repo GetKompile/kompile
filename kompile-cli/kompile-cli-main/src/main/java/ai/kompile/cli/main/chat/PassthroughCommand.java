@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.main.chat.agent.AgentFlagOverrides;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
@@ -136,13 +137,18 @@ public class PassthroughCommand implements Callable<Integer> {
 
             int lastExitCode = 0;
             while (true) {
-                // Resolve agent binary (re-resolve each loop in case agent changed)
+                // Resolve agent binary (downloads in-harness on first use when a managed installer exists)
                 String agentBinary = resolveAgent(agent);
+                if (agentBinary == null) {
+                    agentBinary = HarnessInstaller.ensureInstalled(agent, System.out::println);
+                }
                 if (agentBinary == null) {
                     System.err.println("Agent '" + agent + "' not found on PATH.");
                     System.err.println("Supported agents: " + String.join(", ",
                             ChatConfig.getPassthroughAgentOrder()));
-                    System.err.println("Install the agent and make sure it is on your PATH.");
+                    System.err.println(HarnessInstaller.canInstall(agent)
+                            ? "Install it manually with /install " + agent + " from kompile chat, or put it on your PATH."
+                            : "Install the agent and make sure it is on your PATH.");
                     return 1;
                 }
 

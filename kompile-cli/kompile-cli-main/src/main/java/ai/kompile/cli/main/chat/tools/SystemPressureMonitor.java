@@ -64,13 +64,48 @@ public final class SystemPressureMonitor implements AutoCloseable {
                                         BiPredicate<String, String> kill) {
         // Probed right after the settings it was loaded with: nvidia-smi only runs when a GPU limit is set.
         AtomicBoolean gpu = new AtomicBoolean();
-        return new SystemPressureMonitor(() -> {
+        return new SystemPressureMonitor(new ReloadOnFileChange(root, gpu), () -> sample(root, gpu.get()),
+                targets, kill, () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
+    }
+
+    /**
+     * The check tick runs every second even between polls; without this wrapper it re-read and
+     * re-parsed both settings files on every tick just to detect an edit. Now a tick stats the
+     * two files (mtime + size) and re-reads only when one actually changed. A failed reload keeps
+     * serving the last known settings rather than dropping the watchdog, and the next tick retries.
+     */
+    private static final class ReloadOnFileChange implements Supplier<SystemPressureConfig.Settings> {
+        private final Path root;
+        private final AtomicBoolean gpu;
+        private SystemPressureConfig.Settings cached;
+        private List<Long> stamps = List.of(-1L, -1L, -1L, -1L);
+
+        ReloadOnFileChange(Path root, AtomicBoolean gpu) { this.root = root; this.gpu = gpu; }
+
+        @Override public SystemPressureConfig.Settings get() {
+            List<Long> current = stamps();
+            if (cached == null || !current.equals(stamps)) {
+                try {
+                    SystemPressureConfig.Settings settings = settings(root);
+                    gpu.set(settings.gpuThresholds());
+                    cached = settings;
+                    stamps = current;
+                } catch (Exception failure) {
+                    if (cached == null) throw new IllegalArgumentException(failure.getMessage(), failure);
+                }
+            }
+            return cached;
+        }
+
+        private List<Long> stamps() {
+            return List.of(stamp(SystemPressureConfig.userFile()), stamp(SystemPressureConfig.projectFile(root)));
+        }
+
+        private long stamp(Path file) {
             try {
-                SystemPressureConfig.Settings settings = settings(root);
-                gpu.set(settings.gpuThresholds());
-                return settings;
-            } catch (Exception failure) { throw new IllegalArgumentException(failure.getMessage(), failure); }
-        }, () -> sample(root, gpu.get()), targets, kill, () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
+                return Files.getLastModifiedTime(file).toMillis() * 31 + Files.size(file);
+            } catch (Exception ignored) { return -1L; }
+        }
     }
 
     /** The effective watchdog settings for a working directory: built-in &lt; user &lt; project. */
@@ -110,7 +145,9 @@ public final class SystemPressureMonitor implements AutoCloseable {
             List<String> candidates = targets.apply(settings);
             if (candidates.isEmpty()) {
                 trends.clear();
-                lastPoll = Long.MIN_VALUE;
+                // Honor the configured poll interval even when idle so targets.apply() does not
+                // rescan process trees every 1-second tick.
+                lastPoll = now;
                 status = Map.of("state", "no killable background commands", "config", settings.values());
                 return;
             }
