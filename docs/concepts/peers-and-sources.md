@@ -4,6 +4,9 @@ Modern developer setups rarely live on a single machine — you might write code
 
 Kompile connects all of these through two complementary primitives:
 
+> [!TIP]
+> **Looking for a step-by-step setup tutorial?** Follow **[Walkthrough: Connecting Two Peers & Sharing Remote Memories, Transcripts, and Tools (CLI & Web)](../getting-started/peer-walkthroughs.md)** to pair a main workstation and a laptop behind a VPN, pull memories/skills/extensions, and offload writes remotely.
+
 - **Unified Harness Sources (`kompile sources`, `/sources`, `sources` MCP, Web `/#/sources`)** — one registry (`~/.kompile/config/sources.json`, zero secrets) that lets you search, read, write, pull, push, and install harness components and runtime artifacts across **TLS peers, object/blob stores, GitHub Releases, local directories, and external CLIs**.
 - **Encrypted CLI-to-CLI Peers (`kompile peer`, `peer` MCP)** — direct pinned-TLS connections (`tls://host:port`, default `:7337`) between Kompile machines for **zero-copy federated search**, **scoped state & runtime artifact sync**, **shared GPU model serving**, **agent-to-agent messaging**, and **advisory remote judging** — with no SSH or central cloud server required.
 

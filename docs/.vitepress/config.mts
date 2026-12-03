@@ -87,6 +87,7 @@ export default defineConfig({
           { text: 'Standard Daily Workflow', link: '/getting-started/daily-workflow' },
           { text: 'CLI vs. Web Harness', link: '/getting-started/cli-vs-web' },
           { text: 'Starting & Remote Sign-In Walkthroughs', link: '/getting-started/agent-walkthroughs' },
+          { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Projects', link: '/getting-started/projects' }
         ]
