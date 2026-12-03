@@ -65,6 +65,7 @@ export default defineConfig({
       { text: 'Install', link: '/getting-started/installation' },
       { text: 'Quickstarts', link: '/getting-started/quickstarts' },
       { text: 'Deep Dive', link: '/concepts/opinionated-harness' },
+      { text: 'Coding Tools', link: '/coding/' },
       { text: 'Slash Commands', link: '/cli/slash-commands' },
       { text: 'Workflows', link: '/cli/workflows' },
       { text: 'MCP Tools', link: '/mcp/tools' },
@@ -111,6 +112,16 @@ export default defineConfig({
           { text: 'Subagents', link: '/concepts/subagents' },
           { text: 'Auditing & Provenance', link: '/concepts/auditing' },
           { text: 'Cost & Quota Estimation', link: '/concepts/cost-estimation' }
+        ]
+      },
+      {
+        text: 'Coding Tools',
+        collapsed: false,
+        items: [
+          { text: 'Coding Tools Overview', link: '/coding/' },
+          { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' },
+          { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
+          { text: 'File Context, Notes & Activity', link: '/coding/file-context' }
         ]
       },
       {
