@@ -62,7 +62,43 @@ kompile chat --provider together --model deepseek-ai/DeepSeek-V3 \
 
 ---
 
-## 3. Where Together AI shines in Kompile
+## 3. How `resolve_model` works with Together AI
+
+Before dispatching a subagent, Kompile agents call **`resolve_model`** to verify live routes without spending tokens or triggering logins:
+
+- **`resolve_model action=providers`**: Lists `together` alongside any other registered providers.
+- **`resolve_model action=models provider=together [query=Qwen]`**: Queries `https://api.together.xyz/v1/models` live, **omits any model banned by `/subagent-config`**, and returns exact case-sensitive `taskArguments` (`provider=together`, `org/Model-Name`).
+
+### How your vendor of choice is resolved
+
+Together AI model IDs are org-namespaced (`deepseek-ai/DeepSeek-V3`, `Qwen/Qwen3-Coder-...`, `meta-llama/...`), rather than bare first-party prefixes in `ModelRouting`:
+
+- **When Together is your active chat provider**, `ModelRouting` keeps Together-namespaced IDs on `together` automatically.
+- **When a frontier vendor is your main agent** (Claude, Codex/OpenAI, or Antigravity), pass `provider=together` explicitly — or configure Together in `/subagent-config route` / `role-route` so workers automatically run on Together while your main thread stays on your lead model.
+
+---
+
+## 4. Recommended subagent configuration (`/subagent-config`)
+
+> [!TIP]
+> **Together AI excels as an economical subagent fleet.**
+> Never make top-tier models like **Opus**, **Fable**, **Astra**, or **Neon** a subagent unless you are sure of the cost — ban them in `/subagent-config` and route high-volume worker tasks (test generation, codebase sweeps, documentation, parallel audits) to Together AI.
+
+Subagents **never silently borrow the parent chat's Kompile-managed credential** — pin your Together credential name (`kompile auth list together`) in `/subagent-config route`:
+
+```text
+/subagent-config ban *opus*
+/subagent-config ban *fable*
+/subagent-config ban *astra*
+/subagent-config ban *neon*
+/subagent-config route together/deepseek-ai/DeepSeek-V3 credential=default
+/subagent-config role-route coder together/Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 credential=default
+/subagent-config per-session 6
+/subagent-config budget 500000
+/subagent-config preload-tools read,grep,glob,edit,write,bash
+```
+
+### Where Together AI shines in Kompile
 
 - **Cost-effective open-weight coding & reasoning**: Pair Together's open-weight pricing with Kompile's `/cost` ledger and `kompile usage cost` reports to keep large repository refactors predictable.
 - **Mixed-fleet workflow teams**: Use a frontier model (Claude, Codex, or Antigravity) as the workflow lead and assign Together AI models to high-volume parallel `multi_task` workers (documentation, test generation, codebase sweeps) via `/workflow`.

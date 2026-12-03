@@ -64,7 +64,42 @@ kompile chat --provider fireworks \
 
 ---
 
-## 3. Where Fireworks shines in Kompile
+## 3. How `resolve_model` works with Fireworks AI
+
+Before launching a subagent, Kompile agents call **`resolve_model`** to inspect live routes without running a model turn or touching credentials:
+
+- **`resolve_model action=providers`**: Lists `fireworks` alongside any other registered providers.
+- **`resolve_model action=models provider=fireworks [query=deepseek]`**: Queries `https://api.fireworks.ai/inference/v1/models` live, **omits any model banned by `/subagent-config`**, and returns copy-ready `taskArguments` (`provider=fireworks`, full `accounts/fireworks/models/...` ID).
+
+### How your vendor of choice is resolved
+
+Fireworks model IDs use Fireworks-specific `accounts/fireworks/models/...` (or your `accounts/<org>/deployedModels/...`) paths, which do not match bare first-party family prefixes in `ModelRouting`:
+
+- **When Fireworks is your active chat provider**, `ModelRouting` keeps unrecognized/Fireworks-prefixed IDs on `fireworks` automatically.
+- **When another provider is your main agent** (for example Claude Opus/Fable, OpenAI Astra/Sol, or Antigravity Neon), pass `provider=fireworks` explicitly — or bind Fireworks in `/subagent-config route` / `role-route` so every worker dispatches straight to Fireworks without manual flags.
+
+---
+
+## 4. Recommended subagent configuration (`/subagent-config`)
+
+> [!TIP]
+> **Fireworks AI is one of the best dedicated worker backends in Kompile.**
+> Instead of running expensive frontier models like **Opus**, **Fable**, **Astra**, or **Neon** as subagents, keep your frontier model on the main lead thread and route parallel subagent workers onto fast, low-cost Fireworks models.
+
+Subagents **never silently borrow the parent chat's Kompile-managed credential** — pin your Fireworks credential name (`kompile auth list fireworks`) in `/subagent-config route`:
+
+```text
+/subagent-config ban *opus*
+/subagent-config ban *fable*
+/subagent-config ban *astra*
+/subagent-config ban *neon*
+/subagent-config route fireworks/accounts/fireworks/models/deepseek-v3p1 credential=default
+/subagent-config per-session 6
+/subagent-config budget 500000
+/subagent-config preload-tools read,grep,glob,edit,write,bash
+```
+
+### Where Fireworks shines in Kompile
 
 Fireworks' high token throughput makes it especially effective in three Kompile patterns:
 
