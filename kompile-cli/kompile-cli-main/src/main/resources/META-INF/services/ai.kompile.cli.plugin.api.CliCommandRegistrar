@@ -1,3 +1,4 @@
 ai.kompile.cli.main.MainCommand$BuiltInCommandRegistrar
 ai.kompile.cli.main.SpinCommandRegistrar
 ai.kompile.cli.main.GcCommandRegistrar
+ai.kompile.cli.main.chat.acp.AcpCommandRegistrar

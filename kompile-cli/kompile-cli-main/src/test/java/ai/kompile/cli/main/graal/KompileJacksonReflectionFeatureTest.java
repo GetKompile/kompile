@@ -1,7 +1,9 @@
 package ai.kompile.cli.main.graal;
 
+import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.common.blob.BlobStoreConfig;
 import ai.kompile.cli.main.chat.SessionModelLadder;
+import ai.kompile.cli.main.chat.acp.AcpCommand;
 import ai.kompile.cli.main.coordination.CoordinationMessage;
 import ai.kompile.cli.main.coordination.OwedReply;
 import ai.kompile.cli.main.sources.HarnessSourceConfig;
@@ -31,6 +33,8 @@ class KompileJacksonReflectionFeatureTest {
         assertTrue(KompileJacksonReflectionFeature.shouldRegister(CoordinationMessage.class));
         assertTrue(KompileJacksonReflectionFeature.shouldRegister(OwedReply.class));
         assertTrue(KompileJacksonReflectionFeature.shouldRegister(SessionModelLadder.ModelRung.class));
+        assertTrue(KompileJacksonReflectionFeature.shouldRegister(AcpCommand.class));
+        assertTrue(KompileJacksonReflectionFeature.shouldRegister(AcpProtocol.ImplementationInfo.class));
         assertFalse(KompileJacksonReflectionFeature.shouldRegister(KompileJacksonReflectionFeature.class));
     }
 
@@ -51,7 +55,10 @@ class KompileJacksonReflectionFeatureTest {
                     "ai.kompile.cli.common.blob.BlobStoreConfig$ServeConfig",
                     "ai.kompile.cli.common.blob.BlobStoreConfig$StoreEntry",
                     "ai.kompile.cli.main.coordination.CoordinationMessage",
-                    "ai.kompile.cli.main.coordination.OwedReply");
+                    "ai.kompile.cli.main.coordination.OwedReply",
+                    "ai.kompile.cli.main.chat.acp.AcpCommand",
+                    "ai.kompile.cli.main.chat.acp.AcpCommandRegistrar",
+                    "ai.kompile.cli.main.chat.config.AcpChatProvider");
             Set<String> missing = new HashSet<>(required);
             missing.removeAll(registered);
             assertTrue(missing.isEmpty(), "Missing from reflect-config.json: " + missing);

@@ -141,6 +141,7 @@ Type `/` in the prompt to open interactive tab completion with inline descriptio
 | `/tool` / `/tools` | Invoke or list MCP / server tools | tool name |
 | `/local-tool` / `/local-tools` | Invoke or list local CLI tools | tool name |
 | `/mcp` | Show or reconnect this session's MCP servers (Claude Code route) | `status`, `reconnect` |
+| `/acp` | Connect to and control external ACP v1 coding agents ([guide](/concepts/acp)) | `status`, `presets`, `connect <preset\|cmd>`, `mode [id]`, `config [id val]`, `sessions`, `disconnect` |
 | `/rag` | Toggle or configure RAG retrieval | `on`, `off`, `status` |
 | `/plan` | Toggle plan mode (read-only exploration before edits) | `on`, `off`, `status` |
 | `/todos` | Inspect or mutate the session task list | `done\|cancel\|reopen\|start <id>` |

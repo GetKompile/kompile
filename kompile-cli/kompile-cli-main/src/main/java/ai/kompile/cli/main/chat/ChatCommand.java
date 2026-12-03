@@ -20,8 +20,12 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.common.routing.KompileService;
 import ai.kompile.cli.common.routing.KompileServiceEndpoints;
+import ai.kompile.cli.main.chat.acp.AcpCommand;
+import ai.kompile.cli.main.chat.acp.KompileAcpServer;
 import ai.kompile.cli.main.chat.agent.ProjectChatContext;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.main.chat.config.AcpAgentPresets;
+import ai.kompile.cli.main.chat.config.AcpChatProvider;
 import ai.kompile.cli.main.chat.config.AttachmentInput;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
 import ai.kompile.cli.main.chat.config.FailureKind;
@@ -109,6 +113,18 @@ public class ChatCommand implements Callable<Integer> {
 
     @CommandLine.Option(names = "--web", description = "Start a fresh installed CHAT web UI (LAN-accessible by default) and print its local URL without requiring chat configuration. Configure sessions in the browser, or combine with --setup to configure first.")
     private boolean web;
+
+    @CommandLine.Option(names = "--acp", defaultValue = "false",
+            description = "Run Kompile CLI chat as an Agent Client Protocol (ACP) v1 stdio server (equivalent to `kompile acp`).")
+    private boolean acpServer;
+
+    @CommandLine.Option(names = "--acp-command", paramLabel = "CMD",
+            description = "Connect kompile chat as an ACP v1 client to an external ACP agent preset or command (e.g. 'opencode acp', 'claude-code-acp', 'kompile acp').")
+    private String acpCommand;
+
+    @CommandLine.Option(names = "--acp-args", paramLabel = "ARG",
+            description = "Additional argument(s) passed to --acp-command.")
+    private List<String> acpArgs;
 
     @CommandLine.Option(names = "--product-profile", paramLabel = "PATH",
             description = "Installed immutable product chat policy; requires --web --single-chat or --web-session-worker.")
@@ -492,6 +508,19 @@ public class ChatCommand implements Callable<Integer> {
         if (workspace && singleWebChat) return printError("Choose --workspace or --single-chat, not both.", 2);
         if (openBrowser && !web) return printError("--open-browser requires --web.", 2);
         if (web) return runWebHandoff();
+        if (acpServer) {
+            return AcpCommand.runServer(new KompileAcpServer.Options(
+                    effectiveWorkingDirectory(),
+                    blankToNull(agentName) != null ? agentName.trim() : "coder",
+                    blankToNull(model),
+                    blankToNull(provider),
+                    blankToNull(authenticationMethod),
+                    blankToNull(thinking),
+                    dangerouslySkipPermissions,
+                    true,
+                    true,
+                    null), null);
+        }
         if (multiSession) {
             String unsupported = multiSessionOptionError();
             if (unsupported != null) return printError(unsupported, 2);
@@ -1037,6 +1066,32 @@ public class ChatCommand implements Callable<Integer> {
             if (blankToNull(model) != null) config.setModel(model.trim());
             if (blankToNull(thinking) != null) config.setThinking(thinking.trim());
             return;
+        }
+        if (blankToNull(acpCommand) != null) {
+            AcpAgentPresets.Preset preset = AcpAgentPresets.find(acpCommand.trim());
+            if (preset != null) {
+                config.setAcpPreset(preset.id());
+                config.setAcpCommand(preset.command());
+                List<String> merged = new ArrayList<>(preset.args());
+                if (acpArgs != null) merged.addAll(acpArgs);
+                config.setAcpArgs(merged);
+            } else {
+                List<String> tokens = AcpAgentPresets.splitCommand(acpCommand.trim());
+                if (!tokens.isEmpty()) {
+                    config.setAcpPreset(null);
+                    config.setAcpCommand(tokens.get(0));
+                    List<String> merged = new ArrayList<>();
+                    if (tokens.size() > 1) merged.addAll(tokens.subList(1, tokens.size()));
+                    if (acpArgs != null) merged.addAll(acpArgs);
+                    config.setAcpArgs(merged);
+                }
+            }
+            if (blankToNull(provider) == null) {
+                config.setProvider(AcpChatProvider.ID);
+            }
+            if (blankToNull(mode) == null) {
+                config.setChatMode("standard");
+            }
         }
         if (blankToNull(provider) != null) {
             String resolvedProvider = resolveProviderOverride(config);
