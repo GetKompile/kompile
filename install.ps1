@@ -165,7 +165,7 @@ function Select-Download([string]$Ver, [string]$Var, [string]$RelPlatform, [stri
         switch ($Tier) {
             "native" { $lanes = @($RelPlatform) }
             "jvm"    { $lanes = @("any") }
-            default  { $lanes = @($RelPlatform, "any") }
+            default  { $lanes = @("any", $RelPlatform) }
         }
     }
     foreach ($lane in $lanes) {

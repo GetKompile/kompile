@@ -37,9 +37,9 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
   -Version 0.1.0-rc.1 -Jvm -NoModifyPath
 ```
 
-**Variants:** Without `--variant`, the installer automatically selects `cli-harness` (fast native
-binary with zero Java required, falling back to the portable `cli-harness-any` JVM archive on
-architectures without a native binary), and falls back to `full` then `cli-only` on older releases.
+**Variants:** Without `--variant`, the installer automatically selects `cli-harness` (defaulting to
+the portable `cli-harness-any` JBang zero-JDK archive, with `--native` / `-Native` available to opt
+into the native binary), and falls back to `full` then `cli-only` on older releases.
 Other variants include `local-runtime` (overlays local ML/embeddings/graph reasoning onto a
 `cli-harness` install via `kompile install local-runtime`), `full` (CLI + server/service JARs +
 bundled Java runtime), `cli-only` (CLI + chat handoff JAR), `hosted`, `cpu-intel`, `cpu-arm`,
