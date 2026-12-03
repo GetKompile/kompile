@@ -80,24 +80,36 @@
             <artifactId>h2</artifactId>
             <scope>test</scope>
         </dependency>
+    </dependencies>
 
+    <profiles>
         <!-- ND4J backend: required at test time because PageRank/degree/WCC now
              delegate to matrix-primitive implementations in kompile-knowledge-graph.
              Resolved from ${nd4j.backend} so CUDA builds run tests against the same backend. -->
-        <dependency>
-            <groupId>org.eclipse.deeplearning4j</groupId>
-            <artifactId>${nd4j.backend}</artifactId>
-            <version>${nd4j.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.eclipse.deeplearning4j</groupId>
-            <artifactId>${nd4j.native.backend}</artifactId>
-            <version>${nd4j.version}</version>
-            <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
-            <scope>test</scope>
-        </dependency>
-    </dependencies>
+        <profile>
+            <id>nd4j-backend-runtime</id>
+            <activation>
+                <property>
+                    <name>!kompile.skip.nd4j.backend</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.native.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                    <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 
     <build>
         <plugins>

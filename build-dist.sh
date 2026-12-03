@@ -549,6 +549,7 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             # Slim backend-agnostic CLI harness + slim Angular chat webapp.
             JAVA_BUILD_MODULES=":kompile-cli-harness,:kompile-app-chat-harness,:kompile-cli-remote"
             JAVA_BUILD_ALSO_MAKE=true
+            BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true" "-Dmaven.test.skip=true")
             ;;
         local-runtime)
             # Backend-coupled local runtime companion + optional serving workers.

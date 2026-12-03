@@ -415,7 +415,7 @@ jobs:
           VARIANT: ${{ needs.plan.outputs.native_variant }}
         run: |
           if [ "${VARIANT}" = "cli-harness" ]; then
-            mvn -B -ntp -DskipTests \
+            mvn -B -ntp -DskipTests -Dmaven.test.skip=true -Dkompile.skip.nd4j.backend=true \
               -Dnd4j.version="${ND4J_VERSION}" \
               -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
               -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
