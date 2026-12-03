@@ -95,7 +95,7 @@ Whenever background builds, completion monitors, tool logs, or subagents are act
 - Press **`Enter`** to inspect a 2,000-line live process log or bounded subagent transcript (scroll with **`PageUp` / `PageDown`**; while a live subagent is open, typing sends follow-ups directly to that child).
 - Press **`Delete`** to kill an owned process, cancel a running subagent, or cancel a wake-up monitor without touching the underlying process (foreign `SHARED` processes are inspect-only, and selection clears automatically if a row exits so `Delete` never hits a shifted neighbor).
 
-See **[Monitors & Reactive Wake-Ups](./monitors.md#5-interactive-process-subagent-browser-below-the-chat-input)** for the full row reference and Web `/processes` counterpart.
+See **[Monitors & Reactive Wake-Ups](./monitors.md#_5-interactive-process-subagent-browser-below-the-chat-input)** for the full row reference and Web `/processes` counterpart.
 
 ### Mouse controls
 
