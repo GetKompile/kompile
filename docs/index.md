@@ -87,6 +87,6 @@ Kompile is deliberately opinionated — it is built for tight, safeguarded agent
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
 - Explore **[Slash Commands (`/`)](/cli/slash-commands)** and **[Interactive Workflows](/cli/workflows)** for workflow teams, subagent delegation, loops, judge audits, and resource policies.
 - Extend Kompile with **[Extensions & Plugins](/cli/extensions)** (process packages, Java SPI, custom MCP servers, declarative JSON tools, skills, roles, hooks, and spins).
-- Browse the **[MCP Tool Reference](/mcp/tools)** and **[Configuration Reference](/configuration/)** to wire Kompile into Claude Code, Codex, Antigravity (`agy`), OpenCode, or your own agents.
+- Understand **[How the MCP Server Works](/mcp/server-architecture)** (`mcp-stdio`, shared daemon, SSE/Streamable HTTP, profiles, schema compaction, and Enforcer middleware), and browse the **[MCP Tool Reference](/mcp/tools)** and **[Configuration Reference](/configuration/)** to wire Kompile into Claude Code, Codex, Antigravity (`agy`), OpenCode, or your own agents.
 
 </div>
