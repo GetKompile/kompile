@@ -164,6 +164,7 @@ With skills, roles, and cost-capped subagents in place, you can run structured m
 ## Related guides
 
 - [How a Kompile Session Works](./how-it-works.md) — Technical walkthrough from `SetupWizard` through the agent turn loop
+- [Agent Skill (`SKILL.md`)](../concepts/agent-skill.md) — Public `SKILL.md` (`https://getkompile.github.io/kompile/SKILL.md`) teaching agents how to act in and configure Kompile when you ask
 - [Skills & Skill Manager](../concepts/skill-manager.md) — Creating, updating, packaging, and sharing reusable `/skills`
 - [Draft Workflow (`draft` & `draft_batch`)](../coding/draft-workflow.md) — Version-controlled JGit drafts, 3-way rebase, and atomic audited applies
 - [Subagents & Orchestration](../concepts/subagents.md) & [Cost & Quota Estimation](../concepts/cost-estimation.md)

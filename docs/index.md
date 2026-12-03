@@ -77,7 +77,7 @@ Kompile is deliberately opinionated — it is built for tight, safeguarded agent
 
 ## Next steps
 
-- New to Kompile? Read **[How a Kompile Session Works](/getting-started/how-it-works)** (`kompile chat` → setup wizard → turn loop) and **[Standard Daily Workflow](/getting-started/daily-workflow)** (project init, watching quota & costs, creating skills, and controlling subagents).
+- New to Kompile? Read **[How a Kompile Session Works](/getting-started/how-it-works)** (`kompile chat` → setup wizard → turn loop), **[Standard Daily Workflow](/getting-started/daily-workflow)** (project init, watching quota & costs, creating skills, and controlling subagents), or give any agent the public **[Agent Skill (`SKILL.md`)](/concepts/agent-skill)** (`https://getkompile.github.io/kompile/SKILL.md`) so it knows how to act in and configure the harness.
 - Deciding between terminal and browser? Start with **[CLI vs. Web Harness](/getting-started/cli-vs-web)** to compare `kompile chat` and `kompile chat --web` side by side.
 - Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[GitHub Copilot](/getting-started/github-copilot)**, **[OpenCode](/getting-started/opencode)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
