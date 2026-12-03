@@ -2,6 +2,9 @@
 
 Kompile tracks all chat conversations as sessions. Sessions persist across restarts and can be resumed, searched, imported, and managed.
 
+> [!TIP]
+> For the full deep dive — including all 11 external CLI/IDE import adapters, on-disk paths, cross-agent handoff, `NativeResumeCoordinator`, `CrossAgentResumeCompactor`, and `subagent_resume` — see **[Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)**.
+
 ## List and browse sessions
 
 ```bash
@@ -44,17 +47,19 @@ kompile resume-all --unlock-all                    # Repair abandoned resume cla
 
 ## Import from external providers
 
-Import chat history from Claude, ChatGPT, Gemini, and other AI providers:
+Import chat history from 11 external coding CLIs and IDEs (`claude-code`, `codex`, `agy`, `opencode`, `gemini`, `pi`, `qwen`, `cursor`, `aider`, `cline`, `continue`):
 
 ```bash
-kompile session import --source=claude
-kompile session import-all                        # Import from all sources
+kompile session import --source=claude-code
+kompile session import --source=codex
+kompile session import --source=agy
+kompile session import-all                        # Import from all detected sources
 
-# Agent CLI import with more options
+# Agent CLI import with more options (local disk or --remote / --url)
 kompile agent chat-import sources                 # List available sources
-kompile agent chat-import list --source=claude    # List importable sessions
-kompile agent chat-import fetch --source=claude --id=<id>
-kompile agent chat-import sync --source=claude    # Sync all new sessions
+kompile agent chat-import list --source=claude-code
+kompile agent chat-import fetch --source=claude-code --id=<id>
+kompile agent chat-import sync --source=claude-code
 kompile agent chat-import search --query="topic"
 ```
 

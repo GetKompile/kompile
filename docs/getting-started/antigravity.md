@@ -141,6 +141,26 @@ Configure these defaults once in `~/.kompile/config/subagent-config.json` (subag
 - **Quota & usage reporting**: `/usage` queries Antigravity's quota state alongside Kompile's local tool/token ledger (`VendorUsageService`).
 - **Contained subagents**: When Kompile spawns an `agy` worker (`~/.kompile/guards/agy-worker`), it declares `tools: []` so the worker uses only Kompile's shared MCP surface and respects `KOMPILE_SUBAGENT_DEPTH`.
 
+## Importing & resuming Antigravity sessions
+
+Kompile's `agy` adapter discovers Antigravity sessions from `~/.gemini/antigravity-cli/conversation_summaries.db` and `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` (and still supports historical legacy Gemini CLI sessions via `--source=gemini` from `~/.gemini/tmp/`):
+
+```bash
+# Import existing Antigravity sessions into Kompile's portable store
+kompile session import --source=agy
+kompile agent chat-import sync --source=agy
+
+# Browse and resume an Antigravity session — or hand it off to another vendor
+kompile resume --filter-source agy
+kompile resume -t <session-uuid> --agent agy           # Resumes natively over agy acp (session/resume)
+kompile resume -t <session-uuid> --agent claude        # Hand off an agy session to Claude or Codex
+kompile resume-all --agent agy                         # Restore recently active Antigravity windows
+```
+
+Inside a managed `agy` session, `kompile-brain-guard` blocks direct file reads of `~/.gemini/antigravity-cli/brain` — use Kompile's `conversation_import` and `resume` MCP tools (or `kompile resume` in the shell) whenever you want to inspect, import, or continue prior Antigravity conversations.
+
+See [Import & Resume](../concepts/import-and-resume.md) for cross-agent compaction and batch recovery details.
+
 ## Common gotchas
 
 - **Don't rely on Antigravity's `brain` directory inside Kompile**: `kompile-brain-guard` intentionally blocks `~/.gemini/antigravity-cli/brain` so persistent state stays portable in Kompile's `memory` store.
@@ -149,5 +169,6 @@ Configure these defaults once in `~/.kompile/config/subagent-config.json` (subag
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Subagents & Orchestration](../concepts/subagents.md)
 - [Auditing & Provenance](../concepts/auditing.md)

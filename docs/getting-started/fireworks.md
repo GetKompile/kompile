@@ -111,6 +111,23 @@ Use `/workflow` inside `kompile chat` to assign Fireworks models to worker or re
 
 ---
 
+## Resuming & importing sessions onto Fireworks AI
+
+Every Fireworks chat session is stored as a portable Kompile transcript in `~/.kompile/conversations/`. You can resume your own sessions directly or import history from external CLIs/IDEs (Claude Code, Codex, Antigravity, OpenCode, Cursor, Aider, etc.) and pick up on Fireworks' fast open-weight models:
+
+```bash
+# Resume Kompile sessions
+kompile chat --continue                                # Resume last session in this project
+kompile resume                                         # Interactive multi-tab session browser
+kompile resume-all                                     # Restore all recently active terminal windows
+
+# Import an external session and continue on Fireworks AI
+kompile session import-all
+kompile chat --resume <id> --provider fireworks --model <fireworks-model-id>
+```
+
+`CrossAgentResumeCompactor` keeps the most recent turns verbatim and compacts older turns to fit your target Fireworks model's context window. See [Import & Resume](../concepts/import-and-resume.md) for full details.
+
 ## Common gotchas
 
 - **"No credential found" even with `FIREWORKS_API_KEY` exported**: By design, `FireworksChatProvider` does not read ambient environment variables automatically. Run `kompile auth login fireworks --from-env FIREWORKS_API_KEY` (or `kompile auth login fireworks`) once so Kompile's credential store knows about it.
@@ -120,5 +137,6 @@ Use `/workflow` inside `kompile chat` to assign Fireworks models to worker or re
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md)
 - [Subagents & Orchestration](../concepts/subagents.md) and [Cost & Quota Estimation](../concepts/cost-estimation.md)
