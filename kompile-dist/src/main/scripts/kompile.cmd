@@ -23,6 +23,11 @@ if not exist "%CLI_JAR%" (
 
 set "KOMPILE_HOME_DIR=%KOMPILE_HOME%"
 if "%KOMPILE_HOME_DIR%"=="" set "KOMPILE_HOME_DIR=%USERPROFILE%\.kompile"
+set "KOMPILE_TMP_DIR=%KOMPILE_HOME_DIR%\tmp"
+if not exist "%KOMPILE_TMP_DIR%" mkdir "%KOMPILE_TMP_DIR%" 2>nul
+set "TMPDIR=%KOMPILE_TMP_DIR%"
+set "TMP=%KOMPILE_TMP_DIR%"
+set "TEMP=%KOMPILE_TMP_DIR%"
 
 set "LOCAL_RUNTIME_JAR="
 if "%IS_REMOTE_ONLY_JAR%"=="false" if "%KOMPILE_CLI_REMOTE_ONLY%"=="" (
@@ -34,6 +39,30 @@ if "%IS_REMOTE_ONLY_JAR%"=="false" if "%KOMPILE_CLI_REMOTE_ONLY%"=="" (
         for /r "%DIST_HOME%\components\kompile-local-runtime" %%F in (*.jar) do set "LOCAL_RUNTIME_JAR=%%F"
     ) else if exist "%KOMPILE_HOME_DIR%\components\kompile-local-runtime" (
         for /r "%KOMPILE_HOME_DIR%\components\kompile-local-runtime" %%F in (*.jar) do set "LOCAL_RUNTIME_JAR=%%F"
+    )
+)
+
+set "EXTRA_CP="
+if not "%LOCAL_RUNTIME_JAR%"=="" set "EXTRA_CP=%LOCAL_RUNTIME_JAR%"
+
+REM Optional drop-in physical extension JARs (CliExtension / CliToolProvider via ServiceLoader).
+REM Set KOMPILE_NO_EXTENSION_JARS=1 (or run `kompile extension remove <id>`) to bypass for recovery.
+set "SKIP_EXTENSION_JARS=false"
+if "%KOMPILE_NO_EXTENSION_JARS%"=="1" set "SKIP_EXTENSION_JARS=true"
+if /i "%~1"=="extension" if /i "%~2"=="remove" set "SKIP_EXTENSION_JARS=true"
+if "%IS_REMOTE_ONLY_JAR%"=="false" if "%SKIP_EXTENSION_JARS%"=="false" (
+    for %%D in ("%DIST_HOME%\lib\extensions" "%KOMPILE_HOME_DIR%\extensions\jars") do (
+        if exist "%%~D" (
+            for %%J in ("%%~D\*.jar") do (
+                if exist "%%~fJ" (
+                    if "!EXTRA_CP!"=="" (
+                        set "EXTRA_CP=%%~fJ"
+                    ) else (
+                        set "EXTRA_CP=!EXTRA_CP!;%%~fJ"
+                    )
+                )
+            )
+        )
     )
 )
 
@@ -87,9 +116,9 @@ if not "%KOMPILE_CLI_MAX_HEAP%"=="" (
     set "MAX_HEAP_ARG=-Xmx2048m"
 )
 
-if not "%LOCAL_RUNTIME_JAR%"=="" (
-    "%JAVA_BIN%" -Xms%INIT_HEAP% %MAX_HEAP_ARG% -Xlog:disable -Xlog:all=warning:stderr -Dfile.encoding=UTF-8 "-Dkompile.dist.home=%DIST_HOME%" -cp "%CLI_JAR%;%LOCAL_RUNTIME_JAR%" ai.kompile.cli.main.MainCommand %*
+if not "%EXTRA_CP%"=="" (
+    "%JAVA_BIN%" -Xms%INIT_HEAP% %MAX_HEAP_ARG% -Xlog:disable -Xlog:all=warning:stderr -Dfile.encoding=UTF-8 "-Djava.io.tmpdir=%KOMPILE_TMP_DIR%" "-Dkompile.dist.home=%DIST_HOME%" -cp "%CLI_JAR%;%EXTRA_CP%" ai.kompile.cli.main.MainCommand %*
 ) else (
-    "%JAVA_BIN%" -Xms%INIT_HEAP% %MAX_HEAP_ARG% -Xlog:disable -Xlog:all=warning:stderr -Dfile.encoding=UTF-8 "-Dkompile.dist.home=%DIST_HOME%" -jar "%CLI_JAR%" %*
+    "%JAVA_BIN%" -Xms%INIT_HEAP% %MAX_HEAP_ARG% -Xlog:disable -Xlog:all=warning:stderr -Dfile.encoding=UTF-8 "-Djava.io.tmpdir=%KOMPILE_TMP_DIR%" "-Dkompile.dist.home=%DIST_HOME%" -jar "%CLI_JAR%" %*
 )
 exit /b %ERRORLEVEL%
