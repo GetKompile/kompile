@@ -121,6 +121,7 @@ Every local AI feature in Kompile flows through the same runtime stack:
 
 ## Next steps
 
+- **[Embeddings, Serving & Pipelines](./workloads.md)** — how Kompile runs dense embeddings, semantic memory, local LLM serving, OCR/VLM pipelines, KGE learning, and QLoRA training across isolated subprocesses
 - **[Local Models & `local-runtime` Overview](./README.md)** — install commands, `kompile local-models`, VRAM lease pooling, and `kompile-peer`
 - **[Model Staging](../model-staging/README.md)** — GGUF/ONNX/TF conversion, `.karch` archives, LoRA/QLoRA training, and `:8090` REST serving
 - **[Kompile Spins](../cli/spins.md)** — packaging prompts, MCP tools, and local GGUF models into installable `.kspin` personas

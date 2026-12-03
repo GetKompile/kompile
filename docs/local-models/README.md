@@ -4,7 +4,7 @@ Kompile lets you run open-weight LLMs, dense embeddings, rerankers, OCR/vision m
 
 By default, Kompile installs as a tiny, backend-agnostic **`cli-harness`**. When you want first-party local models on a machine, you overlay Kompile's main local extension: **`local-runtime` (`kompile-local-runtime`)**.
 
-> **Curious how the engine works under the hood?** Read **[How the Local Runtime Works](./runtime-architecture.md)** for platform spins, supported hardware/compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), DynamicShapePlan (DSP) optimization, and why Kompile maintains its own trainable runtime alongside the harness.
+> **Curious how the engine works under the hood?** Read **[How the Local Runtime Works](./runtime-architecture.md)** for platform spins, supported hardware/compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), DynamicShapePlan (DSP) optimization, and why Kompile maintains its own trainable runtime alongside the harness — and **[Embeddings, Serving & Pipelines](./workloads.md)** for how Kompile uses it across RAG embeddings, semantic memory, local LLM serving, OCR/VLMs, and training.
 
 ---
 
