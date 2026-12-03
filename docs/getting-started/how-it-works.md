@@ -63,7 +63,7 @@ Once configured, Kompile prepares the workspace before the first model call:
 - **Layered config merge**: Combines global `~/.kompile/config/`, project `<repo>/.kompile/`, and session overrides (including `chat-ui-config.json` display preferences, `subagent-config.json`, `enforcer-config.json`, and `SessionModelLadder` failover rungs).
 - **Tool & MCP wiring**: Mounts Kompile's built-in coding, search, LSP, memory, build, process, delegation, and graph/source tools — plus any custom servers declared in `.mcp.json` or `kompile mcp`.
 - **Project context & rules**: Loads `AGENTS.md`, `.kompile/rules/`, project skills/roles, and local code index state (`code-index` / LSP server readiness).
-- **Persistent memory & incident recall**: Prepares automatic `<memory_context>` injection (standing rules, relevant past project/global memories, and warn-only historical incidents) plus any configured `<kompile_reminders>`.
+- **Persistent memory & incident recall**: Prepares automatic `<memory_context>` injection (standing rules, relevant past project/global memories, and warn-only historical incidents) plus any configured [`<kompile_reminders>`](/concepts/reminders).
 - **Edit Coordinator & Message Bus**: Connects to `<repo>/.kompile/coordination/` via `AgentBroadcastManager`, advertises the session's wake bridge, and drains any pending peer mail or `.pending-events.json` wakes left from an earlier run.
 - **UI startup**: Opens the full-screen `KompileTui` (`TopBar`, managed transcript, optional `ChatSidebar`, input pane, fixed queue/activity pane, `StatusBar`) — or connects your browser pane over SSE + `--web-controls -`.
 
