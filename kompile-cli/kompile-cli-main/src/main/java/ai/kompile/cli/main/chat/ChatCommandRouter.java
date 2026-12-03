@@ -37,6 +37,7 @@ import ai.kompile.cli.main.chat.config.ReplayedToolCallInput;
 import ai.kompile.cli.main.chat.config.TokenCountResult;
 import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
+import ai.kompile.cli.main.chat.acp.AcpSlashCommand;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.ModelCatalogSelection;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
@@ -770,6 +771,11 @@ public class ChatCommandRouter {
 
             case "/mcp":
                 handleMcpCommand(rest);
+                return true;
+
+            case "/acp":
+                AcpSlashCommand.handle(rest, repl != null ? repl.getChatConfig() : null,
+                        repl != null ? repl.getDirectClient() : null, System.out);
                 return true;
 
             case "/enforce":

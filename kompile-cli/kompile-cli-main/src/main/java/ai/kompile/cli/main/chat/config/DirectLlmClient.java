@@ -137,6 +137,8 @@ public class DirectLlmClient implements AutoCloseable {
     // keep their conversation id across turns in this client.
     private volatile AgyCliClient agyServeClient;
     private volatile boolean agyNeedsSeed = true;
+    private volatile AcpCliClient acpServeClient;
+    private volatile boolean acpNeedsSeed = true;
     // How the Claude Code route runs this client's sessions: a chat's with its tools, a
     // utility lane's (a judge's) without.
     private volatile ClaudeCliClient.Mode claudeMode = ClaudeCliClient.Mode.CHAT;
@@ -814,6 +816,9 @@ public class DirectLlmClient implements AutoCloseable {
             case AGY_CLI -> streamAgyCli(
                     userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
                     attachments, continuationPrompt);
+            case ACP_CLI -> streamAcpCli(
+                    userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
+                    attachments, continuationPrompt);
             case CLAUDE_CLI -> streamClaudeCli(
                     userMessage, systemPrompt, toolDefs, toolResults, effectiveModel,
                     attachments, continuationPrompt);
@@ -835,7 +840,8 @@ public class DirectLlmClient implements AutoCloseable {
         // reconcile cumulative SSE snapshots into one settled attempt here instead.
         if (route.protocol() != WireProtocol.OPENCODE
                 && route.protocol() != WireProtocol.CLAUDE_CLI
-                && route.protocol() != WireProtocol.AGY_CLI) {
+                && route.protocol() != WireProtocol.AGY_CLI
+                && route.protocol() != WireProtocol.ACP_CLI) {
             ProviderActivityListener listener = providerActivityListener;
             if (listener != null && hasTokenUsage(result)) {
                 reportCacheWriteTtl(listener, result);
@@ -907,6 +913,10 @@ public class DirectLlmClient implements AutoCloseable {
             // Code Assist login (OAuth) Kompile never sees. Like Claude Code, agy
             // owns that session's context and compacts it itself.
             return new ResolvedRoute(WireProtocol.AGY_CLI, false,
+                    ProviderCompactionCapabilities.claudeCodeSession());
+        }
+        if (config.isAcpNative()) {
+            return new ResolvedRoute(WireProtocol.ACP_CLI, false,
                     ProviderCompactionCapabilities.claudeCodeSession());
         }
         if (config.isCodeAssistFormat()) {
@@ -1575,6 +1585,7 @@ public class DirectLlmClient implements AutoCloseable {
         OPENCODE(true),
         CLAUDE_CLI(true),
         AGY_CLI(true),
+        ACP_CLI(true),
         OPENAI_RESPONSES(false),
         PI_MESSAGES(false),
         /** Google Code Assist (Kompile's loop on a Google login); OpenAI-shaped history. */
@@ -2536,6 +2547,83 @@ public class DirectLlmClient implements AutoCloseable {
         }
     }
 
+    /** Active generic ACP client for this conversation, lazily created on first use. */
+    public AcpCliClient getAcpClient() {
+        return acpClient();
+    }
+
+    private AcpCliClient acpClient() {
+        AcpCliClient client = acpServeClient;
+        if (client == null) {
+            synchronized (this) {
+                client = acpServeClient;
+                if (client == null) {
+                    client = new AcpCliClient(workingDirectory);
+                    client.configure(config);
+                    client.setCancellationCheck(this::isCancelled);
+                    acpServeClient = client;
+                }
+            }
+        } else {
+            client.configure(config);
+        }
+        return client;
+    }
+
+    /** Tear down the generic ACP client; the next turn starts a fresh session. */
+    public void resetAcpClient() {
+        AcpCliClient client = acpServeClient;
+        acpServeClient = null;
+        acpNeedsSeed = true;
+        if (client != null) {
+            client.close();
+        }
+    }
+
+    private StreamResult streamAcpCli(String userMessage, String systemPrompt,
+                                      ArrayNode toolDefs, List<ToolCallResultInput> toolResults,
+                                      String effectiveModel, List<AttachmentInput> attachments,
+                                      String continuationPrompt) {
+        StreamResult result = new StreamResult();
+        result.lastRequestInputTokens = 0;
+        List<AcpContent> acpAttachments;
+        try {
+            acpAttachments = agyAttachments(attachments);
+        } catch (IllegalArgumentException e) {
+            return attachmentFailure(e.getMessage());
+        }
+        StringBuilder streamed = new StringBuilder();
+        try {
+            AcpCliClient client = acpClient();
+            StringBuilder prompt = new StringBuilder();
+            if (continuationPrompt != null) {
+                acpNeedsSeed = false;
+                prompt.append(continuationPrompt);
+            } else {
+                String restored = acpNeedsSeed ? restoredConversation(systemPrompt, userMessage) : "";
+                if (!restored.isEmpty()) {
+                    prompt.append(restored).append("\n\n");
+                }
+                prompt.append(userMessage == null ? "" : ReminderManager.moveReminderBlockToEnd(userMessage));
+            }
+            String text = client.send(effectiveModel, prompt.toString(), acpAttachments,
+                    agyEvents(result, streamed));
+            result.text = text;
+            if (streamed.length() == 0 && text != null && !text.isEmpty()) {
+                printStreamingChunk(text);
+            }
+            appendOpenCodeHistory(userMessage, attachments, text);
+            acpNeedsSeed = false;
+        } catch (AcpCliClient.TurnNotStartedException e) {
+            recordStreamFailure(result, e, "[Error: ");
+        } catch (Exception e) {
+            result.providerSideEffectsObserved = true;
+            if (streamed.length() > 0) result.text = streamed.toString();
+            recordStreamFailure(result, e, "[Error: ");
+        }
+        return result;
+    }
+
     private ClaudeCliClient claudeClient() {
         ClaudeCliClient client = claudeServeClient;
         if (client == null) {
@@ -2593,6 +2681,7 @@ public class DirectLlmClient implements AutoCloseable {
         resetOpenCodeClient();
         resetClaudeClient();
         resetAgyClient();
+        resetAcpClient();
     }
 
     /**
@@ -2609,6 +2698,7 @@ public class DirectLlmClient implements AutoCloseable {
             resetOpenCodeClient();
             resetClaudeClient();
             resetAgyClient();
+            resetAcpClient();
         }
     }
 
@@ -2635,6 +2725,7 @@ public class DirectLlmClient implements AutoCloseable {
             // own session is not chat disposal; the next turn of this provider
             // seeds the rebuilt conversation again.
             agyNeedsSeed = true;
+            acpNeedsSeed = true;
         }
     }
 
@@ -2681,7 +2772,7 @@ public class DirectLlmClient implements AutoCloseable {
             case ANTHROPIC_MESSAGES -> anthropicUserMessage(text, attachments);
             case OPENAI_RESPONSES -> createResponsesUserMessage(text, attachments);
             case PI_MESSAGES -> createPiUserMessage(text, attachments);
-            case OPENCODE, CLAUDE_CLI, AGY_CLI -> textRouteUserMessage(text, attachments);
+            case OPENCODE, CLAUDE_CLI, AGY_CLI, ACP_CLI -> textRouteUserMessage(text, attachments);
         };
     }
 
@@ -7448,7 +7539,8 @@ public class DirectLlmClient implements AutoCloseable {
             // semantics below: not replayable, so the retry loop resumes the
             // session with a continuation prompt instead of a replay.
         }
-        if (failure instanceof AgyCliClient.TurnNotStartedException) {
+        if (failure instanceof AgyCliClient.TurnNotStartedException
+                || failure instanceof AcpCliClient.TurnNotStartedException) {
             // Pre-turn agy failure (CLI missing, spawn refused): the provider never
             // received the prompt and holds no state, so the connectivity loop may
             // retry once the user installs or signs in to the CLI.
@@ -7787,7 +7879,8 @@ public class DirectLlmClient implements AutoCloseable {
     private static boolean isNativeSessionRoute(ResolvedRoute route) {
         return route.protocol() == WireProtocol.OPENCODE
                 || route.protocol() == WireProtocol.CLAUDE_CLI
-                || route.protocol() == WireProtocol.AGY_CLI;
+                || route.protocol() == WireProtocol.AGY_CLI
+                || route.protocol() == WireProtocol.ACP_CLI;
     }
 
     private StreamResult finishTurnFailure(StreamResult result, boolean replaySafe) {
