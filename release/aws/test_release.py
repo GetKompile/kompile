@@ -3297,7 +3297,9 @@ esac
                                          INPUT_PLATFORMS="", INPUT_PUBLISH="")
         self.assertEqual(0, completed.returncode, completed.stderr)
         self.assertEqual(
-            {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "full",
+            {"version": "1.2.3", "native_variant": "cli-only",
+             "build_desktop_native": "true", "build_mobile_android": "false",
+             "java_distribution": "full",
              "java_platforms": "linux-arm64,windows-x86_64,macosx-arm64", "java_variants": ""},
             outputs,
         )
@@ -3305,7 +3307,9 @@ esac
         completed, outputs, count = plan(INPUT_PLATFORMS=" linux-x86_64, windows-x86_64 ")
         self.assertEqual(0, completed.returncode, completed.stderr)
         self.assertEqual(
-            {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "cli",
+            {"version": "1.2.3", "native_variant": "cli-only",
+             "build_desktop_native": "false", "build_mobile_android": "false",
+             "java_distribution": "cli",
              "java_platforms": "linux-x86_64,windows-x86_64", "java_variants": ""},
             outputs,
         )
@@ -3317,8 +3321,24 @@ esac
         )
         self.assertEqual(0, completed.returncode, completed.stderr)
         self.assertEqual(
-            {"version": "1.2.3", "native_variant": "cli-harness", "java_distribution": "cli-harness",
+            {"version": "1.2.3", "native_variant": "cli-harness",
+             "build_desktop_native": "true", "build_mobile_android": "false",
+             "java_distribution": "cli-harness",
              "java_platforms": "any", "java_variants": ""},
+            outputs,
+        )
+
+        # mobile-harness-android dispatches only the Android ARM64 AOT C library SDK.
+        completed, outputs, count = plan(
+            INPUT_EXECUTION="native", INPUT_DISTRIBUTION="mobile-harness-android",
+            INPUT_PLATFORMS="", INPUT_PUBLISH="true",
+        )
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual(
+            {"version": "1.2.3", "native_variant": "cli-only",
+             "build_desktop_native": "false", "build_mobile_android": "true",
+             "java_distribution": "",
+             "java_platforms": "", "java_variants": ""},
             outputs,
         )
 
@@ -3331,9 +3351,12 @@ esac
                     INPUT_JAVA_VARIANTS=" linux-x86_64-avx2,\nmacosx-arm64-mps ",
                 )
                 self.assertEqual(0, completed.returncode, completed.stderr)
-                self.assertEqual(5, count)
+                self.assertEqual(7, count)
                 self.assertEqual(
-                    {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "",
+                    {"version": "1.2.3", "native_variant": "cli-only",
+                     "build_desktop_native": "false" if execution == "java" else "true",
+                     "build_mobile_android": "false",
+                     "java_distribution": "",
                      "java_platforms": "", "java_variants": "linux-x86_64-avx2,macosx-arm64-mps"},
                     outputs,
                 )
@@ -3349,7 +3372,9 @@ esac
         )
         self.assertEqual(0, completed.returncode, completed.stderr)
         self.assertEqual(
-            {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "local-runtime",
+            {"version": "1.2.3", "native_variant": "cli-only",
+             "build_desktop_native": "false", "build_mobile_android": "false",
+             "java_distribution": "local-runtime",
              "java_platforms": "linux-x86_64,macosx-arm64", "java_variants": ""},
             outputs,
         )
@@ -3378,6 +3403,7 @@ esac
             "build-native-windows-x86_64.yml",
             "build-native-linux-cuda.yml",
             "build-native-windows-cuda.yml",
+            "build-mobile-harness-aot.yml",
         ):
             source = (
                 REPOSITORY / ".github" / "workflows" / name
