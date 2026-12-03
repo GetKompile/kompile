@@ -47,6 +47,54 @@ What `HarnessInstaller` does during `/install`:
    - Windows: `~/.local/bin`, `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`, `%LOCALAPPDATA%\agy\bin`, `%APPDATA%\npm`
 3. **Verifies the installed binary** (15-second version probe) and prints the exact sign-in command.
 
+### Exact Vendor Install Commands (macOS / Linux & Windows)
+
+These are the exact commands Kompile executes from `cli-agents.json` (you can run `/install <agent>` inside chat, or run any of these directly in your shell):
+
+#### macOS / Linux
+
+```bash
+# Antigravity (agy)
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+# Claude Code (claude)
+curl -fsSL https://claude.ai/install.sh | bash
+
+# OpenAI Codex (codex)
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+
+# OpenCode (opencode)
+curl -fsSL https://opencode.ai/install | bash
+
+# Pi (pi)
+npm install -g @earendil-works/pi-coding-agent
+
+# Gemini CLI (gemini)
+npm install -g @google/gemini-cli
+```
+
+#### Windows (PowerShell)
+
+```powershell
+# Antigravity (agy)
+irm https://antigravity.google/cli/install.ps1 | iex
+
+# Claude Code (claude)
+irm https://claude.ai/install.ps1 | iex
+
+# OpenAI Codex (codex)
+irm https://chatgpt.com/codex/install.ps1 | iex
+
+# OpenCode (opencode)
+npm install -g opencode-ai
+
+# Pi (pi)
+npm install -g @earendil-works/pi-coding-agent
+
+# Gemini CLI (gemini)
+npm install -g @google/gemini-cli
+```
+
 ### Onboarding & Diagnostics from the Shell
 
 ```bash
