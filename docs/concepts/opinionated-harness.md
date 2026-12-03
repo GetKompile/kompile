@@ -10,7 +10,7 @@ Kompile takes a deliberately opinionated stance: **separate hard invariants from
 | --- | --- | --- | --- |
 | **1. Deterministic Enforcer** | **Fail-closed** | Zero LLM, < 1 ms | [Shell Mandate, Build/Script/Lane/Draft Enforcers, `/tmp` Redirect, Memory Mandate, Deflection Monitor](enforcer.md), [Subagent Containment, Admission, Budgets & Report Exit Gate](subagents.md) |
 | **2. LLM Supervision** | **Fail-open** | Judge / auditor model | [Compliance Judge (`EnforcerJudge`), Direction Judge (`DirectionJudge`)](judge.md), [Periodic Transcript Auditor (`/policy-enforce`)](auditing.md) |
-| **3. Durable Evidence & Honest Accounting** | Best-effort append-only | Local disk / journal | [Judgement Log, Tool-Call Catalog, Diff Archive, Build Provenance, Test Milestones, Incidents](auditing.md), [Per-Token vs. Plan Billing & NNLS Quota Fitting](cost-estimation.md) |
+| **3. Durable Evidence & Honest Accounting** | Best-effort append-only | Local disk / journal | [Persistent Memory (pre-turn injection, BM25 + semantic search, gardening)](memory.md), [Judgement Log, Tool-Call Catalog, Diff Archive, Build Provenance, Test Milestones, Incidents](auditing.md), [Per-Token vs. Plan Billing & NNLS Quota Fitting](cost-estimation.md) |
 
 ## Lifecycle of a Single Agent Turn
 
