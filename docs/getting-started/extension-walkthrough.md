@@ -1,19 +1,24 @@
-# Building & Managing Kompile Extensions (Default Extensions & Custom Packages)
+# Building & Managing Kompile Extensions (Physical JARs, Default Extensions & Custom Packages)
 
-Kompile organizes both its **built-in capability families** and **your own custom commands and MCP tools** through a single validated extension catalog. Whether you want to inspect what ships by default, build a language-agnostic **Process Extension Package** that runs inside the native `kompile` binary, or compile an in-process **Java Plugin SPI** module into a custom distribution, this walkthrough takes you step by step.
+Kompile organizes both its **built-in capability families** and **your own custom commands and MCP tools** through a single validated extension catalog. This walkthrough shows you:
+
+1. The **six default built-in extensions** that ship with Kompile (plus the `kompile-local-runtime.jar` companion overlay).
+2. How to build a **physical drop-in Java SPI `.jar`** (`~/.kompile/extensions/jars/*.jar` or `<dist>/lib/extensions/*.jar`) that loads directly in-process on JVM distributions (`cli-harness-any` / `kompile-cli.jar`) via `ServiceLoader`.
+3. How to ship a **physical runnable `.jar`** as a **Process Extension Package** (`"kind": "jar"` in `extension.json`) so it also works with **GraalVM native `kompile` binaries** without rebuilding the native image.
+4. How to build a zero-JVM **executable Process Extension** in any language (Python, Go, Rust, Node, shell).
 
 ::: tip Reference Docs
-For a concise reference table of all extension mechanisms (including declarative JSON tools, custom MCP servers, skills, roles, and hooks), see **[Extensions & Plugins](../cli/extensions.md)** and **[CLI Extension Composition](../architecture/cli-extensions.md)**.
+For a concise summary of all extension mechanisms (including declarative JSON tools, custom MCP servers, skills, roles, and hooks), see **[Extensions & Plugins](../cli/extensions.md)** and **[CLI Extension Composition](../architecture/cli-extensions.md)**.
 :::
 
 ---
 
 ## 1. Exploring the Default (Built-In) Extensions
 
-Every Kompile CLI binary ships with **six default composed extensions** registered via `META-INF/services/ai.kompile.cli.plugin.api.CliExtension`. You can inspect them at any time without launching models or connecting to a server:
+Every Kompile CLI ships with **six default composed extensions** registered in `META-INF/services/ai.kompile.cli.plugin.api.CliExtension`. Inspect them at any time without loading models or connecting to a server:
 
 ```bash
-# Human-readable list of all composed extensions (built-in + installed process packages)
+# Human-readable list of all composed extensions (built-in + drop-in SPI JARs + installed process packages)
 kompile extension
 
 # Full machine-readable catalog (schemaVersion: kompile-cli-extensions/v1)
@@ -31,69 +36,253 @@ Inside an interactive `kompile chat` session, use **`/extension`** (aliases: `/e
 | Extension ID | Provided Capabilities | Owned Tools | Runtime Requirement |
 | --- | --- | --- | --- |
 | **`builtin.code`** | `code.index` | `code_search`, `code_graph`, `local_code_index` | **Works locally in slim `cli-harness`** (structural indexing & symbol graph; only explicit `code_graph learn` requires `graph.learning`) |
-| **`builtin.knowledge`** | `knowledge.local` | `knowledge_search`, `knowledge_status`, `rag_search`, `graph_search` | Requires **`kompile install local-runtime`** (or `kompile sync <peer> --artifacts local-runtime`) or a connected server (`--url`) |
-| **`builtin.graph`** | `graph.local`, `graph.learning` | `knowledge_graph`, `ask_graph_query`, `ask_graph_verify`, `ask_graph_assert`, `ask_graph_retract`, `ask_graph_mebn`, `ask_graph_explain`, `ask_graph_explain_fused`, `ask_graph_synthesize`, `ask_graph_subscribe`, `ask_graph_claim`, `graph_reason`, `graph_reasoning_query`, `graph_import`, `graph_export`, `graph_aggregate`, `graph_forecast`, `graph_centrality`, `graph_bayes`, `graph_embeddings`, `graph_simulate`, `process_mining` | Requires **`local-runtime`** or a connected Kompile server (`--url`) |
-| **`builtin.crawl`** | `crawl.local` | `crawl_source`, `crawl_documents`, `crawl_discover`, `crawl_control`, `crawl_result` | Requires **`local-runtime`** or a connected Kompile server (`--url`) |
+| **`builtin.knowledge`** | `knowledge.local` | `knowledge_search`, `knowledge_status`, `rag_search`, `graph_search` | Requires **`lib/kompile-local-runtime.jar`** (`kompile install local-runtime`) or a connected server (`--url`) |
+| **`builtin.graph`** | `graph.local`, `graph.learning` | `knowledge_graph`, `ask_graph_query`, `ask_graph_verify`, `ask_graph_assert`, `ask_graph_retract`, `ask_graph_mebn`, `ask_graph_explain`, `ask_graph_explain_fused`, `ask_graph_synthesize`, `ask_graph_subscribe`, `ask_graph_claim`, `graph_reason`, `graph_reasoning_query`, `graph_import`, `graph_export`, `graph_aggregate`, `graph_forecast`, `graph_centrality`, `graph_bayes`, `graph_embeddings`, `graph_simulate`, `process_mining` | Requires **`lib/kompile-local-runtime.jar`** or a connected Kompile server (`--url`) |
+| **`builtin.crawl`** | `crawl.local` | `crawl_source`, `crawl_documents`, `crawl_discover`, `crawl_control`, `crawl_result` | Requires **`lib/kompile-local-runtime.jar`** or a connected Kompile server (`--url`) |
 | **`builtin.model`** | `model.runtime` | `model_runtime`, `subprocess_watchdog`, `vlm_model_definition` *(chat surface only)* | Requires **`kompile install local-runtime`**, **`kompile install model-serving`**, or a connected server (`--url`) |
-| **`builtin.pipeline`** | `pipeline.local` | `pipeline` *(also requires `model.runtime`)* | Requires **`local-runtime`** or a connected Kompile server (`--url`) |
+| **`builtin.pipeline`** | `pipeline.local` | `pipeline` *(also requires `model.runtime`)* | Requires **`lib/kompile-local-runtime.jar`** or a connected Kompile server (`--url`) |
 
-::: info Composition vs. Runtime Readiness
-`kompile extension --json` sets `"runtimeReadinessChecked": false`. Listing extensions checks **declared ownership and capability metadata only** — it never constructs tools, starts subprocesses, or downloads models. In a slim `cli-harness` install without `local-runtime`, `builtin.code` works immediately while invoking a tool from the other five families returns an actionable install or `--url` connection hint.
+::: info How `kompile-local-runtime.jar` Lights Up the Default Extensions
+On JVM installs (`cli-harness-any` / `kompile-cli.jar`), `bin/kompile` (`kompile.sh` / `kompile.cmd`) automatically detects `lib/kompile-local-runtime.jar` (in either `<dist>/lib/` or `~/.kompile/lib/`) and appends it to `-cp`. The moment that physical JAR is present, all five local-runtime built-in extensions activate automatically on the next run.
+
+`kompile extension --json` sets `"runtimeReadinessChecked": false` — it inspects declared ownership and capability metadata without starting subprocesses or loading models.
 :::
 
-### Example Inspection Output
-
-```bash
-kompile extension builtin.code
-```
-
-```text
-Composed CLI extensions (capabilities are not model/runtime readiness):
-builtin.code 1 (API 1)
-  provides: code.index
-  tools: code_search, code_graph, local_code_index
-```
-
 ---
 
-## 2. Choosing How to Build Your Own Extension
+## 2. How Physical `.jar` Extensions Work (JVM vs. Native Binary)
 
-Kompile supports two formal extension APIs (both appear in `kompile extension`) plus lighter-weight workspace options:
+Choose the physical JAR packaging model that matches how your users run `kompile`:
 
-| Approach | Language / Runtime | Adds CLI Subcommands? | Adds MCP / Chat Tools? | Works in GraalVM Native `kompile`? | Best For |
+| Model | Artifact | How It Loads | Works on JVM (`cli-harness-any`)? | Works on GraalVM Native `kompile`? | Best For |
 | --- | --- | --- | --- | --- | --- |
-| **Process Extension Package** (`extension.json`) | Any language (Python, Go, Rust, Node, shell, or runnable `.jar`) | **Yes** (`kompile <cmd>`) | **Yes** (`mcp__extension_<id>__<tool>`) | **Yes — install at runtime, no rebuild** | Distributing new commands + tools to any developer or team |
-| **Compiled Java Plugin SPI** (`kompile-cli-plugin-api` + `kompile-cli-tool-api`) | Java (`ServiceLoader`) | **Yes** (Picocli subcommands) | **Yes** (`ExtensionTool` / `CliToolProvider`) | **Yes — compiled at build time** | First-party or enterprise in-process commands/tools in custom builds |
-| **Declarative JSON Tool** (`.kompile/tools/*.json`) | Bash or HTTP JSON spec | No | Yes (`custom_<name>`) | Yes | 10-line shell or HTTP wrappers without writing a process or JAR |
-| **Custom MCP Server** (`kompile mcp add`) | Any external MCP server | No | Yes (`mcp__<server>__<tool>`) | Yes | Connecting existing third-party or remote MCP servers |
-| **Kompile Spin** (`kompile spin`) | Bundle of prompts, skills, tools, hooks, models | Own launcher (`~/.<id>/bin/<id>`) | Bundles MCP + JSON tools | Yes | Packaging a complete installable persona ([Spin Walkthrough](./spin-walkthrough.md)) |
+| **Drop-In Java SPI JAR** (`CliToolProvider` / `CliExtension`) | Single physical `.jar` in `~/.kompile/extensions/jars/` or `<dist>/lib/extensions/` | Auto-appended to `-cp` by `kompile.sh` / `kompile.cmd`, discovered via `ServiceLoader` in-process | **Yes — drop in & run** | Build-time only *(GraalVM native images cannot dynamically classload JAR bytecode at runtime)* | In-process Java tools & Picocli commands with zero subprocess overhead on JVM installs or custom builds |
+| **Runnable JAR Process Extension** (`extension.json` + `"kind": "jar"`) | Physical runnable `.jar` + `extension.json` (directory or `.zip`) | Installed with `kompile extension install`; Kompile locates Java via `JavaRuntimeLocator` and runs `java -jar <root>/lib/ext.jar` | **Yes** | **Yes — install at runtime, no rebuild** | Distributing a physical Java `.jar` extension that works identically on native `kompile` binaries and JVM installs |
+| **Native / Script Process Extension** (`extension.json` + `"kind": "executable"`) | Executable binary/script + `extension.json` | Installed with `kompile extension install`; runs directly with zero JVM requirement | **Yes** | **Yes** | Extensions written in Go, Rust, Python, Node, or shell |
 
 ---
 
-## 3. Walkthrough A — Create a Process Extension Package (Any Language)
+## 3. Walkthrough A — Build a Drop-In Physical Java SPI Extension JAR
 
-A **Process Extension Package** is the fastest way to add **both a new top-level `kompile <subcommand>` command and MCP tools** without rebuilding Kompile or touching Java.
+When running Kompile in JVM mode (`cli-harness-any` / `kompile-cli.jar`), you can extend the harness simply by compiling a physical `.jar` against Kompile's lightweight SPI modules and dropping it into **`~/.kompile/extensions/jars/`** (per-user) or **`<dist>/lib/extensions/`** (distribution-wide).
 
-In this walkthrough you will build **`changelog-helper`**, which adds:
-1. A new CLI subcommand: `kompile changelog --count 5`
-2. A new MCP/chat tool: `mcp__extension_changelog-helper__recent_commits`
+Both SPI modules stay tiny and never pull in `kompile-cli-main`, graph engines, or JNI:
+- **`kompile-cli-plugin-api`** (JDK + Picocli): `CliExtension`, `CliExtensionDescriptor`, `CliToolDescriptor`, `CliExtensionCatalog`
+- **`kompile-cli-tool-api`** (`plugin-api` + Jackson): `CliToolProvider` (extends `CliExtension`), `ExtensionTool<ToolInvocationContext>`, `ProvidedTool`, `ToolProviderContext`, `ToolInvocationContext`
 
-### Step 1: Create the Package Layout
+In this walkthrough you will build **`release-notes-extension-1.0.0.jar`**, which adds:
+- A new top-level CLI command: `kompile release-notes`
+- A new in-process chat and MCP tool: `release_notes_draft`
 
-```bash
-mkdir -p changelog-helper/bin
-```
+### Step 1: Create the Maven Project
 
 ```text
-changelog-helper/
-├── extension.json         # Strict manifest (max 1 MiB)
-└── bin/
-    └── changelog-helper   # Executable script/binary (or runnable .jar)
+release-notes-extension/
+├── pom.xml
+└── src/main/
+    ├── java/com/example/kompile/ext/
+    │   └── ReleaseNotesExtension.java
+    └── resources/META-INF/services/
+        └── ai.kompile.cli.plugin.api.CliExtension
 ```
 
-### Step 2: Write `extension.json`
+`pom.xml`:
 
-Create `changelog-helper/extension.json`:
+```xml
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.example.kompile</groupId>
+  <artifactId>release-notes-extension</artifactId>
+  <version>1.0.0</version>
+
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <kompile.version>0.1.0-SNAPSHOT</kompile.version>
+  </properties>
+
+  <dependencies>
+    <!-- Provided by kompile-cli.jar at runtime -->
+    <dependency>
+      <groupId>ai.kompile</groupId>
+      <artifactId>kompile-cli-plugin-api</artifactId>
+      <version>${kompile.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>ai.kompile</groupId>
+      <artifactId>kompile-cli-tool-api</artifactId>
+      <version>${kompile.version}</version>
+      <scope>provided</scope>
+    </dependency>
+  </dependencies>
+</project>
+```
+
+::: tip Third-Party Dependencies Inside Your Extension JAR
+If your extension depends on extra third-party libraries not already in `kompile-cli.jar`, shade/relocate them into your JAR with `maven-shade-plugin` while keeping `kompile-cli-plugin-api` and `kompile-cli-tool-api` at `<scope>provided</scope>`.
+:::
+
+### Step 2: Implement `CliToolProvider`
+
+Create `src/main/java/com/example/kompile/ext/ReleaseNotesExtension.java` with a public no-argument constructor so `ServiceLoader` (and GraalVM build-time discovery if you later compile a custom native image) can instantiate it:
+
+```java
+package com.example.kompile.ext;
+
+import ai.kompile.cli.main.chat.tools.ToolExecutionException;
+import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.plugin.api.CliExtensionDescriptor;
+import ai.kompile.cli.plugin.api.CliToolDescriptor;
+import ai.kompile.cli.plugin.api.tools.CliToolProvider;
+import ai.kompile.cli.plugin.api.tools.ExtensionTool;
+import ai.kompile.cli.plugin.api.tools.ProvidedTool;
+import ai.kompile.cli.plugin.api.tools.ToolInvocationContext;
+import ai.kompile.cli.plugin.api.tools.ToolProviderContext;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import picocli.CommandLine;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public final class ReleaseNotesExtension implements CliToolProvider {
+
+    private static final CliExtensionDescriptor DESCRIPTOR = new CliExtensionDescriptor(
+            "example.release-notes",
+            "1.0.0",
+            CliExtensionDescriptor.API_VERSION,
+            Set.of("release.notes"),           // capabilities provided
+            Set.of(),                          // capabilities required
+            List.of(new CliToolDescriptor("release_notes_draft", Set.of(), Map.of())),
+            Set.of("release-notes")            // declared Picocli subcommands
+    );
+
+    @Override
+    public CliExtensionDescriptor descriptor() {
+        // Must stay lightweight: never construct tools, touch files, or open sockets here.
+        return DESCRIPTOR;
+    }
+
+    @Override
+    public void registerCommands(CommandLine root) {
+        root.addSubcommand("release-notes", (Runnable) () ->
+                System.out.println("Release Notes Extension 1.0.0"));
+    }
+
+    @Override
+    public List<ProvidedTool> createTools(ToolProviderContext context) {
+        ObjectNode schema = context.objectMapper().createObjectNode();
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("version").put("type", "string")
+                .put("description", "Target release tag, e.g. v1.2.0");
+        schema.putArray("required").add("version");
+
+        ExtensionTool<ToolInvocationContext> tool = new ExtensionTool<>() {
+            @Override public String id() { return "release_notes_draft"; }
+            @Override public String description() { return "Create a release-notes Markdown template"; }
+            @Override public JsonNode parameterSchema() { return schema; }
+            @Override public String permissionKey() { return "write"; }
+
+            @Override
+            public ToolResult execute(JsonNode params, ToolInvocationContext invocation)
+                    throws ToolExecutionException {
+                invocation.checkPermission(permissionKey(), description());
+                String version = params.path("version").asText("unreleased");
+                Path target = invocation.resolvePath("RELEASE-" + version + ".md");
+                try {
+                    Files.writeString(target, "# Release " + version + "\n\n## Highlights\n\n- \n");
+                    return ToolResult.success(
+                            invocation.getSessionId(),
+                            "Wrote release-notes template to " + target,
+                            Map.of("path", target.toString()));
+                } catch (Exception e) {
+                    throw new ToolExecutionException("Failed to write release notes: " + e.getMessage(), e);
+                }
+            }
+        };
+        return List.of(new ProvidedTool(tool, false));
+    }
+}
+```
+
+### Step 3: Register the `ServiceLoader` Provider
+
+Create `src/main/resources/META-INF/services/ai.kompile.cli.plugin.api.CliExtension`:
+
+```text
+com.example.kompile.ext.ReleaseNotesExtension
+```
+
+### Step 4: Build the Physical JAR and Drop It In
+
+```bash
+mvn package
+
+# Drop into your user extensions folder (auto-loaded by bin/kompile & bin/kompile.cmd)
+mkdir -p ~/.kompile/extensions/jars
+cp target/release-notes-extension-1.0.0.jar ~/.kompile/extensions/jars/
+```
+
+On Windows PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.kompile\extensions\jars" | Out-Null
+Copy-Item target\release-notes-extension-1.0.0.jar "$env:USERPROFILE\.kompile\extensions\jars\"
+```
+
+You can also bundle team-wide JARs directly inside a JVM distribution under `<dist>/lib/extensions/*.jar` (loaded in lexicographical order alongside `lib/kompile-local-runtime.jar`).
+
+### Step 5: Verify & Run
+
+```bash
+# Confirm Kompile discovered and validated your JAR via CliExtensionCatalog
+kompile extension
+kompile extension example.release-notes --json
+
+# Run the new top-level Picocli subcommand
+kompile release-notes
+
+# Call the new in-process tool from chat or MCP stdio
+kompile chat -p "Call release_notes_draft for version v1.2.0."
+```
+
+#### Recovery Escape Hatch
+
+If a broken drop-in JAR causes a JVM startup error (such as a `NoClassDefFoundError` or bad `ServiceLoader` entry), set `KOMPILE_NO_EXTENSION_JARS=1` to bypass all drop-in JARs cleanly:
+
+```bash
+KOMPILE_NO_EXTENSION_JARS=1 kompile extension
+```
+
+#### Compiling the Same JAR Into a Custom GraalVM Native Image
+
+Because your extension implements `CliExtension` / `CliToolProvider` with a no-argument constructor and `META-INF/services/ai.kompile.cli.plugin.api.CliExtension`, you can also include the exact same Maven artifact on the build classpath of a custom Kompile distribution or GraalVM native image build without changing a single line of code.
+
+---
+
+## 4. Walkthrough B — Ship a Physical Runnable JAR for Native & JVM Binaries (`"kind": "jar"`)
+
+If your users run the **GraalVM native `kompile` binary** (where dynamic Java classloading into the native process is impossible), package your physical runnable `.jar` as a **Process Extension Package** with `"kind": "jar"`. Kompile locates a Java runtime automatically via `JavaRuntimeLocator` and runs `java -jar <package>/lib/<your-ext>.jar <args...>`.
+
+### Step 1: Package Layout
+
+```text
+changelog-jar-ext/
+├── extension.json
+└── lib/
+    └── changelog-helper-1.0.0.jar   # Executable fat JAR (with Main-Class in MANIFEST.MF)
+```
+
+### Step 2: Write `extension.json` (`"kind": "jar"`)
+
+Create `changelog-jar-ext/extension.json`:
 
 ```json
 {
@@ -105,14 +294,14 @@ Create `changelog-helper/extension.json`:
   "timeoutSeconds": 30,
   "commands": {
     "changelog": {
-      "kind": "executable",
-      "path": "bin/changelog-helper",
+      "kind": "jar",
+      "path": "lib/changelog-helper-1.0.0.jar",
       "args": ["--cli"]
     }
   },
   "mcp": {
-    "kind": "executable",
-    "path": "bin/changelog-helper",
+    "kind": "jar",
+    "path": "lib/changelog-helper-1.0.0.jar",
     "args": ["--mcp"]
   },
   "tools": [
@@ -134,346 +323,185 @@ Create `changelog-helper/extension.json`:
 }
 ```
 
-#### Manifest Validation Rules (`ProcessExtensionManifest`)
+#### Key `extension.json` Contract Rules (`ProcessExtensionManifest`)
 
 - `schemaVersion` and `apiVersion` must both be `1`.
-- `id` must match `[a-z][a-z0-9-]{0,62}`; `version` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
-- You must declare at least one entry in `commands` or `tools`.
-- `mcp` and a non-empty `tools` array **must be declared together** (you cannot declare `mcp` without `tools` or `tools` without `mcp`).
-- `timeoutSeconds` must be between `1` and `600` (default: `60`).
-- `kind` is either `"executable"` (runs directly with no JVM) or `"jar"` (runs via Kompile's Java runtime locator with `java -jar <path> <args...>`).
-- Command names in `commands` cannot collide with built-in Kompile commands (`chat`, `extension`, `spin`, `mcp`, etc.) or commands already owned by another installed extension.
-- Optional fields on the manifest (`provides`, `requires`) and on each tool (`requires`, `actionRequirements`, `conditionalCapabilities`) participate in Kompile's `CliExtensionCatalog` capability checks.
+- `id` matches `[a-z][a-z0-9-]{0,62}`; `version` matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
+- Must declare at least one command or tool; `mcp` and a non-empty `tools` array **must be declared together**.
+- `timeoutSeconds` is `1`–`600` (default `60`). CLI timeouts terminate the process tree and exit `124` (`130` on interrupt).
+- Every launch receives `KOMPILE_EXTENSION_ID`, `KOMPILE_EXTENSION_VERSION`, and `KOMPILE_EXTENSION_ROOT`.
+- **Strict MCP catalog verification:** On every tool invocation, Kompile spawns a disposable stdio child (`--mcp`), calls `initialize` and `tools/list`, and verifies that every tool declared in `extension.json` is returned with an **exact matching `inputSchema`**.
 
-### Step 3: Implement the Executable (`bin/changelog-helper`)
+### Step 3: Implement the Runnable JAR Entry Point
 
-When Kompile invokes your package:
-- **CLI mode (`kompile changelog ...`):** Kompile runs `bin/changelog-helper --cli <user-args...>` directly (no shell interpolation), inheriting stdin/stdout/stderr in the user's current working directory. If the process exceeds `timeoutSeconds`, Kompile terminates the entire process tree and returns exit code `124` (`130` if interrupted).
-- **MCP mode (`mcp__extension_changelog-helper__recent_commits`):** Each authorized tool call spawns a disposable stdio child running `bin/changelog-helper --mcp`, sends `initialize`, calls `tools/list`, **strictly verifies** that every declared tool is present with an **exact matching `inputSchema`**, and then sends `tools/call`.
-- **Environment variables injected into every launch:**
-  - `KOMPILE_EXTENSION_ID` (`changelog-helper`)
-  - `KOMPILE_EXTENSION_VERSION` (`1.0.0`)
-  - `KOMPILE_EXTENSION_ROOT` (immutable path under `~/.kompile/extensions/packages/changelog-helper/1.0.0`)
+Your `Main-Class` handles `--cli <args...>` (printing to stdout, returning an exit code) and `--mcp` (newline-delimited JSON-RPC 2.0 over stdin/stdout implementing `initialize`, `tools/list`, and `tools/call`):
 
-Create `changelog-helper/bin/changelog-helper`:
+```java
+package com.example.kompile.changelog;
 
-```python
-#!/usr/bin/env python3
-"""Dual-mode Kompile process extension: CLI subcommand (--cli) + stdio MCP (--mcp)."""
-import json
-import os
-import subprocess
-import sys
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
-# Must match extension.json inputSchema verbatim (ProcessExtensionMcpBridge verifies equality).
-TOOL_SPEC = {
-    "name": "recent_commits",
-    "description": "Return recent Git commits in the current working directory",
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "count": {
-                "type": "integer",
-                "description": "Number of commits to return (1-50)",
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+public final class ChangelogMain {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    // Must match extension.json inputSchema verbatim.
+    private static final String TOOL_SCHEMA_JSON = """
+            {
+              "type": "object",
+              "properties": {
+                "count": {
+                  "type": "integer",
+                  "description": "Number of commits to return (1-50)"
+                }
+              },
+              "required": ["count"]
             }
-        },
-        "required": ["count"],
-    },
+            """;
+
+    public static void main(String[] args) throws Exception {
+        if (args.length > 0 && "--mcp".equals(args[0])) {
+            runMcp();
+            return;
+        }
+        int count = 10;
+        for (int i = 0; i < args.length - 1; i++) {
+            if ("--count".equals(args[i])) count = Integer.parseInt(args[i + 1]);
+        }
+        System.out.println(gitLog(count));
+    }
+
+    private static String gitLog(int count) throws Exception {
+        int bounded = Math.max(1, Math.min(count, 50));
+        Process p = new ProcessBuilder("git", "log", "-n" + bounded, "--pretty=format:%h %cs %s")
+                .redirectErrorStream(true).start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        if (p.waitFor() != 0) throw new IllegalStateException(out.isEmpty() ? "git log failed" : out);
+        return out.isEmpty() ? "(no commits)" : out;
+    }
+
+    private static void runMcp() throws Exception {
+        JsonNode schema = MAPPER.readTree(TOOL_SCHEMA_JSON);
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                JsonNode req = MAPPER.readTree(line);
+                String method = req.path("method").asText("");
+                JsonNode id = req.get("id");
+
+                if ("initialize".equals(method)) {
+                    ObjectNode res = MAPPER.createObjectNode();
+                    res.put("protocolVersion", "2024-11-05");
+                    res.putObject("capabilities").putObject("tools");
+                    res.putObject("serverInfo").put("name", "changelog-helper").put("version", "1.0.0");
+                    reply(id, res, null);
+                } else if ("notifications/initialized".equals(method)) {
+                    continue;
+                } else if ("tools/list".equals(method)) {
+                    ObjectNode res = MAPPER.createObjectNode();
+                    ObjectNode tool = res.putArray("tools").addObject();
+                    tool.put("name", "recent_commits");
+                    tool.put("description", "Return recent Git commits in the current working directory");
+                    tool.set("inputSchema", schema);
+                    reply(id, res, null);
+                } else if ("tools/call".equals(method)) {
+                    int count = req.path("params").path("arguments").path("count").asInt(10);
+                    ObjectNode res = MAPPER.createObjectNode();
+                    try {
+                        res.putArray("content").addObject().put("type", "text").put("text", gitLog(count));
+                    } catch (Exception e) {
+                        res.put("isError", true);
+                        res.putArray("content").addObject().put("type", "text").put("text", e.getMessage());
+                    }
+                    reply(id, res, null);
+                } else if (id != null) {
+                    ObjectNode err = MAPPER.createObjectNode()
+                            .put("code", -32601).put("message", "Unknown method: " + method);
+                    reply(id, null, err);
+                }
+            }
+        }
+    }
+
+    private static void reply(JsonNode id, JsonNode result, JsonNode error) throws Exception {
+        ObjectNode msg = MAPPER.createObjectNode().put("jsonrpc", "2.0");
+        msg.set("id", id);
+        if (error != null) msg.set("error", error);
+        else msg.set("result", result);
+        System.out.println(MAPPER.writeValueAsString(msg));
+        System.out.flush();
+    }
 }
-
-
-def git_commits(count: int) -> str:
-    bounded = max(1, min(int(count), 50))
-    proc = subprocess.run(
-        ["git", "log", f"-n{bounded}", "--pretty=format:%h %cs %s"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "git log failed")
-    return proc.stdout.strip() or "(no commits)"
-
-
-def run_cli(args: list[str]) -> int:
-    count = 10
-    if "--count" in args:
-        idx = args.index("--count")
-        if idx + 1 < len(args):
-            count = int(args[idx + 1])
-    ext_ver = os.environ.get("KOMPILE_EXTENSION_VERSION", "dev")
-    try:
-        print(f"# Recent commits (changelog-helper {ext_ver})")
-        print(git_commits(count))
-        return 0
-    except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-
-
-def reply(req_id, result=None, error=None) -> None:
-    msg = {"jsonrpc": "2.0", "id": req_id}
-    if error is not None:
-        msg["error"] = error
-    else:
-        msg["result"] = result
-    sys.stdout.write(json.dumps(msg) + "\n")
-    sys.stdout.flush()
-
-
-def run_mcp() -> int:
-    for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
-            continue
-        req = json.loads(raw)
-        method = req.get("method")
-        req_id = req.get("id")
-
-        if method == "initialize":
-            reply(req_id, {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "changelog-helper", "version": "1.0.0"},
-            })
-        elif method == "notifications/initialized":
-            continue
-        elif method == "tools/list":
-            reply(req_id, {"tools": [TOOL_SPEC]})
-        elif method == "tools/call":
-            args = req.get("params", {}).get("arguments", {})
-            try:
-                text = git_commits(args.get("count", 10))
-                reply(req_id, {"content": [{"type": "text", "text": text}]})
-            except Exception as exc:
-                reply(req_id, {
-                    "isError": True,
-                    "content": [{"type": "text", "text": str(exc)}],
-                })
-        elif req_id is not None:
-            reply(req_id, error={"code": -32601, "message": f"Unknown method: {method}"})
-    return 0
-
-
-if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else "--cli"
-    if mode == "--mcp":
-        sys.exit(run_mcp())
-    sys.exit(run_cli(sys.argv[2:]))
 ```
 
-Make it executable:
+### Step 4: Install, Package, Distribute & Upgrade
 
 ```bash
-chmod +x changelog-helper/bin/changelog-helper
-```
+# Install directly from the local directory (no code runs during installation)
+kompile extension install ./changelog-jar-ext
 
-::: tip Using a Runnable JAR Instead of a Script/Binary
-If you prefer shipping a Java fat JAR, set `"kind": "jar"` and `"path": "lib/my-extension.jar"`. Kompile locates Java automatically via `JavaRuntimeLocator` and runs `<java> -jar <root>/lib/my-extension.jar <args...>`.
-:::
-
-### Step 4: Install, Inspect & Test Your Extension
-
-```bash
-# Install from the local directory (no code runs during installation)
-kompile extension install ./changelog-helper
-
-# Verify it is now part of the composed extension catalog
-kompile extension
+# Verify it appears in the catalog alongside built-in extensions
 kompile extension inspect changelog-helper --json
-```
 
-Look for `"composition": "compiled-and-installed-process"` in `--json` output, with `commands: ["changelog"]` and `tools: ["mcp__extension_changelog-helper__recent_commits"]`.
-
-Now test both surfaces in a new session:
-
-```bash
-# 1. Test the new top-level CLI subcommand
+# Test both the CLI subcommand and the exported MCP tool
 kompile changelog --count 5
+kompile chat -p "Use mcp__extension_changelog-helper__recent_commits with count 5."
 
-# 2. Test the MCP tool in chat (permission key: mcp.extension-changelog-helper)
-kompile chat -p "Use mcp__extension_changelog-helper__recent_commits with count 5 and summarize the latest work."
-```
-
-### Step 5: Package, Hash, Distribute & Upgrade
-
-To share your extension with teammates or host it in a Kompile artifact source (`blob-store`/S3, GitHub Releases, or a shared directory), zip the contents with `extension.json` at the archive root:
-
-```bash
-(cd changelog-helper && zip -r ../changelog-helper-1.0.0.zip .)
+# Zip and hash for distribution (extension.json at archive root)
+(cd changelog-jar-ext && zip -r ../changelog-helper-1.0.0.zip .)
 sha256sum changelog-helper-1.0.0.zip
-```
 
-Teammates can install with integrity verification, upgrade atomically, or pull from a configured source:
-
-```bash
-# Install from a verified .zip archive or HTTPS URL
+# Install with SHA-256 verification, pull from a source, upgrade, or deactivate
 kompile extension install ./changelog-helper-1.0.0.zip --sha256 <64-hex-chars>
-kompile extension install https://releases.example.com/changelog-helper-1.0.0.zip --sha256 <64-hex-chars>
-
-# Or install from a configured Kompile source
 kompile extension install --from-source team-artifacts changelog-helper
-
-# Upgrade to a new immutable version (bump "version" in extension.json first)
 kompile extension install ./changelog-helper-1.1.0.zip --sha256 <64-hex-chars> --replace
-
-# Deactivate cleanly (retains immutable payloads for any already-running sessions)
 kompile extension remove changelog-helper
 ```
 
-Inside `kompile chat`, you can run the same management commands with `/extension`, `/extension install ...`, `/extension inspect <id>`, and `/extension remove <id>`.
+Inside `kompile chat`, manage packages interactively with `/extension`, `/extension install ...`, `/extension inspect <id>`, and `/extension remove <id>`.
 
 #### Security & Recovery Guarantees
 
-- **Zero code execution on install:** Payloads are validated and copied into immutable `~/.kompile/extensions/packages/<id>/<version>/` directories, then activated atomically via `installed.json`. Kompile never auto-discovers extensions from the current working directory.
-- **Strict archive limits:** `.zip` installs reject symlinks, absolute paths, `..` traversal, > 4,096 entries, and > 512 MiB uncompressed payloads.
-- **Permission & enforcer integration:** Every exported MCP tool is annotated `WRITE`, gated by permission key `mcp.extension-<id>`, evaluated by the shell-mandate policy, and blocked from recursively launching another process extension inside a custom MCP child.
-- **Always-recoverable removal:** `kompile extension remove <id>` boots compiled commands only — even if a broken extension prevents normal startup, you can always deactivate it cleanly.
+- **Zero code execution on install:** Payloads are validated and copied into immutable `~/.kompile/extensions/packages/<id>/<version>/` directories, then activated atomically in `installed.json`.
+- **Archive safety:** `.zip` installs reject symlinks, absolute paths, `..` traversal, > 4,096 entries, and > 512 MiB uncompressed payloads.
+- **Permission & enforcer gating:** Exported MCP tools are annotated `WRITE`, gated by permission key `mcp.extension-<id>`, evaluated by the shell-mandate policy, and blocked from recursively launching another process extension inside a custom MCP child.
+- **Always-recoverable removal:** `kompile extension remove <id>` runs compiled commands only and bypasses drop-in JARs so you can always deactivate a broken extension cleanly.
 
 ---
 
-## 4. Walkthrough B — Create a Compiled Java Plugin SPI Extension
+## 5. Non-Java Process Extensions (`"kind": "executable"`)
 
-When you are building a custom Kompile distribution or native image and want **in-process Java commands and tools** without spawning subprocesses, implement Kompile's lightweight SPI modules. Neither module pulls in `kompile-cli-main`, graph engines, or JNI:
-
-- **`kompile-cli-plugin-api`** (JDK + Picocli): `CliExtension`, `CliExtensionDescriptor`, `CliToolDescriptor`, `CliExtensionCatalog`
-- **`kompile-cli-tool-api`** (`plugin-api` + Jackson): `CliToolProvider` (extends `CliExtension`), `ExtensionTool<ToolInvocationContext>`, `ProvidedTool`, `ToolProviderContext`, `ToolInvocationContext`
-
-### Step 1: Add the SPI Dependencies
-
-Add `kompile-cli-plugin-api` and `kompile-cli-tool-api` to your extension module's `pom.xml`:
-
-```xml
-<dependencies>
-  <dependency>
-    <groupId>ai.kompile</groupId>
-    <artifactId>kompile-cli-plugin-api</artifactId>
-    <version>${kompile.version}</version>
-  </dependency>
-  <dependency>
-    <groupId>ai.kompile</groupId>
-    <artifactId>kompile-cli-tool-api</artifactId>
-    <version>${kompile.version}</version>
-  </dependency>
-</dependencies>
-```
-
-### Step 2: Implement `CliToolProvider`
-
-Provide a public class with a no-argument constructor for `ServiceLoader` (and GraalVM build-time discovery):
-
-```java
-package com.example.kompile.ext;
-
-import ai.kompile.cli.main.chat.tools.ToolExecutionException;
-import ai.kompile.cli.main.chat.tools.ToolResult;
-import ai.kompile.cli.plugin.api.CliExtensionDescriptor;
-import ai.kompile.cli.plugin.api.CliToolDescriptor;
-import ai.kompile.cli.plugin.api.tools.CliToolProvider;
-import ai.kompile.cli.plugin.api.tools.ExtensionTool;
-import ai.kompile.cli.plugin.api.tools.ProvidedTool;
-import ai.kompile.cli.plugin.api.tools.ToolInvocationContext;
-import ai.kompile.cli.plugin.api.tools.ToolProviderContext;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import picocli.CommandLine;
-
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
-public final class ReleaseNotesExtension implements CliToolProvider {
-
-    private static final CliExtensionDescriptor DESCRIPTOR = new CliExtensionDescriptor(
-            "example.release-notes",
-            "1.0.0",
-            CliExtensionDescriptor.API_VERSION,
-            Set.of("release.notes"),           // capabilities provided
-            Set.of(),                          // capabilities required
-            List.of(new CliToolDescriptor("release_notes_draft", Set.of(), Map.of())),
-            Set.of("release-notes")            // declared Picocli subcommands
-    );
-
-    @Override
-    public CliExtensionDescriptor descriptor() {
-        // Must stay lightweight: never construct tools, open files, or call services here.
-        return DESCRIPTOR;
-    }
-
-    @Override
-    public void registerCommands(CommandLine root) {
-        root.addSubcommand("release-notes", (Runnable) () ->
-                System.out.println("Release Notes Extension 1.0.0"));
-    }
-
-    @Override
-    public List<ProvidedTool> createTools(ToolProviderContext context) {
-        ObjectNode schema = context.objectMapper().createObjectNode();
-        schema.put("type", "object");
-        ObjectNode props = schema.putObject("properties");
-        props.putObject("version").put("type", "string")
-                .put("description", "Target release tag, e.g. v1.2.0");
-        schema.putArray("required").add("version");
-
-        ExtensionTool<ToolInvocationContext> tool = new ExtensionTool<>() {
-            @Override public String id() { return "release_notes_draft"; }
-            @Override public String description() { return "Generate a release-notes template file"; }
-            @Override public JsonNode parameterSchema() { return schema; }
-            @Override public String permissionKey() { return "write"; }
-
-            @Override
-            public ToolResult execute(JsonNode params, ToolInvocationContext invocation)
-                    throws ToolExecutionException {
-                invocation.checkPermission(permissionKey(), description());
-                String version = params.path("version").asText("unreleased");
-                var target = invocation.resolvePath("RELEASE-" + version + ".md");
-                return ToolResult.success(
-                        invocation.getSessionId(),
-                        "Prepared release-notes path for " + version,
-                        Map.of("path", target.toString()));
-            }
-        };
-        return List.of(new ProvidedTool(tool, false));
-    }
-}
-```
-
-### Step 3: Register via `ServiceLoader`
-
-Create `src/main/resources/META-INF/services/ai.kompile.cli.plugin.api.CliExtension`:
-
-```text
-com.example.kompile.ext.ReleaseNotesExtension
-```
-
-### Step 4: Compose & Verify
-
-Include your extension JAR on the build classpath of your custom CLI or native image. At startup, `CliExtensionCatalog` validates your descriptor (checking API version, duplicate IDs, required capabilities, and unique tool/command ownership) **before** `createTools(...)` is ever called. Run `kompile extension example.release-notes --json` to confirm it is composed alongside the six built-in extensions.
+To ship a zero-JVM extension written in Python, Go, Rust, Node, or shell, use the exact same `extension.json` schema from Section 4 with `"kind": "executable"` and `"path": "bin/my-tool"` (with `chmod +x`). Kompile runs the binary directly with literal argv (no shell interpolation) and identical `KOMPILE_EXTENSION_*` environment variables and MCP `tools/list` verification.
 
 ---
 
-## 5. Quick Alternatives When You Don't Need a Full Extension
-
-If you only need a single tool or persona behavior rather than a reusable CLI subcommand + tool package:
+## 6. Quick Alternatives When You Don't Need a Full Extension
 
 - **One-off shell or HTTP tool:** Drop a `.json` file into `.kompile/tools/` (project) or `~/.kompile/tools/` (user) and enable it with `activate_tools(["custom"])`. See **[Declarative Custom Tools](../cli/extensions.md#4-declarative-custom-tools-kompile-tools-kompile-tools)**.
 - **Existing MCP server:** Connect any stdio, HTTP, or SSE server with `kompile mcp add`. See **[Custom MCP Servers](../mcp/custom-servers.md)**.
-- **Repeatable workflow or persona:** Add Markdown skills (`.kompile/skills/`), roles (`.kompile/roles/`), or deterministic pre/post tool hooks (`.kompile/hooks.json`).
-- **Complete installable persona:** Bundle prompts, tools, hooks, and optional local models into a signed `.kspin` with **[Building a Kompile Spin](./spin-walkthrough.md)**.
+- **Complete installable persona:** Bundle prompts, skills, bundled MCP tools, hooks, and optional local models into a signed `.kspin` with **[Building a Kompile Spin](./spin-walkthrough.md)**.
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Error / Symptom | Cause | Fix |
 | --- | --- | --- |
+| Drop-in JAR in `~/.kompile/extensions/jars/` didn't load | Running a **GraalVM native** `kompile` binary, or missing `META-INF/services/ai.kompile.cli.plugin.api.CliExtension` | Drop-in SPI JARs load in JVM mode (`cli-harness-any` / `kompile.sh` / `kompile.cmd`); for native binaries, package as `"kind": "jar"` in `extension.json` (Section 4) |
+| Drop-in SPI JAR crashes JVM startup | Broken class, missing transitive dependency, or bad `ServiceLoader` entry | Run with `KOMPILE_NO_EXTENSION_JARS=1` and remove or fix the offending `.jar` in `~/.kompile/extensions/jars/` |
 | `Extension MCP input schema mismatch: <tool>` | Subprocess `tools/list` returned a different `inputSchema` than `extension.json` | Ensure the JSON schema in `tools/list` matches `extension.json` verbatim |
 | `Declared extension MCP tool is missing: <tool>` | Subprocess omitted a tool listed in `extension.json` | Return every declared tool from `tools/list` |
 | `mcp and nonempty tools must be declared together` | Manifest defined `mcp` with empty `tools`, or `tools` without `mcp` | Declare both `mcp` and at least one tool, or omit both for a CLI-only extension |
-| `Launch file is not executable` | `"kind": "executable"` script lacks execute permissions | Run `chmod +x bin/<script>` before installing or zipping |
-| `Extension command conflicts with host command` | A key in `commands` matches a built-in Kompile command | Rename the subcommand in `extension.json` |
-| `Extension command exceeded N seconds` (exit `124`) | Subprocess ran longer than `timeoutSeconds` | Raise `timeoutSeconds` (up to `600`) or speed up the command |
-| Broken extension interferes with normal commands | Faulty installed package | Run `kompile extension remove <id>` (always runs compiled commands only) |
+| `Jar launch requires a readable .jar file` | `"kind": "jar"` path does not end with `.jar` or file is missing | Check `"path": "lib/<name>.jar"` relative to `extension.json` |
+| `Extension command conflicts with host command` | A key in `commands` matches a built-in Kompile command | Rename the subcommand in `extension.json` or `CliExtensionDescriptor` |
+| Broken process extension blocks normal commands | Faulty installed package | Run `kompile extension remove <id>` (always runs compiled commands only) |
 
 ---
 
