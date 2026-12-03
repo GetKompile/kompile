@@ -4,6 +4,9 @@ Kompile's **Web Harness** gives you a multi-project browser interface — live s
 
 Every prompt, Enforcer rule, Judge verdict, permission check, failover ladder, and tool call still executes inside the real `kompile` CLI harness. The web server is strictly a thin transport, replay buffer, and UI shell over it.
 
+> [!TIP]
+> **Deciding whether to start in the terminal or the browser?** See the companion getting-started guide: **[CLI vs. Web Harness](../getting-started/cli-vs-web.md)**.
+
 ---
 
 ## Slim vs. full persona packaging
