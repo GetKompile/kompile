@@ -66,6 +66,7 @@ A primary goal of `kompile-harness` is helping an agent translate what you ask f
 | Static edit verification | `lsp action=check file_paths=[...]` (fail-closed) | Assuming edits compile |
 | Builds & tests | `build` tool (provenance + automatic `TestMilestoneCapture`) | Raw `mvn`/`gradle`/`npm`/`cargo`/`pytest` in `bash` |
 | Long-running commands | `process action=launch` with `monitor=true` | Shell `sleep` loops, `timeout`, private `flock` |
+| Multi-agent locks & peer messaging | `edit_coordinator` (file locks, named FIFO locks, RAM/GPU lanes, durable message bus) | Uncoordinated concurrent edits, ad-hoc lock files, polling peers |
 | Reusable scripts | `script_manager` + `script` (`cache_results=true`) | One-off `python3 -c` / `node -e` |
 | Memory, history & reporting | `memory`, `semantic_memory`, `transcript_search`, `diff_index`, `todowrite`, `progress` | Ad-hoc scratch files |
 
@@ -73,6 +74,7 @@ A primary goal of `kompile-harness` is helping an agent translate what you ask f
 
 ## Related guides
 
+- [Edit Coordinator & Message Bus](./edit-coordinator-message-bus.md) — How multi-agent locks, durable mailboxes, wakes, and `CoordinationMessageMandate` work
 - [Skills & Skill Manager (`skill_manager`)](./skill-manager.md) — How skills, layouts, precedence, and cross-CLI scanning work
 - [Standard Daily Workflow](../getting-started/daily-workflow.md) — Growing skills, scripts, roles, and subagent controls over real sessions
 - [First-Party Skills Packaging](../first-party-skills.md) — How `skills/` packages ship inside Kompile distributions
