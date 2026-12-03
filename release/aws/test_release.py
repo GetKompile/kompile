@@ -2609,6 +2609,11 @@ class GithubWorkflowParityTest(unittest.TestCase):
         release = (workflows / "release.yml").read_text(encoding="utf-8")
         self.assertIn("JAVA_PLATFORMS=linux-arm64,windows-x86_64,macosx-arm64", release)
         self.assertIn(
+            "matrix.os_id == 'macosx' && '-Dkompile.native.xmx=5g -Dkompile.cli.native.xmx=5g'",
+            release,
+        )
+        self.assertNotIn("matrix.os_id == 'macos'", release)
+        self.assertIn(
             "needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot]",
             release,
         )
