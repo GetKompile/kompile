@@ -112,10 +112,12 @@ export default defineConfig({
         items: [
           { text: 'Why Kompile Is Opinionated', link: '/concepts/opinionated-harness' },
           { text: 'CLI Harness (TUI & Config)', link: '/concepts/cli-harness' },
+          { text: 'How the Chat REPL Works', link: '/concepts/chat-repl' },
           { text: 'Web Harness', link: '/concepts/web-harness' },
           { text: 'Embeddable Mobile Harness (C ABI)', link: '/concepts/mobile-embeddable-harness' },
           { text: 'Import & Resume', link: '/concepts/import-and-resume' },
           { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
+          { text: 'Edit Coordinator & Message Bus', link: '/concepts/edit-coordinator-message-bus' },
           { text: 'Persistent Memory', link: '/concepts/memory' },
           { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
           { text: 'The Enforcer', link: '/concepts/enforcer' },
