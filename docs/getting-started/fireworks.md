@@ -1,0 +1,89 @@
+# Quickstart for Fireworks AI Users
+
+Fireworks AI delivers ultra-low-latency serving for open-weight coding and reasoning models over the OpenAI Chat Completions protocol (`https://api.fireworks.ai/inference/v1`). Kompile connects to Fireworks natively (`fireworks` provider) with live model discovery and full harness capabilities — Enforcer, Judge, Subagents, LSP, code indexing, and cost tracking.
+
+## 1. Authenticate (important: managed store only)
+
+> [!IMPORTANT]
+> Fireworks keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `FIREWORKS_API_KEY` environment-variable fallback (`FireworksChatProvider`). Always register your key once with `kompile auth login fireworks`.
+
+```bash
+# Option A: Interactive masked prompt (recommended)
+kompile auth login fireworks
+
+# Option B: Pipe from stdin (CI / scripts)
+printf '%s\n' "$FIREWORKS_API_KEY" | kompile auth login fireworks --stdin
+
+# Option C: Store a reference to an environment variable you manage yourself
+export FIREWORKS_API_KEY="fw_..."
+kompile auth login fireworks --from-env FIREWORKS_API_KEY
+```
+
+Verify your stored credential (or manage multiple accounts):
+
+```bash
+kompile auth login fireworks --name team --no-switch
+kompile auth list
+```
+
+---
+
+## 2. Discover models & start chatting
+
+Kompile queries `https://api.fireworks.ai/inference/v1/models` live and caches the last-known-good catalog in `~/.kompile/cache/model-catalogs.json`. Because Fireworks model IDs use full account paths (`accounts/fireworks/models/...`), the interactive picker is the fastest way to pick a model on your first run:
+
+```bash
+cd /path/to/your/repo
+
+# Interactive setup wizard — picks Fireworks and lists live models
+kompile chat --setup
+```
+
+Once you know the exact Fireworks model ID (or your own deployed fine-tune path), launch directly:
+
+```bash
+kompile chat --provider fireworks \
+  --model accounts/fireworks/models/deepseek-v3p1
+
+# Pin a named credential to a single terminal session
+kompile chat --provider fireworks \
+  --model accounts/fireworks/models/deepseek-v3p1 \
+  --credential team --auth-scope session
+```
+
+Switch models mid-session at any time with `/model`.
+
+### Non-interactive / CI turns
+
+```bash
+kompile chat --provider fireworks \
+  --model accounts/fireworks/models/deepseek-v3p1 \
+  --prompt "Review the diff in src/ and list any missing null checks" \
+  --output-format stream-json
+```
+
+---
+
+## 3. Where Fireworks shines in Kompile
+
+Fireworks' high token throughput makes it especially effective in three Kompile patterns:
+
+- **Fast edit-test-fix coding loops**: Rapid tool-call turnaround when iterating across `read`, `edit`, `lsp action=check`, and `build`.
+- **Parallel subagent fan-out (`multi_task` / `quorum_task`)**: Spawn multiple Fireworks workers in parallel to audit modules, write tests, or cross-check findings without hitting slow queue times.
+- **High-speed background Judge**: Configure a fast Fireworks model to evaluate tool calls and completion criteria in [The Judge](../concepts/judge.md) while keeping a frontier model as your lead.
+
+Use `/workflow` inside `kompile chat` to assign Fireworks models to worker or reviewer roles alongside another provider — see [Interactive Workflows](../cli/workflows.md).
+
+---
+
+## Common gotchas
+
+- **"No credential found" even with `FIREWORKS_API_KEY` exported**: By design, `FireworksChatProvider` does not read ambient environment variables automatically. Run `kompile auth login fireworks --from-env FIREWORKS_API_KEY` (or `kompile auth login fireworks`) once so Kompile's credential store knows about it.
+- **Custom / dedicated Fireworks deployments**: Use the full model resource path shown in your Fireworks console (e.g., `accounts/<your-account>/deployedModels/<id>`), or override the endpoint with `--base-url` if using a private proxy.
+- **Keep Kompile tools enabled**: Open-weight models perform dramatically better when reading targeted line ranges (`read`, `grep`, `code_search`, `lsp`) instead of dumping whole files via shell commands — Kompile's [Enforcer](../concepts/enforcer.md) nudges the model onto those dedicated tools automatically.
+
+## Next steps
+
+- [Quickstarts by Audience](./quickstarts.md)
+- [Why Kompile Is Opinionated](../concepts/opinionated-harness.md)
+- [Subagents & Orchestration](../concepts/subagents.md) and [Cost & Quota Estimation](../concepts/cost-estimation.md)

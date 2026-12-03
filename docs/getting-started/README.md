@@ -3,6 +3,8 @@
 This guide walks you through four real scenarios, from simplest to most
 involved. Pick the one that matches what you want to do.
 
+> **Looking for a setup tailored to your agent or API provider?** Jump straight to **[Quickstarts by Audience](./quickstarts.md)** for **[Codex](./codex.md)**, **[Claude](./claude.md)**, **[Antigravity (`agy`)](./antigravity.md)**, **[OpenRouter](./openrouter.md)**, **[Fireworks AI](./fireworks.md)**, and **[Together AI](./together.md)**.
+
 ## Scenario 1: Chat with your documents (fastest path)
 
 You have a folder of PDFs, Word docs, or text files and you want to ask

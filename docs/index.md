@@ -61,6 +61,7 @@ features:
 
 ## Next steps
 
+- Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
 - Read the **[Harness Deep Dive](/concepts/opinionated-harness)** to understand Kompile's opinionated design: **[The Enforcer](/concepts/enforcer)**, **[The Judge](/concepts/judge)**, **[Subagents](/concepts/subagents)**, **[Auditing](/concepts/auditing)**, and **[Cost & Quota Estimation](/concepts/cost-estimation)**.
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
