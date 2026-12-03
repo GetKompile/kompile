@@ -14,6 +14,7 @@ The `kompile` CLI is the main entry point for everything: project management, bu
 | `kompile build app` | Generate RAG applications from presets or custom module selection |
 | `kompile build dist` | Build canonical platform distribution archives |
 | [`kompile spin`](spins.md) | Build installable personas with prompts, MCP tools, and optional models |
+| [`kompile extension`](extensions.md) | Install and inspect process extensions, Java plugin SPI, custom tools, skills, roles, and hooks |
 | [`kompile chat`](chat.md) | Direct LLM chat, server-connected RAG chat, or agent passthrough |
 | [`/` Slash Commands](slash-commands.md) | Complete reference of interactive `/commands` inside chat & passthrough |
 | [Interactive Workflows](workflows.md) | Workflow teams, subagent delegation, loops, judge audits, resource admission, GC |
