@@ -237,5 +237,5 @@ Claude-style deterministic tool hooks run before or after tool calls to enforce 
 
 ## 7. Spins & Runtime Overlays
 
-- **Spins (`kompile spin`)** package prompts, skills, MCP tool configurations, and optional local models into a self-contained installable persona distribution. See **[Spins](spins.md)**.
+- **Spins (`kompile spin`)** package prompts, skills, MCP tool configurations, declarative custom tools, and optional local models into a self-contained installable persona distribution. Follow the end-to-end **[Building a Kompile Spin Walkthrough](../getting-started/spin-walkthrough.md)** or read the **[Spins Reference](spins.md)**.
 - **Local Runtime Overlay (`kompile install local-runtime`)** adds `lib/kompile-local-runtime.jar` (local embeddings, dense retrieval, and graph reasoning) onto a slim `cli-harness` installation while preserving base updates and release channels.
