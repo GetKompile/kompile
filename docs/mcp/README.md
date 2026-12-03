@@ -196,33 +196,20 @@ trust behavior, tool filtering, examples, and the open-source harness comparison
 
 ## Tool profiles
 
-| Profile | Tools | Use case |
-|---------|-------|----------|
-| `minimal` | 5 | read, grep, glob, list, bash |
-| `explore` | 10 | Read-only + code intelligence |
-| `core` | 15 | File I/O + search + workflow |
-| `full` | ~44 | Everything below |
+| Profile | Included scope | Use case |
+|---------|----------------|----------|
+| `minimal` | 5 tools (`read`, `file_context`, `grep`, `glob`, `list`) | Ultra-lightweight read-only inspection (~1k tokens) |
+| `explore` | 15 tools (read/grep batch, `explore`, `code_search`, `local_code_index`, `code_graph`, `graph_search`, `graph_reasoning_query`, `fetch_result*`) | Read-only codebase + graph intelligence (~2.5k tokens) |
+| `core` | ~28 tools (file I/O + batch/draft/patch, search, `bash`, todos, `progress`, `memory`, `incident`, web, custom MCP gateway) | Day-to-day coding (~3k tokens) |
+| `full` *(default)* | ~100 tools across 16 dynamic groups via `activate_tools` | Full harness, graph reasoning, crawl pipelines, delegation, and ops |
 
-## Full tool set
+Schema verbosity is controlled separately with `--schema-level=compact|aggressive|moderate|none` (default: `compact`).
 
-| Category | Tools |
-|----------|-------|
-| File I/O | `read`, `write`, `edit`, `patch` |
-| Search | `grep`, `glob`, `list`, `explore` |
-| Execution | `bash`, `process` |
-| Network | `webfetch`, `websearch`, `browser` (CDP-based) |
-| Workflow | `todowrite`, `todoread` |
-| Knowledge | `knowledge_search`, `knowledge_status`, `rag_search`, `graph_rag_search`, `semantic_memory`, `memory`, `transcript_search` |
-| Crawl | `crawl_discover`, `crawl_documents`, `crawl_source`, `crawl_control`, `crawl_result` |
-| Subprocess watchdog | `subprocess_watchdog` (local crawl admission plus tracking/limits for pooled children) |
-| Code | `code_search`, `code_graph`, `local_code_index`, `tool_call_catalog` |
-| Edit history | `diff_index` (search, filter, and sort old/new text and unified diffs) |
-| Insights | `insights` (read-only: judge flags and overrides, tool-call counts and latency, test-milestone pass rates, crawl jobs and knowledge bases, and the relations around a knowledge-graph node; ask in plain words, get a table with sparklines or a small graph, from the project or from the crawl manager and app the session uses) |
-| Delegation | `task` (single subagent), `multi_task` (parallel), `quorum_task` (consensus voting) |
-| Coordination | `edit_coordinator`, `file_activity` (file watcher for multi-agent) |
-| Config | `project_config`, `enforcer_config`, `role_manager`, `skill_manager`, `config_archive` |
+## Full tool set & dynamic groups
 
-Any tool can run asynchronously with `_background: true` -- returns a task ID immediately, use `poll` to check status later.
+To keep prompt overhead low, `full` mode starts with a small always-active core set plus `activate_tools`, which loads specialized groups on demand (`files`, `code`, `workflow`, `web`, `integrations`, `process`, `delegation`, `history`, `memory`, `crawl`, `graph_query`, `graph_analysis`, `graph_write`, `evaluation`, `other`, `custom`).
+
+See the complete **[MCP Tool Reference](tools.md)** for every tool, group, profile, `ref:ID` result caching (`fetch_result` / `fetch_result_batch`), and async execution (`_background: true` + `poll`).
 
 ### Pause a resource-blocked agent
 
