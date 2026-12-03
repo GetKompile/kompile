@@ -596,6 +596,8 @@
                                 <buildArg>--features=ai.kompile.cli.main.lsp.graal.Lsp4jFeature</buildArg>
                                 <!-- Bulk-register POI's XMLBeans schema types, which XMLBeans loads reflectively. -->
                                 <buildArg>--features=ai.kompile.cli.main.project.graal.PoiOoxmlFeature</buildArg>
+                                <!-- Auto-register ai.kompile.* Jackson POJOs, records, and Picocli commands. -->
+                                <buildArg>--features=ai.kompile.cli.main.graal.KompileJacksonReflectionFeature</buildArg>
                             </buildArgs>
                         </configuration>
                     </plugin>
