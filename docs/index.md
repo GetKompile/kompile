@@ -26,9 +26,9 @@ features:
     link: /cli/
     linkText: Explore the CLI
   - title: Knowledge Graphs & Grounded Reasoning
-    details: Crawl PDFs, codebases, Slack, Confluence, Jira, and Office docs into structured knowledge graphs with probabilistic reasoning, fact sheets, and verifiable derivation trails.
-    link: /concepts/knowledge-graphs
-    linkText: How graphs work
+    details: Crawl PDFs, codebases, Slack, Confluence, Jira, and Office docs into portable .kgraph knowledge graphs with OWL-RL/fuzzy types, Datalog, PSL, MEBN, KGE, and verifiable derivation trails.
+    link: /concepts/graphs-and-reasoning
+    linkText: How graphs & reasoning work
   - title: MCP Tooling & Agent Passthrough
     details: Inject RAG search, graph reasoning, semantic code index, and persistent memory into Claude Code, Codex, Antigravity (agy), GitHub Copilot, OpenCode, or Kompile's own agentic chat.
     link: /mcp/
@@ -63,7 +63,7 @@ features:
 
 - Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[GitHub Copilot](/getting-started/github-copilot)**, **[OpenCode](/getting-started/opencode)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
-- Read the **[Harness Deep Dive](/concepts/opinionated-harness)** to understand Kompile's opinionated design: **[Persistent Memory](/concepts/memory)**, **[The Enforcer](/concepts/enforcer)**, **[The Judge](/concepts/judge)**, **[Subagents](/concepts/subagents)**, **[Auditing](/concepts/auditing)**, and **[Cost & Quota Estimation](/concepts/cost-estimation)**.
+- Read the **[Harness Deep Dive](/concepts/opinionated-harness)** to understand Kompile's opinionated design: **[Persistent Memory](/concepts/memory)**, **[Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning)**, **[The Enforcer](/concepts/enforcer)**, **[The Judge](/concepts/judge)**, **[Subagents](/concepts/subagents)**, **[Auditing](/concepts/auditing)**, and **[Cost & Quota Estimation](/concepts/cost-estimation)**.
 - Explore Kompile's **[Coding Tools](/coding/)**: **[LSP & Edit Verification Gate](/coding/lsp)**, **[Local Code Index & Code Graph](/coding/code-index)**, **[Languages & Required Tools](/coding/languages)**, and **[File Context, Notes & Activity](/coding/file-context)**.
 - Run models on your own hardware with **[Local Models & `local-runtime`](/local-models/)**, see **[How the Local Runtime Works](/local-models/runtime-architecture)** (platform spins, DSP, compilers), and explore **[Embeddings, Serving & Pipelines](/local-models/workloads)**.
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
