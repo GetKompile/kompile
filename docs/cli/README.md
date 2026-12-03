@@ -2,6 +2,9 @@
 
 The `kompile` CLI is the main entry point for everything: project management, building applications, chatting, ingesting documents, running models, and connecting AI agents to your data.
 
+> [!TIP]
+> **Looking for the terminal UI layout, menu navigation, keybindings, `/ui` presets, and `kompile configure` overview?** See **[The CLI Harness: Terminal UI, Navigation & Configuration](../concepts/cli-harness.md)** (or **[CLI vs. Web Harness](../getting-started/cli-vs-web.md)** if you are deciding between terminal and browser).
+
 ## Command groups
 
 | Command | Description |
