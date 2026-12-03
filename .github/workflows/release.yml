@@ -413,6 +413,12 @@ jobs:
         # profile and AOT-build unrelated pipeline/service images before the CLI.
         env:
           VARIANT: ${{ needs.plan.outputs.native_variant }}
+          # Node 20 / npm 10 on GitHub macOS runners can stall on IPv6/registry sockets (EIDLETIMEOUT).
+          NODE_OPTIONS: --dns-result-order=ipv4first
+          npm_config_fetch_retries: "5"
+          npm_config_fetch_retry_mintimeout: "20000"
+          npm_config_fetch_retry_maxtimeout: "120000"
+          npm_config_maxsockets: "5"
         run: |
           if [ "${VARIANT}" = "cli-harness" ]; then
             mvn -B -ntp -DskipTests -Dkompile.skip.nd4j.backend=true \
