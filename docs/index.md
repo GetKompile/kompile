@@ -1,0 +1,68 @@
+---
+layout: home
+
+hero:
+  name: Kompile
+  text: The Enterprise Context Layer for AI That Reasons
+  tagline: Native CLI harness, local knowledge graphs, hybrid RAG, and self-hosted model serving — running on your own hardware.
+  image:
+    light: /images/logo/kompile-logo-blue.svg
+    dark: /images/logo/kompile-logo-white.svg
+    alt: Kompile Logo
+  actions:
+    - theme: brand
+      text: Get Started
+      link: /getting-started/
+    - theme: alt
+      text: Installation & Channels
+      link: /getting-started/installation
+    - theme: alt
+      text: View on GitHub
+      link: https://github.com/GetKompile/kompile
+
+features:
+  - title: Fast Native CLI Harness
+    details: Ships as a single self-contained native binary (Linux, macOS, Windows) with portable JVM fallback, zero-flag installation, release channels, and built-in self-update.
+    link: /cli/
+    linkText: Explore the CLI
+  - title: Knowledge Graphs & Grounded Reasoning
+    details: Crawl PDFs, codebases, Slack, Confluence, Jira, and Office docs into structured knowledge graphs with probabilistic reasoning, fact sheets, and verifiable derivation trails.
+    link: /concepts/knowledge-graphs
+    linkText: How graphs work
+  - title: MCP Tooling & Agent Passthrough
+    details: Inject RAG search, graph reasoning, semantic code index, and persistent memory into Claude Code, Codex, Gemini CLI, OpenCode, or Kompile's own agentic chat.
+    link: /mcp/
+    linkText: Connect your agents
+  - title: Local Models & Hardware Acceleration
+    details: Run embeddings, OCR, and LLMs locally via Eclipse DL4J / ND4J on CUDA, ROCm/ZLUDA, Apple Silicon, or CPU — or pair local retrieval with OpenAI, Anthropic, and Gemini.
+    link: /model-staging/
+    linkText: Model lifecycle
+  - title: Modular Persona Architecture
+    details: Start lean with the backend-agnostic cli-harness and overlay local-runtime, kompile-server, kompile-chat, or kompile-crawl-manager only when you need them.
+    link: /architecture/app-persona-boundary
+    linkText: Architecture overview
+  - title: Self-Updating Release Channels
+    details: Track prerelease candidates by default or pin to stable releases with kompile update channel, backed by SHA-256 verification and non-blocking startup update checks.
+    link: /getting-started/installation#update-an-installed-distribution
+    linkText: Manage updates
+---
+
+<InstallWidget />
+
+<div class="vp-doc" style="max-width: 820px; margin: 0 auto 48px;">
+
+## Three ways to run Kompile
+
+| Surface | What it gives you | Start with |
+| --- | --- | --- |
+| **Slim CLI Harness (`cli-harness`)** | Native `kompile` binary, interactive AI chat, MCP stdio tools, agent passthrough, and self-updates — no Java or GPU drivers required. | `install.sh` / `install.ps1` (default) |
+| **Local ML Runtime (`local-runtime`)** | Overlays local embeddings, dense search, and graph reasoning onto an existing `cli-harness` install on demand. | `kompile install local-runtime` |
+| **Full Platform (`full` / GPU variants)** | Adds `kompile-server`, `kompile-chat`, `kompile-crawl-manager`, `kompile-model-staging`, and bundled Java runtime. | `install.sh --variant full` |
+
+## Next steps
+
+- Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
+- Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
+- Browse the **[CLI Reference](/cli/)** and **[MCP Integration](/mcp/)** guides to connect Kompile to your existing agent workflow.
+
+</div>

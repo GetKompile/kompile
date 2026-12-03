@@ -44,6 +44,9 @@ buildNumber.properties
 !kompile-chat-local/mobile/android/accelerators.json
 !release/*/release-plan.json
 !release/github/*.json
+!docs/package.json
+!docs/package-lock.json
+!docs/.vitepress/**/*.json
 
 # Agent/editor tooling and scratch output that happen to be JSON at a repo or project root.
 .mcp.json
@@ -61,6 +64,8 @@ node_modules/
 .next/
 .angular/
 dist/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 playwright-report*/
 *.pack
 
