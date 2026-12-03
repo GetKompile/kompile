@@ -418,7 +418,7 @@ kompile spin component remove . --type role --id release-auditor
 
 ### 5B. Build a Process Extension Package (`kompile extension`)
 
-If you also want to ship **new top-level `kompile <subcommand>` commands** alongside MCP tools — usable across *all* projects and spins on a machine, including inside GraalVM native `cli-harness` binaries without dynamic Java classloading — create a **Process Extension Package**.
+If you also want to ship **new top-level `kompile <subcommand>` commands** alongside MCP tools — usable across *all* projects and spins on a machine, including inside GraalVM native `cli-harness` binaries without dynamic Java classloading — create a **Process Extension Package** (for a full end-to-end walkthrough of built-in and custom extensions, see **[Building & Managing Kompile Extensions](./extension-walkthrough.md)**).
 
 Create a directory `ops-ext/` with `extension.json` at its root:
 

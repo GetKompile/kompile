@@ -1,5 +1,9 @@
 # Extensions & Plugins
 
+::: tip Hands-On Walkthrough
+Want a step-by-step guide covering the **six default built-in extensions**, building your own dual-mode **Process Extension Package** (`extension.json`), and writing a **Compiled Java Plugin SPI** extension? Start with **[Building & Managing Kompile Extensions](../getting-started/extension-walkthrough.md)**.
+:::
+
 Kompile provides several extension points depending on whether you want to ship new CLI commands + MCP tools, connect third-party MCP servers, wrap quick shell/HTTP helpers, add reusable skills/roles, enforce tool hooks, or package an entire persona.
 
 ## Choosing the Right Extension Mechanism
