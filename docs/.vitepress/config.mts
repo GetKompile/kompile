@@ -109,6 +109,7 @@ export default defineConfig({
         items: [
           { text: 'Why Kompile Is Opinionated', link: '/concepts/opinionated-harness' },
           { text: 'Persistent Memory', link: '/concepts/memory' },
+          { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
           { text: 'The Enforcer', link: '/concepts/enforcer' },
           { text: 'The Judge', link: '/concepts/judge' },
           { text: 'Subagents', link: '/concepts/subagents' },

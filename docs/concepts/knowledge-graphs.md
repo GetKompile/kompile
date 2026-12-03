@@ -1,5 +1,7 @@
 # Knowledge Graphs
 
+> **Looking for the golden-path MCP tools, `.kgraph` bundles, and reasoning engines (OWL-RL & fuzzy types, Datalog/TMS, PSL, MEBN, KGE, quantitative formulas)?** See **[Knowledge Graphs & Grounded Reasoning](./graphs-and-reasoning.md)**.
+
 Kompile builds knowledge graphs from ingested documents. Entities and
 relationships are extracted by an LLM, deduplicated via entity resolution,
 organized into communities, and stored in a graph database (JPA/matrix store
