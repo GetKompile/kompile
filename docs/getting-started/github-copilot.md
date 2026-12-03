@@ -102,6 +102,24 @@ Everything is saved to `~/.kompile/config/subagent-config.json` (credential name
 
 ---
 
+## Resuming & importing sessions onto GitHub Copilot
+
+GitHub Copilot runs through Kompile Standard Chat, so every session is stored in `~/.kompile/conversations/` and can be resumed directly — or you can import an existing Claude Code, Codex, Antigravity, OpenCode, or Cursor session and continue it on your Copilot subscription:
+
+```bash
+# Resume your own Kompile sessions
+kompile chat --continue                                # Resume last session in this project
+kompile chat --resume <id> --provider github-copilot --model gpt-5.6-sol
+kompile resume                                         # Interactive multi-tab session browser
+kompile resume-all                                     # Restore all recently active terminal windows
+
+# Import from an external CLI/IDE and continue on GitHub Copilot
+kompile session import-all
+kompile chat --resume <imported-id> --provider github-copilot --model claude-sonnet-4.5
+```
+
+`CrossAgentResumeCompactor` automatically sizes imported transcripts to your target Copilot model's context window. See [Import & Resume](../concepts/import-and-resume.md) for all 11 adapters and batch recovery options.
+
 ## Common gotchas
 
 - **Quota visibility in `/usage`**: Copilot's inference session token does not expose account billing usage via API. Check **`https://github.com/settings/copilot`** for remaining premium-request quotas, while using Kompile's `/cost` and `kompile usage cost` for local token and tool-call tracking.
@@ -110,5 +128,6 @@ Everything is saved to `~/.kompile/config/subagent-config.json` (credential name
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Subagents & Orchestration](../concepts/subagents.md) and [Cost & Quota Estimation](../concepts/cost-estimation.md)
 - [The Enforcer](../concepts/enforcer.md) and [The Judge](../concepts/judge.md)

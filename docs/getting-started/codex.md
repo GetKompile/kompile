@@ -140,6 +140,28 @@ Everything is saved in `~/.kompile/config/subagent-config.json`. Once banned, `r
 - **Subagent fan-out & cross-checking**: Delegate parallel exploration or independent reviews via `task`, `multi_task`, and `quorum_task` — even mixing Codex with Claude or OpenRouter models.
 - **Guardrails**: Enforce read-before-edit, dedicated tool usage, build lanes, and LLM-as-a-judge verification via [The Enforcer](../concepts/enforcer.md) and [The Judge](../concepts/judge.md).
 
+## Importing & resuming Codex sessions
+
+Kompile's `codex` adapter reads Codex CLI rollouts directly from `~/.codex/sessions/rollout-*.jsonl[.zst]` (along with `~/.codex/history.jsonl` and `~/.codex/state_*.sqlite`, honoring `CODEX_HOME` and `CODEX_SQLITE_HOME`):
+
+```bash
+# Import existing Codex CLI sessions into Kompile's portable store
+kompile session import --source=codex
+kompile agent chat-import sync --source=codex
+
+# Browse and resume a Codex session — or hand it off to another agent
+kompile resume --filter-source codex
+kompile resume -t <session-uuid> --agent codex         # Resume natively in Codex
+kompile resume -t <session-uuid> --agent claude        # Hand off a Codex session to Claude
+kompile chat --continue                                # Resume last Kompile Standard Chat session
+kompile resume-all                                     # Restore all recently active windows
+```
+
+> [!NOTE]
+> **New native ID on reconstruction:** If a healthy Codex native session exists on disk, `NativeResumeCoordinator` resumes it untouched. When Kompile reconstructs a missing or cross-agent session into Codex, Codex **always receives a new native session ID** because its durable queue and thread state (`state_*.sqlite`) are keyed by session ID.
+
+See [Import & Resume](../concepts/import-and-resume.md) for cross-agent compaction (`CrossAgentResumeCompactor`), batch recovery, and durable subagent resume.
+
 ## Common gotchas
 
 - **Don't mix `--provider` with `--mode passthrough`**: Native passthrough uses `--agent codex` and Codex's own `--model`; `--provider openai --auth oauth` is for Kompile's Standard Chat mode.
@@ -148,5 +170,6 @@ Everything is saved in `~/.kompile/config/subagent-config.json`. Once banned, `r
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Harness Deep Dive: Why Kompile Is Opinionated](../concepts/opinionated-harness.md)
 - [Slash Commands (`/`)](../cli/slash-commands.md) and [MCP Integration](../mcp/README.md)
