@@ -112,32 +112,6 @@
 
     <build>
         <plugins>
-            <!-- SameDiff importer hooks are discovered through ClassGraph on the JVM. The
-                 native pipeline runtime carries the baked scan once for every model step. -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-dependency-plugin</artifactId>
-                <executions>
-                    <execution>
-                        <id>unpack-onnx-importer-classgraph-scan</id>
-                        <phase>generate-resources</phase>
-                        <goals><goal>unpack</goal></goals>
-                        <configuration>
-                            <outputDirectory>${project.build.outputDirectory}</outputDirectory>
-                            <artifactItems>
-                                <artifactItem>
-                                    <groupId>org.eclipse.deeplearning4j</groupId>
-                                    <artifactId>sdx-aot</artifactId>
-                                    <version>${nd4j.version}</version>
-                                    <type>jar</type>
-                                    <overWrite>true</overWrite>
-                                    <includes>sdx-classgraph-scan.json</includes>
-                                </artifactItem>
-                            </artifactItems>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
@@ -212,6 +186,36 @@
                     <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
                 </dependency>
             </dependencies>
+            <build>
+                <plugins>
+                    <!-- SameDiff importer hooks are discovered through ClassGraph on the JVM. The
+                         native pipeline runtime carries the baked scan once for every model step. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>unpack-onnx-importer-classgraph-scan</id>
+                                <phase>generate-resources</phase>
+                                <goals><goal>unpack</goal></goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+                                    <artifactItems>
+                                        <artifactItem>
+                                            <groupId>org.eclipse.deeplearning4j</groupId>
+                                            <artifactId>sdx-aot</artifactId>
+                                            <version>${nd4j.version}</version>
+                                            <type>jar</type>
+                                            <overWrite>true</overWrite>
+                                            <includes>sdx-classgraph-scan.json</includes>
+                                        </artifactItem>
+                                    </artifactItems>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
         <profile>
             <id>native</id>
