@@ -61,6 +61,7 @@ features:
 
 ## Next steps
 
+- New to Kompile? Read **[How a Kompile Session Works](/getting-started/how-it-works)** for the full end-to-end flow (`kompile chat` → setup wizard → how the agent works on your repo).
 - Deciding between terminal and browser? Start with **[CLI vs. Web Harness](/getting-started/cli-vs-web)** to compare `kompile chat` and `kompile chat --web` side by side.
 - Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[GitHub Copilot](/getting-started/github-copilot)**, **[OpenCode](/getting-started/opencode)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
