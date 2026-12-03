@@ -214,6 +214,7 @@
                                 <buildArg>-H:IncludeResources=build-scripts/.*\.sh</buildArg>
                                 <buildArg>-H:+AddAllCharsets</buildArg>
                                 <buildArg>--features=ai.kompile.cli.main.lsp.graal.Lsp4jFeature</buildArg>
+                                <buildArg>--features=ai.kompile.cli.main.graal.KompileJacksonReflectionFeature</buildArg>
                             </buildArgs>
                         </configuration>
                     </plugin>
@@ -264,6 +265,11 @@
                         </configuration>
                     </execution>
                 </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
             </plugin>
         </plugins>
     </build>
