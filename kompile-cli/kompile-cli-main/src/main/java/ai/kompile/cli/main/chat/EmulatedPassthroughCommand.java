@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.UpdateCheckNotifier;
 import ai.kompile.cli.main.chat.agent.AgentFlagOverrides;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
 import ai.kompile.cli.main.chat.agent.HarnessInstaller;
@@ -726,6 +727,9 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
 
             // Welcome — prints into scroll region
             printWelcomePanel(agentBinary);
+            UpdateCheckNotifier.startInteractiveCheck(
+                    notice -> safePrintln(YELLOW + "  " + notice + RESET),
+                    tui::showAlert);
 
             // If resuming, replay prior conversation turns into Kompile's UI.
             // The managed subprocess launch remains provider-agnostic.

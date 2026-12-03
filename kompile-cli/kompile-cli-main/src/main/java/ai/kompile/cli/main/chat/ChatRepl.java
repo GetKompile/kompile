@@ -19,6 +19,7 @@ package ai.kompile.cli.main.chat;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.UpdateCheckNotifier;
 import ai.kompile.cli.main.chat.config.ChatUiConfig;
 import ai.kompile.cli.main.chat.config.ChatUiWizard;
 import ai.kompile.cli.main.chat.render.ChatDisplayBlock;
@@ -2353,6 +2354,9 @@ public class ChatRepl implements AutoCloseable {
             System.out.println(renderer.dim("  Judge policy: " + agenticLoop.describeInlineEnforcer()
                     + " — loaded but OFF, /judge on to enable"));
         }
+        UpdateCheckNotifier.startInteractiveCheck(
+                notice -> System.out.println(renderer.yellow("  " + notice)),
+                sessionContext.wrapConsumer(notice -> ChatCompleter.showNotice(renderer.yellow("  " + notice))));
         System.out.println();
 
         // Start the unified TUI: TopBar + scroll region + StatusBar

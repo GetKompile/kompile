@@ -36,10 +36,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -49,6 +51,9 @@ import java.util.regex.Pattern;
 /** Updates a complete Kompile distribution without changing its release lane. */
 @CommandLine.Command(
         name = "update",
+        subcommands = {
+                UpdateCommand.ChannelCommand.class
+        },
         description = "Update this managed Kompile distribution while preserving its variant and backend.")
 public final class UpdateCommand implements Callable<Integer> {
 
@@ -85,9 +90,17 @@ public final class UpdateCommand implements Callable<Integer> {
             description = "Reinstall the current version and replace locally modified managed payload files.")
     private boolean force;
 
+    @CommandLine.Option(names = "--channel", paramLabel = "CHANNEL",
+            description = "Release channel to check or install: prerelease (default) or stable.")
+    private String requestedChannel;
+
     @CommandLine.Option(names = "--prerelease",
-            description = "Include prerelease GitHub releases when selecting the newest compatible version.")
+            description = "Use the prerelease channel (default; alias for --channel prerelease).")
     private boolean prerelease;
+
+    @CommandLine.Option(names = "--stable",
+            description = "Use the stable channel only (alias for --channel stable).")
+    private boolean stable;
 
     @CommandLine.Option(names = "--verbose", description = "Show installer download and extraction details.")
     private boolean verbose;
@@ -143,6 +156,8 @@ public final class UpdateCommand implements Callable<Integer> {
     private final ObjectMapper objectMapper;
     private final PrintWriter out;
     private final PrintWriter err;
+    private final Path configPath;
+    private final Path cachePath;
 
     public UpdateCommand() {
         this(UpdateCommand::currentInstallRoot,
@@ -154,7 +169,9 @@ public final class UpdateCommand implements Callable<Integer> {
                 UpdateCommand::launchInstaller,
                 JsonUtils.standardMapper(),
                 new PrintWriter(System.out, true),
-                new PrintWriter(System.err, true));
+                new PrintWriter(System.err, true),
+                UpdateConfig.defaultConfigPath(),
+                UpdateCheckNotifier.defaultCachePath());
     }
 
     UpdateCommand(Supplier<Path> installRoot,
@@ -167,6 +184,22 @@ public final class UpdateCommand implements Callable<Integer> {
                   ObjectMapper objectMapper,
                   PrintWriter out,
                   PrintWriter err) {
+        this(installRoot, platform, managedRuntime, environment, releaseResolver,
+                installerMaterializer, installerLauncher, objectMapper, out, err, null, null);
+    }
+
+    UpdateCommand(Supplier<Path> installRoot,
+                  Supplier<String> platform,
+                  Supplier<Boolean> managedRuntime,
+                  Map<String, String> environment,
+                  ReleaseResolver releaseResolver,
+                  InstallerMaterializer installerMaterializer,
+                  InstallerLauncher installerLauncher,
+                  ObjectMapper objectMapper,
+                  PrintWriter out,
+                  PrintWriter err,
+                  Path configPath,
+                  Path cachePath) {
         this.installRoot = installRoot;
         this.platform = platform;
         this.managedRuntime = managedRuntime;
@@ -177,10 +210,22 @@ public final class UpdateCommand implements Callable<Integer> {
         this.objectMapper = objectMapper;
         this.out = out;
         this.err = err;
+        this.configPath = configPath;
+        this.cachePath = cachePath;
     }
 
     @Override
     public Integer call() {
+        UpdateConfig storedConfig = UpdateConfig.load(configPath, objectMapper);
+        UpdateConfig.ResolvedChannel resolvedChannel;
+        try {
+            UpdateChannel cliChannel = parseCliChannelOverride();
+            resolvedChannel = UpdateConfig.resolveChannel(cliChannel, environment, storedConfig);
+        } catch (IllegalArgumentException e) {
+            err.println(e.getMessage());
+            return 2;
+        }
+
         Path root = installRoot.get().toAbsolutePath().normalize();
         if (!managedRuntime.get()) {
             err.println("Cannot safely update Kompile: the running CLI does not belong to a managed distribution.");
@@ -211,14 +256,20 @@ public final class UpdateCommand implements Callable<Integer> {
 
         ReleaseArtifact artifact;
         try {
-            artifact = releaseResolver.resolve(installed, version, baseUrl, prerelease);
+            artifact = releaseResolver.resolve(
+                    installed, version, baseUrl, resolvedChannel.channel().includesPrereleases());
         } catch (Exception e) {
             err.println("Could not resolve a compatible Kompile update: " + usefulMessage(e));
             err.println("No fallback variant or backend was selected; the installed lane was left unchanged.");
             return 1;
         }
 
-        printResolution(installed, artifact);
+        if (baseUrl == null && version == null) {
+            UpdateCheckNotifier.recordCheckResult(
+                    cachePath, resolvedChannel.channel(), installed, artifact, Instant.now(), objectMapper);
+        }
+
+        printResolution(installed, artifact, resolvedChannel);
         boolean sameVersion = installed.version().equals(normalizeVersion(artifact.version()));
         int versionComparison = compareVersions(artifact.version(), installed.version());
         if (version == null && (versionComparison < 0 || (versionComparison == 0 && !force))) {
@@ -271,13 +322,44 @@ public final class UpdateCommand implements Callable<Integer> {
             deleteQuietly(installer);
         }
 
+        UpdateCheckNotifier.invalidateCache(cachePath);
         out.println("Kompile updated to " + artifact.version() + ". Restart running Kompile services to use it.");
         return 0;
     }
 
-    private void printResolution(InstalledDistribution installed, ReleaseArtifact artifact) {
+    private UpdateChannel parseCliChannelOverride() {
+        if (prerelease && stable) {
+            throw new IllegalArgumentException("Cannot combine --prerelease and --stable.");
+        }
+        UpdateChannel parsed = null;
+        if (requestedChannel != null && !requestedChannel.isBlank()) {
+            parsed = UpdateChannel.parse(requestedChannel);
+        }
+        if (prerelease) {
+            if (parsed != null && parsed != UpdateChannel.PRERELEASE) {
+                throw new IllegalArgumentException(
+                        "Cannot combine --channel " + parsed.id() + " with --prerelease.");
+            }
+            return UpdateChannel.PRERELEASE;
+        }
+        if (stable) {
+            if (parsed != null && parsed != UpdateChannel.STABLE) {
+                throw new IllegalArgumentException(
+                        "Cannot combine --channel " + parsed.id() + " with --stable.");
+            }
+            return UpdateChannel.STABLE;
+        }
+        return parsed;
+    }
+
+    private void printResolution(
+            InstalledDistribution installed,
+            ReleaseArtifact artifact,
+            UpdateConfig.ResolvedChannel resolvedChannel) {
         out.println("Kompile update");
         out.println("  Install:    " + installed.root());
+        out.println("  Channel:    " + resolvedChannel.channel().id()
+                + " (" + resolvedChannel.source().label() + ")");
         out.println("  Current:    " + installed.version());
         out.println("  Target:     " + artifact.version());
         out.println("  Variant:    " + installed.variant());
@@ -300,7 +382,7 @@ public final class UpdateCommand implements Callable<Integer> {
         return !explicitlyConfigured && runtimeRoot != null ? runtimeRoot : configuredRoot;
     }
 
-    private static Path currentInstallRoot() {
+    static Path currentInstallRoot() {
         Path configured = KompileHome.installDirectory().toPath();
         return selectInstallRoot(configured, hasExplicitInstallRoot(), runningDistributionRoot());
     }
@@ -611,7 +693,6 @@ public final class UpdateCommand implements Callable<Integer> {
             ReleaseArtifact bestPrerelease = null;
             for (JsonNode release : releases) {
                 if (release.path("draft").asBoolean(false)) continue;
-                boolean isPrerelease = release.path("prerelease").asBoolean(false);
                 String tag = release.path("tag_name").asText("");
                 String candidateVersion;
                 try {
@@ -619,6 +700,8 @@ public final class UpdateCommand implements Callable<Integer> {
                 } catch (IllegalArgumentException ignored) {
                     continue; // Model/data releases such as the current `opennlp` tag are not product versions.
                 }
+                boolean isPrerelease = release.path("prerelease").asBoolean(false)
+                        || UpdateChannel.isPrereleaseVersion(candidateVersion);
                 if (normalizedVersion != null && !normalizedVersion.equals(candidateVersion)) continue;
                 ReleaseArtifact artifact = selectAsset(release, installed, candidateVersion);
                 if (artifact == null) continue;
@@ -640,7 +723,8 @@ public final class UpdateCommand implements Callable<Integer> {
             if (bestPrerelease != null) {
                 throw new IOException("no stable checksummed " + installed.distributionClassifier()
                         + " archive was found in " + requested
-                        + " (newest prerelease: " + bestPrerelease.version() + "; rerun with --prerelease)");
+                        + " (newest prerelease: " + bestPrerelease.version()
+                        + "; rerun with --channel prerelease or --prerelease)");
             }
             throw new IOException("no checksummed " + installed.distributionClassifier()
                     + " archive was found in " + requested);
@@ -707,10 +791,11 @@ public final class UpdateCommand implements Callable<Integer> {
     }
 
     static final class JdkTransport implements Transport {
-        private final HttpClient client = HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(15))
-                .build();
+        private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(15);
+        private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(30);
+
+        private final HttpClient client;
+        private final Duration requestTimeout;
         private final String githubToken;
 
         JdkTransport() {
@@ -718,6 +803,15 @@ public final class UpdateCommand implements Callable<Integer> {
         }
 
         JdkTransport(Map<String, String> environment) {
+            this(environment, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT);
+        }
+
+        JdkTransport(Map<String, String> environment, Duration connectTimeout, Duration requestTimeout) {
+            this.client = HttpClient.newBuilder()
+                    .followRedirects(HttpClient.Redirect.NORMAL)
+                    .connectTimeout(connectTimeout != null ? connectTimeout : DEFAULT_CONNECT_TIMEOUT)
+                    .build();
+            this.requestTimeout = requestTimeout != null ? requestTimeout : DEFAULT_REQUEST_TIMEOUT;
             this.githubToken = githubToken(environment);
         }
 
@@ -735,7 +829,7 @@ public final class UpdateCommand implements Callable<Integer> {
         @Override
         public String get(URI uri) throws IOException, InterruptedException {
             HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofSeconds(30))
+                    .timeout(requestTimeout)
                     .header("Accept", "application/vnd.github+json")
                     .header("User-Agent", "kompile-update")
                     .GET();
@@ -765,12 +859,124 @@ public final class UpdateCommand implements Callable<Integer> {
                 return Transport.super.exists(uri);
             }
             HttpRequest request = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofSeconds(20))
+                    .timeout(requestTimeout)
                     .header("User-Agent", "kompile-update")
                     .method("HEAD", HttpRequest.BodyPublishers.noBody())
                     .build();
             HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
             return response.statusCode() >= 200 && response.statusCode() < 400;
+        }
+    }
+
+    /** Show or switch the persisted release channel and startup update-check setting. */
+    @CommandLine.Command(
+            name = "channel",
+            description = "Show or switch the release channel (prerelease [default] or stable).")
+    public static final class ChannelCommand implements Callable<Integer> {
+
+        @CommandLine.ParentCommand
+        private UpdateCommand parent;
+
+        @CommandLine.Option(names = {"-h", "--help"}, usageHelp = true,
+                description = "Show this help message and exit.")
+        private boolean help;
+
+        @CommandLine.Parameters(index = "0", arity = "0..1", paramLabel = "CHANNEL",
+                description = "Release channel to persist: prerelease or stable.")
+        private String targetChannel;
+
+        @CommandLine.Option(names = "--startup-check", paramLabel = "on|off",
+                description = "Enable or disable automatic startup update checks.")
+        private String startupCheck;
+
+        @Override
+        public Integer call() {
+            UpdateConfig current = UpdateConfig.load(parent.configPath, parent.objectMapper);
+            boolean modified = false;
+            UpdateChannel updatedChannel = current.channel();
+            boolean updatedStartupCheck = current.checkOnStartup();
+
+            if (targetChannel != null && !targetChannel.isBlank()) {
+                try {
+                    updatedChannel = UpdateChannel.parse(targetChannel);
+                    modified = true;
+                } catch (IllegalArgumentException e) {
+                    parent.err.println(e.getMessage());
+                    return 2;
+                }
+            }
+
+            if (startupCheck != null && !startupCheck.isBlank()) {
+                Boolean parsedToggle = parseToggle(startupCheck);
+                if (parsedToggle == null) {
+                    parent.err.println("Invalid --startup-check value '" + startupCheck.trim()
+                            + "' (expected: on or off).");
+                    return 2;
+                }
+                updatedStartupCheck = parsedToggle;
+                modified = true;
+            }
+
+            if (modified) {
+                UpdateConfig next = new UpdateConfig(
+                        updatedChannel, updatedStartupCheck, current.checkIntervalHours());
+                Path destination = parent.configPath != null
+                        ? parent.configPath
+                        : UpdateConfig.defaultConfigPath();
+                try {
+                    UpdateConfig.save(destination, next, parent.objectMapper);
+                } catch (IOException e) {
+                    parent.err.println("Could not save update settings to " + destination + ": "
+                            + usefulMessage(e));
+                    return 1;
+                }
+                if (targetChannel != null && !targetChannel.isBlank()) {
+                    UpdateCheckNotifier.invalidateCache(parent.cachePath);
+                }
+                current = next;
+                if (targetChannel != null && !targetChannel.isBlank()) {
+                    parent.out.println("Update channel set to: " + updatedChannel.id());
+                }
+                if (startupCheck != null && !startupCheck.isBlank()) {
+                    parent.out.println("Startup update checks: " + (updatedStartupCheck ? "enabled" : "disabled"));
+                }
+            }
+
+            UpdateConfig.ResolvedChannel effective;
+            try {
+                effective = UpdateConfig.resolveChannel(null, parent.environment, current);
+            } catch (IllegalArgumentException e) {
+                parent.err.println(e.getMessage());
+                return 2;
+            }
+
+            if (!modified) {
+                parent.out.println("Kompile update channel");
+                parent.out.println("  Active:        " + effective.channel().id()
+                        + " (" + effective.source().label() + ")");
+                parent.out.println("  Available:     prerelease (default), stable");
+                boolean checksEnabled = UpdateConfig.isStartupCheckEnabled(parent.environment, current);
+                parent.out.println("  Startup check: " + (checksEnabled ? "enabled" : "disabled"));
+                UpdateCheckNotifier.Snapshot snapshot = UpdateCheckNotifier.readSnapshot(
+                        parent.cachePath, parent.objectMapper);
+                if (snapshot != null) {
+                    parent.out.println("  Last check:    " + Instant.ofEpochMilli(snapshot.checkedAtMillis())
+                            + " (" + snapshot.channel().id() + ", latest " + snapshot.latestVersion() + ")");
+                }
+            } else if (effective.source() == UpdateConfig.ChannelSource.ENVIRONMENT) {
+                parent.out.println("Note: " + UpdateConfig.ENV_CHANNEL + " is currently overriding the active channel to '"
+                        + effective.channel().id() + "'.");
+            }
+            return 0;
+        }
+
+        private static Boolean parseToggle(String raw) {
+            String normalized = raw.trim().toLowerCase(Locale.ROOT);
+            return switch (normalized) {
+                case "on", "true", "yes", "1", "enable", "enabled" -> Boolean.TRUE;
+                case "off", "false", "no", "0", "disable", "disabled" -> Boolean.FALSE;
+                default -> null;
+            };
         }
     }
 }
