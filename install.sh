@@ -18,15 +18,16 @@
 #   is missing. No download, no archive, and no manifest cleanup is performed.
 #
 # Environment variables:
-#   KOMPILE_INSTALL_DIR   Install directory (default: ~/.kompile)
-#   KOMPILE_BASE_URL      Base URL for downloads (default: GitHub Releases)
-#   KOMPILE_VERSION       Version to install (default: latest)
-#   KOMPILE_VARIANT       Distribution variant (default: auto -> cli-harness, full, cli-only)
-#   KOMPILE_HARNESS_TIER  Harness tier: native or jvm (default: native with portable jvm fallback)
-#   KOMPILE_MODIFY_PATH   Set to 0 to skip editing shell PATH config (default: 1)
-#   KOMPILE_ALLOW_SUDO    Set to 1 to allow installing under sudo into root's home
-#   KOMPILE_RUN_DOCTOR    Set to 1 to run 'kompile doctor' after install
-#   KOMPILE_DEV           Set to 1 to enable --dev developer mode
+#   KOMPILE_INSTALL_DIR    Install directory (default: ~/.kompile)
+#   KOMPILE_BASE_URL       Base URL for downloads (default: GitHub Releases)
+#   KOMPILE_VERSION        Version to install (default: latest on channel)
+#   KOMPILE_UPDATE_CHANNEL Release channel: prerelease (default) or stable
+#   KOMPILE_VARIANT        Distribution variant (default: auto -> cli-harness, full, cli-only)
+#   KOMPILE_HARNESS_TIER   Harness tier: native or jvm (default: native with portable jvm fallback)
+#   KOMPILE_MODIFY_PATH    Set to 0 to skip editing shell PATH config (default: 1)
+#   KOMPILE_ALLOW_SUDO     Set to 1 to allow installing under sudo into root's home
+#   KOMPILE_RUN_DOCTOR     Set to 1 to run 'kompile doctor' after install
+#   KOMPILE_DEV            Set to 1 to enable --dev developer mode
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -35,6 +36,11 @@ set -euo pipefail
 INSTALL_DIR="${KOMPILE_INSTALL_DIR:-${HOME}/.kompile}"
 BASE_URL="${KOMPILE_BASE_URL:-}"
 VERSION="${KOMPILE_VERSION:-}"
+CHANNEL="${KOMPILE_UPDATE_CHANNEL:-${KOMPILE_CHANNEL:-prerelease}}"
+CHANNEL_EXPLICIT=false
+if [ -n "${KOMPILE_UPDATE_CHANNEL:-}${KOMPILE_CHANNEL:-}" ]; then
+    CHANNEL_EXPLICIT=true
+fi
 # Default: auto tries `cli-harness` first (fast native binary or portable JVM),
 # then falls back to `full` and `cli-only` for older releases.
 # Override with --variant or KOMPILE_VARIANT.
@@ -109,6 +115,9 @@ trap 'exit 143' TERM
 while [ $# -gt 0 ]; do
     case "$1" in
         --version|-v)   VERSION="$2"; shift 2 ;;
+        --channel)      CHANNEL="$2"; CHANNEL_EXPLICIT=true; shift 2 ;;
+        --prerelease)   CHANNEL="prerelease"; CHANNEL_EXPLICIT=true; shift ;;
+        --stable)       CHANNEL="stable"; CHANNEL_EXPLICIT=true; shift ;;
         --variant)      VARIANT="$2"; shift 2 ;;
         --backend-profile) BACKEND_PROFILE="$2"; shift 2 ;;
         --distribution-classifier) DISTRIBUTION_CLASSIFIER="$2"; shift 2 ;;
@@ -129,7 +138,10 @@ while [ $# -gt 0 ]; do
             echo "Usage: install.sh [OPTIONS]"
             echo ""
             echo "Options:"
-            echo "  --version, -v VERSION   Version to install (default: latest)"
+            echo "  --version, -v VERSION   Version to install (default: latest on channel)"
+            echo "  --channel CHANNEL       Release channel: prerelease (default) or stable"
+            echo "  --prerelease            Install from the prerelease channel (default)"
+            echo "  --stable                Install stable non-prerelease releases only"
             echo "  --variant VARIANT       Distribution variant (default: auto)"
             echo "                          Auto installs 'cli-harness' first, falling back to 'full' then 'cli-only'."
             echo "                          Options: cli-harness, full, local, cli-only, local-runtime, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
@@ -166,6 +178,15 @@ if [ "${UPDATE_MODE}" = true ] && [ "${DEV_MODE}" = "1" ]; then
     echo "--update and --dev cannot be used together" >&2
     exit 1
 fi
+
+CHANNEL="$(printf '%s' "${CHANNEL}" | tr '[:upper:]' '[:lower:]')"
+case "${CHANNEL}" in
+    prerelease|stable) ;;
+    *)
+        echo "Unsupported release channel '${CHANNEL}' (supported: prerelease, stable)." >&2
+        exit 1
+        ;;
+esac
 
 # Refuse to run fresh installs under sudo from a regular user's shell (matches Claude Code):
 # installing under sudo puts ~/.kompile under /root instead of the user's home directory.
@@ -397,25 +418,107 @@ resolve_version() {
         return
     fi
 
+    case "${CHANNEL}" in
+        prerelease|stable) ;;
+        *)
+            echo "Unsupported release channel '${CHANNEL}' (supported: prerelease, stable)." >&2
+            exit 1
+            ;;
+    esac
+
     # The repository also hosts model/data releases (for example `opennlp`), so
     # GitHub's generic /releases/latest endpoint is not a Kompile product channel.
-    # Read releases in publication order and select the first version-shaped tag.
-    local response versions latest
+    # Read releases in publication order and select the newest version matching CHANNEL.
+    local response latest gh_token
+    gh_token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
     if command -v curl &>/dev/null; then
-        response=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100" \
-            2>/dev/null || true)
+        if [ -n "${gh_token}" ]; then
+            response=$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${gh_token}" \
+                "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100" \
+                2>/dev/null || true)
+        else
+            response=$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100" \
+                2>/dev/null || true)
+        fi
     elif command -v wget &>/dev/null; then
-        response=$(wget -qO- "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100" \
-            2>/dev/null || true)
+        if [ -n "${gh_token}" ]; then
+            response=$(wget -qO- \
+                --header="Accept: application/vnd.github+json" \
+                --header="Authorization: Bearer ${gh_token}" \
+                "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100" \
+                2>/dev/null || true)
+        else
+            response=$(wget -qO- \
+                --header="Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100" \
+                2>/dev/null || true)
+        fi
     else
         response=""
     fi
-    versions=$(printf '%s\n' "${response}" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([0-9][^"]*\)".*/\1/p')
-    latest=$(printf '%s\n' "${versions}" | sed -n '1p')
+
+    if command -v python3 >/dev/null 2>&1; then
+        latest=$(printf '%s' "${response}" | python3 -c '
+import json, re, sys
+channel = sys.argv[1]
+try:
+    releases = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if not isinstance(releases, list):
+    sys.exit(0)
+pattern = re.compile(r"^v?([0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?)$")
+for release in releases:
+    if not isinstance(release, dict) or release.get("draft"):
+        continue
+    tag = str(release.get("tag_name") or "").strip()
+    m = pattern.match(tag)
+    if not m:
+        continue
+    ver = m.group(1)
+    is_pre = bool(release.get("prerelease")) or ("-" in ver)
+    if channel == "stable" and is_pre:
+        continue
+    print(ver)
+    sys.exit(0)
+' "${CHANNEL}" 2>/dev/null || true)
+    else
+        latest=$(printf '%s\n' "${response}" | awk -v channel="${CHANNEL}" '
+            /"tag_name"[[:space:]]*:/ {
+                if (tag != "" && draft != "true") {
+                    is_pre = (prerelease == "true" || index(tag, "-") > 0)
+                    if (channel != "stable" || !is_pre) { print tag; exit }
+                }
+                tag = ""; draft = "false"; prerelease = "false"
+                line = $0
+                sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", line)
+                sub(/".*/, "", line)
+                sub(/^v/, "", line)
+                if (line ~ /^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9][A-Za-z0-9._-]*)?$/) {
+                    tag = line
+                }
+            }
+            /"draft"[[:space:]]*:[[:space:]]*true/ { draft = "true" }
+            /"prerelease"[[:space:]]*:[[:space:]]*true/ { prerelease = "true" }
+            END {
+                if (tag != "" && draft != "true") {
+                    is_pre = (prerelease == "true" || index(tag, "-") > 0)
+                    if (channel != "stable" || !is_pre) { print tag }
+                }
+            }
+        ')
+    fi
 
     if [ -z "${latest}" ]; then
-        echo "Could not determine latest version. Specify with --version." >&2
+        if [ "${CHANNEL}" = "stable" ]; then
+            echo "No stable Kompile release was found on GitHub Releases. Use --channel prerelease or --version." >&2
+        else
+            echo "Could not determine latest version. Specify with --version." >&2
+        fi
         exit 1
     fi
 
@@ -1276,12 +1379,47 @@ if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     fi
 fi
 
+# Persist explicitly selected release channel on fresh installs so 'kompile update'
+# and startup update checks stay on the chosen channel.
+if [ "${UPDATE_MODE}" != true ] && [ "${VARIANT}" != "local-runtime" ] && [ "${CHANNEL_EXPLICIT}" = true ]; then
+    UPDATE_CONFIG_FILE="${HOME}/.kompile/config/update.json"
+    mkdir -p "$(dirname "${UPDATE_CONFIG_FILE}")" 2>/dev/null || true
+    if command -v python3 >/dev/null 2>&1 && [ -f "${UPDATE_CONFIG_FILE}" ]; then
+        python3 - "${UPDATE_CONFIG_FILE}" "${CHANNEL}" <<'PY' 2>/dev/null || true
+import json, sys
+path, channel = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+data["channel"] = channel
+data.setdefault("checkOnStartup", True)
+data.setdefault("checkIntervalHours", 24)
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    else
+        cat > "${UPDATE_CONFIG_FILE}" <<EOF
+{
+  "channel": "${CHANNEL}",
+  "checkOnStartup": true,
+  "checkIntervalHours": 24
+}
+EOF
+    fi
+fi
+
 echo "Get started:"
 echo "  kompile chat                          # start an AI chat"
 if [ "${VARIANT}" != "local" ] && [ "${VARIANT}" != "cli-only" ]; then
     echo "  kompile web                           # launch the web UI"
 fi
 echo "  kompile update --check                # check for updates"
+echo "  kompile update channel                # show or switch release channel"
 echo "  kompile doctor                        # run environment diagnostics"
 echo "  kompile --help                        # see all commands"
 echo ""

@@ -46,27 +46,40 @@ bundled Java runtime), `cli-only` (CLI + chat handoff JAR), `hosted`, `cpu-intel
 `cuda`, and `amd-zluda`. The ZLUDA variant defaults to ROCm 7.2.4; select ROCm 10 explicitly with
 `--variant amd-zluda --backend-profile zluda-rocm-10.0.0`.
 
-Common flags (`install.sh`): `--version <v>`, `--variant <name>`, `--native`, `--jvm`, `--dir <path>`,
-`--no-modify-path` (`KOMPILE_MODIFY_PATH=0`), `--doctor` (run `kompile doctor` after install).
+Common flags (`install.sh`): `--channel <prerelease|stable>` (`--prerelease` / `--stable`), `--version <v>`,
+`--variant <name>`, `--native`, `--jvm`, `--dir <path>`, `--no-modify-path` (`KOMPILE_MODIFY_PATH=0`),
+`--doctor` (run `kompile doctor` after install).
 
 ## Update an installed distribution
 
 ```bash
-kompile update --check                 # inspect the newest compatible release
+kompile update --check                 # ping for updates on the active channel
 kompile update                         # download, verify, and install it
+kompile update --channel stable --check # check stable releases only
+kompile update channel                 # show active release channel and startup-check status
+kompile update channel stable          # persist the stable channel (~/.kompile/config/update.json)
+kompile update channel prerelease      # switch back to prerelease (current default)
+kompile update channel --startup-check off # disable automatic startup update pings
 kompile update --version 0.2.0         # select an exact release
-kompile update --prerelease --check    # opt in to prerelease candidates
 kompile update --version 0.2.0 \
   --url file:///srv/kompile/releases   # custom mirror or local build output
 ```
+
+**Release channels & startup update pings:** Kompile supports `prerelease` (the current default while
+release candidates are active) and `stable` (non-prerelease versions only). You can override the channel
+per command with `--channel <prerelease|stable>` (or `--prerelease` / `--stable`), via the
+`KOMPILE_UPDATE_CHANNEL` environment variable, or persist it with `kompile update channel <name>`.
+Interactive managed CLI sessions (`kompile chat`, interactive commands) automatically ping for updates
+at most once every 24 hours in the background (cached in `~/.kompile/cache/update-check.json`, zero
+startup latency, skipped in CI, non-TTY, JSON, and MCP protocol modes). Opt out with
+`KOMPILE_NO_UPDATE_CHECK=1` or `kompile update channel --startup-check off`.
 
 `kompile update` reads `.dist-info.json` from the active installation root and preserves its exact
 variant, platform, backend profile, and distribution classifier. It never falls back from CUDA/ZLUDA
 to CPU or from `full` to `cli-only`. Update archives require both the external SHA-256 sidecar and a
 valid internal `manifest.sha256`; mutable state under `config/`, `data/`, `models/`, `components/`,
-`fact-sheets/`, `archives/`, and `anserini/` is preserved. Stable releases are selected by default,
-implicit updates never downgrade, and `--prerelease` is opt-in. Use `--force` only to replace a
-locally modified managed payload or reinstall the current version.
+`fact-sheets/`, `archives/`, and `anserini/` is preserved. Implicit updates never downgrade; use
+`--force` only to replace a locally modified managed payload or reinstall the current version.
 
 Windows currently supports `kompile update --check` only. Close Kompile and run the installer with
 the reported version/variant to apply an update; the command fails rather than passing native Windows

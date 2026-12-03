@@ -18,6 +18,9 @@
 [CmdletBinding()]
 param(
     [string]$Version = $env:KOMPILE_VERSION,
+    [string]$Channel = $(if ($env:KOMPILE_UPDATE_CHANNEL) { $env:KOMPILE_UPDATE_CHANNEL } elseif ($env:KOMPILE_CHANNEL) { $env:KOMPILE_CHANNEL } else { "" }),
+    [switch]$Prerelease,
+    [switch]$Stable,
     [string]$Variant = $env:KOMPILE_VARIANT,
     [string]$BackendProfile = $env:KOMPILE_BACKEND_PROFILE,
     [string]$Dir = $(if ($env:KOMPILE_INSTALL_DIR) { $env:KOMPILE_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".kompile" }),
@@ -34,6 +37,35 @@ $ProgressPreference = "SilentlyContinue"
 
 $GitHubRepo = "GetKompile/kompile"
 $StateOwnedRoots = @("config", "data", "models", "components", "fact-sheets", "archives", "anserini")
+
+if ($Prerelease -and $Stable) {
+    throw "Cannot combine -Prerelease and -Stable."
+}
+$ChannelExplicit = $false
+if ($Prerelease) {
+    if (-not [string]::IsNullOrWhiteSpace($Channel) -and $Channel.Trim().ToLowerInvariant() -ne "prerelease") {
+        throw "Cannot combine -Channel $Channel with -Prerelease."
+    }
+    $ResolvedChannel = "prerelease"
+    $ChannelExplicit = $true
+}
+elseif ($Stable) {
+    if (-not [string]::IsNullOrWhiteSpace($Channel) -and $Channel.Trim().ToLowerInvariant() -ne "stable") {
+        throw "Cannot combine -Channel $Channel with -Stable."
+    }
+    $ResolvedChannel = "stable"
+    $ChannelExplicit = $true
+}
+elseif (-not [string]::IsNullOrWhiteSpace($Channel)) {
+    $ResolvedChannel = $Channel.Trim().ToLowerInvariant()
+    $ChannelExplicit = $true
+}
+else {
+    $ResolvedChannel = "prerelease"
+}
+if ($ResolvedChannel -ne "prerelease" -and $ResolvedChannel -ne "stable") {
+    throw "Unsupported release channel '$ResolvedChannel' (supported: prerelease, stable)."
+}
 
 function Write-Step([string]$Message) {
     Write-Host ""
@@ -87,9 +119,15 @@ function Resolve-LatestVersion {
     foreach ($release in $releases) {
         if ($release.draft) { continue }
         $tag = [string]$release.tag_name
-        if ($tag -match '^v([0-9][A-Za-z0-9._-]*)$') {
-            return $Matches[1]
+        if ($tag -match '^v?([0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?)$') {
+            $ver = $Matches[1]
+            $isPre = [bool]$release.prerelease -or $ver.Contains("-")
+            if ($ResolvedChannel -eq "stable" -and $isPre) { continue }
+            return $ver
         }
+    }
+    if ($ResolvedChannel -eq "stable") {
+        throw "No stable Kompile release was found on GitHub Releases. Pass -Channel prerelease or -Version explicitly."
     }
     throw "Could not determine latest Kompile version from GitHub Releases. Pass -Version explicitly."
 }
@@ -327,6 +365,25 @@ try {
 
     if ($resolvedVariant -ne "local-runtime") {
         Set-Content -LiteralPath (Join-Path $installDir ".version") -Value $resolvedVersion -NoNewline -Encoding UTF8
+        if ($ChannelExplicit) {
+            $updateConfigDir = Join-Path (Join-Path $env:USERPROFILE ".kompile") "config"
+            New-Item -ItemType Directory -Force -Path $updateConfigDir | Out-Null
+            $updateConfigPath = Join-Path $updateConfigDir "update.json"
+            $updateConfig = [ordered]@{
+                channel            = $ResolvedChannel
+                checkOnStartup     = $true
+                checkIntervalHours = 24
+            }
+            if (Test-Path -LiteralPath $updateConfigPath -PathType Leaf) {
+                try {
+                    $existing = Get-Content -LiteralPath $updateConfigPath -Raw | ConvertFrom-Json
+                    if ($null -ne $existing.checkOnStartup) { $updateConfig.checkOnStartup = [bool]$existing.checkOnStartup }
+                    if ($null -ne $existing.checkIntervalHours) { $updateConfig.checkIntervalHours = [int]$existing.checkIntervalHours }
+                }
+                catch { }
+            }
+            ($updateConfig | ConvertTo-Json) | Set-Content -LiteralPath $updateConfigPath -Encoding UTF8
+        }
     }
 
     $binDir = Join-Path $installDir "bin"

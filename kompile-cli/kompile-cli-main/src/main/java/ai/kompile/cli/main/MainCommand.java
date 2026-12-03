@@ -233,6 +233,10 @@ public class MainCommand implements Callable<Integer> {
         // best-effort aged sweep, rate-limited like the log sweep above. Never throws.
         ai.kompile.cli.common.gc.SessionTmpGcTarget.sweepAtStartup();
 
+        // Non-blocking, cached startup update check for interactive CLI commands.
+        // Skips non-TTY, JSON/protocol modes, and commands that handle notices in their own TUI.
+        UpdateCheckNotifier.runForCliCommand(effectiveArgs, System.console() != null);
+
         CommandLine commandLine = new CommandLine(new MainCommand());
 
         // Discover and register plugin commands via ServiceLoader
