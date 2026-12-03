@@ -252,6 +252,14 @@ jobs:
       - name: Drop snapshots and Kompile artifacts from the restored Maven cache
         uses: ./.github/actions/prune-maven-cache
 
+      - name: Cache npm packages for Kompile App UI
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+
       - name: Record runner capacity
         shell: bash
         run: |
@@ -289,6 +297,16 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
+          CYPRESS_INSTALL_BINARY: "0"
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+          npm_config_audit: "false"
+          npm_config_fund: "false"
+          npm_config_prefer_offline: "true"
+          NODE_OPTIONS: --dns-result-order=ipv4first
+          npm_config_fetch_retries: "5"
+          npm_config_fetch_retry_mintimeout: "20000"
+          npm_config_fetch_retry_maxtimeout: "120000"
+          npm_config_maxsockets: "5"
           # Only build-dist.sh passes -Ddl4j.repository.url, which activates the
           # root POM repository these settings.xml credentials authenticate.
           DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}
@@ -456,6 +474,14 @@ jobs:
 
       - name: Drop snapshots and Kompile artifacts from the restored Maven cache
         uses: ./.github/actions/prune-maven-cache
+
+      - name: Cache npm packages for Kompile App UI
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
 
       - name: Record runner capacity
         shell: bash

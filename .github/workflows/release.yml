@@ -371,6 +371,15 @@ jobs:
         if: steps.platform.outputs.selected == 'true'
         uses: ./.github/actions/prune-maven-cache
 
+      - name: Cache npm packages for Kompile App UI
+        if: steps.platform.outputs.selected == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+
       - name: Resolve version
         id: ver
         if: steps.platform.outputs.selected == 'true'
@@ -413,7 +422,13 @@ jobs:
         # profile and AOT-build unrelated pipeline/service images before the CLI.
         env:
           VARIANT: ${{ needs.plan.outputs.native_variant }}
-          # Node 20 / npm 10 on GitHub macOS runners can stall on IPv6/registry sockets (EIDLETIMEOUT).
+          # Skip E2E browser binaries (Cypress/Playwright) and audit chatter during release packaging;
+          # use IPv4-first + bounded sockets to prevent Node/npm EIDLETIMEOUT on macOS runners.
+          CYPRESS_INSTALL_BINARY: "0"
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+          npm_config_audit: "false"
+          npm_config_fund: "false"
+          npm_config_prefer_offline: "true"
           NODE_OPTIONS: --dns-result-order=ipv4first
           npm_config_fetch_retries: "5"
           npm_config_fetch_retry_mintimeout: "20000"
@@ -452,19 +467,25 @@ jobs:
         if: steps.platform.outputs.selected == 'true'
         shell: bash
         # Activate the native profile only in the target CLI/chat module, matching build-dist.sh.
+        # GitHub macos-15 runners have 7 GiB RAM; cap native-image heap to 5g there so AOT stays
+        # in physical memory instead of swap-thrashing with the default 12g/18g desktop limits.
         env:
           VARIANT: ${{ needs.plan.outputs.native_variant }}
+          NATIVE_XMX_ARGS: ${{ matrix.os_id == 'macos' && '-Dkompile.native.xmx=5g -Dkompile.cli.native.xmx=5g' || '' }}
         run: |
           if [ "${VARIANT}" = "cli-harness" ]; then
             mvn -B -ntp -f kompile-cli/kompile-cli-harness/pom.xml \
               -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              ${NATIVE_XMX_ARGS} \
               package
             mvn -B -ntp -f kompile-app/kompile-app-parent/kompile-app-chat-harness/pom.xml \
               -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              ${NATIVE_XMX_ARGS} \
               package
           else
             mvn -B -ntp -f kompile-cli/kompile-cli-main/pom.xml \
               -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              ${NATIVE_XMX_ARGS} \
               -Dnd4j.version="${ND4J_VERSION}" \
               -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
               -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
@@ -624,6 +645,17 @@ jobs:
       - name: Assemble full distribution archive
         id: pkg
         shell: bash
+        env:
+          CYPRESS_INSTALL_BINARY: "0"
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+          npm_config_audit: "false"
+          npm_config_fund: "false"
+          npm_config_prefer_offline: "true"
+          NODE_OPTIONS: --dns-result-order=ipv4first
+          npm_config_fetch_retries: "5"
+          npm_config_fetch_retry_mintimeout: "20000"
+          npm_config_fetch_retry_maxtimeout: "120000"
+          npm_config_maxsockets: "5"
         run: |
           set -euo pipefail
           VERSION="${{ steps.ver.outputs.version }}"

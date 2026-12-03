@@ -122,7 +122,7 @@
                             <mainClass>${start-class}</mainClass>
                             <imageName>kompile-chat</imageName>
                             <buildArgs combine.children="append">
-                                <buildArg>-J-Xmx12g</buildArg>
+                                <buildArg>-J-Xmx${kompile.native.xmx}</buildArg>
                                 <buildArg>--verbose</buildArg>
                                 <buildArg>-H:+ReportExceptionStackTraces</buildArg>
                                 <buildArg>-H:DeadlockWatchdogInterval=30</buildArg>
