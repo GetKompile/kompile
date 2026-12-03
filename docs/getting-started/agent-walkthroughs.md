@@ -273,4 +273,5 @@ To use a remote Kompile peer's models or sync artifacts from the browser:
 - **[ACP v1 (Server & Client)](/concepts/acp)** — Running `kompile acp` for editors or driving external ACP agents via `/acp`.
 - **[Quickstarts by Audience](/getting-started/quickstarts)** — Provider-specific tips for Codex, Claude, Antigravity (`agy`), GitHub Copilot, OpenCode, and API routers.
 - **[Authentication, Channels, and Sources](/cli/auth)** — Full `kompile auth` CLI reference, including Slack/Telegram/Discord channels and source OAuth.
+- **[Connecting Two Peers & Remote Storage Walkthrough](/getting-started/peer-walkthroughs)** — Step-by-step CLI and Web guide for pairing two peers behind a VPN, pulling remote memories/transcripts/tools, and offloading writes.
 - **[Peers & Sources](/concepts/peers-and-sources)** — Encrypted mTLS peer federation and remote model/artifact sharing.
