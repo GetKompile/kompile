@@ -23,7 +23,12 @@ SCRIPT_DIR="$(resolve_script_dir "${BASH_SOURCE[0]}")"
 DIST_HOME="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REAL_HOME="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"
 KOMPILE_HOME_DIR="${KOMPILE_HOME:-${REAL_HOME}/.kompile}"
-JAVA_HOME_ARGS=()
+KOMPILE_TMP_DIR="${KOMPILE_HOME_DIR}/tmp"
+mkdir -p "${KOMPILE_TMP_DIR}" 2>/dev/null || true
+export TMPDIR="${KOMPILE_TMP_DIR}"
+export TMP="${KOMPILE_TMP_DIR}"
+export TEMP="${KOMPILE_TMP_DIR}"
+JAVA_HOME_ARGS=("-Djava.io.tmpdir=${KOMPILE_TMP_DIR}")
 if [ -n "${REAL_HOME}" ]; then
     JAVA_HOME_ARGS+=("-Duser.home=${REAL_HOME}")
 fi
@@ -64,8 +69,41 @@ if [ "${IS_REMOTE_ONLY_JAR}" = "false" ] && [ "${KOMPILE_CLI_REMOTE_ONLY:-}" = "
     fi
 fi
 
+# Optional drop-in physical extension JARs (CliExtension / CliToolProvider via ServiceLoader).
+# Loaded in JVM mode from ${DIST_HOME}/lib/extensions/*.jar and ${KOMPILE_HOME_DIR}/extensions/jars/*.jar.
+# Set KOMPILE_NO_EXTENSION_JARS=1 (or run `kompile extension remove <id>`) to bypass for recovery.
+EXTENSION_JARS=()
+SKIP_EXTENSION_JARS=false
+if [ "${KOMPILE_NO_EXTENSION_JARS:-0}" = "1" ] \
+        || { [ "${1:-}" = "extension" ] && [ "${2:-}" = "remove" ]; }; then
+    SKIP_EXTENSION_JARS=true
+fi
+if [ "${IS_REMOTE_ONLY_JAR}" = "false" ] && [ "${SKIP_EXTENSION_JARS}" = "false" ]; then
+    for _ext_dir in "${DIST_HOME}/lib/extensions" "${KOMPILE_HOME_DIR}/extensions/jars"; do
+        if [ -d "${_ext_dir}" ]; then
+            for _ext_jar in "${_ext_dir}"/*.jar; do
+                if [ -f "${_ext_jar}" ]; then
+                    EXTENSION_JARS+=("${_ext_jar}")
+                fi
+            done
+        fi
+    done
+fi
+
+EXTRA_CP=""
 if [ -n "${LOCAL_RUNTIME_JAR}" ]; then
-    JAVA_LAUNCH_ARGS=(-cp "${CLI_JAR}:${LOCAL_RUNTIME_JAR}" ai.kompile.cli.main.MainCommand)
+    EXTRA_CP="${LOCAL_RUNTIME_JAR}"
+fi
+for _ext_jar in ${EXTENSION_JARS[@]+"${EXTENSION_JARS[@]}"}; do
+    if [ -n "${EXTRA_CP}" ]; then
+        EXTRA_CP="${EXTRA_CP}:${_ext_jar}"
+    else
+        EXTRA_CP="${_ext_jar}"
+    fi
+done
+
+if [ -n "${EXTRA_CP}" ]; then
+    JAVA_LAUNCH_ARGS=(-cp "${CLI_JAR}:${EXTRA_CP}" ai.kompile.cli.main.MainCommand)
 else
     JAVA_LAUNCH_ARGS=(-jar "${CLI_JAR}")
 fi
@@ -278,8 +316,8 @@ fi
 JAVA_CDS_ARGS=()
 if [ "${KOMPILE_CLI_CDS:-1}" != "0" ]; then
     CDS_DIR="${REAL_HOME}/.kompile/cache/cds"
-    read -r CDS_KEY _ < <({ stat -Lc '%s %Y' "${CLI_JAR}" ${LOCAL_RUNTIME_JAR:+"${LOCAL_RUNTIME_JAR}"} "${JAVA_BIN}" 2>/dev/null \
-        || stat -Lf '%z %m' "${CLI_JAR}" ${LOCAL_RUNTIME_JAR:+"${LOCAL_RUNTIME_JAR}"} "${JAVA_BIN}" 2>/dev/null || true
+    read -r CDS_KEY _ < <({ stat -Lc '%s %Y' "${CLI_JAR}" ${LOCAL_RUNTIME_JAR:+"${LOCAL_RUNTIME_JAR}"} ${EXTENSION_JARS[@]+"${EXTENSION_JARS[@]}"} "${JAVA_BIN}" 2>/dev/null \
+        || stat -Lf '%z %m' "${CLI_JAR}" ${LOCAL_RUNTIME_JAR:+"${LOCAL_RUNTIME_JAR}"} ${EXTENSION_JARS[@]+"${EXTENSION_JARS[@]}"} "${JAVA_BIN}" 2>/dev/null || true
         readlink -f "${JAVA_BIN}" 2>/dev/null || echo "${JAVA_BIN}"; } | cksum) || CDS_KEY=0
     CDS_ARCHIVE="${CDS_DIR}/kompile-cli-${CDS_KEY}.jsa"
     CDS_RECORDING="${CDS_ARCHIVE}.recording"
@@ -350,7 +388,7 @@ fi
 # completely and release all heap/RSS instead of idling in child.waitFor().
 if [ -z "${KOMPILE_RESTART_SHELL_MAILBOX:-}" ] \
         && { [ "${CLI_ARGS[0]:-}" = "chat" ] || [ "${CLI_ARGS[0]:-}" = "resume" ]; }; then
-    RESTART_MAILBOX="$(mktemp "${TMPDIR:-/tmp}/kompile-restart-shell-XXXXXX.bin")"
+    RESTART_MAILBOX="$(mktemp "${KOMPILE_TMP_DIR}/kompile-restart-shell-XXXXXX.bin")"
     chmod 600 "${RESTART_MAILBOX}" 2>/dev/null || true
     export KOMPILE_RESTART_SHELL_MAILBOX="${RESTART_MAILBOX}"
     cleanup_restart_mailbox() { rm -f "${RESTART_MAILBOX}" 2>/dev/null || true; }
