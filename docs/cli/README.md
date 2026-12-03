@@ -29,7 +29,7 @@ The `kompile` CLI is the main entry point for everything: project management, bu
 | `kompile mcp` / `kompile mcp-stdio` | Manage custom MCP servers and expose Kompile MCP tools via stdio |
 | `kompile serve` | Run a shared MCP daemon over Unix socket |
 | [`kompile enforcer`](enforcer.md) | Policy-governed agent execution |
-| `kompile peer` | Encrypted TLS peer federation and cross-machine harness sync |
+| [`kompile peer` / `kompile sources`](../concepts/peers-and-sources.md) | Encrypted TLS peer federation, unified harness sources (blob stores, GitHub Releases, dirs), and cross-machine sync |
 | `kompile agent` | Agent workflows and tasks (`kompile auth channel` manages channels) |
 | `kompile app` | Manage a running server (ingest, index, crawl, jobs, graph) |
 | `kompile graph` | Knowledge graph operations (nodes, edges, traverse, search) |
