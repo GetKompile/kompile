@@ -99,7 +99,8 @@ export default defineConfig({
           { text: 'OpenCode', link: '/getting-started/opencode' },
           { text: 'OpenRouter', link: '/getting-started/openrouter' },
           { text: 'Fireworks AI', link: '/getting-started/fireworks' },
-          { text: 'Together AI', link: '/getting-started/together' }
+          { text: 'Together AI', link: '/getting-started/together' },
+          { text: 'Local Models (local-runtime)', link: '/local-models/' }
         ]
       },
       {
@@ -182,13 +183,14 @@ export default defineConfig({
         ]
       },
       {
-        text: 'Server & Model Staging',
-        collapsed: true,
+        text: 'Local Models, Server & Staging',
+        collapsed: false,
         items: [
+          { text: 'Local Models & local-runtime', link: '/local-models/' },
+          { text: 'Model Staging', link: '/model-staging/' },
           { text: 'Kompile Server', link: '/server/' },
           { text: 'Web UI', link: '/server/web-ui' },
-          { text: 'REST API', link: '/server/rest-api' },
-          { text: 'Model Staging', link: '/model-staging/' }
+          { text: 'REST API', link: '/server/rest-api' }
         ]
       },
       {

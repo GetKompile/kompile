@@ -34,9 +34,9 @@ features:
     link: /mcp/
     linkText: Connect your agents
   - title: Local Models & Hardware Acceleration
-    details: Run embeddings, OCR, and LLMs locally via Eclipse DL4J / ND4J on CUDA, ROCm/ZLUDA, Apple Silicon, or CPU — or pair local retrieval with OpenAI, Anthropic, and Gemini.
-    link: /model-staging/
-    linkText: Model lifecycle
+    details: Overlay the local-runtime extension to run embeddings, OCR, and LLMs locally via Eclipse DL4J / ND4J on CUDA, ROCm/ZLUDA, Vulkan, Apple Silicon, or CPU — or share GPU models over kompile-peer.
+    link: /local-models/
+    linkText: Explore local models
   - title: Modular Persona Architecture
     details: Start lean with the backend-agnostic cli-harness and overlay local-runtime, kompile-server, kompile-chat, or kompile-crawl-manager only when you need them.
     link: /architecture/app-persona-boundary
@@ -64,7 +64,8 @@ features:
 - Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[GitHub Copilot](/getting-started/github-copilot)**, **[OpenCode](/getting-started/opencode)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
 - Read the **[Harness Deep Dive](/concepts/opinionated-harness)** to understand Kompile's opinionated design: **[The Enforcer](/concepts/enforcer)**, **[The Judge](/concepts/judge)**, **[Subagents](/concepts/subagents)**, **[Auditing](/concepts/auditing)**, and **[Cost & Quota Estimation](/concepts/cost-estimation)**.
-- Explore Kompile's **[Coding Tools](/coding/)**: **[LSP & Edit Verification Gate](/coding/lsp)**, **[Local Code Index & Code Graph](/coding/code-index)**, and **[File Context, Notes & Activity](/coding/file-context)**.
+- Explore Kompile's **[Coding Tools](/coding/)**: **[LSP & Edit Verification Gate](/coding/lsp)**, **[Local Code Index & Code Graph](/coding/code-index)**, **[Languages & Required Tools](/coding/languages)**, and **[File Context, Notes & Activity](/coding/file-context)**.
+- Run models on your own hardware with **[Local Models & `local-runtime`](/local-models/)** (`kompile install local-runtime`, `kompile local-models`, lease-pooled GPU serving, and `kompile-peer` sharing).
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
 - Explore **[Slash Commands (`/`)](/cli/slash-commands)** and **[Interactive Workflows](/cli/workflows)** for workflow teams, subagent delegation, loops, judge audits, and resource policies.
 - Extend Kompile with **[Extensions & Plugins](/cli/extensions)** (process packages, Java SPI, custom MCP servers, declarative JSON tools, skills, roles, hooks, and spins).
