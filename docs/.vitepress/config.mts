@@ -122,6 +122,7 @@ export default defineConfig({
           { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
           { text: 'The Enforcer', link: '/concepts/enforcer' },
           { text: 'The Judge', link: '/concepts/judge' },
+          { text: 'Reminders', link: '/concepts/reminders' },
           { text: 'Subagents', link: '/concepts/subagents' },
           { text: 'Agent Skill (SKILL.md)', link: '/concepts/agent-skill' },
           { text: 'Skills & Skill Manager', link: '/concepts/skill-manager' },

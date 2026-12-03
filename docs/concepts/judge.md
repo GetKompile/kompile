@@ -8,7 +8,7 @@ Kompile splits LLM supervision into two distinct judges — a **Compliance Judge
 
 ## 1. Compliance Judge (`EnforcerJudge`)
 
-`EnforcerJudge` evaluates a subordinate agent against your project's enforcer rules, active `/reminder` / `/reminder-global` constraints, and explicitly selected workflow memories. A single persistent judge backend handles all three evaluation modes:
+`EnforcerJudge` evaluates a subordinate agent against your project's enforcer rules, active `/reminder` / `/reminder-global` constraints (see [Reminders](/concepts/reminders)), and explicitly selected workflow memories. A single persistent judge backend handles all three evaluation modes:
 
 1. **Full-turn evaluation** — reviews the completed assistant response and returns a structured JSON verdict:
    - `compliant: true` → pass through.
