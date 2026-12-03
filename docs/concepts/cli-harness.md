@@ -74,6 +74,7 @@ Kompile's interactive wizards (`kompile configure`, `/ui`, `/setup`, `/model`, `
 | **`Up`** | Blank prompt + queued drafts | Loads the latest queued message back into the input buffer for editing *(never overwrites an existing single-line draft)* |
 | **`Up` / `Down`** | Normal prompt | Navigates multi-line drafts or recalls input history |
 | **`Enter`** | Activity item selected | Opens that process log (2,000-line view) or opens a live subagent view — while viewing a subagent, typing in the input bar sends messages directly to that subagent |
+| **`Delete`** | Activity Pane or Results Sidebar focused | Stops an owned process, cancels a running subagent, or cancels an armed wake-up monitor (without killing the process); safely refuses foreign `SHARED` rows |
 | **`Enter`** | Turn actively running | Queues a follow-up message in the Queue Pane for the next turn boundary |
 | **`Ctrl+X S`** | Standard chat | Toggles Results Sidebar visibility *(configurable chord; conflict-checked)* |
 | **`Ctrl+X R`** | Standard chat | Toggles keyboard focus on the Results Sidebar *(configurable chord)* |
@@ -85,6 +86,16 @@ Kompile's interactive wizards (`kompile configure`, `/ui`, `/setup`, `/model`, `
 | **`PageUp` / `PageDown`** | Anywhere | Pages up/down through the managed transcript |
 | **`Ctrl+Home` / `Ctrl+End`** | Anywhere | Jumps directly to the top or bottom of the transcript |
 | **`Shift+Ctrl+C`** | Transcript text selected | Copies the highlighted transcript selection to the system clipboard |
+
+### Process & Subagent Browser (below the input pane)
+
+Whenever background builds, completion monitors, tool logs, or subagents are active, press **`↓`** from a blank prompt to move directly into the **Process & Subagent Browser** (`StandardChatActivityPanel`) below `kompile >`:
+
+- Browse the live parent/child tree (`main`, `subagent`, local & mirrored `SHARED` `process` rows, `monitor`, `tool`, `task`, auxiliary `chat`, and `/activity` `project` rows) with **`↑` / `↓`** and jump to a parent node with **`←`**.
+- Press **`Enter`** to inspect a 2,000-line live process log or bounded subagent transcript (scroll with **`PageUp` / `PageDown`**; while a live subagent is open, typing sends follow-ups directly to that child).
+- Press **`Delete`** to kill an owned process, cancel a running subagent, or cancel a wake-up monitor without touching the underlying process (foreign `SHARED` processes are inspect-only, and selection clears automatically if a row exits so `Delete` never hits a shifted neighbor).
+
+See **[Monitors & Reactive Wake-Ups](./monitors.md#5-interactive-process-subagent-browser-below-the-chat-input)** for the full row reference and Web `/processes` counterpart.
 
 ### Mouse controls
 

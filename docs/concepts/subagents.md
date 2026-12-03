@@ -16,7 +16,7 @@ Kompile treats subagent delegation as a **strictly governed execution contract**
 | `task_transcript` | Live & historical inspection | Read-only parent/child task tree and output tails from `.kompile/task-registry/` |
 | `subagent_resume` | Cross-agent continuation | Resume any durable child conversation (`subagent-…`) with the same or another agent |
 
-Every child launch records its parent, live process log, and transcript under `.kompile/task-registry/`.
+Every child launch records its parent, live process log, and transcript under `.kompile/task-registry/`. Inside `kompile chat`, you can press **`↓`** from a blank prompt to browse running and recent subagents in the **Process & Subagent Browser** below the input box — press **`Enter`** to inspect a child's live transcript, type to send it a direct follow-up, or press **`Delete`** to cancel it (see [Monitors & Process/Subagent Browser](/concepts/monitors#5-interactive-process-subagent-browser-below-the-chat-input)).
 
 ---
 

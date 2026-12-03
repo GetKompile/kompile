@@ -99,6 +99,7 @@ Built directly into the REPL turn loop are safeguards for long-running sessions:
 ## Related docs
 
 - **[Edit Coordinator & Message Bus](/concepts/edit-coordinator-message-bus)** — the file-based coordination bus, durable mailboxes, `HostWakeOutbox`, and `AgentBroadcastManager` that feed the REPL
+- **[Monitors & Process/Subagent Browser](/concepts/monitors)** — automatic completion monitors, `process_notify`, `monitor_edit`, and the interactive Process & Subagent Browser (`↓` / `Enter` / `Delete`) below the prompt
 - **[CLI Harness (TUI & Config)](/concepts/cli-harness)** — visual layout, keybindings, mouse controls, and layered configuration
 - **[How a Kompile Session Works](/getting-started/how-it-works)** — user-facing walkthrough from `kompile chat` to tool turns
 - **[The Web Harness](/concepts/web-harness)** — browser UI over the same session/turn model with bounded SSE reconnect
