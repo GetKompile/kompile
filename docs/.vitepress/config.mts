@@ -123,6 +123,7 @@ export default defineConfig({
           { text: 'Agent Skill (SKILL.md)', link: '/concepts/agent-skill' },
           { text: 'Skills & Skill Manager', link: '/concepts/skill-manager' },
           { text: 'Auditing & Provenance', link: '/concepts/auditing' },
+          { text: 'Security & Permissions', link: '/concepts/security-and-permissions' },
           { text: 'Cost & Quota Estimation', link: '/concepts/cost-estimation' }
         ]
       },
