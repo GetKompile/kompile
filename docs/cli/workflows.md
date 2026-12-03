@@ -83,9 +83,9 @@ Kompile separates **inline guardrails**, **periodic policy audits**, and **tool 
 | **Tool Hooks** | `/hooks` | Deterministic pre/post tool hooks stored in `.kompile/hooks.json` or `~/.kompile/hooks.json`. See [Hooks](hooks.md). |
 | **Diff Archive & Rollback** | `/archive`, `/diff`, `/rollback` | Inspect diffs from enforced turns and roll back unwanted mutations safely. |
 
-## 6. Resource Admission, Process Limits & Live Monitoring
+## 6. Resource Admission, Reactive Monitors & Live Telemetry
 
-Protect shared dev boxes and GPUs when running builds, test suites, or multiple agents concurrently:
+Protect shared dev boxes and GPUs — and eliminate wasteful `sleep` / `timeout` polling loops — when running builds, test suites, or multiple agents concurrently (see **[Monitors & Reactive Wake-Ups](../concepts/monitors.md)** for the full architecture):
 
 1. **Classify heavy commands** with `/resources` (backed by `~/.kompile/resource-policy.json` and `.kompile/resource-policy.json`):
    ```text
@@ -94,7 +94,10 @@ Protect shared dev boxes and GPUs when running builds, test suites, or multiple 
    /resources check "mvn -pl :kompile-cli-main test"
    ```
    Commands classed `high` are admitted through the shared activity lane and RAM/GPU guards. When blocked, the agent receives `resourceWaitId` and `wakeSupported=true` so it can pause cleanly and resume automatically once resources free up. See [Resource Policies](../resource-policies.md).
-2. **Bound background runtimes** with `/process-config`:
+2. **Use event-driven monitors & bound runtimes** with `process`, `process_notify`, `edit_coordinator`, and `/process-config`:
+   - Every `process action=launch` automatically arms a **completion monitor** (with optional `monitor_message` and host-side `timeout_minutes`) so the harness wakes the agent when the command exits — the Enforcer bans shell `sleep`, wait loops, and `timeout <duration> <cmd>`.
+   - Subscribe to another session's shared-pool process with `process action=monitor` / `process_notify`, or watch a peer-held file lock with `edit_coordinator action=monitor_edit` (advisory wake — re-run `query_edits` before registering).
+   - Inspect or cancel active completion monitors from chat with `/process-monitors list` and `/process-monitors cancel <id>` (or **Cancel wake-up** in Web `/processes`), and set host defaults with `/process-config`:
    ```text
    /process-config set maxRuntimeMinutes 20
    /process-config set testTimeoutMinutes 30

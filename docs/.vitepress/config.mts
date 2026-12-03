@@ -121,6 +121,7 @@ export default defineConfig({
           { text: 'Import & Resume', link: '/concepts/import-and-resume' },
           { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
           { text: 'Edit Coordinator & Message Bus', link: '/concepts/edit-coordinator-message-bus' },
+          { text: 'Monitors & Reactive Wake-Ups', link: '/concepts/monitors' },
           { text: 'Persistent Memory', link: '/concepts/memory' },
           { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
           { text: 'The Enforcer', link: '/concepts/enforcer' },
