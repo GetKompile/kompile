@@ -48,6 +48,7 @@ Every layer feeds the next:
 | Leave a durable warning/rationale pinned to a file | `file_note action=add` | Survives code reindexing & KGraph replacement; surfaced by `file_context` |
 | Search literal strings, config keys, or non-code files | `grep` / `grep_batch` | Fast exact/regex text search where AST/LSP doesn't apply |
 | Coordinate edits across parallel subagents | `file_activity` + `edit_coordinator` | Tracks reads/writes, change notifications, and file locks |
+| Stage changes for review or during a build window | `draft` / `draft_batch` | Version-controlled JGit drafts (`.kompile/drafts.git`), 3-way rebase, atomic drift/lock-checked apply & revert |
 
 ## Dive into each tool
 
@@ -55,3 +56,4 @@ Every layer feeds the next:
 - **[LSP: Language-Server Intelligence & Edit Gate](./lsp.md)** — all 10 actions, `check` verdicts, C/C++/CUDA compile databases, `overlay` checking, and custom server config.
 - **[Local Code Index & Code Graph](./code-index.md)** — SQLite FTS5 + incremental fingerprinting, background watchers, KGraph projection, all MCP actions, and `kompile code-index` CLI.
 - **[File Context, Notes & Multi-Agent Activity](./file-context.md)** — how `FileContextService` assembles bounded context, durable `file_note` storage, `read(include_context=true)`, and `file_activity`.
+- **[Draft Workflow (`draft` & `draft_batch`)](./draft-workflow.md)** — JGit-backed `.kompile/drafts.git` revisions, 3-way rebase, atomic lock-checked applies, clean reverts, and `DraftEnforcerPolicy`.
