@@ -184,7 +184,7 @@
                             <mainClass>ai.kompile.cli.main.MainCommand</mainClass>
                             <imageName>${project.artifactId}</imageName>
                             <buildArgs combine.children="append">
-                                <buildArg>-J-Xmx12g</buildArg>
+                                <buildArg>-J-Xmx${kompile.native.xmx}</buildArg>
                                 <buildArg>--verbose</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>

@@ -108,8 +108,10 @@
     <log4j2.version>2.21.1</log4j2.version>
     <jsoup.version>1.17.2</jsoup.version>
     <frontend-maven-plugin.version>1.15.0</frontend-maven-plugin.version>
-    <node.version>v20.11.1</node.version>
-    <npm.version>10.2.4</npm.version>
+    <node.version>v20.19.0</node.version>
+    <npm.version>10.8.2</npm.version>
+    <kompile.native.xmx>12g</kompile.native.xmx>
+    <kompile.cli.native.xmx>18g</kompile.cli.native.xmx>
 
     <maven-resources-plugin.version>3.3.1</maven-resources-plugin.version>
     <maven-jar-plugin.version>3.3.0</maven-jar-plugin.version>
