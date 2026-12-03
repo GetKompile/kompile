@@ -67,6 +67,7 @@ The audience quickstarts above run purely on the slim CLI harness with zero serv
 
 ## Go deeper after your first session
 
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md) — import sessions from 11 external CLIs/IDEs (`claude-code`, `codex`, `agy`, `opencode`, `cursor`, `aider`, `cline`, `continue`, …), resume across vendors with target-aware compaction, and batch-recover windows with `kompile resume-all`
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md) — how the harness layers the [Enforcer](../concepts/enforcer.md), [Judge](../concepts/judge.md), [Subagents](../concepts/subagents.md), [Auditing](../concepts/auditing.md), and [Cost & Quota Estimation](../concepts/cost-estimation.md)
 - [Slash Commands (`/`)](../cli/slash-commands.md) and [Interactive Workflows](../cli/workflows.md)
 - [MCP Integration](../mcp/README.md) and [MCP Tool Reference](../mcp/tools.md)

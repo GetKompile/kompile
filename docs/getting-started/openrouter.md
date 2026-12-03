@@ -109,6 +109,23 @@ Because OpenRouter exposes every major model family behind a single credential, 
 
 Configure multi-model teams interactively via `/workflow` — see [Interactive Workflows](../cli/workflows.md).
 
+## Resuming & importing sessions onto OpenRouter
+
+Hit a rate limit on a Claude Code, Codex, or Antigravity subscription mid-task? Import that session into Kompile and resume it seamlessly on any OpenRouter model — `CrossAgentResumeCompactor` automatically compacts older turns to fit your target model's context window:
+
+```bash
+# Resume Kompile Standard Chat sessions
+kompile chat --continue                                # Resume last session in this project
+kompile resume                                         # Interactive multi-tab session browser
+kompile resume-all                                     # Restore all recently active terminal windows
+
+# Import external CLI/IDE history and continue via OpenRouter
+kompile session import --source=claude-code            # Or codex, agy, opencode, cursor, ...
+kompile chat --resume <id> --provider openrouter --model anthropic/claude-sonnet-4-5
+```
+
+See [Import & Resume](../concepts/import-and-resume.md) for all 11 adapters, `/resume`, and `subagent_resume`.
+
 ## Common gotchas
 
 - **Use OpenRouter's `vendor/model` IDs**: OpenRouter model IDs are slash-qualified (e.g., `anthropic/claude-sonnet-4-5`, not bare `claude-sonnet-4-5`). Use `kompile chat --setup` or `/model` to pick from the live catalog without guessing.
@@ -117,5 +134,6 @@ Configure multi-model teams interactively via `/workflow` — see [Interactive W
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Cost & Quota Estimation](../concepts/cost-estimation.md)
 - [Subagents & Orchestration](../concepts/subagents.md)

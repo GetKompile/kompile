@@ -106,6 +106,23 @@ Subagents **never silently borrow the parent chat's Kompile-managed credential**
 
 ---
 
+## Resuming & importing sessions onto Together AI
+
+Every Together AI session is persisted as a portable Kompile transcript in `~/.kompile/conversations/`. You can resume previous chats directly, recover multiple windows after a restart, or import transcripts from external tools (Claude Code, Codex, Antigravity, OpenCode, Cursor, Aider, Cline, Continue) and continue them on Together AI:
+
+```bash
+# Resume Kompile sessions
+kompile chat --continue                                # Resume last session in this project
+kompile resume                                         # Interactive multi-tab session browser
+kompile resume-all                                     # Restore all recently active terminal windows
+
+# Import an external session and continue on Together AI
+kompile session import-all
+kompile chat --resume <id> --provider together --model <org/Model-Name>
+```
+
+`CrossAgentResumeCompactor` automatically sizes the imported history to fit your target Together model's context window. See [Import & Resume](../concepts/import-and-resume.md) for all 11 adapters and durable subagent resume.
+
 ## Common gotchas
 
 - **"No credential found" even with `TOGETHER_API_KEY` exported**: By design, `TogetherChatProvider` does not auto-read ambient environment variables. Run `kompile auth login together --from-env TOGETHER_API_KEY` (or `kompile auth login together`) once to bind it in Kompile's managed store.
@@ -115,5 +132,6 @@ Subagents **never silently borrow the parent chat's Kompile-managed credential**
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Interactive Workflows](../cli/workflows.md)
 - [Cost & Quota Estimation](../concepts/cost-estimation.md) and [Auditing & Provenance](../concepts/auditing.md)
