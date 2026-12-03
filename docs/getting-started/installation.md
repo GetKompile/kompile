@@ -174,6 +174,8 @@ Works inside both Standard and Passthrough `kompile chat` sessions:
 | **Antigravity** | `agy` | Official `antigravity.google/cli/install.{sh,ps1}` | `kompile auth login agy` |
 | **Pi** | `pi` | `npm install -g @earendil-works/pi-coding-agent` | `pi` |
 
+See **[Installable Client Harnesses](/concepts/installable-harnesses)** for a full overview of how Kompile drives each installed CLI as a client (first-class native/passthrough routes, MCP & tool-guard integration, and generic ACP v1 presets).
+
 ### On-demand auto-install vs. manual mode
 
 By default, selecting or delegating to an uninstalled harness that declares a vendor installer downloads it automatically in-harness on first use. For air-gapped machines or strictly manual control, disable on-demand downloads and run `/install <agent>` only when you want to install or upgrade a CLI:

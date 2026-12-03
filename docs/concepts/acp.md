@@ -115,7 +115,7 @@ When the connecting ACP client advertises capabilities during `initialize`, Komp
 
 ## 2. Connecting Kompile Chat as an ACP Client
 
-You can also drive **any external ACP v1 coding agent** directly from Kompile Chat using `provider = "acp"`.
+You can also drive **any external ACP v1 coding agent** directly from Kompile Chat using `provider = "acp"`. Need to install an external client CLI first (`agy`, `opencode`, `claude`, `codex`, `gemini`, `pi`)? See **[Installable Client Harnesses](/concepts/installable-harnesses)** for `/install` commands, auto-install behavior, and client capabilities.
 
 ### Launching from the CLI
 
