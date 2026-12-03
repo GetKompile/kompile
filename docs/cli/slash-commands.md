@@ -79,8 +79,8 @@ Type `/` in the prompt to open interactive tab completion with inline descriptio
 | `/message-broadcast` | Queue a one-shot message for every other active agent | message |
 | `/continue` | Auto-reply when an agent asks follow-up questions | `on`, `off`, `status`, `text`, `reset` |
 | `/continue-trigger` | Manage trigger keywords for `/continue` | `list`, `add`, `remove`, `reset` |
-| `/reminder` | List or add session-scoped prompt reminders | `list`, `add`, `remove`, `clear` |
-| `/reminder-global` | List or add project-global prompt reminders | `list`, `add`, `remove`, `clear` |
+| `/reminder` | Manage session-scoped prompt reminders ([guide](/concepts/reminders)) | `<text>`, `list`, `add`, `clear`, `interval <n\|every n\|off\|reset>` |
+| `/reminder-global` | Manage project-global prompt reminders ([guide](/concepts/reminders)) | `<text>`, `list`, `add`, `clear`, `interval <n\|every n\|off\|reset>` |
 | `/queue` | Show this session's message queue | — |
 | `/queues` | List all active session queues | — |
 | `/queue-send` | Enqueue a message for this or another session | message |
