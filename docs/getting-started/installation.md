@@ -122,6 +122,7 @@ published as `tar.gz`, which the install script prefers on Linux and macOS. For 
 | Linux ARM64 | `kompile-dist-0.1.0-cli-only-linux-arm64.tar.gz` |
 | macOS Apple Silicon | `kompile-dist-0.1.0-cli-only-macosx-arm64.tar.gz` |
 | Windows x86\_64 | `kompile-dist-0.1.0-cli-only-windows-x86_64.zip` |
+| Android ARM64 C SDK | `kompile-cli-mobile-aot-0.1.0-android-arm64.zip` ([Embeddable Mobile Harness](/concepts/mobile-embeddable-harness)) |
 
 Extract and add `bin/` to your PATH:
 

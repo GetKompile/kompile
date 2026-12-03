@@ -2609,9 +2609,17 @@ class GithubWorkflowParityTest(unittest.TestCase):
         release = (workflows / "release.yml").read_text(encoding="utf-8")
         self.assertIn("JAVA_PLATFORMS=linux-arm64,windows-x86_64,macosx-arm64", release)
         self.assertIn(
-            "needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist]",
+            "needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot]",
             release,
         )
+        self.assertIn("uses: ./.github/workflows/build-mobile-harness-aot.yml", release)
+        self.assertIn("mobile-harness-android", release)
+        mobile_aot = (workflows / "build-mobile-harness-aot.yml").read_text(encoding="utf-8")
+        self.assertIn("-Dkompile.mobile.harness.aot=true", mobile_aot)
+        self.assertIn("kompile-cli-mobile-aot-${VERSION}-android-arm64.zip", mobile_aot)
+        self.assertIn("actions/upload-artifact@v4", mobile_aot)
+        self.assertIn(self.PRUNE_MAVEN_CACHE, mobile_aot)
+        self.assertIn("if: always() && steps.checkout.outcome == 'success'", mobile_aot)
         self.assertIn("is produced by both", release)
         self.assertIn('sha256sum -c "${CHECKSUMS[@]}"', release)
         self.assertNotIn("merge-multiple: true", release)

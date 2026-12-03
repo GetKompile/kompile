@@ -95,6 +95,7 @@ on:
         options:
           - cli
           - cli-harness
+          - mobile-harness-android
           - local-runtime
           - full
           - both
@@ -145,6 +146,8 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       native_variant: ${{ steps.plan.outputs.native_variant }}
+      build_desktop_native: ${{ steps.plan.outputs.build_desktop_native }}
+      build_mobile_android: ${{ steps.plan.outputs.build_mobile_android }}
       java_distribution: ${{ steps.plan.outputs.java_distribution }}
       java_platforms: ${{ steps.plan.outputs.java_platforms }}
       java_variants: ${{ steps.plan.outputs.java_variants }}
@@ -159,6 +162,7 @@ jobs:
         id: plan
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -173,52 +177,77 @@ jobs:
           JAVA_PLATFORMS=""
           JAVA_VARIANTS=""
           NATIVE_VARIANT="cli-only"
+          BUILD_DESKTOP_NATIVE="false"
+          BUILD_MOBILE_ANDROID="false"
+          mobile_aot_present() {
+            gh api "repos/${GITHUB_REPOSITORY}/contents/kompile-cli/kompile-cli-mobile-aot/pom.xml?ref=${GITHUB_SHA}" >/dev/null 2>&1
+          }
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
             # full-dist-linux owns linux-x86_64 (smoke test + standalone JARs);
             # the JVM matrix covers every other supported platform.
             JAVA_DISTRIBUTION=full
             JAVA_PLATFORMS=linux-arm64,windows-x86_64,macosx-arm64
+            BUILD_DESKTOP_NATIVE="true"
+            if mobile_aot_present; then
+              BUILD_MOBILE_ANDROID="true"
+            else
+              echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA}; skipping mobile-harness-aot."
+            fi
           else
             VERSION="${INPUT_VERSION}"
             if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ]; then
               NATIVE_VARIANT="cli-harness"
             fi
-            if [ "${INPUT_DISTRIBUTION}" = "local-runtime" ] && [ "${INPUT_EXECUTION}" != "java" ]; then
-              echo "ERROR: distribution=local-runtime is a JVM companion overlay; dispatch it with execution=java." >&2
-              exit 2
-            fi
-            JAVA_VARIANTS="${INPUT_JAVA_VARIANTS//[[:space:]]/}"
-            if [ -n "${JAVA_VARIANTS}" ]; then
-              # Per-classifier distributions go to R2 in place of the JVM
-              # platform archives, so a release would have no JVM archive.
-              if [[ ! "${JAVA_VARIANTS}" =~ ^[A-Za-z0-9._,-]+$ ]]; then
-                echo "ERROR: invalid java_variants: ${JAVA_VARIANTS}" >&2
+            if [ "${INPUT_DISTRIBUTION}" = "mobile-harness-android" ]; then
+              BUILD_MOBILE_ANDROID="true"
+            else
+              if [ "${INPUT_EXECUTION}" = "native" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
+                BUILD_DESKTOP_NATIVE="true"
+                if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ]; then
+                  if mobile_aot_present; then
+                    BUILD_MOBILE_ANDROID="true"
+                  else
+                    echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA}; skipping mobile-harness-aot."
+                  fi
+                fi
+              fi
+              if [ "${INPUT_DISTRIBUTION}" = "local-runtime" ] && [ "${INPUT_EXECUTION}" != "java" ]; then
+                echo "ERROR: distribution=local-runtime is a JVM companion overlay; dispatch it with execution=java." >&2
                 exit 2
               fi
-              if [ "${INPUT_PUBLISH}" = "true" ]; then
-                echo "ERROR: java_variants builds distributions into R2 only; dispatch it with publish=false." >&2
+              JAVA_VARIANTS="${INPUT_JAVA_VARIANTS//[[:space:]]/}"
+              if [ -n "${JAVA_VARIANTS}" ]; then
+                # Per-classifier distributions go to R2 in place of the JVM
+                # platform archives, so a release would have no JVM archive.
+                if [[ ! "${JAVA_VARIANTS}" =~ ^[A-Za-z0-9._,-]+$ ]]; then
+                  echo "ERROR: invalid java_variants: ${JAVA_VARIANTS}" >&2
+                  exit 2
+                fi
+                if [ "${INPUT_PUBLISH}" = "true" ]; then
+                  echo "ERROR: java_variants builds distributions into R2 only; dispatch it with publish=false." >&2
+                  exit 2
+                fi
+              elif [ "${INPUT_EXECUTION}" = "java" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
+                JAVA_DISTRIBUTION="${INPUT_DISTRIBUTION}"
+                if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ] && [ "${INPUT_EXECUTION}" = "both" ]; then
+                  # Portable cli-harness-any.zip coexists with platform native cli-harness-<os>-<arch>.zip
+                  JAVA_PLATFORMS="any"
+                else
+                  JAVA_PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
+                fi
+                if [ -z "${JAVA_PLATFORMS}" ]; then
+                  echo "ERROR: execution=${INPUT_EXECUTION} needs at least one platform." >&2
+                  exit 2
+                fi
+              fi
+              # JVM and AOT cli-only archives share one file name per platform.
+              if [ "${INPUT_PUBLISH}" = "true" ] && [ "${INPUT_EXECUTION}" = "both" ] \
+                  && [ "${INPUT_DISTRIBUTION}" != "full" ] && [ "${INPUT_DISTRIBUTION}" != "cli-harness" ]; then
+                echo "ERROR: execution=both with distribution=${INPUT_DISTRIBUTION} builds JVM and AOT cli-only archives under the same names." >&2
+                echo "A release carries one cli-only archive per platform: publish with distribution=full, cli-harness, or with execution=java or native alone." >&2
                 exit 2
               fi
-            elif [ "${INPUT_EXECUTION}" = "java" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
-              JAVA_DISTRIBUTION="${INPUT_DISTRIBUTION}"
-              if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ] && [ "${INPUT_EXECUTION}" = "both" ]; then
-                # Portable cli-harness-any.zip coexists with platform native cli-harness-<os>-<arch>.zip
-                JAVA_PLATFORMS="any"
-              else
-                JAVA_PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
-              fi
-              if [ -z "${JAVA_PLATFORMS}" ]; then
-                echo "ERROR: execution=${INPUT_EXECUTION} needs at least one platform." >&2
-                exit 2
-              fi
-            fi
-            # JVM and AOT cli-only archives share one file name per platform.
-            if [ "${INPUT_PUBLISH}" = "true" ] && [ "${INPUT_EXECUTION}" = "both" ] \
-                && [ "${INPUT_DISTRIBUTION}" != "full" ] && [ "${INPUT_DISTRIBUTION}" != "cli-harness" ]; then
-              echo "ERROR: execution=both with distribution=${INPUT_DISTRIBUTION} builds JVM and AOT cli-only archives under the same names." >&2
-              echo "A release carries one cli-only archive per platform: publish with distribution=full, cli-harness, or with execution=java or native alone." >&2
-              exit 2
             fi
           fi
           if [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
@@ -228,6 +257,8 @@ jobs:
           {
             echo "version=${VERSION}"
             echo "native_variant=${NATIVE_VARIANT}"
+            echo "build_desktop_native=${BUILD_DESKTOP_NATIVE}"
+            echo "build_mobile_android=${BUILD_MOBILE_ANDROID}"
             echo "java_distribution=${JAVA_DISTRIBUTION}"
             echo "java_platforms=${JAVA_PLATFORMS}"
             echo "java_variants=${JAVA_VARIANTS}"
@@ -267,10 +298,18 @@ jobs:
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
+  mobile-harness-aot:
+    name: Mobile harness Android AOT SDK
+    needs: plan
+    if: needs.plan.outputs.build_mobile_android == 'true'
+    uses: ./.github/workflows/build-mobile-harness-aot.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
   build:
     name: build ${{ needs.plan.outputs.native_variant }} (${{ matrix.os_id }}-${{ matrix.arch }})
     needs: plan
-    if: github.event_name == 'push' || inputs.execution == 'native' || inputs.execution == 'both'
+    if: needs.plan.outputs.build_desktop_native == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -903,7 +942,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist]
+    needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot]
     runs-on: ${{ vars.KOMPILE_RELEASE_RUNNER || 'ubuntu-22.04' }}
     if: >-
       always() &&
