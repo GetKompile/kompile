@@ -23,7 +23,7 @@
 #   KOMPILE_VERSION        Version to install (default: latest on channel)
 #   KOMPILE_UPDATE_CHANNEL Release channel: prerelease (default) or stable
 #   KOMPILE_VARIANT        Distribution variant (default: auto -> cli-harness, full, cli-only)
-#   KOMPILE_HARNESS_TIER   Harness tier: native or jvm (default: native with portable jvm fallback)
+#   KOMPILE_HARNESS_TIER   Harness tier: jvm or native (default: portable jvm/JBang with native fallback)
 #   KOMPILE_MODIFY_PATH    Set to 0 to skip editing shell PATH config (default: 1)
 #   KOMPILE_ALLOW_SUDO     Set to 1 to allow installing under sudo into root's home
 #   KOMPILE_RUN_DOCTOR     Set to 1 to run 'kompile doctor' after install
@@ -41,11 +41,11 @@ CHANNEL_EXPLICIT=false
 if [ -n "${KOMPILE_UPDATE_CHANNEL:-}${KOMPILE_CHANNEL:-}" ]; then
     CHANNEL_EXPLICIT=true
 fi
-# Default: auto tries `cli-harness` first (fast native binary or portable JVM),
+# Default: auto tries `cli-harness` first (portable JVM/JBang archive, with native fallback),
 # then falls back to `full` and `cli-only` for older releases.
 # Override with --variant or KOMPILE_VARIANT.
 VARIANT="${KOMPILE_VARIANT:-}"       # empty = auto (cli-harness -> full -> cli-only)
-HARNESS_TIER="${KOMPILE_HARNESS_TIER:-}"  # empty = auto (native -> portable any), or: native | jvm
+HARNESS_TIER="${KOMPILE_HARNESS_TIER:-}"  # empty = auto (portable any -> native), or: jvm | native
 BACKEND_PROFILE="${KOMPILE_BACKEND_PROFILE:-}"
 DISTRIBUTION_CLASSIFIER=""
 GITHUB_REPO="GetKompile/kompile"
@@ -149,8 +149,8 @@ while [ $# -gt 0 ]; do
             echo "                          'local-runtime' overlays local ML/embeddings/graph support onto a slim cli-harness install."
             echo "                          'local' contains the CLI and native folder-local MCP/model workers."
             echo "                          The 'full' variant includes server jars and a bundled Java runtime."
-            echo "  --native                Prefer the native binary lane for cli-harness (default when available)"
-            echo "  --jvm, --portable       Prefer the portable JVM archive (cli-harness-any) for cli-harness"
+            echo "  --jvm, --portable       Prefer the portable JVM/JBang archive (cli-harness-any; default)"
+            echo "  --native                Prefer the native binary lane for cli-harness"
             echo "  --backend-profile P     Select a backend-qualified archive lane."
             echo "                          Examples: cpu, cpu-avx2, cuda-12.9, zluda-rocm-7.2.4, zluda-rocm-10.0.0"
             echo "  --dir, -d DIR           Install directory (default: ~/.kompile)"
@@ -567,7 +567,7 @@ select_download_url() {
         case "${HARNESS_TIER}" in
             native) lanes=("${RELEASE_PLATFORM}") ;;
             jvm)    lanes=("any") ;;
-            *)      lanes=("${RELEASE_PLATFORM}" "any") ;;
+            *)      lanes=("any" "${RELEASE_PLATFORM}") ;;
         esac
     fi
     if [ "${UPDATE_MODE}" = true ]; then
@@ -604,10 +604,10 @@ if [ -z "${VARIANT}" ]; then
 fi
 if [ -z "${DISTRIBUTION_CLASSIFIER}" ]; then
     if [ "${VARIANT}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
-        if [ "${HARNESS_TIER}" = "jvm" ]; then
-            DISTRIBUTION_CLASSIFIER="${VARIANT}-any"
-        else
+        if [ "${HARNESS_TIER}" = "native" ]; then
             DISTRIBUTION_CLASSIFIER="${VARIANT}-${RELEASE_PLATFORM}"
+        else
+            DISTRIBUTION_CLASSIFIER="${VARIANT}-any"
         fi
     else
         DISTRIBUTION_CLASSIFIER="${VARIANT}-${RELEASE_PLATFORM}"
