@@ -17,7 +17,10 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.enforcer.DirectionJudge;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.main.chat.workflow.WorkflowPolicy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -59,16 +62,23 @@ public class EnforcerConfigTool implements CliTool {
 
     @Override
     public String description() {
-        return "View and modify the enforcer configuration for this project. "
+        return "Project enforcer and workflow settings. Set field='workflow_required_memories' "
+                + "with value='project:rules.md,global:build.md' to require memory files (workflow_mode='enforced'). "
                 + "The enforcer monitors agent output for banned keywords, patterns, and semantic equivalents. "
                 + "Actions: 'status' (summary), 'get' (full JSON config), "
                 + "'set' (update fields: keyword_mode, max_corrections, semantic_mode, semantic_threshold, "
-                + "embedding_url, inline_rules, archive_diffs, auto_rollback), "
+                + "embedding_url, inline_rules, archive_diffs, auto_rollback, direction_*, workflow_*), "
                 + "'add_keyword'/'remove_keyword' (manage banned keywords), "
                 + "'add_tool_ban'/'remove_tool_ban' (manage banned tools), "
                 + "'set_semantic' (configure semantic matching: mode, threshold, embedding_url, synonym_dictionary), "
                 + "'test' (test if a phrase would be caught by semantic expansion), "
                 + "'init' (create default config), 'delete' (remove config).";
+    }
+
+    @Override
+    public String compactHint() {
+        return "Enforcer/workflow config: action=status|get|set. For required memory use "
+                + "field=workflow_required_memories, value='project:rules.md,global:build.md'; workflow_mode=enforced.";
     }
 
     @Override
@@ -85,9 +95,16 @@ public class EnforcerConfigTool implements CliTool {
         props.putObject("field").put("type", "string")
                 .put("description", "Config field to set (for 'set' action): keyword_mode, max_corrections, "
                         + "semantic_mode, semantic_threshold, embedding_url, inline_rules, "
-                        + "archive_diffs, auto_rollback, agent, rule_file, primary_language");
+                        + "archive_diffs, auto_rollback, agent, rule_file, primary_language, "
+                        + "direction_monitoring, direction_goal, direction_check_every, "
+                        + "direction_max_redirects, direction_confidence_threshold, "
+                        + "direction_cross_turn_limit, direction_report_only, workflow_mode, "
+                        + "workflow_required_skills, workflow_required_memories, workflow_require_plan_before_mutation, "
+                        + "workflow_max_corrections, memory_before_response (default true: opt out with false), "
+                        + "memory_before_response_mode (smart|every_turn, default smart), "
+                        + "memory_before_response_max_corrections");
         props.putObject("value").put("type", "string")
-                .put("description", "Value to set (for 'set' action). Use 'true'/'false' for booleans, numbers as strings.");
+                .put("description", "For workflow_required_memories: comma-separated project:file.md/global:file.md (bare names use project scope); empty clears selection. Otherwise use booleans/numbers as strings.");
 
         // For add/remove actions
         props.putObject("keyword").put("type", "string")
@@ -154,7 +171,9 @@ public class EnforcerConfigTool implements CliTool {
         EnforcerConfig config = EnforcerConfig.load(wd);
         if (config == null) {
             return ToolResult.success("No enforcer config found for this project.\n"
-                    + "Use action='init' to create one, or run `kompile enforcer init` interactively.");
+                    + "Use action='init' to create one, or run `kompile enforcer init` interactively.\n"
+                    + "Memory before response: enabled (default; opt out with "
+                    + "field=memory_before_response value=false)");
         }
 
         StringBuilder sb = new StringBuilder();
@@ -175,6 +194,38 @@ public class EnforcerConfigTool implements CliTool {
         }
         sb.append("Archive diffs:   ").append(config.isArchiveDiffs() ? "enabled" : "disabled").append("\n");
         sb.append("Auto-rollback:   ").append(config.isAutoRollbackOnViolation() ? "yes" : "no").append("\n");
+        sb.append("Workflow:        ").append(config.getWorkflowMode()).append("\n");
+        if (!config.getWorkflowRequiredSkills().isEmpty()) {
+            sb.append("Workflow skills: ")
+                    .append(String.join(", ", config.getWorkflowRequiredSkills())).append("\n");
+        }
+        sb.append("Workflow memories: ")
+                .append(String.join(", ", WorkflowPolicy.from(config).requiredMemories())).append("\n");
+        sb.append("Workflow plan:   ")
+                .append(config.isWorkflowRequirePlanBeforeMutation()
+                        ? "required before mutation" : "not required")
+                .append("\n");
+        sb.append("Memory mandate:  ")
+                .append(config.isMemoryBeforeResponse()
+                        ? "every response must follow a memory call (max "
+                                + config.getMemoryBeforeResponseMaxCorrections() + " corrections)"
+                        : "off (opted out)")
+                .append("\n");
+        sb.append("Direction:       ")
+                .append(config.isDirectionMonitoring() ? "enabled" : "disabled");
+        if (config.isDirectionReportOnly()) sb.append(" (report-only)");
+        sb.append("\n");
+        if (config.isDirectionMonitoring()) {
+            sb.append("Direction every: ").append(config.getDirectionCheckEvery())
+                    .append(" iterations; ").append(config.getDirectionMaxRedirects())
+                    .append(" redirects/turn\n");
+            sb.append("Direction act:   confidence >= ")
+                    .append(config.getDirectionConfidenceThreshold())
+                    .append("; cross-turn limit ")
+                    .append(config.getDirectionCrossTurnDriftLimit() == 0
+                            ? "disabled" : config.getDirectionCrossTurnDriftLimit())
+                    .append("\n");
+        }
         if (!config.getBannedKeywords().isEmpty()) {
             sb.append("Banned keywords: ").append(String.join(", ", config.getBannedKeywords())).append("\n");
         }
@@ -230,11 +281,71 @@ public class EnforcerConfigTool implements CliTool {
             case "judge_provider" -> config.setJudgeProvider(value);
             case "judge_model" -> config.setJudgeModel(value);
             case "synonym_dictionary" -> config.setSynonymDictionaryPath(value);
+            case "direction_monitoring" ->
+                    config.setDirectionMonitoring(Boolean.parseBoolean(value));
+            case "direction_goal" ->
+                    config.setDirectionGoal(value.isBlank() ? null : value);
+            case "direction_check_every" ->
+                    config.setDirectionCheckEvery(Math.max(1, Integer.parseInt(value)));
+            case "direction_max_redirects" -> config.setDirectionMaxRedirects(
+                    Math.max(0, Math.min(DirectionJudge.Options.HARD_MAX_REDIRECTS,
+                            Integer.parseInt(value))));
+            case "direction_confidence_threshold" -> {
+                double threshold = Double.parseDouble(value);
+                if (!Double.isFinite(threshold)) {
+                    return ToolResult.error("direction_confidence_threshold must be finite");
+                }
+                config.setDirectionConfidenceThreshold(
+                        Math.max(0.0, Math.min(1.0, threshold)));
+            }
+            case "direction_cross_turn_limit" -> config.setDirectionCrossTurnDriftLimit(
+                    Math.max(0, Math.min(
+                            DirectionJudge.Options.HARD_MAX_CROSS_TURN_DRIFT_LIMIT,
+                            Integer.parseInt(value))));
+            case "direction_report_only" ->
+                    config.setDirectionReportOnly(Boolean.parseBoolean(value));
+            case "workflow_mode" -> {
+                WorkflowPolicy.Mode parsed = WorkflowPolicy.Mode.parse(value);
+                config.setWorkflowMode(parsed.name().toLowerCase(java.util.Locale.ROOT));
+            }
+            case "workflow_required_skills" ->
+                    config.setWorkflowRequiredSkills(parseSkillNames(value));
+            case "workflow_required_memories" -> config.setWorkflowRequiredMemories(
+                    new WorkflowPolicy(WorkflowPolicy.Mode.OFF, java.util.List.of(),
+                            java.util.Arrays.asList(value.split("[,\\s]+")), true, 2).requiredMemories());
+            case "workflow_require_plan_before_mutation" ->
+                    config.setWorkflowRequirePlanBeforeMutation(Boolean.parseBoolean(value));
+            case "workflow_max_corrections" -> config.setWorkflowMaxCorrections(
+                    Math.max(0, Math.min(WorkflowPolicy.HARD_MAX_CORRECTIONS,
+                            Integer.parseInt(value))));
+            case "memory_before_response" -> {
+                String flag = value.trim().toLowerCase(java.util.Locale.ROOT);
+                if (!java.util.Set.of("true", "false", "on", "off").contains(flag)) {
+                    return ToolResult.error("memory_before_response must be true/false (or on/off)");
+                }
+                config.setMemoryBeforeResponse("true".equals(flag) || "on".equals(flag));
+            }
+            case "memory_before_response_mode" -> {
+                String mode = value.trim().toLowerCase(java.util.Locale.ROOT).replace('-', '_');
+                if (!java.util.Set.of("smart", "every_turn").contains(mode)) {
+                    return ToolResult.error("memory_before_response_mode must be 'smart' or 'every_turn'");
+                }
+                config.setMemoryBeforeResponseMode(mode);
+            }
+            case "memory_before_response_max_corrections" -> config.setMemoryBeforeResponseMaxCorrections(
+                    Math.max(0, Math.min(MemoryResponseMandate.HARD_MAX_CORRECTIONS,
+                            Integer.parseInt(value.trim()))));
             default -> {
                 return ToolResult.error("Unknown field: " + field + ". Valid fields: keyword_mode, "
                         + "max_corrections, semantic_mode, semantic_threshold, embedding_url, "
                         + "inline_rules, archive_diffs, auto_rollback, agent, rule_file, "
-                        + "primary_language, judge_provider, judge_model, synonym_dictionary");
+                        + "primary_language, judge_provider, judge_model, synonym_dictionary, "
+                        + "direction_monitoring, direction_goal, direction_check_every, "
+                        + "direction_max_redirects, direction_confidence_threshold, "
+                        + "direction_cross_turn_limit, direction_report_only, workflow_mode, "
+                        + "workflow_required_skills, workflow_required_memories, workflow_require_plan_before_mutation, "
+                        + "workflow_max_corrections, memory_before_response, memory_before_response_mode, "
+                        + "memory_before_response_max_corrections");
             }
         }
 
@@ -437,5 +548,15 @@ public class EnforcerConfigTool implements CliTool {
             return ToolResult.success("Enforcer config deleted.");
         }
         return ToolResult.error("No enforcer config found to delete.");
+    }
+
+    private static List<String> parseSkillNames(String value) {
+        if (value == null || value.isBlank()) return List.of();
+        List<String> skills = new ArrayList<>();
+        for (String item : value.split("[,\\s]+")) {
+            String name = item.trim();
+            if (!name.isEmpty() && !skills.contains(name)) skills.add(name);
+        }
+        return List.copyOf(skills);
     }
 }

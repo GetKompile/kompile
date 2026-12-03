@@ -15,7 +15,7 @@
  */
 
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpErrorResponse, HttpEvent, HttpEventType, HttpRequest } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, HttpEvent, HttpEventType, HttpRequest, HttpResponse } from '@angular/common/http';
 import { Observable, throwError, timer, Subject } from 'rxjs';
 import { catchError, switchMap, retry, map, tap } from 'rxjs/operators';
 import {
@@ -29,7 +29,11 @@ import {
   ImportRequest,
   ExportResult,
   ImportResult,
-  ApiResponse
+  ApiResponse,
+  HuggingFaceDiscovery,
+  HuggingFaceDiscoveryRequest,
+  ImportDiagnosticEvent,
+  TextModelAssetKey
 } from '../models/api-models';
 
 export interface RestoreResult {
@@ -38,6 +42,24 @@ export interface RestoreResult {
   message?: string;
   restoredPath?: string;
   error?: string;
+}
+
+/** UI-managed Model Staging settings persisted by the staging backend. */
+export interface StagingSettings {
+  callback_url: string | null;
+  auto_reload_enabled: boolean;
+  callback_timeout_ms: number;
+  optimizer_fp16_enabled: boolean;
+  optimizer_enabled: boolean;
+  optimizer_max_iterations: number;
+  optimizer_log_applied: boolean;
+  default_optimization_profile: string;
+  default_performance_profile: string;
+}
+
+export interface CallbackTestResult {
+  success: boolean;
+  message: string;
 }
 
 @Injectable({
@@ -57,6 +79,23 @@ export class StagingService {
     } else {
       this.baseUrl = '/api/staging';
     }
+  }
+
+  // ==================== Managed Configuration ====================
+
+  getSettings(): Observable<StagingSettings> {
+    return this.http.get<StagingSettings>(`${this.baseUrl}/settings`)
+      .pipe(catchError(this.handleError));
+  }
+
+  updateSettings(settings: StagingSettings): Observable<StagingSettings> {
+    return this.http.put<StagingSettings>(`${this.baseUrl}/settings`, settings)
+      .pipe(catchError(this.handleError));
+  }
+
+  testCallback(): Observable<CallbackTestResult> {
+    return this.http.post<CallbackTestResult>(`${this.baseUrl}/settings/test-callback`, {})
+      .pipe(catchError(this.handleError));
   }
 
   // ==================== Registry Operations ====================
@@ -188,11 +227,73 @@ export class StagingService {
   }
 
   /**
+   * Browse the newest bounded, sanitized import diagnostics.
+   */
+  getImportDiagnostics(limit: number = 50): Observable<ImportDiagnosticEvent[]> {
+    const bounded = Math.max(1, Math.min(limit, 200));
+    return this.http.get<ImportDiagnosticEvent[]>(
+      `${this.baseUrl}/import-diagnostics`,
+      { params: { limit: bounded } }
+    ).pipe(catchError(this.handleError));
+  }
+
+  /**
+   * Browse the retained event sequence for one import attempt.
+   */
+  getImportAttemptDiagnostics(attemptId: string): Observable<ImportDiagnosticEvent[]> {
+    return this.http.get<ImportDiagnosticEvent[]>(
+      `${this.baseUrl}/import-diagnostics/${encodeURIComponent(attemptId)}`
+    ).pipe(catchError(this.handleError));
+  }
+
+  /**
+   * Resolve a repository/tree/blob URL to an immutable commit and enumerate
+   * GGUF/GGML plus tokenizer/config companions before starting a staging job.
+   */
+  discoverHuggingFace(request: HuggingFaceDiscoveryRequest): Observable<HuggingFaceDiscovery> {
+    return this.http.post<HuggingFaceDiscovery>(
+      `${this.baseUrl}/huggingface/discover`,
+      request
+    ).pipe(catchError(this.handleError));
+  }
+
+  /**
    * Stage a model (download and convert).
    */
-  stageModel(request: StageModelRequest): Observable<ApiResponse<StagingModelInfo>> {
-    return this.http.post<ApiResponse<StagingModelInfo>>(`${this.baseUrl}/stage`, request)
+  stageModel(request: StageModelRequest): Observable<StagingModelInfo> {
+    return this.http.post<StagingModelInfo>(`${this.baseUrl}/stage`, request)
       .pipe(catchError(this.handleError));
+  }
+
+  /**
+   * Atomically upload a complete local GGUF/GGML/SDZ text-model source bundle.
+   */
+  stageTextBundle(
+    request: StageModelRequest,
+    files: Partial<Record<TextModelAssetKey, File>>
+  ): Observable<StagingModelInfo> {
+    const form = new FormData();
+    form.append(
+      'request',
+      new Blob([JSON.stringify(request)], { type: 'application/json' })
+    );
+    for (const [key, file] of Object.entries(files)) {
+      if (file) {
+        form.append(key, file, file.name);
+      }
+    }
+    return this.http.post<StagingModelInfo>(`${this.baseUrl}/stage/text-bundle`, form)
+      .pipe(catchError(this.handleError));
+  }
+
+  /**
+   * Download the generated output for a completed staging job.
+   */
+  downloadStagedOutput(modelId: string): Observable<HttpResponse<Blob>> {
+    return this.http.get(`${this.baseUrl}/models/${encodeURIComponent(modelId)}/output`, {
+      observe: 'response',
+      responseType: 'blob'
+    }).pipe(catchError(this.handleError));
   }
 
   /**
@@ -223,6 +324,7 @@ export class StagingService {
       source: options.source,
       repository: options.repository || options.url,
       format: options.format,
+      type: options.modelType,
       autoPromote: options.autoPromote ?? false
     };
     return this.http.post<ApiResponse<StagingModelInfo>>(`${this.baseUrl}/stage`, request)

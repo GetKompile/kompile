@@ -16,23 +16,40 @@
 
 package ai.kompile.cli.main.chat.render;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Proper subprocess management with process group handling, kill tree,
  * timeout management, and output buffering. Comparable to OpenCode's Shell module.
  *
  * Features:
- * - Process group creation on Unix (detached processes)
- * - Kill tree: SIGTERM → 200ms wait → SIGKILL escalation
- * - Configurable timeout (default 120s)
+ * - Own process group/session on Linux via setsid(1), so group signals reach the whole tree
+ * - Kill tree: SIGTERM → 200ms wait → SIGKILL escalation, always followed by direct
+ *   destroy of the root and every descendant — a plain ProcessBuilder child is NOT a
+ *   process group leader, so a group signal alone can be a silent no-op
+ * - Timeout (default 120s) bounds the WHOLE call including output draining: a detached
+ *   child that inherited the output pipe must never hang the caller past its deadline
  * - Output buffering with 30KB truncation for metadata
+ * - Opt-in FULL capture ({@link OutputCapture#FULL}) for long builds: nothing is discarded,
+ *   so an error at the end of an 11-minute run is still readable
  * - Abort signal integration
  */
 public class ProcessManager {
@@ -40,7 +57,26 @@ public class ProcessManager {
     private static final int DEFAULT_TIMEOUT_MS = 120_000;
     private static final int SIGKILL_TIMEOUT_MS = 200;
     private static final int MAX_OUTPUT_CHARS = 30_000;
+
+    /**
+     * How much of a process's merged stdout/stderr the caller receives.
+     *
+     * <ul>
+     *   <li>{@code HEAD} — the first {@value #MAX_OUTPUT_CHARS} chars, everything after is
+     *       discarded. Right for short shell commands whose output is read inline.</li>
+     *   <li>{@code FULL} — every line is streamed to a spool file with no cap. The result's
+     *       {@link ProcessResult#getOutput() getOutput()} is still the bounded inline text,
+     *       but {@link ProcessResult#getFullOutputFile() getFullOutputFile()} holds the whole
+     *       run. Use it when the diagnostic lives at the END of a long output (a failed build
+     *       prints its error last) and HEAD would lose it irrecoverably.</li>
+     * </ul>
+     */
+    public enum OutputCapture { HEAD, FULL }
+    /** Grace period after process exit for the reader to drain straggler output. */
+    private static final int OUTPUT_DRAIN_TIMEOUT_MS = 5_000;
     private static final boolean IS_UNIX = !System.getProperty("os.name", "").toLowerCase().startsWith("win");
+    /** setsid(1) makes the shell its own session/group leader so {@code kill -- -pid} works; absent on macOS. */
+    private static final String SETSID = detectSetsid();
 
     /** Active processes tracked for cleanup on shutdown. */
     private static final Set<Process> ACTIVE_PROCESSES = ConcurrentHashMap.newKeySet();
@@ -60,17 +96,81 @@ public class ProcessManager {
      * @param command     the shell command to execute
      * @param workDir     working directory
      * @param timeoutMs   timeout in milliseconds (0 = default 120s)
-     * @param abortSignal abort flag (checked during output reading)
+     * @param abortSignal abort flag (checked while waiting for the process)
      * @return the process result
      */
     public static ProcessResult execute(String command, Path workDir, int timeoutMs, AtomicBoolean abortSignal) {
+        return executeInterruptibly(command, workDir, timeoutMs,
+                abortSignal == null ? null : abortSignal::get);
+    }
+
+    /** Execute while observing a composed cancellation predicate. */
+    public static ProcessResult executeInterruptibly(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck) {
+        return executeInterruptibly(command, workDir, timeoutMs, abortCheck, null);
+    }
+
+    /**
+     * Execute while forwarding each merged stdout/stderr line as soon as it is
+     * captured. The returned result still contains the bounded canonical output.
+     */
+    public static ProcessResult executeInterruptibly(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer) {
+        return executeInterruptibly(command, workDir, timeoutMs, abortCheck, outputConsumer, Map.of());
+    }
+
+    /**
+     * As above, with {@code extraEnv} laid over the inherited environment (e.g. a tool's
+     * {@code TMPDIR} pointing at the Kompile session scratch dir).
+     */
+    public static ProcessResult executeInterruptibly(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer, Map<String, String> extraEnv) {
+        return run(command, workDir, timeoutMs, abortCheck, outputConsumer, OutputCapture.HEAD, extraEnv);
+    }
+
+    /**
+     * Execute with every output line retained. The spool file lives in Kompile's tmp
+     * ({@code ~/.kompile/tmp}) and is the caller's to delete ({@link ProcessResult#discardFullOutput()}).
+     * A spool that cannot be created or written degrades to HEAD capture rather than failing
+     * the build — the exit code is still authoritative, and the reason is recorded.
+     */
+    public static ProcessResult executeCapturing(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer) {
+        return executeCapturing(command, workDir, timeoutMs, abortCheck, outputConsumer, Map.of());
+    }
+
+    /** {@link #executeCapturing} with {@code extraEnv} laid over the inherited environment. */
+    public static ProcessResult executeCapturing(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer, Map<String, String> extraEnv) {
+        return run(command, workDir, timeoutMs, abortCheck, outputConsumer, OutputCapture.FULL, extraEnv);
+    }
+
+    private static ProcessResult run(
+            String command, Path workDir, int timeoutMs, BooleanSupplier abortCheck,
+            Consumer<String> outputConsumer, OutputCapture capture, Map<String, String> extraEnv) {
         if (timeoutMs <= 0) timeoutMs = DEFAULT_TIMEOUT_MS;
 
         long startTime = System.currentTimeMillis();
+        long deadline = startTime + timeoutMs;
         Process process = null;
+        OutputSpool spool = null;
 
         try {
-            ProcessBuilder pb = new ProcessBuilder("bash", "-c", command);
+            if (capture == OutputCapture.FULL) {
+                spool = OutputSpool.open();
+            }
+            List<String> argv = new ArrayList<>();
+            if (SETSID != null) {
+                argv.add(SETSID);
+            }
+            argv.add("bash");
+            argv.add("-c");
+            argv.add(command);
+            ProcessBuilder pb = new ProcessBuilder(argv);
             pb.directory(workDir.toFile());
             pb.redirectErrorStream(true);
 
@@ -78,79 +178,135 @@ public class ProcessManager {
             Map<String, String> env = pb.environment();
             inheritEnv(env, "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL",
                     "JAVA_HOME", "MAVEN_HOME", "M2_HOME", "TERM");
+            if (extraEnv != null) env.putAll(extraEnv);
+
+            if (abortCheck != null && abortCheck.getAsBoolean()) {
+                return new ProcessResult("", -1,
+                        System.currentTimeMillis() - startTime,
+                        false, true, false);
+            }
 
             process = pb.start();
             ACTIVE_PROCESSES.add(process);
 
+            // Close the small check/start race before a fast command can finish.
+            if (abortCheck != null && abortCheck.getAsBoolean()) {
+                killTree(process);
+                return new ProcessResult("", -1,
+                        System.currentTimeMillis() - startTime,
+                        false, true, false);
+            }
+
             final Process proc = process;
-            final AtomicBoolean timedOut = new AtomicBoolean(false);
 
-            // Timeout watchdog
-            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "process-timeout-" + proc.pid());
-                t.setDaemon(true);
-                return t;
-            });
-            scheduler.schedule(() -> {
-                timedOut.set(true);
-                killTree(proc);
-            }, timeoutMs + 100, TimeUnit.MILLISECONDS);
-
-            // Abort watcher
-            Thread abortWatcher = null;
-            if (abortSignal != null) {
-                abortWatcher = new Thread(() -> {
-                    while (proc.isAlive() && !timedOut.get()) {
-                        if (abortSignal.get()) {
-                            killTree(proc);
-                            break;
+            // Output is read on its own thread: the pipe can outlive the process (a
+            // backgrounded child that inherited stdout keeps the write end open), and a
+            // read on the calling thread would block past any timeout.
+            final StringBuilder output = new StringBuilder();
+            final AtomicBoolean outputTruncated = new AtomicBoolean(false);
+            final Object outputCallbackLock = new Object();
+            final AtomicReference<Consumer<String>> liveOutput =
+                    new AtomicReference<>(outputConsumer);
+            final OutputSpool spoolSink = spool;
+            Thread reader = new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (spoolSink != null) {
+                            spoolSink.write(line);
                         }
-                        try { Thread.sleep(100); } catch (InterruptedException e) { break; }
+                        synchronized (output) {
+                            if (output.length() < MAX_OUTPUT_CHARS) {
+                                output.append(line).append('\n');
+                            } else {
+                                outputTruncated.set(true);
+                            }
+                        }
+                        Consumer<String> sink = liveOutput.get();
+                        if (sink != null) {
+                            synchronized (outputCallbackLock) {
+                                sink = liveOutput.get();
+                                if (sink != null) {
+                                    try {
+                                        sink.accept(line);
+                                    } catch (RuntimeException ignored) {
+                                        // Rendering failures must not terminate the command.
+                                    }
+                                }
+                            }
+                        }
                     }
-                }, "abort-watcher-" + proc.pid());
-                abortWatcher.setDaemon(true);
-                abortWatcher.start();
-            }
-
-            // Read output
-            StringBuilder output = new StringBuilder();
-            boolean outputTruncated = false;
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (output.length() < MAX_OUTPUT_CHARS) {
-                        output.append(line).append("\n");
-                    } else {
-                        outputTruncated = true;
-                    }
+                } catch (Exception ignored) {
+                    // Stream closed by a kill — nothing to report
                 }
+            }, "process-output-" + proc.pid());
+            reader.setDaemon(true);
+            reader.start();
+
+            // Wait for exit, abort, or the deadline — whichever comes first.
+            boolean timedOut = false;
+            boolean aborted = false;
+            while (proc.isAlive()) {
+                if (abortCheck != null && abortCheck.getAsBoolean()) {
+                    aborted = true;
+                    break;
+                }
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    timedOut = true;
+                    break;
+                }
+                proc.waitFor(Math.min(remaining, 100), TimeUnit.MILLISECONDS);
             }
 
-            boolean completed = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
-            scheduler.shutdownNow();
+            if (timedOut || aborted) {
+                killTree(proc);
+            }
+
+            // Let the reader drain the tail, then abandon it (daemon thread) — a
+            // detached pipe holder must not stall the call.
+            reader.join((timedOut || aborted) ? 500 : OUTPUT_DRAIN_TIMEOUT_MS);
+            // A detached child may keep the pipe open after the root exits. Stop
+            // display callbacks before returning even if the daemon reader remains.
+            synchronized (outputCallbackLock) {
+                liveOutput.set(null);
+            }
 
             long durationMs = System.currentTimeMillis() - startTime;
-
-            if (timedOut.get() || !completed) {
-                killTree(process);
-                return new ProcessResult(output.toString(), -1, durationMs, true, false, outputTruncated);
+            Path fullOutputFile = null;
+            String captureWarning = null;
+            if (spool != null) {
+                spool.close();
+                fullOutputFile = spool.file();
+                captureWarning = spool.failure();
             }
-
-            if (abortSignal != null && abortSignal.get()) {
-                return new ProcessResult(output.toString(), -1, durationMs, false, true, outputTruncated);
+            String outputStr;
+            synchronized (output) {
+                outputStr = output.toString();
             }
-
-            int exitCode = process.exitValue();
-            String outputStr = output.toString();
-            if (outputTruncated) {
+            boolean truncated = outputTruncated.get();
+            if (truncated) {
                 outputStr += "\n... (output truncated at " + MAX_OUTPUT_CHARS + " chars)";
             }
 
-            return new ProcessResult(outputStr, exitCode, durationMs, false, false, outputTruncated);
+            if (timedOut) {
+                return new ProcessResult(outputStr, -1, durationMs, true, false, truncated,
+                        fullOutputFile, captureWarning);
+            }
+            if (aborted) {
+                return new ProcessResult(outputStr, -1, durationMs, false, true, truncated,
+                        fullOutputFile, captureWarning);
+            }
+            return new ProcessResult(outputStr, process.exitValue(), durationMs, false, false, truncated,
+                    fullOutputFile, captureWarning);
 
         } catch (Exception e) {
             if (process != null) {
                 killTree(process);
+            }
+            if (spool != null) {
+                spool.close();
+                spool.discard();
             }
             long durationMs = System.currentTimeMillis() - startTime;
             return new ProcessResult("Error: " + e.getMessage(), -1, durationMs, false, false, false);
@@ -162,39 +318,25 @@ public class ProcessManager {
     }
 
     /**
-     * Kill process tree: SIGTERM → wait 200ms → SIGKILL.
-     * On Unix, targets the process group.
+     * Kill process tree: SIGTERM → wait 200ms → SIGKILL, verified.
+     * On Unix the process group is signalled first (effective when the process was
+     * spawned via setsid and leads its own group), then the root and every descendant
+     * are destroyed directly — the group signal alone reaches nothing when the child
+     * is not a group leader.
      */
     public static void killTree(Process process) {
         if (process == null || !process.isAlive()) return;
 
         long pid = process.pid();
+        // Snapshot before killing the root — descendants reparent once it dies.
+        List<ProcessHandle> descendants = process.descendants().toList();
 
         if (IS_UNIX) {
-            // Try killing the process group first (negative PID)
             try {
-                // SIGTERM to process group
-                new ProcessBuilder("kill", "-TERM", "-" + pid)
+                new ProcessBuilder("kill", "-TERM", "--", "-" + pid)
                         .redirectErrorStream(true).start().waitFor(1, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                // Fall back to direct kill
-                process.destroy();
-            }
-
-            // Wait for graceful shutdown
-            try {
-                boolean exited = process.waitFor(SIGKILL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-                if (!exited) {
-                    // Escalate to SIGKILL
-                    try {
-                        new ProcessBuilder("kill", "-9", "-" + pid)
-                                .redirectErrorStream(true).start().waitFor(1, TimeUnit.SECONDS);
-                    } catch (Exception e) {
-                        process.destroyForcibly();
-                    }
-                }
-            } catch (InterruptedException e) {
-                process.destroyForcibly();
+            } catch (Exception ignored) {
+                // fall through to direct destroy below
             }
         } else {
             // Windows: use taskkill /f /t
@@ -205,6 +347,38 @@ public class ProcessManager {
                 process.destroyForcibly();
             }
         }
+
+        // The group kill is best-effort; always destroy the root and descendants directly.
+        process.destroy();
+        descendants.forEach(ProcessHandle::destroy);
+
+        try {
+            if (!process.waitFor(SIGKILL_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                if (IS_UNIX) {
+                    try {
+                        new ProcessBuilder("kill", "-9", "--", "-" + pid)
+                                .redirectErrorStream(true).start().waitFor(1, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {
+                        // destroyForcibly below is the fallback
+                    }
+                }
+                process.destroyForcibly();
+                descendants.forEach(ProcessHandle::destroyForcibly);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
+            descendants.forEach(ProcessHandle::destroyForcibly);
+        }
+    }
+
+    private static String detectSetsid() {
+        if (!IS_UNIX) return null;
+        for (String candidate : new String[]{"/usr/bin/setsid", "/bin/setsid"}) {
+            File f = new File(candidate);
+            if (f.canExecute()) return candidate;
+        }
+        return null;
     }
 
     private static void inheritEnv(Map<String, String> env, String... keys) {
@@ -224,15 +398,25 @@ public class ProcessManager {
         private final boolean timedOut;
         private final boolean aborted;
         private final boolean outputTruncated;
+        private final Path fullOutputFile;
+        private final String captureWarning;
 
         public ProcessResult(String output, int exitCode, long durationMs,
                               boolean timedOut, boolean aborted, boolean outputTruncated) {
+            this(output, exitCode, durationMs, timedOut, aborted, outputTruncated, null, null);
+        }
+
+        ProcessResult(String output, int exitCode, long durationMs,
+                      boolean timedOut, boolean aborted, boolean outputTruncated,
+                      Path fullOutputFile, String captureWarning) {
             this.output = output;
             this.exitCode = exitCode;
             this.durationMs = durationMs;
             this.timedOut = timedOut;
             this.aborted = aborted;
             this.outputTruncated = outputTruncated;
+            this.fullOutputFile = fullOutputFile;
+            this.captureWarning = captureWarning;
         }
 
         public String getOutput() { return output; }
@@ -242,5 +426,119 @@ public class ProcessManager {
         public boolean isAborted() { return aborted; }
         public boolean isOutputTruncated() { return outputTruncated; }
         public boolean isSuccess() { return exitCode == 0 && !timedOut && !aborted; }
+
+        /**
+         * File holding every line of merged output, or {@code null} when the run used
+         * {@link OutputCapture#HEAD} or the spool could not be created. The file is the
+         * caller's to delete via {@link #discardFullOutput()} once it has consumed it.
+         */
+        public Path getFullOutputFile() { return fullOutputFile; }
+
+        /** Why FULL capture degraded to HEAD capture, or {@code null} when it did not. */
+        public String getCaptureWarning() { return captureWarning; }
+
+        /**
+         * The complete output when it was spooled (never truncated), otherwise the bounded
+         * inline output. Never returns {@code null}; an unreadable spool yields the inline
+         * output prefixed with the reason.
+         */
+        public String getFullOutput() {
+            if (fullOutputFile == null) {
+                return output;
+            }
+            try {
+                return Files.readString(fullOutputFile);
+            } catch (IOException | RuntimeException failure) {
+                return (captureWarning == null
+                        ? "Full output could not be read: " + failure.getMessage()
+                        : captureWarning) + "\n" + output;
+            }
+        }
+
+        /** Delete the spool file, if any. Safe to call repeatedly. */
+        public void discardFullOutput() {
+            if (fullOutputFile == null) return;
+            try {
+                Files.deleteIfExists(fullOutputFile);
+            } catch (IOException ignored) {
+                // A leaked temp file is harmless; nothing else to do.
+            }
+        }
+    }
+
+    /**
+     * Append-only spool for {@link OutputCapture#FULL}. Writes are serialised by the single
+     * reader thread that owns it. Any I/O failure is latched: the reader keeps draining the
+     * process pipe (so the build is never blocked on a broken sink) and the result reports
+     * why the full output is missing.
+     */
+    private static final class OutputSpool implements AutoCloseable {
+        private final Path file;
+        private final BufferedWriter writer;
+        private volatile String failure;
+
+        private OutputSpool(Path file, BufferedWriter writer) {
+            this.file = file;
+            this.writer = writer;
+        }
+
+        static OutputSpool open() {
+            Path file = null;
+            try {
+                file = SessionTmpPaths.createTempFile("kompile-build-output-", ".log");
+                return new OutputSpool(file, Files.newBufferedWriter(file, StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                if (file != null) {
+                    try {
+                        Files.deleteIfExists(file);
+                    } catch (IOException ignored) {
+                        // Best effort cleanup.
+                    }
+                }
+                return new OutputSpool(null, null, "Full output capture unavailable ("
+                        + e.getClass().getSimpleName() + "); only the first "
+                        + MAX_OUTPUT_CHARS + " chars were retained.");
+            }
+        }
+
+        private OutputSpool(Path file, BufferedWriter writer, String failure) {
+            this.file = file;
+            this.writer = writer;
+            this.failure = failure;
+        }
+
+        Path file() { return file; }
+        String failure() { return failure; }
+
+        void write(String line) {
+            if (writer == null) return;
+            try {
+                writer.write(line);
+                writer.write('\n');
+            } catch (IOException e) {
+                failure = "Full output capture stopped mid-run (" + e.getClass().getSimpleName()
+                        + "); the spool is incomplete from that point.";
+            }
+        }
+
+        @Override
+        public void close() {
+            if (writer == null) return;
+            try {
+                writer.close();
+            } catch (IOException e) {
+                failure = "Full output capture could not be flushed ("
+                        + e.getClass().getSimpleName() + ").";
+            }
+        }
+
+        void discard() {
+            if (file == null) return;
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+                // Best effort cleanup.
+            }
+        }
     }
 }

@@ -16,6 +16,7 @@
 package ai.kompile.kclaw.config;
 
 import ai.kompile.kclaw.agent.KClawAgentService;
+import ai.kompile.kclaw.agent.KClawExecutionScopeResolver;
 import ai.kompile.kclaw.agent.ToolkitRegistry;
 import ai.kompile.kclaw.task.AgentTaskService;
 import ai.kompile.kclaw.task.AgentTaskStore;
@@ -44,6 +45,7 @@ import org.springframework.web.socket.config.annotation.WebSocketConfigurer;
 import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 
 import java.io.IOException;
@@ -60,8 +62,9 @@ public class KClawAutoConfiguration implements WebSocketConfigurer {
 
     @Bean
     @ConditionalOnMissingBean
-    public KClawConfig kClawConfig() {
-        this.config = KClawConfig.defaults();
+    public KClawConfig kClawConfig(
+            @Value("${kompile.data.dir:${user.home}/.kompile}") String dataDir) {
+        this.config = KClawConfig.defaults(dataDir);
         return config;
     }
 
@@ -153,8 +156,15 @@ public class KClawAutoConfiguration implements WebSocketConfigurer {
             SessionService sessionService,
             AgentRegistry agentRegistry,
             ToolkitRegistry toolkitRegistry,
-            ai.kompile.react.service.ReActAgentService reActAgentService) {
-        return new KClawAgentService(reActAgentService, agentRegistry, sessionService, toolkitRegistry);
+            ai.kompile.react.service.ReActAgentService reActAgentService,
+            org.springframework.beans.factory.ObjectProvider<KClawExecutionScopeResolver>
+                    executionScopeResolverProvider) {
+        return new KClawAgentService(
+                reActAgentService,
+                agentRegistry,
+                sessionService,
+                toolkitRegistry,
+                executionScopeResolverProvider.getIfAvailable());
     }
 
     @Bean
@@ -173,7 +183,10 @@ public class KClawAutoConfiguration implements WebSocketConfigurer {
                                              org.springframework.core.env.Environment env) {
         String binary = env.getProperty("kompile.cli.binary-path");
         long timeoutMs = env.getProperty("kompile.cli.task-timeout-ms", Long.class, 600_000L);
-        return new KompileCliRunner(objectMapper, binary, timeoutMs);
+        String projectRoot = env.getProperty(
+                "kompile.project.root", System.getProperty("user.dir", "."));
+        return new KompileCliRunner(
+                objectMapper, binary, timeoutMs, new java.io.File(projectRoot));
     }
 
     /**
@@ -199,17 +212,12 @@ public class KClawAutoConfiguration implements WebSocketConfigurer {
     }
 
     @Bean("kclawChannelManager")
-    @ConditionalOnBean(KClawAgentService.class)
-    public ChannelManager channelManager(KClawAgentService agentService) {
-        ChannelManager manager = new ChannelManager();
-        
-        manager.registerAdapter(new TelegramChannelAdapter(agentService));
-        manager.registerAdapter(new DiscordChannelAdapter(agentService));
-        manager.registerAdapter(new SlackChannelAdapter(agentService));
-        manager.registerAdapter(new WhatsAppChannelAdapter(agentService));
-        manager.registerAdapter(new EmailChannelAdapter(agentService));
-        
-        return manager;
+    @ConditionalOnMissingBean(ChannelManager.class)
+    public ChannelManager channelManager() {
+        // Runtimes are created per persisted connection by ChannelIntegrationService. Registering
+        // one singleton adapter per provider prevents multiple workspaces/accounts and loses all
+        // configuration on restart.
+        return new ChannelManager();
     }
 
     @Bean
@@ -277,14 +285,13 @@ public class KClawAutoConfiguration implements WebSocketConfigurer {
             log.debug("KClaw WebSocket handler not available, skipping registration");
             return;
         }
-        KClawConfig cfg = kClawConfig();
+        KClawConfig cfg = config != null ? config : KClawConfig.defaults();
         if (cfg.getGateway().isWebsocketEnabled()) {
             String path = cfg.getGateway().getWebsocketPath();
             if (path == null || path.isEmpty()) {
                 path = "/ws/kclaw";
             }
-            registry.addHandler(webSocketHandler, path)
-                    .setAllowedOrigins("*");
+            registry.addHandler(webSocketHandler, path);
             log.info("WebSocket endpoint registered at {}", path);
         }
     }

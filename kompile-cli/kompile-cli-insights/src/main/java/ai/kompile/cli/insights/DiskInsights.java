@@ -1,0 +1,275 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.kompile.cli.insights;
+
+import java.io.IOException;
+import java.nio.file.FileStore;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+
+/**
+ * Disk space under the kompile home: the filesystem's free space, the largest top-level
+ * directories (the cache first), and the cache's own breakdown one level down. The report is the
+ * current state of the tree, not a time window, and every scan is bounded so a huge store cannot
+ * make the answer unbounded.
+ */
+public final class DiskInsights implements InsightSource {
+
+    /** Most files one directory scan will visit before it reports the cut. */
+    static final int MAX_FILES_PER_DIR = 200_000;
+    /** How many directories each section lists. */
+    static final int MAX_ROWS = 8;
+
+    private final Path kompileHome;
+    private final InsightsConfig config;
+
+    public DiskInsights(InsightsConfig config) {
+        this(Path.of(System.getProperty("user.home"), ".kompile"), config);
+    }
+
+    /** @param kompileHome the directory the report measures; injectable for tests and alternate homes */
+    public DiskInsights(Path kompileHome, InsightsConfig config) {
+        this.kompileHome = kompileHome == null ? Path.of("") : kompileHome.toAbsolutePath().normalize();
+        this.config = config == null ? InsightsConfig.defaults() : config;
+    }
+
+    @Override
+    public String topic() {
+        return "disk";
+    }
+
+    @Override
+    public String description() {
+        return "disk space: free space of the kompile home's filesystem and the size of its directories, cache first";
+    }
+
+    @Override
+    public List<String> keywords() {
+        return List.of("disk", "space", "cache", "storage", "size");
+    }
+
+    @Override
+    public InsightReport report(InsightsQuery query) throws IOException {
+        List<String> coverage = new ArrayList<>();
+        StringBuilder text = new StringBuilder();
+        String headline = headline(query, text, coverage);
+        StringBuilder body = new StringBuilder(headline).append('\n').append(text);
+        body.append("Coverage: ").append(String.join(" ", coverage)).append('\n');
+        return InsightReport.builder()
+                .topic(topic())
+                .headline(headline)
+                .text(body.toString())
+                .build();
+    }
+
+    private String headline(InsightsQuery query, StringBuilder text, List<String> coverage) throws IOException {
+        String subject = query.matchSubject(sectionNames());
+        StringBuilder head = new StringBuilder("Disk: ");
+
+        if (subject != null) {
+            Path dir = kompileHome.resolve(subject);
+            long bytes = size(dir, coverage);
+            head.append(subject).append(' ').append(Format.bytes(bytes)).append(" (")
+                    .append(kompileHome.resolve(subject)).append(')');
+            text.append(headlineLine(subject, bytes)).append('\n');
+            if (subject.equals("cache")) {
+                appendCache(text, coverage);
+            }
+            return head.toString();
+        }
+
+        FileStore store = fileStore(coverage);
+        if (store != null) {
+            long usable = store.getUsableSpace();
+            long total = store.getTotalSpace();
+            head.append(Format.bytes(usable)).append(" free of ").append(Format.bytes(total))
+                    .append(" on ").append(store.name());
+            text.append("free      ").append(Format.bytes(usable)).append(" of ").append(Format.bytes(total))
+                    .append(" (").append(Format.percent(usable, total)).append(" free)\n");
+        }
+
+        List<Section> sections = sections(coverage);
+        if (sections.isEmpty()) {
+            coverage.add(0, "no directories under " + kompileHome + " could be read");
+            if (store == null) head.append("nothing measurable");
+            return head.toString();
+        }
+        long total = sections.stream().mapToLong(Section::bytes).sum();
+        head.append(head.length() == "Disk: ".length() ? "" : " · ")
+                .append(Format.bytes(total)).append(" under ").append(kompileHome);
+        text.append('\n').append(kompileHome).append(" by directory:\n");
+        for (Section section : sections) {
+            text.append(section.row());
+        }
+        appendCache(text, coverage);
+        return head.toString();
+    }
+
+    /** The cache's own subdirectories, one level down, largest first. */
+    private void appendCache(StringBuilder text, List<String> coverage) throws IOException {
+        Path cache = kompileHome.resolve("cache");
+        if (!Files.isDirectory(cache, NOFOLLOW_LINKS)) {
+            return;
+        }
+        List<Section> sections = children(cache, coverage);
+        if (sections.isEmpty()) {
+            return;
+        }
+        text.append('\n').append(cache).append(" by subdirectory:\n");
+        for (Section section : sections) {
+            text.append(section.row());
+        }
+    }
+
+    private List<String> sectionNames() {
+        List<String> names = new ArrayList<>();
+        try (var stream = Files.newDirectoryStream(kompileHome, Files::isDirectory)) {
+            for (Path dir : stream) {
+                names.add(dir.getFileName().toString());
+            }
+        } catch (IOException e) {
+            // The subject match then finds nothing and the report stays whole-tree.
+        }
+        return names;
+    }
+
+    /** Home top-level directories with a measured size, largest first, at most {@value MAX_ROWS} rows. */
+    private List<Section> sections(List<String> coverage) throws IOException {
+        List<Section> all = children(kompileHome, coverage);
+        List<Section> top = all.subList(0, Math.min(all.size(), MAX_ROWS));
+        long omitted = all.size() - top.size();
+        if (omitted > 0) {
+            coverage.add(Format.count(omitted, "smaller directory") + " omitted");
+        }
+        return top;
+    }
+
+    /** The directory's direct children with their recursive sizes, largest first. */
+    private List<Section> children(Path parent, List<String> coverage) throws IOException {
+        List<Section> sections = new ArrayList<>();
+        if (!Files.isDirectory(parent, NOFOLLOW_LINKS)) {
+            coverage.add(parent + " is missing");
+            return sections;
+        }
+        try (var stream = Files.newDirectoryStream(parent, Files::isDirectory)) {
+            for (Path dir : stream) {
+                sections.add(new Section(parent.relativize(dir).toString(), size(dir, coverage)));
+            }
+        }
+        sections.sort(Comparator.comparingLong(Section::bytes).reversed()
+                .thenComparing(Section::name));
+        return sections;
+    }
+
+    /**
+     * Bytes held by regular files under {@code dir}. Symlinks are never followed. The walk stops
+     * after {@value #MAX_FILES_PER_DIR} files and says so: a cut size is a lower bound.
+     */
+    private long size(Path dir, List<String> coverage) throws IOException {
+        if (!Files.isDirectory(dir, NOFOLLOW_LINKS)) {
+            return 0;
+        }
+        long[] bytes = {0};
+        int[] files = {0};
+        boolean[] cut = {false};
+        Files.walkFileTree(dir, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                if (attributes.isRegularFile()) {
+                    bytes[0] += attributes.size();
+                    if (++files[0] > MAX_FILES_PER_DIR) {
+                        cut[0] = true;
+                        return FileVisitResult.TERMINATE;
+                    }
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult visitFileFailed(Path file, IOException failure) {
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        if (cut[0]) {
+            coverage.add(dir + " scan stopped at " + Format.count(MAX_FILES_PER_DIR)
+                    + " files; its size is a lower bound");
+        }
+        return bytes[0];
+    }
+
+    private FileStore fileStore(List<String> coverage) {
+        try {
+            return Files.getFileStore(kompileHome);
+        } catch (IOException | RuntimeException e) {
+            coverage.add("free space unavailable: " + Format.clamp(String.valueOf(e.getMessage()), 80));
+            return null;
+        }
+    }
+
+    private static String headlineLine(String name, long bytes) {
+        return name + " " + Format.bytes(bytes);
+    }
+
+    @Override
+    public Panel.Line panelLine(InsightsQuery query) {
+        try {
+            Snapshot snapshot = panelSnapshot();
+            FileStore store = fileStore(new ArrayList<>());
+            String free = store == null ? "" : " · " + Format.bytes(store.getUsableSpace()) + " free";
+            return Panel.Line.of("Disk: " + Format.bytes(snapshot.total) + " under " + kompileHome
+                    + " · cache " + Format.bytes(snapshot.cache) + free);
+        } catch (IOException | RuntimeException e) {
+            return Panel.Line.of("Disk: unavailable (" + Format.clamp(String.valueOf(e.getMessage()), 80) + ")");
+        }
+    }
+
+    /**
+     * The panel refreshes after every tool call, so its row reuses a scan for {@value #PANEL_TTL_SECONDS}
+     * seconds instead of walking the home each time.
+     */
+    private static final long PANEL_TTL_SECONDS = 60;
+    private volatile Snapshot panelSnapshot;
+    private volatile long panelSnapshotAtNanos;
+
+    private synchronized Snapshot panelSnapshot() throws IOException {
+        long now = System.nanoTime();
+        Snapshot snapshot = panelSnapshot;
+        if (snapshot != null && now - panelSnapshotAtNanos < PANEL_TTL_SECONDS * 1_000_000_000L) {
+            return snapshot;
+        }
+        snapshot = new Snapshot(size(kompileHome.resolve("cache"), new ArrayList<>()),
+                size(kompileHome, new ArrayList<>()));
+        panelSnapshot = snapshot;
+        panelSnapshotAtNanos = now;
+        return snapshot;
+    }
+
+    private record Snapshot(long cache, long total) {
+    }
+
+    private record Section(String name, long bytes) {
+        String row() {
+            return String.format("%-14s %s%n", name, Format.bytes(bytes));
+        }
+    }
+}

@@ -22,13 +22,46 @@ buildNumber.properties
 .mvn/wrapper/maven-wrapper.jar
 .idea/
 *.iml
+# JSON is ignored by default because Kompile writes its runtime state as JSON — managed config,
+# project metadata, crawl state — directly into the checkout. The rule is about *where* a file
+# lives, not what it is, so source trees are re-included wholesale below. Allowlisting one file
+# at a time does not hold: it silently dropped every GraalVM native-image config, the pipeline
+# step schemas, and the Angular workspace's tsconfigs, leaving a clone that builds the Java but
+# neither the SPAs nor a working native image.
 *.json
+!**/src/main/resources/**/*.json
+!**/src/test/resources/**/*.json
+!**/src/main/python/**/*.json
+!**/src/main/assets/*.json
+!**/src/main/frontend/*.json
+!**/src/main/frontend/projects/*/*.json
+
+# Source JSON that sits outside a src/ tree, so the rules above cannot reach it.
+!/native-image/*.json
+!kompile-local-sdk/manifest.json
+!kompile-local-sdk/bindings/**/*.json
+!kompile-local-sdk/examples/**/*.json
+!kompile-chat-local/mobile/android/accelerators.json
+!release/*/release-plan.json
+!release/github/*.json
+
+# Agent/editor tooling and scratch output that happen to be JSON at a repo or project root.
+.mcp.json
+opencode.json
+.opencode.json
+kompile.project.json
+/package.json
+/package-lock.json
+/pipelines/
+/kg_output.json
+/pathfinder_extraction.json
 
 # Frontend build artifacts
 node_modules/
 .next/
 .angular/
 dist/
+playwright-report*/
 *.pack
 
 # Binary/model files
@@ -54,6 +87,27 @@ convert_pytorch*.py
 .kompile/
 **/.kompile/
 
+# State the stack writes when it is run against the repo checkout itself. Generated projects
+# (kompile-fpna-v*) keep their own copies of these and those ARE tracked — the rules below are
+# root-anchored so they only exclude the dev box's working state, not a project's contents.
+# config/ holds oauth-encryption.key, which must never reach a commit.
+/config/
+/log-archives/
+/anserini/
+/fact-sheets/
+
+# Per-project encryption and admin bearer credentials are generated at runtime and must never be
+# committed. Historical generated projects may still contain older OAuth keys.
+oauth-encryption.key
+channel-admin.token
+
+# Local reproduction harness: a CMakeLists hardcoding an absolute libnd4j path plus its build trees.
+/cuda-cleanup-concurrency-contract/
+
+# Mobile distribution build output (~718M) and one-off debug screenshots.
+kompile-chat-local/mobile/build/
+/mobile-graph-before.png
+
 # Editor/tool metadata
 .opencode/
 **/.opencode/
@@ -72,6 +126,9 @@ COPILOT.md
 .gemini/
 **/.gemini/
 javac.*.args
+# Shipped resources whose names match the rules above.
+!kompile-cli/kompile-cli-main/src/main/resources/ai/kompile/cli/main/chat/providers/opencode.json
+!kompile-cli/kompile-cli-main/src/main/resources/templates/AGENTS.md
 
 # Eclipse IDE files
 .classpath
@@ -89,9 +146,37 @@ anserini-downloads/
 anserini-vector-index/
 kompile-app/data/
 data/
+!kompile-app/kompile-data/kompile-pipelines-framework/kompile-pipelines-framework-core/src/main/java/ai/kompile/pipelines/framework/core/data/
+!kompile-app/kompile-data/kompile-pipelines-framework/kompile-pipelines-framework-core/src/main/java/ai/kompile/pipelines/framework/core/data/JDataValueInferer.java
 
 # Generated build output projects
-kompile-rag-builds/
+kompile-rag-builds/*
+
+# Retain the portable FP&A hybrid-admission regression and its exact fixture.
+# Everything else in this generated test project, including reports and target/, stays ignored.
+!kompile-rag-builds/kompile-fpna-crawl-test/
+kompile-rag-builds/kompile-fpna-crawl-test/*
+!kompile-rag-builds/kompile-fpna-crawl-test/pom.xml
+!kompile-rag-builds/kompile-fpna-crawl-test/src/
+kompile-rag-builds/kompile-fpna-crawl-test/src/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/graph/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/graph/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/graph/FpnaGoldenGraphHybridAdmissionTest.java
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/graph-quality/
+kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/graph-quality/*
+!kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/graph-quality/fpna-unified-corpus-loose-graph-golden-v1.json
 dl4j-build/
 
 # Large build artifacts
@@ -100,7 +185,8 @@ gcc-4.9.4/
 
 # Static output files
 anserini/src/main/frontend/out/
-kompile-app/kompile-model-staging/src/main/resources/staging-static/
+kompile-app/kompile-data/kompile-search/anserini/src/main/frontend/out/
+kompile-app/kompile-models/kompile-model-staging/src/main/resources/staging-static/
 
 # Lock files
 *.lock
@@ -120,6 +206,7 @@ kompile-app/kompile-model-staging/src/main/resources/staging-static/
 
 # Log files
 *.log
+*.log.*
 logfile
 screenlog.*
 
@@ -156,8 +243,10 @@ gcc-*/
 
 # Compiled shared libraries at root
 *.so
+*.so.*
 *.dylib
 *.dll
+kompile-local-sdk/lib/
 
 # Java class files outside target
 *.class
@@ -249,6 +338,8 @@ glibc-*/
 *.bak
 *.orig
 *.tmp
+*.tmp.*
+/kompile-dogfood-*/
 
 # Session reports / scratch artifacts
 /GPU_*.md
@@ -260,3 +351,5 @@ kompile-app/kompile-app-parent/kompile-app-main/src/main/resources/static/
 
 # Generated asciidoc man pages
 src/docs/mantemplates/
+# Kompile runtime credentials
+config/channel-admin.token

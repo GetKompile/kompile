@@ -1,0 +1,379 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package ai.kompile.app.services.agent;
+
+import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Slim web-harness bridge to {@code kompile processes ... --json}. Keeps all process,
+ * coordination, subagent store, token breakdown, and limit/policy logic inside
+ * {@code kompile-cli-main} so the chat webapps never duplicate state or validation.
+ */
+@Service
+public class HarnessProcessesWebService {
+
+    private static final Set<String> VALID_STATES = Set.of("all", "running", "completed", "failed", "killed");
+    private static final Set<String> VALID_KINDS = Set.of("all", "command", "subagent", "watcher");
+    private static final Set<String> VALID_LOG_SCOPES = Set.of(
+            "all", "project", "project-process", "global", "global-process",
+            "runtime", "subprocess", "subprocesses", "lsp");
+    private static final Set<String> VALID_LOG_MODES = Set.of("tail", "read", "search", "grep");
+    private static final int DEFAULT_TIMEOUT_SECONDS = 30;
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+
+    @FunctionalInterface
+    public interface CommandRunner {
+        CommandOutcome run(List<String> cliArgs, int timeoutSeconds) throws IOException;
+    }
+
+    public record CommandOutcome(int exitCode, String stdout, String stderr) { }
+
+    private final CommandRunner runner;
+
+    @Autowired
+    public HarnessProcessesWebService() {
+        this(HarnessProcessesWebService::runViaResolvedLauncher);
+    }
+
+    public HarnessProcessesWebService(CommandRunner runner) {
+        this.runner = runner;
+    }
+
+    public ObjectNode list(String workingDirectory, String state, String kind) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        String validState = normalizeEnum(state, VALID_STATES, "all", "state");
+        String validKind = normalizeEnum(kind, VALID_KINDS, "all", "kind");
+        return runJson(List.of(
+                "processes", "list",
+                "--working-dir", dir.toString(),
+                "--state", validState,
+                "--kind", validKind,
+                "--json"));
+    }
+
+    public ObjectNode output(String processId, String sessionId, String workingDirectory, Integer tailLines) throws IOException {
+        String validId = validateProcessId(processId);
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        int boundedTail = tailLines == null ? 150 : Math.max(10, Math.min(tailLines, 2000));
+        List<String> args = new ArrayList<>(List.of(
+                "processes", "output", validId,
+                "--working-dir", dir.toString(),
+                "--tail", Integer.toString(boundedTail),
+                "--json"));
+        if (sessionId != null && !sessionId.isBlank()) {
+            args.add("--session-id");
+            args.add(validateId(sessionId, "sessionId"));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode listLogs(String workingDirectory, String scope, String query,
+                               Integer offset, Integer limit) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        String validScope = normalizeEnum(scope, VALID_LOG_SCOPES, "all", "scope");
+        int safeOffset = offset == null ? 0 : Math.max(0, offset);
+        int safeLimit = limit == null ? 50 : Math.max(1, Math.min(limit, 200));
+        List<String> args = new ArrayList<>(List.of(
+                "processes", "logs",
+                "--working-dir", dir.toString(),
+                "--scope", validScope,
+                "--offset", Integer.toString(safeOffset),
+                "--limit", Integer.toString(safeLimit),
+                "--json"));
+        if (query != null && !query.isBlank()) {
+            args.add("--query");
+            args.add(cleanFreeText(query, "query", 200));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode readLog(String logId, String mode, Long offset, Integer limit,
+                              Integer tailLines, String query, String pattern,
+                              Boolean caseInsensitive, Integer contextLines,
+                              Integer maxMatches, String workingDirectory) throws IOException {
+        String validLogId = validateLogId(logId);
+        String validMode = normalizeEnum(mode, VALID_LOG_MODES, "tail", "mode");
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> args = new ArrayList<>(List.of(
+                "processes", "log", validLogId,
+                "--mode", validMode,
+                "--working-dir", dir.toString(),
+                "--json"));
+        if (offset != null && offset > 0) {
+            args.add("--offset");
+            args.add(Long.toString(offset));
+        }
+        if (limit != null && limit > 0) {
+            args.add("--limit");
+            args.add(Integer.toString(Math.min(limit, 2000)));
+        }
+        if (tailLines != null && tailLines > 0) {
+            args.add("--tail");
+            args.add(Integer.toString(Math.min(tailLines, 2000)));
+        }
+        if ("search".equals(validMode)) {
+            if (query == null || query.isBlank()) {
+                throw new IllegalArgumentException("query is required for search mode");
+            }
+            args.add("--query");
+            args.add(cleanFreeText(query, "query", 500));
+        } else if ("grep".equals(validMode)) {
+            if (pattern == null || pattern.isBlank()) {
+                throw new IllegalArgumentException("pattern is required for grep mode");
+            }
+            args.add("--pattern");
+            args.add(cleanFreeText(pattern, "pattern", 500));
+        }
+        if (caseInsensitive != null) {
+            args.add("--case-insensitive=" + caseInsensitive);
+        }
+        if (contextLines != null && contextLines >= 0) {
+            args.add("--context");
+            args.add(Integer.toString(Math.min(contextLines, 20)));
+        }
+        if (maxMatches != null && maxMatches > 0) {
+            args.add("--max-matches");
+            args.add(Integer.toString(Math.min(maxMatches, 1000)));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode kill(String processId, String sessionId, String workingDirectory, boolean force) throws IOException {
+        String validId = validateProcessId(processId);
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> args = new ArrayList<>(List.of(
+                "processes", "kill", validId,
+                "--working-dir", dir.toString(),
+                "--json"));
+        if (sessionId != null && !sessionId.isBlank()) {
+            args.add("--session-id");
+            args.add(validateId(sessionId, "sessionId"));
+        }
+        if (force) {
+            args.add("--force");
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode cleanup(String workingDirectory) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        return runJson(List.of(
+                "processes", "cleanup",
+                "--working-dir", dir.toString(),
+                "--json"));
+    }
+
+    public ObjectNode getProcessConfig() throws IOException {
+        return runJson(List.of("processes", "config", "--json"));
+    }
+
+    public ObjectNode saveProcessConfig(JsonNode draft) throws IOException {
+        if (draft == null || !draft.isObject()) {
+            throw new IllegalArgumentException("Process limits payload must be a JSON object");
+        }
+        return runJsonWithTempPayload("processes", "config-set", draft);
+    }
+
+    public ObjectNode listSubagents(String workingDirectory) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        return runJson(List.of(
+                "processes", "subagents",
+                "--working-dir", dir.toString(),
+                "--json"));
+    }
+
+    public ObjectNode showSubagent(String sessionId, String workingDirectory) throws IOException {
+        String validId = validateDurableChildId(sessionId);
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        return runJson(List.of(
+                "processes", "subagent-show", validId,
+                "--working-dir", dir.toString(),
+                "--json"));
+    }
+
+    public ObjectNode subagentBreakdown(String subagentId, String workingDirectory) throws IOException {
+        String validId = (subagentId == null || subagentId.isBlank())
+                ? "latest"
+                : validateId(subagentId, "subagentId");
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        return runJson(List.of(
+                "processes", "subagent-breakdown", validId,
+                "--working-dir", dir.toString(),
+                "--json"));
+    }
+
+    public ObjectNode saveSubagentConfig(JsonNode draft) throws IOException {
+        if (draft == null || !draft.isObject()) {
+            throw new IllegalArgumentException("Subagent config payload must be a JSON object");
+        }
+        return runJsonWithTempPayload("processes", "subagent-config-save", draft);
+    }
+
+    private ObjectNode runJsonWithTempPayload(String cmd, String subcmd, JsonNode payload) throws IOException {
+        Path tmp = Files.createTempFile("kompile-web-proc-", ".json");
+        try {
+            try {
+                Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"));
+            } catch (UnsupportedOperationException ignored) {
+                // Non-POSIX filesystem fallback
+            }
+            Files.writeString(tmp, MAPPER.writeValueAsString(payload), StandardCharsets.UTF_8);
+            return runJson(List.of(cmd, subcmd, "--file", tmp.toString(), "--json"));
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private ObjectNode runJson(List<String> args) throws IOException {
+        CommandOutcome outcome = runner.run(args, DEFAULT_TIMEOUT_SECONDS);
+        ObjectNode parsed = extractJsonObject(outcome.stdout());
+        if (parsed != null) {
+            if (!parsed.has("ok")) {
+                parsed.put("ok", outcome.exitCode() == 0);
+            }
+            return parsed;
+        }
+        if (outcome.exitCode() != 0) {
+            String err = !outcome.stderr().isBlank() ? outcome.stderr().trim()
+                    : (!outcome.stdout().isBlank() ? outcome.stdout().trim() : "CLI exited with status " + outcome.exitCode());
+            throw new IOException(err);
+        }
+        return MAPPER.createObjectNode().put("ok", true).put("output", outcome.stdout());
+    }
+
+    private static ObjectNode extractJsonObject(String stdout) {
+        if (stdout == null || stdout.isBlank()) return null;
+        int start = stdout.indexOf('{');
+        int end = stdout.lastIndexOf('}');
+        if (start < 0 || end <= start) return null;
+        try {
+            JsonNode node = MAPPER.readTree(stdout.substring(start, end + 1));
+            return node instanceof ObjectNode obj ? obj : null;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static CommandOutcome runViaResolvedLauncher(List<String> cliArgs, int timeoutSeconds) throws IOException {
+        List<String> fullCmd = new ArrayList<>(KompileCliHarnessClient.resolveLauncher());
+        fullCmd.addAll(cliArgs);
+        ProcessBuilder pb = new ProcessBuilder(fullCmd);
+        Process proc = pb.start();
+        StringBuilder out = new StringBuilder();
+        StringBuilder err = new StringBuilder();
+        Thread tOut = readStream(proc.getInputStream(), out);
+        Thread tErr = readStream(proc.getErrorStream(), err);
+        try {
+            if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+                throw new IOException("Kompile CLI timed out after " + timeoutSeconds + "s");
+            }
+            tOut.join(2000);
+            tErr.join(2000);
+            return new CommandOutcome(proc.exitValue(), out.toString(), err.toString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            proc.destroyForcibly();
+            throw new IOException("Interrupted waiting for Kompile CLI", e);
+        }
+    }
+
+    private static Thread readStream(InputStream in, StringBuilder dest) {
+        Thread t = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (dest.length() < 4 * 1024 * 1024) {
+                        if (!dest.isEmpty()) dest.append('\n');
+                        dest.append(line);
+                    }
+                }
+            } catch (IOException ignored) { }
+        }, "kompile-web-processes-io");
+        t.setDaemon(true);
+        t.start();
+        return t;
+    }
+
+    private static String normalizeEnum(String raw, Set<String> allowed, String fallback, String field) {
+        if (raw == null || raw.isBlank()) return fallback;
+        String val = raw.trim().toLowerCase(Locale.ROOT);
+        if (!allowed.contains(val)) {
+            throw new IllegalArgumentException("Invalid " + field + ": " + raw);
+        }
+        return val;
+    }
+
+    private static String validateProcessId(String value) {
+        if (value == null || !value.trim().matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,160}") || value.contains("..")) {
+            throw new IllegalArgumentException("Invalid process id: " + value);
+        }
+        return value.trim();
+    }
+
+    private static String validateLogId(String value) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("logId is required");
+        }
+        String trimmed = value.trim();
+        if (trimmed.contains("..") || trimmed.contains("\\") || trimmed.contains("\0")
+                || !trimmed.matches("[A-Za-z0-9][A-Za-z0-9._:/-]{0,240}")) {
+            throw new IllegalArgumentException("Invalid logId: " + value);
+        }
+        return trimmed;
+    }
+
+    private static String cleanFreeText(String value, String field, int maxLen) {
+        String trimmed = value.trim();
+        if (trimmed.length() > maxLen || trimmed.indexOf('\0') >= 0 || trimmed.indexOf('\n') >= 0 || trimmed.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException("Invalid " + field);
+        }
+        return trimmed;
+    }
+
+    private static String validateId(String value, String field) {
+        if (value == null || !value.trim().matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) {
+            throw new IllegalArgumentException("Invalid " + field + ": " + value);
+        }
+        return value.trim();
+    }
+
+    private static String validateDurableChildId(String value) {
+        if (value == null || !value.trim().matches("subagent-[A-Za-z0-9_-]{1,120}")) {
+            throw new IllegalArgumentException("Invalid durable subagent session id: " + value);
+        }
+        return value.trim();
+    }
+}

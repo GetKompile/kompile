@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.tools.grounding.CodeGraphLearningRunner;
 import ai.kompile.cli.main.codeindex.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -27,7 +28,9 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * CLI tool for searching and indexing codebases via the kompile-app
@@ -35,19 +38,35 @@ import java.util.Map;
  * methods, functions, etc.), indexing new codebases, and getting
  * codebase statistics.
  * <p>
- * Uses {@link KompileBackendClient} for auto-detection, reconnection,
- * and configurable timeouts. Falls back to local index when no backend
- * is available.
+ * Uses the folder-local index unless an explicit server URL is supplied.
+ * Explicit remote requests never fall back to a different local dataset.
  */
 public class CodeSearchTool implements CliTool {
 
+    // Actions unavailable on the remote code-index API.
+    private static final Set<String> LOCAL_ALWAYS_ACTIONS = Set.of(
+            "ranked_search", "blended_search", "signatures", "health", "routing");
+
+    // Read actions preceded by a throttled incremental refresh of the local index
+    // ('health'/'stats' intentionally unrefreshed — they report staleness).
+    private static final Set<String> REFRESHABLE_ACTIONS = Set.of(
+            "search", "ranked_search", "blended_search", "signatures", "routing");
+
+    /**
+     * Checked for {@code action=index} on top of {@link #permissionKey()}, so read-only
+     * agents can query the index without rebuilding it.
+     */
+    public static final String INDEX_PERMISSION_KEY = "code_search.index";
+
     private final KompileBackendClient backend;
     private final ObjectMapper objectMapper;
+    private final boolean remoteConfigured;
 
     public CodeSearchTool(String baseUrl, ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.backend = KompileBackendClient.getInstance();
-        if (baseUrl != null && !baseUrl.isEmpty()) {
+        this.remoteConfigured = baseUrl != null && !baseUrl.isBlank();
+        if (remoteConfigured) {
             backend.setBaseUrl(baseUrl);
         }
     }
@@ -62,7 +81,14 @@ public class CodeSearchTool implements CliTool {
                 "with intent detection and graph boost), blended_search (auto-detects query type " +
                 "and blends spath, ranked, and signature strategies), signatures (token-compressed " +
                 "file views), health (index quality score 0-100), routing (file complexity tiers), " +
-                "index, stats, entities.";
+                "index, stats, entities. No explicit URL uses the folder-local index; " +
+                "explicit remote requests never fall back locally. Analysis actions are local-only.";
+    }
+
+    @Override
+    public String compactHint() {
+        return "Code index lookup - use BEFORE grep for classes/methods/symbols: action=blended_search " +
+                "query=<name>; entities file_path=<f>. project_id auto-resolves from the working directory.";
     }
 
     @Override
@@ -81,6 +107,10 @@ public class CodeSearchTool implements CliTool {
                 "'health' (index quality score), 'routing' (file complexity tiers), " +
                 "'index' (index a codebase directory), 'stats' (get codebase statistics), " +
                 "'entities' (list entities in a file or children of a parent)");
+        action.putArray("enum")
+                .add("search").add("ranked_search").add("blended_search")
+                .add("signatures").add("health").add("routing")
+                .add("index").add("stats").add("entities");
 
         ObjectNode query = props.putObject("query");
         query.put("type", "string");
@@ -92,7 +122,13 @@ public class CodeSearchTool implements CliTool {
 
         ObjectNode projectId = props.putObject("project_id");
         projectId.put("type", "string");
-        projectId.put("description", "Project identifier for the index (default: 'default')");
+        projectId.put("description", "Project identifier for the index (default: auto-resolved " +
+                "from kompile.project.json, registration.json, or indexed roots containing the cwd)");
+
+        ObjectNode autoRefresh = props.putObject("auto_refresh");
+        autoRefresh.put("type", "boolean");
+        autoRefresh.put("description", "Incrementally re-index changed files before local read " +
+                "actions (default: true; throttled)");
 
         ObjectNode entityType = props.putObject("entity_type");
         entityType.put("type", "string");
@@ -128,42 +164,98 @@ public class CodeSearchTool implements CliTool {
         context.checkPermission(permissionKey(), "Search/index codebase");
 
         String action = params.path("action").asText("search");
-        String projectId = params.path("project_id").asText("default");
+        if ("index".equals(action)) {
+            context.checkPermission(INDEX_PERMISSION_KEY, "Build or refresh the code index");
+        }
 
         // Default root_path to current working directory if not specified
         String cwd = context.getWorkingDirectory().toAbsolutePath().toString();
 
-        if (!backend.isAvailable()) {
-            // No backend reachable — fall back to local index
-            return executeLocal(action, params, projectId, cwd, context);
+        if (remoteConfigured && LOCAL_ALWAYS_ACTIONS.contains(action)) {
+            return ToolResult.error("Action '" + action + "' is local-only and cannot analyze the " +
+                    "explicitly configured remote dataset. Remove --url to use the folder-local index " +
+                    "(a separate dataset), or use local_code_index explicitly.");
+        }
+        String projectId = resolveProjectId(action, params, context);
+
+        if (!remoteConfigured) {
+            String refreshNote = null;
+            if (REFRESHABLE_ACTIONS.contains(action) && params.path("auto_refresh").asBoolean(true)) {
+                refreshNote = BackgroundIndexService.getInstance()
+                        .prepareForRead(new LocalCodeIndexer(), projectId, context.getWorkingDirectory());
+            }
+            ToolResult result = executeLocal(action, params, projectId, cwd, context);
+            BackgroundIndexService.getInstance().noteIndexUsed(context.getWorkingDirectory(), projectId);
+            CodeIndexState indexState = BackgroundIndexService.getInstance()
+                    .stateForProject(projectId, context.getWorkingDirectory());
+            return withBackend(result, "folder-local", refreshNote, indexState);
         }
 
         try {
-            return switch (action) {
-                case "search" -> doSearch(params, projectId);
-                case "ranked_search" -> doRankedSearchLocal(params, projectId, cwd);
-                case "blended_search" -> doBlendedSearchLocal(params, projectId, cwd);
-                case "signatures" -> doSignaturesLocal(params, projectId, cwd);
-                case "health" -> doHealthLocal(params, projectId, cwd);
-                case "routing" -> doRoutingLocal(params, projectId, cwd);
-                case "index" -> doIndex(params, projectId, cwd);
-                case "stats" -> doStats(projectId);
-                case "entities" -> doEntities(params, projectId);
+            if (!backend.isAvailable("/api/code-indexer/search")) {
+                return ToolResult.error("The explicitly configured remote code index service is unavailable. " +
+                        "No local fallback was attempted. Remove --url to use the separate folder-local index.");
+            }
+            ToolResult result = switch (action) {
+                case "search" -> doSearch(params, projectId, cwd, context);
+                case "index" -> doIndex(params, projectId, cwd, context);
+                case "stats" -> doStats(projectId, cwd, context);
+                case "entities" -> doEntities(params, projectId, cwd, context);
                 default -> ToolResult.error("Unknown action: " + action +
                         ". Use 'search', 'ranked_search', 'blended_search', 'signatures', " +
                         "'health', 'routing', 'index', 'stats', or 'entities'.");
             };
+            return withBackend(result, "remote", null);
         } catch (ConnectException e) {
-            // Backend went down — KompileBackendClient already tried reconnection, fall back to local
-            return executeLocal(action, params, projectId, cwd, context);
+            return ToolResult.error("Explicit remote code index connection failed; no local fallback: " + e.getMessage());
         } catch (java.net.http.HttpTimeoutException e) {
-            return ToolResult.error("Code search timed out. Try a more specific query.");
+            return ToolResult.error("Explicit remote code search timed out; no local fallback. Try a more specific query.");
         } catch (Exception e) {
-            return ToolResult.error("Code search error: " + e.getMessage());
+            return ToolResult.error("Explicit remote code search error; no local fallback: " + e.getMessage());
         }
     }
 
-    private ToolResult doSearch(JsonNode params, String projectId) throws Exception {
+    private ToolResult withBackend(ToolResult result, String backendName, String refreshNote) {
+        return withBackend(result, backendName, refreshNote, null);
+    }
+
+    private ToolResult withBackend(ToolResult result, String backendName, String refreshNote,
+                                   CodeIndexState indexState) {
+        Map<String, Object> metadata = new LinkedHashMap<>(result.getMetadata());
+        metadata.put("backend", backendName);
+        if (indexState != null) {
+            metadata.putAll(indexState.metadataMap());
+        }
+        String output = "[backend: " + backendName + "]\n" + result.getOutput();
+        if (refreshNote != null && !refreshNote.isBlank()) {
+            output += "\n" + refreshNote;
+        }
+        return new ToolResult(result.getTitle(), output, metadata, result.isError());
+    }
+
+    /**
+     * Resolve the effective project id. Search-type actions use
+     * {@link ProjectIdResolver} (project manifest → registration → indexed root
+     * → cwd name). Indexing and searching use the same resolution rules so the
+     * selected backend cannot silently create or query a different bucket.
+     */
+    private String resolveProjectId(String action, JsonNode params, ToolContext context) {
+        String raw = params.path("project_id").asText("");
+        if ("index".equals(action)) {
+            if (!raw.isEmpty()) return raw;
+            String rootPath = params.path("root_path").asText("");
+            Path dir = rootPath.isEmpty()
+                    ? context.getWorkingDirectory().toAbsolutePath()
+                    : Path.of(rootPath).toAbsolutePath();
+            return ProjectIdResolver.resolve("", dir).projectId();
+        }
+        ProjectIdResolver.Resolution resolution =
+                ProjectIdResolver.resolve(raw, context.getWorkingDirectory());
+        return resolution.projectId();
+    }
+
+    private ToolResult doSearch(JsonNode params, String projectId, String cwd,
+                                ToolContext context) throws Exception {
         String query = params.path("query").asText("");
         if (query.isEmpty()) return ToolResult.error("query is required for search");
 
@@ -171,11 +263,11 @@ public class CodeSearchTool implements CliTool {
         int maxResults = params.path("max_results").asInt(10);
 
         StringBuilder path = new StringBuilder("/api/code-indexer/search?")
-                .append("projectId=").append(projectId)
-                .append("&query=").append(java.net.URLEncoder.encode(query, "UTF-8"))
+                .append("projectId=").append(urlEncode(projectId))
+                .append("&query=").append(urlEncode(query))
                 .append("&maxResults=").append(maxResults);
         if (!entityType.isEmpty()) {
-            path.append("&type=").append(entityType);
+            path.append("&type=").append(urlEncode(entityType));
         }
 
         HttpResponse<String> response = backend.get(path.toString(), Duration.ofSeconds(30));
@@ -189,7 +281,8 @@ public class CodeSearchTool implements CliTool {
         return formatSearchResults(query, results);
     }
 
-    private ToolResult doIndex(JsonNode params, String projectId, String cwd) throws Exception {
+    private ToolResult doIndex(JsonNode params, String projectId, String cwd,
+                               ToolContext context) throws Exception {
         String rootPath = params.path("root_path").asText("");
         if (rootPath.isEmpty()) rootPath = cwd;
 
@@ -215,6 +308,8 @@ public class CodeSearchTool implements CliTool {
         sb.append("- **Files processed**: ").append(result.path("filesProcessed").asInt()).append("\n");
         sb.append("- **Entities found**: ").append(result.path("entitiesFound").asInt()).append("\n");
         sb.append("- **Relations created**: ").append(result.path("relationsCreated").asInt()).append("\n");
+        sb.append("- **Folder-local graph**: not updated by the managed code-index endpoint; ")
+                .append("use local_code_index action='index' when folder-local graph_search is required\n");
         if (result.path("errors").asInt() > 0) {
             sb.append("- **Errors**: ").append(result.path("errors").asInt()).append("\n");
         }
@@ -223,13 +318,13 @@ public class CodeSearchTool implements CliTool {
                 Map.of("projectId", projectId, "filesProcessed", result.path("filesProcessed").asInt()));
     }
 
-    private ToolResult doStats(String projectId) throws Exception {
+    private ToolResult doStats(String projectId, String cwd, ToolContext context) throws Exception {
         HttpResponse<String> response = backend.get(
-                "/api/code-indexer/statistics?projectId=" + projectId,
+                "/api/code-indexer/statistics?projectId=" + urlEncode(projectId),
                 Duration.ofSeconds(10));
 
         if (response.statusCode() != 200) {
-            return ToolResult.error("Stats failed: " + response.body());
+            return ToolResult.error("Stats failed (HTTP " + response.statusCode() + "): " + response.body());
         }
 
         JsonNode result = objectMapper.readTree(response.body());
@@ -247,15 +342,16 @@ public class CodeSearchTool implements CliTool {
         return ToolResult.success("code_stats: " + projectId, sb.toString());
     }
 
-    private ToolResult doEntities(JsonNode params, String projectId) throws Exception {
+    private ToolResult doEntities(JsonNode params, String projectId, String cwd,
+                                  ToolContext context) throws Exception {
         String filePath = params.path("file_path").asText("");
         String parentFqn = params.path("parent_fqn").asText("");
 
-        StringBuilder apiPath = new StringBuilder("/api/code-indexer/entities?projectId=" + projectId);
+        StringBuilder apiPath = new StringBuilder("/api/code-indexer/entities?projectId=" + urlEncode(projectId));
         if (!filePath.isEmpty()) {
-            apiPath.append("&file=").append(java.net.URLEncoder.encode(filePath, "UTF-8"));
+            apiPath.append("&file=").append(urlEncode(filePath));
         } else if (!parentFqn.isEmpty()) {
-            apiPath.append("&parentFqn=").append(java.net.URLEncoder.encode(parentFqn, "UTF-8"));
+            apiPath.append("&parentFqn=").append(urlEncode(parentFqn));
         } else {
             return ToolResult.error("Provide file_path or parent_fqn for entities action");
         }
@@ -263,7 +359,7 @@ public class CodeSearchTool implements CliTool {
         HttpResponse<String> response = backend.get(apiPath.toString(), Duration.ofSeconds(30));
 
         if (response.statusCode() != 200) {
-            return ToolResult.error("Entities failed: " + response.body());
+            return ToolResult.error("Entities failed (HTTP " + response.statusCode() + "): " + response.body());
         }
 
         JsonNode results = objectMapper.readTree(response.body());
@@ -310,6 +406,10 @@ public class CodeSearchTool implements CliTool {
                 Map.of("query", query, "resultCount", results.size()));
     }
 
+    private static String urlEncode(String value) {
+        return java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     /**
      * Execute against the local code index (no server required).
      */
@@ -320,24 +420,74 @@ public class CodeSearchTool implements CliTool {
 
             return switch (action) {
                 case "index" -> {
-                    String rootPath = params.path("root_path").asText("");
-                    if (rootPath.isEmpty()) rootPath = cwd;
+                    String requestedRoot = params.path("root_path").asText("");
+                    if (requestedRoot.isEmpty()) requestedRoot = cwd;
+                    Path requested = Path.of(requestedRoot).toAbsolutePath();
+                    Path root = ProjectIdResolver.indexRoot(projectId, requested);
                     ai.kompile.cli.main.codeindex.LocalCodeIndexer.IndexResult result =
-                            localIndexer.index(java.nio.file.Path.of(rootPath), projectId,
+                            localIndexer.index(root, projectId,
                                     null, null, ProgressPrintStream.from(context));
+                    LocalCodeKGraphPublisher.ProjectionResult projection =
+                            LocalCodeKGraphPublisher.publish(root, projectId, null, null);
+                    CodeGraphLearningRunner.ConfiguredResult learning = projection.published()
+                            ? new CodeGraphLearningRunner().runConfigured(
+                                    root, projection.graphPath(), CodeGraphReasoningConfig.TRIGGER_BUILD)
+                            : null;
                     StringBuilder sb = new StringBuilder();
                     sb.append("Codebase indexed locally\n\n");
                     sb.append("- **Project**: ").append(result.projectId()).append("\n");
                     sb.append("- **Root**: ").append(result.rootPath()).append("\n");
+                    if (!root.equals(requested)) {
+                        sb.append("- **Indexed the project root**: ").append(requested)
+                                .append(" is part of project '").append(projectId)
+                                .append("', whose index covers ").append(root).append("\n");
+                    }
                     sb.append("- **Files processed**: ").append(result.filesProcessed()).append("\n");
                     sb.append("- **Entities found**: ").append(result.entitiesFound()).append("\n");
+                    if (projection.published()) {
+                        sb.append("- **Knowledge base**: ").append(projection.knowledgeBaseId()).append("\n");
+                        sb.append("- **KGraph**: ").append(projection.graphPath()).append("\n");
+                        sb.append("- **Code graph learning**: ").append(learning.status()).append("\n");
+                        if (learning.error() != null) {
+                            sb.append("  - Learning failed without invalidating the structural index: ")
+                                    .append(learning.error()).append("\n");
+                        }
+                    } else {
+                        sb.append("- **KGraph**: not published — ").append(projection.skippedReason()).append("\n");
+                    }
                     if (result.errors() > 0) sb.append("- **Errors**: ").append(result.errors()).append("\n");
-                    yield ToolResult.success("code_index: " + rootPath, sb.toString(),
-                            Map.of("projectId", projectId, "filesProcessed", result.filesProcessed()));
+                    if (projection.published()) {
+                        sb.append("\nGraph search with: graph_search query='...' knowledgeBase='")
+                                .append(projection.knowledgeBaseId()).append("' code_project_id='")
+                                .append(projectId).append("'\n");
+                    }
+                    Map<String, Object> metadata = new LinkedHashMap<>();
+                    metadata.put("projectId", projectId);
+                    metadata.put("filesProcessed", result.filesProcessed());
+                    if (projection.published()) {
+                        metadata.put("knowledgeBase", projection.knowledgeBaseId());
+                        metadata.put("graphPath", projection.graphPath().toString());
+                        metadata.put("learningStatus", learning.status());
+                        if (learning.error() != null) metadata.put("learningError", learning.error());
+                    } else {
+                        metadata.put("kgraphSkipped", projection.skippedReason());
+                    }
+                    yield ToolResult.success("code_index: " + root, sb.toString(), metadata);
                 }
                 case "search" -> {
                     String query = params.path("query").asText("");
                     if (query.isEmpty()) yield ToolResult.error("query is required for search");
+                    CodeIndexState preState = BackgroundIndexService.getInstance()
+                            .stateForProject(projectId, context.getWorkingDirectory());
+                    if (preState.phase() == CodeIndexState.Phase.INDEXING) {
+                        yield ToolResult.error("Code index is currently building in the background ("
+                                + preState.compactBadge() + ") for project '" + projectId
+                                + "'. Use grep/glob/read until indexing finishes.");
+                    }
+                    if (preState.phase() == CodeIndexState.Phase.UNINDEXED) {
+                        yield ToolResult.error("Project '" + projectId + "' is not indexed yet. "
+                                + "Use grep/glob/read until an index is built.");
+                    }
                     String entityType = params.path("entity_type").asText("");
                     int maxResults = params.path("max_results").asInt(10);
                     java.util.List<Map<String, Object>> results =
@@ -345,7 +495,7 @@ public class CodeSearchTool implements CliTool {
                                     entityType.isEmpty() ? null : entityType, maxResults);
                     if (results.isEmpty()) {
                         yield ToolResult.success("No results found for: " + query +
-                                " (project: " + projectId + "). Try 'kompile code-index' to index first.");
+                                " (project: " + projectId + ").");
                     }
                     StringBuilder sb = new StringBuilder();
                     sb.append("Local search results for \"").append(query).append("\" (")
@@ -374,6 +524,20 @@ public class CodeSearchTool implements CliTool {
                     sb.append("- **Entities**: ").append(stats.getOrDefault("entitiesFound", "?")).append("\n");
                     sb.append("- **Indexed at**: ").append(stats.getOrDefault("indexedAt", "?")).append("\n");
                     yield ToolResult.success("code_stats: " + projectId, sb.toString());
+                }
+                case "entities" -> {
+                    String filePath = params.path("file_path").asText("");
+                    if (filePath.isEmpty()) {
+                        String parentFqn = params.path("parent_fqn").asText("");
+                        String detail = parentFqn.isEmpty()
+                                ? "Provide file_path for local entities action"
+                                : "Local entities lookup currently requires file_path, not parent_fqn";
+                        yield ToolResult.error(detail);
+                    }
+                    int maxResults = params.path("max_results").asInt(10);
+                    java.util.List<Map<String, Object>> entities =
+                            localIndexer.entitiesForFile(projectId, filePath, maxResults);
+                    yield formatSearchResults("entities", objectMapper.valueToTree(entities));
                 }
                 case "ranked_search" -> doRankedSearchLocal(params, projectId, cwd);
                 case "blended_search" -> doBlendedSearchLocal(params, projectId, cwd);

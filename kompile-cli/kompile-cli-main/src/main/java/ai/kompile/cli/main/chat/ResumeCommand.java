@@ -16,8 +16,17 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
+import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.mcp.McpToolInjection;
+import ai.kompile.cli.main.chat.render.AsciiRenderer;
+import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.tools.ResumeTool;
+import ai.kompile.cli.main.chat.tools.NativeResumeCoordinator;
+import ai.kompile.cli.main.chat.tools.CrossAgentResumeCompactor;
+import ai.kompile.cli.main.chat.format.ConversationExporter;
 import picocli.CommandLine;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -66,13 +75,14 @@ import java.util.concurrent.TimeUnit;
 )
 public class ResumeCommand implements Callable<Integer> {
 
-    @CommandLine.Option(names = {"--session-id", "-s"}, description = "Resume a specific conversation by session ID")
+    @CommandLine.Option(names = {"--session-id", "-s"}, description =
+            "Resume a specific conversation by transcript UUID or legacy session ID")
     private String sessionId;
 
     @CommandLine.Option(names = {"--target-session-id", "-t"}, description = "UUID to use as the target session ID when resuming (instead of generating a new one)")
     private String targetSessionId;
 
-    @CommandLine.Option(names = {"--agent", "-a"}, description = "Target agent for resume (kompile/claude/codex/qwen/opencode/gemini)", defaultValue = "claude")
+    @CommandLine.Option(names = {"--agent", "-a"}, description = "Target agent for resume (auto/kompile/claude/codex/qwen/opencode/gemini/pi)", defaultValue = "auto")
     private String agent;
 
     @CommandLine.Option(names = {"--search", "-q"}, description = "Search conversations by keyword")
@@ -81,7 +91,7 @@ public class ResumeCommand implements Callable<Integer> {
     @CommandLine.Option(names = {"--filter-agent"}, description = "Filter conversations by agent name")
     private String filterAgent;
 
-    @CommandLine.Option(names = {"--filter-source"}, description = "Filter conversations by source (kompile, claude-code, opencode, etc.)")
+    @CommandLine.Option(names = {"--filter-source"}, description = "Filter conversations by source (kompile, claude-code, opencode, pi, etc.)")
     private String filterSource;
 
     @CommandLine.Option(names = {"--migrate", "-m"}, description = "Migrate conversation to format (kompile/openai/anthropic/markdown/jsonl)")
@@ -90,7 +100,7 @@ public class ResumeCommand implements Callable<Integer> {
     @CommandLine.Option(names = {"--view", "-v"}, description = "View conversation transcript and exit", defaultValue = "false")
     private boolean viewOnly;
 
-    @CommandLine.Option(names = {"--list", "-l"}, description = "List all conversations and exit", defaultValue = "false")
+    @CommandLine.Option(names = {"--list", "-l"}, description = "List conversations for the current directory and exit", defaultValue = "false")
     private boolean listOnly;
 
     @CommandLine.Option(names = {"--inject-tools"}, description = "Inject kompile tools (RAG, Graph RAG, etc.) into the agent via MCP", defaultValue = "true")
@@ -162,29 +172,88 @@ public class ResumeCommand implements Callable<Integer> {
      */
     private int listConversations() {
         try {
-            List<ChatHistory.ConversationSummary> conversations = ChatHistory.listConversations();
-            if (conversations.isEmpty()) {
+            List<ChatHistory.ConversationSummary> conversations =
+                    ChatHistory.listResumableConversations(
+                            Path.of(System.getProperty("user.dir")));
+            List<ChatSessionSummary> piConversations = listPiConversations();
+            if (conversations.isEmpty() && piConversations.isEmpty()) {
                 System.out.println("No saved conversations found.");
                 return 0;
             }
 
             System.out.println("Saved conversations:");
             System.out.println();
+            int printed = 0;
             for (ChatHistory.ConversationSummary c : conversations) {
+                String displayAgent = displayAgentForKompileConversation(c);
                 if (filterAgent != null && !filterAgent.isBlank()
-                        && !filterAgent.equalsIgnoreCase(c.agent())) {
+                        && !filterAgent.equalsIgnoreCase(displayAgent)) {
                     continue;
                 }
-                System.out.printf("  %-24s  %-20s  agent=%-8s  %s%n",
-                        c.sessionId(), c.started(), c.agent(),
+                if (filterSource != null && !filterSource.isBlank()
+                        && !"kompile".equalsIgnoreCase(filterSource)) {
+                    continue;
+                }
+                System.out.printf("  %-36s  %-20s  agent=%-8s  %s%n",
+                        c.sessionId(), c.started(), displayAgent,
                         c.title().isEmpty() ? "(empty)" : c.title());
+                printed++;
+            }
+            for (ChatSessionSummary c : piConversations) {
+                if (filterAgent != null && !filterAgent.isBlank()
+                        && !"pi".equalsIgnoreCase(filterAgent)
+                        && !"pi-cli".equalsIgnoreCase(filterAgent)) {
+                    continue;
+                }
+                String title = c.title() == null || c.title().isBlank() ? "(untitled)" : c.title();
+                System.out.printf("  %-36s  %-20s  agent=%-8s  %s (%d messages)%n",
+                        c.sessionId(), String.valueOf(c.lastModifiedMillis()), "pi", title, c.messageCount());
+                printed++;
+            }
+            if (printed == 0) {
+                System.out.println("No conversations matched the requested filters.");
             }
             System.out.println();
-            System.out.println("Resume with: kompile resume --session-id <session-id>");
+            System.out.println("Resume with: kompile resume --session-id <transcript-uuid-or-id>");
             return 0;
         } catch (Exception e) {
             System.err.println("Error listing conversations: " + e.getMessage());
             return 1;
+        }
+    }
+
+    private List<ChatSessionSummary> listPiConversations() {
+        if (filterSource != null && !filterSource.isBlank()
+                && !"pi".equalsIgnoreCase(filterSource)
+                && !"pi-cli".equalsIgnoreCase(filterSource)) {
+            return List.of();
+        }
+        try {
+            ChatSourceAdapter adapter = ChatSourceRegistry.getInstance().find("pi").orElse(null);
+            if (adapter == null) {
+                return List.of();
+            }
+            Path currentDirectory = Path.of(System.getProperty("user.dir"))
+                    .toAbsolutePath().normalize();
+            return adapter.list(currentDirectory).stream()
+                    .filter(summary -> workingDirectoryMatches(
+                            summary.workingDirectory(), currentDirectory))
+                    .toList();
+        } catch (IOException e) {
+            System.err.println("Warning: Could not list Pi sessions: " + e.getMessage());
+            return List.of();
+        }
+    }
+
+    private static boolean workingDirectoryMatches(String recordedDirectory, Path expected) {
+        if (recordedDirectory == null || recordedDirectory.isBlank()) {
+            return false;
+        }
+        try {
+            Path recorded = Path.of(recordedDirectory);
+            return recorded.isAbsolute() && expected.equals(recorded.normalize());
+        } catch (RuntimeException invalidPath) {
+            return false;
         }
     }
 
@@ -195,18 +264,64 @@ public class ResumeCommand implements Callable<Integer> {
         try {
             Path transcriptPath = Paths.get(
                     System.getProperty("user.home"), ".kompile", "conversations", sessionId + ".txt");
-            
+            ai.kompile.cli.main.chat.format.ConversationReader reader =
+                    new ai.kompile.cli.main.chat.format.ConversationReader();
+
             if (!Files.exists(transcriptPath)) {
+                for (String source : List.of("pi", "claude-code", "codex", "qwen", "opencode", "gemini")) {
+                    try {
+                        List<ChatHistory.Turn> turns = reader.readExternalSession(source, sessionId);
+                        if (turns == null || turns.isEmpty()) continue;
+                        printRenderedConversation(sessionId, "source=" + source, turns);
+                        return 0;
+                    } catch (Exception ignored) {
+                        // Try the next registered external source.
+                    }
+                }
                 System.err.println("Conversation not found: " + sessionId);
                 return 1;
             }
 
-            String transcript = Files.readString(transcriptPath);
-            System.out.println(transcript);
+            // Parse the persisted format before displaying it. Printing the file directly
+            // exposes storage markers/role prefixes as literal text instead of rendering
+            // markdown and presenting each turn consistently with live chat.
+            List<ChatHistory.Turn> turns = reader.readKompileSession(sessionId);
+            if (turns == null || turns.isEmpty()) {
+                System.err.println("Conversation is empty: " + sessionId);
+                return 1;
+            }
+            printRenderedConversation(sessionId, "kompile", turns);
             return 0;
         } catch (Exception e) {
             System.err.println("Error viewing conversation: " + e.getMessage());
             return 1;
+        }
+    }
+
+    private void printRenderedConversation(
+            String sessionId, String source, List<ChatHistory.Turn> turns) {
+        TerminalRenderer renderer = new TerminalRenderer();
+        AsciiRenderer ascii = new AsciiRenderer(renderer);
+        System.out.println("Conversation: " + sessionId + " (" + source + ")");
+        for (ChatHistory.Turn turn : turns) {
+            String role = turn.role() == null
+                    ? "assistant"
+                    : turn.role().trim().toLowerCase(Locale.ROOT);
+            String label = switch (role) {
+                case "user" -> renderer.cyan("You:");
+                case "assistant" -> renderer.green("Assistant:");
+                case "system" -> renderer.dim("System:");
+                case "tool", "tool_result" -> renderer.yellow("Tool:");
+                default -> renderer.dim(role + ":");
+            };
+            System.out.println(label);
+            String content = turn.content();
+            if (content != null && !content.isBlank()) {
+                for (String line : ascii.renderMarkdown(content).split("\\n", -1)) {
+                    System.out.println("  " + line);
+                }
+            }
+            System.out.println();
         }
     }
 
@@ -270,15 +385,72 @@ public class ResumeCommand implements Callable<Integer> {
         }
     }
 
+    static String displayAgentForKompileConversation(
+            ChatHistory.ConversationSummary conversation) {
+        String nativeSessionId = ChatHistory.resolveNativeSessionId(
+                conversation.sessionId(), conversation.agent());
+        return ResumeTool.isStandardKompileChatSession(
+                conversation.sessionId(), "kompile", conversation.agent(), nativeSessionId)
+                ? "kompile"
+                : conversation.agent();
+    }
+
+    static boolean shouldResumeStandardChat(
+            String sessionId,
+            String requestedAgent,
+            String recordedAgent,
+            String nativeSessionId) {
+        boolean standardTarget = requestedAgent == null
+                || requestedAgent.isBlank()
+                || "auto".equalsIgnoreCase(requestedAgent)
+                || "kompile".equalsIgnoreCase(requestedAgent);
+        return standardTarget && ResumeTool.isStandardKompileChatSession(
+                sessionId, "kompile", recordedAgent, nativeSessionId);
+    }
+
+    static boolean shouldResumeStandardChat(
+            ChatHistory.ConversationSummary kompileSummary,
+            String requestedAgent,
+            String nativeSessionId) {
+        return kompileSummary != null && shouldResumeStandardChat(
+                kompileSummary.sessionId(), requestedAgent, kompileSummary.agent(), nativeSessionId);
+    }
+
+    static String effectiveTargetAgent(String requestedAgent) {
+        return requestedAgent == null
+                || requestedAgent.isBlank()
+                || "auto".equalsIgnoreCase(requestedAgent)
+                ? "claude"
+                : requestedAgent;
+    }
+
     /**
      * Resume a conversation with a specific agent.
      */
     private int resumeConversation(String sessionId, String agent) {
         try {
-            // Short-circuit: if the target agent is opencode and a target session UUID
-            // is specified directly, just launch `opencode -s <uuid>` without exporting.
-            if ("opencode".equalsIgnoreCase(agent) && targetSessionId != null && !targetSessionId.isBlank()) {
-                return resumeOpenCodeDirect(targetSessionId);
+            ChatHistory.ConversationSummary kompileSummary =
+                    ChatHistory.listResumableConversations().stream()
+                            .filter(candidate -> candidate.sessionId().equals(sessionId))
+                            .findFirst()
+                            .orElse(null);
+            String recordedAgent = kompileSummary == null ? "" : kompileSummary.agent();
+            String nativeSessionId = ChatHistory.resolveNativeSessionId(sessionId, recordedAgent);
+            Path transcriptWorkingDirectory = ChatHistory.resolveWorkingDirectory(sessionId)
+                    .orElse(Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize());
+            if (shouldResumeStandardChat(kompileSummary, agent, nativeSessionId)) {
+                System.out.println("Resuming Kompile standard chat: " + sessionId);
+                return new CommandLine(new ChatCommand()).execute(
+                        "--resume", sessionId, "--mode", "standard",
+                        "--working-dir", transcriptWorkingDirectory.toString());
+            }
+            boolean automaticTarget = agent == null || agent.isBlank() || "auto".equalsIgnoreCase(agent);
+            agent = effectiveTargetAgent(agent);
+            if (automaticTarget && NativeResumeCoordinator.FIRST_PARTY_AGENTS.contains(
+                    NativeResumeCoordinator.normalizeAgent(recordedAgent))) {
+                // Provider-backed Kompile wrappers should return to their original vendor;
+                // falling back to Claude here loses the native session identity.
+                agent = NativeResumeCoordinator.normalizeAgent(recordedAgent);
             }
 
             ai.kompile.cli.main.chat.format.ConversationReader reader =
@@ -286,12 +458,32 @@ public class ResumeCommand implements Callable<Integer> {
 
             List<ChatHistory.Turn> turns = null;
             String source = "kompile";
-            Path workingDirectory = Path.of(System.getProperty("user.dir"))
-                    .toAbsolutePath()
-                    .normalize();
+            Path workingDirectory = transcriptWorkingDirectory;
 
-            // Check if this is a known kompile session first
+            // Explicit IDs remain globally addressable, but resume them in the project where
+            // the transcript was actually recorded rather than the caller's current directory.
             boolean kompileSessionExists = ai.kompile.cli.main.chat.ChatHistory.exists(sessionId);
+            if (kompileSessionExists) {
+                workingDirectory = ChatHistory.resolveWorkingDirectory(sessionId)
+                        .orElse(workingDirectory);
+            }
+
+            // A caller-supplied OpenCode target already exists natively and needs no export,
+            // but it must still launch from the source transcript's recorded project.
+            if ("opencode".equalsIgnoreCase(agent)
+                    && targetSessionId != null && !targetSessionId.isBlank()) {
+                try {
+                    Path targetWorkingDirectory =
+                            ai.kompile.cli.main.chat.format.ConversationReader
+                                    .resolveExternalWorkingDirectory("opencode", targetSessionId);
+                    if (targetWorkingDirectory != null) {
+                        workingDirectory = targetWorkingDirectory;
+                    }
+                } catch (Exception ignored) {
+                    // A new caller-supplied UUID has no native metadata yet; use source CWD.
+                }
+                return resumeOpenCodeDirect(targetSessionId, workingDirectory);
+            }
 
             try {
                 turns = reader.readKompileSession(sessionId);
@@ -303,7 +495,7 @@ public class ResumeCommand implements Callable<Integer> {
                 }
 
                 Exception lastExternalError = null;
-                for (String externalSource : List.of("claude-code", "codex", "qwen", "opencode", "gemini")) {
+                for (String externalSource : List.of("claude-code", "codex", "qwen", "opencode", "gemini", "pi")) {
                     try {
                         List<ChatHistory.Turn> externalTurns =
                                 reader.readExternalSession(externalSource, sessionId);
@@ -332,6 +524,24 @@ public class ResumeCommand implements Callable<Integer> {
                 return 1;
             }
 
+            String originalAgent = NativeResumeCoordinator.normalizeAgent(
+                    "kompile".equalsIgnoreCase(source) ? recordedAgent : source);
+            boolean sameFirstPartyVendor = NativeResumeCoordinator.FIRST_PARTY_AGENTS.contains(agent)
+                    && agent.equals(originalAgent)
+                    && targetSessionId == null
+                    && ChatHistory.exists(sessionId);
+            if (sameFirstPartyVendor) {
+                NativeResumeCoordinator.Result ensured = NativeResumeCoordinator.ensure(
+                        sessionId, agent, nativeSessionId, turns, source, workingDirectory);
+                if (ensured.recreated()) {
+                    System.out.println("✓ Recreated missing native " + ensured.agent()
+                            + " session: " + ensured.nativeSessionId());
+                }
+                return resumeNativeDirect(
+                        ensured.agent(), ensured.nativeSessionId(), ensured.launchToken(),
+                        ensured.workingDirectory());
+            }
+
             // Short-circuit: opencode→opencode needs no export/import.
             // The session already lives in OpenCode's DB/storage; re-importing
             // would create a duplicate with a mangled session ID.
@@ -339,7 +549,13 @@ public class ResumeCommand implements Callable<Integer> {
                 String nativeId = (targetSessionId != null && !targetSessionId.isBlank())
                         ? targetSessionId
                         : sessionId;
-                return resumeOpenCodeDirect(nativeId);
+                return resumeOpenCodeDirect(nativeId, workingDirectory);
+            }
+            if ("pi".equalsIgnoreCase(agent) && "pi".equalsIgnoreCase(source)) {
+                String nativeId = (targetSessionId != null && !targetSessionId.isBlank())
+                        ? targetSessionId
+                        : sessionId;
+                return resumePiDirect(nativeId, workingDirectory);
             }
 
             System.out.println("✓ Resuming conversation: " + sessionId);
@@ -359,9 +575,27 @@ public class ResumeCommand implements Callable<Integer> {
             } else {
                 System.out.println("Exporting to " + agent + " native format...");
             }
+            CrossAgentResumeCompactor.Result compaction =
+                    compactForTargetAgent(turns, agent, source, workingDirectory);
+
             ai.kompile.cli.main.chat.format.ConversationExporter.ExportResult exportResult =
                     ai.kompile.cli.main.chat.format.ConversationExporter.exportToAgent(
-                            turns, agent, targetSessionId, source, workingDirectory);
+                            compaction.turns(), agent, targetSessionId, source, workingDirectory);
+
+            // Track the CURRENT vendor on the source transcript: the next
+            // `resume --session-id <id>` (especially --agent auto) must land on
+            // the vendor the conversation now lives in, not the original one.
+            if ("kompile".equalsIgnoreCase(source) && ChatHistory.exists(sessionId)
+                    && !NativeResumeCoordinator.normalizeAgent(recordedAgent)
+                            .equals(NativeResumeCoordinator.normalizeAgent(agent))) {
+                try {
+                    ChatHistory.recordAgent(sessionId, agent);
+                    ChatHistory.recordNativeSessionId(sessionId, exportResult.getSessionId());
+                } catch (IOException e) {
+                    System.err.println(YELLOW + "Warning: Could not record resumed agent: "
+                            + e.getMessage() + RESET);
+                }
+            }
 
             System.out.println();
             System.out.println("✓ Exported to " + agent + " native format");
@@ -369,7 +603,7 @@ public class ResumeCommand implements Callable<Integer> {
             System.out.println("  Saved to: " + exportResult.getSessionPath());
             System.out.println();
 
-            // Inject MCP tools FIRST so .mcp.json exists before building the agent command
+            // Inject MCP tools FIRST so the config exists before building the agent command
             Path injectedSettingsFile = null;
             if (injectTools) {
                 Path agentWorkingDir = exportResult.getWorkingDirectory() != null
@@ -377,11 +611,11 @@ public class ResumeCommand implements Callable<Integer> {
                         : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
                 // Pre-configure Claude Code hooks BEFORE injection/launch
                 if (agent.toLowerCase(Locale.ROOT).contains("claude")) {
-                    ai.kompile.cli.main.chat.mcp.McpToolInjection.ensureHooksPreConfigured(agentWorkingDir);
+                    McpToolInjection.ensureHooksPreConfigured(agentWorkingDir);
                 }
                 try {
                     String sseUrl = resolveMcpUrl();
-                    injectedSettingsFile = ai.kompile.cli.main.chat.mcp.McpToolInjection.injectTools(
+                    injectedSettingsFile = McpToolInjection.injectTools(
                             agentWorkingDir, agent, sseUrl);
                     if (injectedSettingsFile != null) {
                         String mode = (sseUrl != null && !sseUrl.isBlank()) ? "sse" : "stdio";
@@ -394,7 +628,7 @@ public class ResumeCommand implements Callable<Integer> {
             }
 
             // Build the agent command AFTER injection so --mcp-config can reference the written file
-            List<String> agentCommand = buildAgentCommand(agent, exportResult, injectTools);
+            List<String> agentCommand = buildAgentCommand(agent, exportResult, injectedSettingsFile);
 
             System.out.println();
             System.out.println("Launching agent with native session resume...");
@@ -414,6 +648,7 @@ public class ResumeCommand implements Callable<Integer> {
                 // races with slow tool init; 60s provides headroom.
                 // See: https://github.com/anthropics/claude-code/issues/36060
                 pb.environment().putIfAbsent("MCP_TIMEOUT", "60000");
+                McpToolInjection.applyLaunchEnvironment(pb.environment(), injectedSettingsFile);
                 pb.inheritIO();
                 Process process = pb.start();
                 try {
@@ -427,7 +662,7 @@ public class ResumeCommand implements Callable<Integer> {
                 }
             } finally {
                 // Restore original settings to prevent pollution
-                ai.kompile.cli.main.chat.mcp.McpToolInjection.removeTools(injectedSettingsFile);
+                McpToolInjection.removeTools(injectedSettingsFile);
             }
 
             System.out.println();
@@ -445,25 +680,85 @@ public class ResumeCommand implements Callable<Integer> {
     }
 
     /**
-     * Directly resume an existing OpenCode session by UUID without exporting.
-     * Uses {@code opencode -s <uuid>} to attach to the session.
+     * Launch a verified native session without exporting it a second time.
      */
-    private int resumeOpenCodeDirect(String opencodeSessionId) {
+    private int resumeNativeDirect(String agent, String nativeSessionId,
+                                   String launchToken, Path sessionWorkingDirectory) {
+        Path workingDir = sessionWorkingDirectory != null
+                ? sessionWorkingDirectory.toAbsolutePath().normalize()
+                : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        String normalizedAgent = NativeResumeCoordinator.normalizeAgent(agent);
+        String resumeCommand = switch (normalizedAgent) {
+            case "claude" -> "claude --resume " + launchToken;
+            case "codex" -> "codex resume " + launchToken;
+            case "qwen" -> "qwen --resume " + launchToken;
+            case "opencode" -> "opencode --session " + launchToken;
+            case "gemini" -> "gemini --resume " + launchToken;
+            case "pi" -> "pi --session " + launchToken;
+            default -> throw new IllegalArgumentException("Unsupported native resume agent: " + agent);
+        };
+
+        Path injectedSettingsFile = null;
         try {
-            Path workingDir = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
-
-            System.out.println("Resuming OpenCode session directly: " + opencodeSessionId);
-
-            // Inject MCP tools
-            Path injectedSettingsFile = null;
             if (injectTools) {
                 try {
                     String sseUrl = resolveMcpUrl();
-                    injectedSettingsFile = ai.kompile.cli.main.chat.mcp.McpToolInjection.injectTools(
-                            workingDir, "opencode", sseUrl);
+                    injectedSettingsFile = McpToolInjection.injectTools(
+                            workingDir, normalizedAgent, sseUrl);
+                } catch (IOException e) {
+                    System.err.println(YELLOW + "Warning: Could not inject MCP tools: "
+                            + e.getMessage() + RESET);
+                }
+            }
+
+            ConversationExporter.ExportResult nativeResult = new ConversationExporter.ExportResult(
+                    nativeSessionId, normalizedAgent, null, resumeCommand, workingDir);
+            List<String> command = buildAgentCommand(
+                    normalizedAgent, nativeResult, injectedSettingsFile);
+            System.out.println("Resuming " + normalizedAgent + " native session directly: " + nativeSessionId);
+            System.out.println(DIM + "  Command: " + String.join(" ", command) + RESET);
+            System.out.println(DIM + "  Working dir: " + workingDir + RESET);
+
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.directory(workingDir.toFile());
+            pb.environment().putIfAbsent("MCP_TIMEOUT", "60000");
+            McpToolInjection.applyLaunchEnvironment(pb.environment(), injectedSettingsFile);
+            pb.inheritIO();
+            Process process = pb.start();
+            try {
+                return process.waitFor();
+            } catch (InterruptedException e) {
+                process.destroy();
+                if (process.isAlive()) process.destroyForcibly();
+                Thread.currentThread().interrupt();
+                return 130;
+            }
+        } catch (Exception e) {
+            System.err.println("Error resuming " + normalizedAgent + " session: " + e.getMessage());
+            return 1;
+        } finally {
+            McpToolInjection.removeTools(injectedSettingsFile);
+        }
+    }
+
+    /**
+     * Directly resume an existing Pi session by UUID without exporting. Pi's
+     * {@code --resume} flag opens a picker; deterministic resume uses
+     * {@code --session <id>} instead.
+     */
+    private int resumePiDirect(String piSessionId, Path sessionWorkingDirectory) {
+        Path workingDir = sessionWorkingDirectory != null
+                ? sessionWorkingDirectory.toAbsolutePath().normalize()
+                : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        Path injectedSettingsFile = null;
+        try {
+            if (injectTools) {
+                try {
+                    String sseUrl = resolveMcpUrl();
+                    injectedSettingsFile = McpToolInjection.injectTools(
+                            workingDir, "pi", sseUrl);
                     if (injectedSettingsFile != null) {
-                        String mode = (sseUrl != null && !sseUrl.isBlank()) ? "sse" : "stdio";
-                        System.out.println(GREEN + "Kompile tools injected (" + mode + ")" + RESET
+                        System.out.println(GREEN + "Kompile tools injected" + RESET
                                 + DIM + " (" + injectedSettingsFile + ")" + RESET);
                     }
                 } catch (IOException e) {
@@ -472,13 +767,18 @@ public class ResumeCommand implements Callable<Integer> {
             }
 
             List<String> cmd = new ArrayList<>();
-            cmd.add("opencode");
-            cmd.add("-s");
-            cmd.add(opencodeSessionId);
+            cmd.add("pi");
+            if (injectTools) {
+                cmd.addAll(McpToolInjection.commandLineOverrides(
+                        workingDir, "pi"));
+            }
+            cmd.add("--session");
+            cmd.add(piSessionId);
 
             System.out.println();
-            System.out.println("Launching OpenCode with session resume...");
+            System.out.println("Launching Pi with session resume...");
             System.out.println(DIM + "  Command: " + String.join(" ", cmd) + RESET);
+            System.out.println(DIM + "  Working dir: " + workingDir + RESET);
             System.out.println();
 
             int exitCode;
@@ -498,7 +798,91 @@ public class ResumeCommand implements Callable<Integer> {
                     Thread.currentThread().interrupt();
                 }
             } finally {
-                ai.kompile.cli.main.chat.mcp.McpToolInjection.removeTools(injectedSettingsFile);
+                McpToolInjection.removeTools(injectedSettingsFile);
+            }
+            return exitCode;
+        } catch (Exception e) {
+            System.err.println("Error resuming Pi session: " + e.getMessage());
+            return 1;
+        }
+    }
+
+    CrossAgentResumeCompactor.Result compactForTargetAgent(List<ChatHistory.Turn> turns,
+                                                           String targetAgent,
+                                                           String sourceAgent,
+                                                           Path workingDirectory) {
+        CrossAgentResumeCompactor.TargetBudget targetBudget =
+                CrossAgentResumeCompactor.targetBudget(targetAgent, sourceAgent, workingDirectory);
+        CrossAgentResumeCompactor.Result compaction =
+                CrossAgentResumeCompactor.compactToFit(turns, targetBudget);
+        if (compaction.compacted()) {
+            System.out.println(YELLOW + "Compacted transcript for target context: "
+                    + compaction.tokensBefore() + " → " + compaction.tokensAfter()
+                    + " tokens (" + compaction.summarizedTurns() + " older turns, "
+                    + compaction.stages() + " stage" + (compaction.stages() == 1 ? "" : "s")
+                    + ", model " + targetBudget.modelId() + ")" + RESET);
+        }
+        return compaction;
+    }
+
+    /**
+     * Directly resume an existing OpenCode session by UUID without exporting.
+     * Uses {@code opencode --session <uuid>} to attach to the session.
+     */
+    private int resumeOpenCodeDirect(String opencodeSessionId, Path sessionWorkingDirectory) {
+        try {
+            Path workingDir = sessionWorkingDirectory == null
+                    ? Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize()
+                    : sessionWorkingDirectory.toAbsolutePath().normalize();
+
+            System.out.println("Resuming OpenCode session directly: " + opencodeSessionId);
+
+            // Inject MCP tools
+            Path injectedSettingsFile = null;
+            if (injectTools) {
+                try {
+                    String sseUrl = resolveMcpUrl();
+                    injectedSettingsFile = McpToolInjection.injectTools(
+                            workingDir, "opencode", sseUrl);
+                    if (injectedSettingsFile != null) {
+                        String mode = (sseUrl != null && !sseUrl.isBlank()) ? "sse" : "stdio";
+                        System.out.println(GREEN + "Kompile tools injected (" + mode + ")" + RESET
+                                + DIM + " (" + injectedSettingsFile + ")" + RESET);
+                    }
+                } catch (IOException e) {
+                    System.err.println(YELLOW + "Warning: Could not inject MCP tools: " + e.getMessage() + RESET);
+                }
+            }
+
+            List<String> cmd = new ArrayList<>();
+            cmd.add("opencode");
+            cmd.add("--session");
+            cmd.add(opencodeSessionId);
+
+            System.out.println();
+            System.out.println("Launching OpenCode with session resume...");
+            System.out.println(DIM + "  Command: " + String.join(" ", cmd) + RESET);
+            System.out.println();
+
+            int exitCode;
+            try {
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                pb.directory(workingDir.toFile());
+                pb.environment().putIfAbsent("MCP_TIMEOUT", "60000");
+                McpToolInjection.applyLaunchEnvironment(pb.environment(), injectedSettingsFile);
+                pb.inheritIO();
+                Process process = pb.start();
+                try {
+                    exitCode = process.waitFor();
+                } catch (InterruptedException ie) {
+                    process.destroy();
+                    try { process.waitFor(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    if (process.isAlive()) process.destroyForcibly();
+                    exitCode = 130;
+                    Thread.currentThread().interrupt();
+                }
+            } finally {
+                McpToolInjection.removeTools(injectedSettingsFile);
             }
 
             System.out.println();
@@ -524,7 +908,7 @@ public class ResumeCommand implements Callable<Integer> {
         // Map source identifier to agent binary name
         String agentName = switch (sourceAgent.toLowerCase(Locale.ROOT)) {
             case "claude-code" -> "claude";
-            case "codex", "qwen", "opencode", "gemini" -> sourceAgent.toLowerCase(Locale.ROOT);
+            case "codex", "qwen", "opencode", "gemini", "pi", "pi-cli" -> sourceAgent.toLowerCase(Locale.ROOT).equals("pi-cli") ? "pi" : sourceAgent.toLowerCase(Locale.ROOT);
             default -> "claude";
         };
 
@@ -548,14 +932,17 @@ public class ResumeCommand implements Callable<Integer> {
     /**
      * Build the agent command for resume.
      * <p>
-     * Tool injection is handled the same way as PassthroughCommand: we write
-     * .mcp.json (or equivalent) to the working directory and let the agent
-     * auto-discover it. We do NOT pass --mcp-config or --system-prompt flags
-     * because those can conflict with --resume on some agents.
+     * Tool injection is handled the same way as PassthroughCommand: most agents
+     * auto-discover the config written to their working directory. Claude Code
+     * is handed the config written for this launch with {@code --mcp-config=},
+     * and Pi the extension that loads its MCP support, right after the executable.
+     *
+     * @param injectedSettingsFile the file {@code McpToolInjection.injectTools}
+     *                             returned, or null when no tools were injected
      */
     private List<String> buildAgentCommand(String agent,
                                            ai.kompile.cli.main.chat.format.ConversationExporter.ExportResult exportResult,
-                                           boolean toolsInjected) {
+                                           Path injectedSettingsFile) {
         List<String> cmd = new ArrayList<>();
         String name = agent.toLowerCase();
 
@@ -566,6 +953,16 @@ public class ResumeCommand implements Callable<Integer> {
         }
 
         cmd.add(resumeParts[0]);
+        if (injectedSettingsFile != null) {
+            try {
+                cmd.addAll(McpToolInjection.commandLineOverrides(
+                        exportResult.getWorkingDirectory() != null
+                                ? exportResult.getWorkingDirectory() : Path.of(System.getProperty("user.dir")),
+                        agent, injectedSettingsFile));
+            } catch (IOException e) {
+                System.err.println("Warning: Could not add MCP launch options: " + e.getMessage());
+            }
+        }
         if (name.contains("codex") && exportResult.getWorkingDirectory() != null) {
             cmd.add("-C");
             cmd.add(exportResult.getWorkingDirectory().toString());
@@ -574,7 +971,7 @@ public class ResumeCommand implements Callable<Integer> {
         // Add permission bypass flags via centralized overrides.
         // Insert them before the resume subcommand so they are parsed as global
         // flags (e.g. `codex --dangerously-bypass-approvals-and-sandbox resume ...`).
-        // OpenCode's TUI resume (`opencode -s <id>`) does not accept
+        // OpenCode's TUI resume (`opencode --session <id>`) does not accept
         // `--dangerously-skip-permissions`; that flag is only valid for
         // `opencode run`. Skip it here so the TUI resume actually launches
         // instead of printing the help page and exiting with code 1.
@@ -596,7 +993,7 @@ public class ResumeCommand implements Callable<Integer> {
         // (see https://github.com/anthropics/claude-code/issues/36060).
         // The --append-system-prompt tells the model to check tool availability,
         // which also gives the MCP server time to complete initialization.
-        if (toolsInjected && name.contains("claude")) {
+        if (injectedSettingsFile != null && name.contains("claude")) {
             cmd.add("--append-system-prompt");
             cmd.add("This is a resumed session with kompile MCP tools. "
                     + "If you need to use kompile tools (mcp__kompile__*) and they appear "
@@ -604,9 +1001,6 @@ public class ResumeCommand implements Callable<Integer> {
                     + "The kompile MCP server should be connected — if it shows as disconnected, "
                     + "wait a moment and retry /mcp.");
         }
-
-        // MCP tools are auto-discovered from .mcp.json / .qwen/settings.json / etc.
-        // written by McpToolInjection.injectTools() — no extra flags needed.
 
         return cmd;
     }

@@ -19,16 +19,20 @@ package ai.kompile.crawl.graph;
 import ai.kompile.core.crawl.graph.GraphExtractionConfig;
 import ai.kompile.core.crawl.graph.UnifiedCrawlJob;
 import ai.kompile.core.graphrag.GraphConstants;
+import ai.kompile.core.evaluation.graph.GraphDecisionTraceEvent;
+import ai.kompile.core.evaluation.graph.GraphDecisionTraceSink;
+import ai.kompile.core.evaluation.graph.GraphMissReason;
+import ai.kompile.core.evaluation.graph.GraphMissStage;
 import ai.kompile.core.graphrag.model.Entity;
 import ai.kompile.core.graphrag.model.Graph;
 import ai.kompile.core.graphrag.model.Relationship;
 import ai.kompile.core.retrievers.RetrievedDoc;
+import ai.kompile.knowledgegraph.confidence.ExtractionConfidenceStamper;
 import ai.kompile.knowledgegraph.domain.EdgeProvenance;
 import ai.kompile.knowledgegraph.domain.EdgeType;
-import ai.kompile.knowledgegraph.domain.EntityMention;
 import ai.kompile.knowledgegraph.domain.GraphNode;
+import ai.kompile.knowledgegraph.domain.GraphProvenanceKeys;
 import ai.kompile.knowledgegraph.domain.NodeLevel;
-import ai.kompile.knowledgegraph.repository.EntityMentionRepository;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -40,7 +44,6 @@ import org.springframework.stereotype.Component;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
 
 /**
  * Graph persistence utility methods extracted from {@link UnifiedCrawlGraphServiceImpl}.
@@ -54,18 +57,21 @@ class GraphPersistenceHelper {
     private static final Logger log = LoggerFactory.getLogger(GraphPersistenceHelper.class);
 
     static final ObjectMapper EDGE_METADATA_MAPPER = JsonUtils.standardMapper();
-
-    private static final Pattern ENTITY_SUFFIX_PATTERN = Pattern.compile(
-            "\\b(Inc\\.?|Corp\\.?|Corporation|Ltd\\.?|Limited|LLC|Co\\.?|Company|Group|Plc\\.?)$",
-            Pattern.CASE_INSENSITIVE);
+    static final int DEFAULT_GRAPH_RPC_BATCH_ITEMS = 250;
+    static final long DEFAULT_GRAPH_RPC_BATCH_BYTES = 1024L * 1024L;
 
     final Map<String, String> labelCache = new ConcurrentHashMap<>();
 
     @Autowired(required = false)
     KnowledgeGraphService knowledgeGraphService;
 
+    /** Optional — stamps Opinion + provenance metadata onto every edge. When absent (subprocess/test
+     *  slices without Spring), the legacy scalar-only path is retained so nothing breaks. */
     @Autowired(required = false)
-    EntityMentionRepository entityMentionRepository;
+    ExtractionConfidenceStamper confidenceStamper;
+
+    @Autowired(required = false)
+    GraphDecisionTraceSink graphDecisionTraceSink = GraphDecisionTraceSink.noop();
 
     @Autowired
     CrawlDocumentTracker documentTracker;
@@ -112,11 +118,20 @@ class GraphPersistenceHelper {
         int relationshipsPersisted = 0;
 
         if (graph.getEntities() != null) {
+            List<KnowledgeGraphService.NodeSpec> entitySpecs = new ArrayList<>();
+            List<PendingSemanticEntity> pendingEntities = new ArrayList<>();
             for (Entity entity : graph.getEntities()) {
                 if (isCancelled(job)) {
                     return new GraphPersistResult(entitiesPersisted, relationshipsPersisted);
                 }
-                if (entity == null || belowMinConfidence(entity.getConfidence(), config)) {
+                if (entity == null) {
+                    continue;
+                }
+                if (belowMinConfidence(entity.getConfidence(), config)) {
+                    trace(entity.getId(), GraphMissReason.PERSISTENCE_CONFIDENCE_BELOW_THRESHOLD,
+                            "rejected_persistence_confidence", List.of(entity.getId()),
+                            Map.of("confidence", entity.getConfidence()),
+                            Map.of("threshold", String.valueOf(config.getEffectivePersistenceMinConfidence())));
                     continue;
                 }
                 try {
@@ -142,6 +157,8 @@ class GraphPersistenceHelper {
                     entityMeta.put("entity_type", entityType);
                     entityMeta.put(GraphConstants.META_SOURCE, jobId);
                     entityMeta.put("extraction_method", "graph_constructor");
+                    CrawlGraphProcessMetadata.normalizeEntityMetadata(entityMeta, entityType, jobId, sourcePath,
+                            entity.getId());
                     String sourceDocumentId = sourceDocumentId(entity.getMetadata());
                     if (sourceDocumentId != null) {
                         entityMeta.put("sourceDocumentId", sourceDocumentId);
@@ -156,57 +173,97 @@ class GraphPersistenceHelper {
                     if (confidence != null) {
                         entityMeta.put("confidence", confidence);
                     }
-
-                    GraphNode node = knowledgeGraphService.createNode(
-                            nodeLevelForEntityType(entityType),
-                            externalId,
-                            entityTitle,
-                            entity.getDescription(),
-                            entityMeta,
-                            factSheetId);
-                    entitiesPersisted++;
-                    job.incrementEntityType(entityType);
-                    externalToNodeId.put(externalId, node.getNodeId());
-                    if (entity.getId() != null && !entity.getId().isBlank()) {
-                        externalToNodeId.put(entity.getId(), node.getNodeId());
-                    }
-
-                    if (parentDoc.isPresent()) {
-                        recordEntityMention(parentDoc.get(),
-                                entityTitle,
-                                entityType,
-                                confidence,
-                                factSheetId,
-                                "graph_constructor",
-                                sourcePath,
-                                sourceDocumentId);
-                        String description = semanticRelationDescription(
-                                "Document contains " + entityType + " " + entityTitle,
-                                containsLabel);
-                        String metaJson = semanticRelationMetadataJson(jobId, sourcePath,
-                                "graph_constructor", sourcePath, externalId, containsLabel, description,
-                                confidence,
-                                metadataProperties(
-                                        "entityType", entity.getType(),
-                                        "entityName", entityTitle,
-                                        "sourceDocumentId", sourceDocumentId));
-                        knowledgeGraphService.createEdgeWithMetadata(parentDoc.get().getNodeId(), node.getNodeId(),
-                                EdgeType.CONTAINS, 1.0, containsLabel, description, metaJson,
-                                EdgeProvenance.EXTRACTED, factSheetId);
-                    }
+                    NodeLevel nodeLevel = nodeLevelForEntityType(entityType);
+                    entitySpecs.add(new KnowledgeGraphService.NodeSpec(
+                            nodeLevel, externalId, entityTitle, entity.getDescription(), entityMeta));
+                    pendingEntities.add(new PendingSemanticEntity(entity, parentDoc, externalId, entityType,
+                            entityTitle, confidence, sourcePath, sourceDocumentId));
                 } catch (Exception e) {
-                    log.debug("[Job {}] Failed to persist GraphConstructor entity '{}': {}",
+                    log.debug("[Job {}] Failed to prepare GraphConstructor entity '{}': {}",
                             jobId, entity.getTitle(), e.getMessage());
+                }
+            }
+
+            if (!entitySpecs.isEmpty()) {
+                List<GraphNode> createdNodes = createNodesInBoundedBatches(entitySpecs, factSheetId);
+                int limit = Math.min(createdNodes.size(), pendingEntities.size());
+                for (int i = 0; i < limit; i++) {
+                    if (isCancelled(job)) {
+                        return new GraphPersistResult(entitiesPersisted, relationshipsPersisted);
+                    }
+                    GraphNode node = createdNodes.get(i);
+                    PendingSemanticEntity pending = pendingEntities.get(i);
+                    if (node == null) {
+                        continue;
+                    }
+                    Entity entity = pending.entity();
+                    try {
+                        entitiesPersisted++;
+                        trace(entity.getId(), null, "persisted_entity", List.of(node.getNodeId()),
+                                finiteScore(entity.getId(), entity.getConfidence()), Map.of());
+                        job.incrementEntityType(pending.entityType());
+                        externalToNodeId.put(pending.externalId(), node.getNodeId());
+                        if (entity.getId() != null && !entity.getId().isBlank()) {
+                            externalToNodeId.put(entity.getId(), node.getNodeId());
+                        }
+
+                        Optional<GraphNode> parentDoc = pending.parentDoc();
+                        if (parentDoc.isPresent()) {
+                            recordEntityMention(parentDoc.get(),
+                                    pending.entityTitle(),
+                                    pending.entityType(),
+                                    pending.confidence(),
+                                    factSheetId,
+                                    "graph_constructor",
+                                    pending.sourcePath(),
+                                    pending.sourceDocumentId());
+                            String description = semanticRelationDescription(
+                                    "Document contains " + pending.entityType() + " " + pending.entityTitle(),
+                                    containsLabel);
+                            Map<String, Object> containsMeta = metadataProperties(
+                                    "entityType", entity.getType(),
+                                    "entityName", pending.entityTitle(),
+                                    "sourceDocumentId", pending.sourceDocumentId());
+                            // A document-contains-entity edge is a structural deduction (Pillar 2):
+                            // "the document structurally contains the entity" is certain from one
+                            // observation. Route through the stamper (STRUCTURAL basis, W≈0.1) so the
+                            // Opinion rides in metadata rather than pinning at the hard 1.0 default.
+                            // Stamper-absent fallback: use entity confidence or 0.5 (never 1.0 —
+                            // a structural CONTAINS is not a maximally certain hard observation).
+                            double containsWeight = (confidenceStamper != null)
+                                    ? confidenceStamper.stampEdgeConfidence(containsMeta, "STRUCTURAL", pending.confidence())
+                                    : (pending.confidence() != null ? pending.confidence() : 0.5);
+                            String metaJson = semanticRelationMetadataJson(jobId, pending.sourcePath(),
+                                    "graph_constructor", pending.sourcePath(), pending.externalId(), containsLabel, description,
+                                    containsWeight, containsMeta);
+                            knowledgeGraphService.createEdgeWithMetadata(parentDoc.get().getNodeId(), node.getNodeId(),
+                                    EdgeType.CONTAINS, containsWeight, containsLabel, description, metaJson,
+                                    EdgeProvenance.EXTRACTED, factSheetId);
+                        }
+                    } catch (Exception e) {
+                        log.debug("[Job {}] Failed to finish GraphConstructor entity '{}': {}",
+                                jobId, entity.getTitle(), e.getMessage());
+                    }
                 }
             }
         }
 
+        List<KnowledgeGraphService.EdgeSpec> relationshipEdgeSpecs = new ArrayList<>();
+        List<String> relationshipEdgeLabels = new ArrayList<>();
         if (graph.getRelationships() != null) {
             for (Relationship rel : graph.getRelationships()) {
                 if (isCancelled(job)) {
                     return new GraphPersistResult(entitiesPersisted, relationshipsPersisted);
                 }
-                if (rel == null || belowMinConfidence(rel.getConfidence(), config)) {
+                if (rel == null) {
+                    continue;
+                }
+                String relationAtom = rel.getSource() + "-[" + rel.getType() + "]->" + rel.getTarget();
+                if (belowMinConfidence(rel.getConfidence(), config)) {
+                    trace(relationAtom, GraphMissReason.PERSISTENCE_CONFIDENCE_BELOW_THRESHOLD,
+                            "rejected_persistence_confidence", List.of(),
+                            finiteScore(relationAtom, rel.getConfidence()),
+                            Map.of("threshold", String.valueOf(config.getEffectivePersistenceMinConfidence())));
                     continue;
                 }
                 try {
@@ -225,6 +282,11 @@ class GraphPersistenceHelper {
                         }
                     }
                     if (srcNodeId == null || tgtNodeId == null) {
+                        trace(relationAtom, GraphMissReason.MERGE_PERSISTENCE_FAILED,
+                                "rejected_missing_persistence_endpoint",
+                                List.of(rel.getSource(), rel.getTarget()), Map.of(),
+                                Map.of("sourceResolved", String.valueOf(srcNodeId != null),
+                                        "targetResolved", String.valueOf(tgtNodeId != null)));
                         continue;
                     }
 
@@ -246,17 +308,31 @@ class GraphPersistenceHelper {
                     if (weight != null) {
                         relMeta.put("weight", weight);
                     }
+                    CrawlGraphProcessMetadata.normalizeRelationMetadata(relMeta, jobId, sourcePath,
+                            "graph_constructor", rel.getSource(), rel.getTarget(), label);
 
+                    // Stamp a full Opinion onto every GraphConstructor (structural) relation (A3):
+                    // Route through the ExtractionConfidenceStamper (STRUCTURAL basis, W≈0.1) so
+                    // every edge carries _opinion/_basisType/_sourceTrust/_evidencePos/_validFrom.
+                    // The raw confidence (or weight) from the constructor is passed as rawConfidence;
+                    // when absent, the stamper seeds from sourceTrust so the edge never pins at 1.0.
+                    Double rawRelConf = confidence != null ? confidence : weight;
+                    double edgeWeight;
+                    if (confidenceStamper != null) {
+                        edgeWeight = confidenceStamper.stampEdgeConfidence(relMeta, "STRUCTURAL", rawRelConf);
+                    } else {
+                        // Stamper absent: legacy fallback (never 1.0 — use 0.5 as safe default)
+                        relMeta.put(GraphProvenanceKeys.BASIS_TYPE, "STRUCTURAL");
+                        relMeta.put(GraphProvenanceKeys.VALID_FROM, System.currentTimeMillis());
+                        edgeWeight = rawRelConf != null ? rawRelConf : 0.5;
+                    }
                     String metaJson = semanticRelationMetadataJson(jobId, sourcePath,
                             "graph_constructor", rel.getSource(), rel.getTarget(), label, description,
-                            confidence, relMeta);
-                    knowledgeGraphService.createEdgeWithMetadata(srcNodeId, tgtNodeId,
-                            EdgeType.USER_DEFINED,
-                            confidence != null ? confidence : weight != null ? weight : 1.0,
-                            label, description, metaJson,
-                            EdgeProvenance.EXTRACTED, factSheetId);
-                    relationshipsPersisted++;
-                    job.incrementRelationshipType(label);
+                            edgeWeight, relMeta);
+                    relationshipEdgeSpecs.add(new KnowledgeGraphService.EdgeSpec(srcNodeId, tgtNodeId,
+                            EdgeType.USER_DEFINED, edgeWeight, description, label, metaJson,
+                            EdgeProvenance.EXTRACTED, factSheetId));
+                    relationshipEdgeLabels.add(label);
                 } catch (Exception e) {
                     log.debug("[Job {}] Failed to persist GraphConstructor relation '{}': {}",
                             jobId, rel.getType(), e.getMessage());
@@ -264,7 +340,117 @@ class GraphPersistenceHelper {
             }
         }
 
+        if (!relationshipEdgeSpecs.isEmpty() && !isCancelled(job)) {
+            try {
+                int created = createEdgesInBoundedBatches(relationshipEdgeSpecs);
+                relationshipsPersisted += created;
+                for (int i = 0; i < Math.min(created, relationshipEdgeSpecs.size()); i++) {
+                    KnowledgeGraphService.EdgeSpec accepted = relationshipEdgeSpecs.get(i);
+                    trace(accepted.sourceNodeId() + "-[" + accepted.label() + "]->" + accepted.targetNodeId(),
+                            null, "persisted_relation",
+                            List.of(accepted.sourceNodeId(), accepted.targetNodeId()), Map.of(), Map.of());
+                }
+                for (int i = 0; i < Math.min(created, relationshipEdgeLabels.size()); i++) {
+                    job.incrementRelationshipType(relationshipEdgeLabels.get(i));
+                }
+                log.debug("[Job {}] Persisted {} GraphConstructor relationship edge(s) in one batch RPC ({} candidate(s))",
+                        jobId, created, relationshipEdgeSpecs.size());
+            } catch (Exception e) {
+                log.warn("[Job {}] Batched GraphConstructor relationship persistence failed for {} edge(s): {}. Falling back to per-edge persistence.",
+                        jobId, relationshipEdgeSpecs.size(), e.getMessage());
+                for (int i = 0; i < relationshipEdgeSpecs.size(); i++) {
+                    KnowledgeGraphService.EdgeSpec spec = relationshipEdgeSpecs.get(i);
+                    try {
+                        knowledgeGraphService.createEdgeWithMetadata(spec.sourceNodeId(), spec.targetNodeId(),
+                                spec.edgeType(), spec.weight(), spec.label(), spec.description(), spec.metaJson(),
+                                spec.provenance(), spec.factSheetId());
+                        relationshipsPersisted++;
+                        if (i < relationshipEdgeLabels.size()) {
+                            job.incrementRelationshipType(relationshipEdgeLabels.get(i));
+                        }
+                    } catch (Exception perEdgeFailure) {
+                        log.debug("[Job {}] Failed fallback relationship persist {} -> {}: {}",
+                                jobId, spec.sourceNodeId(), spec.targetNodeId(), perEdgeFailure.getMessage());
+                    }
+                }
+            }
+        }
+
         return new GraphPersistResult(entitiesPersisted, relationshipsPersisted);
+    }
+
+    List<GraphNode> createNodesInBoundedBatches(List<KnowledgeGraphService.NodeSpec> specs,
+                                                    Long factSheetId) {
+        List<GraphNode> created = new ArrayList<>(specs.size());
+        for (List<KnowledgeGraphService.NodeSpec> batch : boundedBatches(specs)) {
+            created.addAll(knowledgeGraphService.createNodesBatch(batch, factSheetId));
+        }
+        return created;
+    }
+
+    int createEdgesInBoundedBatches(List<KnowledgeGraphService.EdgeSpec> specs) {
+        int created = 0;
+        for (List<KnowledgeGraphService.EdgeSpec> batch : boundedBatches(specs)) {
+            created += knowledgeGraphService.createEdgesBatch(batch);
+        }
+        return created;
+    }
+
+    int updateNodesInBoundedBatches(List<KnowledgeGraphService.NodeUpdate> updates) {
+        int updated = 0;
+        for (List<KnowledgeGraphService.NodeUpdate> batch : boundedBatches(updates)) {
+            updated += knowledgeGraphService.updateNodesBatch(batch);
+        }
+        return updated;
+    }
+
+    <T> List<List<T>> boundedBatches(List<T> items) {
+        if (items == null || items.isEmpty()) return List.of();
+        int maxItems = positiveIntProperty("kompile.graph.rpc.batch-items", DEFAULT_GRAPH_RPC_BATCH_ITEMS);
+        long maxBytes = positiveLongProperty("kompile.graph.rpc.batch-bytes", DEFAULT_GRAPH_RPC_BATCH_BYTES);
+        List<List<T>> batches = new ArrayList<>();
+        List<T> current = new ArrayList<>(Math.min(maxItems, items.size()));
+        long currentBytes = 2L;
+        for (T item : items) {
+            long itemBytes = serializedSize(item);
+            if (itemBytes + 3L > maxBytes) {
+                throw new IllegalArgumentException("Single graph RPC item is " + itemBytes
+                        + " bytes, exceeding kompile.graph.rpc.batch-bytes=" + maxBytes);
+            }
+            if (!current.isEmpty() && (current.size() >= maxItems || currentBytes + itemBytes + 1L > maxBytes)) {
+                batches.add(List.copyOf(current));
+                current.clear();
+                currentBytes = 2L;
+            }
+            current.add(item);
+            currentBytes += itemBytes + 1L;
+        }
+        if (!current.isEmpty()) batches.add(List.copyOf(current));
+        return batches;
+    }
+
+    private static long serializedSize(Object value) {
+        try {
+            return EDGE_METADATA_MAPPER.writeValueAsBytes(value).length;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Cannot size graph RPC item", e);
+        }
+    }
+
+    private static int positiveIntProperty(String name, int defaultValue) {
+        long value = positiveLongProperty(name, defaultValue);
+        return value > Integer.MAX_VALUE ? defaultValue : (int) value;
+    }
+
+    private static long positiveLongProperty(String name, long defaultValue) {
+        String value = System.getProperty(name);
+        if (value == null || value.isBlank()) return defaultValue;
+        try {
+            long parsed = Long.parseLong(value);
+            return parsed > 0 ? parsed : defaultValue;
+        } catch (NumberFormatException ignored) {
+            return defaultValue;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -451,6 +637,8 @@ class GraphPersistenceHelper {
         if (confidence != null) {
             metadata.putIfAbsent("confidence", confidence);
         }
+        CrawlGraphProcessMetadata.normalizeRelationMetadata(metadata, jobId, sourcePath, extractionMethod,
+                sourceEntityId, targetEntityId, label);
         try {
             return EDGE_METADATA_MAPPER.writeValueAsString(metadata);
         } catch (Exception e) {
@@ -470,57 +658,11 @@ class GraphPersistenceHelper {
                              String extractionMethod,
                              String sourcePath,
                              String sourceDocumentId) {
-        if (entityMentionRepository == null || documentNode == null || entityName == null || entityName.isBlank()) {
-            return;
-        }
-        String normalizedName = normalizeEntityMentionName(entityName);
-        if (normalizedName.isBlank()) {
-            return;
-        }
-        try {
-            EntityMention mention = entityMentionRepository
-                    .findByNodeAndEntityNameAndFactSheet(documentNode, normalizedName, factSheetId)
-                    .orElseGet(() -> EntityMention.builder()
-                            .node(documentNode)
-                            .entityName(normalizedName)
-                            .entityType(entityType.toUpperCase(Locale.ROOT))
-                            .mentionCount(0)
-                            .confidence(confidence != null ? confidence : 1.0)
-                            .factSheetId(factSheetId)
-                            .build());
-            mention.setMentionCount((mention.getMentionCount() != null ? mention.getMentionCount() : 0) + 1);
-            if (confidence != null) {
-                mention.setConfidence(mention.getConfidence() != null
-                        ? Math.max(mention.getConfidence(), confidence)
-                        : confidence);
-            }
-            mention.setContextJson(entityMentionContextJson(entityName, extractionMethod, sourcePath, sourceDocumentId));
-            entityMentionRepository.save(mention);
-        } catch (Exception e) {
-            log.debug("Failed to persist entity mention '{}' for document node {}: {}",
-                    entityName, documentNode.getNodeId(), e.getMessage());
-        }
-    }
-
-    String normalizeEntityMentionName(String name) {
-        String normalized = ENTITY_SUFFIX_PATTERN.matcher(name.trim().toLowerCase(Locale.ROOT)).replaceAll("").trim();
-        return normalized.replaceAll("\\s+", " ");
-    }
-
-    String entityMentionContextJson(String entityName,
-                                    String extractionMethod,
-                                    String sourcePath,
-                                    String sourceDocumentId) {
-        Map<String, Object> context = new LinkedHashMap<>();
-        context.put("entityName", entityName);
-        if (extractionMethod != null) context.put("extractionMethod", extractionMethod);
-        if (sourcePath != null) context.put(GraphConstants.META_SOURCE_PATH, sourcePath);
-        if (sourceDocumentId != null) context.put("sourceDocumentId", sourceDocumentId);
-        try {
-            return EDGE_METADATA_MAPPER.writeValueAsString(List.of(context));
-        } catch (Exception e) {
-            return "[]";
-        }
+        // Entity mention data is already stored as ENTITY graph nodes via
+        // knowledgeGraphService.createNode() in persistConstructedGraphBatch().
+        // The matrix store derives entity-mention queries from those nodes on demand
+        // (MatrixKnowledgeGraphService.getEntityMentionsForNode), so a separate
+        // JPA EntityMention table is redundant and has been removed.
     }
 
     // -------------------------------------------------------------------------
@@ -529,7 +671,20 @@ class GraphPersistenceHelper {
 
     boolean belowMinConfidence(Double confidence, GraphExtractionConfig config) {
         Double value = finiteDouble(confidence);
-        return value != null && config != null && value < config.getMinConfidence();
+        return value != null && config != null && value < config.getEffectivePersistenceMinConfidence();
+    }
+
+    private void trace(String atom, GraphMissReason reason, String disposition,
+                       List<String> candidates, Map<String, Double> scores,
+                       Map<String, String> metadata) {
+        graphDecisionTraceSink.trace(new GraphDecisionTraceEvent(
+                UUID.randomUUID().toString(), null, null, null, null, atom,
+                reason == null ? GraphMissStage.MERGE_PERSISTENCE : reason.stage(), reason,
+                disposition, candidates, scores, metadata));
+    }
+
+    private static Map<String, Double> finiteScore(String id, Double value) {
+        return id == null || value == null || !Double.isFinite(value) ? Map.of() : Map.of(id, value);
     }
 
     Double finiteDouble(Double value) {
@@ -577,14 +732,11 @@ class GraphPersistenceHelper {
     }
 
     double entityResolutionSimilarityThreshold(GraphExtractionConfig config) {
-        if (config == null || config.getEntityResolutionSimilarityThreshold() <= 0.0) {
-            return 0.85;
-        }
-        return Math.max(0.0, Math.min(1.0, config.getEntityResolutionSimilarityThreshold()));
+        return config == null ? 0.85 : config.getEffectiveStringIdentitySimilarity();
     }
 
     String safeEntityType(String type) {
-        return type != null && !type.isBlank() ? type : "entity";
+        return GraphConstants.normalizeEntityType(type);
     }
 
     /**
@@ -613,15 +765,9 @@ class GraphPersistenceHelper {
     // Internal helpers (inlined from orchestrator private methods)
     // -------------------------------------------------------------------------
 
-    /**
-     * Returns true if the job has been cancelled, marking its completion timestamp.
-     */
+    /** Returns true once cancellation has been requested; the owning worker sets completion time. */
     private boolean isCancelled(UnifiedCrawlJob job) {
-        if (job.getStatus().get() == UnifiedCrawlJob.Status.CANCELLED) {
-            job.setCompletedAt(Instant.now());
-            return true;
-        }
-        return false;
+        return job != null && job.isCancellationRequested();
     }
 
     /**
@@ -629,6 +775,17 @@ class GraphPersistenceHelper {
      */
     private Long jobFactSheetId(UnifiedCrawlJob job) {
         return job != null && job.getRequest() != null ? job.getRequest().getFactSheetId() : null;
+    }
+
+    private record PendingSemanticEntity(
+            Entity entity,
+            Optional<GraphNode> parentDoc,
+            String externalId,
+            String entityType,
+            String entityTitle,
+            Double confidence,
+            String sourcePath,
+            String sourceDocumentId) {
     }
 
     // -------------------------------------------------------------------------

@@ -27,9 +27,12 @@ import java.util.concurrent.Callable;
  * Downloads and installs the Spring Boot RAG application with web UI.
  */
 @CommandLine.Command(name = "kompile-app", 
-        description = "Install kompile-app-main (Spring Boot RAG application with web UI)",
-        mixinStandardHelpOptions = true)
+        description = "Install kompile-app-main (Spring Boot RAG application with web UI)")
 public class InstallKompileApp implements Callable<Integer> {
+
+    @CommandLine.Option(names = {"-h", "--help"}, usageHelp = true,
+            description = "Show this help message and exit.")
+    private boolean help;
 
     @CommandLine.Option(names = {"--source"}, 
             description = "Release source: github, maven, custom",
@@ -65,6 +68,15 @@ public class InstallKompileApp implements Callable<Integer> {
             description = "Install from a local JAR file (e.g., a pre-built exec JAR)")
     private File localJar;
 
+    @CommandLine.Option(names = {"--backend"},
+            description = "Expected ND4J backend for kompile-app-main: auto, cpu, cuda-12.9. Default: ${DEFAULT-VALUE}",
+            defaultValue = "auto")
+    private String backend = "auto";
+
+    @CommandLine.Option(names = {"--allow-backend-change"},
+            description = "Allow replacing an installed CPU app component with CUDA or CUDA with CPU")
+    private boolean allowBackendChange = false;
+
     @Override
     public Integer call() throws Exception {
         ComponentRegistry registry = new ComponentRegistry();
@@ -82,6 +94,8 @@ public class InstallKompileApp implements Callable<Integer> {
         ComponentInstaller installer = new ComponentInstaller(registry);
         installer.setForceDownload(force);
         installer.setVerbose(verbose);
+        installer.setExpectedBackend(backend);
+        installer.setAllowBackendChange(allowBackendChange);
 
         try {
             File installedJar;

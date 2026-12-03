@@ -52,9 +52,37 @@ public class ConceptExtractorImpl implements ConceptExtractor {
     // Pattern for extracting capitalized phrases (potential proper nouns)
     private static final Pattern CAPITALIZED_PHRASE = Pattern.compile("\\b[A-Z][a-z]+(?:\\s+[A-Z][a-z]+)*\\b");
 
+    // Initialed names are source-level identity boundaries that ordinary word tokenization splits.
+    private static final Pattern INITIALIZED_NAME = Pattern.compile(
+        "(?<![\\p{L}\\p{N}])(?:\\p{Lu}\\.\\s*)+\\p{Lu}[\\p{L}'’\\-]+(?![\\p{L}\\p{N}])"
+    );
+
     // Pattern for technical terms (camelCase, snake_case, etc.)
     private static final Pattern TECHNICAL_TERM = Pattern.compile(
         "\\b(?:[a-z]+(?:[A-Z][a-z]*)+|[a-z]+(?:_[a-z]+)+|[A-Z]+(?:_[A-Z]+)+)\\b"
+    );
+
+    // Short and compound uppercase terms often carry the most schema-discriminating
+    // information (for example role abbreviations, metrics, standards, and quarters).
+    // They need their own pattern because WORD_PATTERN requires three characters and
+    // punctuation such as '&' is otherwise treated as a token boundary.
+    private static final String UPPERCASE_TOKEN =
+        "(?:[A-Z][A-Z0-9]*(?:[&/.][A-Z0-9]+)+|[A-Z][A-Z0-9]{1,})";
+    private static final Pattern UPPERCASE_TERM = Pattern.compile(
+        "(?<![\\p{L}\\p{N}])" + UPPERCASE_TOKEN + "(?![\\p{L}\\p{N}])"
+    );
+    private static final Pattern UPPERCASE_PHRASE = Pattern.compile(
+        "(?<![\\p{L}\\p{N}])" + UPPERCASE_TOKEN
+            + "(?:(?:\\s*,\\s*|\\s+)" + UPPERCASE_TOKEN + "){1,2}"
+            + "(?![\\p{L}\\p{N}])"
+    );
+    private static final String TITLE_CASE_TOKEN =
+        "\\p{Lu}[\\p{Ll}\\p{M}'’\\-]+";
+    private static final Pattern UPPERCASE_TITLE_COMPOUND = Pattern.compile(
+        "(?<![\\p{L}\\p{N}])" + UPPERCASE_TOKEN
+            + "\\s*,\\s*" + TITLE_CASE_TOKEN
+            + "(?:\\s+" + TITLE_CASE_TOKEN + "){0,2}"
+            + "(?![\\p{L}\\p{N}])"
     );
 
     @Override
@@ -75,8 +103,14 @@ public class ConceptExtractorImpl implements ConceptExtractor {
             concepts.addAll(extractTopics(text, config));
         }
 
+        // Preserve initialized names before generic capitalization splits their identity span.
+        concepts.addAll(extractInitializedNames(text));
+
         // Extract capitalized phrases (named entities)
         concepts.addAll(extractCapitalizedPhrases(text, config));
+
+        // Preserve short and punctuated uppercase terms that generic tokenization drops.
+        concepts.addAll(extractUppercaseTerms(text));
 
         // Extract technical terms
         concepts.addAll(extractTechnicalTerms(text, config));
@@ -224,6 +258,32 @@ public class ConceptExtractorImpl implements ConceptExtractor {
         return topics;
     }
 
+    private List<ExtractedConcept> extractInitializedNames(String text) {
+        Map<String, Integer> nameCounts = new LinkedHashMap<>();
+        Map<String, Integer> firstPositions = new HashMap<>();
+
+        Matcher matcher = INITIALIZED_NAME.matcher(text);
+        while (matcher.find()) {
+            String name = matcher.group();
+            nameCounts.merge(name, 1, Integer::sum);
+            firstPositions.putIfAbsent(name, matcher.start());
+        }
+
+        List<ExtractedConcept> concepts = new ArrayList<>(nameCounts.size());
+        for (Map.Entry<String, Integer> entry : nameCounts.entrySet()) {
+            double confidence = Math.min(0.95, 0.85 + entry.getValue() * 0.05);
+            concepts.add(new ExtractedConcept(
+                entry.getKey(),
+                normalizeConcept(entry.getKey()),
+                "ENTITY",
+                confidence,
+                entry.getValue(),
+                extractContext(text, firstPositions.getOrDefault(entry.getKey(), 0), 50)
+            ));
+        }
+        return concepts;
+    }
+
     private List<ExtractedConcept> extractCapitalizedPhrases(String text, ExtractionConfig config) {
         List<ExtractedConcept> concepts = new ArrayList<>();
         Map<String, Integer> phraseCounts = new HashMap<>();
@@ -252,6 +312,52 @@ public class ConceptExtractorImpl implements ConceptExtractor {
             ));
         }
 
+        return concepts;
+    }
+
+    private List<ExtractedConcept> extractUppercaseTerms(String text) {
+        Map<String, Integer> termCounts = new LinkedHashMap<>();
+        Map<String, Integer> firstPositions = new HashMap<>();
+        Set<String> compoundTerms = new HashSet<>();
+
+        Matcher phraseMatcher = UPPERCASE_PHRASE.matcher(text);
+        while (phraseMatcher.find()) {
+            String term = phraseMatcher.group();
+            termCounts.merge(term, 1, Integer::sum);
+            firstPositions.putIfAbsent(term, phraseMatcher.start());
+            compoundTerms.add(term);
+        }
+
+        Matcher titleCompoundMatcher = UPPERCASE_TITLE_COMPOUND.matcher(text);
+        while (titleCompoundMatcher.find()) {
+            String term = titleCompoundMatcher.group();
+            termCounts.merge(term, 1, Integer::sum);
+            firstPositions.putIfAbsent(term, titleCompoundMatcher.start());
+            compoundTerms.add(term);
+        }
+
+        Matcher matcher = UPPERCASE_TERM.matcher(text);
+        while (matcher.find()) {
+            String term = matcher.group();
+            termCounts.merge(term, 1, Integer::sum);
+            firstPositions.putIfAbsent(term, matcher.start());
+        }
+
+        List<ExtractedConcept> concepts = new ArrayList<>(termCounts.size());
+        for (Map.Entry<String, Integer> entry : termCounts.entrySet()) {
+            double confidence = compoundTerms.contains(entry.getKey())
+                    ? Math.min(0.95, 0.85 + entry.getValue() * 0.05)
+                    : Math.min(0.9, 0.75 + entry.getValue() * 0.05);
+            int pos = firstPositions.getOrDefault(entry.getKey(), 0);
+            concepts.add(new ExtractedConcept(
+                entry.getKey(),
+                normalizeConcept(entry.getKey()),
+                "KEYWORD",
+                confidence,
+                entry.getValue(),
+                extractContext(text, pos, 50)
+            ));
+        }
         return concepts;
     }
 
@@ -339,16 +445,32 @@ public class ConceptExtractorImpl implements ConceptExtractor {
 
         // Find co-occurring concepts (appear within N words of each other)
         int windowSize = 30;  // Word window for co-occurrence
-        String[] words = text.toLowerCase().split("\\s+");
 
-        for (int i = 0; i < concepts.size(); i++) {
-            for (int j = i + 1; j < concepts.size(); j++) {
-                ExtractedConcept c1 = concepts.get(i);
-                ExtractedConcept c2 = concepts.get(j);
+        if (text == null || concepts == null || concepts.size() < 2) {
+            return relationships;
+        }
+        String normalizedText = text.toLowerCase();
+        if (normalizedText.isBlank()) {
+            return relationships;
+        }
+
+        List<ExtractedConcept> usableConcepts = new ArrayList<>();
+        for (ExtractedConcept concept : concepts) {
+            if (concept != null
+                    && hasText(concept.normalizedName())
+                    && hasText(concept.name())) {
+                usableConcepts.add(concept);
+            }
+        }
+
+        for (int i = 0; i < usableConcepts.size(); i++) {
+            for (int j = i + 1; j < usableConcepts.size(); j++) {
+                ExtractedConcept c1 = usableConcepts.get(i);
+                ExtractedConcept c2 = usableConcepts.get(j);
 
                 // Calculate co-occurrence strength
-                double cooccurrence = calculateCooccurrence(text.toLowerCase(),
-                    c1.normalizedName(), c2.normalizedName(), windowSize);
+                double cooccurrence = calculateCooccurrence(normalizedText,
+                        c1.normalizedName(), c2.normalizedName(), windowSize);
 
                 if (cooccurrence > 0.1) {
                     relationships.add(new ConceptRelationship(
@@ -364,7 +486,14 @@ public class ConceptExtractorImpl implements ConceptExtractor {
         return relationships;
     }
 
-    private double calculateCooccurrence(String text, String concept1, String concept2, int windowSize) {
+    private double calculateCooccurrence(String text,
+                                        String concept1,
+                                        String concept2,
+                                        int windowSize) {
+        if (!hasText(text) || !hasText(concept1) || !hasText(concept2)) {
+            return 0.0;
+        }
+
         // Find all positions of each concept
         List<Integer> positions1 = findAllPositions(text, concept1);
         List<Integer> positions2 = findAllPositions(text, concept2);
@@ -389,6 +518,10 @@ public class ConceptExtractorImpl implements ConceptExtractor {
     }
 
     private List<Integer> findAllPositions(String text, String term) {
+        if (!hasText(text) || !hasText(term)) {
+            return List.of();
+        }
+
         List<Integer> positions = new ArrayList<>();
         int index = 0;
         while ((index = text.indexOf(term, index)) != -1) {
@@ -396,6 +529,10 @@ public class ConceptExtractorImpl implements ConceptExtractor {
             index += term.length();
         }
         return positions;
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     private List<ExtractedConcept> deduplicateConcepts(List<ExtractedConcept> concepts) {

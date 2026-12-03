@@ -21,6 +21,11 @@
             <version>${project.version}</version>
         </dependency>
 
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-utils</artifactId>
+        </dependency>
+
         <!-- Kompile CLI Common (KompileHome, SubprocessLogWriter) -->
         <dependency>
             <groupId>ai.kompile</groupId>
@@ -39,6 +44,21 @@
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-pipelines-framework-runtime</artifactId>
+        </dependency>
+
+        <!-- Runtime step plugins are packaged into the standalone runtime but are not
+             propagated to MCP/CLI parents that depend on this launcher API. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-pipelines-steps-vlm</artifactId>
+            <version>${project.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-pipelines-steps-samediff</artifactId>
+            <version>${project.version}</version>
+            <optional>true</optional>
         </dependency>
 
         <!-- Spring Boot (optional - for launcher integration) -->
@@ -107,6 +127,205 @@
                     </annotationProcessorPaths>
                 </configuration>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <shadedArtifactAttached>true</shadedArtifactAttached>
+                            <shadedClassifierName>exec</shadedClassifierName>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessMain</mainClass>
+                                </transformer>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- The standalone runtime owns ND4J initialization. Resolve the Java backend and
+             its classified native payload from the distribution's canonical backend properties. -->
+        <profile>
+            <id>nd4j-backend-runtime</id>
+            <activation>
+                <property>
+                    <name>!kompile.skip.nd4j.backend</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.native.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                    <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
+                    <!-- SameDiff importer hooks are discovered through ClassGraph on the JVM. The
+                         native pipeline runtime carries the baked scan once for every model step. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>unpack-onnx-importer-classgraph-scan</id>
+                                <phase>generate-resources</phase>
+                                <goals><goal>unpack</goal></goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+                                    <artifactItems>
+                                        <artifactItem>
+                                            <groupId>org.eclipse.deeplearning4j</groupId>
+                                            <artifactId>sdx-aot</artifactId>
+                                            <version>${nd4j.version}</version>
+                                            <type>jar</type>
+                                            <overWrite>true</overWrite>
+                                            <includes>sdx-classgraph-scan.json</includes>
+                                        </artifactItem>
+                                    </artifactItems>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <id>native</id>
+            <activation>
+                <property>
+                    <name>kompile.dist</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <!-- Each native worker owns its side-loaded dependency payload. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>unpack-native-libs</id>
+                                <phase>prepare-package</phase>
+                                <goals>
+                                    <goal>unpack-dependencies</goal>
+                                </goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.directory}/native-libs</outputDirectory>
+                                    <includeTypes>jar</includeTypes>
+                                    <includes>**/*.so,**/*.so.*,**/*.dylib,**/*.dll,**/*.kpack,**/shared-runtime-manifest.txt</includes>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.graalvm.buildtools</groupId>
+                        <artifactId>native-maven-plugin</artifactId>
+                        <version>0.10.1</version>
+                        <extensions>true</extensions>
+                        <executions>
+                            <execution>
+                                <id>build-native-pipeline-serving</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>compile-no-fork</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <mainClass>ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessMain</mainClass>
+                            <imageName>kompile-pipeline-serving</imageName>
+                            <fallback>false</fallback>
+                            <quickBuild>${native.quickBuild}</quickBuild>
+                            <metadataRepository>
+                                <enabled>true</enabled>
+                            </metadataRepository>
+                            <buildArgs combine.children="append">
+                                <buildArg>--no-fallback</buildArg>
+                                <buildArg>--enable-url-protocols=http,https</buildArg>
+                                <buildArg>-H:+AddAllCharsets</buildArg>
+                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/../../../kompile-app-parent/kompile-app-main/src/main/resources/META-INF/native-image/pipeline-runtime</buildArg>
+                                <!-- MarkerFactory initializes the selected logging provider;
+                                     keep that complete initialization at runtime. -->
+                                <buildArg>--initialize-at-run-time=org.slf4j,ch.qos.logback</buildArg>
+                                <buildArg>--initialize-at-run-time=org.bytedeco.javacpp,org.nd4j,org.eclipse.deeplearning4j</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
+                            </buildArgs>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- Match app-main's NVIDIA activation and platform redist lane; the
+             standalone worker must not depend on app-main or a host toolkit.
+             -Dkompile.cuda=true selects NVIDIA CUDA. -Dkompile.cuda=zluda selects
+             ZLUDA on AMD and never gets these: nd4j-zluda bundles its own runtime.
+             This worker has no CPU-fallback dependencies, so it needs no
+             cuda-dual-backend profile. -->
+        <profile>
+            <id>nvidia-cuda-redist</id>
+            <activation>
+                <property>
+                    <name>kompile.cuda</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist-cublas</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist-cusolver</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist-cusparse</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 </project>

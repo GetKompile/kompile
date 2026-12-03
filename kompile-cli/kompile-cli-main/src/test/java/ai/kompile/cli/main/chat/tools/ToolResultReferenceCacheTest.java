@@ -37,8 +37,49 @@ class ToolResultReferenceCacheTest {
 
     @BeforeEach
     void setUp() {
-        // Use default threshold (8000) and TTL (15 minutes)
-        cache = new ToolResultReferenceCache();
+        // Keep legacy tests ephemeral: never create files in the real Kompile home.
+        cache = new ToolResultReferenceCache(ToolResultReferenceCache.DEFAULT_CACHE_THRESHOLD_CHARS, 900_000);
+    }
+
+    @Test
+    void deliveryCachesErrorsWithoutTurningThemIntoSuccesses() {
+        String diagnostic = "failure at compile step\n" + "trace line\n".repeat(4000);
+        ToolResult raw = new ToolResult("build failed", diagnostic, Map.of("exitCode", 1), true);
+        ToolResult delivered = cache.prepareForDelivery("session", "bash", raw);
+
+        assertTrue(delivered.isError());
+        assertEquals(raw.getTitle(), delivered.getTitle());
+        assertEquals(1, delivered.getMetadata().get("exitCode"));
+        assertTrue(delivered.getOutput().contains("Tool failed"));
+        assertFalse(delivered.getOutput().contains("Normal, not an error"));
+        assertTrue(delivered.getOutput().length() < diagnostic.length());
+        String id = (String) delivered.getMetadata().get("result_id");
+        assertEquals(diagnostic, cache.get(id).orElseThrow().output());
+        assertEquals(diagnostic, raw.getOutput());
+    }
+
+    @Test
+    void deliveryLeavesSmallResultsAndExplicitFetchesAlone() {
+        ToolResult small = ToolResult.error("bad input");
+        assertSame(small, cache.prepareForDelivery("session", "read", small));
+        ToolResult large = ToolResult.success("x".repeat(20000));
+        assertSame(large, cache.prepareForDelivery("session", "fetch_result", large));
+        assertSame(large, cache.prepareForDelivery("session", "fetch_result_batch", large));
+        assertEquals(0, cache.size());
+    }
+
+    @Test
+    void deliveryCacheFailurePreservesFullErrorAndDoesNotInventAHandle() {
+        ToolResultReferenceCache tiny = new ToolResultReferenceCache(1, 60000, 0, null,
+                System::currentTimeMillis);
+        ToolResult raw = new ToolResult("failed", "full diagnostic", Map.of("result_id", "stale"), true);
+        ToolResult delivered = tiny.prepareForDelivery("session", "bash", raw);
+
+        assertTrue(delivered.isError());
+        assertTrue(delivered.getOutput().contains(raw.getOutput()));
+        assertFalse(delivered.getMetadata().containsKey("result_id"));
+        assertEquals(false, delivered.getMetadata().get("cached"));
+        assertTrue(delivered.getMetadata().containsKey("resultCacheError"));
     }
 
     // ===================================================================
@@ -92,7 +133,7 @@ class ToolResultReferenceCacheTest {
 
         @Test
         void largeOutput_shouldCache() {
-            String large = "X".repeat(8000);
+            String large = "X".repeat(ToolResultReferenceCache.DEFAULT_CACHE_THRESHOLD_CHARS + 1);
             assertTrue(cache.shouldCache(large));
         }
 
@@ -132,6 +173,64 @@ class ToolResultReferenceCacheTest {
 
     @Nested
     class GetSlice {
+
+        @Test
+        void oversizedPageReturnsContinuationAndRetainsFullCache() {
+            String content = ("x".repeat(500) + "\n").repeat(100);
+            String id = cache.store("Read", content, Map.of());
+            ToolResult page = cache.getSlice(id, 0, Integer.MAX_VALUE);
+            assertTrue(page.getOutput().length() <= ToolResultReferenceCache.MAX_FETCH_CHARS);
+            assertTrue((boolean) page.getMetadata().get("truncated"));
+            assertEquals(0, page.getMetadata().get("nextCharacterOffset"));
+            int next = (int) page.getMetadata().get("nextOffset");
+            assertEquals((int) page.getMetadata().get("linesReturned") + 1, next);
+            assertEquals(content, cache.get(id).orElseThrow().output());
+            assertTrue(cache.getSlice(id, next - 1, 1).getOutput().startsWith("x"));
+        }
+
+        @Test
+        void oversizedSingleLineCanBeReadWithoutDroppingItsTail() {
+            String content = "x".repeat(40_000) + "TAIL";
+            String id = cache.store("Read", content, Map.of());
+            StringBuilder recovered = new StringBuilder();
+            int offset = 0;
+            int character = 0;
+            for (int i = 0; i < 10; i++) {
+                ToolResult page = cache.getSlice(id, offset, 200, null, character,
+                        ToolResultReferenceCache.MAX_FETCH_CHARS);
+                assertTrue(page.getOutput().length() <= ToolResultReferenceCache.MAX_FETCH_CHARS);
+                recovered.append(page.getOutput().substring(0, page.getOutput().indexOf('\n')));
+                if (!(boolean) page.getMetadata().get("truncated")) break;
+                offset = (int) page.getMetadata().get("nextOffset") - 1;
+                character = (int) page.getMetadata().get("nextCharacterOffset");
+            }
+            assertEquals(content, recovered.toString());
+        }
+
+        @Test
+        void pageBoundaryDoesNotSplitASurrogatePair() {
+            String content = "x".repeat(15_742) + "😀" + "TAIL";
+            String id = cache.store("Read", content, Map.of());
+            ToolResult first = cache.getSlice(id, 0, 1, null, 0, 16_000);
+            int split = (int) first.getMetadata().get("nextCharacterOffset");
+            assertEquals(15_742, split);
+            assertFalse(first.getOutput().contains("😀"));
+            ToolResult tail = cache.getSlice(id, 0, 1, null, split, 16_000);
+            assertEquals("😀TAIL\n", tail.getOutput());
+        }
+
+        @Test
+        void filteredOversizedLineContinuesAtMatchIndexNotSourceLine() {
+            String id = cache.store("Read", "skip\nmatch " + "x".repeat(20_000) + "TAIL\nskip", Map.of());
+            ToolResult page = cache.getSlice(id, 0, 200, "match");
+            assertTrue(page.getOutput().length() <= ToolResultReferenceCache.MAX_FETCH_CHARS);
+            assertEquals(1, page.getMetadata().get("nextOffset"));
+            ToolResult tail = cache.getSlice(id, 0, 200, "match",
+                    (int) page.getMetadata().get("nextCharacterOffset"), ToolResultReferenceCache.MAX_FETCH_CHARS);
+            assertTrue(tail.getOutput().startsWith("2: "));
+            assertTrue(tail.getOutput().contains("TAIL"));
+            assertFalse((boolean) tail.getMetadata().get("truncated"));
+        }
 
         @Test
         void sliceFromBeginning() {
@@ -220,6 +319,70 @@ class ToolResultReferenceCacheTest {
             ToolResult result = cache.getSlice(id, 0, 100);
 
             assertFalse((boolean) result.getMetadata().get("truncated"));
+        }
+
+        // ── pattern filter (grep over a cached result) ──────────────────
+
+        @Test
+        void sliceWithPattern_returnsOnlyMatchingLines() {
+            String content = "alpha\nERROR: boom\nbeta\nerror again\ngamma";
+            String id = cache.store("Grep", content, Map.of());
+
+            ToolResult result = cache.getSlice(id, 0, 10, "error");
+
+            assertFalse(result.isError());
+            assertTrue(result.getOutput().contains("boom"), "matches ERROR case-insensitively");
+            assertTrue(result.getOutput().contains("error again"));
+            assertFalse(result.getOutput().contains("alpha"), "non-matching lines excluded");
+            assertEquals(2, (int) result.getMetadata().get("matchCount"));
+        }
+
+        @Test
+        void sliceWithPattern_prefixesOriginalLineNumbers() {
+            String content = "one\ntwo\nthree match\nfour";
+            String id = cache.store("Read", content, Map.of());
+
+            ToolResult result = cache.getSlice(id, 0, 10, "match");
+
+            assertTrue(result.getOutput().contains("3: three match"),
+                    "matched line keeps its original 1-based line number");
+        }
+
+        @Test
+        void sliceWithPattern_noMatch_reportsZero() {
+            String id = cache.store("Read", "a\nb\nc", Map.of());
+
+            ToolResult result = cache.getSlice(id, 0, 10, "zzz");
+
+            assertFalse(result.isError());
+            assertTrue(result.getOutput().contains("no lines match"));
+            assertEquals(0, (int) result.getMetadata().get("matchCount"));
+        }
+
+        @Test
+        void sliceWithPattern_invalidRegex_fallsBackToLiteral() {
+            String content = "call func(a(\nother line\nmore";
+            String id = cache.store("Read", content, Map.of());
+
+            // "a(" is an invalid regex (unclosed group) → literal substring match
+            ToolResult result = cache.getSlice(id, 0, 10, "a(");
+
+            assertFalse(result.isError());
+            assertTrue(result.getOutput().contains("func(a("));
+            assertEquals(1, (int) result.getMetadata().get("matchCount"));
+        }
+
+        @Test
+        void sliceWithNullPattern_behavesAsRawSlice() {
+            String content = "line0\nline1\nline2";
+            String id = cache.store("Read", content, Map.of());
+
+            ToolResult result = cache.getSlice(id, 0, 2, null);
+
+            assertFalse(result.isError());
+            assertTrue(result.getOutput().contains("line0"));
+            assertFalse(result.getOutput().contains("0: line0"),
+                    "raw slice has no line-number prefix");
         }
     }
 
@@ -345,8 +508,8 @@ class ToolResultReferenceCacheTest {
     class Constants {
 
         @Test
-        void defaultThreshold_is8000() {
-            assertEquals(8000, ToolResultReferenceCache.DEFAULT_CACHE_THRESHOLD_CHARS);
+        void defaultThreshold_is16000() {
+            assertEquals(16000, ToolResultReferenceCache.DEFAULT_CACHE_THRESHOLD_CHARS);
         }
     }
 

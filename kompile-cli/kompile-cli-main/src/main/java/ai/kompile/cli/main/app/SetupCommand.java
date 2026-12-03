@@ -24,6 +24,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import picocli.CommandLine;
 
 import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -233,8 +235,8 @@ public class SetupCommand implements Callable<Integer> {
             private int stageModelFromCatalog(int port, String modelId) {
                 System.out.println("Staging model '" + modelId + "' from catalog...");
                 try {
-                    java.net.URL url = new java.net.URL("http://localhost:" + port + "/api/staging/stage/catalog/" + modelId);
-                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                    URL url = new URL("http://localhost:" + port + "/api/staging/stage/catalog/" + modelId);
+                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                     conn.setRequestMethod("POST");
                     conn.setConnectTimeout(5000);
                     conn.setReadTimeout(60_000);
@@ -302,8 +304,8 @@ public class SetupCommand implements Callable<Integer> {
                 if ("running".equals(status.getStatus())) {
                     try {
                         int checkPort = status.getPort().orElse(port);
-                        java.net.URL url = new java.net.URL("http://localhost:" + checkPort + "/api/staging/catalog");
-                        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                        URL url = new URL("http://localhost:" + checkPort + "/api/staging/catalog");
+                        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                         conn.setConnectTimeout(3000);
                         conn.setReadTimeout(3000);
                         if (conn.getResponseCode() == 200) {
@@ -635,8 +637,8 @@ public class SetupCommand implements Callable<Integer> {
                     if (stageModel != null && sm.checkHealth(stagingPort)) {
                         System.out.println("  Staging model '" + stageModel + "' from catalog...");
                         try {
-                            java.net.URL url = new java.net.URL("http://localhost:" + stagingPort + "/api/staging/stage/catalog/" + stageModel);
-                            java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                            URL url = new URL("http://localhost:" + stagingPort + "/api/staging/stage/catalog/" + stageModel);
+                            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                             conn.setRequestMethod("POST");
                             conn.setConnectTimeout(5000);
                             conn.setReadTimeout(60_000);
@@ -676,10 +678,13 @@ public class SetupCommand implements Callable<Integer> {
                 // ── Step 2: Configure staging if needed and URL provided ──
                 boolean modelSourceComplete = status.path("modelSource").path("complete").asBoolean(false);
 
-                if (!modelSourceComplete && stagingUrl != null && !stagingUrl.isBlank()) {
+                if (stagingUrl != null && !stagingUrl.isBlank()) {
                     System.out.println("Step 2: Configuring staging service at " + stagingUrl + " ...");
 
-                    // Check existing
+                    client.postString("/api/service-endpoints", Map.of("stagingUrl", stagingUrl));
+                    System.out.println("  " + CHECK + "  Saved managed model-staging endpoint.");
+
+                    // Preserve the richer legacy record for credentials and retry policy.
                     JsonNode existingConfig = null;
                     try {
                         String existingJson = client.getString("/api/staging-config/configs/active");
@@ -733,7 +738,7 @@ public class SetupCommand implements Callable<Integer> {
                 } else if (!modelSourceComplete) {
                     System.out.println("Step 2: No model source configured.");
                     System.out.println("  " + ARROW + " Re-run with --staging-url=<url> to configure a staging service.");
-                    System.out.println("  " + ARROW + " Or configure one via the web UI at Developer > Model Staging.");
+                    System.out.println("  " + ARROW + " Or configure one in the component's Connections/Settings UI.");
                 } else {
                     System.out.println("Step 2: Model source already configured. " + CHECK);
                 }

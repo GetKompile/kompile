@@ -16,6 +16,7 @@
 
 package ai.kompile.staging.catalog;
 
+import ai.kompile.modelmanager.registry.AudioSynthesisConfig;
 import ai.kompile.modelmanager.registry.ModelEntry;
 import ai.kompile.modelmanager.registry.ModelMetadata;
 import ai.kompile.modelmanager.registry.ModelType;
@@ -50,7 +51,7 @@ public class CatalogService {
     private final ObjectMapper yamlMapper;
 
     @Autowired
-    private RegistryService registryService;
+    RegistryService registryService;
 
     public CatalogService() {
         this.yamlMapper = new ObjectMapper(new YAMLFactory());
@@ -75,6 +76,8 @@ public class CatalogService {
                         .encoders(new ArrayList<>())
                         .crossEncoders(new ArrayList<>())
                         .vlm(new ArrayList<>())
+                        .llm(new ArrayList<>())
+                        .audioSynthesis(new ArrayList<>())
                         .build();
                 return;
             }
@@ -101,6 +104,9 @@ public class CatalogService {
                 List<CatalogModel> crossEncoders = new ArrayList<>();
                 List<CatalogModel> vlm = new ArrayList<>();
 
+                List<CatalogModel> llm = new ArrayList<>();
+                List<CatalogModel> audioSynthesis = new ArrayList<>();
+
                 if (modelCatalogMap != null) {
                     // Parse encoders
                     List<Map<String, Object>> encodersList = (List<Map<String, Object>>) modelCatalogMap.get("encoders");
@@ -125,6 +131,23 @@ public class CatalogService {
                             vlm.add(parseModel(modelData));
                         }
                     }
+
+                    // Parse LLM models (llm_ggml type; StagingServingBridge auto-loads these)
+                    List<Map<String, Object>> llmList = (List<Map<String, Object>>) modelCatalogMap.get("llm");
+                    if (llmList != null) {
+                        for (Map<String, Object> modelData : llmList) {
+                            llm.add(parseModel(modelData));
+                        }
+                    }
+
+                    // Parse end-to-end audio synthesis models.
+                    List<Map<String, Object>> audioList =
+                            (List<Map<String, Object>>) modelCatalogMap.get("audio_synthesis");
+                    if (audioList != null) {
+                        for (Map<String, Object> modelData : audioList) {
+                            audioSynthesis.add(parseModel(modelData));
+                        }
+                    }
                 }
 
                 staticCatalog = ModelCatalog.builder()
@@ -132,10 +155,13 @@ public class CatalogService {
                         .encoders(encoders)
                         .crossEncoders(crossEncoders)
                         .vlm(vlm)
+                        .llm(llm)
+                        .audioSynthesis(audioSynthesis)
                         .build();
 
-                log.info("Loaded static catalog: {} encoders, {} cross-encoders, {} vlm",
-                        encoders.size(), crossEncoders.size(), vlm.size());
+                log.info("Loaded static catalog: {} encoders, {} cross-encoders, {} vlm, {} llm, {} audio synthesis",
+                        encoders.size(), crossEncoders.size(), vlm.size(), llm.size(),
+                        audioSynthesis.size());
             }
         } catch (IOException e) {
             log.error("Failed to load catalog", e);
@@ -144,6 +170,8 @@ public class CatalogService {
                     .encoders(new ArrayList<>())
                     .crossEncoders(new ArrayList<>())
                     .vlm(new ArrayList<>())
+                    .llm(new ArrayList<>())
+                    .audioSynthesis(new ArrayList<>())
                     .build();
         }
     }
@@ -160,6 +188,9 @@ public class CatalogService {
                     .maxSequenceLength((Integer) metadataMap.get("max_sequence_length"))
                     .trainingData((String) metadataMap.get("training_data"))
                     .description((String) metadataMap.get("description"))
+                    .ramMb((Integer) metadataMap.get("ram_mb"))
+                    .vramMb((Integer) metadataMap.get("vram_mb"))
+                    .diskMb((Integer) metadataMap.get("disk_mb"))
                     .build();
         }
 
@@ -171,13 +202,30 @@ public class CatalogService {
             }
         }
 
+        Map<String, String> assetUrls = new HashMap<>();
+        Map<String, Object> assetUrlsMap = (Map<String, Object>) modelData.get("asset_urls");
+        if (assetUrlsMap != null) {
+            for (Map.Entry<String, Object> entry : assetUrlsMap.entrySet()) {
+                assetUrls.put(entry.getKey(), String.valueOf(entry.getValue()));
+            }
+        }
+
+        AudioSynthesisConfig audioSynthesis = null;
+        Object audioConfig = modelData.get("audio_synthesis");
+        if (audioConfig != null) {
+            audioSynthesis = yamlMapper.convertValue(audioConfig, AudioSynthesisConfig.class);
+        }
+
         return CatalogModel.builder()
                 .id((String) modelData.get("id"))
                 .source((String) modelData.get("source"))
                 .repo((String) modelData.get("repo"))
                 .format((String) modelData.get("format"))
                 .files(files)
+                .assetUrls(assetUrls)
                 .metadata(metadata)
+                .modelType((String) modelData.get("model_type"))
+                .audioSynthesis(audioSynthesis)
                 .build();
     }
 
@@ -190,6 +238,8 @@ public class CatalogService {
                 .encoders(getEncoders())
                 .crossEncoders(getCrossEncoders())
                 .vlm(getVlm())
+                .llm(getLlm())
+                .audioSynthesis(getAudioSynthesis())
                 .build();
         return merged;
     }
@@ -252,6 +302,48 @@ public class CatalogService {
     }
 
     /**
+     * Get all LLM models (static catalog + registry llm_ggml entries).
+     * StagingServingBridge uses this to auto-load local chat models at serve time.
+     */
+    public List<CatalogModel> getLlm() {
+        List<CatalogModel> result = new ArrayList<>(
+                staticCatalog.getLlm() != null ? staticCatalog.getLlm() : new ArrayList<>());
+        Set<String> staticIds = new HashSet<>();
+        for (CatalogModel m : result) {
+            staticIds.add(m.getId());
+        }
+        for (ModelEntry entry : getRegistryModels()) {
+            if (entry.getType() != null && ModelType.LLM_GGML.equals(entry.getType())
+                    && !staticIds.contains(entry.getModelId())) {
+                result.add(registryEntryToCatalogModel(entry));
+            }
+        }
+        markInstalled(result);
+        return result;
+    }
+
+    /**
+     * Get all audio synthesis models (static catalog + registry entries).
+     */
+    public List<CatalogModel> getAudioSynthesis() {
+        List<CatalogModel> result = new ArrayList<>(
+                staticCatalog.getAudioSynthesis() != null
+                        ? staticCatalog.getAudioSynthesis() : List.of());
+        Set<String> staticIds = new HashSet<>();
+        for (CatalogModel model : result) {
+            staticIds.add(model.getId());
+        }
+        for (ModelEntry entry : getRegistryModels()) {
+            if (entry.getType() == ModelType.AUDIO_SYNTHESIS
+                    && !staticIds.contains(entry.getModelId())) {
+                result.add(registryEntryToCatalogModel(entry));
+            }
+        }
+        markInstalled(result);
+        return result;
+    }
+
+    /**
      * Get a model by ID.
      */
     public Optional<CatalogModel> getModel(String modelId) {
@@ -266,6 +358,16 @@ public class CatalogService {
             }
         }
         for (CatalogModel model : getVlm()) {
+            if (model.getId().equals(modelId)) {
+                return Optional.of(model);
+            }
+        }
+        for (CatalogModel model : getLlm()) {
+            if (model.getId().equals(modelId)) {
+                return Optional.of(model);
+            }
+        }
+        for (CatalogModel model : getAudioSynthesis()) {
             if (model.getId().equals(modelId)) {
                 return Optional.of(model);
             }
@@ -357,12 +459,13 @@ public class CatalogService {
 
         return CatalogModel.builder()
                 .id(entry.getModelId())
-                .source("local")
+                .source("trusted-local")
                 .repo(entry.getPath())
                 .format(format)
                 .files(files)
                 .metadata(metadata)
                 .modelType(entry.getType() != null ? entry.getType().getValue() : null)
+                .audioSynthesis(entry.getAudioSynthesis())
                 .installed(fileExists)
                 .optimizable(canOptimize)
                 .status(entry.getStatus() != null ? entry.getStatus().getValue() : "active")
@@ -444,18 +547,18 @@ public class CatalogService {
      * Check if a directory contains any recognized model file.
      */
     private boolean hasAnyModelFile(Path dir) {
-        return dirContainsFileType(dir, ".fb", ".sdz", ".onnx", ".pb", ".h5", ".keras", ".ggml", ".gguf", ".bin", ".safetensors");
+        return dirContainsFileType(dir, ".fb", ".sdz", ".onnx", ".pb", ".h5", ".keras", ".ggml", ".gguf", ".bin", ".safetensors", "pipeline.json");
     }
 
     /**
-     * Check if a directory contains files with any of the given extensions.
+     * Check if a directory contains files with any of the given extensions or exact file names.
      */
     private boolean dirContainsFileType(Path dir, String... extensions) {
         try (var stream = Files.list(dir)) {
             return stream.anyMatch(p -> {
                 String name = p.getFileName().toString().toLowerCase();
                 for (String ext : extensions) {
-                    if (name.endsWith(ext)) return true;
+                    if (ext.startsWith(".") ? name.endsWith(ext) : name.equals(ext)) return true;
                 }
                 return false;
             });

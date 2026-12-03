@@ -16,12 +16,17 @@
 
 package ai.kompile.embedding.anserini.subprocess;
 
+import ai.kompile.app.config.NativeLibraryResolver;
 import ai.kompile.app.subprocess.SubprocessMemoryWatchdog;
+import ai.kompile.app.subprocess.SubprocessProtocolChannel;
 import ai.kompile.embedding.anserini.AnseriniEncoderFactory;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.anserini.encoder.samediff.ArcticEmbedSameDiffEncoder;
+import io.anserini.encoder.samediff.BgeSameDiffEncoder;
 import io.anserini.encoder.samediff.GenericDenseSameDiffEncoder;
 import io.anserini.encoder.samediff.SameDiffEncoder;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.imports.converters.DifferentialFunctionClassHolder;
 import org.nd4j.linalg.factory.Nd4j;
 import org.slf4j.Logger;
@@ -32,8 +37,11 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -84,6 +92,7 @@ public class EmbeddingSubprocessMain {
     // Batch configuration
     private static volatile int optimalBatchSize = 32;
     private static volatile int maxBatchSize = 64;
+    private static final double MIN_EMBEDDING_MAGNITUDE = 1e-18;
 
     // Statistics tracking
     private static final AtomicLong totalEmbeddingsProcessed = new AtomicLong(0);
@@ -101,9 +110,39 @@ public class EmbeddingSubprocessMain {
     // Current phase tracking
     private static volatile String currentPhase = "INITIALIZING";
 
+    // ── Request scheduling (priority lane) ──────────────────────────────────
+    // The reader thread only parses + classifies incoming messages; a single
+    // compute worker drains this priority lane. Keeping every encoder call on
+    // one worker preserves serialization (the SameDiff encoder is NOT
+    // concurrency-safe), while the priority ordering gives latency-sensitive
+    // work (single embeds, model load, small batches) a fast lane ahead of large
+    // throughput batches so a giant crawl batch can't head-of-line-block an
+    // interactive query embed.
+    private static final int PRIORITY_URGENT = -1;  // graceful shutdown — runs right after the in-flight op
+    private static final int PRIORITY_FAST = 0;     // single embeds, model load, op-timing, small batches
+    private static final int PRIORITY_NORMAL = 1;   // large throughput batches
+    private static final AtomicLong requestSequence = new AtomicLong(0);
+    private static final PriorityBlockingQueue<PendingRequest> computeQueue =
+            new PriorityBlockingQueue<>(64,
+                    Comparator.comparingInt(PendingRequest::priority)
+                            .thenComparingLong(PendingRequest::sequence));
+    private static volatile Thread computeWorker;
+
+    // ── Device-level CUDA error detection ────────────────────────────────────
+    static final int DEVICE_ERROR_EXIT_CODE = 78;
+    static final String DEVICE_FATAL_PREFIX = "EMBEDDING_DEVICE_FATAL:";
+    /** Set when a CUDA device-level error has poisoned the context; all subsequent ops will fail. */
+    private static final java.util.concurrent.atomic.AtomicBoolean deviceContextPoisoned =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /** A queued compute-plane request, ordered by (priority, FIFO sequence). */
+    private record PendingRequest(int priority, long sequence, EmbeddingSubprocessMessage message) {}
+
     public static void main(String[] args) {
-        // Capture original stdout for protocol messages
-        originalStdout = System.out;
+        NativeLibraryResolver.bootstrapOrThrow();
+        // Protocol messages go to the channel the launcher set up, which native output written to
+        // fd 1 can't reach, or to the original stdout when there is none
+        originalStdout = SubprocessProtocolChannel.open(System.out);
 
         // Redirect System.out to stderr so logging doesn't interfere with protocol
         System.setOut(System.err);
@@ -187,6 +226,11 @@ public class EmbeddingSubprocessMain {
         // Read staging service configuration
         String stagingUrl = System.getProperty("kompile.staging.url");
         String stagingApiKey = System.getProperty("kompile.staging.apiKey");
+        // The launcher passes the key through the environment, never argv; the property stays for
+        // manual launches.
+        if (stagingApiKey == null || stagingApiKey.isBlank()) {
+            stagingApiKey = System.getenv("KOMPILE_STAGING_API_KEY");
+        }
         String archivePath = System.getProperty("kompile.models.archivePath");
 
         boolean configured = false;
@@ -403,11 +447,54 @@ public class EmbeddingSubprocessMain {
                 }
             }
 
+            applyLongMemoryProperty(ND4JSystemProperties.ENV_MAX_PRIMARY_MEMORY,
+                    "maxPrimaryMemory", env::setMaxPrimaryMemory);
+            applyLongMemoryProperty(ND4JSystemProperties.ENV_MAX_SPECIAL_MEMORY,
+                    "maxSpecialMemory", env::setMaxSpecialMemory);
+            applyLongMemoryProperty(ND4JSystemProperties.ENV_MAX_DEVICE_MEMORY,
+                    "maxDeviceMemory", env::setMaxDeviceMemory);
+
             logger.info("Applied ND4J environment configuration from parent JVM");
             sendLog("INFO", "ND4J", "Applied ND4J environment from parent");
 
         } catch (Exception e) {
             logger.warn("Failed to apply ND4J environment from properties: {}", e.getMessage());
+        }
+    }
+
+    private static void applyLongMemoryProperty(String propertyName, String label,
+                                                java.util.function.LongConsumer setter) {
+        String rawValue = System.getProperty(propertyName);
+        if (rawValue == null || rawValue.isBlank()) {
+            return;
+        }
+        try {
+            long bytes = Long.parseLong(rawValue.trim());
+            if (bytes <= 0L) {
+                logger.debug("Ignoring non-positive ND4J {} cap from {}={}", label, propertyName, rawValue);
+                return;
+            }
+            setter.accept(bytes);
+            long mib = bytes / (1024L * 1024L);
+            logger.info("Applied ND4J {} cap from {}: {} bytes ({} MiB)", label, propertyName, bytes, mib);
+            sendLog("INFO", "ND4J", "Applied " + label + " cap: " + mib + " MiB");
+        } catch (NumberFormatException e) {
+            logger.warn("Invalid {} value '{}': {}", propertyName, rawValue, e.getMessage());
+        }
+    }
+
+    private static String formatMemoryCapMiB(String rawValue) {
+        if (rawValue == null || rawValue.isBlank()) {
+            return "unbounded";
+        }
+        try {
+            long bytes = Long.parseLong(rawValue.trim());
+            if (bytes <= 0L) {
+                return "unbounded";
+            }
+            return (bytes / (1024L * 1024L)) + " MiB";
+        } catch (NumberFormatException e) {
+            return "invalid(" + rawValue + ")";
         }
     }
 
@@ -430,10 +517,13 @@ public class EmbeddingSubprocessMain {
             boolean helpersAllowed = Nd4j.getEnvironment().helpersAllowed();
             boolean debugMode = Nd4j.getEnvironment().isDebug();
             boolean verboseMode = Nd4j.getEnvironment().isVerbose();
+            String maxDeviceMemory = System.getProperty(ND4JSystemProperties.ENV_MAX_DEVICE_MEMORY);
+            String maxDeviceMemoryDisplay = formatMemoryCapMiB(maxDeviceMemory);
 
             logger.info("| Backend:            {}", backend);
             logger.info("| Max Threads:        {}", maxThreads);
             logger.info("| Max Master Threads: {}", maxMasterThreads);
+            logger.info("| Max Device Memory:  {}", maxDeviceMemoryDisplay);
             logger.info("| BLAS Enabled:       {}", blasEnabled);
             logger.info("| Helpers Allowed:    {}", helpersAllowed);
             logger.info("| Debug Mode:         {}", debugMode);
@@ -441,7 +531,8 @@ public class EmbeddingSubprocessMain {
 
             // Send ND4J environment info to UI
             sendLog("INFO", "ND4J", "ND4J Environment: backend=" + backend + ", maxThreads=" + maxThreads +
-                    ", maxMasterThreads=" + maxMasterThreads + ", BLAS=" + blasEnabled);
+                    ", maxMasterThreads=" + maxMasterThreads + ", maxDeviceMemory=" + maxDeviceMemoryDisplay +
+                    ", BLAS=" + blasEnabled);
         } catch (Exception e) {
             logger.info("| Error reading ND4J environment: {}", e.getMessage());
             sendLog("WARN", "ND4J", "Error reading ND4J environment: " + e.getMessage());
@@ -509,10 +600,10 @@ public class EmbeddingSubprocessMain {
             } catch (Exception e) {
                 logger.warn("Error sending heartbeat: {}", e.getMessage());
             }
-        }, 10, 10, TimeUnit.SECONDS);
+        }, 0, 2, TimeUnit.SECONDS);
 
-        logger.info("Heartbeat thread started (10s interval)");
-        sendLog("INFO", "Heartbeat", "Heartbeat thread started with 10s interval");
+        logger.info("Heartbeat thread started (2s interval)");
+        sendLog("INFO", "Heartbeat", "Heartbeat thread started with 2s interval");
     }
 
     /**
@@ -526,13 +617,21 @@ public class EmbeddingSubprocessMain {
 
         EmbeddingSubprocessMessage.Heartbeat heartbeat = EmbeddingSubprocessMessage.heartbeat(
                 uptimeMs, modelLoaded, currentModelId, total, avgEmbedTime);
-        sendMessage(heartbeat);
+        sendMessage(new EmbeddingSubprocessMessage.Heartbeat(heartbeat.uptimeMs(), heartbeat.modelLoaded(),
+                heartbeat.modelId(), heartbeat.memoryUsagePercent(), heartbeat.heapUsedBytes(), heartbeat.heapMaxBytes(),
+                heartbeat.totalEmbeddings(), heartbeat.avgEmbedTimeMs(), SubprocessMemoryWatchdog.deviceMemoryStatus()));
     }
 
     /**
      * Main command loop - reads JSON commands from stdin and processes them.
      */
     private static void commandLoop() {
+        // Start the single compute worker that drains the priority lane. Doing the
+        // encoder work off the reader thread means a big in-flight batch can never
+        // stall stdin draining (which would back-pressure the pipe and delay every
+        // subsequent request, including interactive query embeds).
+        startComputeWorker();
+
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
         String line;
 
@@ -543,35 +642,129 @@ public class EmbeddingSubprocessMain {
                     continue;
                 }
 
-                // Check watchdog before processing each command
-                if (memoryWatchdog != null) {
-                    if (memoryWatchdog.shouldKill()) {
-                        logger.error("Memory watchdog kill threshold exceeded - terminating command loop");
-                        sendError(null, "Memory kill threshold exceeded - subprocess terminating",
-                                "MemoryKillThreshold", currentPhase);
-                        System.exit(137);
-                    } else if (memoryWatchdog.shouldStop()) {
-                        logger.warn("Memory watchdog stop threshold exceeded - rejecting command");
-                        sendError(null, "Memory threshold exceeded - subprocess cannot process more commands",
-                                "MemoryThreshold", currentPhase);
-                        continue;
-                    }
-                }
-
+                EmbeddingSubprocessMessage message;
                 try {
-                    // Parse the message
-                    EmbeddingSubprocessMessage message = OBJECT_MAPPER.readValue(line, EmbeddingSubprocessMessage.class);
-                    processMessage(message);
+                    message = OBJECT_MAPPER.readValue(line, EmbeddingSubprocessMessage.class);
                 } catch (Exception e) {
                     logger.error("Error processing message: {} - {}", line, e.getMessage());
                     sendError(null, e, "MESSAGE_PARSE");
+                    continue;
                 }
+
+                // The hard kill threshold applies to every message type.
+                if (memoryWatchdog != null && memoryWatchdog.shouldKill()) {
+                    logger.error("Memory watchdog kill threshold exceeded - terminating command loop");
+                    sendError(null, "Memory kill threshold exceeded - subprocess terminating",
+                            "MemoryKillThreshold", currentPhase);
+                    System.exit(137);
+                }
+
+                // Status is read-only and latency-sensitive — answer it inline on the
+                // reader thread so it never waits behind a queued or in-flight batch.
+                if (isControlPlane(message)) {
+                    processMessage(message);
+                    continue;
+                }
+
+                // Compute-plane work (load / embed / batch / op-timing / shutdown): gate
+                // embeds on the soft stop threshold, then hand off to the priority lane.
+                // Shutdown is always admitted so the process can still drain cleanly.
+                boolean gatedByMemory = memoryWatchdog != null && memoryWatchdog.shouldStop()
+                        && !(message instanceof EmbeddingSubprocessMessage.ShutdownRequest);
+                if (gatedByMemory) {
+                    logger.warn("Memory watchdog stop threshold exceeded - rejecting compute request");
+                    sendError(extractRequestId(message),
+                            "Memory threshold exceeded - subprocess cannot process more commands",
+                            "MemoryThreshold", currentPhase);
+                    continue;
+                }
+
+                computeQueue.put(new PendingRequest(
+                        priorityFor(message), requestSequence.incrementAndGet(), message));
             }
         } catch (IOException e) {
             logger.info("Input stream closed, shutting down");
         }
 
+        // stdin closed: stop accepting work and let the in-flight op finish before
+        // cleanup() closes the encoder (closing it under a live encode would crash).
+        stopComputeWorker();
         logger.info("Command loop exited");
+    }
+
+    /**
+     * Start the single serial compute worker. It is the ONLY thread that touches the
+     * encoder, so encoder calls remain serialized even though the reader thread now
+     * runs concurrently. The priority lane lets single/small embeds and model loads
+     * preempt large throughput batches.
+     */
+    private static void startComputeWorker() {
+        Thread worker = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                PendingRequest pending;
+                try {
+                    pending = computeQueue.take();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                // Re-check the soft stop threshold at dequeue time; memory state may have
+                // changed while the request waited. Shutdown always proceeds.
+                if (memoryWatchdog != null && memoryWatchdog.shouldStop()
+                        && !(pending.message() instanceof EmbeddingSubprocessMessage.ShutdownRequest)) {
+                    sendError(extractRequestId(pending.message()),
+                            "Memory threshold exceeded - subprocess cannot process more commands",
+                            "MemoryThreshold", currentPhase);
+                    continue;
+                }
+                processMessage(pending.message());
+            }
+        }, "embedding-compute");
+        worker.setDaemon(true);
+        computeWorker = worker;
+        worker.start();
+    }
+
+    /**
+     * Signal the compute worker to stop and wait (bounded) for any in-flight encode to
+     * finish, so the subsequent encoder close in cleanup() doesn't race a live op.
+     */
+    private static void stopComputeWorker() {
+        Thread worker = computeWorker;
+        if (worker == null) {
+            return;
+        }
+        worker.interrupt();
+        try {
+            worker.join(TimeUnit.SECONDS.toMillis(15));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Control-plane messages are answered inline on the reader thread, so they must be
+     * cheap and free of encoder side effects. Only status qualifies today: it reads
+     * volatile/atomic state and can safely run concurrently with the compute worker.
+     */
+    static boolean isControlPlane(EmbeddingSubprocessMessage message) {
+        return message instanceof EmbeddingSubprocessMessage.StatusRequest;
+    }
+
+    /**
+     * Assign a scheduling priority. Shutdown preempts queued work (but not the in-flight
+     * op); large batches are throughput work; everything else rides the fast lane.
+     */
+    static int priorityFor(EmbeddingSubprocessMessage message) {
+        if (message instanceof EmbeddingSubprocessMessage.ShutdownRequest) {
+            return PRIORITY_URGENT;
+        }
+        if (message instanceof EmbeddingSubprocessMessage.EmbedBatchRequest batch) {
+            int size = batch.texts() == null ? 0 : batch.texts().size();
+            return size > optimalBatchSize ? PRIORITY_NORMAL : PRIORITY_FAST;
+        }
+        // Single embeds, model load, and op-timing control all ride the fast lane.
+        return PRIORITY_FAST;
     }
 
     /**
@@ -645,9 +838,24 @@ public class EmbeddingSubprocessMain {
             // Create new encoder
             loadingPhase = "CREATING_ENCODER";
             sendProgress("LOADING_MODEL", 20, "Creating encoder", "Initializing encoder for " + req.modelId());
-            sendLog("INFO", "ModelLoader", "Creating encoder via AnseriniEncoderFactory");
-
-            encoder = AnseriniEncoderFactory.createEncoder(req.modelId());
+            Map<String, String> modelConfig = req.modelConfig() == null ? Map.of() : req.modelConfig();
+            String explicitModelPath = modelConfig.get("modelPath");
+            String explicitVocabPath = modelConfig.get("vocabPath");
+            boolean explicitLocalModel = (explicitModelPath != null && !explicitModelPath.isBlank())
+                    || (explicitVocabPath != null && !explicitVocabPath.isBlank());
+            if (explicitLocalModel) {
+                if (explicitModelPath == null || explicitModelPath.isBlank()
+                        || explicitVocabPath == null || explicitVocabPath.isBlank()) {
+                    throw new IOException("Explicit local embedding models require both modelPath and vocabPath");
+                }
+                sendLog("INFO", "ModelLoader", "Creating encoder from explicit local artifact paths");
+                encoder = AnseriniEncoderFactory.createEncoderFromPaths(
+                        req.modelId(), explicitModelPath, explicitVocabPath,
+                        modelConfig.get("encoderType"));
+            } else {
+                sendLog("INFO", "ModelLoader", "Creating encoder via model registry");
+                encoder = AnseriniEncoderFactory.createEncoder(req.modelId());
+            }
             encoderType = encoder.getClass().getSimpleName();
             sendLog("INFO", "ModelLoader", "Encoder created: " + encoderType);
 
@@ -655,11 +863,36 @@ public class EmbeddingSubprocessMain {
             loadingPhase = "CONFIGURING";
             sendProgress("LOADING_MODEL", 50, "Configuring batch sizes", "Setting optimal=" + optimalBatchSize + ", max=" + maxBatchSize);
 
+            // Use the absoluteMaxBatchSize from the request (default 0 -> falls back to maxBatchSize).
+            // The old hardcoded 8192 caused ~36GB native forward-pass activations and host OOM.
+            int absoluteMax = req.absoluteMaxBatchSize() > 0 ? req.absoluteMaxBatchSize() : maxBatchSize;
             if (encoder instanceof GenericDenseSameDiffEncoder denseEncoder) {
-                denseEncoder.configureBatchSize(optimalBatchSize, maxBatchSize, 8192, -1.0);
-                logger.info("Configured encoder batch sizes: optimal={}, max={}",
-                        optimalBatchSize, maxBatchSize);
-                sendLog("INFO", "ModelLoader", "Batch sizes configured: optimal=" + optimalBatchSize + ", max=" + maxBatchSize);
+                denseEncoder.configureBatchSize(optimalBatchSize, maxBatchSize, absoluteMax, -1.0);
+                logger.info("Configured dense encoder batch sizes: optimal={}, max={}, absoluteMax={}",
+                        optimalBatchSize, maxBatchSize, absoluteMax);
+                sendLog("INFO", "ModelLoader", "Dense batch sizes configured: optimal=" + optimalBatchSize
+                        + ", max=" + maxBatchSize + ", absoluteMax=" + absoluteMax);
+
+                // Register callback so native-memory-pressure resize decisions are forwarded
+                // over the subprocess stdout JSON protocol to the parent process.
+                denseEncoder.setBatchResizeListener((oldBatch, newBatch, reason, physBytes, maxPhysBytes) -> {
+                    logger.warn("EMBED_DECISION batchResize old={} new={} reason={} physicalBytes={} maxPhysicalBytes={}",
+                            oldBatch, newBatch, reason, physBytes, maxPhysBytes);
+                    sendMessage(EmbeddingSubprocessMessage.batchResizeNotice(
+                            oldBatch, newBatch, reason, physBytes, maxPhysBytes));
+                });
+            } else if (encoder instanceof BgeSameDiffEncoder bgeEncoder) {
+                bgeEncoder.configureBatchSize(optimalBatchSize, maxBatchSize, absoluteMax);
+                logger.info("Configured BGE encoder batch sizes: optimal={}, max={}, absoluteMax={}",
+                        optimalBatchSize, maxBatchSize, absoluteMax);
+                sendLog("INFO", "ModelLoader", "BGE batch sizes configured: optimal=" + optimalBatchSize
+                        + ", max=" + maxBatchSize + ", absoluteMax=" + absoluteMax);
+            } else if (encoder instanceof ArcticEmbedSameDiffEncoder arcticEncoder) {
+                arcticEncoder.configureBatchSize(optimalBatchSize, maxBatchSize, absoluteMax);
+                logger.info("Configured Arctic encoder batch sizes: optimal={}, max={}, absoluteMax={}",
+                        optimalBatchSize, maxBatchSize, absoluteMax);
+                sendLog("INFO", "ModelLoader", "Arctic batch sizes configured: optimal=" + optimalBatchSize
+                        + ", max=" + maxBatchSize + ", absoluteMax=" + absoluteMax);
             }
 
             // Test the encoder and get dimensions
@@ -668,18 +901,31 @@ public class EmbeddingSubprocessMain {
             sendLog("INFO", "ModelLoader", "Testing encoder with warmup embedding");
 
             float[] testEmbedding = encoder.encode("test");
-            if (testEmbedding == null || testEmbedding.length == 0) {
-                throw new IOException("Encoder returned null or empty embedding for test input");
-            }
+            validateEmbedding(testEmbedding, "model-load readiness probe");
 
             currentModelId = req.modelId();
             currentDimensions = testEmbedding.length;
-            modelSource = "REGISTRY";
+            modelSource = explicitLocalModel
+                    ? modelConfig.getOrDefault("modelSource", "LOCAL_PATH") : "REGISTRY";
 
             // Warmup DSP plans at key bucket sizes to avoid cold-start latency
             // and ensure the planner has seen representative shapes before real traffic.
             if (encoder instanceof GenericDenseSameDiffEncoder denseEncoder) {
                 warmupDspBuckets(denseEncoder);
+
+                // FIX C: Release transient activation buffers that accumulated during warmup.
+                // destroyAllWorkspacesForCurrentThread() reclaims per-thread ND4J workspaces
+                // (temporary tensors, activation scratch) WITHOUT touching the compiled DSP
+                // plan cache — plans are keyed by shape and live outside these workspaces.
+                // System.gc() encourages the JVM to release Java-side references to off-heap
+                // buffers so JavaCPP can deallocate them promptly.
+                try {
+                    Nd4j.getWorkspaceManager().destroyAllWorkspacesForCurrentThread();
+                    System.gc();
+                    sendLog("INFO", "DspWarmup", "Released post-warmup transient workspaces (plan cache intact)");
+                } catch (Exception e) {
+                    logger.debug("Post-warmup workspace cleanup skipped: {}", e.getMessage());
+                }
             }
 
             // Set model context on watchdog so OOM kill logs identify the model
@@ -751,9 +997,7 @@ public class EmbeddingSubprocessMain {
             float[] embedding = encoder.encode(req.text());
             long embedTimeMs = System.currentTimeMillis() - start;
 
-            if (embedding == null) {
-                throw new RuntimeException("Encoder returned null embedding");
-            }
+            validateEmbedding(embedding, "request " + req.requestId());
 
             // Update statistics
             totalEmbeddingsProcessed.incrementAndGet();
@@ -765,7 +1009,11 @@ public class EmbeddingSubprocessMain {
             sendMessage(response);
 
         } catch (Exception e) {
-            logger.error("Error embedding text: {}", e.getMessage());
+            if (isRecoverableEmbeddingValidationFailure(e)) {
+                logger.warn("Recoverable embedding validation failure: {}", e.getMessage());
+            } else {
+                logger.error("Error embedding text: {}", e.getMessage(), e);
+            }
             EmbeddingSubprocessMessage.EmbedResponse response =
                 new EmbeddingSubprocessMessage.EmbedResponse(
                     req.requestId(), false, null, 0, e.getMessage());
@@ -805,18 +1053,18 @@ public class EmbeddingSubprocessMain {
 
             long totalTimeMs = System.currentTimeMillis() - start;
 
-            if (embeddings == null) {
-                throw new RuntimeException("Encoder returned null batch embeddings");
-            }
-
+            validateEmbeddings(embeddings, inputCount, req.requestId());
             int outputCount = embeddings.size();
-            logger.info("Batch embedding complete: {} texts in {}ms ({} ms/text)",
-                    inputCount, totalTimeMs, inputCount == 0 ? 0 : totalTimeMs / inputCount);
 
-            // Update statistics
-            totalEmbeddingsProcessed.addAndGet(outputCount);
-            totalBatchesProcessed.incrementAndGet();
+            // Update statistics before logging so the running total is accurate
+            long runningTotal = totalEmbeddingsProcessed.addAndGet(outputCount);
+            long batchNum = totalBatchesProcessed.incrementAndGet();
             totalEmbedTimeMs.addAndGet(totalTimeMs);
+
+            // Single concise throughput line per batch — the only INFO per embed call.
+            double msPerText = inputCount == 0 ? 0.0 : (double) totalTimeMs / inputCount;
+            logger.info("EMBED_BATCH_DONE: {} texts in {}ms ({} ms/text) batch={} runningTotal={}",
+                    inputCount, totalTimeMs, String.format("%.1f", msPerText), batchNum, runningTotal);
 
             // Build metrics
             double textsPerSecond = totalTimeMs > 0 ? (outputCount * 1000.0 / totalTimeMs) : 0;
@@ -847,8 +1095,15 @@ public class EmbeddingSubprocessMain {
             sendMessage(response);
 
         } catch (Exception e) {
-            logger.error("Error embedding batch: {}", e.getMessage(), e);
-            sendLog("ERROR", "BatchEmbedding", "Batch failed: " + e.getMessage());
+            boolean recoverableValidationFailure = isRecoverableEmbeddingValidationFailure(e);
+            if (recoverableValidationFailure) {
+                logger.warn("Recoverable embedding batch validation failure: {}", e.getMessage());
+            } else {
+                logger.error("Error embedding batch: {}", e.getMessage(), e);
+            }
+            sendLog(recoverableValidationFailure ? "WARN" : "ERROR", "BatchEmbedding",
+                    (recoverableValidationFailure ? "Batch validation failed; caller may retry: " : "Batch failed: ")
+                            + e.getMessage());
 
             sendPhaseTransition("EMBEDDING", "IDLE", 0);
             currentPhase = "IDLE";
@@ -857,6 +1112,45 @@ public class EmbeddingSubprocessMain {
                 new EmbeddingSubprocessMessage.EmbedBatchResponse(
                     req.requestId(), false, null, req.texts().size(), 0, 0, null, e.getMessage());
             sendMessage(response);
+
+            if (isDeviceLevelError(e) && deviceContextPoisoned.compareAndSet(false, true)) {
+                String msg = DEVICE_FATAL_PREFIX + " Device-level CUDA error during embed batch request — "
+                        + "CUDA context poisoned. Exiting with code " + DEVICE_ERROR_EXIT_CODE
+                        + " for bounded restart handling.";
+                logger.error(msg, e);
+                sendLog("ERROR", "BatchEmbedding", msg);
+                System.err.flush();
+                System.exit(DEVICE_ERROR_EXIT_CODE);
+            }
+        }
+    }
+
+    private static void validateEmbeddings(List<float[]> embeddings, int expectedCount, String requestId) {
+        if (embeddings == null) {
+            throw new IllegalStateException("Encoder returned null batch embeddings");
+        }
+        if (embeddings.size() != expectedCount) {
+            throw new IllegalStateException("Encoder returned " + embeddings.size()
+                    + " embedding(s) for " + expectedCount + " text(s)");
+        }
+        for (int i = 0; i < embeddings.size(); i++) {
+            validateEmbedding(embeddings.get(i), "batch request " + requestId + " row " + i);
+        }
+    }
+
+    private static void validateEmbedding(float[] embedding, String label) {
+        if (embedding == null || embedding.length == 0) {
+            throw new IllegalStateException("Encoder returned null or empty embedding for " + label);
+        }
+        double magnitude = 0.0;
+        for (float value : embedding) {
+            if (!Float.isFinite(value)) {
+                throw new IllegalStateException("Encoder returned non-finite embedding value for " + label);
+            }
+            magnitude += (double) value * value;
+        }
+        if (!Double.isFinite(magnitude) || magnitude <= MIN_EMBEDDING_MAGNITUDE) {
+            throw new IllegalStateException("Encoder returned zero-magnitude embedding for " + label);
         }
     }
 
@@ -1303,56 +1597,98 @@ public class EmbeddingSubprocessMain {
     }
 
     /**
-     * Warmup DSP plans at key bucket sizes so the planner has pre-built
-     * execution plans for the most common RAG chunk lengths.
-     * Each bucket triggers one SLOT_BY_SLOT → FREEZE cycle (~<1s each on GPU).
-     * Buckets that fail warmup are logged as warnings — the plan will be built
-     * on-demand at first use instead.
+     * Warm the SINGLE max-shape DSP plan the encoder runs.
+     *
+     * <p>SameDiff's {@code DynamicShapePlanExecutor} compiles one plan per unique input shape
+     * {@code [batchSize, seqLen]}, and each compiled plan "protects" ~674 model DataBuffers for its
+     * lifetime. The encoder now pins every forward pass to a single fixed shape
+     * {@code [maxRows, seqHardCap]} (see {@code GenericDenseSameDiffEncoder.fixedForwardRows}), so
+     * exactly ONE plan is ever needed — smaller inputs pad up to it and reuse it. We therefore warm
+     * just that one shape: one plan, one workspace, no on-demand recompilation during a crawl.</p>
+     *
+     * <p>(Previously this warmed a 3×3 grid {@code {128,256,512} × {1,16,64}} — 9 plans, each
+     * retaining its own workspace (~22 GB steady-state), and the 64×512 entry forced an oversized
+     * forward pass that OOM-killed the subprocess.) Warmup failure is non-fatal: the plan compiles
+     * on first real use.</p>
      */
     private static void warmupDspBuckets(GenericDenseSameDiffEncoder denseEncoder) {
-        // Target the buckets that cover typical RAG chunk sizes (200-500 tokens).
-        // We don't warmup 64 (too small to matter) or 1024+ (risk OOM on smaller GPUs).
-        int[] warmupBuckets = {128, 256, 512};
+        // The one shape fixed-shape inference always runs: [maxRows x seqHardCap].
+        int maxRows = Math.max(1, denseEncoder.plannedMaxRows());
+        int maxSeq = Math.max(1, denseEncoder.getMaxSequenceLength());
+        // Dummy text long enough to fill the seq hard cap even if pad-to-max is ever disabled (~maxSeq/1.3 words).
+        int wordCount = (int) (maxSeq / 1.3) + 10;
+        StringBuilder sb = new StringBuilder(wordCount * 8);
+        for (int w = 0; w < wordCount; w++) {
+            sb.append("warmup ");
+        }
+        String dummyText = sb.toString();
 
-        sendLog("INFO", "DspWarmup", "Pre-warming DSP plans for " + warmupBuckets.length +
-                " bucket sizes: 128, 256, 512");
-        sendProgress("LOADING_MODEL", 85, "Warming DSP plans", "Pre-building execution plans...");
+        sendLog("INFO", "DspWarmup", "Pre-warming the single max-shape DSP plan [" + maxRows + " x " + maxSeq + "]");
+        sendProgress("LOADING_MODEL", 90, "Warming DSP plan", "Compiling the [" + maxRows + " x " + maxSeq + "] plan...");
 
-        for (int i = 0; i < warmupBuckets.length; i++) {
-            int bucket = warmupBuckets[i];
-            try {
-                int progressPct = 85 + ((i + 1) * 5); // 90, 95, 100 but capped below
-                sendProgress("LOADING_MODEL", Math.min(progressPct, 98),
-                        "Warming DSP plans", "Building plan for seq_len=" + bucket);
-
-                // Generate dummy text that tokenizes to approximately `bucket` tokens.
-                // Average English word → ~1.3 subword tokens, so we need ~bucket/1.3 words.
-                // Using "warmup " (single token per word roughly) repeated.
-                int wordCount = (int) (bucket / 1.3) + 10;
-                StringBuilder sb = new StringBuilder(wordCount * 8);
-                for (int w = 0; w < wordCount; w++) {
-                    sb.append("warmup ");
-                }
-                String dummyText = sb.toString();
-
-                long start = System.currentTimeMillis();
-                float[] result = denseEncoder.encode(dummyText);
-                long elapsed = System.currentTimeMillis() - start;
-
-                if (result != null && result.length > 0) {
-                    sendLog("INFO", "DspWarmup",
-                            "DSP plan warmed for bucket=" + bucket + " in " + elapsed + "ms");
-                } else {
-                    sendLog("WARN", "DspWarmup",
-                            "Warmup returned empty result for bucket=" + bucket);
-                }
-            } catch (Exception e) {
-                sendLog("WARN", "DspWarmup",
-                        "Warmup failed for bucket=" + bucket + ": " + e.getMessage());
-                logger.warn("DSP warmup failed for bucket={}: {}", bucket, e.getMessage());
+        try {
+            long start = System.currentTimeMillis();
+            List<String> batch = new ArrayList<>(maxRows);
+            for (int b = 0; b < maxRows; b++) {
+                batch.add(dummyText);
             }
+            List<float[]> results = denseEncoder.encodeBatch(batch);
+            long elapsed = System.currentTimeMillis() - start;
+            if (results != null && !results.isEmpty() && results.get(0) != null) {
+                sendLog("INFO", "DspWarmup", "DSP plan ready: [" + maxRows + " x " + maxSeq + "] (" + elapsed + "ms)");
+            } else {
+                sendLog("WARN", "DspWarmup", "Warmup returned empty for [" + maxRows + " x " + maxSeq + "]");
+            }
+        } catch (Exception e) {
+            if (isDeviceLevelError(e)) {
+                String msg = DEVICE_FATAL_PREFIX + " DSP warmup encountered device-level CUDA error for ["
+                        + maxRows + " x " + maxSeq + "]: " + e.getMessage()
+                        + " — CUDA context is poisoned, embedding lane cannot serve requests. Exiting with code "
+                        + DEVICE_ERROR_EXIT_CODE + " for bounded restart handling.";
+                logger.error(msg, e);
+                sendLog("ERROR", "DspWarmup", msg);
+                System.err.flush();
+                System.exit(DEVICE_ERROR_EXIT_CODE);
+            }
+            sendLog("WARN", "DspWarmup", "Warmup failed for [" + maxRows + " x " + maxSeq + "]: " + e.getMessage());
+            logger.warn("DSP warmup failed for [{} x {}]: {}", maxRows, maxSeq, e.getMessage());
         }
 
-        sendLog("INFO", "DspWarmup", "DSP bucket warmup complete");
+        sendLog("INFO", "DspWarmup", "DSP plan warmup complete (1 plan)");
+    }
+
+    static boolean isRecoverableEmbeddingValidationFailure(Throwable t) {
+        if (t == null) {
+            return false;
+        }
+        String msg = t.getMessage();
+        if (msg != null) {
+            String lower = msg.toLowerCase();
+            if (lower.contains("encoder returned null")
+                    || lower.contains("encoder returned non-finite embedding value")
+                    || lower.contains("encoder returned zero-magnitude embedding")
+                    || (lower.contains("encoder returned") && lower.contains("embedding(s)"))) {
+                return true;
+            }
+        }
+        return isRecoverableEmbeddingValidationFailure(t.getCause());
+    }
+
+    /**
+     * Returns true if the exception (or any cause chain) indicates a device-level CUDA error
+     * that poisons the CUDA context and prevents all subsequent device operations.
+     */
+    private static boolean isDeviceLevelError(Throwable t) {
+        if (t == null) return false;
+        String msg = t.getMessage();
+        if (msg != null && (
+                msg.contains("error code [700]")
+                || msg.contains("illegal memory access")
+                || msg.contains("DEVICE] allocation failed")
+                || msg.contains("cudaStreamSynchronize error")
+                || msg.contains("cudaErrorIllegalAddress"))) {
+            return true;
+        }
+        return isDeviceLevelError(t.getCause());
     }
 }

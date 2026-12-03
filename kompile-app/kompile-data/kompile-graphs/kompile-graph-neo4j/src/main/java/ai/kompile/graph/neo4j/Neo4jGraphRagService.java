@@ -37,6 +37,7 @@ import org.springframework.util.StringUtils;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -55,7 +56,7 @@ public class Neo4jGraphRagService implements GraphRagService {
 
     // Per-conversation entity tracking
     private final Map<String, SessionEntityState> sessionEntities = new ConcurrentHashMap<>();
-    private final java.util.concurrent.atomic.AtomicInteger turnCounter = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final AtomicInteger turnCounter = new AtomicInteger(0);
 
     private static final Pattern ENTITY_MENTION_PATTERN = Pattern.compile(
             "\\b(that|the|this|those)\\s+(company|person|organization|place|product|event|ceo|founder|manager)\\b",
@@ -68,6 +69,28 @@ public class Neo4jGraphRagService implements GraphRagService {
             RETURN node.description AS context, node.title AS title, node.id AS entityId, labels(node) AS labels, score
             """;
 
+    private static final String INVALID_QUERY_MESSAGE = "Please provide a valid query.";
+    private static final String INVALID_EMBEDDING_MESSAGE = "Error generating query embedding. Please try again.";
+
+    private static float[] toHostFloatVector(INDArray array) {
+        long length = array.length();
+        if (length > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("INDArray too large to materialize as float[]: " + length);
+        }
+        if (array.elementWiseStride() == 1) {
+            return array.data().getFloatsAt(array.offset(), (int) length);
+        }
+        INDArray copy = null;
+        try {
+            copy = array.dup('c');
+            return copy.data().getFloatsAt(copy.offset(), (int) length);
+        } finally {
+            if (copy != null && !copy.wasClosed()) {
+                copy.close();
+            }
+        }
+    }
+
     public Neo4jGraphRagService(Driver neo4jDriver, EmbeddingModel embeddingModel,
                                  LLMChat llmChat, KompileChatMemory chatMemory) {
         this.neo4jDriver = neo4jDriver;
@@ -78,6 +101,10 @@ public class Neo4jGraphRagService implements GraphRagService {
 
     @Override
     public GraphRagResult answerQuery(GraphRagQuery query) {
+        if (query == null || !StringUtils.hasText(query.getQuery())) {
+            return emptyResult(INVALID_QUERY_MESSAGE);
+        }
+
         String conversationId = query.getConversationId();
         int currentTurn = turnCounter.incrementAndGet();
 
@@ -100,15 +127,15 @@ public class Neo4jGraphRagService implements GraphRagService {
             queryVector = embeddingModel.embed(refinedQuery);
         } catch (NullPointerException e) {
             log.warn("Native pointer error during query embedding generation: {}", e.getMessage());
-            return GraphRagResult.builder().answer("Error generating query embedding. Please try again.").formattedContext("").build();
+            return emptyResult(INVALID_EMBEDDING_MESSAGE);
         } catch (RuntimeException e) {
             log.warn("Runtime error during query embedding generation: {}", e.getMessage());
-            return GraphRagResult.builder().answer("Error generating query embedding. Please try again.").formattedContext("").build();
+            return emptyResult(INVALID_EMBEDDING_MESSAGE);
         }
 
-        if (queryVector == null || queryVector.isEmpty() || queryVector.length() == 0) {
-            log.warn("Empty query embedding generated for query: {}", refinedQuery);
-            return GraphRagResult.builder().answer("Error generating query embedding. Please try again.").formattedContext("").build();
+        if (!isUsableQueryVector(queryVector)) {
+            log.warn("Invalid query embedding generated for query: {}", refinedQuery);
+            return emptyResult(INVALID_EMBEDDING_MESSAGE);
         }
 
         // 5. Retrieve context from the graph using vector search
@@ -127,6 +154,32 @@ public class Neo4jGraphRagService implements GraphRagService {
         chatMemory.add(conversationId, List.of(new UserMessage(query.getQuery()), new AssistantMessage(finalAnswer)));
 
         return GraphRagResult.builder().answer(finalAnswer).formattedContext(context).build();
+    }
+
+    private static GraphRagResult emptyResult(String answer) {
+        return GraphRagResult.builder().answer(answer).formattedContext("").build();
+    }
+
+    private static boolean isUsableQueryVector(INDArray queryVector) {
+        if (queryVector == null || queryVector.isEmpty() || queryVector.length() == 0) {
+            return false;
+        }
+
+        final float[] values;
+        try {
+            values = toHostFloatVector(queryVector);
+        } catch (RuntimeException e) {
+            return false;
+        }
+
+        double magnitudeSquared = 0.0;
+        for (float value : values) {
+            if (!Float.isFinite(value)) {
+                return false;
+            }
+            magnitudeSquared += (double) value * value;
+        }
+        return Double.isFinite(magnitudeSquared) && magnitudeSquared > 0.0;
     }
 
     /**
@@ -192,7 +245,7 @@ public class Neo4jGraphRagService implements GraphRagService {
     private String retrieveContextWithEntityTracking(INDArray queryVector, int topK, SessionEntityState entityState) {
         try (Session session = neo4jDriver.session()) {
             List<Record> records = session.run(VECTOR_SEARCH_QUERY,
-                    Values.parameters("topK", topK, "queryVector", queryVector.toFloatVector())).list();
+                    Values.parameters("topK", topK, "queryVector", toHostFloatVector(queryVector))).list();
 
             StringBuilder contextBuilder = new StringBuilder();
             for (Record record : records) {

@@ -29,9 +29,6 @@
     <name>Kompile :: App :: LLM :: Pipeline Language Model</name>
     <description>Language Model implementation powered by Kompile Pipelines.</description>
 
-    <properties>
-    </properties>
-
     <dependencyManagement>
         <dependencies>
             <dependency>
@@ -70,6 +67,28 @@
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-pipelines-steps-samediff</artifactId>
             <version>${project.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>samediff-llm</artifactId>
+        </dependency>
+
+        <!-- Vision-language companion load for staged VLM model sets (vision_encoder.sdz +
+             decoder.sdz beside the staged text model). Image chat turns route through the
+             VLM pipeline; text turns keep the standard GenerationPipeline. -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>samediff-vlm</artifactId>
+        </dependency>
+
+        <!-- Serving reads the source GGUF's own chat template when the staged tokenizer has none.
+             samediff-llm keeps nd4j-ggml test-scoped to stay decoupled from the file format, so it
+             is declared here rather than relied on transitively. -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>nd4j-ggml</artifactId>
+            <version>${nd4j.version}</version>
         </dependency>
 
         <dependency>
@@ -134,6 +153,31 @@
         <dependency>
             <groupId>org.mockito</groupId>
             <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-crawl-graph</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-embedding-anserini</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>${nd4j.backend}</artifactId>
+            <version>${nd4j.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>${nd4j.native.backend}</artifactId>
+            <version>${nd4j.version}</version>
+            <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
             <scope>test</scope>
         </dependency>
         <dependency>

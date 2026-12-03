@@ -1,0 +1,376 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *   distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+.rest-mcp-bridge {
+  padding: 20px;
+  max-width: 1400px;
+  margin: 0 auto;
+}
+
+.header {
+  margin-bottom: 20px;
+}
+
+.header h2 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 500;
+}
+
+.header .subtitle {
+  margin: 5px 0 0 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.main-tabs {
+  background: var(--bg-surface);
+  border-radius: 8px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+.tab-content {
+  padding: 20px;
+}
+
+.toolbar {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 20px;
+  align-items: center;
+}
+
+.toolbar .context-info {
+  flex: 1;
+  color: var(--text-secondary);
+}
+
+.bridge-list,
+.mapping-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 20px;
+}
+
+.bridge-card,
+.mapping-card,
+.discovered-card {
+  transition: box-shadow 0.2s, transform 0.2s;
+}
+
+.bridge-card:hover,
+.mapping-card:hover,
+.discovered-card:hover {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  transform: translateY(-2px);
+}
+
+.bridge-card.selected {
+  border: 2px solid #3f51b5;
+}
+
+.bridge-card mat-card-header mat-icon,
+.mapping-card mat-card-header mat-icon,
+.discovered-card mat-card-header mat-icon {
+  font-size: 32px;
+  width: 40px;
+  height: 40px;
+}
+
+.direction-icon {
+  font-size: 18px !important;
+  width: 18px !important;
+  height: 18px !important;
+  vertical-align: middle;
+  margin-right: 4px;
+}
+
+.bridge-info {
+  margin: 10px 0;
+}
+
+.info-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 13px;
+}
+
+.info-label {
+  color: var(--text-secondary);
+  min-width: 70px;
+}
+
+.info-item code {
+  font-family: var(--font-family-monospace);
+  background: var(--bg-surface-elevated);
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.stats {
+  display: flex;
+  gap: 15px;
+  margin-top: 10px;
+}
+
+.stat {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.stat mat-icon {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+
+.mapping-details {
+  margin: 10px 0;
+}
+
+.detail-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 13px;
+}
+
+.detail-label {
+  color: var(--text-secondary);
+  min-width: 100px;
+}
+
+.detail-row code {
+  font-family: var(--font-family-monospace);
+  background: var(--bg-surface-elevated);
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.params {
+  margin-top: 10px;
+}
+
+mat-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.delete-action {
+  color: #f44336 !important;
+}
+
+.empty-state {
+  text-align: center;
+  padding: 60px 20px;
+  color: var(--text-secondary);
+  grid-column: 1 / -1;
+}
+
+.empty-state mat-icon {
+  font-size: 64px;
+  width: 64px;
+  height: 64px;
+  color: var(--text-tertiary);
+}
+
+.empty-state p {
+  margin: 20px 0 10px 0;
+  font-size: 16px;
+}
+
+.empty-state .hint {
+  font-size: 14px;
+  color: var(--text-tertiary);
+  margin: 0 0 20px 0;
+}
+
+/* Discover Section */
+.discover-section {
+  max-width: 800px;
+}
+
+.discover-section h3 {
+  margin: 0 0 10px 0;
+  font-size: 18px;
+}
+
+.discover-section .hint {
+  color: var(--text-secondary);
+  font-size: 14px;
+  margin-bottom: 20px;
+}
+
+.discover-form {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  margin-bottom: 30px;
+}
+
+.mode-toggle {
+  align-self: flex-start;
+}
+
+.url-field {
+  width: 100%;
+}
+
+.discovered-results {
+  margin-top: 30px;
+}
+
+.results-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 15px;
+}
+
+.results-header h4 {
+  margin: 0;
+}
+
+.discovered-card {
+  margin-bottom: 15px;
+}
+
+.warning-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #ff9800;
+  font-size: 14px;
+  margin-top: 15px;
+}
+
+.warning-hint mat-icon {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+
+/* Built-in Tools Section */
+.builtin-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.builtin-tools-results {
+  margin-top: 30px;
+}
+
+.builtin-tools-results .results-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 15px;
+}
+
+.builtin-tools-results .header-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.builtin-tool-card {
+  margin-bottom: 15px;
+  transition: box-shadow 0.2s, transform 0.2s;
+}
+
+.builtin-tool-card:hover {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  transform: translateY(-2px);
+}
+
+.builtin-tool-card mat-card-header mat-icon {
+  font-size: 32px;
+  width: 40px;
+  height: 40px;
+}
+
+.tool-details {
+  margin: 10px 0;
+}
+
+.tool-details .detail-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+.tool-details .detail-label {
+  color: var(--text-secondary);
+  min-width: 100px;
+}
+
+.tool-details code {
+  font-family: var(--font-family-monospace);
+  background: var(--bg-surface-elevated);
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.required-indicator {
+  color: #f44336;
+  font-weight: bold;
+  margin-left: 2px;
+}
+
+.builtin-empty {
+  padding: 40px 20px;
+}
+
+.builtin-empty mat-icon {
+  font-size: 48px;
+  width: 48px;
+  height: 48px;
+  color: #3f51b5;
+  opacity: 0.5;
+}
+
+/* Material overrides */
+::ng-deep .success-snackbar {
+  background: #4caf50 !important;
+  color: white !important;
+}
+
+::ng-deep .error-snackbar {
+  background: #f44336 !important;
+  color: white !important;
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .bridge-list,
+  .mapping-list {
+    grid-template-columns: 1fr;
+  }
+}

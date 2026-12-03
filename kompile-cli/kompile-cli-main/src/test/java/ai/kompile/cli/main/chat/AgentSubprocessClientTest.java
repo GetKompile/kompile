@@ -1,6 +1,15 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.main.chat.config.AgentSubprocessClient;
+
+import ai.kompile.cli.main.chat.config.AttachmentInput;
+import ai.kompile.cli.main.chat.config.ConnectivityEvent;
+import ai.kompile.cli.main.chat.config.FailureKind;
+import ai.kompile.cli.main.chat.config.ProviderActivityListener;
+import ai.kompile.cli.main.chat.config.ReplayedToolCallInput;
+import ai.kompile.cli.main.chat.config.TokenCountResult;
+import ai.kompile.cli.main.chat.config.ToolCallOutput;
+import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -185,12 +194,36 @@ class AgentSubprocessClientTest {
                     "Should parse assistant text from Codex item.completed, got: " + result.text);
             assertTrue(captured.toString().contains("Hello from codex"),
                     "Should print Codex assistant text to stdout, got: " + captured);
-            assertEquals(12, result.inputTokens);
+            assertEquals(7, result.inputTokens);
             assertEquals(7, result.outputTokens);
             assertEquals(5, result.cacheReadTokens);
 
         } finally {
             System.setOut(originalOut);
+            client.close();
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void streamChatShouldPreserveCacheOnlyCodexUsage() throws Exception {
+        String script = "cat > /dev/null; " +
+                "echo '{\"type\":\"thread.started\",\"thread_id\":\"codex-session\"}'; " +
+                "echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"Cached\"}}'; " +
+                "echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5,\"cached_input_tokens\":5,\"output_tokens\":0}}'";
+
+        TestableSubprocessClient client = new TestableSubprocessClient(
+                "codex", System.getProperty("user.dir"), new ObjectMapper(),
+                "/bin/bash", "-c", script);
+
+        try {
+            DirectLlmClient.StreamResult result = client.streamChat(
+                    "test", null, null, null, null);
+
+            assertEquals(0, result.inputTokens);
+            assertEquals(0, result.outputTokens);
+            assertEquals(5, result.cacheReadTokens);
+        } finally {
             client.close();
         }
     }
@@ -246,8 +279,8 @@ class AgentSubprocessClientTest {
             assertEquals("Done", result.text);
             assertTrue(captured.toString().contains("BUILD SUCCESS"),
                     "Should print Codex command output, got: " + captured);
-            assertTrue(captured.toString().contains("[tool: exec exit 0]"),
-                    "Should print Codex tool completion status, got: " + captured);
+            assertTrue(captured.toString().contains("✓"),
+                    "Should print Codex tool completion row (renderer ✓), got: " + captured);
         } finally {
             System.setOut(originalOut);
             client.close();
@@ -327,8 +360,8 @@ class AgentSubprocessClientTest {
             assertEquals("Done", result.text);
             assertTrue(captured.toString().contains("one\ntwo"),
                     "Should print OpenCode tool output, got: " + captured);
-            assertTrue(captured.toString().contains("[tool: bash exit 0]"),
-                    "Should print OpenCode tool completion status, got: " + captured);
+            assertTrue(captured.toString().contains("Bash"),
+                    "Should print OpenCode tool completion row (prettified Bash), got: " + captured);
             assertEquals(3, result.inputTokens);
             assertEquals(2, result.outputTokens);
             assertEquals(1, result.cacheReadTokens);
@@ -431,6 +464,27 @@ class AgentSubprocessClientTest {
                 pi.commandFor("hello"));
         assertEquals(List.of("/usr/bin/opencode", "run", "--format", "json"),
                 opencode.commandFor("hello"));
+    }
+
+    /** The agent CLI takes plain text, so a turn with an attachment fails instead of running without it. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void attachmentsAreRefusedRatherThanDroppedFromThePlainTextTurn() throws Exception {
+        TestableSubprocessClient client = new TestableSubprocessClient(
+                "test-agent", System.getProperty("user.dir"), new ObjectMapper(), "/bin/cat");
+        try {
+            assertFalse(client.supportsAttachments(null));
+            DirectLlmClient.StreamResult result = client.streamChat("describe it", null, null, null, null,
+                    List.of(new AttachmentInput(
+                            "/tmp/page.png", "image/png", true, "cGFnZQ==", null)));
+
+            assertTrue(result.failed, result.text);
+            assertTrue(result.text.contains("plain text"), result.text);
+            assertFalse(result.text.contains("describe it"),
+                    "the turn must not reach the agent without its attachment: " + result.text);
+        } finally {
+            client.close();
+        }
     }
 
     /**

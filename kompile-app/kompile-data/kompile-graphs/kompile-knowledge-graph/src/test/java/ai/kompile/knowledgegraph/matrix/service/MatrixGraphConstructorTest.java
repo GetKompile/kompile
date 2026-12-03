@@ -15,7 +15,9 @@
  */
 package ai.kompile.knowledgegraph.matrix.service;
 
+import ai.kompile.core.crawl.graph.GraphExtractionValidationPolicy;
 import ai.kompile.core.embeddings.EmbeddingModel;
+import ai.kompile.core.graphrag.GraphConstructor.ExtractionTaskContext;
 import ai.kompile.core.graphrag.model.Entity;
 import ai.kompile.core.graphrag.model.Graph;
 import ai.kompile.core.graphrag.model.Relationship;
@@ -42,7 +44,6 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.IOException;
-import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -106,7 +107,7 @@ class MatrixGraphConstructorTest {
                 ]
                 """;
 
-        assertFalse(isAgentErrorResponse(response));
+        assertFalse(constructor.isAgentErrorResponse(response));
     }
 
     @Test
@@ -115,13 +116,7 @@ class MatrixGraphConstructorTest {
         String response = "Warning: Basic terminal detected. Error when talking to Gemini API "
                 + "TerminalQuotaError: You have exhausted your capacity on this model.";
 
-        assertTrue(isAgentErrorResponse(response));
-    }
-
-    private boolean isAgentErrorResponse(String response) throws Exception {
-        Method method = MatrixGraphConstructor.class.getDeclaredMethod("isAgentErrorResponse", String.class);
-        method.setAccessible(true);
-        return (boolean) method.invoke(constructor, response);
+        assertTrue(constructor.isAgentErrorResponse(response));
     }
 
     // ── constructGraphFromDocs — basic entity/relationship extraction ──────────
@@ -221,7 +216,7 @@ class MatrixGraphConstructorTest {
             // Entity IDs are used as-is from the LLM response (no doc prefix added)
             verify(graphStore).addEdge(anyString(),
                     eq("e1"), eq("e2"),
-                    eq(0.9), eq("WORKS_AT"), eq(false));
+                    eq(0.9), eq("WORKS_AT"), eq(false), eq("WORKS_AT"));
         }
 
         @Test
@@ -257,10 +252,10 @@ class MatrixGraphConstructorTest {
         @Test
         @DisplayName("continues processing when one document batch fails LLM extraction")
         void continuesOnDocumentFailure() {
-            // The production code batches documents by character budget (BATCH_PROMPT_MAX_CHARS = 120_000).
-            // To ensure doc1 and doc2 are in separate batches, make doc1's text exceed 120k chars.
+            // The production code batches documents by character budget (BATCH_PROMPT_MAX_CHARS = 3_000_000).
+            // To ensure doc1 and doc2 are in separate batches, make doc1's text exceed 3M chars.
             // First batch (doc1) throws, second batch (doc2) succeeds.
-            String longText = "x".repeat(121_000); // exceeds 120_000-char budget
+            String longText = "x".repeat(3_001_000); // exceeds 3_000_000-char budget
             when(callResponseSpec.content())
                     .thenThrow(new RuntimeException("LLM timeout"))
                     .thenReturn(VALID_LLM_RESPONSE);
@@ -296,11 +291,13 @@ class MatrixGraphConstructorTest {
         }
 
         @Test
-        @DisplayName("returns empty graph when LLM response contains non-JSON surrounding text that confuses the parser")
+        @DisplayName("extracts entity from codex transcript that has non-graph JSON and an echoed result block")
         void extractsGraphJsonFromCodexTranscript() {
-            // The current production parseExtractionResponse uses indexOf('{') to lastIndexOf('}'),
-            // which grabs from the first '{' (in "Non-graph config object: {...}") through the last '}',
-            // producing a mangled string that fails JSON parsing → empty graph returned.
+            // parseExtractionResponse uses indexOf("{\"entities\"") to skip preamble/tool-call lines,
+            // then substring from there to lastIndexOf('}') — which reaches the end of the echoed
+            // second JSON block. Jackson's readValue (FAIL_ON_TRAILING_TOKENS disabled by default)
+            // stops at the end of the first valid JSON object and ignores trailing content,
+            // so the entity is successfully extracted despite the "tokens used" echo suffix.
             String transcript = """
                     Reading additional input from stdin...
                     OpenAI Codex v0.135.0
@@ -323,10 +320,12 @@ class MatrixGraphConstructorTest {
             RetrievedDoc doc = new RetrievedDoc("doc1", "KAA methodology text", Map.of());
             Graph result = constructor.constructGraphFromDocs(List.of(doc), null, null);
 
-            // Production extracts from first '{' to last '}', spanning non-JSON prefix text;
-            // the resulting substring is not valid JSON so parsing fails and an empty graph is returned.
-            assertTrue(result.getEntities().isEmpty(),
-                    "When transcript has a non-JSON prefix, the parser fails and returns empty graph");
+            // The parser locates {"entities"... in the codex response line, takes the substring
+            // to lastIndexOf('}') (which spans the echoed block), then Jackson reads the first
+            // complete JSON object and ignores trailing content → 1 entity extracted.
+            assertEquals(1, result.getEntities().size(),
+                    "Parser should extract the entity from the codex response line");
+            assertEquals("KAA", result.getEntities().get(0).getTitle());
         }
 
         @Test
@@ -367,11 +366,11 @@ class MatrixGraphConstructorTest {
         void usesDefaultWeightWhenNull() {
             String noWeight = """
                     {"entities": [
-                      {"id": "e1", "title": "A", "label": "X"},
-                      {"id": "e2", "title": "B", "label": "Y"}
+                      {"id": "e1", "title": "A", "label": "X", "description": "First entity"},
+                      {"id": "e2", "title": "B", "label": "Y", "description": "Second entity"}
                     ],
                     "relationships": [
-                      {"source": "e1", "target": "e2", "type": "REL"}
+                      {"source": "e1", "target": "e2", "type": "REL", "description": "A relates to B"}
                     ]}
                     """;
             when(callResponseSpec.content()).thenReturn(noWeight);
@@ -381,16 +380,16 @@ class MatrixGraphConstructorTest {
             RetrievedDoc doc = new RetrievedDoc("doc1", "text", Map.of());
             constructor.constructGraphFromDocs(List.of(doc), null, null);
 
-            verify(graphStore).addEdge(anyString(), anyString(), anyString(), eq(1.0), eq("REL"), eq(false));
+            verify(graphStore).addEdge(anyString(), anyString(), anyString(), eq(1.0), eq("REL"), eq(false), eq("REL"));
         }
 
         @Test
-        @DisplayName("uses default RELATED_TO type when relationship type is null")
-        void usesDefaultRelationTypeWhenNull() {
+        @DisplayName("rejects relationship when its required type is null")
+        void rejectsRelationTypeWhenNull() {
             String noType = """
                     {"entities": [
-                      {"id": "e1", "title": "A", "label": "X"},
-                      {"id": "e2", "title": "B", "label": "Y"}
+                      {"id": "e1", "title": "A", "label": "X", "description": "First entity"},
+                      {"id": "e2", "title": "B", "label": "Y", "description": "Second entity"}
                     ],
                     "relationships": [
                       {"source": "e1", "target": "e2", "description": "related"}
@@ -401,9 +400,11 @@ class MatrixGraphConstructorTest {
             when(graphStore.loadGraph(anyString())).thenReturn(Optional.empty());
 
             RetrievedDoc doc = new RetrievedDoc("doc1", "text", Map.of());
-            constructor.constructGraphFromDocs(List.of(doc), null, null);
+            Graph result = constructor.constructGraphFromDocs(List.of(doc), null, null);
 
-            verify(graphStore).addEdge(anyString(), anyString(), anyString(), eq(1.0), eq("RELATED_TO"), eq(false));
+            assertTrue(result.getRelationships().isEmpty());
+            verify(graphStore, never()).addEdge(
+                    anyString(), anyString(), anyString(), anyDouble(), anyString(), anyBoolean(), any());
         }
     }
 
@@ -506,7 +507,9 @@ class MatrixGraphConstructorTest {
             var result = constructor.constructGraphWithId(List.of(doc), null, null, null);
 
             assertNotNull(result.graphId());
-            assertTrue(result.graphId().startsWith("graph-"));
+            // Per-fact-sheet segmentation: a null factSheetId maps to the stable default graph id
+            // (no more random "graph-<uuid>" ids, so writes land in the graph reads will look in).
+            assertEquals(MatrixKnowledgeGraphService.graphIdForFactSheet(null), result.graphId());
             assertNotNull(result.graph());
             assertEquals(2, result.graph().getEntities().size());
         }
@@ -551,6 +554,256 @@ class MatrixGraphConstructorTest {
         }
 
         @Test
+        @DisplayName("places bounded partition and graph state before the authoritative shard")
+        void includesBoundedTaskAndGraphContext() {
+            when(callResponseSpec.content()).thenReturn(
+                    "{\"entities\": [], \"relationships\": []}");
+            String source = "North forecast is approved by the Finance Lead.";
+            ExtractionTaskContext task = new ExtractionTaskContext(
+                    "job-7:partition-acme:chunk-4",
+                    "partition-acme",
+                    "partition-corpus-v1:abc123",
+                    List.of("Acme", "North forecast"),
+                    "chunk-4",
+                    "SEMANTIC",
+                    "matched Acme and forecast",
+                    0.91,
+                    "graph-revision-3",
+                    "entity[acme] Acme | entity[forecast] North forecast");
+
+            constructor.constructGraphFromDocs(
+                    List.of(new RetrievedDoc("chunk-4", source, Map.of())),
+                    null,
+                    SchemaEnforcementMode.NONE,
+                    true,
+                    true,
+                    null,
+                    task);
+
+            ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+            verify(requestSpec).user(promptCaptor.capture());
+            String prompt = promptCaptor.getValue();
+            assertTrue(prompt.contains("- partition: partition-acme"));
+            assertTrue(prompt.contains("- corpusSnapshot: partition-corpus-v1:abc123"));
+            assertTrue(prompt.contains("- discoveryChannel: SEMANTIC"));
+            assertTrue(prompt.contains("entity[acme] Acme"));
+            assertTrue(prompt.contains("context may guide identity reuse but is never proof"));
+            assertTrue(prompt.contains("PHASE 1 OF 2 — ENTITY IDENTIFICATION ONLY"));
+            assertTrue(prompt.contains("Begin with the exact lowercase characters {\"entities\":["));
+            assertTrue(prompt.contains("Entity label VALUES use precise UPPERCASE_WITH_UNDERSCORES"));
+            assertTrue(prompt.contains("JSON property names remain lowercase"));
+            assertFalse(prompt.contains("Use precise UPPERCASE_WITH_UNDERSCORES entity labels"),
+                    "label-value casing must not look like an instruction to uppercase JSON keys");
+            assertTrue(prompt.contains("exactly {\"entities\":[]}"));
+            assertTrue(prompt.contains("Do not emit a \"relationships\" key"));
+            assertTrue(prompt.contains("MUST be a JSON object"));
+            assertTrue(prompt.indexOf("TASK CONTEXT") < prompt.indexOf("\nSOURCE TEXT:\n"));
+            assertTrue(prompt.contains(source));
+        }
+
+        @Test
+        @DisplayName("normalizes partition labels and expands only unambiguous source-grounded subjects")
+        void normalizesPartitionEntitiesBeforeValidation() {
+            when(callResponseSpec.content()).thenReturn(
+                    """
+                    {"entities":[
+                      {"id":"1","title":"Maya","label":"REAL-WORLD ENTITY","description":""},
+                      {"id":"2","title":"EMEA","label":"GEOGRAPHIC REGION","description":""},
+                      {"id":"3","title":"ERIN","label":"REAL-TIME ENTITY","description":""}
+                    ]}
+                    """,
+                    "{\"relationships\":[]}");
+            String source = "Maya submitted the EMEA forecast to Erin for approval.";
+            ExtractionTaskContext task = new ExtractionTaskContext(
+                    "task", "partition", "snapshot", List.of("Maya", "EMEA forecast", "Erin"),
+                    "chunk", "SEED", "matched subjects", 1.0, "in-run:0:0", "(none)");
+
+            Graph graph = constructor.constructGraphFromDocs(
+                    List.of(new RetrievedDoc("chunk", source, Map.of())),
+                    null,
+                    SchemaEnforcementMode.NONE,
+                    true,
+                    true,
+                    null,
+                    task);
+
+            assertEquals(Set.of("Maya", "EMEA forecast", "Erin"), graph.getEntities().stream()
+                    .map(Entity::getTitle).collect(java.util.stream.Collectors.toSet()));
+            assertTrue(graph.getEntities().stream()
+                    .allMatch(entity -> entity.getType().matches("[A-Z][A-Z0-9_]*")));
+            assertTrue(graph.getEntities().stream()
+                    .allMatch(entity -> entity.getDescription() != null
+                            && !entity.getDescription().isBlank()));
+            verify(requestSpec, times(2)).user(anyString());
+        }
+
+        @Test
+        @DisplayName("partitions entities first and gives relationships only engine-fixed ids")
+        void partitionsEntitiesBeforeRelationshipsWithFixedIds() {
+            String snapshot = "partition-corpus-v1:fixed-id-test";
+            String aliceId = stableEntityId(snapshot, "Alice", "PERSON");
+            String acmeId = stableEntityId(snapshot, "Acme Corp", "ORGANIZATION");
+            when(callResponseSpec.content()).thenReturn(
+                    """
+                    {"entities":[
+                      {"id":"temporary-a","title":"Alice","label":"PERSON","description":"A person"},
+                      {"id":"temporary-b","title":"Acme Corp","label":"ORGANIZATION","description":"A company"}
+                    ]}
+                    """,
+                    """
+                    {"relationships":[
+                      {"source":"%s","target":"%s","type":"WORKS_AT","description":"Alice works at Acme Corp"}
+                    ]}
+                    """.formatted(aliceId, acmeId));
+            String source = "Alice works at Acme Corp.";
+            ExtractionTaskContext task = new ExtractionTaskContext(
+                    "job-1:partition-people:chunk-1",
+                    "partition-people",
+                    snapshot,
+                    List.of("Alice"),
+                    "chunk-1",
+                    "SEED",
+                    "matched Alice",
+                    1.0,
+                    "in-run:0:0",
+                    "(no prior entities are available; resolve identities from the source text)");
+
+            Graph graph = constructor.constructGraphFromDocs(
+                    List.of(new RetrievedDoc("chunk-1", source, Map.of())),
+                    null,
+                    SchemaEnforcementMode.NONE,
+                    true,
+                    true,
+                    null,
+                    task);
+
+            assertEquals(Set.of(aliceId, acmeId), graph.getEntities().stream()
+                    .map(Entity::getId).collect(java.util.stream.Collectors.toSet()));
+            assertEquals(1, graph.getRelationships().size());
+            assertEquals(aliceId, graph.getRelationships().get(0).getSource());
+            assertEquals(acmeId, graph.getRelationships().get(0).getTarget());
+
+            ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
+            verify(requestSpec, times(2)).user(prompts.capture());
+            String entityPrompt = prompts.getAllValues().get(0);
+            String relationPrompt = prompts.getAllValues().get(1);
+            assertTrue(entityPrompt.contains("PHASE 1 OF 2 — ENTITY IDENTIFICATION ONLY"));
+            assertTrue(relationPrompt.contains("PHASE 2 OF 2 — RELATIONSHIP IDENTIFICATION ONLY"));
+            assertTrue(relationPrompt.contains(aliceId));
+            assertTrue(relationPrompt.contains(acmeId));
+            assertFalse(relationPrompt.contains("temporary-a"));
+            assertFalse(relationPrompt.contains("temporary-b"));
+            assertTrue(relationPrompt.contains("Do not emit an \"entities\" key"));
+            assertTrue(relationPrompt.contains("never copy either candidate's entity label or category"));
+            assertTrue(relationPrompt.contains("type\" MUST name the source-grounded predicate/action"));
+            assertTrue(relationPrompt.contains(source));
+        }
+
+        @Test
+        @DisplayName("rejects an entity label copied into the relationship type")
+        void rejectsEntityLabelAsRelationshipType() {
+            String snapshot = "partition-corpus-v1:predicate-test";
+            String aliceId = stableEntityId(snapshot, "Alice", "PERSON");
+            String acmeId = stableEntityId(snapshot, "Acme Corp", "ORGANIZATION");
+            when(callResponseSpec.content()).thenReturn(
+                    """
+                    {"entities":[
+                      {"id":"left","title":"Alice","label":"PERSON","description":"A person"},
+                      {"id":"right","title":"Acme Corp","label":"ORGANIZATION","description":"A company"}
+                    ]}
+                    """,
+                    """
+                    {"relationships":[
+                      {"source":"%s","target":"%s","type":"PERSON","description":"Alice works at Acme Corp"}
+                    ]}
+                    """.formatted(aliceId, acmeId));
+            ExtractionTaskContext task = new ExtractionTaskContext(
+                    "task", "partition", snapshot, List.of("Alice"), "chunk",
+                    "SEED", "matched Alice", 1.0, "in-run:0:0", "(none)");
+
+            Graph graph = constructor.constructGraphFromDocs(
+                    List.of(new RetrievedDoc("chunk", "Alice works at Acme Corp.", Map.of())),
+                    null,
+                    SchemaEnforcementMode.NONE,
+                    true,
+                    true,
+                    null,
+                    task);
+
+            assertEquals(2, graph.getEntities().size());
+            assertTrue(graph.getRelationships().isEmpty());
+            verify(requestSpec, times(2)).user(anyString());
+        }
+
+        @Test
+        @DisplayName("preserves validated entities when the independent relationship phase fails")
+        void preservesEntitiesWhenRelationshipPhaseFails() {
+            when(callResponseSpec.content()).thenReturn(
+                    """
+                    {"entities":[
+                      {"id":"left","title":"Alice","label":"PERSON","description":"A person"},
+                      {"id":"right","title":"Acme Corp","label":"ORGANIZATION","description":"A company"}
+                    ]}
+                    """,
+                    """
+                    {"relationships":[
+                      {"source":"invented-left","target":"invented-right","type":"WORKS_AT","description":"unsupported ids"}
+                    ]}
+                    """);
+            ExtractionTaskContext task = new ExtractionTaskContext(
+                    "task", "partition", "snapshot", List.of("Alice"), "chunk",
+                    "SEED", "matched Alice", 1.0, "in-run:0:0", "(none)");
+
+            Graph graph = constructor.constructGraphFromDocs(
+                    List.of(new RetrievedDoc("chunk", "Alice works at Acme Corp.", Map.of())),
+                    null,
+                    SchemaEnforcementMode.NONE,
+                    true,
+                    true,
+                    null,
+                    task);
+
+            assertEquals(2, graph.getEntities().size());
+            assertTrue(graph.getRelationships().isEmpty());
+            verify(requestSpec, times(2)).user(anyString());
+        }
+
+        @Test
+        @DisplayName("reuses an existing graph id only when the entity phase selects it")
+        void reusesSelectedExistingGraphId() {
+            when(callResponseSpec.content()).thenReturn(
+                    """
+                    {"entities":[
+                      {"id":"acme","title":"Acme Corp","label":"ORGANIZATION","description":"A company"}
+                    ]}
+                    """,
+                    "{\"relationships\":[]}");
+            ExtractionTaskContext task = new ExtractionTaskContext(
+                    "task", "partition", "snapshot", List.of("Acme"), "chunk",
+                    "SEED", "matched Acme", 1.0, "in-run:1:0",
+                    "ENTITIES:\n- id=acme | title=Acme Corp | type=ORGANIZATION\n");
+
+            Graph graph = constructor.constructGraphFromDocs(
+                    List.of(new RetrievedDoc("chunk", "Acme Corp issued the memo.", Map.of())),
+                    null,
+                    SchemaEnforcementMode.NONE,
+                    true,
+                    true,
+                    null,
+                    task);
+
+            assertEquals(1, graph.getEntities().size());
+            assertEquals("acme", graph.getEntities().get(0).getId());
+        }
+
+        private String stableEntityId(String scope, String title, String label) {
+            String seed = scope + "|" + title.toLowerCase(java.util.Locale.ROOT) + "|"
+                    + label.toLowerCase(java.util.Locale.ROOT);
+            return "entity-" + java.util.UUID.nameUUIDFromBytes(
+                    seed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+
+        @Test
         @DisplayName("includes schema node types in prompt when schema is provided")
         void includesSchemaInPrompt() {
             GraphSchema schema = new GraphSchema();
@@ -578,6 +831,90 @@ class MatrixGraphConstructorTest {
             assertTrue(prompt.contains("KNOWS"), "Prompt should include schema relationship types");
             assertTrue(prompt.contains("A human being"), "Prompt should include schema descriptions");
         }
+
+        @Test
+        @DisplayName("uses validation signatures without semantic example facts")
+        void usesValidationSignaturesWithoutSemanticExampleFacts() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .relationPatterns(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"))
+                    .build();
+            constructor.configureValidation(policy);
+
+            GraphSchema schema = new GraphSchema();
+            schema.setPatterns(policy.getRelationPatterns());
+            when(callResponseSpec.content()).thenReturn(
+                    "{\"entities\": [], \"relationships\": []}");
+            when(graphStore.createGraph(anyString(), isNull())).thenReturn(new AdjacencyMatrixGraph());
+            when(graphStore.loadGraph(anyString())).thenReturn(Optional.empty());
+
+            constructor.constructGraphFromDocs(
+                    List.of(new RetrievedDoc("doc1", "No graph facts.", Map.of())),
+                    schema,
+                    null);
+
+            ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+            verify(requestSpec).user(promptCaptor.capture());
+            String prompt = promptCaptor.getValue();
+            assertTrue(prompt.contains("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"));
+            assertTrue(prompt.contains("{\"entities\":[],\"relationships\":[]}"));
+            assertFalse(prompt.contains("John"));
+            assertFalse(prompt.contains("Acme"));
+        }
+    }
+
+    @Test
+    @DisplayName("ignores non-contract top-level commentary without discarding valid graph JSON")
+    void ignoresUnknownTopLevelMetadata() {
+        when(callResponseSpec.content()).thenReturn("""
+                {
+                  "entities": [
+                    {"id":"e","title":"AMER forecast June","label":"EMAIL_MESSAGE","description":"Email"},
+                    {"id":"p","title":"Sarah Chen","label":"PERSON","description":"Sender"}
+                  ],
+                  "relationships": [
+                    {"source":"e","target":"p","type":"SENT_BY","description":"Email was sent by Sarah"}
+                  ],
+                  "metadata": "unrequested model commentary"
+                }
+                """);
+
+        Graph result = constructor.constructGraphFromDocs(
+                List.of(new RetrievedDoc("doc1", "text", Map.of())), null, null,
+                true, true, null);
+
+        assertEquals(2, result.getEntities().size());
+        assertEquals(1, result.getRelationships().size());
+    }
+
+    @Test
+    @DisplayName("rejects parseable output with schema-invalid relationship endpoints")
+    void rejectsSchemaInvalidRelationshipEndpoints() {
+        GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                .relationPatterns(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"))
+                .build();
+        constructor.configureValidation(policy);
+        when(callResponseSpec.content()).thenReturn("""
+                {
+                  "entities": [
+                    {"id":"p","title":"Finance Lead","label":"PERSON","description":"A finance lead"},
+                    {"id":"f","title":"North Forecast","label":"REGIONAL_FORECAST","description":"A forecast"}
+                  ],
+                  "relationships": [
+                    {"source":"p","target":"f","type":"APPROVED_BY","description":"Approval","confidence":0.9}
+                  ]
+                }
+                """);
+        when(graphStore.createGraph(anyString(), isNull())).thenReturn(new AdjacencyMatrixGraph());
+        when(graphStore.loadGraph(anyString())).thenReturn(Optional.empty());
+
+        Graph result = constructor.constructGraphFromDocs(
+                List.of(new RetrievedDoc("doc1", "text", Map.of())),
+                new GraphSchema(null, null, policy.getRelationPatterns()),
+                null);
+
+        assertTrue(result.getEntities().isEmpty());
+        assertTrue(result.getRelationships().isEmpty());
+        verify(graphStore, never()).addNode(anyString(), any());
     }
 
     // ── convertToGraph ───────────────────────────────────────────────────────
@@ -634,8 +971,8 @@ class MatrixGraphConstructorTest {
             String batchResponse = """
                     {
                       "entities": [
-                        {"id": "alice", "title": "Alice", "label": "PERSON"},
-                        {"id": "bob",   "title": "Bob",   "label": "PERSON"}
+                        {"id": "alice", "title": "Alice", "label": "PERSON", "description": "A person named Alice"},
+                        {"id": "bob",   "title": "Bob",   "label": "PERSON", "description": "A person named Bob"}
                       ],
                       "relationships": []
                     }""";

@@ -17,9 +17,12 @@
 package ai.kompile.crawl.graph;
 
 import ai.kompile.core.crawl.graph.*;
+import ai.kompile.core.graphrag.GraphConstants;
+import ai.kompile.core.graphrag.maintenance.GraphMaintenanceService;
 import ai.kompile.core.loaders.DocumentLoader;
 import ai.kompile.core.loaders.DocumentSourceDescriptor;
 import ai.kompile.core.llm.chat.LLMChat;
+import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import org.junit.jupiter.api.*;
 import org.mockito.*;
 import org.springframework.ai.document.Document;
@@ -75,6 +78,8 @@ class GraphExtractionEndToEndTest {
     @SpyBean private CrawlRuntimeConfigManager runtimeConfigManager;
     @MockBean private CrawlSourceLoadingService sourceLoadingService;
     @MockBean private LLMChat llmChat;
+    @MockBean private KnowledgeGraphService knowledgeGraphService;
+    @MockBean private GraphMaintenanceService graphMaintenanceService;
 
     // Plain (non-bean) mocks for the LLM call chain and the loader the source service bridges to.
     private final DocumentLoader loader = mock(DocumentLoader.class);
@@ -102,8 +107,33 @@ class GraphExtractionEndToEndTest {
         when(sourceLoadingService.loadSources(any(), anyInt(), any())).thenAnswer(inv ->
                 new ArrayList<>(List.of(
                         new CrawlSourceLoadingService.SourceLoadResult(0, "test", loader.load(anyDescriptor, null)))));
-        when(llmChat.prompt(anyString())).thenReturn(requestSpec);
+        when(llmChat.prompt(anyString())).thenAnswer(invocation -> {
+            String prompt = invocation.getArgument(0);
+            return isCorpusSchemaPrompt(prompt) ? emptyCorpusSchemaResponse() : requestSpec;
+        });
         when(requestSpec.call()).thenReturn(callResponseSpec);
+    }
+
+    private static boolean isCorpusSchemaPrompt(String prompt) {
+        return prompt != null
+                && prompt.contains("AUTHORITATIVE EXISTING SCHEMA")
+                && prompt.contains("CORPUS PASSAGES");
+    }
+
+    private static LLMChat.ChatClientRequestSpec emptyCorpusSchemaResponse() {
+        LLMChat.CallResponseSpec response = mock(LLMChat.CallResponseSpec.class);
+        when(response.content()).thenReturn(
+                "{\"nodeTypes\":[],\"relationshipTypes\":[],\"patterns\":[]}");
+        LLMChat.ChatClientRequestSpec request = mock(LLMChat.ChatClientRequestSpec.class);
+        when(request.call()).thenReturn(response);
+        return request;
+    }
+
+    private static String extractionPrompt(ArgumentCaptor<String> captor) {
+        return captor.getAllValues().stream()
+                .filter(prompt -> !isCorpusSchemaPrompt(prompt))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No graph extraction prompt was submitted"));
     }
 
     // ──────────────────────────────────────────────────────────────────
@@ -245,7 +275,9 @@ class GraphExtractionEndToEndTest {
                 .name("multi-doc merge")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
+                        .entityTypes(List.of("PERSON", "ORGANIZATION", "LOCATION"))
+                        .relationshipTypes(List.of(
+                                "WORKS_AT", "HEADQUARTERED_IN", "PRESENTED_AT"))
                         .entityResolution(true)
                         .minConfidence(0.0)
                         .build())
@@ -291,7 +323,6 @@ class GraphExtractionEndToEndTest {
                 .name("no-resolution")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityResolution(false)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -301,6 +332,110 @@ class GraphExtractionEndToEndTest {
 
         assertEquals(2, job.getResultGraph().getEntities().size(),
                 "Without resolution, both Alice entities should remain");
+    }
+
+    @Test
+    @DisplayName("Multi-chunk path: two docs with DIFFERENT source paths are NOT grouped — entities attributed independently")
+    void chunksPerPrompt_crossDocumentBoundary_neverMixed() throws Exception {
+        // Two chunks from DIFFERENT source documents → with the fix they must NOT be grouped.
+        // Each gets its own LLM call → entity resolution OFF → 2 distinct Alice entities.
+        Map<String, Object> metaA = Map.of(GraphConstants.META_SOURCE_PATH, "/data/doc_a.txt");
+        Map<String, Object> metaB = Map.of(GraphConstants.META_SOURCE_PATH, "/data/doc_b.txt");
+        when(loader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
+                new Document("Doc A: Alice from Alpha Corp.", metaA),
+                new Document("Doc B: Alice from Beta Corp.", metaB)
+        ));
+
+        // Enable chunksPerPrompt=2 so that without the fix the docs WOULD be grouped
+        CrawlRuntimeConfigManager.CrawlRuntimeConfig cfg = CrawlRuntimeConfigManager.CrawlRuntimeConfig.defaults();
+        cfg.retainResultGraph = true;
+        cfg.graphExtractionChunksPerPrompt = 2;
+        doReturn(cfg).when(runtimeConfigManager).refreshRuntimeConfig();
+
+        String r1 = buildJson(
+                List.of(entity("e1", "Alice", "PERSON", "From Alpha", 0.9)),
+                List.of()
+        );
+        String r2 = buildJson(
+                List.of(entity("e2", "Alice", "PERSON", "From Beta", 0.88)),
+                List.of()
+        );
+        // Separate per-doc calls expected (one per source document).
+        when(callResponseSpec.content()).thenReturn(r1, r2);
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+                .name("cross-doc boundary")
+                .sources(List.of(fileSource("docs")))
+                .graphExtraction(GraphExtractionConfig.builder()
+                        .entityResolution(false)
+                        .minConfidence(0.0)
+                        .build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+        awaitCompletion(job);
+
+        // Without the fix (docs grouped): only 1 LLM call → only r1 consumed → 1 entity
+        // With the fix (docs separated):  2 LLM calls → r1 and r2 consumed → 2 entities
+        assertEquals(2, job.getEntitiesExtracted().get(),
+                "Each source document must produce its own entity (cross-doc boundary respected)");
+    }
+
+    @Test
+    @DisplayName("Multi-chunk path: one doc's LLM returns empty — errorCount increments only for that doc")
+    void chunksPerPrompt_perDocErrorCounting() throws Exception {
+        // Two docs from DIFFERENT source paths → each gets its own LLM call.
+        // Doc B's call returns empty → errorCount += 1 only; doc A still succeeds.
+        Map<String, Object> metaA = Map.of(GraphConstants.META_SOURCE_PATH, "/data/ok_doc.txt");
+        Map<String, Object> metaB = Map.of(GraphConstants.META_SOURCE_PATH, "/data/bad_doc.txt");
+        when(loader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
+                new Document("Good doc: Carol at Microsoft.", metaA),
+                new Document("Bad doc: will fail.", metaB)
+        ));
+
+        // chunksPerPrompt=2 so the old code would group these; the fix keeps them separate
+        CrawlRuntimeConfigManager.CrawlRuntimeConfig cfg = CrawlRuntimeConfigManager.CrawlRuntimeConfig.defaults();
+        cfg.retainResultGraph = true;
+        cfg.graphExtractionChunksPerPrompt = 2;
+        doReturn(cfg).when(runtimeConfigManager).refreshRuntimeConfig();
+
+        String goodResponse = buildJson(
+                List.of(entity("e1", "Carol", "PERSON", "Employee", 0.9)),
+                List.of()
+        );
+
+        when(llmChat.prompt(anyString())).thenAnswer(inv -> {
+            String prompt = inv.getArgument(0);
+            if (isCorpusSchemaPrompt(prompt)) {
+                return emptyCorpusSchemaResponse();
+            }
+            LLMChat.CallResponseSpec resp = mock(LLMChat.CallResponseSpec.class);
+            if (prompt.contains("Good doc") || prompt.contains("Carol")) {
+                when(resp.content()).thenReturn(goodResponse);
+            } else {
+                when(resp.content()).thenReturn(""); // blank = extraction failure for bad_doc
+            }
+            LLMChat.ChatClientRequestSpec spec = mock(LLMChat.ChatClientRequestSpec.class);
+            when(spec.call()).thenReturn(resp);
+            return spec;
+        });
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+                .name("per-doc error count")
+                .sources(List.of(fileSource("docs")))
+                .graphExtraction(GraphExtractionConfig.builder()
+                        .entityResolution(false)
+                        .minConfidence(0.0)
+                        .build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+        awaitCompletion(job);
+
+        // Carol from the good doc must be extracted
+        assertEquals(1, job.getEntitiesExtracted().get(),
+                "Good doc entity must be extracted independently of bad doc failure");
+        // Job must still complete (not FAILED)
+        assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get(),
+                "Job must COMPLETE even when one doc fails extraction");
     }
 
     @Test
@@ -325,7 +460,7 @@ class GraphExtractionEndToEndTest {
                 .name("case-insensitive test")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
+                        .entityTypes(List.of("TECHNOLOGY"))
                         .entityResolution(true)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -361,8 +496,13 @@ class GraphExtractionEndToEndTest {
                 .name("type-matters test")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityResolution(true)
+                        .validationPolicy(
+                                validationPolicyWithout(
+                                        GraphExtractionValidationPolicy
+                                                .ENTITY_NAME_TYPE_CONSISTENCY
+                                )
+                        )
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
@@ -450,7 +590,32 @@ class GraphExtractionEndToEndTest {
                 List.of(relation("e1", "e1", "CALLS", "Calls itself", 0.85))
         ));
 
-        UnifiedCrawlJob job = startJobWithGraph(null);
+        UnifiedCrawlJob job =
+                service.startJob(
+                        UnifiedCrawlRequest.builder()
+                                .name("self-referencing relationship")
+                                .sources(
+                                        List.of(
+                                                fileSource("docs")
+                                        )
+                                )
+                                .graphExtraction(
+                                        GraphExtractionConfig.builder()
+                                                .validationPolicy(
+                                                        validationPolicyWithout(
+                                                                GraphExtractionValidationPolicy
+                                                                        .RELATION_SELF_LOOP
+                                                        )
+                                                )
+                                                .build()
+                                )
+                                .vectorIndex(
+                                        VectorIndexConfig.builder()
+                                                .enabled(false)
+                                                .build()
+                                )
+                                .build()
+                );
         awaitCompletion(job);
 
         assertEquals(1, job.getEntitiesExtracted().get());
@@ -486,7 +651,6 @@ class GraphExtractionEndToEndTest {
                 .name("confidence filter")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .minConfidence(0.7)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -522,7 +686,6 @@ class GraphExtractionEndToEndTest {
                 .name("high threshold")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .minConfidence(0.99)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -577,7 +740,7 @@ class GraphExtractionEndToEndTest {
                 + "],\"relations\":[]}";
         when(callResponseSpec.content()).thenReturn(json);
 
-        UnifiedCrawlJob job = startJobWithGraph(null);
+        UnifiedCrawlJob job = startJobWithGraph(List.of("TECHNOLOGY", "ORGANIZATION"));
         awaitCompletion(job);
 
         assertEquals(3, job.getEntitiesExtracted().get());
@@ -682,7 +845,6 @@ class GraphExtractionEndToEndTest {
                 .name("custom prompt test")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityTypes(List.of("TREATMENT", "DISEASE", "SYMPTOM"))
                         .customPrompt("Extract medical entities only. Ignore non-medical terms.")
                         .build())
@@ -693,8 +855,8 @@ class GraphExtractionEndToEndTest {
 
         // Verify LLM was called with a prompt that includes custom instructions
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
-        verify(llmChat).prompt(promptCaptor.capture());
-        String prompt = promptCaptor.getValue();
+        verify(llmChat, atLeastOnce()).prompt(promptCaptor.capture());
+        String prompt = extractionPrompt(promptCaptor);
         assertTrue(prompt.contains("TREATMENT"));
         assertTrue(prompt.contains("DISEASE"));
         assertTrue(prompt.contains("SYMPTOM"));
@@ -713,7 +875,6 @@ class GraphExtractionEndToEndTest {
                 .name("rel types test")
                 .sources(List.of(fileSource("docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .relationshipTypes(List.of("WORKS_AT", "MANAGES", "REPORTS_TO"))
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -723,8 +884,8 @@ class GraphExtractionEndToEndTest {
         Thread.sleep(500);
 
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
-        verify(llmChat).prompt(promptCaptor.capture());
-        String prompt = promptCaptor.getValue();
+        verify(llmChat, atLeastOnce()).prompt(promptCaptor.capture());
+        String prompt = extractionPrompt(promptCaptor);
         assertTrue(prompt.contains("WORKS_AT"));
         assertTrue(prompt.contains("MANAGES"));
         assertTrue(prompt.contains("REPORTS_TO"));
@@ -734,8 +895,29 @@ class GraphExtractionEndToEndTest {
     // HELPERS
     // ──────────────────────────────────────────────────────────────────
 
+    private static GraphExtractionValidationPolicy validationPolicyWithout(
+            String validatorId) {
+
+        List<String> enabled =
+                new ArrayList<>(
+                        GraphExtractionValidationPolicy
+                                .defaultValidatorIds()
+                );
+
+        if (!enabled.remove(validatorId)) {
+            throw new IllegalArgumentException(
+                    "Validator is not enabled by default: "
+                            + validatorId
+            );
+        }
+
+        return GraphExtractionValidationPolicy.builder()
+                .enabledValidators(enabled)
+                .build();
+    }
+
     private UnifiedCrawlJob startJobWithGraph(List<String> entityTypes) {
-        GraphExtractionConfig.GraphExtractionConfigBuilder gc = GraphExtractionConfig.builder().enabled(true);
+        GraphExtractionConfig.GraphExtractionConfigBuilder gc = GraphExtractionConfig.builder();
         if (entityTypes != null) gc.entityTypes(entityTypes);
 
         return service.startJob(UnifiedCrawlRequest.builder()

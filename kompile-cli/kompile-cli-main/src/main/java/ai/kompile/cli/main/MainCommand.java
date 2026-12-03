@@ -16,22 +16,32 @@
 
 package ai.kompile.cli.main;
 
+import ai.kompile.utils.NativeLibraryResolver;
+import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.cli.main.a2a.A2ACommand;
+import ai.kompile.cli.main.auth.AuthCommand;
 import ai.kompile.cli.main.app.AppCommand;
 import ai.kompile.cli.main.chat.ChatCommand;
+import ai.kompile.cli.main.chat.CrawlCommand;
 import ai.kompile.cli.main.chat.EnforcerCommand;
 import ai.kompile.cli.main.chat.LiteChatCommand;
 import ai.kompile.cli.main.chat.PassthroughCommand;
+import ai.kompile.cli.main.chat.ProcessesCommand;
 import ai.kompile.cli.main.chat.ResumeAllCommand;
 import ai.kompile.cli.main.chat.ResumeCommand;
 import ai.kompile.cli.main.chat.SessionCommand;
+import ai.kompile.cli.main.chat.SessionRestartLauncher;
 import ai.kompile.cli.main.chat.exec.ExecCommand;
 import ai.kompile.cli.main.chat.harness.HarnessCommand;
 import ai.kompile.cli.main.chat.harness.eval.EvalCommand;
 import ai.kompile.cli.main.chat.skill.SkillsCommand;
 import ai.kompile.cli.main.codeindex.CodeIndexCommand;
 import ai.kompile.cli.main.coordination.EditCoordinatorCommand;
+import ai.kompile.cli.main.mcp.McpCommand;
 import ai.kompile.cli.main.mcp.McpStdioCommand;
+import ai.kompile.cli.main.extensions.CliExtensionDiscovery;
+import ai.kompile.cli.main.extensions.ExtensionCommand;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.build.BuildMain;
 import ai.kompile.cli.main.build.DeployCommand;
 import ai.kompile.cli.main.build.InitProjectCommand;
@@ -40,18 +50,28 @@ import ai.kompile.cli.main.config.ConfigMain;
 import ai.kompile.cli.main.configure.ConfigureCommand;
 import ai.kompile.cli.main.graph.GraphCommand;
 import ai.kompile.cli.main.install.InstallMain;
+import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.kclaw.KclawCommand;
 import ai.kompile.cli.main.knowledge.KnowledgeCommand;
 import ai.kompile.cli.main.manage.ManageComponents;
+import ai.kompile.cli.main.models.LocalModelsCommand;
+import ai.kompile.cli.main.onboarding.ExplainCommand;
+import ai.kompile.cli.main.onboarding.OnboardCommand;
+import ai.kompile.cli.main.sources.SourcesCommand;
 import ai.kompile.cli.main.pipeline.PipelineMain;
 import ai.kompile.cli.main.project.ProjectCommand;
 import ai.kompile.cli.main.run.RunCommand;
 import ai.kompile.cli.main.sdk.SdkMain;
 import ai.kompile.cli.main.serve.DaemonCommand;
 import ai.kompile.cli.main.serve.ServeCommand;
+import ai.kompile.cli.main.status.StatusCommand;
+import ai.kompile.cli.main.sync.SyncCommand;
+import ai.kompile.cli.main.telemetry.TelemetryCommand;
+import ai.kompile.cli.main.usage.UsageCommand;
 import ai.kompile.cli.main.uninstall.UnInstallMain;
 import ai.kompile.cli.main.cloud.CloudCommand;
 import ai.kompile.cli.main.web.WebCommand;
+import ai.kompile.cli.common.logs.RetentionSweeper;
 import ai.kompile.cli.plugin.api.CliCommandRegistrar;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,16 +79,22 @@ import picocli.CommandLine;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.ServiceLoader;
 import java.util.concurrent.Callable;
 
 @CommandLine.Command(name = "kompile",
         subcommands = {
                 Info.class,
+                UpdateCommand.class,
                 Bootstrap.class,
                 Init.class,
+                ExplainCommand.class,
+                OnboardCommand.class,
+                SourcesCommand.class,
                 ConfigureCommand.class,
                 ConfigMain.class,
+                AuthCommand.class,
                 BuildMain.class,
                 KompileApplicationBuilder.BuildKompileAppCommand.class,
                 InitProjectCommand.class,
@@ -77,13 +103,16 @@ import java.util.concurrent.Callable;
                 InstallMain.class,
                 UnInstallMain.class,
                 ManageComponents.class,
+                LocalModelsCommand.class,
                 SdkMain.class,
                 PipelineMain.class,
                 // Chat and agent commands
                 ChatCommand.class,
+                CrawlCommand.class,
                 ExecCommand.class,
                 LiteChatCommand.class,
                 SessionCommand.class,
+                ProcessesCommand.class,
                 PassthroughCommand.class,
                 ResumeCommand.class,
                 ResumeAllCommand.class,
@@ -98,14 +127,23 @@ import java.util.concurrent.Callable;
                 KnowledgeCommand.class,
                 KclawCommand.class,
                 // Infrastructure commands
+                McpCommand.class,
                 McpStdioCommand.class,
+                ExtensionCommand.class,
                 ServeCommand.class,
                 DaemonCommand.class,
                 CodeIndexCommand.class,
                 EditCoordinatorCommand.class,
                 WebCommand.class,
                 RunCommand.class,
-                CloudCommand.class
+                CloudCommand.class,
+                StatusCommand.class,
+                SyncCommand.class,
+                ai.kompile.cli.main.sync.PeerCommand.class,
+                BlobStoreCommand.class,
+                TelemetryCommand.class,
+                UsageCommand.class,
+                DoctorCommand.class
         },
         mixinStandardHelpOptions = true,
         versionProvider = VersionProvider.class,
@@ -134,6 +172,71 @@ public class MainCommand implements Callable<Integer> {
 
 
     public static void main(String...args) {
+        // Resolve OS mount symlinks in user.home (e.g. Bazzite /home -> /var/home) before
+        // any subsystem reads System.getProperty("user.home") or initializes log paths.
+        ai.kompile.cli.common.KompileHome.normalizeUserHomeProperty();
+        // Native-provider PreToolUse hooks need only the deterministic policy, not CLI/JNI startup.
+        if (args.length == 1 && ai.kompile.cli.main.chat.enforcer.ShellMandateHook.ARGUMENT.equals(args[0])) {
+            System.exit(ai.kompile.cli.main.chat.enforcer.ShellMandateHook.run(System.in, System.err));
+            return;
+        }
+        // Claude Code Stop hook: hold the turn open until the agent has called memory.
+        if (args.length == 1 && ai.kompile.cli.main.chat.enforcer.MemoryResponseHook.ARGUMENT.equals(args[0])) {
+            System.exit(ai.kompile.cli.main.chat.enforcer.MemoryResponseHook.run(System.in, System.err));
+            return;
+        }
+        // Must run before any org.jline.utils.AttributedString use anywhere in the
+        // process (JLine reads this property once, in a static initializer) —
+        // see configureJLineRendering() for why.
+        configureJLineRendering();
+
+        String[] effectiveArgs;
+        try {
+            // Same-terminal replacements start after command cleanup. Peer
+            // replacements still wait for the old owner to finish shutdown.
+            effectiveArgs = SessionRestartLauncher.prepareStartupArguments(args);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            System.err.println("Session restart interrupted while waiting for the previous process to exit.");
+            System.exit(1);
+            return;
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            System.err.println("Session restart failed: " + e.getMessage());
+            System.exit(1);
+            return;
+        }
+
+        configureStartupLogging();
+
+        // The native CLI owns folder-local model subprocesses. Route the embedding child before
+        // normal CLI bootstrap so re-executing this binary cannot accidentally enter picocli or
+        // contact a model-staging service.
+        if (isEmbeddingSubprocessRequest(effectiveArgs)) {
+            dispatchEmbeddingSubprocess(Arrays.copyOfRange(effectiveArgs, 1, effectiveArgs.length));
+            return;
+        }
+
+        // Native payloads are deliberately excluded from every Graal image and from the
+        // slim JVM cli-harness. Only resolve JavaCPP/ND4J native libraries when running in
+        // a native image or when the local-runtime companion is on the classpath.
+        if (ai.kompile.utils.NativeImageInfo.isRunningInNativeImage()
+                || InstalledCliExtensions.isLocalRuntimePresent()) {
+            NativeLibraryResolver.bootstrapCoreOrThrow();
+        }
+
+        // Automatic log retention for process output (agent/subprocess/crawl runs).
+        // Transcripts are intentionally excluded and handled separately. Bounded and
+        // best-effort: never throws, and rate-limited by an internal stamp file.
+        RetentionSweeper.runAtStartup();
+
+        // Per-session scratch (conversations/<id>/tmp) from the /tmp write-ban redirect:
+        // best-effort aged sweep, rate-limited like the log sweep above. Never throws.
+        ai.kompile.cli.common.gc.SessionTmpGcTarget.sweepAtStartup();
+
+        // Non-blocking, cached startup update check for interactive CLI commands.
+        // Skips non-TTY, JSON/protocol modes, and commands that handle notices in their own TUI.
+        UpdateCheckNotifier.runForCliCommand(effectiveArgs, System.console() != null);
+
         CommandLine commandLine = new CommandLine(new MainCommand());
 
         // Discover and register plugin commands via ServiceLoader
@@ -146,21 +249,24 @@ public class MainCommand implements Callable<Integer> {
             }
         }
 
-        // Add delegation subcommands for federated CLIs (kompile-model, kompile-agent, kompile-lite)
-        commandLine.addSubcommand("model", new DelegatingCommand("kompile-model",
-                "Model lifecycle management (list, download, convert, export, import)."));
-        commandLine.addSubcommand("agent", new DelegatingCommand("kompile-agent",
-                "Agent and workflow management (workflow, task, channel, session, chat)."));
-        commandLine.addSubcommand("lite", new DelegatingCommand("kompile-lite",
-                "Kompile Lite self-contained chat + RAG + Graph RAG application."));
+        // Process packages contribute metadata/proxies only; they never load Java code
+        // into a native host. Keep management usable to remove a broken selected package.
+        CliExtensionDiscovery.registerCommands(commandLine,
+                isExtensionManagementRequest(effectiveArgs) ? CliExtensionDiscovery.discover()
+                        : InstalledCliExtensions.discover());
 
         int exitCode;
         try {
-            exitCode = commandLine.execute(args);
+            exitCode = commandLine.execute(effectiveArgs);
         } catch (NoClassDefFoundError e) {
             // Shade plugin classloader can lose picocli inner classes during shutdown
             exitCode = 0;
         }
+        // Release the parsed command graph before any fallback restart supervisor blocks.
+        commandLine = null;
+        // A requested reset starts a fresh process on the inherited terminal only
+        // after execute() has returned through normal chat/session cleanup.
+        exitCode = SessionRestartLauncher.finishRestart(exitCode);
         // Always terminate the JVM explicitly — do NOT fall through to a bare return
         // on exit code 0. Long-running commands (mcp-stdio, chat) start non-daemon
         // background threads (file watcher, ambient gardener, semantic memory, async
@@ -172,6 +278,80 @@ public class MainCommand implements Callable<Integer> {
         // System.exit() still runs the registered shutdown hooks (which persist
         // session/coordination state) before reaping the process.
         System.exit(exitCode);
+    }
+
+    static boolean isExtensionManagementRequest(String[] args) {
+        return args != null && args.length > 0 && "extension".equals(args[0]);
+    }
+
+    static boolean isEmbeddingSubprocessRequest(String[] args) {
+        return args != null && args.length > 0 && "--subprocess=embedding".equals(args[0]);
+    }
+
+    private static void dispatchEmbeddingSubprocess(String[] subArgs) {
+        try {
+            Class<?> mainClass = Class.forName(
+                    "ai.kompile.embedding.anserini.subprocess.EmbeddingSubprocessMain");
+            mainClass.getMethod("main", String[].class).invoke(null, (Object) subArgs);
+        } catch (ClassNotFoundException e) {
+            System.err.println("Local embedding subprocess requires kompile-local-runtime. "
+                    + "Install it with: kompile install local-runtime");
+            System.exit(1);
+        } catch (Exception e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            cause.printStackTrace(System.err);
+            System.exit(1);
+        }
+    }
+
+    /**
+     * JLine's {@code AttributedString.toAnsi(Terminal)} substitutes real Unicode
+     * box-drawing characters (e.g. {@code ─}, {@code │}, {@code ╭}) with legacy VT100
+     * "alternate character set" mnemonic bytes (e.g. {@code q}, {@code x}) wrapped in
+     * smacs/rmacs — or, for a "screen"-family TERM, Shift-Out/Shift-In — framing,
+     * whenever a live terminal is attached. Under tmux that framing does not always
+     * survive redraws intact, so the mnemonic bytes render as literal letters instead
+     * of line-drawing glyphs (seen in the /stats panel, /judge status, and the judge
+     * chat activity-view header). Every terminal this CLI targets renders UTF-8
+     * box-drawing directly, so the legacy substitution buys nothing and only risks
+     * this corruption. Disable it via JLine's own opt-out property.
+     */
+    private static void configureJLineRendering() {
+        System.setProperty("org.jline.utils.disableAlternateCharset", "true");
+    }
+
+    /**
+     * Keep routine dependency/bootstrap chatter out of the CLI's user-facing startup
+     * while leaving warnings and errors visible. Set the opt-in property when diagnosing
+     * native loading or other startup behavior.
+     */
+    private static void configureStartupLogging() {
+        if (Boolean.getBoolean("kompile.cli.verbose-startup")) {
+            return;
+        }
+        java.util.logging.Logger rootLogger = java.util.logging.Logger.getLogger("");
+        rootLogger.setLevel(java.util.logging.Level.WARNING);
+        for (java.util.logging.Handler handler : rootLogger.getHandlers()) {
+            handler.setLevel(java.util.logging.Level.WARNING);
+        }
+    }
+
+    /**
+     * Built-in command registrar loaded through the same ServiceLoader SPI used by
+     * external CLI plugins.
+     */
+    public static class BuiltInCommandRegistrar implements CliCommandRegistrar {
+        @Override
+        public void registerCommands(CommandLine mainAppCommandLine) {
+            mainAppCommandLine.addSubcommand("model", new DelegatingCommand("kompile-model",
+                    "Model lifecycle management (list, download, convert, export, import)."));
+            mainAppCommandLine.addSubcommand("agent", new DelegatingCommand("kompile-agent",
+                    "Agent and workflow management (workflow, task, channel, session, chat)."));
+            mainAppCommandLine.addSubcommand("component", new DelegatingCommand("kompile-component",
+                    "Component inventory, status, and configuration queries."));
+            mainAppCommandLine.addSubcommand("lite", new DelegatingCommand("kompile-lite",
+                    "Kompile Lite self-contained chat + RAG + Graph RAG application."));
+        }
     }
 
     /**
@@ -191,6 +371,22 @@ public class MainCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            // Distribution-local binaries win. ComponentRegistry resolves custom
+            // install roots and the running native image's sibling bin/ directory,
+            // while user state remains under ~/.kompile.
+            ComponentRegistry registry = new ComponentRegistry();
+            File distributionBinary = registry.getDistributionBinaryPath(binaryName);
+            if (distributionBinary != null) {
+                return execBinary(distributionBinary);
+            }
+
+            // JVM-only distributions keep the same component names in lib/. Prefer
+            // those jars before falling back to a separately installed executable.
+            File distributionJar = registry.getDistributionJarPath(binaryName);
+            if (distributionJar != null) {
+                return execJar(distributionJar);
+            }
+
             // Search for the binary on PATH
             String path = System.getenv("PATH");
             if (path != null) {
@@ -218,6 +414,37 @@ public class MainCommand implements Callable<Integer> {
             return 1;
         }
 
+        private int execJar(File jar) throws IOException, InterruptedException {
+            String[] childArgs = remainingArgs != null && remainingArgs.length > 0
+                    ? remainingArgs
+                    : new String[]{"--help"};
+            File distributionHome = ComponentRegistry.inferDistributionHome(jar.toPath());
+            int commandPrefixLength = distributionHome == null ? 3 : 4;
+            String[] cmd = new String[childArgs.length + commandPrefixLength];
+            int index = 0;
+            cmd[index++] = JavaRuntimeLocator.javaExecutable();
+            if (distributionHome != null) {
+                cmd[index++] = "-Dkompile.dist.home=" + distributionHome.getAbsolutePath();
+            }
+            cmd[index++] = "-jar";
+            cmd[index++] = jar.getAbsolutePath();
+            System.arraycopy(childArgs, 0, cmd, index, childArgs.length);
+
+            ProcessBuilder pb = new ProcessBuilder(cmd).inheritIO();
+            if (distributionHome != null) {
+                pb.environment().put("KOMPILE_INSTALL_DIR", distributionHome.getAbsolutePath());
+            }
+
+            Process process = pb.start();
+            try {
+                return process.waitFor();
+            } catch (InterruptedException e) {
+                process.destroyForcibly();
+                Thread.currentThread().interrupt();
+                return 1;
+            }
+        }
+
         private int execBinary(File binary) throws IOException, InterruptedException {
             String[] cmd;
             if (remainingArgs != null && remainingArgs.length > 0) {
@@ -230,6 +457,17 @@ public class MainCommand implements Callable<Integer> {
 
             ProcessBuilder pb = new ProcessBuilder(cmd)
                     .inheritIO();
+
+            // A delegated native CLI is a fresh process and cannot inherit Java
+            // system properties or this process's resolved ComponentRegistry. When
+            // the binary belongs to a distribution, carry that concrete root across
+            // the process boundary so the companion cannot silently fall back to
+            // stale artifacts under ~/.kompile.
+            File distributionHome = ComponentRegistry.inferDistributionHome(binary.toPath());
+            if (distributionHome != null) {
+                pb.environment().put("KOMPILE_INSTALL_DIR", distributionHome.getAbsolutePath());
+            }
+
             Process process = pb.start();
             try {
                 return process.waitFor();

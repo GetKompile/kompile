@@ -1,0 +1,418 @@
+<!--
+  ~   Copyright 2025 Kompile Inc.
+  ~
+  ~  Licensed under the Apache License, Version 2.0 (the "License");
+  ~  you may not use this file except in compliance with the License.
+  ~  You may obtain a copy of the License at
+  ~
+  ~  http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~  Unless required by applicable law or agreed to in writing, software
+  ~   distributed under the License is distributed on an "AS IS" BASIS,
+  ~  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~  See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
+
+<div class="developer-hub-container">
+  <!-- Developer Hub Header -->
+  <div class="developer-hub-header">
+    <div class="header-left">
+      <mat-icon class="header-icon">code</mat-icon>
+      <div>
+        <h2>Developer Tools</h2>
+        <p class="header-subtitle">Debug, test, configure, and monitor system components</p>
+      </div>
+    </div>
+  </div>
+
+  <mat-tab-group [(selectedIndex)]="selectedTabIndex" (selectedTabChange)="onTabChange($event)">
+
+    <!-- ── Testers ─────────────────────────────────────────────────────────── -->
+    <mat-tab>
+      <ng-template mat-tab-label>
+        <mat-icon class="tab-icon">science</mat-icon>
+        Testers
+      </ng-template>
+      <div class="tab-content section-content">
+        <mat-tab-group class="inner-tabs">
+          <mat-tab label="RAG Tester">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-rag-tester></app-rag-tester>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Contextual RAG">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-contextual-rag-debug></app-contextual-rag-debug>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Chunking & Loading Test">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-chunking-loader-test></app-chunking-loader-test>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Passthrough Chat">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-passthrough-chat></app-passthrough-chat>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Agent Tasks">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-agent-tasks></app-agent-tasks>
+              </div>
+            </ng-template>
+          </mat-tab>
+        </mat-tab-group>
+      </div>
+    </mat-tab>
+
+    <!-- ── Debuggers ──────────────────────────────────────────────────────── -->
+    <mat-tab>
+      <ng-template mat-tab-label>
+        <mat-icon class="tab-icon">bug_report</mat-icon>
+        Debuggers
+      </ng-template>
+      <div class="tab-content section-content">
+        <mat-tab-group class="inner-tabs">
+          <mat-tab label="OCR Debug">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-ocr-debug></app-ocr-debug>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Eval Debugger">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-eval-debugger></app-eval-debugger>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Evaluation Sets">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-managed-eval></app-managed-eval>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Experiments">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-experiments></app-experiments>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Document Debug">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-document-debugger></app-document-debugger>
+              </div>
+            </ng-template>
+          </mat-tab>
+        </mat-tab-group>
+      </div>
+    </mat-tab>
+
+    <!-- ── Management ────────────────────────────────────────────────────── -->
+    <!--
+      Three named groups inside a single flat mat-tab-group.
+      Index map (matches MGMT_STAGING_TAB_INDEX = 5 in the TS):
+        Ingest & Jobs:
+          0  Index & Search Status
+          1  Ingest History
+          2  Resumable Jobs
+          3  Processing Settings
+          4  Pipeline Schedules
+        Models & GPU:
+          5  Model & Staging          ← ?section=staging lands here
+          6  VLM Management
+          7  GPU Management
+          8  Model Admission
+          9  Model Warmup & Cache
+          10 Training History
+        Ops & Monitoring:
+          11 Job Scheduler
+          12 Monitors
+    -->
+    <mat-tab>
+      <ng-template mat-tab-label>
+        <mat-icon class="tab-icon">settings</mat-icon>
+        Management
+      </ng-template>
+      <div class="tab-content section-content">
+        <mat-tab-group class="inner-tabs management-tabs" #managementInnerTabs>
+
+          <!-- ·· Ingest & Jobs ············································· -->
+          <mat-tab>
+            <ng-template mat-tab-label>
+              <mat-icon class="tab-icon">upload_file</mat-icon>
+              Index &amp; Search Status
+            </ng-template>
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-index-system-status></app-index-system-status>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Ingest History">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-ingest-history></app-ingest-history>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Resumable Jobs">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-job-resume></app-job-resume>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Processing Settings">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-processing-settings></app-processing-settings>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Pipeline Schedules">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-pipeline-schedules></app-pipeline-schedules>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <!-- ·· Models & GPU ··············································· -->
+          <mat-tab label="Model &amp; Staging">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-model-staging></app-model-staging>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="VLM Management">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-vlm-management></app-vlm-management>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="GPU Management">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-gpu-management></app-gpu-management>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Model Admission">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-model-admission></app-model-admission>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Model Warmup &amp; Cache">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-model-warmup-cache></app-model-warmup-cache>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Training History">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-training-history></app-training-history>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Training Launch">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-training-launch></app-training-launch>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Training Dashboard">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <div *ngIf="selectedTrainingJob; else noJobSelected">
+                  <app-training-dashboard [job]="selectedTrainingJob"></app-training-dashboard>
+                </div>
+                <ng-template #noJobSelected>
+                  <div style="padding: 24px; color: var(--mat-sys-on-surface-variant);">
+                    <mat-icon>info</mat-icon>
+                    Select a training job from the Training History tab to view live metrics here.
+                  </div>
+                </ng-template>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="SameDiff LLM Models">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-samediff-llm-models></app-samediff-llm-models>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <!-- ·· Ops & Monitoring ··········································· -->
+          <mat-tab label="Job Scheduler">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-scheduler-dashboard></app-scheduler-dashboard>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+          <mat-tab label="Monitors">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-monitors-manager></app-monitors-manager>
+              </div>
+            </ng-template>
+          </mat-tab>
+
+        </mat-tab-group>
+
+        <!-- Cross-link hints for removed tabs -->
+        <div class="removed-tab-hints">
+          <small class="hint-text">
+            <mat-icon class="hint-icon">info</mat-icon>
+            Enforcer &amp; Project Judge → top-level <strong>Enforcer</strong> tab &nbsp;|&nbsp;
+            Subprocess Config → <strong>Settings → Ingestion Subprocess</strong>
+          </small>
+        </div>
+      </div>
+    </mat-tab>
+
+    <!-- ── SDK ──────────────────────────────────────────────────────────── -->
+    <mat-tab>
+      <ng-template mat-tab-label>
+        <mat-icon class="tab-icon">developer_board</mat-icon>
+        SDK
+      </ng-template>
+      <div class="tab-content section-content">
+        <app-sdk-hub></app-sdk-hub>
+      </div>
+    </mat-tab>
+
+    <!-- ── System ─────────────────────────────────────────────────────────── -->
+    <mat-tab>
+      <ng-template mat-tab-label>
+        <mat-icon class="tab-icon">memory</mat-icon>
+        System
+      </ng-template>
+      <div class="tab-content section-content">
+        <mat-tab-group class="inner-tabs" #systemInnerTabs>
+          <mat-tab label="ND4J Environment">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-nd4j-environment></app-nd4j-environment>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="ND4J Framework">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-nd4j-framework></app-nd4j-framework>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Op Timing">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-op-timing></app-op-timing>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Benchmark Runner">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-benchmark-runner></app-benchmark-runner>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="System Diagnostics">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-system-diagnostics></app-system-diagnostics>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="KV Cache">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-kvcache-dashboard></app-kvcache-dashboard>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Tool Permissions">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-tool-permissions></app-tool-permissions>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Model Scheduler">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-model-scheduler-panel></app-model-scheduler-panel>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Memory &amp; Watchdog">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-memory-watchdog></app-memory-watchdog>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="NDArray Lifecycle">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-lifecycle-tracking></app-lifecycle-tracking>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="Auto Configure">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-auto-configure></app-auto-configure>
+              </div>
+            </ng-template>
+          </mat-tab>
+          <mat-tab label="System Info">
+            <ng-template matTabContent>
+              <div class="inner-tab-content">
+                <app-system-info></app-system-info>
+              </div>
+            </ng-template>
+          </mat-tab>
+        </mat-tab-group>
+      </div>
+    </mat-tab>
+
+  </mat-tab-group>
+</div>

@@ -1,0 +1,153 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *   distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { Injectable } from '@angular/core';
+import { HttpClient, HttpContext } from '@angular/common/http';
+import { BehaviorSubject, Observable, ReplaySubject, of } from 'rxjs';
+import { catchError, tap } from 'rxjs/operators';
+import { environment } from '../../environments/environment';
+import { backendUrl } from './base.service';
+import { SKIP_ERROR_SNACKBAR } from './http-error.interceptor';
+
+export interface AppConfig {
+  appTitle: string;
+  applicationName: string;
+  // White-label branding (optional — a backend that omits these falls back to env defaults).
+  logoUrl?: string;
+  logoAlt?: string;
+  showLogo?: boolean;
+  faviconUrl?: string;
+  /** Backend runtime mode: 'harness' for slim CLI-backed chat webapp, undefined/other for full server. */
+  mode?: string;
+  ragAvailable?: boolean;
+  graphAvailable?: boolean;
+  installHint?: string;
+}
+
+/**
+ * Passive read-only backend mode state populated by {@link ConfigService} when `/api/config`
+ * resolves. Leaf components can check this without injecting `ConfigService` (and without
+ * triggering `/api/config` in isolated HTTP unit tests).
+ */
+let _runtimeBackendMode: string | undefined;
+
+export function isHarnessBackendMode(): boolean {
+  return _runtimeBackendMode === 'harness';
+}
+
+export function setRuntimeBackendModeForTests(mode: string | undefined): void {
+  _runtimeBackendMode = mode;
+}
+
+@Injectable({
+  providedIn: 'root'
+})
+export class ConfigService {
+  private configSubject = new BehaviorSubject<AppConfig>({
+    appTitle: environment.appTitle,
+    applicationName: 'kompile-rag-app',
+    logoUrl: environment.branding.logoUrl,
+    logoAlt: environment.branding.logoAlt,
+    showLogo: environment.branding.showLogo,
+    faviconUrl: environment.branding.faviconUrl
+  });
+  private configLoadedSubject = new ReplaySubject<AppConfig>(1);
+
+  public config$ = this.configSubject.asObservable();
+  /** Emits once `/api/config` has resolved (or fallen back), so shell/views can skip unavailable backend probes. */
+  public configLoaded$ = this.configLoadedSubject.asObservable();
+
+  constructor(private http: HttpClient) {
+    this.loadConfig();
+  }
+
+  /**
+   * Load application configuration from the backend.
+   * Falls back to environment defaults if the API call fails.
+   */
+  loadConfig(): void {
+    this.http.get<AppConfig>(`${environment.apiUrl}/config`, {
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    })
+      .pipe(
+        tap(config => {
+          // Merge backend values over the current defaults so a backend that
+          // omits branding fields doesn't wipe the bundled white-label defaults.
+          const merged = { ...this.configSubject.getValue(), ...config };
+          _runtimeBackendMode = merged.mode;
+          this.configSubject.next(merged);
+          this.configLoadedSubject.next(merged);
+        }),
+        catchError(error => {
+          console.warn('Failed to load app config from backend, using defaults:', error);
+          const fallback = this.configSubject.getValue();
+          this.configLoadedSubject.next(fallback);
+          return of(fallback);
+        })
+      )
+      .subscribe();
+  }
+
+  isHarnessMode(): boolean {
+    return this.configSubject.getValue().mode === 'harness';
+  }
+
+  /**
+   * Get the current application title.
+   */
+  getAppTitle(): string {
+    return this.configSubject.getValue().appTitle;
+  }
+
+  /**
+   * Get the current configuration as an observable.
+   */
+  getConfig(): Observable<AppConfig> {
+    return this.config$;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // K-APP CONFIG (vector store, subprocess, indexing settings)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  getKAppConfig(): Observable<any> {
+    return this.http.get<any>(`${backendUrl}/config/k-app`);
+  }
+
+  updateKAppConfig(config: any): Observable<any> {
+    return this.http.put<any>(`${backendUrl}/config/k-app`, config);
+  }
+
+  resetKAppConfig(): Observable<any> {
+    return this.http.post<any>(`${backendUrl}/config/k-app/reset`, {});
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // SYSTEM HEALTH & INFO
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  getSystemHealth(): Observable<any> {
+    return this.http.get<any>(`${backendUrl}/system/health`);
+  }
+
+  getSystemInfo(): Observable<any> {
+    return this.http.get<any>(`${backendUrl}/system/info`);
+  }
+
+  getSystemComponents(): Observable<any[]> {
+    return this.http.get<any[]>(`${backendUrl}/system/components`);
+  }
+}

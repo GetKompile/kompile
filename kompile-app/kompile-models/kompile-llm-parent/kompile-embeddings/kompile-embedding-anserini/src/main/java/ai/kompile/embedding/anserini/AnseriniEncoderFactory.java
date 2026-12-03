@@ -6,14 +6,19 @@ import io.anserini.encoder.samediff.CosDprDistilSameDiffEncoder;
 import io.anserini.encoder.samediff.GenericDenseSameDiffEncoder;
 import io.anserini.encoder.samediff.SameDiffEncoder;
 import io.anserini.encoder.samediff.VlmImageEncoder;
+import ai.kompile.core.embeddings.EmbeddingModel;
 import ai.kompile.modelmanager.KompileModelManager;
+import ai.kompile.modelmanager.ModelConstants;
+import ai.kompile.modelmanager.ModelDescriptor;
 import ai.kompile.modelmanager.RegistryBasedModelManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -186,6 +191,66 @@ public class AnseriniEncoderFactory {
                 "Model not found: " + modelIdentifier, null, false);
     }
 
+    /** Explicit local-artifact configuration for an in-process generic dense encoder. */
+    public record InProcessEncoderConfig(
+            boolean doLowerCaseAndStripAccents,
+            int maxSequenceLength,
+            boolean addSpecialTokens,
+            boolean normalizeOutput,
+            GenericDenseSameDiffEncoder.PoolingStrategy poolingStrategy,
+            String inputPrefix,
+            int dimensions) {
+
+        public InProcessEncoderConfig {
+            if (maxSequenceLength <= 0) throw new IllegalArgumentException(
+                    "maxSequenceLength must be positive");
+            if (dimensions <= 0) throw new IllegalArgumentException(
+                    "dimensions must be positive");
+            poolingStrategy = poolingStrategy == null
+                    ? GenericDenseSameDiffEncoder.PoolingStrategy.AUTO : poolingStrategy;
+            inputPrefix = inputPrefix == null ? "" : inputPrefix;
+        }
+
+        public static InProcessEncoderConfig multilingualE5Small() {
+            return new InProcessEncoderConfig(
+                    false, 512, true, true,
+                    GenericDenseSameDiffEncoder.PoolingStrategy.MEAN,
+                    "query: ", 384);
+        }
+    }
+
+    /**
+     * Creates an in-process embedding model from explicit project-local artifacts.
+     * No registry, staging service, HTTP transport, or child process participates.
+     */
+    public static EmbeddingModel createInProcessEmbeddingModel(
+            String modelIdentifier,
+            java.nio.file.Path modelPath,
+            java.nio.file.Path tokenizerPath,
+            InProcessEncoderConfig config) throws IOException {
+        java.nio.file.Path model = modelPath.toAbsolutePath().normalize();
+        java.nio.file.Path tokenizer = tokenizerPath.toAbsolutePath().normalize();
+        if (!java.nio.file.Files.isRegularFile(model)) {
+            throw new IOException("Local encoder artifact does not exist: " + model);
+        }
+        if (!java.nio.file.Files.isRegularFile(tokenizer)) {
+            throw new IOException("Local encoder tokenizer does not exist: " + tokenizer);
+        }
+        InProcessEncoderConfig effective = java.util.Objects.requireNonNull(config, "config");
+        SameDiffEncoder<float[]> encoder = new GenericDenseSameDiffEncoder(
+                modelIdentifier, model.toString(), tokenizer.toString(),
+                null, null,
+                effective.doLowerCaseAndStripAccents(),
+                effective.maxSequenceLength(),
+                effective.addSpecialTokens(),
+                effective.normalizeOutput(),
+                effective.poolingStrategy(),
+                effective.inputPrefix(),
+                effective.dimensions());
+        return new InProcessAnseriniEmbeddingModel(
+                modelIdentifier, effective.dimensions(), encoder);
+    }
+
     /**
      * Creates an informative error message based on the configuration state.
      */
@@ -246,10 +311,13 @@ public class AnseriniEncoderFactory {
             String modelIdentifier,
             RegistryBasedModelManager.ModelEntry entry) throws IOException {
 
-        // Get encoder type from registry metadata, or fall back to pattern matching
+        // Get encoder type from registry metadata, or fall back to pattern matching.
+        // Registry JSON often carries encoder_type:null; Jackson's tree conversion can
+        // surface that as a nullish string, which must not override model-id detection.
         EncoderType encoderType;
-        if (entry.metadata != null && entry.metadata.encoderType != null) {
-            encoderType = parseEncoderType(entry.metadata.encoderType);
+        String metadataEncoderType = entry.metadata != null ? normalizeEncoderType(entry.metadata.encoderType) : null;
+        if (metadataEncoderType != null) {
+            encoderType = parseEncoderType(metadataEncoderType);
             logger.debug("Using encoder type from registry: {}", encoderType);
         } else {
             encoderType = getEncoderTypeFromModelId(modelIdentifier);
@@ -309,10 +377,75 @@ public class AnseriniEncoderFactory {
             case SPLADE_PP_SD:
             case GENERIC_DENSE:
             default:
+                GenericDenseSameDiffEncoder.PoolingStrategy poolingStrategy =
+                        poolingStrategy(bundle.getMetadata());
+                boolean normalizeOutput = booleanMetadata(
+                        bundle.getMetadata(), "normalize_output", true);
+                String inputPrefix = stringMetadata(
+                        bundle.getMetadata(), "input_prefix", "");
+                Integer embeddingDimension = integerMetadata(
+                        bundle.getMetadata(), "embedding_dim", null);
                 // Use legacy constructor with explicit paths - tensor names can be null (auto-detected)
                 return new GenericDenseSameDiffEncoder(modelIdentifier, modelPath, vocabPath,
-                        null, null, doLowerCase, maxSequenceLength, addSpecialTokens, true);
+                        null, null, doLowerCase, maxSequenceLength, addSpecialTokens,
+                        normalizeOutput, poolingStrategy, inputPrefix, embeddingDimension);
         }
+    }
+
+    static GenericDenseSameDiffEncoder.PoolingStrategy poolingStrategy(
+            Map<String, Object> metadata) {
+        Object value = metadata == null ? null : metadata.get("pooling_strategy");
+        if (value == null || value.toString().isBlank()) {
+            return GenericDenseSameDiffEncoder.PoolingStrategy.AUTO;
+        }
+        try {
+            return GenericDenseSameDiffEncoder.PoolingStrategy.valueOf(
+                    value.toString().trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("Unsupported encoder pooling_strategy: " + value, invalid);
+        }
+    }
+
+    static boolean booleanMetadata(
+            Map<String, Object> metadata, String key, boolean defaultValue) {
+        Object value = metadata == null ? null : metadata.get(key);
+        if (value instanceof Boolean booleanValue) {
+            return booleanValue;
+        }
+        return value == null ? defaultValue : Boolean.parseBoolean(value.toString());
+    }
+
+    static String stringMetadata(
+            Map<String, Object> metadata, String key, String defaultValue) {
+        Object value = metadata == null ? null : metadata.get(key);
+        return value == null ? defaultValue : value.toString();
+    }
+
+    static Integer integerMetadata(
+            Map<String, Object> metadata, String key, Integer defaultValue) {
+        Object value = metadata == null ? null : metadata.get(key);
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value == null || value.toString().isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Integer.valueOf(value.toString());
+        } catch (NumberFormatException invalid) {
+            return defaultValue;
+        }
+    }
+
+    static String normalizeEncoderType(String encoderTypeStr) {
+        if (encoderTypeStr == null) {
+            return null;
+        }
+        String normalized = encoderTypeStr.trim();
+        if (normalized.isEmpty() || normalized.equalsIgnoreCase("null")) {
+            return null;
+        }
+        return normalized;
     }
 
     /**
@@ -505,6 +638,34 @@ public class AnseriniEncoderFactory {
     }
 
     /**
+     * Creates an encoder from already validated local artifact paths.
+     *
+     * <p>This path performs no registry lookup and no staging access. Callers own path scoping and
+     * artifact acquisition; the subprocess still validates that both files exist.</p>
+     */
+    public static SameDiffEncoder<float[]> createEncoderFromPaths(
+            String modelIdentifier,
+            String modelPath,
+            String vocabPath,
+            String configuredEncoderType) throws IOException {
+        java.nio.file.Path model = java.nio.file.Path.of(modelPath).toAbsolutePath().normalize();
+        java.nio.file.Path vocab = java.nio.file.Path.of(vocabPath).toAbsolutePath().normalize();
+        if (!java.nio.file.Files.isRegularFile(model)) {
+            throw new IOException("Local encoder artifact does not exist: " + model);
+        }
+        if (!java.nio.file.Files.isRegularFile(vocab)) {
+            throw new IOException("Local encoder vocabulary does not exist: " + vocab);
+        }
+        String normalizedType = normalizeEncoderType(configuredEncoderType);
+        EncoderType encoderType = normalizedType == null
+                ? getEncoderTypeFromModelId(modelIdentifier)
+                : parseEncoderType(normalizedType);
+        logger.info("Creating {} encoder from explicit local paths (model={}, vocab={})",
+                encoderType, model, vocab);
+        return createEncoderLegacy(encoderType, modelIdentifier, model.toString(), vocab.toString());
+    }
+
+    /**
      * Legacy method for backward compatibility - creates encoder with explicit paths.
      * 
      * @deprecated Use createEncoder(String modelIdentifier) instead for automatic model management
@@ -565,6 +726,51 @@ public class AnseriniEncoderFactory {
      */
     public static Integer getMaxSequenceLength(String modelIdentifier) {
         return getRegistryManager().getMaxSequenceLength(modelIdentifier);
+    }
+
+    /**
+     * Get supported language tags for an encoder without starting the subprocess.
+     */
+    public static List<String> getSupportedLanguages(String modelIdentifier) {
+        Optional<RegistryBasedModelManager.ModelEntry> entry = getRegistryManager().getModelEntry(modelIdentifier);
+        if (entry.isPresent() && entry.get().metadata != null
+                && entry.get().metadata.supportedLanguages != null
+                && !entry.get().metadata.supportedLanguages.isEmpty()) {
+            return List.copyOf(entry.get().metadata.supportedLanguages);
+        }
+
+        ModelDescriptor descriptor = ModelConstants.getAnseriniEncoderModelDescriptor(modelIdentifier);
+        if (descriptor != null) {
+            return readSupportedLanguages(descriptor.getMetadata().get("supported_languages"));
+        }
+        return List.of();
+    }
+
+    private static List<String> readSupportedLanguages(Object raw) {
+        if (raw == null) {
+            return List.of();
+        }
+        if (raw instanceof List<?> list) {
+            List<String> values = new ArrayList<>();
+            for (Object value : list) {
+                if (value != null && !value.toString().isBlank()) {
+                    values.add(value.toString().trim());
+                }
+            }
+            return List.copyOf(values);
+        }
+        String value = raw.toString();
+        if (value.isBlank()) {
+            return List.of();
+        }
+        List<String> values = new ArrayList<>();
+        for (String part : value.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                values.add(trimmed);
+            }
+        }
+        return List.copyOf(values);
     }
 
     /**
@@ -778,6 +984,9 @@ public class AnseriniEncoderFactory {
                     modelInfo.put("optimizedAt", entry.metadata.optimizedAt);
                     modelInfo.put("optimizationTimeMs", entry.metadata.optimizationTimeMs);
                     modelInfo.put("unoptimizedBackupFile", entry.metadata.unoptimizedBackupFile);
+                    if (entry.metadata.supportedLanguages != null && !entry.metadata.supportedLanguages.isEmpty()) {
+                        modelInfo.put("supportedLanguages", List.copyOf(entry.metadata.supportedLanguages));
+                    }
                 }
 
                 result.put(modelId, modelInfo);
@@ -816,6 +1025,9 @@ public class AnseriniEncoderFactory {
             modelInfo.put("optimizedAt", entry.metadata.optimizedAt);
             modelInfo.put("optimizationTimeMs", entry.metadata.optimizationTimeMs);
             modelInfo.put("unoptimizedBackupFile", entry.metadata.unoptimizedBackupFile);
+            if (entry.metadata.supportedLanguages != null && !entry.metadata.supportedLanguages.isEmpty()) {
+                modelInfo.put("supportedLanguages", List.copyOf(entry.metadata.supportedLanguages));
+            }
         }
 
         return modelInfo;

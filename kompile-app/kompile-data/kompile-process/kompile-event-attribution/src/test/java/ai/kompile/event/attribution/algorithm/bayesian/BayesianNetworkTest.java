@@ -9,10 +9,11 @@
  */
 package ai.kompile.event.attribution.algorithm.bayesian;
 
-import ai.kompile.event.attribution.algorithm.bayesian.mebn.*;
-import ai.kompile.event.attribution.algorithm.bayesian.mebn.logic.*;
-import ai.kompile.event.attribution.domain.BayesianInferenceResult;
-import ai.kompile.event.attribution.domain.InferenceStep;
+import ai.kompile.graph.reasoning.bayesian.*;
+import ai.kompile.graph.reasoning.mebn.*;
+import ai.kompile.graph.reasoning.mebn.logic.*;
+import ai.kompile.graph.reasoning.domain.BayesianInferenceResult;
+import ai.kompile.graph.reasoning.domain.InferenceStep;
 import ai.kompile.knowledgegraph.domain.EdgeType;
 import org.junit.jupiter.api.Test;
 
@@ -147,10 +148,11 @@ class BayesianNetworkTest {
     @Test
     void noisyOr_causalStrength_combinesWeightConfidenceType() {
         double strength = NoisyOrCpt.computeCausalStrength(0.8, 0.9, 1.0);
-        assertEquals(0.72, strength, 1e-9); // 0.8 * 0.9 * 1.0
+        assertEquals(0.8, strength, 1e-9); // min(0.8, 0.9) * 1.0
 
+        // A score stored in both fields is read once: 0.5 * 0.3, not 0.5 * 0.5 * 0.3.
         double weakStrength = NoisyOrCpt.computeCausalStrength(0.5, 0.5, 0.3);
-        assertEquals(0.075, weakStrength, 1e-9); // 0.5 * 0.5 * 0.3
+        assertEquals(0.15, weakStrength, 1e-9);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -626,8 +628,8 @@ class BayesianNetworkTest {
         }
 
         @Override
-        public boolean edgeExistsOfType(String sourceId, String targetId, EdgeType edgeType) {
-            return edgeExists(sourceId, targetId) && edgeType == EdgeType.USER_DEFINED;
+        public boolean edgeExistsOfType(String sourceId, String targetId, String edgeType) {
+            return edgeExists(sourceId, targetId) && "USER_DEFINED".equals(edgeType);
         }
 
         @Override

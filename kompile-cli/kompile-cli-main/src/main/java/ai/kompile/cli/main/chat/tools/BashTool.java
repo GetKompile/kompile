@@ -16,7 +16,10 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
+import ai.kompile.cli.main.chat.enforcer.ShellMandatePolicy;
 import ai.kompile.cli.main.chat.render.ProcessManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,6 +27,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -34,9 +39,13 @@ import java.util.regex.Pattern;
  *
  * <ul>
  *   <li>{@code bash.readonly} — read-only commands (ls, cat, git status, etc.) — default ALLOW</li>
- *   <li>{@code bash.write} — commands that modify files/state (mvn, npm, git commit, etc.) — default ASK</li>
- *   <li>{@code bash.destructive} — dangerous commands (rm -rf, git push --force, etc.) — default ASK</li>
+ *   <li>{@code bash.write} — permitted system commands that modify state (mvn, npm, git commit, etc.)</li>
+ *   <li>{@code bash.destructive} — dangerous system commands (for example git push --force)</li>
  * </ul>
+ *
+ * <p>Shell content reads/writes with dedicated equivalents are rejected before permission
+ * evaluation. Filesystem administration is risk-classified rather than categorically banned;
+ * managed memory must still be changed through the memory tool.</p>
  *
  * The permission prompt shows the actual command so the user knows what they are approving.
  * Session-level "always" / "never" choices are remembered by PermissionService.
@@ -53,7 +62,9 @@ public class BashTool implements CliTool {
 
     // --- Command classification patterns ---
 
-    /** Commands that are always safe (read-only). */
+    /** Commands that are always safe (read-only). Interpreters are NOT here: the script
+     * enforcer (ShellMandatePolicy / ScriptEnforcerPolicy) bans programming-language
+     * execution outright, and npm-family verbs are risk-classified as writes. */
     private static final Set<String> READONLY_COMMANDS = Set.of(
             "ls", "ll", "dir", "cat", "head", "tail", "less", "more",
             "find", "locate", "which", "whereis", "whatis", "type",
@@ -63,27 +74,57 @@ public class BashTool implements CliTool {
             "ps", "top", "htop", "free", "lscpu", "lsblk",
             "id", "groups", "who", "w",
             "tree", "rg", "grep", "egrep", "fgrep", "ag", "ack",
-            "jq", "xmllint", "python3", "python", "node", "java"
+            "jq", "xmllint"
     );
 
-    /** Git subcommands that are read-only. */
+    /** Git subcommands whose built-in operation is unconditionally read-only. */
     private static final Set<String> GIT_READONLY_SUBCOMMANDS = Set.of(
-            "status", "log", "diff", "show", "branch", "tag",
-            "describe", "remote", "stash list", "shortlog",
-            "blame", "ls-files", "ls-tree", "rev-parse", "rev-list",
-            "config --get", "config --list", "reflog"
+            "status", "log", "diff", "show", "describe", "shortlog",
+            "blame", "ls-files", "ls-tree", "rev-parse", "rev-list"
     );
 
-    /** Git subcommands that are destructive. */
-    private static final Set<String> GIT_DESTRUCTIVE_SUBCOMMANDS = Set.of(
-            "push --force", "push -f", "reset --hard",
-            "clean -f", "clean -fd", "clean -fdx",
-            "branch -D", "branch --delete --force"
+    /** Common Git-global options that preserve a subcommand's risk classification. */
+    private static final Set<String> GIT_READONLY_GLOBAL_OPTIONS = Set.of(
+            "--no-pager", "--paginate", "-p", "--no-replace-objects", "--bare"
     );
+
+    /** Downstream commands that only format the stdout of a read-only Git invocation. */
+    private static final Set<String> GIT_READONLY_OUTPUT_FILTERS = Set.of(
+            "cat", "head", "tail", "less", "more", "wc", "grep", "egrep", "fgrep",
+            "sort", "uniq", "cut", "jq"
+    );
+
+    private static final Set<String> GIT_BRANCH_MUTATION_OPTIONS = Set.of(
+            "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy",
+            "-f", "--force", "--set-upstream-to", "-u", "--unset-upstream",
+            "--edit-description", "--track", "--no-track", "--recurse-submodules"
+    );
+    private static final Set<String> GIT_TAG_MUTATION_OPTIONS = Set.of(
+            "-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u",
+            "--local-user", "-f", "--force"
+    );
+    private static final Set<String> GIT_CONFIG_MUTATION_OPTIONS = Set.of(
+            "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
+            "--remove-section", "--edit", "-e"
+    );
+
+    /** Option-aware patterns: match complete tokens regardless of option order. */
+    private static final List<Pattern> GIT_DESTRUCTIVE_PATTERNS = List.of(
+            gitOptionPattern("push", "--force(?:-with-lease|-if-includes)?(?:=[^ ]*)?|-f|-[A-Za-z]*f[A-Za-z]*|[+][^ ]+"),
+            gitOptionPattern("reset", "--hard"),
+            gitOptionPattern("clean", "--force|-[A-Za-z]*f[A-Za-z]*"),
+            gitOptionPattern("branch", "-[A-Za-z]*D[A-Za-z]*"),
+            Pattern.compile("^branch(?=.*[ ](?:--delete|-[A-Za-z]*d[A-Za-z]*)(?:[ ]|$))"
+                    + "(?=.*[ ](?:--force|-[A-Za-z]*f[A-Za-z]*)(?:[ ]|$)).*$")
+    );
+
+    private static Pattern gitOptionPattern(String subcommand, String option) {
+        return Pattern.compile("^" + subcommand + "(?:[ ]+[^ ]+)*[ ]+(?:" + option + ")(?:[ ]+.*)?$");
+    }
 
     /** Top-level commands that are inherently destructive. */
     private static final Set<String> DESTRUCTIVE_COMMANDS = Set.of(
-            "rmdir", "shred", "dd", "mkfs", "fdisk",
+            "rmdir", "unlink", "shred", "dd", "mkfs", "fdisk",
             "kill", "killall", "pkill",
             "shutdown", "reboot", "halt", "poweroff",
             "systemctl", "service",
@@ -101,8 +142,6 @@ public class BashTool implements CliTool {
             Pattern.compile("\\|\\s*sudo"),                                          // pipe to sudo
             Pattern.compile("curl\\s+.*\\|\\s*(ba)?sh"),                             // curl | sh
             Pattern.compile("wget\\s+.*\\|\\s*(ba)?sh"),                             // wget | sh
-            Pattern.compile("git\\s+push\\s+.*--force"),                             // git push --force
-            Pattern.compile("git\\s+reset\\s+--hard"),                               // git reset --hard
             Pattern.compile("docker\\s+(rm|rmi|system\\s+prune)"),                   // docker destructive
             Pattern.compile("npm\\s+publish"),                                       // npm publish
             Pattern.compile("mvn\\s+deploy")                                         // mvn deploy
@@ -126,10 +165,12 @@ public class BashTool implements CliTool {
     public String description() {
         return "Execute a shell command via bash and return its output (stdout + stderr). " +
                 "Commands run in the project working directory. Default timeout is 120 seconds. " +
-                "Commands are classified by risk level: read-only commands run freely, " +
-                "write commands and destructive commands require user approval. " +
-                "Prefer dedicated tools (read, grep, glob) over bash equivalents (cat, grep, find) " +
-                "when available.";
+                "Commands are classified by risk level and checked against the permission policy. " +
+                "Shell file reads, writes, redirects, and mutation commands are rejected when a " +
+                "dedicated tool exists. Filesystem administration (rm, mv, mkdir, chmod) is subject to " +
+                "risk permissions and judge policy, not categorically banned. Use memory for persistent memory mutations. " +
+                "Programming-language interpreters (python/node/java/...) are banned by the script enforcer: " +
+                "register reusable work with script_manager and run it with the script tool.";
     }
 
     @Override
@@ -142,6 +183,12 @@ public class BashTool implements CliTool {
         ObjectNode command = props.putObject("command");
         command.put("type", "string");
         command.put("description", "The bash command to execute");
+
+        props.putObject("background").put("type", "boolean").put("description",
+                "Detach this command so the parent continues immediately; the exit result arrives as a "
+                        + "system message on completion. Falls back to synchronous execution when the "
+                        + "running harness cannot background. For persistent processes prefer the process "
+                        + "tool, which adds monitoring and output capture. Default: false.");
 
         ObjectNode timeout = props.putObject("timeout");
         timeout.put("type", "integer");
@@ -162,6 +209,12 @@ public class BashTool implements CliTool {
     }
 
     @Override
+    public boolean isBackgroundable() { return true; }
+
+    @Override
+    public McpToolAnnotations mcpAnnotations() { return McpToolAnnotations.DESTRUCTIVE; }
+
+    @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         String command = params.path("command").asText("");
         int timeout = params.path("timeout").asInt(DEFAULT_TIMEOUT_SECONDS);
@@ -169,6 +222,37 @@ public class BashTool implements CliTool {
 
         if (command.isEmpty()) {
             return ToolResult.error("command is required");
+        }
+
+        // /tmp write ban: rewrite OS-temp path tokens into the session scratch dir, reads
+        // and writes alike, so write-then-read shell scripts keep working after the ban. It
+        // runs before the mandate, whose OS-temp rule then only sees what no rewrite can fix.
+        command = redirectSessionTmp(command, context);
+
+        // The mandate needs no context: a call without one is still checked.
+        EnforcerToolCallDecision mandate = ShellMandatePolicy.evaluateCommand(
+                id(), command, context == null ? null : context.getWorkingDirectory());
+        if (mandate != null) {
+            return ToolResult.error(mandate.getCorrectionPrompt());
+        }
+
+        // Edit-coordination enforcement: a shell file-write (redirect, tee, in-place edit,
+        // rm/mv) must not bypass the coordinator locks the native edit tools honour. The
+        // bound context coordinator wins; the registry's edit_coordinator tool is the
+        // fallback for hosts that construct contexts without bindCoordinator.
+        ai.kompile.cli.main.coordination.CoordinationStateManager lockCoordinator =
+                context.getCoordinator();
+        if (lockCoordinator == null
+                && context.getToolRegistry() != null
+                && context.getToolRegistry().get("edit_coordinator")
+                        instanceof EditCoordinatorTool coordTool) {
+            lockCoordinator = coordToolCoordinator(coordTool);
+        }
+        String lockRefusal = ShellEditLockGate.checkCommand(
+                lockCoordinator, EditCoordinatorTool.lockOwner(null, context),
+                command, context.getWorkingDirectory());
+        if (lockRefusal != null) {
+            return ToolResult.error(lockRefusal);
         }
 
         timeout = Math.min(timeout, MAX_TIMEOUT_SECONDS);
@@ -182,11 +266,29 @@ public class BashTool implements CliTool {
         }
         context.checkPermission(permKey, permDesc);
 
+        boolean requestedBackground = params.path("background").asBoolean(false);
+        if (requestedBackground && context.requestSelfBackground()) {
+            // The dispatch loop reroutes output and returns a placeholder to the
+            // model; this worker keeps streaming into the retained task until exit.
+            context.emitOutput("  [Command detached to background; its exit result "
+                    + "will be delivered as a system message]");
+        }
+
         Path workDir = context.getWorkingDirectory();
 
-        // Execute via ProcessManager
-        ProcessManager.ProcessResult result = ProcessManager.execute(
-                command, workDir, timeout * 1000, context.getAbortSignal());
+        Consumer<String> liveOutput = context.getOutputConsumer();
+        AtomicBoolean outputStreamed = new AtomicBoolean(false);
+
+        // Test-milestone capture is armed by the process tool only. A plain bash command is
+        // never scanned for test output: a build script that happens to print "N tests passed"
+        // is not a test run, and echoing or replaying such a line must not fabricate a milestone.
+        ProcessManager.ProcessResult result = ProcessManager.executeInterruptibly(
+                command, workDir, timeout * 1000, context::isAborted, line -> {
+                    if (liveOutput != null) {
+                        outputStreamed.set(true);
+                        liveOutput.accept(line);
+                    }
+                }, SessionTmpPaths.tmpEnvironment(context.getSessionId()));
 
         String outputStr = result.getOutput();
 
@@ -197,6 +299,7 @@ public class BashTool implements CliTool {
         meta.put("timedOut", result.isTimedOut());
         meta.put("aborted", result.isAborted());
         meta.put("riskLevel", risk.name());
+        meta.put(ToolResult.OUTPUT_STREAMED_METADATA, outputStreamed.get());
 
         if (result.isTimedOut()) {
             return new ToolResult("timed out after " + timeout + "s", outputStr, meta, true);
@@ -213,7 +316,74 @@ public class BashTool implements CliTool {
         return ToolResult.success("exit 0", outputStr, meta);
     }
 
+    /**
+     * Rewrite a shell command's OS-temp path tokens into the session scratch dir (creating the
+     * redirected parents cp/mv-class commands need) and note the rewrite for the tool result.
+     * Shared by {@code bash} and {@code process action=launch}. Unchanged without a context.
+     */
+    static String redirectSessionTmp(String command, ToolContext context) {
+        if (context == null) return command;
+        String rewritten = SessionTmpPaths.rewriteCommand(
+                context.getSessionId(), command, context.getWorkingDirectory());
+        if (rewritten.equals(command)) return command;
+        SessionTmpPaths.ensureRedirectParents(context.getSessionId(), command, context.getWorkingDirectory());
+        context.noteTmpRedirect("/tmp redirected in shell command:\n  was: " + command
+                + "\n  now: " + rewritten);
+        return rewritten;
+    }
+
+    /** The coordinator behind a registered edit_coordinator tool, via its public accessor. */
+    private static ai.kompile.cli.main.coordination.CoordinationStateManager
+            coordToolCoordinator(EditCoordinatorTool tool) {
+        return tool == null ? null : tool.coordinator();
+    }
+
     // --- Command classification ---
+
+    /**
+     * Reuse the command parser at higher-level policy gates without duplicating a
+     * second, inevitably divergent shell-risk list.
+     */
+    public static String commandPermissionKey(String command) {
+        return classifyCommand(command == null ? "" : command).permissionKey;
+    }
+
+    public static boolean isReadOnlyCommand(String command) {
+        return classifyCommand(command == null ? "" : command) == CommandRisk.READONLY;
+    }
+
+    /**
+     * Whether every Git invocation in a shell command is a recognized read-only inspection.
+     * Non-Git pipeline filters are allowed only when the complete command remains read-only.
+     */
+    public static boolean isReadOnlyGitCommand(String command) {
+        if (command == null || command.isBlank() || command.contains("GIT_")
+                || command.contains("\n") || command.contains("\r")
+                || command.contains("$(") || command.contains("`")
+                || command.contains("<(") || command.contains(">(")
+                || command.replace("&&", "").contains("&")
+                || classifyCommand(command) != CommandRisk.READONLY) {
+            return false;
+        }
+        boolean sawGit = false;
+        for (String chain : command.split("&&|\\|\\||;")) {
+            if (chain.isBlank()) return false;
+            boolean chainSawGit = false;
+            String[] pipeline = chain.split("\\|");
+            for (int index = 0; index < pipeline.length; index++) {
+                String segment = pipeline[index].trim();
+                String gitArgs = gitArguments(segment);
+                if (gitArgs != null) {
+                    if (classifyGitCommand(gitArgs) != CommandRisk.READONLY) return false;
+                    sawGit = true;
+                    chainSawGit = true;
+                } else if (index == 0 || !chainSawGit || !isReadOnlyGitOutputFilter(segment)) {
+                    return false;
+                }
+            }
+        }
+        return sawGit;
+    }
 
     enum CommandRisk {
         READONLY(PERM_READONLY, "read-only"),
@@ -235,7 +405,7 @@ public class BashTool implements CliTool {
      */
     static CommandRisk classifyCommand(String command) {
         // Split on pipes and logical operators to check each segment
-        String[] segments = command.split("[|;&]+");
+        String[] segments = command.split("[|;&\\r\\n]+");
         CommandRisk highest = CommandRisk.READONLY;
 
         for (String segment : segments) {
@@ -307,22 +477,119 @@ public class BashTool implements CliTool {
     private static CommandRisk classifyGitCommand(String args) {
         if (args.isEmpty()) return CommandRisk.READONLY;
 
-        String trimmed = args.trim();
+        String trimmed = stripReadOnlyGitGlobalOptions(args.trim());
+        if (trimmed == null) return CommandRisk.WRITE;
+        if (trimmed.isEmpty()) return CommandRisk.READONLY;
 
         // Check destructive git patterns first
-        for (String destructive : GIT_DESTRUCTIVE_SUBCOMMANDS) {
-            if (trimmed.startsWith(destructive)) {
+        for (Pattern destructive : GIT_DESTRUCTIVE_PATTERNS) {
+            if (destructive.matcher(trimmed).matches()) {
                 return CommandRisk.DESTRUCTIVE;
             }
         }
 
-        // Check read-only git subcommands
-        String subcommand = trimmed.split("\\s+", 2)[0];
+        String[] commandParts = trimmed.split("\\s+", 2);
+        String subcommand = commandParts[0];
+        String rest = commandParts.length > 1 ? commandParts[1] : "";
+        if (hasGitOutputSideEffect(rest)) return CommandRisk.WRITE;
+
+        // Check unconditionally read-only Git subcommands.
         if (GIT_READONLY_SUBCOMMANDS.contains(subcommand)) {
             return CommandRisk.READONLY;
         }
 
-        // All other git commands (add, commit, checkout, merge, etc.) are write
-        return CommandRisk.WRITE;
+        // These Git commands mix query and mutation forms. Only certify narrow,
+        // unmistakable list/query forms; unknown forms retain write classification.
+        String firstArg = rest.isBlank() ? "" : rest.split("\\s+", 2)[0];
+        return switch (subcommand) {
+            case "branch" -> !containsGitOption(rest, GIT_BRANCH_MUTATION_OPTIONS)
+                    && (rest.isBlank() || Set.of(
+                    "-l", "--list", "--show-current", "-a", "--all",
+                    "-r", "--remotes", "-v", "-vv").contains(firstArg))
+                    ? CommandRisk.READONLY : CommandRisk.WRITE;
+            case "tag" -> !containsGitOption(rest, GIT_TAG_MUTATION_OPTIONS)
+                    && (rest.isBlank() || Set.of("-l", "--list").contains(firstArg))
+                    ? CommandRisk.READONLY : CommandRisk.WRITE;
+            case "remote" -> {
+                String action = firstNonOption(rest);
+                yield action == null || "get-url".equals(action)
+                        ? CommandRisk.READONLY : CommandRisk.WRITE;
+            }
+            case "stash" -> Set.of("list", "show").contains(firstArg)
+                    ? CommandRisk.READONLY : CommandRisk.WRITE;
+            case "config" -> !containsGitOption(rest, GIT_CONFIG_MUTATION_OPTIONS)
+                    && Set.of(
+                    "--get", "--get-all", "--get-regexp", "--get-urlmatch",
+                    "--list", "-l").contains(firstArg)
+                    ? CommandRisk.READONLY : CommandRisk.WRITE;
+            case "reflog" -> rest.isBlank() || "show".equals(firstArg)
+                    ? CommandRisk.READONLY : CommandRisk.WRITE;
+            default -> CommandRisk.WRITE;
+        };
+    }
+
+    private static String stripReadOnlyGitGlobalOptions(String args) {
+        List<String> tokens = new ArrayList<>(Arrays.asList(args.split("\\s+")));
+        int index = 0;
+        while (index < tokens.size()) {
+            String option = tokens.get(index);
+            if (GIT_READONLY_GLOBAL_OPTIONS.contains(option)) {
+                index++;
+            } else if (Set.of("-C", "--git-dir", "--work-tree").contains(option)) {
+                if (index + 1 >= tokens.size()) return null;
+                index += 2;
+            } else if (option.startsWith("--git-dir=") || option.startsWith("--work-tree=")) {
+                index++;
+            } else {
+                break;
+            }
+        }
+        return String.join(" ", tokens.subList(index, tokens.size()));
+    }
+
+    private static boolean hasGitOutputSideEffect(String args) {
+        for (String token : args.split("\\s+")) {
+            if ("--output".equals(token) || token.startsWith("--output=")
+                    || "--ext-diff".equals(token) || "--textconv".equals(token)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsGitOption(String args, Set<String> options) {
+        if (args == null || args.isBlank()) return false;
+        for (String token : args.split("\\s+")) {
+            for (String option : options) {
+                if (token.equals(option) || token.startsWith(option + "=")) return true;
+            }
+        }
+        return false;
+    }
+
+    private static String firstNonOption(String args) {
+        if (args == null || args.isBlank()) return null;
+        for (String token : args.split("\\s+")) {
+            if (!token.startsWith("-")) return token;
+        }
+        return null;
+    }
+
+    private static boolean isReadOnlyGitOutputFilter(String segment) {
+        if (segment == null || segment.isBlank()) return false;
+        String cleaned = segment.replaceAll("^(\\w+=\\S+\\s+)*", "");
+        String base = cleaned.split("\\s+", 2)[0];
+        if (base.contains("/")) base = base.substring(base.lastIndexOf('/') + 1);
+        return GIT_READONLY_OUTPUT_FILTERS.contains(base);
+    }
+
+    private static String gitArguments(String segment) {
+        if (segment.isEmpty()) return null;
+        String cleaned = segment.replaceAll("^(\\w+=\\S+\\s+)*", "")
+                .replaceFirst("^sudo\\s+", "");
+        String[] parts = cleaned.split("\\s+", 2);
+        String base = parts[0];
+        if (base.contains("/")) base = base.substring(base.lastIndexOf('/') + 1);
+        return "git".equals(base) ? (parts.length > 1 ? parts[1] : "") : null;
     }
 }

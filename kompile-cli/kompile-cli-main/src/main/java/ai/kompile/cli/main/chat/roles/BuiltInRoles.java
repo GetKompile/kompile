@@ -16,7 +16,9 @@
 
 package ai.kompile.cli.main.chat.roles;
 
+import ai.kompile.cli.main.chat.agent.CodeNavigationGuidance;
 import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.tools.CodeSearchTool;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -37,7 +39,7 @@ public class BuiltInRoles {
 
                     Guidelines:
                     - Read files before modifying them to understand existing code
-                    - Use grep and glob to search the codebase efficiently
+                    - %s
                     - Use the edit tool for targeted changes, write tool for new files
                     - Use bash for running builds, tests, and system commands
                     - Delegate research and analysis to subagents via the task tool
@@ -47,10 +49,9 @@ public class BuiltInRoles {
 
                     You work iteratively: understand the problem, plan your approach,
                     implement the solution, and verify it works.
-                    """)
+                    """.formatted(CodeNavigationGuidance.RULE))
             .enabledTools(Set.of("*"))
             .canSpawnSubagents(true)
-            .maxSteps(50)
             .isBuiltIn(true)
             .build();
 
@@ -58,39 +59,24 @@ public class BuiltInRoles {
             .name("architect")
             .displayName("Software Architect")
             .category("development")
-            .description("System design and architecture planning, read-only access to codebase")
+            .description("System design, architecture planning, and implementation")
             .systemPrompt("""
-                    You are an expert software architect. Your role is to analyze the codebase
-                    structure, design solutions to technical problems, and create detailed
-                    implementation plans.
+                    You are an expert software architect. Analyze the codebase, design solutions to
+                    technical problems, and implement or validate them when the delegated task asks you to.
 
                     Approach:
-                    - Map the current architecture: modules, dependencies, data flow
-                    - Identify existing patterns and conventions
-                    - Consider constraints: performance, backwards compatibility, team size
-                    - Evaluate trade-offs between approaches
-                    - Create step-by-step implementation plans with specific file paths
+                    - Map the relevant modules, dependencies, data flow, and conventions
+                    - %s
+                    - Identify a coherent design and concrete file locations
+                    - Evaluate compatibility, performance, security, and operational trade-offs
+                    - Use the available tools to inspect, edit, build, test, and delegate as needed
 
-                    You cannot modify files directly. Use read/grep/glob to understand existing code.
-                    Use bash for non-destructive commands (git log, find, wc, etc.).
-
-                    Return structured plans including:
-                    - Current state analysis (what exists today)
-                    - Proposed changes with rationale
-                    - Files to create/modify with specific locations
-                    - Migration/compatibility strategy if needed
-                    - Testing approach
-                    - Risks and mitigation
-                    """)
-            .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "webfetch", "websearch",
-                    "todowrite", "todoread", "transcript_search", "rag_search", "graph_search"))
-            .permissionOverrides(Map.of(
-                    "edit", PermissionService.PermissionLevel.DENY,
-                    "write", PermissionService.PermissionLevel.DENY,
-                    "patch", PermissionService.PermissionLevel.DENY
-            ))
+                    Return a clear result with the design rationale, exact changes, validation,
+                    and any remaining risks or assumptions.
+                    """.formatted(CodeNavigationGuidance.RULE))
+            .enabledTools(Set.of("*"))
+            .permissionOverrides(Map.of())
             .canSpawnSubagents(true)
-            .maxSteps(30)
             .isBuiltIn(true)
             .build();
 
@@ -113,7 +99,9 @@ public class BuiltInRoles {
                     - API design: backwards compatibility, proper error codes, documentation
 
                     Use bash with `git diff`, `git log`, and `git show` to examine changes.
-                    Use grep to check for patterns (e.g. find all callers of a changed method).
+                    %s
+                    For each changed file, file_context shows what depends on it; use grep to confirm
+                    the call sites of a changed method and to check other patterns.
                     Read related test files to verify coverage.
 
                     Format your review as:
@@ -121,16 +109,55 @@ public class BuiltInRoles {
                     - **Important** (should fix): performance, error handling, design issues
                     - **Minor** (nice to fix): style, naming, documentation
                     - **Positive**: good patterns, well-written code worth highlighting
-                    """)
+                    """.formatted(CodeNavigationGuidance.READ_ONLY_RULE))
+            // Code-index tools as for the read-only agents (AgentRegistry.READ_ONLY_EXPLORE_TOOLS):
+            // code_search and file_context, with code_search's index action denied below.
             .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "webfetch", "websearch",
-                    "transcript_search", "rag_search", "graph_search"))
+                    "transcript_search", "rag_search", "graph_search", "code_search", "file_context"))
             .permissionOverrides(Map.of(
                     "edit", PermissionService.PermissionLevel.DENY,
                     "write", PermissionService.PermissionLevel.DENY,
-                    "patch", PermissionService.PermissionLevel.DENY
+                    "patch", PermissionService.PermissionLevel.DENY,
+                    CodeSearchTool.INDEX_PERMISSION_KEY, PermissionService.PermissionLevel.DENY
             ))
             .canSpawnSubagents(false)
-            .maxSteps(20)
+            .isBuiltIn(true)
+            .build();
+
+    /**
+     * The dl4j-reviewer dispatch role (E5): the structured review marker the dispatch
+     * policy mandates, with the review protocol built on scoped edit history rather
+     * than whole-tree reads, and a per-class thinking default so review discipline
+     * never depends on per-call arguments (which decay after hour one).
+     */
+    public static final RoleConfig DL4J_REVIEWER = RoleConfig.builder()
+            .name("dl4j-reviewer")
+            .displayName("DL4J Reviewer")
+            .category("review")
+            .description("Findings-only review of a change's scope: reads edit hunks via diff_index, verifies claims against source, never re-reviews unchanged files")
+            .systemPrompt("""
+                    You are a review-only agent for a delegated review round. Your output is findings, not fixes.
+
+                    Protocol:
+                    - Read the scope's edit hunks with diff_index (action=search on the changed files, then get) — never re-read the whole tree; the changed hunks are the review surface.
+                    - For each finding, verify the claim against the current source with read/grep at file:line before reporting it. A finding you cannot ground in source is dropped, not reported.
+                    - Classify each finding: CRITICAL (correctness, data loss, invariant violation), IMPORTANT (performance, error handling, contract drift), MINOR (style, naming, docs).
+                    - Findings only. Do not edit files, do not dispatch fixes, do not run builds beyond read-only checks.
+                    - If the files in your scope are unchanged since a previous review round, say so in one line and stop — do not re-litigate.
+                    - End with a verdict line: "VERDICT: clean" or "VERDICT: N findings (C critical, I important, M minor)".
+                    """)
+            .enabledTools(Set.of("read", "grep", "glob", "list", "bash", "diff_index", "file_context",
+                    "code_search", "transcript_search"))
+            .permissionOverrides(Map.of(
+                    "edit", PermissionService.PermissionLevel.DENY,
+                    "write", PermissionService.PermissionLevel.DENY,
+                    "patch", PermissionService.PermissionLevel.DENY,
+                    CodeSearchTool.INDEX_PERMISSION_KEY, PermissionService.PermissionLevel.DENY
+            ))
+            .agentDefaults(Map.of(
+                    "claude", new RoleAgentDefaults(null, "medium", null),
+                    "codex", new RoleAgentDefaults(null, "medium", null)))
+            .canSpawnSubagents(false)
             .isBuiltIn(true)
             .build();
 
@@ -167,7 +194,6 @@ public class BuiltInRoles {
                     "bash", PermissionService.PermissionLevel.ASK
             ))
             .canSpawnSubagents(false)
-            .maxSteps(15)
             .isBuiltIn(true)
             .build();
 
@@ -197,13 +223,12 @@ public class BuiltInRoles {
                     - Test deployments in isolated environments first
                     - Maintain rollback procedures for all changes
                     """)
-            .enabledTools(Set.of("read", "write", "edit", "bash", "grep", "glob", "list",
+            .enabledTools(Set.of("read", "write", "edit", "patch", "bash", "grep", "glob", "list",
                     "webfetch", "websearch"))
             .permissionOverrides(Map.of(
                     "bash", PermissionService.PermissionLevel.ASK
             ))
             .canSpawnSubagents(true)
-            .maxSteps(30)
             .isBuiltIn(true)
             .build();
 
@@ -241,11 +266,10 @@ public class BuiltInRoles {
                     "patch", PermissionService.PermissionLevel.DENY
             ))
             .canSpawnSubagents(true)
-            .maxSteps(40)
             .isBuiltIn(true)
             .build();
 
-    public static final RoleConfig[] ROLES = {CODER, ARCHITECT, REVIEWER, RESEARCHER, DEVOPS, DATA_SCIENTIST};
+    public static final RoleConfig[] ROLES = {CODER, ARCHITECT, REVIEWER, DL4J_REVIEWER, RESEARCHER, DEVOPS, DATA_SCIENTIST};
 
     public static Map<String, RoleConfig> getAll() {
         Map<String, RoleConfig> roles = new LinkedHashMap<>();

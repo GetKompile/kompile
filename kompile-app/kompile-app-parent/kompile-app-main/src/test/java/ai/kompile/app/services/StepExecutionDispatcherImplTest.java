@@ -42,7 +42,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestTemplate;
 
-import java.lang.reflect.Field;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -164,6 +163,17 @@ class StepExecutionDispatcherImplTest {
         assertEquals("http://dead-host/api", result.get("url"));
     }
 
+    // --- agent sessions ---
+
+    @Test
+    void executeAgentSessionFailsClearlyWithoutChatRuntime() {
+        IllegalStateException exception = assertThrows(IllegalStateException.class,
+                () -> dispatcher.executeAgentSession("triage", "Triage requests", null,
+                        Map.of("message", "charged twice")));
+
+        assertTrue(exception.getMessage().contains("ChatClient.Builder"));
+    }
+
     // --- executeScript ---
 
     @Test
@@ -182,7 +192,7 @@ class StepExecutionDispatcherImplTest {
                 .build();
         when(mockExecutor.execute(any(ComputeNode.class), anyMap(), any(ExecutionContext.class)))
                 .thenReturn(successResult);
-        setPrivateField(dispatcher, "scriptingExecutor", mockExecutor);
+        dispatcher.scriptingExecutor = mockExecutor;
 
         Map<String, Object> result = dispatcher.executeScript("javascript", "return 42;", Map.of("x", 1));
 
@@ -198,7 +208,7 @@ class StepExecutionDispatcherImplTest {
                 .error("SyntaxError: unexpected token")
                 .build();
         when(mockExecutor.execute(any(), any(), any())).thenReturn(failResult);
-        setPrivateField(dispatcher, "scriptingExecutor", mockExecutor);
+        dispatcher.scriptingExecutor = mockExecutor;
 
         RuntimeException ex = assertThrows(RuntimeException.class,
                 () -> dispatcher.executeScript("javascript", "bad code", Map.of()));
@@ -284,7 +294,7 @@ class StepExecutionDispatcherImplTest {
     @Test
     void resolveExcelGraphJsonReturnsNullForNullInput() throws Exception {
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.knowledgeGraphService = kgService;
 
         assertNull(dispatcher.resolveExcelGraphJson(null));
         assertNull(dispatcher.resolveExcelGraphJson(List.of()));
@@ -298,13 +308,13 @@ class StepExecutionDispatcherImplTest {
     @Test
     void resolveExcelGraphJsonFindsFormulaGraphInMetadata() throws Exception {
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.knowledgeGraphService = kgService;
 
         String formulaJson = "{\"entities\":[],\"relationships\":[]}";
         String metaJson = objectMapper.writeValueAsString(Map.of("formulaGraph", formulaJson));
         GraphNode node = GraphNode.builder()
                 .nodeId("node-1").nodeType(NodeLevel.DOCUMENT).metadataJson(metaJson).build();
-        when(kgService.getNode("node-1")).thenReturn(Optional.of(node));
+        when(kgService.getNodesByIds(List.of("node-1"))).thenReturn(List.of(node));
 
         String result = dispatcher.resolveExcelGraphJson(List.of("node-1"));
         assertNotNull(result);
@@ -315,8 +325,8 @@ class StepExecutionDispatcherImplTest {
     @Test
     void resolveExcelGraphJsonReturnsNullWhenNodeNotFound() throws Exception {
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
-        when(kgService.getNode(anyString())).thenReturn(Optional.empty());
+        dispatcher.knowledgeGraphService = kgService;
+        when(kgService.getNodesByIds(List.of("missing-node"))).thenReturn(List.of());
 
         assertNull(dispatcher.resolveExcelGraphJson(List.of("missing-node")));
     }
@@ -327,8 +337,8 @@ class StepExecutionDispatcherImplTest {
     void executeExcelWithResultReturnsDispatchResult() throws Exception {
         NodeExecutor excelExec = mock(NodeExecutor.class);
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "excelExecutor", excelExec);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.excelExecutor = excelExec;
+        dispatcher.knowledgeGraphService = kgService;
 
         ExecutionResult execResult = ExecutionResult.builder()
                 .status(ExecutionStatus.COMPLETED)
@@ -338,21 +348,20 @@ class StepExecutionDispatcherImplTest {
 
         // Graph JSON with one entity — mock the KG lookup to find it
         String graphJson = "{\"entities\":[{\"id\":\"cell:A1\",\"type\":\"CELL\"}]}";
-        GraphNode cellNode = GraphNode.builder().nodeId("kg-cell-1").build();
-        when(kgService.getNodeByExternalId("cell:A1", NodeLevel.ENTITY))
-                .thenReturn(Optional.of(cellNode));
+        GraphNode cellNode = GraphNode.builder().nodeId("entity_cell:A1").build();
+        when(kgService.getNodesByExternalIds(anyList())).thenReturn(List.of(cellNode));
 
         DispatchResult result = dispatcher.executeExcelWithResult(graphJson, Map.of(), null, null);
 
         assertNotNull(result);
         assertEquals(42, result.getOutputs().get("total"));
-        assertTrue(result.getDiscoveredGraphNodeIds().contains("kg-cell-1"));
+        assertTrue(result.getDiscoveredGraphNodeIds().contains("entity_cell:A1"));
     }
 
     @Test
     void executeExcelWithResultHandlesNullGraphJson() throws Exception {
         NodeExecutor excelExec = mock(NodeExecutor.class);
-        setPrivateField(dispatcher, "excelExecutor", excelExec);
+        dispatcher.excelExecutor = excelExec;
 
         ExecutionResult execResult = ExecutionResult.builder()
                 .status(ExecutionStatus.COMPLETED)
@@ -371,15 +380,15 @@ class StepExecutionDispatcherImplTest {
     void executeExcelWithResultHandlesKgException() throws Exception {
         NodeExecutor excelExec = mock(NodeExecutor.class);
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "excelExecutor", excelExec);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.excelExecutor = excelExec;
+        dispatcher.knowledgeGraphService = kgService;
 
         ExecutionResult execResult = ExecutionResult.builder()
                 .status(ExecutionStatus.COMPLETED)
                 .outputs(Map.of("val", 1))
                 .build();
         when(excelExec.execute(any(), any(), any())).thenReturn(execResult);
-        when(kgService.getNodeByExternalId(anyString(), any()))
+        when(kgService.getNodesByExternalIds(anyList()))
                 .thenThrow(new RuntimeException("KG unavailable"));
 
         String graphJson = "{\"entities\":[{\"id\":\"cell:B2\",\"type\":\"CELL\"}]}";
@@ -396,13 +405,13 @@ class StepExecutionDispatcherImplTest {
     @Test
     void resolveExcelGraphJsonFindsTableGraphKey() throws Exception {
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.knowledgeGraphService = kgService;
 
         String tableGraphJson = "{\"entities\":[{\"type\":\"TABLE\"}],\"relationships\":[]}";
         String metaJson = objectMapper.writeValueAsString(Map.of("tableGraph", tableGraphJson));
         GraphNode node = GraphNode.builder()
                 .nodeId("node-html-table").nodeType(NodeLevel.DOCUMENT).metadataJson(metaJson).build();
-        when(kgService.getNode("node-html-table")).thenReturn(Optional.of(node));
+        when(kgService.getNodesByIds(List.of("node-html-table"))).thenReturn(List.of(node));
 
         String result = dispatcher.resolveExcelGraphJson(List.of("node-html-table"));
         assertNotNull(result);
@@ -413,7 +422,7 @@ class StepExecutionDispatcherImplTest {
     @Test
     void resolveExcelGraphJsonPrefersFormulaGraphOverTableGraph() throws Exception {
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.knowledgeGraphService = kgService;
 
         // Use SpreadsheetGraph format for formulaGraph so we can identify which was chosen
         String formulaJson = "{\"workbookName\":\"Budget\",\"cells\":{\"Budget!A1\":{\"cellReference\":\"Budget!A1\"}},\"dependencies\":[]}";
@@ -422,7 +431,7 @@ class StepExecutionDispatcherImplTest {
                 Map.of("formulaGraph", formulaJson, "tableGraph", tableJson));
         GraphNode node = GraphNode.builder()
                 .nodeId("node-1").nodeType(NodeLevel.DOCUMENT).metadataJson(metaJson).build();
-        when(kgService.getNode("node-1")).thenReturn(Optional.of(node));
+        when(kgService.getNodesByIds(List.of("node-1"))).thenReturn(List.of(node));
 
         String result = dispatcher.resolveExcelGraphJson(List.of("node-1"));
         assertNotNull(result);
@@ -433,7 +442,7 @@ class StepExecutionDispatcherImplTest {
     @Test
     void resolveExcelGraphJsonWalksFromTableNodeToParentDocument() throws Exception {
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.knowledgeGraphService = kgService;
 
         // TABLE node with entity_subtype:table
         String tableMeta = objectMapper.writeValueAsString(Map.of("entity_subtype", "table"));
@@ -450,9 +459,9 @@ class StepExecutionDispatcherImplTest {
         GraphEdge edge = GraphEdge.builder()
                 .edgeId("edge-1").sourceNode(docNode).targetNode(tableNode).build();
 
-        when(kgService.getNode("table-node-1")).thenReturn(Optional.of(tableNode));
+        when(kgService.getNodesByIds(List.of("table-node-1"))).thenReturn(List.of(tableNode));
         when(kgService.getEdgesForNode("table-node-1")).thenReturn(List.of(edge));
-        when(kgService.getNode("doc-node-1")).thenReturn(Optional.of(docNode));
+        when(kgService.getNodesByIds(List.of("doc-node-1"))).thenReturn(List.of(docNode));
 
         String result = dispatcher.resolveExcelGraphJson(List.of("table-node-1"));
         assertNotNull(result);
@@ -463,14 +472,14 @@ class StepExecutionDispatcherImplTest {
     @Test
     void resolveExcelGraphJsonRecognizesTableSubtype() throws Exception {
         KnowledgeGraphService kgService = mock(KnowledgeGraphService.class);
-        setPrivateField(dispatcher, "knowledgeGraphService", kgService);
+        dispatcher.knowledgeGraphService = kgService;
 
         // TABLE node with entity_subtype:table (not sheet)
         String tableMeta = objectMapper.writeValueAsString(Map.of("entity_subtype", "table"));
         GraphNode tableNode = GraphNode.builder()
                 .nodeId("tbl-1").nodeType(NodeLevel.TABLE).metadataJson(tableMeta).build();
 
-        when(kgService.getNode("tbl-1")).thenReturn(Optional.of(tableNode));
+        when(kgService.getNodesByIds(List.of("tbl-1"))).thenReturn(List.of(tableNode));
         when(kgService.getEdgesForNode("tbl-1")).thenReturn(List.of());
 
         // Should not throw — should recognize entity_subtype:table and attempt parent walk
@@ -479,12 +488,6 @@ class StepExecutionDispatcherImplTest {
     }
 
     // --- Helpers ---
-
-    private void setPrivateField(Object target, String fieldName, Object value) throws Exception {
-        Field field = target.getClass().getDeclaredField(fieldName);
-        field.setAccessible(true);
-        field.set(target, value);
-    }
 
     static class SampleToolBean {
         @Tool(description = "Says hello to a user")

@@ -29,11 +29,20 @@
   <modules>
     <module>kompile-utils</module>
     <module>kompile-app</module>
+    <module>kompile-chat-local</module>
     <module>kompile-cli</module>
     <module>kompile-e2e-tests</module>
   </modules>
 
   <properties>
+    <!-- Stable reference to the repo root, usable from any sub-module -->
+    <kompile.root.dir>${maven.multiModuleProjectDirectory}</kompile.root.dir>
+
+    <!-- Shared defaults for profile-gated Android modules in the same reactor. -->
+    <mobile.android.ndk>${env.ANDROID_NDK_ROOT}</mobile.android.ndk>
+    <mobile.java.home>${java.home}</mobile.java.home>
+    <mobile.graalvm.home>${java.home}</mobile.graalvm.home>
+
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     <maven.compiler.source>17</maven.compiler.source>
@@ -55,12 +64,23 @@
     <mockito.version>5.11.0</mockito.version>
     <graalvm.sdk.version>24.0.1</graalvm.sdk.version>
     <native-maven-plugin.version>0.10.1</native-maven-plugin.version>
+    <!-- Development native images use GraalVM quick build (-Ob). Release builds
+         override with -Dnative.quickBuild=false. -->
+    <native.quickBuild>true</native.quickBuild>
     <graalvm-buildtools.version>${native-maven-plugin.version}</graalvm-buildtools.version>
     <maven-shade-plugin.version>3.5.1</maven-shade-plugin.version>
 
     <javacpp.version>1.5.13</javacpp.version>
+    <!-- Custom local DL4J builds are consumed by overriding -Dnd4j.version=<custom>
+         (see build-scripts/build-dl4j-backend.sh for the full custom-build script). -->
     <nd4j.version>1.0.0-SNAPSHOT</nd4j.version>
     <nd4j.backend>nd4j-native</nd4j.backend>
+    <!-- The Java backend POM and the classified native binary share an artifactId.
+         Version-qualified ZLUDA releases use nd4j-zluda-12.9 for both, with the
+         ROCm runtime version carried by the JavaCPP classifier extension. -->
+    <nd4j.native.backend>${nd4j.backend}</nd4j.native.backend>
+    <!-- Activated repository credentials belong in settings.xml under this id. -->
+    <dl4j.repository.id>dl4j-release</dl4j.repository.id>
 
     <ztexec.version>1.12</ztexec.version>
     <ztprocesskiller.version>1.10</ztprocesskiller.version>
@@ -75,6 +95,10 @@
     <commons-io.version>2.18.0</commons-io.version>
     <commons-compress.version>1.27.1</commons-compress.version>
     <commons-lang3.version>3.14.0</commons-lang3.version>
+    <!-- Keep the jdk18on provider, PKIX, utility, and mail artifacts binary-compatible.
+         Several document loaders contribute different transitive versions; a mixed
+         set fails GraalVM class initialization before the application image is built. -->
+    <bouncycastle.version>1.80</bouncycastle.version>
     <guava.version>32.1.3-jre</guava.version>
     <vertx.version>4.5.7</vertx.version>
 
@@ -84,22 +108,44 @@
     <log4j2.version>2.21.1</log4j2.version>
     <jsoup.version>1.17.2</jsoup.version>
     <frontend-maven-plugin.version>1.15.0</frontend-maven-plugin.version>
-    <node.version>v20.11.1</node.version>
-    <npm.version>10.2.4</npm.version>
+    <node.version>v20.19.0</node.version>
+    <npm.version>10.8.2</npm.version>
+    <kompile.native.xmx>12g</kompile.native.xmx>
+    <kompile.cli.native.xmx>18g</kompile.cli.native.xmx>
 
     <maven-resources-plugin.version>3.3.1</maven-resources-plugin.version>
     <maven-jar-plugin.version>3.3.0</maven-jar-plugin.version>
     <maven-surefire-plugin.version>3.2.5</maven-surefire-plugin.version>
     <maven-clean-plugin.version>3.3.2</maven-clean-plugin.version>
     <maven-install-plugin.version>3.1.2</maven-install-plugin.version>
+    <maven-deploy-plugin.version>3.1.4</maven-deploy-plugin.version>
     <hibernate.version>6.4.4.Final</hibernate.version>
-    <jline.version>3.26.1</jline.version>
+    <jline.version>4.4.8</jline.version>
+    <!-- Native distributions flatten one JNA dispatcher into lib/. Keep every
+         executable's Java closure on the same native ABI. -->
+    <jna.version>5.16.0</jna.version>
+    <!-- Native distributions flatten one SQLite JNI library, so CLI and workers
+         must agree. 3.51.3 includes the concurrent WAL-reset corruption fix. -->
+    <sqlite.jdbc.version>3.51.3.0</sqlite.jdbc.version>
 
     <!-- Platform-specific native resource configurations -->
     <javacpp.platform.extension></javacpp.platform.extension>
+    <!-- SDK/native artifacts use their release classifier; distributions retain the full release lane. -->
+    <kompile.distribution.platform.classifier>${javacpp.platform}</kompile.distribution.platform.classifier>
+    <!-- tokenizers-native is published on CPU lanes, independently of an accelerator backend. -->
+    <tokenizers.platform.classifier>${javacpp.platform}</tokenizers.platform.classifier>
 
     <!-- Default exclusions (will be overridden by profiles) -->
-    <native.include.pattern>org/bytedeco/.*/linux-x86_64/.*</native.include.pattern>
+    <!-- Native executables side-load every JNI/backend library from the distribution.
+         Native-image resources contain metadata/configuration only; platform payloads must
+         never enter the image builder's resource closure. -->
+    <native.bytedeco.metadata.pattern>org/bytedeco/.*/properties/.*</native.bytedeco.metadata.pattern>
+    <!-- SharedCompilerRuntime reads this classifier-local manifest dynamically at
+         runtime; keep it in native images while side-loading only the binary payload. -->
+    <native.nd4j.config.pattern>org/nd4j/((linalg/factory|config)/.*|.*/shared-runtime-manifest\.txt)</native.nd4j.config.pattern>
+    <native.include.pattern>(${native.bytedeco.metadata.pattern}|${native.nd4j.config.pattern})</native.include.pattern>
+    <native.exclude.platform.payload>(.*/)?(linux|windows|macosx|android|ios)[^/]*/.*\.(so(\..*)?|dylib|dll|a|lib|o|obj|vsa|vso)$</native.exclude.platform.payload>
+    <native.exclude.library.payload>.*\.(so(\..*)?|dylib|dll|a|lib|o|obj|vsa|vso)$</native.exclude.library.payload>
     <native.exclude.windows>org/bytedeco/.*/windows-.*</native.exclude.windows>
     <native.exclude.macosx>org/bytedeco/.*/macosx-.*</native.exclude.macosx>
     <native.exclude.linux.arm>org/bytedeco/.*/linux-arm.*</native.exclude.linux.arm>
@@ -111,6 +157,11 @@
   </properties>
   <dependencyManagement>
     <dependencies>
+      <dependency>
+        <groupId>org.xerial</groupId>
+        <artifactId>sqlite-jdbc</artifactId>
+        <version>${sqlite.jdbc.version}</version>
+      </dependency>
       <dependency>
         <groupId>ai.kompile</groupId>
         <artifactId>kompile-utils</artifactId>
@@ -124,6 +175,11 @@
       <dependency>
         <groupId>ai.kompile</groupId>
         <artifactId>kompile-cli-common</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>ai.kompile</groupId>
+        <artifactId>kompile-project-contract</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -150,6 +206,34 @@
         <groupId>org.jline</groupId>
         <artifactId>jline</artifactId>
         <version>${jline.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>net.java.dev.jna</groupId>
+        <artifactId>jna</artifactId>
+        <version>${jna.version}</version>
+      </dependency>
+
+      <!-- A single Bouncy Castle release is required because document loaders pull
+           these artifacts through independent dependency paths. -->
+      <dependency>
+        <groupId>org.bouncycastle</groupId>
+        <artifactId>bcprov-jdk18on</artifactId>
+        <version>${bouncycastle.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.bouncycastle</groupId>
+        <artifactId>bcpkix-jdk18on</artifactId>
+        <version>${bouncycastle.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.bouncycastle</groupId>
+        <artifactId>bcutil-jdk18on</artifactId>
+        <version>${bouncycastle.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.bouncycastle</groupId>
+        <artifactId>bcjmail-jdk18on</artifactId>
+        <version>${bouncycastle.version}</version>
       </dependency>
 
       <dependency>
@@ -366,6 +450,12 @@
         </plugin>
 
         <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-deploy-plugin</artifactId>
+          <version>${maven-deploy-plugin.version}</version>
+        </plugin>
+
+        <plugin>
           <groupId>org.jetbrains.kotlin</groupId>
           <artifactId>kotlin-maven-plugin</artifactId>
           <version>${kotlin.version}</version>
@@ -424,6 +514,7 @@
           <artifactId>native-maven-plugin</artifactId>
           <version>${native-maven-plugin.version}</version>
           <configuration>
+            <quickBuild>${native.quickBuild}</quickBuild>
             <buildArgs>
               <buildArg>-J-Xmx32g</buildArg>
               <buildArg>--verbose</buildArg>
@@ -438,7 +529,6 @@
               <buildArg>-H:IncludeResources=org/nd4j/linalg/factory/.*</buildArg>
               <buildArg>-H:IncludeResources=org/nd4j/config/.*</buildArg>
               <buildArg>-H:IncludeResources=${native.include.pattern}</buildArg>
-              <arg>-H:LargeArrayThreshold=8192</arg>
               <arg>--enable-preview</arg>
 
               <buildArg>-H:ExcludeResources=${native.exclude.windows}</buildArg>
@@ -454,6 +544,10 @@
               <buildArg>-H:ExcludeResources=.*/lib/test-classes</buildArg>
               <buildArg>-H:ExcludeResources=.*/\.jar$</buildArg>
               <buildArg>-H:ExcludeResources=.*/\.zip$</buildArg>
+              <!-- Platform/JNI payloads are always side-loaded from dist/lib. These
+                   exclusions also override stale tracing-agent resource configurations. -->
+              <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+              <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
             </buildArgs>
           </configuration>
         </plugin>
@@ -633,8 +727,8 @@
       </activation>
       <properties>
         <javacpp.platform>linux-x86_64</javacpp.platform>
-        <native.include.pattern>org/bytedeco/.*/linux-x86_64/.*</native.include.pattern>
-        <native.exclude.linux.x86></native.exclude.linux.x86>
+        <native.include.pattern>(${native.bytedeco.metadata.pattern}|${native.nd4j.config.pattern})</native.include.pattern>
+        <native.exclude.linux.x86>org/bytedeco/.*/linux-x86_64/.*</native.exclude.linux.x86>
         <native.exclude.windows>org/bytedeco/.*/windows-.*</native.exclude.windows>
         <native.exclude.macosx>org/bytedeco/.*/macosx-.*</native.exclude.macosx>
         <native.exclude.linux.arm>org/bytedeco/.*/linux-arm.*</native.exclude.linux.arm>
@@ -655,8 +749,8 @@
       </activation>
       <properties>
         <javacpp.platform>linux-arm64</javacpp.platform>
-        <native.include.pattern>org/bytedeco/.*/linux-arm64/.*</native.include.pattern>
-        <native.exclude.linux.arm></native.exclude.linux.arm>
+        <native.include.pattern>(${native.bytedeco.metadata.pattern}|${native.nd4j.config.pattern})</native.include.pattern>
+        <native.exclude.linux.arm>org/bytedeco/.*/linux-arm.*</native.exclude.linux.arm>
         <native.exclude.windows>org/bytedeco/.*/windows-.*</native.exclude.windows>
         <native.exclude.macosx>org/bytedeco/.*/macosx-.*</native.exclude.macosx>
         <native.exclude.linux.x86>org/bytedeco/.*/linux-x86_64/.*</native.exclude.linux.x86>
@@ -676,8 +770,8 @@
       </activation>
       <properties>
         <javacpp.platform>macosx-x86_64</javacpp.platform>
-        <native.include.pattern>org/bytedeco/.*/macosx-x86_64/.*</native.include.pattern>
-        <native.exclude.macosx></native.exclude.macosx>
+        <native.include.pattern>(${native.bytedeco.metadata.pattern}|${native.nd4j.config.pattern})</native.include.pattern>
+        <native.exclude.macosx>org/bytedeco/.*/macosx-.*</native.exclude.macosx>
         <native.exclude.windows>org/bytedeco/.*/windows-.*</native.exclude.windows>
         <native.exclude.linux.arm>org/bytedeco/.*/linux-.*</native.exclude.linux.arm>
         <native.exclude.linux.x86>org/bytedeco/.*/linux-.*</native.exclude.linux.x86>
@@ -697,8 +791,8 @@
       </activation>
       <properties>
         <javacpp.platform>macosx-arm64</javacpp.platform>
-        <native.include.pattern>org/bytedeco/.*/macosx-arm64/.*</native.include.pattern>
-        <native.exclude.macosx></native.exclude.macosx>
+        <native.include.pattern>(${native.bytedeco.metadata.pattern}|${native.nd4j.config.pattern})</native.include.pattern>
+        <native.exclude.macosx>org/bytedeco/.*/macosx-.*</native.exclude.macosx>
         <native.exclude.windows>org/bytedeco/.*/windows-.*</native.exclude.windows>
         <native.exclude.linux.arm>org/bytedeco/.*/linux-.*</native.exclude.linux.arm>
         <native.exclude.linux.x86>org/bytedeco/.*/linux-.*</native.exclude.linux.x86>
@@ -718,8 +812,8 @@
       </activation>
       <properties>
         <javacpp.platform>windows-x86_64</javacpp.platform>
-        <native.include.pattern>org/bytedeco/.*/windows-x86_64/.*</native.include.pattern>
-        <native.exclude.windows></native.exclude.windows>
+        <native.include.pattern>(${native.bytedeco.metadata.pattern}|${native.nd4j.config.pattern})</native.include.pattern>
+        <native.exclude.windows>org/bytedeco/.*/windows-.*</native.exclude.windows>
         <native.exclude.macosx>org/bytedeco/.*/macosx-.*</native.exclude.macosx>
         <native.exclude.linux.arm>org/bytedeco/.*/linux-.*</native.exclude.linux.arm>
         <native.exclude.linux.x86>org/bytedeco/.*/linux-.*</native.exclude.linux.x86>
@@ -755,6 +849,259 @@
       </properties>
     </profile>
 
+    <!-- Opt-in DL4J/ND4J repository. Authentication is intentionally not
+         embedded here: configure a matching <server> in Maven settings.xml. -->
+    <profile>
+      <id>dl4j-repository</id>
+      <activation>
+        <property>
+          <name>dl4j.repository.url</name>
+        </property>
+      </activation>
+      <repositories>
+        <repository>
+          <id>${dl4j.repository.id}</id>
+          <url>${dl4j.repository.url}</url>
+          <releases>
+            <enabled>true</enabled>
+          </releases>
+          <snapshots>
+            <enabled>true</enabled>
+            <updatePolicy>always</updatePolicy>
+          </snapshots>
+        </repository>
+      </repositories>
+    </profile>
+
+    <!-- The large Windows app image triggers GraalVM's PE/COFF relocation-table
+         bug at the default release optimization level (-O2). build-dist.sh opts
+         into this profile only for Windows distribution builds; -O1 remains fully
+         AOT and avoids the faulty layout path without changing normal development
+         or non-Windows release optimization. -->
+    <profile>
+      <id>native-windows-pe-safe</id>
+      <activation>
+        <property>
+          <name>kompile.windows.pe-safe</name>
+        </property>
+      </activation>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.graalvm.buildtools</groupId>
+            <artifactId>native-maven-plugin</artifactId>
+            <configuration>
+              <buildArgs combine.children="append">
+                <buildArg>-O1</buildArg>
+              </buildArgs>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+
+    <!-- ── ND4J backend variant profiles ────────────────────────────────────
+         Activated by -Dkompile.backend=<value>. Classifiers exactly mirror the
+         attested ../deeplearning4j/release matrix:
+           ${javacpp.platform}${javacpp.platform.extension}
+         Usage:
+           mvn verify -Dkompile.backend=cuda-12.9-cudnn \
+             -Dnd4j.version=... -Ddl4j.repository.url=file:///repo
+    -->
+    <profile>
+      <id>backend-cpu</id>
+      <activation><property><name>kompile.backend</name><value>cpu</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><kompile.distribution.platform.classifier>${javacpp.platform}</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-avx2</id>
+      <activation><property><name>kompile.backend</name><value>cpu-avx2</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-avx2</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-avx2</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-avx512</id>
+      <activation><property><name>kompile.backend</name><value>cpu-avx512</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-avx512</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-avx512</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-onednn</id>
+      <activation><property><name>kompile.backend</name><value>cpu-onednn</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-onednn</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-onednn</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-onednn-avx2</id>
+      <activation><property><name>kompile.backend</name><value>cpu-onednn-avx2</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-onednn-avx2</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-onednn-avx2</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-onednn-avx512</id>
+      <activation><property><name>kompile.backend</name><value>cpu-onednn-avx512</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-onednn-avx512</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-onednn-avx512</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-compile</id>
+      <activation><property><name>kompile.backend</name><value>cpu-compile</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-compile</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-compile-avx2</id>
+      <activation><property><name>kompile.backend</name><value>cpu-compile-avx2</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-compile-avx2</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-compile-avx2</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-compile-avx512</id>
+      <activation><property><name>kompile.backend</name><value>cpu-compile-avx512</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-compile-avx512</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-compile-avx512</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-armcompute</id>
+      <activation><property><name>kompile.backend</name><value>cpu-armcompute</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-armcompute</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-armcompute</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-mps</id>
+      <activation><property><name>kompile.backend</name><value>cpu-mps</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-mps</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-mps</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-mps-compile</id>
+      <activation><property><name>kompile.backend</name><value>cpu-mps-compile</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-mps-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-mps-compile</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-nnapi</id>
+      <activation><property><name>kompile.backend</name><value>cpu-nnapi</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-nnapi</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-nnapi</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-compile-nnapi</id>
+      <activation><property><name>kompile.backend</name><value>cpu-compile-nnapi</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-compile-nnapi</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-compile-nnapi</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-compat</id>
+      <activation><property><name>kompile.backend</name><value>cpu-compat</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-compat</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-compat</kompile.distribution.platform.classifier></properties>
+    </profile>
+
+    <profile>
+      <id>backend-cuda-12.6</id>
+      <activation><property><name>kompile.backend</name><value>cuda-12.6</value></property></activation>
+      <properties><nd4j.backend>nd4j-cuda-12.6</nd4j.backend><kompile.cuda.redist.version>12.6-9.5-1.5.11</kompile.cuda.redist.version><javacpp.platform.extension></javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.6</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cuda-12.6-cudnn</id>
+      <activation><property><name>kompile.backend</name><value>cuda-12.6-cudnn</value></property></activation>
+      <properties><nd4j.backend>nd4j-cuda-12.6</nd4j.backend><kompile.cuda.redist.version>12.6-9.5-1.5.11</kompile.cuda.redist.version><javacpp.platform.extension>-cudnn</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.6-cudnn</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cuda-12.6-compile</id>
+      <activation><property><name>kompile.backend</name><value>cuda-12.6-compile</value></property></activation>
+      <properties><nd4j.backend>nd4j-cuda-12.6</nd4j.backend><kompile.cuda.redist.version>12.6-9.5-1.5.11</kompile.cuda.redist.version><javacpp.platform.extension>-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.6-compile</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cuda-12.9</id>
+      <activation><property><name>kompile.backend</name><value>cuda-12.9</value></property></activation>
+      <properties><nd4j.backend>nd4j-cuda-12.9</nd4j.backend><kompile.cuda.redist.version>12.9-9.10-1.5.12</kompile.cuda.redist.version><javacpp.platform.extension></javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.9</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cuda-12.9-cudnn</id>
+      <activation><property><name>kompile.backend</name><value>cuda-12.9-cudnn</value></property></activation>
+      <properties><nd4j.backend>nd4j-cuda-12.9</nd4j.backend><kompile.cuda.redist.version>12.9-9.10-1.5.12</kompile.cuda.redist.version><javacpp.platform.extension>-cudnn</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.9-cudnn</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cuda-12.9-compile</id>
+      <activation><property><name>kompile.backend</name><value>cuda-12.9-compile</value></property></activation>
+      <properties><nd4j.backend>nd4j-cuda-12.9</nd4j.backend><kompile.cuda.redist.version>12.9-9.10-1.5.12</kompile.cuda.redist.version><javacpp.platform.extension>-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.9-compile</kompile.distribution.platform.classifier></properties>
+    </profile>
+
+    <!-- CUDA 13.1's plain platform artifact already includes Triton. Do not
+         substitute an unattested -compile classifier for this lane. -->
+    <profile>
+      <id>backend-cuda-13.1</id>
+      <activation><property><name>kompile.backend</name><value>cuda-13.1</value></property></activation>
+      <properties><nd4j.backend>nd4j-cuda-13.1</nd4j.backend><kompile.cuda.redist.version>13.1-9.19-1.5.13</kompile.cuda.redist.version><javacpp.platform.extension></javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-cuda-13.1</kompile.distribution.platform.classifier></properties>
+    </profile>
+
+    <profile>
+      <id>backend-vulkan</id>
+      <activation><property><name>kompile.backend</name><value>vulkan</value></property></activation>
+      <properties><nd4j.backend>nd4j-vulkan</nd4j.backend><kompile.distribution.platform.classifier>${javacpp.platform}-vulkan</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-vulkan-compile</id>
+      <activation><property><name>kompile.backend</name><value>vulkan-compile</value></property></activation>
+      <properties><nd4j.backend>nd4j-vulkan</nd4j.backend><javacpp.platform.extension>-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-vulkan-compile</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-hexagon</id>
+      <activation><property><name>kompile.backend</name><value>hexagon</value></property></activation>
+      <properties><nd4j.backend>nd4j-hexagon</nd4j.backend><kompile.distribution.platform.classifier>${javacpp.platform}-hexagon</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-tpu</id>
+      <activation><property><name>kompile.backend</name><value>tpu</value></property></activation>
+      <properties><nd4j.backend>nd4j-tpu</nd4j.backend><kompile.distribution.platform.classifier>${javacpp.platform}-tpu</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <!-- Legacy unversioned ZLUDA coordinates remain selectable for already-published builds. -->
+    <profile>
+      <id>backend-zluda</id>
+      <activation><property><name>kompile.backend</name><value>zluda</value></property></activation>
+      <properties>
+        <nd4j.backend>nd4j-zluda</nd4j.backend>
+        <nd4j.native.backend>nd4j-cuda-12.9</nd4j.native.backend>
+        <javacpp.platform.extension>-zluda</javacpp.platform.extension>
+        <kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.9-zluda</kompile.distribution.platform.classifier>
+      </properties>
+    </profile>
+    <profile>
+      <id>backend-zluda-rocm-7.2.4</id>
+      <activation><property><name>kompile.backend</name><value>zluda-rocm-7.2.4</value></property></activation>
+      <properties>
+        <rocm.version>7.2.4</rocm.version>
+        <nd4j.backend>nd4j-zluda-12.9</nd4j.backend>
+        <nd4j.native.backend>nd4j-zluda-12.9</nd4j.native.backend>
+        <javacpp.platform.extension>-zluda-rocm-7.2.4</javacpp.platform.extension>
+        <kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.9-zluda-rocm-7.2.4</kompile.distribution.platform.classifier>
+      </properties>
+    </profile>
+    <profile>
+      <id>backend-zluda-rocm-10.0.0</id>
+      <activation><property><name>kompile.backend</name><value>zluda-rocm-10.0.0</value></property></activation>
+      <properties>
+        <rocm.version>10.0.0</rocm.version>
+        <nd4j.backend>nd4j-zluda-12.9</nd4j.backend>
+        <nd4j.native.backend>nd4j-zluda-12.9</nd4j.native.backend>
+        <javacpp.platform.extension>-zluda-rocm-10.0.0</javacpp.platform.extension>
+        <kompile.distribution.platform.classifier>${javacpp.platform}-cuda-12.9-zluda-rocm-10.0.0</kompile.distribution.platform.classifier>
+      </properties>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-antrun-plugin</artifactId>
+            <version>3.1.0</version>
+            <executions>
+              <execution>
+                <id>require-rocm-10-linux-x86-64</id>
+                <phase>validate</phase>
+                <goals><goal>run</goal></goals>
+                <configuration>
+                  <target>
+                    <condition property="kompile.rocm10.unsupported.platform">
+                      <not><equals arg1="${javacpp.platform}" arg2="linux-x86_64"/></not>
+                    </condition>
+                    <fail if="kompile.rocm10.unsupported.platform"
+                          message="ROCm 10 ZLUDA builds require javacpp.platform=linux-x86_64 (got ${javacpp.platform})"/>
+                  </target>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+
     <!--
       Curated end-to-end distribution profile.
       Activated by -Dkompile.dist=true (NOT -Pdist, because child module
@@ -775,6 +1122,24 @@
       </activation>
       <modules>
         <module>kompile-dist</module>
+      </modules>
+    </profile>
+
+    <!--
+      Lean native distribution for standard CLI chat and folder-local MCP/model
+      orchestration. Native workers are built explicitly by
+      build-scripts/build-kompile-local.sh; this module owns canonical packaging
+      and Maven attachment without pulling the web/batch distribution into scope.
+    -->
+    <profile>
+      <id>local-dist</id>
+      <activation>
+        <property>
+          <name>kompile.local.dist</name>
+        </property>
+      </activation>
+      <modules>
+        <module>kompile-local-dist</module>
       </modules>
     </profile>
   </profiles>

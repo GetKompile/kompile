@@ -68,6 +68,18 @@ public interface ProcessEngineService {
      */
     OntologySchema updateOntology(String id, OntologySchema schema);
 
+    /** Restore an exact portable ontology snapshot, preserving ID and version. */
+    OntologySchema restoreOntologySchema(OntologySchema schema);
+
+    /** Internal portability rollback seam: remove one exact ontology snapshot. */
+    default void removeOntologySchemaSnapshot(String id, int version) {
+        throw new UnsupportedOperationException("Ontology snapshot removal is not supported");
+    }
+
+    default boolean supportsOntologySnapshotRemoval() {
+        return false;
+    }
+
     /**
      * Validates a data map against the rules defined for a specific entity type
      * in the given ontology version.
@@ -100,6 +112,38 @@ public interface ProcessEngineService {
      * @return the requested process definition snapshot
      */
     ProcessDefinition getProcess(String id, int version);
+
+    /**
+     * Persists a REVISION of an existing process definition under the SAME id with an
+     * incremented version, in DRAFT status pending approval. Previous versions remain immutable
+     * and retrievable — the versioned analogue of {@code updateOntology}, and the seam the
+     * mining pipeline uses when a re-mined suggestion revises an accepted process
+     * ({@code ProcessSuggestion.revisesProcessDefinitionId}).
+     *
+     * @param id         the existing process definition ID to revise
+     * @param definition the revised content (id/version/status fields are overwritten)
+     * @return the new version with status DRAFT
+     * @throws IllegalArgumentException when no definition with {@code id} exists
+     */
+    ProcessDefinition reviseProcess(String id, ProcessDefinition definition);
+
+    /**
+     * Restores a persisted process-definition snapshot, preserving id, version, status,
+     * approval metadata, discovery provenance, and narrative fields.
+     *
+     * <p>This is for portable artifact import, not the normal user-facing create/revise flow.</p>
+     */
+    ProcessDefinition restoreProcessDefinition(ProcessDefinition definition);
+
+    /** Internal portability rollback seam: remove one exact process-definition snapshot. */
+    default void removeProcessDefinitionSnapshot(String id, int version) {
+        throw new UnsupportedOperationException("Process definition snapshot removal is not supported");
+    }
+
+    /** Whether exact snapshot removal is available for prepared artifact rollback. */
+    default boolean supportsProcessDefinitionSnapshotRemoval() {
+        return false;
+    }
 
     /**
      * Transitions a process definition from IN_REVIEW to APPROVED.

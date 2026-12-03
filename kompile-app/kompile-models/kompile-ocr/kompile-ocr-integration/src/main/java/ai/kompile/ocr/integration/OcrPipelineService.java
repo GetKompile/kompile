@@ -177,12 +177,25 @@ public class OcrPipelineService {
         if (shouldUseVlm && vlmPipeline != null) {
             builder.useVlm(true)
                     .vlmModelId(uiConfig.getVlmModelId())
-                    .vlmOutputFormat(uiConfig.getVlmOutputFormat() != null ? uiConfig.getVlmOutputFormat() : VlmOutputFormat.DOCTAGS)
+                    .vlmOutputFormat(uiConfig.getVlmOutputFormat() != null
+                            ? uiConfig.getVlmOutputFormat() : VlmOutputFormat.RAW)
+                    .vlmOutputProtocol(uiConfig.getVlmOutputProtocol())
+                    .vlmTask(uiConfig.getVlmTask())
+                    .vlmPromptOverride(uiConfig.getVlmPromptOverride())
                     .maxNewTokens(uiConfig.getMaxNewTokens())
+                    .maxResponseBytes(uiConfig.getMaxResponseBytes())
+                    .adaptiveRegionFallbackEnabled(uiConfig.isAdaptiveRegionFallbackEnabled())
+                    .adaptiveFullPageMaxNewTokens(uiConfig.getAdaptiveFullPageMaxNewTokens())
+                    .adaptiveRegionMaxNewTokens(uiConfig.getAdaptiveRegionMaxNewTokens())
+                    .adaptiveRegionRepetitionPenalty(uiConfig.getAdaptiveRegionRepetitionPenalty())
                     .temperature(uiConfig.getTemperature())
                     .topP(uiConfig.getTopP())
+                    .topK(uiConfig.getTopK())
+                    .samplingPreset(uiConfig.getSamplingPreset())
+                    .repetitionPenalty(uiConfig.getRepetitionPenalty())
                     .beamSize(uiConfig.getBeamSize())
                     .doSample(uiConfig.isDoSample())
+                    .maxKvLen(uiConfig.getMaxKvLen())
                     .vlmDecoderPath(uiConfig.getVlmDecoderPath())
                     .vlmEncoderPath(uiConfig.getVlmEncoderPath())
                     .vlmEmbedTokensPath(uiConfig.getVlmEmbedTokensPath())
@@ -214,7 +227,7 @@ public class OcrPipelineService {
     }
 
     public List<ParsedDocument> processPdfWithVlm(File pdfFile, String vlmModelId) {
-        return processPdfWithVlm(pdfFile, vlmModelId, VlmOutputFormat.DOCTAGS, null);
+        return processPdfWithVlm(pdfFile, vlmModelId, VlmOutputFormat.RAW, null);
     }
 
     public List<ParsedDocument> processPdfWithVlm(File pdfFile, String vlmModelId,
@@ -252,6 +265,29 @@ public class OcrPipelineService {
         logger.info("Processing PDF with VLM (config: model={}, pageBatchSize={}, maxNewTokens={}): {}",
                 config.getVlmModelId(), config.getPageBatchSize(), config.getMaxNewTokens(), pdfFile.getName());
         return vlmPipeline.processPdf(pdfFile, config, progressCallback);
+    }
+
+    /**
+     * Process a PDF with the fully configured traditional OCR or VLM pipeline selected by {@code config}.
+     * This is used by isolated/offline workers where no web-layer {@link PdfProcessingConfig} exists.
+     */
+    public List<ParsedDocument> processPdfWithPipelineConfig(
+            File pdfFile,
+            OcrPipelineConfig config,
+            Consumer<OcrPipeline.PipelineProgress> progressCallback) {
+        if (config == null) return processPdf(pdfFile, progressCallback);
+        OcrPipeline pipeline = getPipelineForConfig(config);
+        if (pipeline == null) {
+            String type = config.isUseVlm() ? "VLM" : "OCR";
+            return List.of(ParsedDocument.failed(pdfFile.getAbsolutePath(), 0,
+                    type + " pipeline not available"));
+        }
+        List<ParsedDocument> results = pipeline.processPdf(pdfFile, config, progressCallback);
+        if (!config.isUseVlm() && config.isEnableLlmPostProcessing()
+                && postProcessor != null && postProcessor.isAvailable()) {
+            results = applyPostProcessing(results);
+        }
+        return results;
     }
 
     public ParsedDocument processPage(File pdfFile, int pageNumber) {
@@ -300,7 +336,7 @@ public class OcrPipelineService {
         if (useVlmByDefault && vlmPipeline != null) {
             builder.useVlm(true)
                     .vlmModelId(defaultVlmModel)
-                    .vlmOutputFormat(VlmOutputFormat.DOCTAGS);
+                    .vlmOutputFormat(VlmOutputFormat.RAW);
         } else {
             builder.useVlm(false)
                     .detectionModelId(defaultDetectionModel)

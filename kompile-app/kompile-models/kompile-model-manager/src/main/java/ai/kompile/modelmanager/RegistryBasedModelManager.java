@@ -17,6 +17,7 @@
 package ai.kompile.modelmanager;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.HashUtils;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -33,8 +34,10 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -92,12 +95,7 @@ public class RegistryBasedModelManager {
     public static final String ROLE_RERANKING = "reranking";
 
     public RegistryBasedModelManager() {
-        String cacheDirEnv = System.getenv(ENV_KOMPILE_MODEL_CACHE_DIR);
-        if (cacheDirEnv != null && !cacheDirEnv.trim().isEmpty()) {
-            this.baseCachePath = Paths.get(cacheDirEnv.trim());
-        } else {
-            this.baseCachePath = Paths.get(System.getProperty("user.home"), DEFAULT_KOMPILE_MODEL_CACHE_SUBDIR);
-        }
+        this.baseCachePath = ModelConstants.resolveBaseModelCacheDir();
         this.objectMapper = JsonUtils.standardMapper();
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
@@ -846,19 +844,17 @@ public class RegistryBasedModelManager {
     private KompileModelManager.ModelBundle loadModelBundle(String modelId, ModelEntry entry) throws IOException {
         // FIRST: Check if files already exist locally (downloaded via UI or CLI)
         KompileModelManager.ModelBundle localBundle = loadBundleFromLocalCache(modelId, entry);
+        boolean localChecksumMismatch = false;
         if (localBundle != null) {
             // Verify checksum matches if registry has one (detects optimized/updated models)
-            if (entry.checksum != null && !entry.checksum.isBlank() && stagingUrl != null) {
+            if (entry.checksum != null && !entry.checksum.isBlank()) {
                 if (!verifyLocalChecksum(localBundle.getModelPath(), entry.checksum)) {
-                    logger.info("Model {} checksum mismatch - remote version is different (possibly optimized). Re-downloading.", modelId);
-                    // Delete old files and re-download
-                    try {
-                        Files.deleteIfExists(localBundle.getModelPath());
-                        Files.deleteIfExists(localBundle.getVocabularyPath());
-                    } catch (IOException e) {
-                        logger.warn("Failed to delete old model files: {}", e.getMessage());
+                    localChecksumMismatch = true;
+                    if (loadedArchivePath == null && stagingUrl == null) {
+                        throw new IOException("Local model checksum mismatch for " + modelId
+                                + " and no archive or remote source is configured");
                     }
-                    // Fall through to re-download from staging
+                    logger.info("Model {} checksum mismatch; trying configured archive/remote fallback.", modelId);
                 } else {
                     return localBundle;
                 }
@@ -874,6 +870,16 @@ public class RegistryBasedModelManager {
 
         // If from remote staging, download files
         if (stagingUrl != null) {
+            if (localChecksumMismatch && localBundle != null) {
+                // Delete only immediately before the selected remote fallback. Archive extraction
+                // gets the first chance to recover without destroying the existing local bundle.
+                try {
+                    Files.deleteIfExists(localBundle.getModelPath());
+                    Files.deleteIfExists(localBundle.getVocabularyPath());
+                } catch (IOException e) {
+                    logger.warn("Failed to delete stale local model files: {}", e.getMessage());
+                }
+            }
             return loadBundleFromStaging(modelId, entry);
         }
 
@@ -914,27 +920,7 @@ public class RegistryBasedModelManager {
      * Calculate SHA256 checksum of a file.
      */
     private String calculateSha256(Path file) throws IOException {
-        try {
-            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
-            try (InputStream is = Files.newInputStream(file);
-                 BufferedInputStream bis = new BufferedInputStream(is, BUFFER_SIZE)) {
-                byte[] buffer = new byte[BUFFER_SIZE];
-                int bytesRead;
-                while ((bytesRead = bis.read(buffer)) != -1) {
-                    digest.update(buffer, 0, bytesRead);
-                }
-            }
-            byte[] hash = digest.digest();
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : hash) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) hexString.append('0');
-                hexString.append(hex);
-            }
-            return hexString.toString();
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IOException("SHA-256 algorithm not available", e);
-        }
+        return HashUtils.sha256Hex(file);
     }
 
     /**
@@ -988,12 +974,7 @@ public class RegistryBasedModelManager {
         }
 
         TokenizerConfig config = createTokenizerConfig(entry);
-        Map<String, Object> metadata = new HashMap<>();
-        if (entry.metadata != null) {
-            if (entry.metadata.embeddingDim != null) metadata.put("embedding_dim", entry.metadata.embeddingDim);
-            if (entry.metadata.modelType != null) metadata.put("model_type", entry.metadata.modelType);
-            if (entry.metadata.encoderType != null) metadata.put("encoder_type", entry.metadata.encoderType);
-        }
+        Map<String, Object> metadata = modelMetadataMap(entry.metadata);
 
         return new KompileModelManager.ModelBundle(modelId, modelPath, vocabPath, metadata, config);
     }
@@ -1015,10 +996,8 @@ public class RegistryBasedModelManager {
             if (modelEntry == null) {
                 modelEntry = zip.getEntry(modelId + "/" + modelFile);
             }
-            if (modelEntry != null && !Files.exists(modelPath)) {
-                try (InputStream is = zip.getInputStream(modelEntry)) {
-                    Files.copy(is, modelPath);
-                }
+            if (modelEntry != null) {
+                extractArchiveEntry(zip, modelEntry, modelPath);
             }
 
             // Extract vocab file
@@ -1026,25 +1005,40 @@ public class RegistryBasedModelManager {
             if (vocabEntry == null) {
                 vocabEntry = zip.getEntry(modelId + "/" + vocabFile);
             }
-            if (vocabEntry != null && !Files.exists(vocabPath)) {
-                try (InputStream is = zip.getInputStream(vocabEntry)) {
-                    Files.copy(is, vocabPath);
-                }
+            if (vocabEntry != null) {
+                extractArchiveEntry(zip, vocabEntry, vocabPath);
             }
         }
 
         if (!Files.exists(modelPath) || !Files.exists(vocabPath)) {
             return null;
         }
+        if (entry.checksum != null && !entry.checksum.isBlank()
+                && !verifyLocalChecksum(modelPath, entry.checksum)) {
+            throw new IOException("Archive model checksum mismatch for " + modelId);
+        }
 
         TokenizerConfig config = createTokenizerConfig(entry);
-        Map<String, Object> metadata = new HashMap<>();
-        if (entry.metadata != null) {
-            if (entry.metadata.embeddingDim != null) metadata.put("embedding_dim", entry.metadata.embeddingDim);
-            if (entry.metadata.modelType != null) metadata.put("model_type", entry.metadata.modelType);
-            if (entry.metadata.encoderType != null) metadata.put("encoder_type", entry.metadata.encoderType);
-        }
+        Map<String, Object> metadata = modelMetadataMap(entry.metadata);
         return new KompileModelManager.ModelBundle(modelId, modelPath, vocabPath, metadata, config);
+    }
+
+    private static void extractArchiveEntry(ZipFile zip, ZipEntry entry, Path target)
+            throws IOException {
+        Path temp = Files.createTempFile(target.getParent(), target.getFileName().toString(), ".tmp");
+        try {
+            try (InputStream input = zip.getInputStream(entry)) {
+                Files.copy(input, temp, StandardCopyOption.REPLACE_EXISTING);
+            }
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
     }
 
     private KompileModelManager.ModelBundle loadBundleFromStaging(String modelId, ModelEntry entry) throws IOException {
@@ -1075,12 +1069,7 @@ public class RegistryBasedModelManager {
         }
 
         TokenizerConfig config = createTokenizerConfig(entry);
-        Map<String, Object> metadata = new HashMap<>();
-        if (entry.metadata != null) {
-            if (entry.metadata.embeddingDim != null) metadata.put("embedding_dim", entry.metadata.embeddingDim);
-            if (entry.metadata.modelType != null) metadata.put("model_type", entry.metadata.modelType);
-            if (entry.metadata.encoderType != null) metadata.put("encoder_type", entry.metadata.encoderType);
-        }
+        Map<String, Object> metadata = modelMetadataMap(entry.metadata);
         return new KompileModelManager.ModelBundle(modelId, modelPath, vocabPath, metadata, config);
     }
 
@@ -1090,12 +1079,7 @@ public class RegistryBasedModelManager {
         if (baseBundle == null) {
             return null;
         }
-        Map<String, Object> metadata = new HashMap<>();
-        if (entry.metadata != null) {
-            if (entry.metadata.embeddingDim != null) metadata.put("embedding_dim", entry.metadata.embeddingDim);
-            if (entry.metadata.modelType != null) metadata.put("model_type", entry.metadata.modelType);
-            if (entry.metadata.encoderType != null) metadata.put("encoder_type", entry.metadata.encoderType);
-        }
+        Map<String, Object> metadata = modelMetadataMap(entry.metadata);
         return new KompileModelManager.CrossEncoderBundle(
                 modelId,
                 baseBundle.getModelPath(),
@@ -1103,6 +1087,29 @@ public class RegistryBasedModelManager {
                 metadata,
                 baseBundle.getTokenizerConfig()
         );
+    }
+
+    private Map<String, Object> modelMetadataMap(ModelMetadata metadata) {
+        Map<String, Object> result = new HashMap<>();
+        if (metadata == null) {
+            return result;
+        }
+        if (metadata.embeddingDim != null) result.put("embedding_dim", metadata.embeddingDim);
+        if (metadata.hiddenSize != null) result.put("hidden_size", metadata.hiddenSize);
+        if (metadata.numLayers != null) result.put("num_layers", metadata.numLayers);
+        result.put("max_sequence_length", metadata.maxSequenceLength);
+        if (metadata.modelType != null) result.put("model_type", metadata.modelType);
+        if (metadata.encoderType != null) result.put("encoder_type", metadata.encoderType);
+        if (metadata.poolingStrategy != null) result.put("pooling_strategy", metadata.poolingStrategy);
+        if (metadata.inputPrefix != null) result.put("input_prefix", metadata.inputPrefix);
+        if (metadata.normalizeOutput != null) result.put("normalize_output", metadata.normalizeOutput);
+        if (metadata.framework != null) result.put("framework", metadata.framework);
+        if (metadata.description != null) result.put("description", metadata.description);
+        if (metadata.ragRole != null) result.put("rag_role", metadata.ragRole);
+        if (metadata.supportedLanguages != null && !metadata.supportedLanguages.isEmpty()) {
+            result.put("supported_languages", List.copyOf(metadata.supportedLanguages));
+        }
+        return result;
     }
 
     private void downloadFile(String url, Path destination) throws IOException {
@@ -1151,7 +1158,7 @@ public class RegistryBasedModelManager {
         entry.path = json.has("path") ? json.get("path").asText() : null;
         entry.modelFile = json.has("model_file") ? json.get("model_file").asText() : "model.sdz";
         entry.vocabFile = json.has("vocab_file") ? json.get("vocab_file").asText() : "vocab.txt";
-        entry.checksum = json.has("checksum") ? json.get("checksum").asText() : null;
+        entry.checksum = nullableText(json, "checksum", null);
         entry.status = json.has("status") ? json.get("status").asText() : "active";
 
         JsonNode metadataNode = json.get("metadata");
@@ -1163,9 +1170,16 @@ public class RegistryBasedModelManager {
             metadata.maxSequenceLength = metadataNode.has("max_sequence_length") ? metadataNode.get("max_sequence_length").asInt() : 512;
             metadata.modelType = metadataNode.has("model_type") ? metadataNode.get("model_type").asText() : null;
             metadata.encoderType = metadataNode.has("encoder_type") ? metadataNode.get("encoder_type").asText() : null;
+            metadata.poolingStrategy = metadataNode.has("pooling_strategy")
+                    ? metadataNode.get("pooling_strategy").asText() : null;
+            metadata.inputPrefix = metadataNode.has("input_prefix")
+                    ? metadataNode.get("input_prefix").asText() : null;
+            metadata.normalizeOutput = !metadataNode.has("normalize_output")
+                    || metadataNode.get("normalize_output").asBoolean(true);
             metadata.framework = metadataNode.has("framework") ? metadataNode.get("framework").asText() : null;
             metadata.description = metadataNode.has("description") ? metadataNode.get("description").asText() : null;
             metadata.ragRole = metadataNode.has("rag_role") ? metadataNode.get("rag_role").asText() : null;
+            metadata.supportedLanguages = readStringList(metadataNode.get("supported_languages"));
             entry.metadata = metadata;
         }
 
@@ -1180,6 +1194,42 @@ public class RegistryBasedModelManager {
         }
 
         return entry;
+    }
+
+    static String nullableText(JsonNode object, String field, String defaultValue) {
+        if (object == null || field == null || !object.hasNonNull(field)) {
+            return defaultValue;
+        }
+        String value = object.get(field).asText();
+        return value == null || value.isBlank() ? defaultValue : value;
+    }
+
+    private List<String> readStringList(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        List<String> values = new ArrayList<>();
+        if (node.isArray()) {
+            for (JsonNode value : node) {
+                if (value != null && !value.isNull()) {
+                    String text = value.asText(null);
+                    if (text != null && !text.isBlank()) {
+                        values.add(text);
+                    }
+                }
+            }
+        } else {
+            String text = node.asText(null);
+            if (text != null && !text.isBlank()) {
+                for (String part : text.split(",")) {
+                    String trimmed = part.trim();
+                    if (!trimmed.isEmpty()) {
+                        values.add(trimmed);
+                    }
+                }
+            }
+        }
+        return values.isEmpty() ? null : values;
     }
 
     // ==================== Inner Classes (DTOs) ====================
@@ -1234,6 +1284,15 @@ public class RegistryBasedModelManager {
         @JsonProperty("encoder_type")
         public String encoderType;
 
+        @JsonProperty("pooling_strategy")
+        public String poolingStrategy;
+
+        @JsonProperty("input_prefix")
+        public String inputPrefix;
+
+        @JsonProperty("normalize_output")
+        public Boolean normalizeOutput = true;
+
         @JsonProperty("framework")
         public String framework = "samediff";
 
@@ -1242,6 +1301,9 @@ public class RegistryBasedModelManager {
 
         @JsonProperty("rag_role")
         public String ragRole;
+
+        @JsonProperty("supported_languages")
+        public List<String> supportedLanguages;
 
         // Optimization fields
         @JsonProperty("optimized")

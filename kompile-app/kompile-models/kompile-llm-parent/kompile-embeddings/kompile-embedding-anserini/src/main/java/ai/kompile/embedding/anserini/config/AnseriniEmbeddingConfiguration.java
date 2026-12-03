@@ -16,13 +16,26 @@
 
 package ai.kompile.embedding.anserini.config;
 
+import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.management.OperatingSystemMXBean;
+import jakarta.annotation.PostConstruct;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
+import lombok.ToString;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.boot.context.properties.ConfigurationProperties;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
+import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -31,19 +44,35 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Configuration for Anserini-based embedding models.
  */
-@Configuration(proxyBeanMethods = false)
-@ConditionalOnClass(name = "ai.kompile.embedding.anserini.AnseriniEmbeddingModelImpl")
-@ConditionalOnProperty(name = "kompile.embedding.anserini.enabled", havingValue = "true", matchIfMissing = true)
 public class AnseriniEmbeddingConfiguration {
 
-
-
     /**
-     * Configuration properties for Anserini embedding.
+     * Managed-JSON configuration properties for Anserini embedding.
+     * <p>
+     * Configuration is loaded from {@code <dataDir>/config/embedding-anserini-config.json} at
+     * startup and can be persisted back via {@link #persist()}. When the file is
+     * absent the class field defaults are used unchanged.
+     * </p>
      */
     @Data
-    @ConfigurationProperties(prefix = "kompile.embedding.anserini")
+    @Component
+    @ConditionalOnClass(name = "ai.kompile.embedding.anserini.AnseriniEmbeddingModelImpl")
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class AnseriniEmbeddingProperties {
+
+        private static final Logger log = LoggerFactory.getLogger(AnseriniEmbeddingProperties.class);
+        private static final String CONFIG_FILENAME = "embedding-anserini-config.json";
+
+        @JsonIgnore
+        @EqualsAndHashCode.Exclude
+        @ToString.Exclude
+        private final Path configFilePath;
+
+        @JsonIgnore
+        @EqualsAndHashCode.Exclude
+        @ToString.Exclude
+        private final ObjectMapper objectMapper;
+
         /**
          * Whether Anserini embedding is enabled.
          */
@@ -66,10 +95,11 @@ public class AnseriniEmbeddingConfiguration {
         private boolean eagerInit = true;
 
         /**
-         * Model identifier for the embedding model.
-         * Examples: "bge-base-en-v1.5-onnx", "arctic-embed-base-onnx"
+         * Model identifier for the embedding model. Must match a registered/downloadable encoder in
+         * ModelConstants (the default-bundle embedding model). The "-onnx" suffix is NOT a real model.
+         * Examples: "bge-base-en-v1.5", "arctic-embed-l", "cosdpr-distil".
          */
-        private String modelIdentifier = "bge-base-en-v1.5-onnx";
+        private String modelIdentifier = "bge-base-en-v1.5";
 
         /**
          * Path to the ONNX model file (optional if using model management).
@@ -165,50 +195,112 @@ public class AnseriniEmbeddingConfiguration {
          * The actual max is computed dynamically based on available memory.
          * Set to 0 or negative to use pure memory-based calculation.
          *
-         * Default: 0 (memory-based)
+         * <p><b>OOM safety:</b> This value is forwarded to the embedding subprocess as the
+         * {@code absoluteMaxBatchSize} parameter of {@code GenericDenseSameDiffEncoder.configureBatchSize()}.
+         * The old hardcoded value of 8192 caused 36 GB native forward-pass activations and
+         * crashed the host. The default here is conservative (same as {@code baseMaxBatchSize})
+         * and should be tuned per hardware.
+         *
+         * Default: 0 (falls back to baseMaxBatchSize — NOT memory-heap-scaled 8192)
          */
         private int absoluteMaxBatchSize = 0;
 
         /**
-         * Gets the absolute maximum batch size, calculated based on available heap memory.
-         * This allows higher batch sizes on systems with more RAM.
+         * Heap size in MB for the embedding subprocess JVM.
+         * Passed as {@code -Xmx}/{@code -Xms} to the subprocess.
          *
-         * <p>Memory-based scaling:
-         * <ul>
-         *   <li>4GB heap → 512 max</li>
-         *   <li>8GB heap → 1024 max</li>
-         *   <li>16GB heap → 2048 max</li>
-         *   <li>32GB heap → 4096 max</li>
-         *   <li>64GB+ heap → 8192 max</li>
-         * </ul>
+         * Default: 4096 (4 GB)
+         */
+        private int subprocessHeapMb = 4096;
+
+        /**
+         * JavaCPP maxbytes cap for the embedding subprocess, in MB.
+         * Passed as {@code -Dorg.bytedeco.javacpp.maxbytes=<N>m} to the subprocess
+         * so native activation memory is bounded even if the JVM heap limit is not triggered.
+         * A value of 0 means a host-aware default derived from the same RSS envelope used by
+         * the parent-side subprocess watchdog.
          *
-         * @return computed absolute max batch size
+         * Default: 0 (auto = 90% of the per-subprocess RSS watchdog budget, with a heap-based floor)
+         */
+        private long subprocessMaxPhysicalMb = 0;
+
+        /**
+         * Returns the effective JavaCPP maxbytes value in MB.
+         * Uses {@code subprocessMaxPhysicalMb} if > 0, otherwise derives a host-aware ceiling from
+         * the RSS watchdog envelope. On a 128 GB workstation with the default 50% RSS watchdog this
+         * yields about 57 GB, which lets BGE use a single ~32-row fixed 512-token plan instead of
+         * being pinned to the earlier 18-row plan. Smaller machines scale down instead of blindly
+         * inheriting a 64-row plan.
+         */
+        public long getEffectiveSubprocessMaxPhysicalMb() {
+            if (subprocessMaxPhysicalMb > 0) {
+                return subprocessMaxPhysicalMb;
+            }
+            long watchdogBudgetMb = estimateSubprocessRssWatchdogBudgetMb();
+            if (watchdogBudgetMb > 0) {
+                double planningFraction = parseDoubleSystemProperty(
+                        "kompile.embedding.anserini.native-budget-rss-fraction", 0.90, 0.10, 0.95);
+                long hostAwareBudgetMb = Math.max(1L, (long) (watchdogBudgetMb * planningFraction));
+                long heapFloorMb = Math.max(4096L, (long) subprocessHeapMb * 4L);
+                return Math.max(heapFloorMb, hostAwareBudgetMb);
+            }
+            return Math.max(32768L, (long) subprocessHeapMb * 8L);
+        }
+
+        private long estimateSubprocessRssWatchdogBudgetMb() {
+            try {
+                long totalBytes = ((OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean())
+                        .getTotalMemorySize();
+                if (totalBytes <= 0) {
+                    return 0L;
+                }
+                double fraction = parseDoubleSystemProperty(
+                        "kompile.subprocess.max-rss-fraction", 0.50, 0.0, 1.0);
+                if (fraction <= 0.0) {
+                    return 0L;
+                }
+                return (long) ((totalBytes / (1024.0 * 1024.0)) * fraction);
+            } catch (Throwable t) {
+                return 0L;
+            }
+        }
+
+        private double parseDoubleSystemProperty(String key, double defaultValue, double minInclusive, double maxInclusive) {
+            try {
+                String value = System.getProperty(key);
+                if (value == null || value.isBlank()) {
+                    return defaultValue;
+                }
+                double parsed = Double.parseDouble(value.trim());
+                if (parsed < minInclusive || parsed > maxInclusive) {
+                    return defaultValue;
+                }
+                return parsed;
+            } catch (NumberFormatException e) {
+                return defaultValue;
+            }
+        }
+
+        /**
+         * Gets the absolute maximum batch size sent to the encoder subprocess.
+         *
+         * <p><b>OOM safety note:</b> The old auto-scaling implementation grew this to 8192
+         * based on JVM heap (NOT native memory), which caused ~36 GB transformer forward-pass
+         * activations and crashed the host. The new default is conservative: if
+         * {@code absoluteMaxBatchSize} is not set (0), this returns {@code baseMaxBatchSize}
+         * (same value passed as the ordinary max). Operators who want larger values should
+         * set {@code absoluteMaxBatchSize} explicitly in embedding-anserini-config.json.
+         *
+         * @return the configured or defaulted absolute max batch size
          */
         public int getAbsoluteMaxBatchSize() {
-            // If explicitly configured, use that as a ceiling
+            // If explicitly configured and positive, use it.
             if (absoluteMaxBatchSize > 0) {
                 return absoluteMaxBatchSize;
             }
-
-            // Calculate based on available heap memory
-            Runtime runtime = Runtime.getRuntime();
-            long maxHeapMb = runtime.maxMemory() / (1024 * 1024);
-
-            if (maxHeapMb >= 64 * 1024) {      // 64GB+
-                return 8192;
-            } else if (maxHeapMb >= 32 * 1024) { // 32GB
-                return 4096;
-            } else if (maxHeapMb >= 16 * 1024) { // 16GB
-                return 2048;
-            } else if (maxHeapMb >= 8 * 1024) {  // 8GB
-                return 1024;
-            } else if (maxHeapMb >= 4 * 1024) {  // 4GB
-                return 512;
-            } else if (maxHeapMb >= 2 * 1024) {  // 2GB
-                return 256;
-            } else {
-                return 128; // Minimum safe default
-            }
+            // Default: same as baseMaxBatchSize — the native-memory pressure guard in the
+            // encoder will halve further if needed, but we do not auto-inflate to 8192.
+            return Math.max(1, baseMaxBatchSize);
         }
 
         /**
@@ -242,6 +334,22 @@ public class AnseriniEmbeddingConfiguration {
          * Default: 60000 (60 seconds) - general requests should complete quickly
          */
         private long requestTimeoutMs = 60000;
+
+        /**
+         * Timeout in milliseconds for the LoadModel request specifically.
+         * CPU SameDiff/DSP model warm-up can take ~111s or more; the general
+         * {@code requestTimeoutMs} (60s) fires before load completes and triggers
+         * a crash-loop.  This separate knob lets model load succeed without
+         * raising the timeout for all other short-lived requests.
+         *
+         * <p>Configurable via the JSON config file.
+         *
+         * <p>Set to 0 or negative to fall back to {@code requestTimeoutMs}
+         * (or no timeout if that is also 0).
+         *
+         * Default: 240000 (4 minutes) — covers observed ~111s CPU warm-up with ample headroom.
+         */
+        private long loadModelTimeoutMs = 240000;
 
         /**
          * Timeout in milliseconds for subprocess heartbeat detection.
@@ -278,6 +386,71 @@ public class AnseriniEmbeddingConfiguration {
          * These take precedence over global settings.
          */
         private final Map<String, BatchSizeOverride> modelOverrides = new ConcurrentHashMap<>();
+
+        public AnseriniEmbeddingProperties(@Value("${kompile.data.dir:#{null}}") String dataDir) {
+            this.objectMapper = JsonUtils.newStandardMapper();
+            this.configFilePath = resolveConfigFilePath(dataDir);
+            log.info("AnseriniEmbeddingProperties initialized, config path: {}", configFilePath);
+        }
+
+        static Path resolveConfigFilePath(String dataDir) {
+            if (dataDir == null || dataDir.isBlank()) {
+                return Paths.get(System.getProperty("user.home"), ".kompile", "config", CONFIG_FILENAME);
+            }
+            Path dataPath = Paths.get(dataDir).toAbsolutePath().normalize();
+            Path dataConfig = dataPath.resolve("config").resolve(CONFIG_FILENAME);
+            Path projectRoot = dataPath.getParent();
+            if (projectRoot != null && "data".equals(dataPath.getFileName().toString())) {
+                Path projectConfig = projectRoot.resolve("config").resolve(CONFIG_FILENAME);
+                if (Files.isRegularFile(projectConfig)
+                        || Files.isRegularFile(projectRoot.resolve("kompile.project.json"))) {
+                    return projectConfig;
+                }
+            }
+            return dataConfig;
+        }
+
+        /**
+         * Loads the JSON config file on startup, overlaying values onto this instance.
+         * When the file is absent all field defaults are kept as-is. Never throws.
+         */
+        @PostConstruct
+        public void init() {
+            if (!Files.exists(configFilePath)) {
+                log.info("No Anserini embedding config found at {} — using defaults", configFilePath);
+                return;
+            }
+            try {
+                String json = Files.readString(configFilePath);
+                // readerForUpdating calls setters on *this* for each present key;
+                // absent keys keep their existing (default) values.
+                objectMapper.readerForUpdating(this).readValue(json);
+                log.info("Loaded Anserini embedding config from {}: enabled={}, modelIdentifier={}",
+                        configFilePath, enabled, modelIdentifier);
+            } catch (IOException e) {
+                log.warn("Could not read Anserini embedding config from {} — using defaults: {}",
+                        configFilePath, e.getMessage());
+            }
+        }
+
+        /**
+         * Persists the current field values to {@code <dataDir>/config/embedding-anserini-config.json}
+         * as pretty-printed JSON. Parent directories are created if absent.
+         */
+        public void persist() {
+            try {
+                Path parent = configFilePath.getParent();
+                if (!Files.exists(parent)) {
+                    Files.createDirectories(parent);
+                    log.info("Created config directory: {}", parent);
+                }
+                String json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(this);
+                Files.writeString(configFilePath, json);
+                log.info("Persisted Anserini embedding config to {}", configFilePath);
+            } catch (IOException e) {
+                log.error("Failed to persist Anserini embedding config to {}: {}", configFilePath, e.getMessage(), e);
+            }
+        }
 
         /**
          * Gets the effective optimal batch size for a model.
@@ -426,14 +599,5 @@ public class AnseriniEmbeddingConfiguration {
         public static BatchSizeOverride of(int optimalBatchSize, int maxBatchSize, double memoryScaleFactor) {
             return new BatchSizeOverride(optimalBatchSize, maxBatchSize, memoryScaleFactor);
         }
-    }
-
-    /**
-     * Creates the configuration properties bean.
-     */
-    @Bean
-    @ConfigurationProperties(prefix = "kompile.embedding.anserini")
-    public AnseriniEmbeddingProperties anseriniEmbeddingProperties() {
-        return new AnseriniEmbeddingProperties();
     }
 }

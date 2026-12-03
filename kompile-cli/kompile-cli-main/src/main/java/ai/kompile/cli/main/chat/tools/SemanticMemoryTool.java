@@ -60,8 +60,10 @@ public class SemanticMemoryTool implements CliTool {
              + "from past interactions or stored knowledge. "
              + "Parameters: query (required string), top_k (optional int, default 5), "
              + "threshold (optional number 0-1, default 0.15), "
-             + "action: 'search' (default), 'stats' (show index stats), "
-             + "'index_turn' (add a turn to the index).";
+             + "action: 'search' (default), 'stats' (show index stats and encoder state), "
+             + "'index_turn' (add a turn to the index), "
+             + "'load_encoder' (explicitly start the SameDiff/ND4J dense encoder — "
+             + "it does NOT auto-start at boot).";
     }
 
     @Override
@@ -73,7 +75,8 @@ public class SemanticMemoryTool implements CliTool {
 
         ObjectNode action = props.putObject("action");
         action.put("type", "string");
-        action.put("description", "Action: search, stats, or index_turn");
+        action.put("description", "Action: search, stats, index_turn, "
+                + "or load_encoder (start the dense SameDiff encoder on demand)");
 
         ObjectNode query = props.putObject("query");
         query.put("type", "string");
@@ -81,7 +84,9 @@ public class SemanticMemoryTool implements CliTool {
 
         ObjectNode topK = props.putObject("top_k");
         topK.put("type", "integer");
-        topK.put("description", "Number of results to return (default 5)");
+        topK.put("minimum", 1);
+        topK.put("maximum", 100);
+        topK.put("description", "Number of ranked results to return (default 5, max 100)");
 
         ObjectNode threshold = props.putObject("threshold");
         threshold.put("type", "number");
@@ -105,6 +110,7 @@ public class SemanticMemoryTool implements CliTool {
     @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         context.checkPermission(permissionKey(), "Semantic memory access");
+        engine.initialize();
 
         String action = params.path("action").asText("search");
 
@@ -114,8 +120,8 @@ public class SemanticMemoryTool implements CliTool {
                 if (query.isEmpty()) {
                     return ToolResult.error("query is required for search action");
                 }
-                int topK = params.path("top_k").asInt(5);
-                double threshold = params.path("threshold").asDouble(0.15);
+                int topK = Math.max(1, Math.min(params.path("top_k").asInt(5), 100));
+                double threshold = Math.max(0.0, Math.min(params.path("threshold").asDouble(0.15), 1.0));
 
                 List<SemanticMemoryEngine.RetrievedMemory> results =
                         engine.query(query, topK, threshold);
@@ -131,6 +137,10 @@ public class SemanticMemoryTool implements CliTool {
                     SemanticMemoryEngine.RetrievedMemory rm = results.get(i);
                     sb.append(String.format("%d. [similarity=%.3f] %s (%s)\n",
                             i + 1, rm.similarity, rm.entry.name, rm.entry.type));
+                    sb.append("   id: ").append(rm.entry.id).append("\n");
+                    if (rm.entry.sourcePath != null) {
+                        sb.append("   source: ").append(rm.entry.sourcePath).append("\n");
+                    }
                     sb.append("   ")
                       .append(rm.entry.content.replace("\n", "\n   "))
                       .append("\n\n");
@@ -140,7 +150,30 @@ public class SemanticMemoryTool implements CliTool {
             }
 
             case "stats": {
-                return ToolResult.success("semantic_memory: stats", engine.stats());
+                return ToolResult.success("semantic_memory: stats",
+                        engine.stats()
+                                + "\ndense runtime available: " + engine.isDenseRuntimeAvailable()
+                                + "\nencoder running: " + engine.isDenseMode());
+            }
+
+            case "load_encoder": {
+                if (engine.isDenseMode()) {
+                    return ToolResult.success("semantic_memory: load_encoder",
+                            "Dense encoder already running: " + engine.getEncoderMode());
+                }
+                if (!engine.isDenseRuntimeAvailable()) {
+                    return ToolResult.error("Dense embeddings are unavailable in this session ("
+                            + engine.getEncoderMode() + "). Retrieval continues to work using TF-IDF. "
+                            + "To enable bge-base-en-v1.5 dense embeddings, run '"
+                            + ai.kompile.cli.main.extensions.OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT
+                            + "' (or unset KOMPILE_CLI_REMOTE_ONLY).");
+                }
+                String before = engine.getEncoderMode();
+                engine.startDenseEncoder();
+                return ToolResult.success("semantic_memory: load_encoder",
+                        "Dense encoder start requested (previous mode: " + before + "). "
+                                + "It loads asynchronously; check action=stats until encoder "
+                                + "running: true. Retrieval uses TF-IDF until then.");
             }
 
             case "index_turn": {
@@ -158,7 +191,7 @@ public class SemanticMemoryTool implements CliTool {
 
             default:
                 return ToolResult.error("Unknown action: " + action
-                        + ". Use search, stats, or index_turn.");
+                        + ". Use search, stats, index_turn, or load_encoder.");
         }
     }
 }

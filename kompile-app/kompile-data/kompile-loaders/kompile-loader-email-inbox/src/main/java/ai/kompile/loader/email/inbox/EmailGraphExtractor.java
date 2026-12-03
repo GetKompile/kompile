@@ -27,6 +27,7 @@ import org.springframework.stereotype.Component;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Extracts a structured knowledge graph from email documents using header
@@ -158,9 +159,9 @@ public class EmailGraphExtractor implements DocumentGraphExtractor {
         Object userFlagsObj = meta.get(GraphConstants.META_EMAIL_USER_FLAGS);
         if (userFlagsObj instanceof List<?> userFlagsList && !userFlagsList.isEmpty()) {
             String joined = userFlagsList.stream()
-                    .filter(java.util.Objects::nonNull)
+                    .filter(Objects::nonNull)
                     .map(Object::toString)
-                    .collect(java.util.stream.Collectors.joining(", "));
+                    .collect(Collectors.joining(", "));
             if (!joined.isEmpty()) msgProps.put("userFlags", joined);
         }
 
@@ -513,7 +514,7 @@ public class EmailGraphExtractor implements DocumentGraphExtractor {
 
         // Attachments → HAS_ATTACHMENT
         // Support both singular (email.attachmentName) and list (email.attachmentNames) keys
-        java.util.Set<String> attachNames = new java.util.LinkedHashSet<>();
+        Set<String> attachNames = new LinkedHashSet<>();
         Object attachNamesObj = meta.get(GraphConstants.META_EMAIL_ATTACHMENT_NAMES);
         // Build a name→size map from the parallel email.attachmentSizes list (if present)
         Map<String, String> attachSizeByName = new LinkedHashMap<>();
@@ -1009,19 +1010,15 @@ public class EmailGraphExtractor implements DocumentGraphExtractor {
     @Override
     public ExtractionResult extractBatch(List<Document> docs) {
         Map<String, ExtractedEntity> mergedEntities = new LinkedHashMap<>();
-        List<ExtractedRelation> mergedRelations = new ArrayList<>();
+        Map<String, ExtractedRelation> mergedRelations = new LinkedHashMap<>();
 
         for (Document doc : docs) {
-            ExtractionResult result = extract(doc);
-            for (ExtractedEntity entity : result.entities()) {
-                addEntity(mergedEntities, entity);
-            }
-            mergedRelations.addAll(result.relations());
+            ExtractorUtils.mergeResult(mergedEntities, mergedRelations, extract(doc));
         }
 
         return ExtractionResult.of(
                 new ArrayList<>(mergedEntities.values()),
-                mergedRelations,
+                new ArrayList<>(mergedRelations.values()),
                 new ExtractionMetadata(null, null, GraphConstants.SOURCE_EMAIL_EXTRACTOR, null, null, null)
         );
     }
@@ -1185,7 +1182,7 @@ public class EmailGraphExtractor implements DocumentGraphExtractor {
             return list.stream()
                     .filter(Objects::nonNull)
                     .map(Object::toString)
-                    .collect(java.util.stream.Collectors.joining(", "));
+                    .collect(Collectors.joining(", "));
         }
         String s = obj.toString().trim();
         return s.isEmpty() ? null : s;
@@ -1212,45 +1209,7 @@ public class EmailGraphExtractor implements DocumentGraphExtractor {
     }
 
     private void addEntity(Map<String, ExtractedEntity> index, ExtractedEntity entity) {
-        // Merge: keep the entity with more information
-        ExtractedEntity existing = index.get(entity.id());
-        if (existing == null) {
-            index.put(entity.id(), entity);
-        } else {
-            // Merge aliases
-            Set<String> allAliases = new LinkedHashSet<>();
-            if (existing.aliases() != null) allAliases.addAll(existing.aliases());
-            if (entity.aliases() != null) allAliases.addAll(entity.aliases());
-
-            // Keep longer description
-            String desc = existing.description();
-            if (desc == null || (entity.description() != null && entity.description().length() > desc.length())) {
-                desc = entity.description();
-            }
-
-            // Merge properties
-            Map<String, String> mergedProps = new LinkedHashMap<>();
-            if (existing.properties() != null) mergedProps.putAll(existing.properties());
-            if (entity.properties() != null) mergedProps.putAll(entity.properties());
-
-            // Keep higher confidence
-            double conf = Math.max(
-                    existing.confidence() != null ? existing.confidence() : 0.0,
-                    entity.confidence() != null ? entity.confidence() : 0.0
-            );
-
-            // Prefer a real name over just an email
-            String name = existing.name();
-            if (entity.name() != null && !entity.name().contains("@") && name.contains("@")) {
-                name = entity.name();
-            }
-
-            index.put(entity.id(), new ExtractedEntity(
-                    entity.id(), name, existing.type(), // keep existing type
-                    allAliases.isEmpty() ? null : new ArrayList<>(allAliases),
-                    desc, conf, mergedProps
-            ));
-        }
+        ExtractorUtils.addEntity(index, entity);
     }
 
     record PersonEntity(ExtractedEntity entity, String email, String displayName) {}

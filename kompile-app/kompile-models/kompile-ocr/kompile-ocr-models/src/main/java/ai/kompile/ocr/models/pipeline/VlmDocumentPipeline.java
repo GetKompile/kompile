@@ -44,13 +44,17 @@ import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfig;
-import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfigApplier;
 import org.eclipse.deeplearning4j.vlm.model.encoder.VisionEncoderIOConfig;
 import org.eclipse.deeplearning4j.vlm.model.VisionLanguageModel;
 import org.eclipse.deeplearning4j.vlm.model.patching.SameDiffGraphPatch;
 import org.eclipse.deeplearning4j.vlm.model.patching.SmolDoclingPositionIdsPatch;
 import org.eclipse.deeplearning4j.vlm.output.DocTagsParser;
 import org.eclipse.deeplearning4j.vlm.output.DocumentStructure;
+import org.eclipse.deeplearning4j.vlm.output.protocol.VlmCompletion;
+import org.eclipse.deeplearning4j.vlm.output.protocol.VlmProtocolOutput;
+import org.eclipse.deeplearning4j.vlm.output.protocol.VlmProtocolPlan;
+import org.eclipse.deeplearning4j.vlm.output.protocol.VlmProtocolRequest;
+import org.eclipse.deeplearning4j.vlm.output.protocol.VlmRenderFormat;
 import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.vlm.preprocessing.ImageTiler;
 import org.eclipse.deeplearning4j.vlm.preprocessing.VLMImagePreprocessor;
@@ -68,6 +72,7 @@ import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.Consumer;
 
@@ -261,8 +266,8 @@ public class VlmDocumentPipeline implements OcrPipeline {
 
             long startTime = System.currentTimeMillis();
 
-            // Build prompt based on output format
-            String prompt = buildPromptForFormat(config.getVlmOutputFormat());
+            VlmProtocolRequest protocolRequest = protocolRequest(config);
+            VlmProtocolPlan protocolPlan = vlm.prepareOutputProtocol(protocolRequest);
 
             // Build SamplingConfig from pipeline config
             SamplingConfig samplingConfig = buildSamplingConfig(config);
@@ -275,12 +280,20 @@ public class VlmDocumentPipeline implements OcrPipeline {
             // Use generateWithMetrics which handles preprocessing internally
             GenerationResult genResult = vlm.generateWithMetrics(
                     image,
-                    prompt,
-                    samplingConfig.getMaxNewTokens(),
-                    samplingConfig.getTemperature(),
-                    samplingConfig.isDoSample()
+                    protocolRequest,
+                    samplingConfig
             );
-            String generatedText = genResult.getText();
+            rejectFailedGeneration(genResult, "Image generation");
+            if (genResult.getFinishReason() == GenerationResult.FinishReason.MAX_TOKENS
+                    || genResult.getFinishReason() == GenerationResult.FinishReason.REPETITION) {
+                throw new IllegalStateException(
+                        "Image generation terminated without EOS (" + genResult.getFinishReason() + ") after "
+                                + genResult.getGeneratedTokenCount()
+                                + " tokens; partial output was not accepted");
+            }
+            VlmProtocolOutput protocolOutput = processProtocolOutput(protocolRequest, genResult);
+            String generatedText = protocolOutput.getRawText();
+            enforceResponseLimit(0L, generatedText, config.getMaxResponseBytes());
             long generateTimeNanos = System.nanoTime() - generateStart;
             long generateTime = generateTimeNanos / 1_000_000;
 
@@ -298,7 +311,7 @@ public class VlmDocumentPipeline implements OcrPipeline {
                             generatedTokens = tokenizer.encode(generatedText).getLength();
                         }
                         if (promptTokens == 0) {
-                            promptTokens = tokenizer.encode(prompt).getLength();
+                            promptTokens = tokenizer.encode(protocolPlan.getPrompt()).getLength();
                         }
                         if (generateTimeNanos > 0 && generatedTokens > 0) {
                             tokensPerSecond = (generatedTokens * 1_000_000_000.0) / generateTimeNanos;
@@ -326,54 +339,8 @@ public class VlmDocumentPipeline implements OcrPipeline {
                     1.0
             ));
 
-            // Step 3: Parse output using DocTagsParser
-            logger.debug("Parsing output format: {}", config.getVlmOutputFormat());
-            String plainText;
-            List<StructuredTable> tables = new ArrayList<>();
-
-            switch (config.getVlmOutputFormat()) {
-                case DOCTAGS:
-                    // Use DocTagsParser for DocTags format
-                    DocumentStructure docStructure = docTagsParser.parse(generatedText);
-                    plainText = docStructure.getFullText();
-                    // Extract tables from parsed structure
-                    tables = extractTablesFromDocStructure(docStructure);
-                    break;
-
-                case MARKDOWN:
-                    // Parse and convert to Markdown via the parser
-                    DocumentStructure parsed = docTagsParser.parse(generatedText);
-                    plainText = docTagsParser.toMarkdown(parsed);
-                    tables = extractTablesFromDocStructure(parsed);
-                    break;
-
-                case FLORENCE2:
-                    // Florence-2 task-specific format
-                    DocumentStructure florenceDoc = docTagsParser.parse(generatedText);
-                    plainText = docTagsParser.extractPlainText(generatedText);
-                    tables = extractTablesFromDocStructure(florenceDoc);
-                    break;
-
-                case DONUT:
-                    // Donut JSON-mapped format
-                    DocumentStructure donutDoc = docTagsParser.parse(generatedText);
-                    plainText = docTagsParser.extractPlainText(generatedText);
-                    tables = extractTablesFromDocStructure(donutDoc);
-                    break;
-
-                case PLAIN_TEXT:
-                    plainText = docTagsParser.extractPlainText(generatedText);
-                    break;
-
-                case JSON:
-                    plainText = generatedText; // JSON needs further processing by caller
-                    break;
-
-                case TEXT:
-                default:
-                    plainText = docTagsParser.extractPlainText(generatedText);
-                    break;
-            }
+            String plainText = protocolOutput.getRenderedText();
+            List<StructuredTable> tables = tablesFromProtocolOutput(protocolOutput);
 
             long totalTime = System.currentTimeMillis() - startTime;
 
@@ -392,6 +359,9 @@ public class VlmDocumentPipeline implements OcrPipeline {
             Map<String, Object> metadata = new LinkedHashMap<>();
             metadata.put("vlmModel", modelId);
             metadata.put("outputFormat", config.getVlmOutputFormat().name());
+            metadata.put("outputProtocol", protocolOutput.getProtocolId());
+            metadata.put("nativeOutputFormat", protocolOutput.getNativeFormat());
+            metadata.put("structuralComplete", protocolOutput.getCompletion().isComplete());
             metadata.put("rawOutput", generatedText);
             metadata.put("generatedTokens", generatedTokens);
             metadata.put("promptTokens", promptTokens);
@@ -419,30 +389,50 @@ public class VlmDocumentPipeline implements OcrPipeline {
         } catch (Exception e) {
             logger.error("VLM processing failed: {}", e.getMessage(), e);
             audit.complete();
+            if (e instanceof ResponseLimitExceededException responseLimit) throw responseLimit;
             return ParsedDocument.failed(config.getSourceId(), 1, e.getMessage());
         }
     }
 
-    /**
-     * Builds the prompt based on the desired output format.
-     */
-    private String buildPromptForFormat(VlmOutputFormat format) {
+    private VlmProtocolRequest protocolRequest(OcrPipelineConfig config) {
+        VlmOutputFormat format = config.getVlmOutputFormat() == null
+                ? VlmOutputFormat.RAW : config.getVlmOutputFormat();
+        VlmRenderFormat render;
         switch (format) {
+            case RAW:
             case DOCTAGS:
-                return "Convert this document to DocTags format with structure tags and bounding boxes.";
-            case MARKDOWN:
-                return "Convert this document to Markdown format, preserving headers, lists, and tables.";
             case FLORENCE2:
-                return "<OCR>";
-            case DONUT:
-                return "<s>";
-            case JSON:
-                return "Extract the document content as structured JSON with text, tables, and figures.";
-            case PLAIN_TEXT:
-            case TEXT:
-            default:
-                return "Extract all text from this document.";
+            case DONUT: render = VlmRenderFormat.RAW; break;
+            case MARKDOWN: render = VlmRenderFormat.MARKDOWN; break;
+            case HTML: render = VlmRenderFormat.HTML; break;
+            case JSON: render = VlmRenderFormat.JSON; break;
+            default: render = VlmRenderFormat.PLAIN_TEXT;
         }
+        String task = config.getVlmTask();
+        if ((task == null || task.isBlank()) && format == VlmOutputFormat.FLORENCE2) task = "ocr_with_region";
+        return VlmProtocolRequest.builder()
+                .protocolId(config.getVlmOutputProtocol())
+                .task(task)
+                .promptOverride(config.getVlmPromptOverride())
+                .renderFormat(render)
+                .build();
+    }
+
+    private VlmProtocolOutput processProtocolOutput(VlmProtocolRequest request, GenerationResult result) {
+        VlmProtocolOutput output = vlm.processOutputProtocol(request, result);
+        VlmCompletion completion = output.getCompletion();
+        if (completion != null && !completion.isUsable()) {
+            throw new IllegalStateException("VLM output protocol '" + output.getProtocolId()
+                    + "' rejected generation: " + completion.getDiagnostic());
+        }
+        return output;
+    }
+
+    private List<StructuredTable> tablesFromProtocolOutput(VlmProtocolOutput output) {
+        if (output.getStructured() instanceof DocumentStructure) {
+            return extractTablesFromDocStructure((DocumentStructure) output.getStructured());
+        }
+        return new ArrayList<>();
     }
 
     @Override
@@ -486,8 +476,10 @@ public class VlmDocumentPipeline implements OcrPipeline {
             }
 
             int pageBatchSize = Math.max(1, config.getPageBatchSize());
-            String prompt = buildPromptForFormat(config.getVlmOutputFormat());
+            VlmProtocolRequest protocolRequest = protocolRequest(config);
             SamplingConfig samplingConfig = buildSamplingConfig(config);
+            SamplingConfig fullPageSamplingConfig = fullPageSamplingConfig(config, samplingConfig);
+            SamplingConfig adaptiveSamplingConfig = adaptiveSamplingConfig(config, samplingConfig);
 
             // Determine tile size from preprocessor config (model's expected input resolution)
             int tileSize = 384; // reasonable default
@@ -514,6 +506,7 @@ public class VlmDocumentPipeline implements OcrPipeline {
             }
 
             boolean tritonExportDone = false;
+            long responseBytes = 0L;
 
             // Stream pages one at a time: render, encode, generate, parse, free, next page
             int failedPages = 0;
@@ -521,6 +514,7 @@ public class VlmDocumentPipeline implements OcrPipeline {
                 int pageNum = pagesToProcess.get(i);
 
                 int progressPage = i + 1; // 1-based iteration index for progress display
+                boolean adaptiveGenerationUsed = false;
                 try {
                     if (progressCallback != null) {
                         progressCallback.accept(PipelineProgress.vlmStep(progressPage, effectiveTotalPages, "Rendering page"));
@@ -528,7 +522,6 @@ public class VlmDocumentPipeline implements OcrPipeline {
 
                     BufferedImage pageImage = renderPageSafe(renderer, document, pageNum - 1, config.getPdfRenderDpi());
                     ImageTiler.SplitImageResult splitResult = ImageTiler.splitImageForVLM(pageImage, tileSize, config.getMaxTiles());
-                    pageImage = null; // Allow GC of rendered image
 
                     logger.debug("Page {}: split into {} tiles ({}x{} grid)",
                             pageNum, splitResult.getTileCount(), splitResult.numCols, splitResult.numRows);
@@ -543,20 +536,13 @@ public class VlmDocumentPipeline implements OcrPipeline {
                     // Process single page through generatePagesTiled
                     GenerationResult[] pageGenResults = vlm.generatePagesTiled(
                             java.util.Collections.singletonList(splitResult),
-                            prompt,
-                            samplingConfig.getMaxNewTokens(),
-                            samplingConfig.isDoSample(),
-                            samplingConfig.getTemperature(),
+                            protocolRequest,
+                            fullPageSamplingConfig,
                             tileSize
                     );
 
                     // Free split result frames immediately after generation
                     splitResult = null;
-
-                    // Reset all inference sessions to free GPU memory before next page.
-                    // For decode (invariant shapes), use resetSessionsForDecode() which preserves
-                    // staging buffers, slot arrays, CUDA graphs, and cuBLAS workspace.
-                    vlm.resetSessionsForDecode();
 
                     // Export Triton cache after first successful decode (JIT compilation happens on first run)
                     if (!tritonExportDone && tritonCacheEnabled && tritonAutoExport && tritonCacheExporter != null) {
@@ -573,7 +559,30 @@ public class VlmDocumentPipeline implements OcrPipeline {
                     long generateTimeMs = System.currentTimeMillis() - pageStartTime;
 
                     GenerationResult genResult = pageGenResults[0];
-                    String generatedText = genResult.getText();
+                    rejectFailedGeneration(genResult, "Page " + pageNum + " generation");
+                    if (genResult.getFinishReason() == GenerationResult.FinishReason.MAX_TOKENS
+                            || genResult.getFinishReason() == GenerationResult.FinishReason.REPETITION) {
+                        if (config.isAdaptiveRegionFallbackEnabled()) {
+                            adaptiveGenerationUsed = true;
+                            logger.warn("Page {} terminated with {} after {} tokens without usable structure; "
+                                            + "retrying as adaptive regions",
+                                    pageNum, genResult.getFinishReason(), genResult.getGeneratedTokenCount());
+                            genResult = generateDensePageRegions(pageImage, protocolRequest, adaptiveSamplingConfig, tileSize,
+                                    config.getMaxTiles(), pageNum);
+                        } else {
+                            throw new IllegalStateException(
+                                    "Page generation exhausted the model context before EOS after "
+                                            + genResult.getGeneratedTokenCount()
+                                            + " tokens; full-page output was not accepted. Increase an explicit "
+                                            + "maxKvLen only when the model supports it, or opt in to "
+                                            + "adaptiveRegionFallbackEnabled for independent-region OCR.");
+                        }
+                    }
+                    pageImage = null;
+                    VlmProtocolOutput protocolOutput = processProtocolOutput(protocolRequest, genResult);
+                    String generatedText = protocolOutput.getRawText();
+                    responseBytes = enforceResponseLimit(
+                            responseBytes, generatedText, config.getMaxResponseBytes());
                     int generatedTokens = genResult.getGeneratedTokenCount();
                     int promptTokens = genResult.getPromptTokenCount();
                     double tokensPerSecond = generatedTokens > 0 ? (generatedTokens * 1000.0) / Math.max(generateTimeMs, 1) : 0;
@@ -586,50 +595,17 @@ public class VlmDocumentPipeline implements OcrPipeline {
                     double effectiveTokensPerSecond = effectiveTokensPerSecond(genResult);
                     String throughputLabel = throughputLabel(genResult);
 
-                    logger.info("Page {}/{}: {} tokens in {}ms (overall={} tok/s, {}={} tok/s), model {}",
+                    logger.info("Page {}/{}: {} tokens in {}ms (finishReason={}, overall={} tok/s, {}={} tok/s), model {}",
                             progressPage, effectiveTotalPages, generatedTokens, generateTimeMs,
-                            String.format("%.1f", tokensPerSecond), throughputLabel,
+                            genResult.getFinishReason(), String.format("%.1f", tokensPerSecond), throughputLabel,
                             String.format("%.1f", effectiveTokensPerSecond), modelId);
 
                     if (progressCallback != null) {
                         progressCallback.accept(PipelineProgress.vlmStep(progressPage, effectiveTotalPages, "Parsing output"));
                     }
 
-                    String plainText;
-                    List<StructuredTable> tables = new ArrayList<>();
-
-                    switch (config.getVlmOutputFormat()) {
-                        case DOCTAGS:
-                            DocumentStructure docStructure = docTagsParser.parse(generatedText);
-                            plainText = docStructure.getFullText();
-                            tables = extractTablesFromDocStructure(docStructure);
-                            break;
-                        case MARKDOWN:
-                            DocumentStructure parsed = docTagsParser.parse(generatedText);
-                            plainText = docTagsParser.toMarkdown(parsed);
-                            tables = extractTablesFromDocStructure(parsed);
-                            break;
-                        case FLORENCE2:
-                            DocumentStructure florenceDoc = docTagsParser.parse(generatedText);
-                            plainText = docTagsParser.extractPlainText(generatedText);
-                            tables = extractTablesFromDocStructure(florenceDoc);
-                            break;
-                        case DONUT:
-                            DocumentStructure donutDoc = docTagsParser.parse(generatedText);
-                            plainText = docTagsParser.extractPlainText(generatedText);
-                            tables = extractTablesFromDocStructure(donutDoc);
-                            break;
-                        case PLAIN_TEXT:
-                            plainText = docTagsParser.extractPlainText(generatedText);
-                            break;
-                        case JSON:
-                            plainText = generatedText;
-                            break;
-                        case TEXT:
-                        default:
-                            plainText = docTagsParser.extractPlainText(generatedText);
-                            break;
-                    }
+                    String plainText = protocolOutput.getRenderedText();
+                    List<StructuredTable> tables = tablesFromProtocolOutput(protocolOutput);
 
                     DocumentComplexity complexity = DocumentComplexity.SIMPLE;
                     if (!tables.isEmpty()) {
@@ -650,6 +626,9 @@ public class VlmDocumentPipeline implements OcrPipeline {
                     Map<String, Object> pageMetadata = new LinkedHashMap<>();
                     pageMetadata.put("vlmModel", modelId);
                     pageMetadata.put("outputFormat", config.getVlmOutputFormat().name());
+                    pageMetadata.put("outputProtocol", protocolOutput.getProtocolId());
+                    pageMetadata.put("nativeOutputFormat", protocolOutput.getNativeFormat());
+                    pageMetadata.put("structuralComplete", protocolOutput.getCompletion().isComplete());
                     pageMetadata.put("rawOutput", generatedText);
                     pageMetadata.put("generatedTokens", generatedTokens);
                     pageMetadata.put("promptTokens", promptTokens);
@@ -686,15 +665,29 @@ public class VlmDocumentPipeline implements OcrPipeline {
                                 tokensPerSecond, generateTimeMs, vlmModelName));
                     }
                 } catch (Exception pageEx) {
+                    if (pageEx instanceof ResponseLimitExceededException responseLimit) {
+                        throw responseLimit;
+                    }
                     failedPages++;
-                    logger.error("Page {}/{} failed: {}. Continuing with remaining pages.",
-                            progressPage, effectiveTotalPages, pageEx.getMessage(), pageEx);
+                    boolean failFast = config != null && config.isFailFastOnPageError();
+                    String pageFailure = pageEx.getMessage() != null
+                            ? pageEx.getMessage() : pageEx.getClass().getName();
+                    logger.error("Page {}/{} failed: {}. {}",
+                            progressPage, effectiveTotalPages, pageFailure,
+                            failFast ? "Stopping pipeline." : "Continuing with remaining pages.", pageEx);
 
-                    // Reset sessions to free GPU memory from the failed page
-                    try {
-                        vlm.resetSessionsForDecode();
-                    } catch (Exception resetEx) {
-                        logger.warn("Failed to reset sessions after page {} error: {}", pageNum, resetEx.getMessage());
+                    if (failFast) {
+                        if (releaseEncoderAfterEncoding && vlm != null && vlm.getVisionEncoder() != null) {
+                            try {
+                                vlm.getVisionEncoder().close();
+                            } catch (Exception releaseEx) {
+                                logger.warn("Failed to release vision encoder after page {} error: {}",
+                                        pageNum, releaseEx.getMessage());
+                            }
+                        }
+                        throw new IllegalStateException(
+                                "VLM page " + pageNum + "/" + effectiveTotalPages + " failed: " + pageFailure,
+                                pageEx);
                     }
 
                     // Record a failed result for this page so it's tracked in output
@@ -720,6 +713,21 @@ public class VlmDocumentPipeline implements OcrPipeline {
                     if (progressCallback != null) {
                         progressCallback.accept(PipelineProgress.vlmStep(progressPage, effectiveTotalPages,
                                 "Page failed: " + pageEx.getMessage()));
+                    }
+                } finally {
+                    try {
+                        if (adaptiveGenerationUsed) {
+                            // Normalized vision tiles and padded decoder inputs keep fixed physical
+                            // shapes, so preserve every warmed replay plan. The VLM owns a separate
+                            // pressure-triggered retirement path for genuine (> threshold) buildup.
+                            vlm.retireAdaptiveInputPlansPreservingDecoder();
+                        } else {
+                            vlm.resetSessionsForDecode();
+                        }
+                    } catch (Exception resetEx) {
+                        throw new IllegalStateException(
+                                "Failed to complete VLM lifecycle for page " + pageNum,
+                                resetEx);
                     }
                 }
             }
@@ -749,17 +757,54 @@ public class VlmDocumentPipeline implements OcrPipeline {
 
         } catch (Exception e) {
             logger.error("Failed to process PDF with VLM: {}", e.getMessage(), e);
+            if (e instanceof ResponseLimitExceededException responseLimit) throw responseLimit;
+            if (config != null && config.isFailFastOnPageError()) {
+                throw new IllegalStateException("VLM PDF processing failed: " + e.getMessage(), e);
+            }
             results.add(ParsedDocument.failed(pdfFile.getAbsolutePath(), 0, e.getMessage()));
         }
 
         return results;
     }
 
+    static long enforceResponseLimit(long accumulatedBytes, String text, long maxResponseBytes) {
+        long pageBytes = text == null ? 0L : text.getBytes(StandardCharsets.UTF_8).length;
+        long totalBytes;
+        try {
+            totalBytes = Math.addExact(accumulatedBytes, pageBytes);
+        } catch (ArithmeticException overflow) {
+            throw new ResponseLimitExceededException(maxResponseBytes, Long.MAX_VALUE);
+        }
+        if (maxResponseBytes > 0L && totalBytes > maxResponseBytes) {
+            throw new ResponseLimitExceededException(maxResponseBytes, totalBytes);
+        }
+        return totalBytes;
+    }
+
+    static void rejectFailedGeneration(GenerationResult result, String context) {
+        if (result == null) {
+            throw new IllegalStateException(context + " returned no generation result");
+        }
+        GenerationResult.FinishReason reason = result.getFinishReason();
+        if (reason == GenerationResult.FinishReason.ERROR
+                || reason == GenerationResult.FinishReason.CANCELLED) {
+            throw new IllegalStateException(context + " terminated with " + reason
+                    + " after " + result.getGeneratedTokenCount() + " tokens");
+        }
+    }
+
+    private static final class ResponseLimitExceededException extends IllegalStateException {
+        private ResponseLimitExceededException(long limit, long actual) {
+            super("Generated document response exceeded maxResponseBytes=" + limit
+                    + " (actual=" + actual + ")");
+        }
+    }
+
     @Override
     public List<ParsedDocument> processPdf(InputStream pdfStream, String sourceId) {
+        File tempFile = null;
         try {
-            File tempFile = File.createTempFile("vlm_", ".pdf");
-            tempFile.deleteOnExit();
+            tempFile = File.createTempFile("vlm_", ".pdf");
             java.nio.file.Files.copy(pdfStream, tempFile.toPath(),
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING);
 
@@ -775,6 +820,11 @@ public class VlmDocumentPipeline implements OcrPipeline {
             List<ParsedDocument> results = new ArrayList<>();
             results.add(ParsedDocument.failed(sourceId, 0, e.getMessage()));
             return results;
+        } finally {
+            if (tempFile != null && !tempFile.delete() && tempFile.exists()) {
+                tempFile.deleteOnExit();
+                logger.warn("Failed to delete VLM PDF staging file {}", tempFile);
+            }
         }
     }
 
@@ -923,9 +973,13 @@ public class VlmDocumentPipeline implements OcrPipeline {
 
         int maxKvLen = config.getMaxKvLen();
 
-        // Auto-detect sensible maxKvLen if not explicitly set
+        // Prefer the model/tokenizer declared context. Hardware heuristics are only
+        // a fallback for legacy bundles that do not carry context metadata.
         if (maxKvLen <= 0) {
-            maxKvLen = autoDetectMaxKvLen();
+            Integer modelContext = vlm.getConfig() == null
+                    ? null : vlm.getConfig().getMaxPositionEmbeddings();
+            maxKvLen = modelContext != null && modelContext > 0
+                    ? modelContext : autoDetectMaxKvLen();
         }
 
         // Skip rebuild if strategy and maxKvLen already match — rebuilding creates a new
@@ -964,6 +1018,7 @@ public class VlmDocumentPipeline implements OcrPipeline {
                 .embedTokens(vlm.getEmbedTokens())
                 .tokenizer(vlm.getTokenizer())
                 .config(vlm.getConfig())
+                .outputProtocols(vlm.getOutputProtocols())
                 .visionEncoderIOConfig(vlm.getVisionEncoderIOConfig())
                 .imagePreprocessor(vlm.getImagePreprocessor())
                 .kvCacheStrategy(strategy)
@@ -998,7 +1053,7 @@ public class VlmDocumentPipeline implements OcrPipeline {
                 logger.info("Auto-detecting maxKvLen: GPU 0 has {}MB total memory", totalMemMb);
                 if (totalMemMb >= 70000) return 8192;   // 80GB+ GPU (A100, H100)
                 if (totalMemMb >= 40000) return 4096;   // 48GB GPU (A6000, RTX 6000)
-                if (totalMemMb >= 20000) return 3072;   // 24GB GPU (RTX 3090/4090) - prefill ~2K + ~1K gen headroom
+                if (totalMemMb >= 20000) return 4096;   // 24GB GPU (RTX 3090/4090) - dense pages retry as bounded regions
                 if (totalMemMb >= 10000) return 2048;   // 16GB GPU
                 return 1024;  // Small GPU
             }
@@ -1210,16 +1265,19 @@ public class VlmDocumentPipeline implements OcrPipeline {
 
         logger.info("VLM auto-detected format: {}", hasSdzDecoder ? "SDZ" : hasOnnxDecoder ? "ONNX" : "fallback");
 
-        // Use the same source-of-truth optimization config as the DL4J VLM benchmark.
-        // Apply environment flags now; decoder/embed_tokens compile is deferred until
-        // GenerationPipeline has been constructed so the ordering matches platform-tests.
-        BenchmarkConfig optimalConfig = BenchmarkConfig.optimal();
-        logger.info("Applying VLM benchmark config: {}", optimalConfig.getName());
-        BenchmarkConfigApplier.apply(optimalConfig);
-
-        this.vlm.setBenchmarkConfig(optimalConfig);
-        logger.info("Deferred BenchmarkConfig.{} decoder/embed_tokens compile until GenerationPipeline creation",
-                optimalConfig.getName());
+        // Backend selection belongs to the native resolver, not to this pipeline.
+        // GraphExecutionMode states the rule outright: "The native resolver owns capability
+        // selection ... Java must not remap these modes based only on GPU availability."
+        //
+        // BenchmarkConfig.optimal() is an NVIDIA-shaped benchmark control — ~30 triton* flags,
+        // cuBLAS TF32, and a fixed benchmark token budget — so applying it here stamped one
+        // vendor's tuning into process-global ND4J Environment state on every chip this pipeline
+        // runs on. Leaving the model's benchmarkConfig unset carries null through to
+        // GenerationPipelineConfig, which leaves the decoder in AUTO and lets the resolver walk
+        // the ladder for the hardware actually present. Process-wide environment flags are owned
+        // by Nd4jEnvironmentConfigService, not by a benchmark type reached from an OCR pipeline.
+        logger.info("Execution backend left to the native resolver (AUTO); "
+                + "no benchmark config pinned by the VLM pipeline");
     }
 
     /**
@@ -1334,42 +1392,37 @@ public class VlmDocumentPipeline implements OcrPipeline {
     }
 
     /**
-     * Loads VLM model from a specific directory (bypasses KompileModelManager).
-     * The directory should contain SDZ model files (vision_encoder.sdz, decoder.sdz, etc.)
+     * Loads a folder-local VLM bundle from a specific directory without consulting the
+     * process-global {@link KompileModelManager}. Both promoted ONNX components and cached
+     * SDZ components use the same auto-detection/import path as registry-backed models.
      *
-     * @param vlmModelId Model ID (for identification purposes)
-     * @param modelDirectory Directory containing SDZ model files
+     * @param vlmModelId Model ID (for identification and model-specific graph patches)
+     * @param modelDirectory Directory containing the promoted VLM components
      */
     public void loadModelsFromDirectory(String vlmModelId, File modelDirectory) throws Exception {
         this.modelId = vlmModelId;
 
-        logger.info("Loading VLM model: {} from directory: {}", vlmModelId, modelDirectory);
+        logger.info("Loading folder-local VLM model: {} from directory: {}",
+                vlmModelId, modelDirectory);
 
-        if (modelDirectory == null || !modelDirectory.exists()) {
+        if (modelDirectory == null || !modelDirectory.isDirectory()) {
             throw new IllegalStateException("Model directory not found: " + modelDirectory);
         }
 
-        // Resolve vision encoder IO config from registry (user-overridable)
-        VisionEncoderIOConfig ioConfig = resolveVisionEncoderIOConfigFromRegistry(vlmModelId);
+        // A folder-local request is authoritative and must not read an unrelated global
+        // registry under ~/.kompile. Graph IO is inferred from the promoted components;
+        // the regular registry-backed loadModels path still honors registry overrides.
+        loadFromAutoDetect(vlmModelId, modelDirectory, null);
 
-        // Load VisionLanguageModel from directory containing SDZ files
-        String normalizedId = vlmModelId.toLowerCase().replace("_", "-");
-        if (normalizedId.contains("smoldocling")) {
-            this.vlm = VisionLanguageModel.loadSmolDocling(modelDirectory, ioConfig);
-        } else {
-            this.vlm = VisionLanguageModel.fromDirectory(modelDirectory, ioConfig);
-        }
-
-        // Load image preprocessor with fallback chain
+        // Keep the document pipeline's page preprocessor aligned with the component bundle.
         this.imagePreprocessor = resolveImagePreprocessor(modelDirectory);
-
         this.loaded = vlm != null && vlm.isValid();
 
         if (!loaded) {
             throw new IllegalStateException("Failed to load VLM model: " + vlmModelId);
         }
 
-        logger.info("VLM model loaded from directory: {}", modelDirectory);
+        logger.info("Folder-local VLM model loaded from directory: {}", modelDirectory);
     }
 
 
@@ -1606,11 +1659,27 @@ public class VlmDocumentPipeline implements OcrPipeline {
                 case "creative":
                     return SamplingConfig.builder()
                             .temperature(0.9).topK(50).topP(0.95).doSample(true)
+                            .repetitionPenalty(config.getRepetitionPenalty())
+                            .nativeRepetitionLoopMaxPeriod(config.isAdaptiveRegionFallbackEnabled()
+                                    ? config.getAdaptiveNativeRepetitionMaxPeriod() : 0)
+                            .nativeRepetitionLoopMaxRepeats(config.isAdaptiveRegionFallbackEnabled()
+                                    ? config.getAdaptiveNativeRepetitionMaxRepeats() : 0)
+                            .decodeStrategy(config.getBeamSize() > 1
+                                    ? SamplingConfig.DecodeStrategy.BEAM : SamplingConfig.DecodeStrategy.AUTO)
+                            .numBeams(Math.max(1, config.getBeamSize()))
                             .maxNewTokens(config.getMaxNewTokens())
                             .build();
                 case "precise":
                     return SamplingConfig.builder()
                             .temperature(0.3).topP(0.85).doSample(true)
+                            .repetitionPenalty(config.getRepetitionPenalty())
+                            .nativeRepetitionLoopMaxPeriod(config.isAdaptiveRegionFallbackEnabled()
+                                    ? config.getAdaptiveNativeRepetitionMaxPeriod() : 0)
+                            .nativeRepetitionLoopMaxRepeats(config.isAdaptiveRegionFallbackEnabled()
+                                    ? config.getAdaptiveNativeRepetitionMaxRepeats() : 0)
+                            .decodeStrategy(config.getBeamSize() > 1
+                                    ? SamplingConfig.DecodeStrategy.BEAM : SamplingConfig.DecodeStrategy.AUTO)
+                            .numBeams(Math.max(1, config.getBeamSize()))
                             .maxNewTokens(config.getMaxNewTokens())
                             .build();
                 default:
@@ -1625,8 +1694,45 @@ public class VlmDocumentPipeline implements OcrPipeline {
                 .topP(config.getTopP())
                 .topK(config.getTopK())
                 .repetitionPenalty(config.getRepetitionPenalty())
+                .nativeRepetitionLoopMaxPeriod(config.isAdaptiveRegionFallbackEnabled()
+                        ? config.getAdaptiveNativeRepetitionMaxPeriod() : 0)
+                .nativeRepetitionLoopMaxRepeats(config.isAdaptiveRegionFallbackEnabled()
+                        ? config.getAdaptiveNativeRepetitionMaxRepeats() : 0)
+                .decodeStrategy(config.getBeamSize() > 1
+                        ? SamplingConfig.DecodeStrategy.BEAM : SamplingConfig.DecodeStrategy.AUTO)
+                .numBeams(Math.max(1, config.getBeamSize()))
                 .doSample(config.isDoSample())
                 .maxNewTokens(config.getMaxNewTokens())
+                .build();
+    }
+
+    private SamplingConfig fullPageSamplingConfig(OcrPipelineConfig config, SamplingConfig base) {
+        if (!config.isAdaptiveRegionFallbackEnabled()
+                || config.getAdaptiveFullPageMaxNewTokens() <= 0) {
+            return base;
+        }
+        int configured = base.getMaxNewTokens();
+        int bounded = configured > 0
+                ? Math.min(configured, config.getAdaptiveFullPageMaxNewTokens())
+                : config.getAdaptiveFullPageMaxNewTokens();
+        if (bounded != configured) {
+            logger.info("Adaptive full-page generation budget bounded from {} to {} tokens",
+                    configured, bounded);
+        }
+        return base.toBuilder().maxNewTokens(bounded).build();
+    }
+
+    private SamplingConfig adaptiveSamplingConfig(OcrPipelineConfig config, SamplingConfig base) {
+        int configured = base.getMaxNewTokens();
+        int regionCap = config.getAdaptiveRegionMaxNewTokens();
+        int bounded = regionCap > 0
+                ? (configured > 0 ? Math.min(configured, regionCap) : regionCap)
+                : configured;
+        double repetitionPenalty = Math.max(
+                base.getRepetitionPenalty(), config.getAdaptiveRegionRepetitionPenalty());
+        return base.toBuilder()
+                .maxNewTokens(bounded)
+                .repetitionPenalty(repetitionPenalty)
                 .build();
     }
 
@@ -1780,6 +1886,335 @@ public class VlmDocumentPipeline implements OcrPipeline {
      */
     public void setDocTagsParser(DocTagsParser parser) {
         this.docTagsParser = parser;
+    }
+
+    private GenerationResult generateDensePageRegions(BufferedImage pageImage,
+                                                       VlmProtocolRequest protocolRequest,
+                                                       SamplingConfig samplingConfig,
+                                                       int tileSize,
+                                                       int maxTiles,
+                                                       int pageNumber) {
+        if (pageImage.getWidth() > tileSize * 2 && pageImage.getHeight() > pageImage.getWidth()) {
+            return generateDensePageColumns(
+                    pageImage, protocolRequest, samplingConfig, tileSize, maxTiles, pageNumber);
+        }
+
+        int height = pageImage.getHeight();
+        int firstSplit = findLowInkRow(pageImage, height / 3, Math.max(32, height / 10));
+        int secondSplit = findLowInkRow(pageImage, (height * 2) / 3, Math.max(32, height / 10));
+        if (firstSplit < 64 || secondSplit - firstSplit < 64 || height - secondSplit < 64) {
+            throw new IllegalStateException("Unable to split dense page " + pageNumber
+                    + ": height=" + height + ", splits=" + firstSplit + "," + secondSplit);
+        }
+        List<BufferedImage> regions = List.of(
+                pageImage.getSubimage(0, 0, pageImage.getWidth(), firstSplit),
+                pageImage.getSubimage(0, firstSplit, pageImage.getWidth(), secondSplit - firstSplit),
+                pageImage.getSubimage(0, secondSplit, pageImage.getWidth(), height - secondSplit));
+        List<GenerationResult> parts = new ArrayList<>();
+        for (int i = 0; i < regions.size(); i++) {
+            parts.addAll(generateDenseRegion(regions.get(i), protocolRequest, samplingConfig, tileSize,
+                    maxTiles, pageNumber, "region " + (i + 1) + "/" + regions.size(), 0));
+        }
+        return mergeDenseResults(parts, pageNumber, protocolRequest);
+    }
+
+    private GenerationResult generateDensePageColumns(BufferedImage pageImage,
+                                                       VlmProtocolRequest protocolRequest,
+                                                       SamplingConfig samplingConfig,
+                                                       int tileSize,
+                                                       int maxTiles,
+                                                       int pageNumber) {
+        int width = pageImage.getWidth();
+        int firstSplit = findLowInkColumn(pageImage, width / 3, Math.max(32, width / 10));
+        int secondSplit = findLowInkColumn(pageImage, (width * 2) / 3, Math.max(32, width / 10));
+        if (firstSplit < 64 || secondSplit - firstSplit < 64 || width - secondSplit < 64) {
+            throw new IllegalStateException("Unable to split dense multi-column page " + pageNumber
+                    + ": width=" + width + ", splits=" + firstSplit + "," + secondSplit);
+        }
+        int firstWidth = firstSplit;
+        int middleWidth = secondSplit - firstSplit;
+        int lastWidth = width - secondSplit;
+        int minimumColumnWidth = Math.max(64, tileSize / 2);
+        List<BufferedImage> columns;
+        if (firstWidth < minimumColumnWidth || middleWidth < minimumColumnWidth
+                || lastWidth < minimumColumnWidth) {
+            int modelSizedSplit = findLowInkColumn(
+                    pageImage, width / 2, Math.max(32, width / 8));
+            if (modelSizedSplit < minimumColumnWidth
+                    || width - modelSizedSplit < minimumColumnWidth) {
+                modelSizedSplit = width / 2;
+            }
+            columns = List.of(
+                    pageImage.getSubimage(0, 0, modelSizedSplit, pageImage.getHeight()),
+                    pageImage.getSubimage(modelSizedSplit, 0,
+                            width - modelSizedSplit, pageImage.getHeight()));
+        } else {
+            columns = List.of(
+                    pageImage.getSubimage(0, 0, firstWidth, pageImage.getHeight()),
+                    pageImage.getSubimage(firstSplit, 0, middleWidth, pageImage.getHeight()),
+                    pageImage.getSubimage(secondSplit, 0, lastWidth, pageImage.getHeight()));
+        }
+        logger.info("Dense page {} uses {} model-sized OCR columns (candidate widths={},{},{}; "
+                        + "minimum={}; page={}x{})",
+                pageNumber, columns.size(), firstWidth, middleWidth, lastWidth,
+                minimumColumnWidth, width, pageImage.getHeight());
+        List<GenerationResult> parts = new ArrayList<>();
+        for (int i = 0; i < columns.size(); i++) {
+            parts.addAll(generateDenseRegion(columns.get(i), protocolRequest, samplingConfig, tileSize,
+                    maxTiles, pageNumber, "column " + (i + 1) + "/" + columns.size(), 0));
+        }
+        return mergeDenseResults(parts, pageNumber, protocolRequest);
+    }
+
+    private GenerationResult mergeDenseResults(List<GenerationResult> parts, int pageNumber,
+                                               VlmProtocolRequest protocolRequest) {
+        GenerationResult merged = vlm.mergeOutputProtocolRegions(protocolRequest, parts);
+        logger.info("Dense page {} completed as {} regions: {} tokens in {}ms",
+                pageNumber, parts.size(), merged.getGeneratedTokenCount(), merged.getGenerationTimeMs());
+        return merged;
+    }
+
+    private List<GenerationResult> generateDenseRegion(BufferedImage region,
+                                                       VlmProtocolRequest protocolRequest,
+                                                       SamplingConfig samplingConfig,
+                                                       int tileSize,
+                                                       int maxTiles,
+                                                       int pageNumber,
+                                                       String label,
+                                                       int depth) {
+        if (!hasVisibleInk(region)) {
+            logger.info("Dense page {} {} is blank; skipping model generation", pageNumber, label);
+            return Collections.singletonList(GenerationResult.builder()
+                    .text("")
+                    .tokenIds(new int[0])
+                    .generatedTokenCount(0)
+                    .promptTokenCount(0)
+                    .totalTokenCount(0)
+                    .finishReason(GenerationResult.FinishReason.EOS)
+                    .firstTokenLatencyMs(0)
+                    .generationTimeMs(0)
+                    .tokensPerSecond(0.0)
+                    .build());
+        }
+        ImageTiler.SplitImageResult tiles =
+                ImageTiler.splitImageForVLMPreservingScale(region, tileSize, maxTiles);
+        GenerationResult result = vlm.generatePagesTiled(
+                Collections.singletonList(tiles), protocolRequest, samplingConfig, tileSize)[0];
+        if (result.getFinishReason() == GenerationResult.FinishReason.REPETITION) {
+            String closedPrefix = trimAdaptivePrefix(result.getText(), 1);
+            logger.warn("Dense page {} {} stopped an explicit native repetition loop after {} tokens; "
+                            + "{} the bounded structurally closed prefix",
+                    pageNumber, label, result.getGeneratedTokenCount(),
+                    closedPrefix == null ? "skipping a crop without closed elements in" : "accepting");
+            return Collections.singletonList(result.toBuilder()
+                    .text(closedPrefix != null ? closedPrefix : "")
+                    .build());
+        }
+        if (result.getFinishReason() != GenerationResult.FinishReason.MAX_TOKENS) {
+            return Collections.singletonList(result);
+        }
+        logDenseGenerationDiagnostics(pageNumber, label, region, result);
+        String usablePrefix = trimUsableAdaptivePrefix(result.getText());
+        if (usablePrefix != null) {
+            logger.warn("Dense page {} {} reached its bounded token budget after producing {} useful "
+                            + "characters; accepting the structurally closed prefix instead of re-OCRing smaller crops",
+                    pageNumber, label, usablePrefix.length());
+            return Collections.singletonList(result.toBuilder()
+                    .text(usablePrefix)
+                    .finishReason(GenerationResult.FinishReason.REPETITION)
+                    .build());
+        }
+        // Reclaim only before recursive subdivision introduces additional shapes. Successful
+        // sibling columns share one input shape and must retain its compiled vision/embed plans.
+        vlm.reclaimAdaptiveInputPlansIfNeeded();
+        if (region.getWidth() > tileSize) {
+            int splitX = findLowInkColumn(region, region.getWidth() / 2,
+                    Math.max(16, region.getWidth() / 6));
+            if (splitX >= 64 && region.getWidth() - splitX >= 64) {
+                logger.warn("Dense page {} {} exhausted {} tokens; vertically splitting at column {}",
+                        pageNumber, label, result.getGeneratedTokenCount(), splitX);
+                List<GenerationResult> parts = new ArrayList<>();
+                parts.addAll(generateDenseRegion(
+                        region.getSubimage(0, 0, splitX, region.getHeight()),
+                        protocolRequest, samplingConfig, tileSize, maxTiles, pageNumber,
+                        label + ".left", depth + 1));
+                vlm.reclaimAdaptiveInputPlansIfNeeded();
+                parts.addAll(generateDenseRegion(
+                        region.getSubimage(splitX, 0, region.getWidth() - splitX, region.getHeight()),
+                        protocolRequest, samplingConfig, tileSize, maxTiles, pageNumber,
+                        label + ".right", depth + 1));
+                return parts;
+            }
+        }
+        if (region.getHeight() < 128) {
+            throw new IllegalStateException("Dense page " + pageNumber + " " + label
+                    + " still exhausted " + result.getGeneratedTokenCount()
+                    + " tokens at minimum splittable height " + region.getHeight()
+                    + " after " + depth + " recursive splits");
+        }
+        int split = findLowInkRow(region, region.getHeight() / 2,
+                Math.max(16, region.getHeight() / 6));
+        if (split < 64 || region.getHeight() - split < 64) {
+            throw new IllegalStateException("Unable to recursively split dense page " + pageNumber
+                    + " " + label + ": height=" + region.getHeight() + ", split=" + split);
+        }
+        logger.warn("Dense page {} {} exhausted {} tokens; recursively splitting at row {}",
+                pageNumber, label, result.getGeneratedTokenCount(), split);
+        List<GenerationResult> parts = new ArrayList<>();
+        parts.addAll(generateDenseRegion(region.getSubimage(0, 0, region.getWidth(), split),
+                protocolRequest, samplingConfig, tileSize, maxTiles, pageNumber, label + ".1", depth + 1));
+        vlm.reclaimAdaptiveInputPlansIfNeeded();
+        parts.addAll(generateDenseRegion(region.getSubimage(0, split, region.getWidth(),
+                        region.getHeight() - split), protocolRequest, samplingConfig, tileSize, maxTiles,
+                pageNumber, label + ".2", depth + 1));
+        return parts;
+    }
+
+    static String trimUsableAdaptivePrefix(String text) {
+        if (text == null || text.length() < 256) return null;
+        return trimAdaptivePrefix(text, 3);
+    }
+
+    private static String trimAdaptivePrefix(String text, int minimumClosingTags) {
+        if (text == null || !text.contains("<doctag>")) return null;
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("<(/?)([A-Za-z_][A-Za-z0-9_-]*)([^>]*)>").matcher(text);
+        Deque<String> stack = new ArrayDeque<>();
+        int completedElements = 0;
+        int lastBalancedEnd = -1;
+        while (matcher.find()) {
+            String name = matcher.group(2);
+            if (!isDocTagsContainer(name)) continue;
+            if (matcher.group(1).isEmpty()) {
+                stack.push(name);
+                continue;
+            }
+            if (stack.isEmpty() || !stack.peek().equals(name)) break;
+            stack.pop();
+            if (!"doctag".equals(name)) completedElements++;
+            if (stack.isEmpty() || stack.size() == 1 && "doctag".equals(stack.peek())) {
+                lastBalancedEnd = matcher.end();
+            }
+        }
+        if (completedElements < minimumClosingTags || lastBalancedEnd < 0) return null;
+        return text.substring(0, lastBalancedEnd).trim();
+    }
+
+    private static boolean isDocTagsContainer(String name) {
+        return "doctag".equals(name)
+                || name.matches("section_header_level_[0-9]+")
+                || Set.of("page_header", "page_footer", "paragraph", "text", "caption",
+                "footnote", "formula", "picture", "code", "chart", "otsl",
+                "ordered_list", "unordered_list", "list_item", "reference", "form",
+                "group", "key_value_region", "title", "table", "checkbox_selected",
+                "checkbox_unselected", "smiles").contains(name);
+    }
+
+    private void logDenseGenerationDiagnostics(int pageNumber, String label,
+                                               BufferedImage region, GenerationResult result) {
+        int[] tokenIds = result.getTokenIds() != null ? result.getTokenIds() : new int[0];
+        Set<Integer> distinct = new HashSet<>();
+        int longestRun = 0;
+        int currentRun = 0;
+        int previous = Integer.MIN_VALUE;
+        for (int tokenId : tokenIds) {
+            distinct.add(tokenId);
+            currentRun = tokenId == previous ? currentRun + 1 : 1;
+            longestRun = Math.max(longestRun, currentRun);
+            previous = tokenId;
+        }
+        int repeatedTailPeriod = 0;
+        for (int period = 1; period <= 64 && period * 2 <= tokenIds.length; period++) {
+            boolean repeated = true;
+            for (int i = 0; i < period; i++) {
+                if (tokenIds[tokenIds.length - 1 - i] != tokenIds[tokenIds.length - 1 - period - i]) {
+                    repeated = false;
+                    break;
+                }
+            }
+            if (repeated) {
+                repeatedTailPeriod = period;
+                break;
+            }
+        }
+        String text = result.getText() != null ? result.getText() : "";
+        String normalized = text.replace("\r", "\\r").replace("\n", "\\n");
+        String prefix = normalized.substring(0, Math.min(240, normalized.length()));
+        String suffix = normalized.substring(Math.max(0, normalized.length() - 240));
+        logger.warn("Dense page {} {} MAX_TOKENS diagnostic: region={}x{}, chars={}, tokens={}, "
+                        + "distinctTokens={}, longestRun={}, repeatedTailPeriod={}, prefix='{}', suffix='{}'",
+                pageNumber, label, region.getWidth(), region.getHeight(), text.length(), tokenIds.length,
+                distinct.size(), longestRun, repeatedTailPeriod, prefix, suffix);
+    }
+
+    private boolean hasVisibleInk(BufferedImage region) {
+        int darkSamples = 0;
+        for (int y = 0; y < region.getHeight(); y += 4) {
+            for (int x = 0; x < region.getWidth(); x += 4) {
+                int rgb = region.getRGB(x, y);
+                int red = (rgb >>> 16) & 0xff;
+                int green = (rgb >>> 8) & 0xff;
+                int blue = rgb & 0xff;
+                if ((red + green + blue) / 3 < 235 && ++darkSamples >= 4) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private int findLowInkColumn(BufferedImage image, int target, int radius) {
+        int minChildWidth = 64;
+        int start = Math.max(minChildWidth, target - radius);
+        int end = Math.min(image.getWidth() - minChildWidth, target + radius);
+        if (start > end) {
+            return Math.max(minChildWidth,
+                    Math.min(image.getWidth() - minChildWidth, target));
+        }
+        int bestColumn = Math.max(start, Math.min(end, target));
+        int bestInk = Integer.MAX_VALUE;
+        for (int x = start; x <= end; x++) {
+            int ink = 0;
+            for (int y = 0; y < image.getHeight(); y += 4) {
+                int rgb = image.getRGB(x, y);
+                int red = (rgb >>> 16) & 0xff;
+                int green = (rgb >>> 8) & 0xff;
+                int blue = rgb & 0xff;
+                if ((red + green + blue) / 3 < 235) ink++;
+            }
+            if (ink < bestInk) {
+                bestInk = ink;
+                bestColumn = x;
+            }
+        }
+        return bestColumn;
+    }
+
+    private int findLowInkRow(BufferedImage image, int target, int radius) {
+        int minChildHeight = 64;
+        int start = Math.max(minChildHeight, target - radius);
+        int end = Math.min(image.getHeight() - minChildHeight, target + radius);
+        if (start > end) {
+            return Math.max(minChildHeight,
+                    Math.min(image.getHeight() - minChildHeight, target));
+        }
+        int bestRow = Math.max(start, Math.min(end, target));
+        int bestInk = Integer.MAX_VALUE;
+        for (int y = start; y <= end; y++) {
+            int ink = 0;
+            for (int x = 0; x < image.getWidth(); x += 4) {
+                int rgb = image.getRGB(x, y);
+                int red = (rgb >>> 16) & 0xff;
+                int green = (rgb >>> 8) & 0xff;
+                int blue = rgb & 0xff;
+                if ((red + green + blue) / 3 < 235) ink++;
+            }
+            if (ink < bestInk) {
+                bestInk = ink;
+                bestRow = y;
+            }
+        }
+        return bestRow;
     }
 
     /**

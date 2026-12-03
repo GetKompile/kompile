@@ -16,15 +16,29 @@
 
 package ai.kompile.embedding.anserini.subprocess;
 
+import ai.kompile.app.subprocess.BackendConfigurable;
+import ai.kompile.app.subprocess.ManagedSubprocessLauncher.BackendPreference;
+import ai.kompile.app.subprocess.RestartableSubprocess;
+import ai.kompile.app.subprocess.SubprocessBackendResolver;
 import ai.kompile.app.subprocess.SubprocessEnvironmentPropagator;
+import ai.kompile.app.subprocess.SubprocessPlacement;
+import ai.kompile.app.subprocess.SubprocessPlacementSupport;
+import ai.kompile.app.subprocess.SubprocessProtocolChannel;
+import ai.kompile.app.subprocess.SubprocessRegistry;
+import ai.kompile.app.subprocess.SubprocessSignals;
 import ai.kompile.cli.common.logs.AgentLogRecord;
 import ai.kompile.cli.common.logs.SubprocessLogWriter;
 import ai.kompile.embedding.anserini.AnseriniEncoderFactory;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.NativeImageInfo;
+import ai.kompile.utils.NativeRuntimePathSelector;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.management.OperatingSystemMXBean;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.lang.management.ManagementFactory;
 
 import java.io.*;
 import java.nio.file.Files;
@@ -34,13 +48,19 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.UUID;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,13 +81,14 @@ import java.util.Deque;
  * The subprocess runs SameDiff/ND4J in isolation, so the main application
  * JVM never loads these heavy native libraries.
  */
-public class EmbeddingSubprocessLauncher implements AutoCloseable {
+public class EmbeddingSubprocessLauncher implements AutoCloseable, RestartableSubprocess, BackendConfigurable {
 
     private static final Logger logger = LoggerFactory.getLogger(EmbeddingSubprocessLauncher.class);
     private static final ObjectMapper OBJECT_MAPPER = JsonUtils.standardMapper();
 
-    // Subprocess state
-    private volatile Process process;
+    // Subprocess state. process is package-private so tests can hand crash handling a specific
+    // generation of the child.
+    volatile Process process;
     private volatile BufferedReader processStdout;
     private volatile BufferedWriter processStdin;
     private volatile Thread outputReaderThread;
@@ -77,13 +98,21 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
     // so we must never synchronize on the field itself.
     private final Object stdinLock = new Object();
 
-    // Request/response correlation
-    private final ConcurrentHashMap<String, CompletableFuture<EmbeddingSubprocessMessage>> pendingRequests = new ConcurrentHashMap<>();
+    // Package-private so tests can pause delivery after the reader removes a response's future.
+    final ConcurrentHashMap<String, CompletableFuture<EmbeddingSubprocessMessage>> pendingRequests = new ConcurrentHashMap<>();
 
     // State tracking
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    /**
+     * The child's exit code for a device-level CUDA error (error 700, an allocation failure cascade).
+     * Its CUDA context is unusable, but a new process gets a new one, so the crash is restartable.
+     */
+    public static final int DEVICE_ERROR_EXIT_CODE = EmbeddingSubprocessMain.DEVICE_ERROR_EXIT_CODE;
+    /** Set when the child died and this launcher will not restart it; a successful start() clears it. */
+    private final AtomicBoolean laneUnavailable = new AtomicBoolean(false);
     private final AtomicLong lastHeartbeat = new AtomicLong(0);
+    private volatile Map<String, Object> deviceMemoryStatus = Map.of();
     private volatile String currentModelId;
     private volatile int currentDimensions = -1;
     private volatile String encoderType = "UNKNOWN";
@@ -103,13 +132,40 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
     private volatile String currentTaskId = null;
     private volatile String currentFileName = null;
     private volatile RestartPolicyCallback restartPolicyCallback = null;
+    /** The request that last loaded a model successfully; a restart reloads with exactly this. */
+    private volatile EmbeddingSubprocessMessage.LoadModelRequest lastLoadRequest;
+
+    // Crash handling runs once per child. Several detectors can report the same death (reader EOF
+    // or IOException, health monitor, stdin write failure, the sendRequest pre-check, the watchdog);
+    // the first to claim the child under this lock handles it and the rest are ignored.
+    private final Object crashClaimLock = new Object();
+    private Process crashClaimedProcess;
+    /**
+     * How long crash handling waits for a child that still looks alive to be reaped. A dying
+     * child's pipes close before the kernel reports its exit, so the output reader's EOF or a failed
+     * stdin write can arrive while {@link Process#isAlive()} is still true.
+     */
+    private static final long EXIT_REAP_GRACE_MS = 2_000;
+    /**
+     * How long stop and crash handling wait for the output readers to take what a child wrote on
+     * its way out. Bounded, because a child the kill could not end, or a grandchild that inherited
+     * its pipes, can hold them open.
+     */
+    private static final long OUTPUT_DRAIN_MS = 3_000;
 
     // Configuration
     private final String javaHome;
     private final List<String> classpath;
     private final int maxHeapMb;
+    /** JavaCPP maxphysicalbytes cap in MB (0 = 4 × maxHeapMb). */
+    private final long maxPhysicalMb;
     private final long requestTimeoutMs;
+    /** Separate timeout for LoadModel requests; CPU SameDiff warm-up takes ~111s+. */
+    private final long loadModelTimeoutMs;
     private final long heartbeatTimeoutMs;
+    private final Map<String, String> environment;
+    private final Path workingDirectory;
+    private final boolean localModelOnly;
 
     // Native image configuration
     private final LaunchMode launchMode;
@@ -129,8 +185,17 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
     private volatile Integer deviceRoutingCudaDevice;
     private volatile Long deviceRoutingMaxDeviceMemory;
 
+    /**
+     * Shared device-agnostic placement (the SAME base infra every subprocess uses). Backend priority,
+     * device pin, and per-device memory bound flow through this — never CUDA_VISIBLE_DEVICES. The cap is
+     * delivered both as {@code nd4j.environment.maxDeviceMemory} for the physical ND4J environment and
+     * {@code SD_MAX_DEVICE_BYTES} for early native process setup. Set by the scheduler via
+     * {@link #applyPlacement}, or synthesized from a legacy {@link #setDeviceRoutingOverrides} call.
+     */
+    private final SubprocessPlacementSupport placement = new SubprocessPlacementSupport();
+
     // Subprocess registry for centralized lifecycle tracking (optional)
-    private volatile ai.kompile.app.subprocess.SubprocessRegistry subprocessRegistry;
+    private volatile SubprocessRegistry subprocessRegistry;
 
     // Callbacks
     private Consumer<EmbeddingSubprocessMessage.Heartbeat> heartbeatCallback;
@@ -139,9 +204,12 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
     private Consumer<EmbeddingSubprocessMessage.Log> logCallback;
     private Consumer<EmbeddingSubprocessMessage.Error> errorCallback;
     private Consumer<Exception> crashCallback;
+    /** Optional callback for native-memory-pressure batch-resize decisions from the encoder. */
+    private Consumer<EmbeddingSubprocessMessage.BatchResizeNotice> batchResizeCallback;
 
     // Health monitoring
-    private ScheduledExecutorService healthMonitor;
+    // visible for testing (EmbeddingSubprocessCrashLifecycleTest)
+    ScheduledExecutorService healthMonitor;
 
     /**
      * Tool mode for subprocess debugging - MUTUALLY EXCLUSIVE.
@@ -275,7 +343,7 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         // Extra JVM arguments (user-specified)
         private List<String> extraJvmArgs = new ArrayList<>();
 
-        // System environment variables (LD_PRELOAD, MALLOC_CHECK_, ASAN_OPTIONS, etc.)
+        // System environment variables; native-loader overrides are rejected.
         private Map<String, String> systemEnvironmentVariables = new HashMap<>();
 
         // ND4J environment configuration (Nd4j.getEnvironment() settings)
@@ -401,13 +469,16 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         public List<String> getExtraJvmArgs() { return extraJvmArgs; }
         public void setExtraJvmArgs(List<String> extraJvmArgs) { this.extraJvmArgs = extraJvmArgs; }
 
-        // System environment variables (for process - LD_PRELOAD, MALLOC_CHECK_, etc.)
+        // System environment variables for the child process.
         public Map<String, String> getSystemEnvironmentVariables() { return systemEnvironmentVariables; }
-        public void setSystemEnvironmentVariables(Map<String, String> vars) { this.systemEnvironmentVariables = vars; }
+        public void setSystemEnvironmentVariables(Map<String, String> vars) {
+            this.systemEnvironmentVariables = vars == null ? new HashMap<>() : new HashMap<>(vars);
+            this.systemEnvironmentVariables.keySet().removeIf("LD_PRELOAD"::equalsIgnoreCase);
+        }
 
         // For backwards compatibility
         public Map<String, String> getEnvironmentVariables() { return systemEnvironmentVariables; }
-        public void setEnvironmentVariables(Map<String, String> vars) { this.systemEnvironmentVariables = vars; }
+        public void setEnvironmentVariables(Map<String, String> vars) { setSystemEnvironmentVariables(vars); }
 
         // ND4J environment configuration (Nd4j.getEnvironment() settings)
         public Map<String, Object> getNd4jEnvironmentConfig() { return nd4jEnvironmentConfig; }
@@ -784,10 +855,12 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
 
         /**
          * Build system environment variables for the process.
-         * These affect the subprocess (LD_PRELOAD, MALLOC_CHECK_, ASAN_OPTIONS, etc.)
+         * Native libraries are resolved by the packaged runtime, never by
+         * subprocess environment injection.
          */
         public Map<String, String> buildEnvironmentVariables() {
             Map<String, String> env = new HashMap<>(systemEnvironmentVariables);
+            env.keySet().removeIf("LD_PRELOAD"::equalsIgnoreCase);
             String timestamp = java.time.LocalDateTime.now()
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
             Path logDir = Paths.get(logDirectory).toAbsolutePath();
@@ -798,11 +871,6 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                     env.put("LIBC_FATAL_STDERR_", "1");
                     break;
                 case ASAN:
-                    // Find libasan.so
-                    String libasanPath = findLibasan();
-                    if (libasanPath != null) {
-                        env.put("LD_PRELOAD", libasanPath);
-                    }
                     env.put("ASAN_OPTIONS",
                         "alloc_dealloc_mismatch=0:detect_leaks=1:new_delete_type_mismatch=0:" +
                         "halt_on_error=0:exitcode=0:report_objects=1:use_stacks=1:use_registers=1:" +
@@ -810,39 +878,13 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                         logDir.resolve("asan_" + timestamp + ".log"));
                     break;
                 case EFENCE:
-                    env.put("LD_PRELOAD", "/usr/lib64/libefence.so");
-                    env.put("EF_PROTECT_BELOW", "0");
-                    env.put("EF_PROTECT_FREE", "1");
-                    env.put("EF_ALLOW_MALLOC_0", "1");
+                    // Electric Fence must be linked or launched explicitly; subprocess
+                    // environment injection is intentionally unsupported.
                     break;
                 default:
                     break;
             }
             return env;
-        }
-
-        /**
-         * Find libasan.so in standard library paths.
-         */
-        private String findLibasan() {
-            String[] searchPaths = {
-                "/usr/lib64/libasan.so.8",
-                "/usr/lib64/libasan.so.6",
-                "/usr/lib64/libasan.so",
-                "/usr/lib/x86_64-linux-gnu/libasan.so.8",
-                "/usr/lib/x86_64-linux-gnu/libasan.so.6",
-                "/usr/lib/x86_64-linux-gnu/libasan.so",
-                "/lib64/libasan.so.8",
-                "/lib64/libasan.so"
-            };
-
-            for (String path : searchPaths) {
-                if (Files.exists(Paths.get(path))) {
-                    return path;
-                }
-            }
-            logger.warn("libasan.so not found. Install with: sudo dnf install libasan (Fedora/RHEL) or sudo apt-get install libasan6 (Debian/Ubuntu)");
-            return null;
         }
 
         /**
@@ -916,18 +958,26 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         private String javaHome = System.getProperty("java.home");
         private List<String> classpath = new ArrayList<>();
         private int maxHeapMb = 4096;
+        /** JavaCPP maxphysicalbytes in MB; 0 means auto (4 × maxHeapMb). */
+        private long maxPhysicalMb = 0;
         // Default to 0 (no timeout) - timeouts can be configured via properties
         private long requestTimeoutMs = 0;
+        // Default to 0 (falls back to requestTimeoutMs) - configured via properties
+        private long loadModelTimeoutMs = 0;
         private long heartbeatTimeoutMs = 0;
         private LaunchMode launchMode = LaunchMode.AUTO;
         private String nativeExecutablePath;
         private String subprocessTypeFlag = "--subprocess=";
+        private final Map<String, String> environment = new LinkedHashMap<>();
+        private Path workingDirectory;
+        private boolean localModelOnly;
         private Consumer<EmbeddingSubprocessMessage.Heartbeat> heartbeatCallback;
         private Consumer<EmbeddingSubprocessMessage.Progress> progressCallback;
         private Consumer<EmbeddingSubprocessMessage.PhaseTransition> phaseTransitionCallback;
         private Consumer<EmbeddingSubprocessMessage.Log> logCallback;
         private Consumer<EmbeddingSubprocessMessage.Error> errorCallback;
         private Consumer<Exception> crashCallback;
+        private Consumer<EmbeddingSubprocessMessage.BatchResizeNotice> batchResizeCallback;
 
         public Builder javaHome(String javaHome) {
             this.javaHome = javaHome;
@@ -944,13 +994,65 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Add environment variables that are scoped to this subprocess only.
+         * Explicit values override inherited parent values.
+         */
+        public Builder environment(Map<String, String> environment) {
+            if (environment != null) {
+                environment.forEach((key, value) -> {
+                    if (key != null && !key.isBlank() && value != null) {
+                        this.environment.put(key, value);
+                    }
+                });
+            }
+            return this;
+        }
+
+        public Builder workingDirectory(Path workingDirectory) {
+            this.workingDirectory = workingDirectory;
+            return this;
+        }
+
+        /**
+         * Restrict model resolution to the subprocess-local registry/cache. When enabled,
+         * staging and archive configuration from the parent process is not forwarded.
+         */
+        public Builder localModelOnly(boolean localModelOnly) {
+            this.localModelOnly = localModelOnly;
+            return this;
+        }
+
         public Builder maxHeapMb(int maxHeapMb) {
             this.maxHeapMb = maxHeapMb;
             return this;
         }
 
+        /**
+         * Set the JavaCPP native-memory ceiling for the subprocess in MB.
+         * Passed as {@code -Dorg.bytedeco.javacpp.maxphysicalbytes=Nm}.
+         * 0 (default) → auto: 4 × maxHeapMb.
+         */
+        public Builder maxPhysicalMb(long maxPhysicalMb) {
+            this.maxPhysicalMb = maxPhysicalMb;
+            return this;
+        }
+
         public Builder requestTimeoutMs(long requestTimeoutMs) {
             this.requestTimeoutMs = requestTimeoutMs;
+            return this;
+        }
+
+        /**
+         * Timeout in milliseconds for the LoadModel request specifically.
+         * CPU SameDiff/DSP model warm-up can take ~111s or more; setting this
+         * higher than {@code requestTimeoutMs} prevents a crash-loop where
+         * the 60s general timeout kills the subprocess before it finishes loading.
+         * When 0, falls back to {@code requestTimeoutMs} (or waits indefinitely
+         * if that is also 0).
+         */
+        public Builder loadModelTimeoutMs(long loadModelTimeoutMs) {
+            this.loadModelTimeoutMs = loadModelTimeoutMs;
             return this;
         }
 
@@ -1024,6 +1126,15 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         }
 
         /**
+         * Callback invoked when the encoder shrinks a sub-batch due to native-memory pressure.
+         * Useful for operator dashboards and auto-tuning.
+         */
+        public Builder batchResizeCallback(Consumer<EmbeddingSubprocessMessage.BatchResizeNotice> callback) {
+            this.batchResizeCallback = callback;
+            return this;
+        }
+
+        /**
          * Set the debug configuration for subprocess execution.
          *
          * @param debugConfig the debug configuration
@@ -1061,8 +1172,61 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      * When set, the launcher registers/deregisters its process with the registry,
      * enabling orphan protection via JVM shutdown hook.
      */
-    public void setSubprocessRegistry(ai.kompile.app.subprocess.SubprocessRegistry registry) {
+    public void setSubprocessRegistry(SubprocessRegistry registry) {
         this.subprocessRegistry = registry;
+    }
+
+    // ── RestartableSubprocess implementation ──────────────────────────────────
+
+    @Override
+    public String getSubprocessId() {
+        return "embedding";
+    }
+
+    /**
+     * Request a restart of the embedding subprocess from the parent-side watchdog.
+     *
+     * <p>Stores the external-crash reason and fires {@link #triggerExternalCrash(Process, String)}
+     * on a daemon thread so the watchdog's scheduler thread is never blocked. The child is captured
+     * when the request arrives: if crash handling replaces it before that thread runs, the
+     * replacement is left alone.
+     *
+     * @param reason human-readable explanation from the watchdog (e.g. "RSS 18432 MB exceeds limit")
+     */
+    @Override
+    public void requestRestart(String reason) {
+        logger.warn("Watchdog-triggered restart requested for embedding subprocess: {}", reason);
+        lastCrashReason = reason;
+        Process target = this.process;
+        Thread t = new Thread(() -> triggerExternalCrash(target, reason), "embedding-watchdog-restart");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Entry point for external (watchdog-initiated) crash handling.
+     *
+     * <p>Forcibly destroys {@code target} if it is still alive, then reports it to
+     * {@link #handleSubprocessCrash(Process)}, reusing the backoff, model-reload and event-history
+     * logic wired there. The output reader sees the same death as EOF; whichever report claims the
+     * child first handles it and the other is ignored.
+     *
+     * <p>Not synchronized: crash handling sleeps the restart backoff and joins the model reload,
+     * and holding the launcher monitor that long would block {@link #stop()}.
+     *
+     * @param target the child the watchdog asked to restart
+     * @param reason diagnostic reason string stored before calling this method
+     */
+    private void triggerExternalCrash(Process target, String reason) {
+        if (shuttingDown.get()) {
+            logger.debug("Watchdog restart suppressed — launcher is shutting down");
+            return;
+        }
+        if (target != null && target.isAlive()) {
+            logger.warn("Watchdog killing embedding subprocess PID={} (reason: {})", target.pid(), reason);
+            forceTerminate(target, "watchdog restart");
+        }
+        handleSubprocessCrash(target);
     }
 
     private EmbeddingSubprocessLauncher(Builder builder) {
@@ -1070,8 +1234,14 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         this.classpath = builder.classpath.isEmpty() ?
             buildSubprocessClasspath() : builder.classpath;
         this.maxHeapMb = builder.maxHeapMb;
+        this.maxPhysicalMb = builder.maxPhysicalMb > 0 ? builder.maxPhysicalMb : (long) builder.maxHeapMb * 4;
         this.requestTimeoutMs = builder.requestTimeoutMs;
+        this.loadModelTimeoutMs = builder.loadModelTimeoutMs;
         this.heartbeatTimeoutMs = builder.heartbeatTimeoutMs;
+        this.environment = Map.copyOf(builder.environment);
+        this.workingDirectory = builder.workingDirectory == null
+                ? null : builder.workingDirectory.toAbsolutePath().normalize();
+        this.localModelOnly = builder.localModelOnly;
         this.subprocessTypeFlag = builder.subprocessTypeFlag;
         this.heartbeatCallback = builder.heartbeatCallback;
         this.progressCallback = builder.progressCallback;
@@ -1079,6 +1249,7 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         this.logCallback = builder.logCallback;
         this.errorCallback = builder.errorCallback;
         this.crashCallback = builder.crashCallback;
+        this.batchResizeCallback = builder.batchResizeCallback;
         this.debugConfig = builder.debugConfig != null ? builder.debugConfig.copy() : new DebugConfig();
 
         // Resolve launch mode and native executable path
@@ -1125,8 +1296,30 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         this.deviceRoutingMaxMasterThreads = maxMasterThreads;
         this.deviceRoutingCudaDevice = cudaDevice;
         this.deviceRoutingMaxDeviceMemory = maxDeviceMemory;
+        // Translate legacy overrides into the shared placement delivery. A null cudaDevice keeps
+        // backend/device selection inherited while still allowing a memory-only budget. The scheduler
+        // wins if it already assigned a placement.
+        if (!placement.hasPlacement()) {
+            long bound = maxDeviceMemory != null ? maxDeviceMemory : 0L;
+            if (cudaDevice != null) {
+                placement.applyPlacement(cudaDevice < 0
+                        ? SubprocessPlacement.cpu()
+                        : SubprocessPlacement.gpu(cudaDevice, bound));
+            } else if (bound > 0L) {
+                placement.applyPlacement(new SubprocessPlacement(
+                        BackendPreference.INHERIT,
+                        SubprocessPlacement.CPU_DEVICE_ID,
+                        bound));
+            }
+        }
         logger.info("Device routing overrides set for embedding subprocess: maxThreads={}, cudaDevice={}, maxMemory={}",
                 maxThreads, cudaDevice, maxDeviceMemory);
+    }
+
+    /** {@link BackendConfigurable} — scheduler-assigned device-agnostic placement (wins over legacy). */
+    @Override
+    public void applyPlacement(SubprocessPlacement placement) {
+        this.placement.applyPlacement(placement);
     }
 
     /**
@@ -1137,6 +1330,7 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         this.deviceRoutingMaxMasterThreads = null;
         this.deviceRoutingCudaDevice = null;
         this.deviceRoutingMaxDeviceMemory = null;
+        this.placement.applyPlacement(null);
         logger.info("Device routing overrides cleared for embedding subprocess");
     }
 
@@ -1168,30 +1362,11 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
 
         // AUTO mode: detect based on runtime context
         // If we have a classpath, prefer JVM mode for easier debugging and development
-        if (hasClasspath()) {
+        if (NativeImageInfo.hasClasspath()) {
             return LaunchMode.JVM_CLASSPATH;
         }
         // Otherwise, we're likely in a native image - use native mode
         return LaunchMode.NATIVE_EXECUTABLE;
-    }
-
-    // ==================== Inline Native Image Detection ====================
-    // These methods replace NativeImageInfo dependency for simpler builds
-
-    private static boolean isRunningInNativeImage() {
-        try {
-            Class<?> imageInfo = Class.forName("org.graalvm.nativeimage.ImageInfo");
-            java.lang.reflect.Method inImageCode = imageInfo.getMethod("inImageCode");
-            Object result = inImageCode.invoke(null);
-            return Boolean.TRUE.equals(result);
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static boolean hasClasspath() {
-        String classpath = System.getProperty("java.class.path");
-        return classpath != null && !classpath.isBlank() && !classpath.equals(".");
     }
 
     /**
@@ -1274,29 +1449,28 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                     if (entry.getName().startsWith("BOOT-INF/lib/") && entry.getName().endsWith(".jar")) {
                         String jarName = entry.getName().substring("BOOT-INF/lib/".length());
                         Path targetJar = libDir.resolve(jarName);
-                        if (!Files.exists(targetJar) || Files.size(targetJar) != entry.getSize()) {
-                            try (InputStream is = jarFile.getInputStream(entry)) {
-                                Files.copy(is, targetJar, StandardCopyOption.REPLACE_EXISTING);
+                        try {
+                            if (!Files.exists(targetJar) || Files.size(targetJar) != entry.getSize()) {
+                                try (InputStream is = jarFile.getInputStream(entry)) {
+                                    Files.copy(is, targetJar, StandardCopyOption.REPLACE_EXISTING);
+                                }
+                            }
+                            outputEntries.add(targetJar.toString());
+                        } catch (IOException copyError) {
+                            if (Files.exists(targetJar)) {
+                                outputEntries.add(targetJar.toString());
+                                logger.warn("Using existing BOOT-INF lib {} after refresh failed: {}",
+                                        jarName, copyError.getMessage());
+                            } else {
+                                logger.warn("Skipping BOOT-INF lib {} after extraction failed: {}",
+                                        jarName, copyError.getMessage());
                             }
                         }
-                        outputEntries.add(targetJar.toString());
                     }
                 }
             }
         }
         logger.info("Extracted BOOT-INF entries to {}", extractDir);
-    }
-
-    private static String getNativeExecutablePath() {
-        try {
-            Class<?> imageInfo = Class.forName("org.graalvm.nativeimage.ImageInfo");
-            java.lang.reflect.Method getExecutableName = imageInfo.getMethod("getExecutableName");
-            Object result = getExecutableName.invoke(null);
-            return result != null ? result.toString() : null;
-        } catch (Exception e) {
-            // Expected when not running in GraalVM native image
-            return null;
-        }
     }
 
     private String resolveNativeExecutablePath(String configuredPath) {
@@ -1310,8 +1484,8 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         }
 
         // Priority 2: Detect from current native image
-        if (isRunningInNativeImage()) {
-            String execPath = getNativeExecutablePath();
+        if (NativeImageInfo.isRunningInNativeImage()) {
+            String execPath = NativeImageInfo.getExecutablePath();
             if (execPath != null) {
                 logger.info("Using current native image executable: {}", execPath);
                 return execPath;
@@ -1361,9 +1535,65 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         // Start process
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.redirectErrorStream(false); // Keep stderr separate for logging
+        if (workingDirectory != null) {
+            pb.directory(workingDirectory.toFile());
+        }
 
         // Propagate all ND4J/CUDA/threading/Triton env vars via central propagator
         SubprocessEnvironmentPropagator.propagateToEnvironment(pb.environment());
+        pb.environment().putAll(environment);
+        if (localModelOnly) {
+            restrictToLocalModelSources(pb.environment());
+        } else {
+            // The staging API key goes through the child's environment, never argv: argv is readable
+            // by every local user (ps, /proc/<pid>/cmdline), and the command is logged and written to
+            // the run log. /proc/<pid>/environ is readable by the owner only. Removing an inherited
+            // value keeps the child's key equal to the one this process resolved.
+            String stagingApiKey = AnseriniEncoderFactory.getStagingApiKey();
+            if (stagingApiKey != null && !stagingApiKey.isBlank()) {
+                pb.environment().put("KOMPILE_STAGING_API_KEY", stagingApiKey);
+            } else {
+                pb.environment().remove("KOMPILE_STAGING_API_KEY");
+            }
+        }
+
+        // Early native per-device memory bound (SD_MAX_DEVICE_BYTES). The matching physical ND4J cap
+        // is also emitted by placement.jvmFlags() as nd4j.environment.maxDeviceMemory.
+        placement.applyEnv(pb.environment());
+
+        // Bridge DSP capture-OOM knobs from the managed nd4j config (Nd4jEnvironmentConfigService
+        // exposes them as nd4j.dsp.* system properties) to the ND4J_DSP_* env vars libnd4j reads.
+        // The document pipeline lane handled this first — the embedding lane's capture OOM
+        // (2026-07-05) prescribed -Dnd4j.dsp.captureWorkspaceMb with no way to deliver it here.
+        String dspCaptureWs = System.getProperty("nd4j.dsp.captureWorkspaceMb");
+        if (dspCaptureWs != null && !dspCaptureWs.isBlank()) {
+            pb.environment().put("ND4J_DSP_CAPTURE_WORKSPACE_MB", dspCaptureWs);
+        }
+        String dspProactiveEvict = System.getProperty("nd4j.dsp.proactiveEvict");
+        if (dspProactiveEvict != null && !dspProactiveEvict.isBlank()) {
+            pb.environment().put("ND4J_DSP_PROACTIVE_EVICT", Boolean.parseBoolean(dspProactiveEvict) ? "1" : "0");
+        }
+        String dspLruEviction = System.getProperty("nd4j.dsp.lruEviction");
+        if (dspLruEviction != null && !dspLruEviction.isBlank()) {
+            pb.environment().put("ND4J_DSP_LRU_EVICTION", Boolean.parseBoolean(dspLruEviction) ? "1" : "0");
+        }
+
+        // ALWAYS clear DSP diagnostics for the embedding subprocess.
+        // SubprocessEnvironmentPropagator propagates ND4J_DSP_DIAGNOSTICS and all ND4J_* vars
+        // from the parent environment, which can enable ~970k [DSP_DIAG] native trace lines.
+        // Embedding inference never needs DSP diagnostics. Use an explicit opt-in flag
+        // (set ND4J_EMBEDDING_DSP_DIAGNOSTICS env var) to re-enable for debugging.
+        boolean dspDiagEnabled = System.getenv("ND4J_EMBEDDING_DSP_DIAGNOSTICS") != null;
+        if (!dspDiagEnabled) {
+            pb.environment().remove("ND4J_DSP_DIAGNOSTICS");
+            pb.environment().remove("ND4J_DSP_DIAGNOSTICS_LEVEL");
+            pb.environment().remove("ND4J_DSP_DIAGNOSTICS_BUFFER_SIZE");
+            pb.environment().remove("ND4J_DSP_OOM_CAPTURE_DIR");
+            pb.environment().remove("ND4J_DSP_OOM_CAPTURE_ENABLED");
+            logger.debug("Cleared ND4J_DSP_DIAGNOSTICS env vars from embedding subprocess (set ND4J_EMBEDDING_DSP_DIAGNOSTICS to re-enable)");
+        } else {
+            logger.info("ND4J_EMBEDDING_DSP_DIAGNOSTICS is set — DSP diagnostics will be forwarded to embedding subprocess");
+        }
 
         // Add debug-specific environment variables if enabled
         if (debugConfig != null && debugConfig.getMode() != DebugMode.NONE) {
@@ -1375,63 +1605,164 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             }
         }
 
-        process = pb.start();
+        // FIX A: Cap OpenBLAS/OMP native thread count to 1 for the CPU embedding path.
+        // nd4j-environment-config.json sets ompNumThreads:1 but the native OMP runtime only
+        // honours OMP_NUM_THREADS / OPENBLAS_NUM_THREADS / GOTO_NUM_THREADS env vars — the
+        // config-file value is silently ignored by libgomp/libopenblas.  Without these caps
+        // each GEMM call spawns 4 OMP threads and each allocates 5–8 GB of UNCAPPED scratch,
+        // totalling ~20 GB of avoidable native RSS on a quad-core embedding subprocess.
+        // Single-threaded BLAS is the correct default for the CPU embedding path because the
+        // batch-planner already parallelises at the request level (one text → one forward pass)
+        // and intra-op parallelism causes contention and OOM at this subprocess's RSS budget.
+        int ompThreads = Integer.getInteger("kompile.embedding.subprocess.ompThreads", 1);
+        pb.environment().put("OMP_NUM_THREADS", String.valueOf(ompThreads));
+        pb.environment().put("OPENBLAS_NUM_THREADS", String.valueOf(ompThreads));
+        pb.environment().put("GOTO_NUM_THREADS", String.valueOf(ompThreads));
+        logger.info("OMP/BLAS thread cap for embedding subprocess: {} (override via -Dkompile.embedding.subprocess.ompThreads)",
+                ompThreads);
 
-        // Register with centralized subprocess registry for orphan protection
-        if (subprocessRegistry != null) {
-            subprocessRegistry.register("embedding", process, "embedding");
+        // Responses get a pipe of their own, which native output written to fd 1 can't reach
+        boolean wrapped = SubprocessProtocolChannel.apply(pb);
+        SubprocessProtocolChannel.StderrProtocol stderrProtocol = SubprocessProtocolChannel.stderrProtocol(
+                wrapped, EmbeddingSubprocessMessage.MESSAGE_PREFIX, "embedding");
+        Process spawned = pb.start();
+        // Publish the child and its stdin together: a sender holding stdinLock sees either the old
+        // pair or the new one, never the new child with the old child's stdin.
+        synchronized (stdinLock) {
+            process = spawned;
+            processStdin = new BufferedWriter(new OutputStreamWriter(spawned.getOutputStream()));
         }
 
-        // Initialise per-run log writer (non-fatal if it fails)
-        String logRunId = currentTaskId != null ? currentTaskId : UUID.randomUUID().toString();
+        ScheduledExecutorService monitor = null;
         try {
-            SubprocessLogWriter slw = new SubprocessLogWriter("embedding", logRunId);
-            String workDir = pb.directory() != null ? pb.directory().getAbsolutePath() : null;
-            slw.writeStart(new SubprocessLogWriter.SubprocessRunContext(
-                    currentTaskId,
-                    command,
-                    workDir,
-                    process.pid(),
-                    maxHeapMb + "m"));
-            subprocessLogWriter = slw;
-        } catch (Exception _logEx) {
-            logger.debug("SubprocessLogWriter init failed (non-fatal): {}", _logEx.getMessage());
+            // Register with centralized subprocess registry for orphan protection and watchdog restart
+            if (subprocessRegistry != null) {
+                subprocessRegistry.register("embedding", spawned, "embedding");
+                subprocessRegistry.registerRestartHandler(getSubprocessId(), this);
+            }
+
+            // Initialise per-run log writer (non-fatal if it fails)
+            String logRunId = currentTaskId != null ? currentTaskId : UUID.randomUUID().toString();
+            try {
+                String workDir = pb.directory() != null ? pb.directory().getAbsolutePath() : System.getProperty("user.dir");
+                SubprocessLogWriter slw = new SubprocessLogWriter("embedding", logRunId, workDir);
+                slw.writeStart(new SubprocessLogWriter.SubprocessRunContext(
+                        currentTaskId,
+                        command,
+                        workDir,
+                        spawned.pid(),
+                        maxHeapMb + "m"));
+                subprocessLogWriter = slw;
+            } catch (Exception _logEx) {
+                logger.debug("SubprocessLogWriter init failed (non-fatal): {}", _logEx.getMessage());
+            }
+
+            // Set up I/O. The readers are bound to this child, so a late EOF from it is never
+            // mistaken for the death of a child started after it.
+            BufferedReader stdout = new BufferedReader(new InputStreamReader(spawned.getInputStream()));
+            processStdout = stdout;
+
+            // Start output reader thread
+            outputReaderThread = new Thread(() -> readOutput(stdout, spawned), "embedding-subprocess-reader");
+            outputReaderThread.setDaemon(true);
+            outputReaderThread.start();
+
+            // Start error reader thread (for logging)
+            errorReaderThread = new Thread(() -> readError(spawned, stderrProtocol), "embedding-subprocess-error");
+            errorReaderThread.setDaemon(true);
+            errorReaderThread.start();
+
+            // Start health monitor, retiring the previous child's. shutdown(), not shutdownNow(): a
+            // restart can run on that monitor's own thread (checkHealth -> crash handling), and an
+            // interrupt must never land mid-write (see stop()).
+            if (healthMonitor != null) {
+                healthMonitor.shutdown();
+            }
+            monitor = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "embedding-health-monitor");
+                t.setDaemon(true);
+                return t;
+            });
+            healthMonitor = monitor;
+
+            monitor.scheduleAtFixedRate(this::checkHealth, 30, 30, TimeUnit.SECONDS);
+
+            lastHeartbeat.set(System.currentTimeMillis());
+            synchronized (crashClaimLock) {
+                // A detector may already have claimed this child: the watchdog can target it as soon
+                // as it is published. That crash handler owns the running flag; setting it here would
+                // make the handler's start() return "already running" over a dead child.
+                if (crashClaimedProcess != spawned) {
+                    running.set(true);
+                    laneUnavailable.set(false);
+                }
+            }
+        } catch (Throwable e) {
+            abandonFailedStart(spawned, monitor, e);
+            throw e;
         }
-
-        // Set up I/O
-        processStdout = new BufferedReader(new InputStreamReader(process.getInputStream()));
-        processStdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream()));
-
-        // Start output reader thread
-        outputReaderThread = new Thread(this::readOutput, "embedding-subprocess-reader");
-        outputReaderThread.setDaemon(true);
-        outputReaderThread.start();
-
-        // Start error reader thread (for logging)
-        errorReaderThread = new Thread(this::readError, "embedding-subprocess-error");
-        errorReaderThread.setDaemon(true);
-        errorReaderThread.start();
-
-        // Start health monitor
-        healthMonitor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "embedding-health-monitor");
-            t.setDaemon(true);
-            return t;
-        });
-
-        healthMonitor.scheduleAtFixedRate(this::checkHealth, 30, 30, TimeUnit.SECONDS);
-
-        lastHeartbeat.set(System.currentTimeMillis());
-        running.set(true);
 
         logger.info("Embedding subprocess started (PID: {})",
-                process.pid());
+                spawned.pid());
+    }
+
+    /**
+     * Undo a start() that failed after the child was spawned. Otherwise the child keeps running
+     * with nothing reading its pipes, holding its device memory, and no detector ever reports it.
+     */
+    private void abandonFailedStart(Process spawned, ScheduledExecutorService monitor, Throwable cause) {
+        synchronized (crashClaimLock) {
+            crashClaimedProcess = spawned;
+        }
+        if (monitor != null) {
+            monitor.shutdown();
+        }
+        forceTerminate(spawned, "start failed");
+        if (subprocessRegistry != null) {
+            subprocessRegistry.deregister("embedding");
+        }
+        finaliseSubprocessLog("FAILED", null, cause.getMessage());
+        logger.error("Embedding subprocess PID {} abandoned: start failed after spawn: {}",
+                spawned.pid(), cause.toString());
+    }
+
+    /**
+     * Resolve the {@code maxphysicalbytes} ceiling (MB) for this subprocess.
+     *
+     * JavaCPP's {@code physicalBytes()} on Linux measures SYSTEM-WIDE physical RAM,
+     * NOT this process's RSS.  Setting {@code maxphysicalbytes} equal to the
+     * per-process off-heap budget ({@code maxbytes}) means the check trips the instant
+     * a sibling subprocess (e.g. the matrix graph at :8094) pushes TOTAL box RAM past the
+     * threshold — causing a false OOM-restart even when THIS process is well within budget
+     * (observed: embedding subprocess restarted at ~30g RSS on a box where sibling was using ~35g).
+     *
+     * The correct value is a near-machine-TOTAL guard (95% of physical RAM by default):
+     * it must only trip when the WHOLE BOX is genuinely exhausted, not when a sibling is busy.
+     * The per-process budget is separately enforced by {@code maxbytes}.
+     *
+     * Fraction is configurable via {@code -Dkompile.subprocess.maxphysical-fraction} (mirrors
+     * the same property used by {@link ai.kompile.app.subprocess.ManagedSubprocessLauncher}).
+     */
+    // visible for testing (EmbeddingSubprocessPhysicalCeilingTest)
+    long resolveSystemPhysicalCeilingMb(long offHeapFloorMb) {
+        try {
+            long totalBytes = ((OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean())
+                    .getTotalMemorySize();
+            double fraction = Double.parseDouble(
+                    System.getProperty("kompile.subprocess.maxphysical-fraction", "0.95"));
+            long ceilingMb = (long) (totalBytes / (1024.0 * 1024.0) * fraction);
+            return Math.max(offHeapFloorMb, ceilingMb);
+        } catch (Throwable t) {
+            // Fallback: 3× the per-process floor keeps the guard sane without a MXBean
+            return offHeapFloorMb * 3L;
+        }
     }
 
     /**
      * Build the command for launching the subprocess based on launch mode.
      */
-    private List<String> buildCommand() {
+    // visible for testing (EmbeddingSubprocessNativeCommandTest)
+    List<String> buildCommand() {
         List<String> command = new ArrayList<>();
 
         // Add debug tool prefix if enabled (e.g., valgrind, compute-sanitizer)
@@ -1459,6 +1790,7 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
 
             logger.info("Using native executable mode: {}", effectiveNativePath);
             command.add(effectiveNativePath);
+            command.addAll(nativeSelfExecFlags());
             command.add(subprocessTypeFlag + "embedding");
         } else {
             // JVM classpath mode
@@ -1469,6 +1801,20 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             command.add(Path.of(javaHome, "bin", "java").toString());
             command.add("-Xmx" + maxHeapMb + "m");
             command.add("-Xms" + Math.min(maxHeapMb / 2, 1024) + "m");
+
+            // Deterministic JavaCPP native-memory cap so transformer forward-pass activations
+            // cannot exhaust host RAM.  maxPhysicalMb defaults to 4 × heap (set in constructor).
+            // Without this the subprocess inherits an undefined/cgroup value and a large batch
+            // can allocate ~36GB of native activation memory before the JVM detects anything.
+            // maxbytes   = PER-PROCESS off-heap cap; the real lever bounding THIS subprocess's ND4J arrays.
+            // maxphysicalbytes = SYSTEM-WIDE physical guard; must be near-machine-total so sibling
+            //   subprocesses (graph matrix at :8094, etc.) do NOT false-trigger an OOM restart here.
+            //   See resolveSystemPhysicalCeilingMb() for full explanation.
+            long systemPhysicalCeilingMb = resolveSystemPhysicalCeilingMb(maxPhysicalMb);
+            command.add("-Dorg.bytedeco.javacpp.maxbytes=" + maxPhysicalMb + "m");
+            command.add("-Dorg.bytedeco.javacpp.maxphysicalbytes=" + systemPhysicalCeilingMb + "m");
+            logger.info("JavaCPP native memory cap: maxbytes={}m maxphysicalbytes={}m (heap={}m)",
+                    maxPhysicalMb, systemPhysicalCeilingMb, maxHeapMb);
 
             // Add performance tuning flags
             command.add("-XX:+UseG1GC");
@@ -1485,10 +1831,22 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             }
 
             // Give subprocess its own temp directory for native library extraction
-            // This prevents conflicts with parent process that may have loaded same libraries
+            // (prevents conflicts with the parent process that may have loaded the same libraries).
+            // Use a STABLE, reused directory: a fresh Files.createTempDirectory() per launch leaked
+            // ~2GB of javacpp natives into /tmp on every (re)start (never cleaned), filling the tmpfs
+            // and breaking later builds with "No space left on device". Only one embedding subprocess
+            // runs at a time, so reuse is safe and lets javacpp reuse its extracted natives (faster
+            // restarts, zero accumulation).
             try {
-                Path subprocessTempDir = Files.createTempDirectory("embedding-subprocess-javacpp-");
-                command.add("-Dorg.bytedeco.javacpp.cachedir=" + subprocessTempDir.toAbsolutePath());
+                Path subprocessTempDir = Path.of(System.getProperty("java.io.tmpdir"), "kompile-embedding-subprocess");
+                Files.createDirectories(subprocessTempDir);
+                // A cachedir the parent already set (NativeLibraryResolver points it at the resolved
+                // native lib dir) is forwarded with the other parent properties below, and the child
+                // uses that one. This directory is the default for a parent without one.
+                String parentCacheDir = System.getProperty("org.bytedeco.javacpp.cachedir");
+                if (parentCacheDir == null || parentCacheDir.isBlank()) {
+                    command.add("-Dorg.bytedeco.javacpp.cachedir=" + subprocessTempDir.toAbsolutePath());
+                }
                 command.add("-Djava.io.tmpdir=" + subprocessTempDir.toAbsolutePath());
                 logger.info("Subprocess using temp directory: {}", subprocessTempDir);
             } catch (IOException e) {
@@ -1503,13 +1861,19 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             Integer drCudaDevice = this.deviceRoutingCudaDevice;
             Long drMaxDeviceMemory = this.deviceRoutingMaxDeviceMemory;
             boolean hasDeviceRouting = drMaxThreads != null || drCudaDevice != null || drMaxDeviceMemory != null;
+            boolean subprocDebug = Boolean.getBoolean("kompile.embedding.subprocess.nd4j.debug");
 
             try {
                 org.nd4j.linalg.factory.Environment env = org.nd4j.linalg.factory.Nd4j.getEnvironment();
                 if (env != null) {
-                    // Pass all environment flags via system properties
-                    command.add("-Dnd4j.environment.verbose=" + env.isVerbose());
-                    command.add("-Dnd4j.environment.debug=" + env.isDebug());
+                    // ALWAYS force verbose=false and debug=false for the embedding subprocess.
+                    // The parent JVM (Nd4jStartup) unconditionally sets both to true, which
+                    // causes ~970k [DSP_DIAG] / KernelDispatch native trace lines per run and
+                    // adds ~10 seconds per single-text embed (string-format + IO per op).
+                    // Embedding never needs per-op native tracing — use an explicit opt-in
+                    // flag (kompile.embedding.subprocess.nd4j.debug=true) if you ever need it.
+                    command.add("-Dnd4j.environment.verbose=false");
+                    command.add("-Dnd4j.environment.debug=" + subprocDebug);
                     command.add("-Dnd4j.environment.profiling=" + env.isProfiling());
                     command.add("-Dnd4j.environment.detectingLeaks=" + env.isDetectingLeaks());
                     command.add("-Dnd4j.environment.lifecycleTracking=" + env.isLifecycleTracking());
@@ -1528,17 +1892,10 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                     command.add("-Dnd4j.environment.maxThreads=" + maxThreads);
                     command.add("-Dnd4j.environment.maxMasterThreads=" + maxMasterThreads);
 
-                    // Pass CUDA device override if specified by device routing
-                    if (drCudaDevice != null) {
-                        command.add("-Dnd4j.environment.cudaCurrentDevice=" + drCudaDevice);
-                        logger.info("Device routing: overriding CUDA device to {} for embedding subprocess",
-                                drCudaDevice);
-                    }
-
-                    // Pass max device memory override if specified
-                    if (drMaxDeviceMemory != null) {
-                        command.add("-Dnd4j.environment.maxDeviceMemory=" + drMaxDeviceMemory);
-                    }
+                    // Device selection + per-device memory bound are delivered DEVICE-AGNOSTICALLY via
+                    // the shared base infra: placement.jvmFlags() adds backend/device flags and the
+                    // nd4j.environment.maxDeviceMemory carrier, while placement.applyEnv() adds the early
+                    // native SD_MAX_DEVICE_BYTES bridge. NEVER CUDA_VISIBLE_DEVICES.
 
                     logger.info("Passed all ND4J environment config to subprocess (with device routing: {})",
                             hasDeviceRouting ? "enabled" : "disabled");
@@ -1547,59 +1904,168 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                 logger.warn("Could not get ND4J environment: {}", e.getMessage());
             }
 
-            // Also pass all org.nd4j.* and related system properties
-            String[] propertyPrefixes = {
-                "org.nd4j.",           // All ND4J properties
-                "org.bytedeco.",       // All JavaCPP/Bytedeco properties
-                "nd4j.",               // ND4J environment properties
-                "ai.djl.",             // DJL properties if used
-                "onnxruntime.",        // ONNX Runtime properties if used
-                "cuda.",               // CUDA properties if used
-                "cudnn.",              // cuDNN properties if used
-                "openblas.",           // OpenBLAS properties if used
-                "mkl.",                // MKL properties if used
-            };
+            // Also pass all org.nd4j.* and related system properties.
+            // Backend classpath augmentation (the SAME shared resolver the serving lane uses):
+            // backend-priority/device flags can only select a backend whose JARs are actually on
+            // the child classpath. Without this, a GPU placement emitted org.nd4j.gpu.priority
+            // flags while the classpath carried only nd4j-native — Nd4jBackend silently fell back
+            // to CpuBackend (RUNTIME_STATUS: requestedPlacement=gpu, effectiveBackend=CpuBackend,
+            // 2026-09-01). When the placement demands GPU, inject the nd4j-cuda JARs from the
+            // Maven local repo (dropping conflicting CPU-backend entries); otherwise the resolver
+            // records/logs the CPU resolution for the same observability the serving lane has.
+            Set<String> backendCpEntries = new LinkedHashSet<>(classpath);
+            boolean gpuRequested = placement.effectiveBackend() == BackendPreference.GPU;
+            SubprocessBackendResolver.augmentClasspathForBackend(backendCpEntries, gpuRequested, "EMBEDDING");
+            String childClasspath = String.join(File.pathSeparator, backendCpEntries);
 
-            for (String key : System.getProperties().stringPropertyNames()) {
-                for (String prefix : propertyPrefixes) {
-                    if (key.startsWith(prefix)) {
-                        String value = System.getProperty(key);
-                        if (value != null && !value.isBlank()) {
-                            command.add("-D" + key + "=" + value);
-                            logger.debug("Passing property to subprocess: {}={}", key, value);
-                        }
-                        break;
-                    }
-                }
+            command.add("-Dorg.bytedeco.javacpp.logger.debug=" + subprocDebug);
+            command.addAll(forwardedParentProperties(System.getProperties(), command));
+
+            // Emit the backend-isolated path last so it overrides the unfiltered parent value.
+            // Backend-first ordering also avoids stale same-SONAME LLVM/MLIR links in common
+            // JavaCPP cache directories such as OpenBLAS.
+            String runtimePath = NativeRuntimePathSelector.forChild(
+                    System.getProperty("org.nd4j.presets.sharedRuntimePath"), childClasspath);
+            if (runtimePath != null && !runtimePath.isBlank()) {
+                command.add("-Dorg.nd4j.presets.sharedRuntimePath=" + runtimePath);
             }
 
-            // Pass staging configuration to subprocess so it can find models
-            String stagingUrl = AnseriniEncoderFactory.getStagingUrl();
-            String stagingApiKey = AnseriniEncoderFactory.getStagingApiKey();
-            java.nio.file.Path archivePath = AnseriniEncoderFactory.getLoadedArchivePath();
+            // Device-agnostic backend/device/cap delivery from the shared base infra — added AFTER the
+            // inherited-property loop so scheduler placement always wins over any parent org.nd4j.*
+            // priority or environment cap. No CUDA_VISIBLE_DEVICES or vendor env.
+            command.addAll(placement.jvmFlags());
 
-            if (stagingUrl != null && !stagingUrl.isBlank()) {
-                command.add("-Dkompile.staging.url=" + stagingUrl);
-                logger.info("Passing staging URL to subprocess: {}", stagingUrl);
+            // Add nd4j.backend.memory.fallback=true unless parent already set it.
+            // When CUDA context is poisoned, this allows BackendManager to attempt CPU fallback.
+            if (System.getProperty("nd4j.backend.memory.fallback") == null) {
+                command.add("-Dnd4j.backend.memory.fallback=true");
+                logger.debug("Added -Dnd4j.backend.memory.fallback=true to embedding subprocess command");
             }
-            if (stagingApiKey != null && !stagingApiKey.isBlank()) {
-                command.add("-Dkompile.staging.apiKey=" + stagingApiKey);
-                logger.info("Passing staging API key to subprocess");
-            }
-            if (archivePath != null) {
-                command.add("-Dkompile.models.archivePath=" + archivePath.toAbsolutePath());
-                logger.info("Passing archive path to subprocess: {}", archivePath);
-            }
+
+            command.addAll(modelSourceFlags());
 
             // Classpath
             command.add("-cp");
-            command.add(String.join(File.pathSeparator, classpath));
+            command.add(childClasspath);
 
             // Main class
             command.add(EmbeddingSubprocessMain.class.getName());
         }
 
         return command;
+    }
+
+    /** Prefixes of the parent system properties a JVM child inherits. */
+    private static final String[] FORWARDED_PROPERTY_PREFIXES = {
+        "org.nd4j.",           // All ND4J properties
+        "org.bytedeco.",       // All JavaCPP/Bytedeco properties
+        "nd4j.",               // ND4J environment properties
+        "ai.djl.",             // DJL properties if used
+        "onnxruntime.",        // ONNX Runtime properties if used
+        "cuda.",               // CUDA properties if used
+        "cudnn.",              // cuDNN properties if used
+        "openblas.",           // OpenBLAS properties if used
+        "mkl.",                // MKL properties if used
+    };
+
+    /**
+     * The parent's ND4J, JavaCPP and native-library system properties as {@code -D} flags for a JVM
+     * child, except the keys {@code command} already sets. The JVM child keeps the last duplicate
+     * {@code -D}, and these flags follow the launcher's JavaCPP caps and ND4J environment values, so a
+     * forwarded parent value used to replace them: a parent {@code maxbytes} lifted this child's
+     * off-heap cap. As in {@code ManagedSubprocessLauncher}, the subprocess's own values win.
+     */
+    // visible for testing (EmbeddingSubprocessJvmCommandTest)
+    static List<String> forwardedParentProperties(Properties parent, List<String> command) {
+        Set<String> alreadySet = new HashSet<>();
+        for (String arg : command) {
+            if (arg.startsWith("-D")) {
+                int equals = arg.indexOf('=');
+                alreadySet.add(equals < 0 ? arg.substring(2) : arg.substring(2, equals));
+            }
+        }
+        List<String> flags = new ArrayList<>();
+        for (String key : parent.stringPropertyNames()) {
+            if (alreadySet.contains(key)) {
+                continue;
+            }
+            for (String prefix : FORWARDED_PROPERTY_PREFIXES) {
+                if (key.startsWith(prefix)) {
+                    String value = parent.getProperty(key);
+                    if (value != null && !value.isBlank()) {
+                        flags.add("-D" + key + "=" + value);
+                        logger.debug("Passing property to subprocess: {}={}", key, value);
+                    }
+                    break;
+                }
+            }
+        }
+        return flags;
+    }
+
+    /**
+     * Runtime flags for a native (GraalVM) child, mirroring
+     * {@code ManagedSubprocessLauncher.buildNativeSelfExecCommand}: a native binary accepts
+     * {@code -Xmx} and {@code -D} but rejects HotSpot {@code -XX:} flags, and has no classpath.
+     * Without them the native child ran on its build-time defaults: no heap or JavaCPP caps, and no
+     * scheduler placement, so on a multi-GPU box it ignored its assigned device and memory bound.
+     * The last duplicate {@code -D} wins, so values that must beat a forwarded parent property come
+     * after it.
+     */
+    // visible for testing (EmbeddingSubprocessNativeCommandTest)
+    List<String> nativeSelfExecFlags() {
+        boolean subprocDebug = Boolean.getBoolean("kompile.embedding.subprocess.nd4j.debug");
+        List<String> flags = new ArrayList<>();
+        flags.add("-Xmx" + maxHeapMb + "m");
+        flags.addAll(SubprocessEnvironmentPropagator.buildSystemPropertyFlags());
+        flags.add("-Dfile.encoding=UTF-8");
+        flags.add("-Dorg.bytedeco.javacpp.maxbytes=" + maxPhysicalMb + "m");
+        flags.add("-Dorg.bytedeco.javacpp.maxphysicalbytes=" + resolveSystemPhysicalCeilingMb(maxPhysicalMb) + "m");
+        flags.add("-Dorg.bytedeco.javacpp.logger.debug=" + subprocDebug);
+        // Forced off as on the JVM path: the parent's Nd4jStartup turns both on, and per-op native
+        // tracing costs seconds per embed.
+        flags.add("-Dnd4j.environment.verbose=false");
+        flags.add("-Dnd4j.environment.debug=" + subprocDebug);
+        Integer drMaxThreads = this.deviceRoutingMaxThreads;
+        Integer drMaxMasterThreads = this.deviceRoutingMaxMasterThreads;
+        if (drMaxThreads != null) {
+            flags.add("-Dnd4j.environment.maxThreads=" + drMaxThreads);
+        }
+        if (drMaxMasterThreads != null) {
+            flags.add("-Dnd4j.environment.maxMasterThreads=" + drMaxMasterThreads);
+        }
+        // Scheduler placement after the forwarded properties, so it wins over any parent value.
+        flags.addAll(placement.jvmFlags());
+        if (System.getProperty("nd4j.backend.memory.fallback") == null) {
+            flags.add("-Dnd4j.backend.memory.fallback=true");
+        }
+        flags.addAll(modelSourceFlags());
+        return flags;
+    }
+
+    /**
+     * Where a managed child may resolve models: the staging URL and a loaded archive. Empty when the
+     * child is restricted to local models. The staging API key is never a flag; {@link #start()}
+     * passes it through the child's environment.
+     */
+    // visible for testing (EmbeddingSubprocessNativeCommandTest)
+    List<String> modelSourceFlags() {
+        if (localModelOnly) {
+            return List.of();
+        }
+        // Managed deployments may resolve models through staging or a loaded archive.
+        List<String> flags = new ArrayList<>();
+        String stagingUrl = AnseriniEncoderFactory.getStagingUrl();
+        Path archivePath = AnseriniEncoderFactory.getLoadedArchivePath();
+        if (stagingUrl != null && !stagingUrl.isBlank()) {
+            flags.add("-Dkompile.staging.url=" + stagingUrl);
+            logger.info("Passing staging URL to subprocess: {}", stagingUrl);
+        }
+        if (archivePath != null) {
+            flags.add("-Dkompile.models.archivePath=" + archivePath.toAbsolutePath());
+            logger.info("Passing archive path to subprocess: {}", archivePath);
+        }
+        return flags;
     }
 
     /**
@@ -1616,7 +2082,7 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                 return true;
             }
             // Native requested but not available, check if JVM fallback is possible
-            if (hasClasspath()) {
+            if (NativeImageInfo.hasClasspath()) {
                 logger.warn("Native executable mode requested but no executable found. " +
                            "Falling back to JVM classpath mode.");
                 return false;
@@ -1627,10 +2093,10 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
 
         // AUTO mode: use native if we have an executable or can detect one, and no classpath available
         String resolvedPath = resolveNativeExecutablePath();
-        if (resolvedPath != null && !hasClasspath()) {
+        if (resolvedPath != null && !NativeImageInfo.hasClasspath()) {
             return true;
         }
-        return !hasClasspath();
+        return !NativeImageInfo.hasClasspath();
     }
 
     /**
@@ -1651,8 +2117,8 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         }
 
         // Priority 2: Detect from current native image
-        if (isRunningInNativeImage()) {
-            String execPath = getNativeExecutablePath();
+        if (NativeImageInfo.isRunningInNativeImage()) {
+            String execPath = NativeImageInfo.getExecutablePath();
             if (execPath != null) {
                 logger.info("Auto-detected native executable from running native image: {}", execPath);
                 return execPath;
@@ -1696,12 +2162,11 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      * Stop the subprocess gracefully.
      */
     public synchronized void stop() {
-        if (!running.get()) {
-            return;
-        }
-
-        logger.info("Stopping embedding subprocess...");
+        // Set this before inspecting process/running state. Crash handling may be sleeping in its
+        // restart backoff after it already marked the process dead; every such path re-checks this
+        // flag before it can spawn a replacement.
         shuttingDown.set(true);
+        logger.info("Stopping embedding subprocess...");
 
         // Send shutdown request
         try {
@@ -1715,13 +2180,13 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                 boolean exited = process.waitFor(5, TimeUnit.SECONDS);
                 if (!exited) {
                     logger.warn("Subprocess did not exit gracefully, forcing termination");
-                    process.destroyForcibly();
+                    forceTerminate(process, "graceful shutdown timeout");
                 }
             }
         } catch (Exception e) {
             logger.warn("Error during graceful shutdown: {}", e.getMessage());
             if (process != null) {
-                process.destroyForcibly();
+                forceTerminate(process, "graceful shutdown error");
             }
         }
 
@@ -1730,23 +2195,26 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             healthMonitor.shutdownNow();
         }
 
-        // Close I/O streams before interrupting reader threads
-        if (processStdin != null) {
-            try { processStdin.close(); } catch (Exception ignored) {}
-            processStdin = null;
+        // Let the readers take what the child wrote before it exited or was killed: the response
+        // to a request that is still pending, its last error lines. Its pipes end once it is gone,
+        // so this is short; it is bounded because a child the kill could not end, or a grandchild
+        // that inherited the pipes, keeps them open.
+        //
+        // The streams are not closed here. The JDK closes them once the child is reaped. A close
+        // would drop the lines the readers have not reached, and it waits behind a reader or writer
+        // blocked on a pipe that stays open (BufferedReader.close() takes the lock readLine()
+        // holds), which would hang this synchronized method, and app shutdown with it.
+        //
+        // Do NOT interrupt the reader threads. They persist subprocess output to H2 via logCallback;
+        // a Thread.interrupt() landing while a reader is mid-write throws ClosedByInterruptException
+        // on H2's NIO FileChannel and closes the ENTIRE application database ("database has been
+        // closed"). A reader still blocked when the wait ends is a daemon thread, so it can never
+        // block JVM shutdown.
+        if (!awaitOutputDrained(OUTPUT_DRAIN_MS)) {
+            logger.warn("Embedding subprocess output readers still running {} ms into stop", OUTPUT_DRAIN_MS);
         }
-        if (processStdout != null) {
-            try { processStdout.close(); } catch (Exception ignored) {}
-            processStdout = null;
-        }
-
-        // Interrupt reader threads
-        if (outputReaderThread != null) {
-            outputReaderThread.interrupt();
-        }
-        if (errorReaderThread != null) {
-            errorReaderThread.interrupt();
-        }
+        processStdin = null;
+        processStdout = null;
 
         // Complete any pending requests with error
         for (Map.Entry<String, CompletableFuture<EmbeddingSubprocessMessage>> entry : pendingRequests.entrySet()) {
@@ -1775,33 +2243,158 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         logger.info("Embedding subprocess stopped");
     }
 
+    /** True while the underlying OS process still exists, independent of launcher state flags. */
+    public boolean isProcessAlive() {
+        Process current = process;
+        return current != null && current.isAlive();
+    }
+
+    /** Remove inherited JVM/model-source options that can redirect a local-only child. */
+    static void restrictToLocalModelSources(Map<String, String> environment) {
+        environment.remove("JAVA_TOOL_OPTIONS");
+        environment.remove("_JAVA_OPTIONS");
+        environment.remove("JDK_JAVA_OPTIONS");
+        environment.remove("KOMPILE_STAGING_URL");
+        environment.remove("KOMPILE_STAGING_API_KEY");
+        environment.remove("KOMPILE_MODELS_ARCHIVE_PATH");
+    }
+
+    /**
+     * True when the child died and this launcher will not restart it: the restart policy declined,
+     * or the restart could not start a new child. A later successful {@link #start()} clears it.
+     */
+    public boolean isLaneUnavailable() { return laneUnavailable.get(); }
+
+    private void stopAndKillCurrentProcess() {
+        Process p = this.process;
+        if (p != null && p.isAlive()) {
+            // SIGTERM alone, keeping the pipes open for the readers (see forceTerminate)
+            SubprocessSignals.terminate(p);
+            try {
+                if (!p.waitFor(5, TimeUnit.SECONDS)) {
+                    forceTerminate(p, "termination timeout");
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                forceTerminate(p, "interrupted termination");
+            }
+        }
+        if (subprocessRegistry != null) {
+            subprocessRegistry.deregister("embedding");
+        }
+        running.set(false);
+        modelLoaded = false;
+    }
+
+    private void forceTerminate(Process target, String reason) {
+        if (target == null || !target.isAlive()) return;
+        try {
+            // SIGKILL alone: Process.destroyForcibly() also closes this side of the child's pipes,
+            // and the readers would lose what it wrote before it died.
+            SubprocessSignals.kill(target);
+            if (!target.waitFor(5, TimeUnit.SECONDS)) {
+                logger.error("Embedding subprocess remains alive after forced termination ({})", reason);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.error("Interrupted while waiting for forced embedding subprocess termination ({})",
+                    reason);
+        } catch (Exception e) {
+            logger.error("Failed to force embedding subprocess termination ({}): {}", reason,
+                    e.getMessage());
+        }
+    }
+
+    /**
+     * Wait up to {@code timeoutMs} in all for the current child's output readers to reach the end
+     * of its pipes. Never interrupts them (see {@link #stop()}).
+     *
+     * @return whether both readers finished
+     */
+    private boolean awaitOutputDrained(long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        try {
+            for (Thread reader : new Thread[] {outputReaderThread, errorReaderThread}) {
+                // Crash handling can run on the output reader itself, after its end of output
+                if (reader == null || reader == Thread.currentThread()) {
+                    continue;
+                }
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (remainingMs > 0) {
+                    reader.join(remainingMs);
+                }
+                if (reader.isAlive()) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     /**
      * Load a model in the subprocess.
      */
     public CompletableFuture<EmbeddingSubprocessMessage.LoadModelResponse> loadModel(
             String modelId, int optimalBatchSize, int maxBatchSize) {
 
-        return loadModel(modelId, optimalBatchSize, maxBatchSize, null);
+        return loadModel(modelId, optimalBatchSize, maxBatchSize, 0, null);
     }
 
     /**
      * Load a model in the subprocess with optional configuration.
+     * <p>
+     * Uses {@code loadModelTimeoutMs} if configured (> 0), otherwise falls back to
+     * {@code requestTimeoutMs}.  This allows a longer timeout specifically for model
+     * loading (CPU SameDiff warm-up can take ~111s) without raising the timeout for
+     * all other short-lived requests.
      */
     public CompletableFuture<EmbeddingSubprocessMessage.LoadModelResponse> loadModel(
             String modelId, int optimalBatchSize, int maxBatchSize, Map<String, String> modelConfig) {
 
+        return loadModel(modelId, optimalBatchSize, maxBatchSize, 0, modelConfig);
+    }
+
+    /**
+     * Load a model in the subprocess with explicit absolute-max batch size.
+     *
+     * @param absoluteMaxBatchSize ceiling forwarded to {@code GenericDenseSameDiffEncoder.configureBatchSize()};
+     *                             0 means "use maxBatchSize as the ceiling" (safe default, avoids the old 8192 runaway)
+     */
+    public CompletableFuture<EmbeddingSubprocessMessage.LoadModelResponse> loadModel(
+            String modelId, int optimalBatchSize, int maxBatchSize, int absoluteMaxBatchSize,
+            Map<String, String> modelConfig) {
+
         String requestId = UUID.randomUUID().toString();
         EmbeddingSubprocessMessage.LoadModelRequest request =
-            new EmbeddingSubprocessMessage.LoadModelRequest(requestId, modelId, optimalBatchSize, maxBatchSize, modelConfig);
+            new EmbeddingSubprocessMessage.LoadModelRequest(requestId, modelId, optimalBatchSize, maxBatchSize,
+                    absoluteMaxBatchSize, modelConfig);
 
-        return sendRequest(request, requestId)
+        // Prefer the dedicated loadModel timeout; fall back to the general request timeout.
+        long effectiveTimeoutMs = loadModelTimeoutMs > 0 ? loadModelTimeoutMs : requestTimeoutMs;
+        logger.info("LoadModel request {}: using timeout {}ms (loadModelTimeoutMs={}, requestTimeoutMs={})",
+                requestId, effectiveTimeoutMs, loadModelTimeoutMs, requestTimeoutMs);
+
+        Process recipient = process;
+        return sendRequest(request, requestId, effectiveTimeoutMs, recipient)
             .thenApply(msg -> {
                 if (msg instanceof EmbeddingSubprocessMessage.LoadModelResponse resp) {
                     if (resp.success()) {
-                        currentModelId = resp.modelId();
-                        currentDimensions = resp.dimensions();
-                        encoderType = resp.encoderType();
-                        modelLoaded = true;
+                        // Do not take the launcher monitor: stop() holds it while readers drain.
+                        // Use the same lock as child publication so a detached response cannot
+                        // overwrite a successor or restore loaded state after shutdown.
+                        synchronized (stdinLock) {
+                            if (process == recipient && !shuttingDown.get()) {
+                                currentModelId = resp.modelId();
+                                currentDimensions = resp.dimensions();
+                                encoderType = resp.encoderType();
+                                // Retain a drained response for crash replay even if this child just died.
+                                modelLoaded = running.get() && recipient.isAlive();
+                                lastLoadRequest = request;
+                            }
+                        }
                     }
                     return resp;
                 }
@@ -1851,11 +2444,24 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      * Embed a batch of texts.
      */
     public CompletableFuture<List<float[]>> embedBatch(List<String> texts) {
+        return embedBatch(texts, requestTimeoutMs);
+    }
+
+    /**
+     * Embed a batch of texts using a caller-selected launcher timeout.
+     *
+     * <p>Batch embedding can legitimately exceed the short general request timeout on
+     * CPU fixed-shape SameDiff runs. The model layer owns the user-visible batch
+     * timeout while holding the heavy-memory gate; this method lets it prevent the
+     * lower-level request correlator from expiring first and discarding a valid late
+     * response.</p>
+     */
+    public CompletableFuture<List<float[]>> embedBatch(List<String> texts, long effectiveTimeoutMs) {
         String requestId = UUID.randomUUID().toString();
         EmbeddingSubprocessMessage.EmbedBatchRequest request =
             new EmbeddingSubprocessMessage.EmbedBatchRequest(requestId, texts);
 
-        return sendRequest(request, requestId)
+        return sendRequest(request, requestId, effectiveTimeoutMs)
             .thenApply(msg -> {
                 if (msg instanceof EmbeddingSubprocessMessage.EmbedBatchResponse resp) {
                     if (resp.success()) {
@@ -1954,6 +2560,31 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      */
     private CompletableFuture<EmbeddingSubprocessMessage> sendRequest(
             EmbeddingSubprocessMessage request, String requestId) {
+        return sendRequest(request, requestId, requestTimeoutMs);
+    }
+
+    /**
+     * Send a request and wait for response, using a caller-specified timeout.
+     *
+     * @param effectiveTimeoutMs timeout in ms; if {@code <= 0} waits indefinitely
+     */
+    private CompletableFuture<EmbeddingSubprocessMessage> sendRequest(
+            EmbeddingSubprocessMessage request, String requestId, long effectiveTimeoutMs) {
+        return sendRequest(request, requestId, effectiveTimeoutMs, process);
+    }
+
+    private CompletableFuture<EmbeddingSubprocessMessage> sendRequest(
+            EmbeddingSubprocessMessage request, String requestId, long effectiveTimeoutMs, Process recipient) {
+        if (recipient == null || process != recipient) {
+            return CompletableFuture.failedFuture(new IOException("Subprocess changed before request could be sent"));
+        }
+
+        if (laneUnavailable.get()) {
+            String lastCrash = lastCrashReason;
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                    "Embedding lane unavailable: the subprocess died and will not be restarted. Last crash: "
+                            + (lastCrash == null ? "unknown" : lastCrash.lines().findFirst().orElse(lastCrash))));
+        }
 
         if (!running.get()) {
             return CompletableFuture.failedFuture(
@@ -1962,10 +2593,11 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
 
         // Early check: if the process object is dead but running flag is still set,
         // trigger crash handling before trying to send the message.
-        if (process != null && !process.isAlive() && !shuttingDown.get()) {
+        Process current = recipient;
+        if (!current.isAlive() && !shuttingDown.get()) {
             logger.warn("Subprocess process is dead but running flag was still set. " +
                     "Triggering crash handling before request {}", requestId);
-            handleSubprocessCrash();
+            handleSubprocessCrash(current);
             return CompletableFuture.failedFuture(
                 new IOException("Subprocess process was dead - crash handling triggered. " +
                         "Retry after subprocess restarts."));
@@ -1975,15 +2607,15 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         pendingRequests.put(requestId, future);
 
         try {
-            sendMessage(request);
+            sendMessage(request, recipient);
 
             // Apply timeout only if configured (> 0), otherwise wait indefinitely
-            if (requestTimeoutMs > 0) {
-                return future.orTimeout(requestTimeoutMs, TimeUnit.MILLISECONDS)
+            if (effectiveTimeoutMs > 0) {
+                return future.orTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
                     .whenComplete((result, error) -> {
                         pendingRequests.remove(requestId);
                         if (error != null && error instanceof TimeoutException) {
-                            logger.error("Request {} timed out after {}ms", requestId, requestTimeoutMs);
+                            logger.error("Request {} timed out after {}ms", requestId, effectiveTimeoutMs);
                         }
                     });
             } else {
@@ -2005,6 +2637,10 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      * "Stream closed" errors when the subprocess has already exited.
      */
     private void sendMessage(EmbeddingSubprocessMessage message) throws IOException {
+        sendMessage(message, process);
+    }
+
+    private void sendMessage(EmbeddingSubprocessMessage message, Process recipient) throws IOException {
         if (processStdin == null) {
             throw new IOException("Subprocess stdin not available");
         }
@@ -2012,11 +2648,12 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         // Check if the process is still alive before attempting to write.
         // This prevents "Stream closed" / NullOutputStream errors when the
         // subprocess has died but running flag hasn't been updated yet.
-        if (process == null || !process.isAlive()) {
+        Process current = process;
+        if (current == null || !current.isAlive()) {
             String exitInfo = "";
-            if (process != null) {
+            if (current != null) {
                 try {
-                    exitInfo = " (exit code: " + process.exitValue() + ")";
+                    exitInfo = " (exit code: " + current.exitValue() + ")";
                 } catch (IllegalThreadStateException e) {
                     // Process still running after all - race condition, proceed
                 }
@@ -2026,128 +2663,173 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         }
 
         String json = OBJECT_MAPPER.writeValueAsString(message);
+        Process writingTo;
+        IOException writeFailure = null;
+        boolean aliveAfterFailure = false;
         synchronized (stdinLock) {
-            // Double-check after acquiring lock since process may have died while waiting
-            if (process == null || !process.isAlive()) {
+            // Double-check after acquiring lock since process may have died while waiting.
+            // start() publishes the child and its stdin together under this lock.
+            writingTo = process;
+            BufferedWriter stdin = processStdin;
+            if (recipient == null || writingTo != recipient) {
+                throw new IOException("Subprocess changed while waiting to send message");
+            }
+            if (!writingTo.isAlive() || stdin == null) {
                 throw new IOException("Subprocess process died while waiting to send message");
             }
             try {
-                processStdin.write(json);
-                processStdin.newLine();
-                processStdin.flush();
+                stdin.write(json);
+                stdin.newLine();
+                stdin.flush();
             } catch (IOException e) {
-                // The process likely died between our check and the write.
-                // Trigger crash handling so the subprocess can be restarted.
-                logger.error("Failed to write to subprocess stdin (process alive: {}): {}",
-                        process != null && process.isAlive(), e.getMessage());
-                if (!shuttingDown.get()) {
-                    handleSubprocessCrash();
-                }
-                throw new IOException("Subprocess communication failed - process may have crashed: " + e.getMessage(), e);
+                writeFailure = e;
+                aliveAfterFailure = writingTo.isAlive();
+            }
+        }
+        if (writeFailure != null) {
+            // The process likely died between our check and the write. Trigger crash handling so
+            // the subprocess can be restarted, outside stdinLock: a restart calls start(), which
+            // needs the launcher monitor, while stop() holds that monitor and waits for stdinLock.
+            logger.error("Failed to write to subprocess stdin (process alive: {}): {}",
+                    aliveAfterFailure, writeFailure.getMessage());
+            if (!shuttingDown.get()) {
+                handleSubprocessCrash(writingTo);
+            }
+            throw new IOException("Subprocess communication failed - process may have crashed: "
+                    + writeFailure.getMessage(), writeFailure);
+        }
+    }
+
+    /**
+     * Persist a subprocess log line via the callback WITHOUT exposing the reader thread's interrupt
+     * status to the persistence layer. A Java NIO interrupt during an H2 FileChannel write throws
+     * ClosedByInterruptException and closes the ENTIRE application database, so we clear the interrupt
+     * flag before touching H2 (and restore it afterwards so loop-exit logic still works). Combined
+     * with stop() no longer interrupting these threads, a subprocess crash/restart can never take
+     * down the app DB. Persistence is best-effort — failures are swallowed.
+     */
+    private void persistLogSafely(EmbeddingSubprocessMessage.Log logMsg) {
+        Consumer<EmbeddingSubprocessMessage.Log> cb = logCallback;
+        if (cb == null) {
+            return;
+        }
+        boolean wasInterrupted = Thread.interrupted(); // clear flag before any H2 / NIO work
+        try {
+            cb.accept(logMsg);
+        } catch (Throwable t) {
+            logger.debug("Subprocess log persistence failed (non-fatal): {}", t.toString());
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }
 
     /**
-     * Read output from subprocess.
+     * Read output from one child. Bound to that child, so its EOF reports that child's death only.
      */
-    private void readOutput() {
+    private void readOutput(BufferedReader stdout, Process child) {
         String line;
+        boolean streamEnded = false;
         try {
-            while (!Thread.currentThread().isInterrupted() && processStdout != null) {
-                line = processStdout.readLine();
+            while (!Thread.currentThread().isInterrupted()) {
+                line = stdout.readLine();
                 if (line == null) {
+                    streamEnded = true;
                     break; // Stream closed
                 }
 
-                // Check for protocol message
-                if (line.startsWith(EmbeddingSubprocessMessage.MESSAGE_PREFIX)) {
-                    String json = line.substring(EmbeddingSubprocessMessage.MESSAGE_PREFIX.length());
-                    try {
-                        EmbeddingSubprocessMessage message = OBJECT_MAPPER.readValue(json, EmbeddingSubprocessMessage.class);
-                        handleMessage(message);
-                    } catch (Exception e) {
-                        logger.error("Failed to parse subprocess message: {}", json, e);
-                    }
+                // Check for protocol message. libnd4j logs with printf straight to fd 1, beneath the
+                // child's System.setOut redirect, so a native message without a newline can precede
+                // one on the same line when the child's protocol pipe is its fd 1.
+                int prefixAt = line.indexOf(EmbeddingSubprocessMessage.MESSAGE_PREFIX);
+                if (prefixAt > 0) {
+                    forwardStdoutLine(line.substring(0, prefixAt));
+                }
+                if (prefixAt >= 0) {
+                    dispatchProtocolJson(line.substring(prefixAt + EmbeddingSubprocessMessage.MESSAGE_PREFIX.length()));
                 } else {
-                    // Regular stdout line - forward to logCallback for database persistence
-                    logger.info("[subprocess] {}", line);
-                    if (logCallback != null) {
-                        String level = determineLogLevel(line);
-                        EmbeddingSubprocessMessage.Log logMsg = new EmbeddingSubprocessMessage.Log(
-                                level, "stdout", line, System.currentTimeMillis());
-                        logCallback.accept(logMsg);
-                    }
-                    // Write to central log file (non-fatal)
-                    try {
-                        SubprocessLogWriter slw = subprocessLogWriter;
-                        if (slw != null) {
-                            slw.writeLine(AgentLogRecord.Stream.STDOUT, line);
-                        }
-                    } catch (Exception _logEx) {
-                        logger.debug("SubprocessLogWriter stdout write failed: {}", _logEx.getMessage());
-                    }
+                    forwardStdoutLine(line);
                 }
             }
         } catch (IOException e) {
             if (!shuttingDown.get()) {
                 logger.error("Error reading subprocess output: {}", e.getMessage());
-                handleSubprocessCrash();
+                handleSubprocessCrash(child);
             }
+        }
+
+        if (streamEnded && !shuttingDown.get() && running.get()) {
+            logger.error("Subprocess stdout closed unexpectedly while launcher was running");
+            handleSubprocessCrash(child);
         }
 
         logger.info("Output reader thread exiting");
     }
 
+    /** Decode and handle one protocol message; one that fails is logged, and reading goes on. */
+    private void dispatchProtocolJson(String json) {
+        try {
+            EmbeddingSubprocessMessage message = OBJECT_MAPPER.readValue(json, EmbeddingSubprocessMessage.class);
+            handleMessage(message);
+        } catch (Exception e) {
+            logger.error("Failed to parse subprocess message: {}", json, e);
+        }
+    }
+
+    /** Forward a regular stdout line to logCallback for database persistence and to the central log. */
+    private void forwardStdoutLine(String line) {
+        // Demote routine lines to DEBUG to avoid double-INFO flooding (the structured
+        // EmbeddingSubprocessMessage.Log messages in handleLog() already surface
+        // real INFO/WARN/ERROR lines via the JSON protocol path).
+        // Only promote to WARN/ERROR when the line content indicates a real problem.
+        // Classify by the line's real logger level, not message-body substrings.
+        String level = determineLogLevel(line);
+        if ("ERROR".equals(level)) {
+            logger.warn("[subprocess:stdout] {}", line);
+        } else {
+            logger.debug("[subprocess:stdout] {}", line);
+        }
+        if (logCallback != null) {
+            EmbeddingSubprocessMessage.Log logMsg = new EmbeddingSubprocessMessage.Log(
+                    level, "stdout", line, System.currentTimeMillis());
+            persistLogSafely(logMsg);
+        }
+        // Write to central log file (non-fatal)
+        try {
+            SubprocessLogWriter slw = subprocessLogWriter;
+            if (slw != null) {
+                slw.writeLine(AgentLogRecord.Stream.STDOUT, line);
+            }
+        } catch (Exception _logEx) {
+            logger.debug("SubprocessLogWriter stdout write failed: {}", _logEx.getMessage());
+        }
+    }
+
     /**
-     * Read error stream from subprocess (logging).
+     * Read error stream from one child (logging). A wrapped child's fd 1 is this pipe too, so it
+     * carries the native output that reaches fd 1, and the responses of a child that writes them
+     * there ({@link SubprocessProtocolChannel.StderrProtocol}).
      */
-    private void readError() {
+    private void readError(Process child, SubprocessProtocolChannel.StderrProtocol stderrProtocol) {
         try (BufferedReader errorReader = new BufferedReader(
-                new InputStreamReader(process.getErrorStream()))) {
+                new InputStreamReader(child.getErrorStream()))) {
             String line;
             while (!Thread.currentThread().isInterrupted()) {
                 line = errorReader.readLine();
                 if (line == null) {
                     break;
                 }
-                // Log subprocess stderr as info (it contains its logs)
-                logger.info("[subprocess] {}", line);
-
-                // Forward to logCallback so it gets persisted to the database
-                if (logCallback != null) {
-                    String level = determineLogLevel(line);
-                    EmbeddingSubprocessMessage.Log logMsg = new EmbeddingSubprocessMessage.Log(
-                            level, "stderr", line, System.currentTimeMillis());
-                    logCallback.accept(logMsg);
+                // A child that writes its responses to fd 1 has them here, behind whatever else
+                // reached fd 1
+                int prefixAt = stderrProtocol.prefixIndex(line);
+                if (prefixAt > 0) {
+                    handleStderrLine(line.substring(0, prefixAt));
                 }
-                // Write to central log file (non-fatal)
-                try {
-                    SubprocessLogWriter slw = subprocessLogWriter;
-                    if (slw != null) {
-                        slw.writeLine(AgentLogRecord.Stream.STDERR, line);
-                    }
-                } catch (Exception _logEx) {
-                    logger.debug("SubprocessLogWriter stderr write failed: {}", _logEx.getMessage());
-                }
-
-                // Track recent error lines for crash diagnostics
-                // Look for ERROR level or exception markers
-                String upperLine = line.toUpperCase();
-                if (upperLine.contains("ERROR") || upperLine.contains("EXCEPTION") ||
-                        upperLine.contains("FATAL") || upperLine.contains("FAILED") ||
-                        line.contains("at ") || line.startsWith("Caused by:")) {
-                    trackRecentError(line);
-                }
-
-                // Detect critical ND4J memory corruption errors that indicate model failure
-                // USE-AFTER-FREE means constants in the SameDiff model were garbage collected
-                // and the model is now producing garbage output - it cannot be recovered
-                if (line.contains("USE-AFTER-FREE DETECTED") ||
-                        line.contains("ND4JIllegalStateException") && line.contains("pointer-like value")) {
-                    logger.error("CRITICAL: Detected ND4J memory corruption in subprocess. " +
-                            "Model constants were garbage collected. Model must be reloaded.");
-                    handleCriticalMemoryError(line);
+                if (prefixAt >= 0) {
+                    dispatchProtocolJson(line.substring(prefixAt + EmbeddingSubprocessMessage.MESSAGE_PREFIX.length()));
+                } else {
+                    handleStderrLine(line);
                 }
             }
         } catch (IOException e) {
@@ -2157,6 +2839,57 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         }
 
         logger.info("Error reader thread exiting");
+    }
+
+    /** Log, persist and scan one stderr line that is not a protocol message. */
+    private void handleStderrLine(String line) {
+        // Route subprocess stderr at the appropriate level to avoid double-INFO spam.
+        // Structured EmbeddingSubprocessMessage.Log messages (forwarded via JSON on
+        // stdout) already surface real INFO/WARN/ERROR via handleLog(). Raw stderr
+        // lines are demoted to DEBUG unless they indicate an actual error condition.
+        // Classify by the line's real logger level (not message-body substrings):
+        // benign diagnostics whose text mentions "error" (e.g. the tokenizer
+        // printing document text "...formula errors") must not surface as ERROR.
+        String level = determineLogLevel(line);
+        boolean isErrorLine = "ERROR".equals(level);
+        if (isErrorLine) {
+            logger.warn("[subprocess:stderr] {}", line);
+        } else {
+            logger.debug("[subprocess:stderr] {}", line);
+        }
+
+        // Forward to logCallback so it gets persisted to the database
+        if (logCallback != null) {
+            EmbeddingSubprocessMessage.Log logMsg = new EmbeddingSubprocessMessage.Log(
+                    level, "stderr", line, System.currentTimeMillis());
+            persistLogSafely(logMsg);
+        }
+        // Write to central log file (non-fatal)
+        try {
+            SubprocessLogWriter slw = subprocessLogWriter;
+            if (slw != null) {
+                slw.writeLine(AgentLogRecord.Stream.STDERR, line);
+            }
+        } catch (Exception _logEx) {
+            logger.debug("SubprocessLogWriter stderr write failed: {}", _logEx.getMessage());
+        }
+
+        // Track recent error lines for crash diagnostics. Gate on the real ERROR
+        // level (which already covers stack traces / OOM / use-after-free) so the
+        // ring buffer isn't polluted by benign document text mentioning "error".
+        if (isErrorLine) {
+            trackRecentError(line);
+        }
+
+        // Detect critical ND4J memory corruption errors that indicate model failure
+        // USE-AFTER-FREE means constants in the SameDiff model were garbage collected
+        // and the model is now producing garbage output - it cannot be recovered
+        if (line.contains("USE-AFTER-FREE DETECTED") ||
+                line.contains("ND4JIllegalStateException") && line.contains("pointer-like value")) {
+            logger.error("CRITICAL: Detected ND4J memory corruption in subprocess. " +
+                    "Model constants were garbage collected. Model must be reloaded.");
+            handleCriticalMemoryError(line);
+        }
     }
 
     /**
@@ -2187,21 +2920,60 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
     }
 
     /**
-     * Determine log level from stderr line content.
+     * Matches the actual log-level field a logger emits after the {@code [thread]}
+     * bracket, e.g. {@code 12:00:00.123 [main] ERROR o.n.Foo - msg}. Anchoring on the
+     * closing {@code ]} of the thread bracket means message bodies are never scanned,
+     * so document text like {@code "formula errors"} or {@code "#REF! error"} cannot be
+     * mistaken for an ERROR.
+     */
+    private static final Pattern STDERR_LEVEL_FIELD =
+            Pattern.compile("^(?:[^\\]]*\\]\\s+)?(ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\\b");
+
+    /**
+     * Determine the log level of a subprocess stderr line.
+     *
+     * <p>The level is taken from the line's explicit logger level field (see
+     * {@link #STDERR_LEVEL_FIELD}) — NOT by substring-matching the message body, which
+     * caused benign diagnostics whose text contains the word "error" (e.g. the
+     * tokenizer printing {@code Text='...formula errors' -> 34 tokens}) to be surfaced
+     * as ERROR job events. Raw diagnostic prints that carry no level field default to
+     * INFO; only genuine JVM crash markers (stack traces, OOM, native use-after-free)
+     * are always ERROR regardless of formatting.
      */
     private String determineLogLevel(String line) {
         if (line == null) return "INFO";
-        String upper = line.toUpperCase();
-        if (upper.contains("ERROR") || upper.contains("EXCEPTION") ||
-                upper.contains("FATAL") || upper.contains("FAILED") ||
-                line.startsWith("\tat ") || line.startsWith("Caused by:")) {
+        // Genuine crash markers are errors regardless of formatting.
+        if (line.startsWith("\tat ") || line.startsWith("Caused by:")
+                || line.contains("Exception in thread")
+                || line.contains("OutOfMemoryError")
+                || line.contains("USE-AFTER-FREE")) {
             return "ERROR";
-        } else if (upper.contains("WARN")) {
-            return "WARN";
-        } else if (upper.contains("DEBUG")) {
-            return "DEBUG";
-        } else if (upper.contains("TRACE")) {
-            return "TRACE";
+        }
+        // Native runtime aborts print to raw fd 2 with no logger level field
+        // (glibc/JNI aborts, JavaCPP load failures, hs_err frames, fatal signals).
+        // These MUST classify as ERROR so trackRecentError retains them for crash
+        // diagnostics — a native SIGABRT otherwise dies with an empty crashReason
+        // because its abort lines fall through to INFO and are never retained.
+        if (line.contains("terminate called after throwing")
+                || line.contains("terminate called repeatedly")
+                || line.contains("free(): invalid")
+                || line.contains("malloc(): ")
+                || line.contains("corrupted size vs. prev_size")
+                || line.contains("corrupted top size")
+                || line.contains("double free or corruption")
+                || line.contains("Failed to load")
+                || line.startsWith("A fatal error has been detected")
+                || line.startsWith("# ")
+                || line.contains("Internal Error")
+                || line.contains("SIGABRT")
+                || line.contains("SIGSEGV")) {
+            return "ERROR";
+        }
+        // Otherwise trust the logger's own level field; default INFO when absent.
+        Matcher m = STDERR_LEVEL_FIELD.matcher(line);
+        if (m.find()) {
+            String lvl = m.group(1).toUpperCase(Locale.ROOT);
+            return "WARNING".equals(lvl) ? "WARN" : lvl;
         }
         return "INFO";
     }
@@ -2243,6 +3015,7 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                 currentModelId = heartbeat.modelId();
             }
             totalEmbeddingsProcessed = heartbeat.totalEmbeddings();
+            deviceMemoryStatus = heartbeat.deviceMemory() == null ? Map.of() : heartbeat.deviceMemory();
             if (heartbeatCallback != null) {
                 heartbeatCallback.accept(heartbeat);
             }
@@ -2300,6 +3073,17 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             return;
         }
 
+        if (message instanceof EmbeddingSubprocessMessage.BatchResizeNotice notice) {
+            // Log prominently so operators can tune absoluteMaxBatchSize
+            logger.warn("EMBED_DECISION batchResize old={} new={} reason={} physicalBytes={} maxPhysicalBytes={}",
+                    notice.oldBatch(), notice.newBatch(), notice.reason(),
+                    notice.physicalBytes(), notice.maxPhysicalBytes());
+            if (batchResizeCallback != null) {
+                batchResizeCallback.accept(notice);
+            }
+            return;
+        }
+
         // Handle request/response messages
         String requestId = extractRequestId(message);
         if (requestId != null) {
@@ -2335,15 +3119,17 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
     /**
      * Check subprocess health.
      */
-    private void checkHealth() {
+    // visible for testing (EmbeddingSubprocessCrashLifecycleTest)
+    void checkHealth() {
         if (!running.get() || shuttingDown.get()) {
             return;
         }
 
         // Check if process is alive
-        if (process == null || !process.isAlive()) {
+        Process p = process;
+        if (p == null || !p.isAlive()) {
             logger.error("Subprocess process is not alive!");
-            handleSubprocessCrash();
+            handleSubprocessCrash(p);
             return;
         }
 
@@ -2354,37 +3140,91 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             if (now - lastHb > heartbeatTimeoutMs) {
                 logger.error("Subprocess heartbeat timeout! Last heartbeat: {}ms ago",
                         now - lastHb);
-                handleSubprocessCrash();
+                handleSubprocessCrash(p);
             }
         }
     }
 
     /**
-     * Handle subprocess crash - capture details and attempt restart with tracking.
+     * Claim the crash of {@code crashed} for handling: true only for the current child, and only
+     * once per child.
      */
-    private void handleSubprocessCrash() {
+    // visible for testing (EmbeddingSubprocessCrashLifecycleTest)
+    boolean claimCrash(Process crashed) {
+        synchronized (crashClaimLock) {
+            if (crashed == null || crashed != process || crashed == crashClaimedProcess) {
+                return false;
+            }
+            crashClaimedProcess = crashed;
+            return true;
+        }
+    }
+
+    /**
+     * Handle the death or hang of one child - capture details and attempt restart with tracking.
+     *
+     * <p>Each detector (the output reader's EOF or IOException, the health monitor, a failed stdin
+     * write, the sendRequest pre-check, the watchdog) passes the child it saw. Only the first report
+     * for the current child is handled; a report about a child that is already handled or replaced
+     * is ignored. Otherwise one death restarts the lane twice, and a late report about an old child
+     * restarts a healthy new one.
+     */
+    // visible for testing (EmbeddingSubprocessCrashLifecycleTest)
+    void handleSubprocessCrash(Process crashed) {
         if (shuttingDown.get()) {
             return;
         }
+        if (!claimCrash(crashed)) {
+            logger.debug("Ignoring crash report for a subprocess generation that is already handled or replaced");
+            return;
+        }
 
-        // Build detailed crash reason
-        String crashReason = buildCrashReason();
-        lastCrashReason = crashReason;
+        // Without this wait an exiting child's code (DEVICE_ERROR, a native crash) reads as -1 and
+        // its crash is reported as a heartbeat stall.
+        awaitReap(crashed);
 
-        // Get exit code for categorization
+        // How the child was found, read once and before the kill below: the exit code for
+        // categorization and the crash reason must not report the kill's own exit
+        boolean unresponsive = crashed.isAlive();
         int exitCode = -1;
-        if (process != null && !process.isAlive()) {
+        if (!unresponsive) {
             try {
-                exitCode = process.exitValue();
+                exitCode = crashed.exitValue();
             } catch (Exception e) {
                 // Process state unknown
             }
         }
 
+        // A hung child still holds its device memory and its registry slot. Kill it before the
+        // restart: the registry kills an old child only once the new one has spawned, and a
+        // launcher without a registry never killed it at all.
+        if (unresponsive) {
+            forceTerminate(crashed, "unresponsive before restart");
+        }
+
+        // Let the readers take what the child wrote before it died. A response it sent completes
+        // its request instead of failing with the pending ones below, and its last error lines
+        // reach the crash reason and the crash file.
+        awaitOutputDrained(OUTPUT_DRAIN_MS);
+
+        // Build detailed crash reason
+        String crashReason = buildCrashReason(crashed, unresponsive);
+        lastCrashReason = crashReason;
+
+        // A device error (exit 78) takes the same path as any crash: the restart policy decides.
+        // Its CUDA context died with the child, and a new child gets a new one on whichever
+        // device dl4j picks for it.
         logger.error("Subprocess crashed (exit code {}): {}", exitCode, crashReason);
 
+        // Persist crash diagnostics to disk unconditionally — a native SIGABRT can
+        // kill the child before its JSON protocol flushes anything, and the optional
+        // SubprocessLogWriter may not have initialised. Without this, the only crash
+        // evidence (stderr tail) dies with the launcher process.
+        persistCrashDiagnostics(exitCode, crashReason);
+
         // Finalise central log writer on crash
-        finaliseSubprocessLog("CRASHED", exitCode == -1 ? null : exitCode, crashReason);
+        finaliseSubprocessLog(exitCode == DEVICE_ERROR_EXIT_CODE ? "DEVICE_ERROR" : "CRASHED",
+                exitCode == -1 ? null : exitCode, crashReason);
 
         // Fail all pending requests with detailed error
         RuntimeException crashException = new RuntimeException("Subprocess crashed: " + crashReason);
@@ -2398,7 +3238,12 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
 
         // Notify crash callback with detailed error
         if (crashCallback != null) {
-            crashCallback.accept(crashException);
+            try {
+                crashCallback.accept(crashException);
+            } catch (RuntimeException e) {
+                // An observer must not strand a generation whose crash has already been claimed.
+                logger.warn("Failed to notify embedding crash observer", e);
+            }
         }
 
         // Increment restart attempt counter
@@ -2411,13 +3256,26 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
         // Use restart policy callback if available (use empty taskId if none set)
         String effectiveTaskId = currentTaskId != null ? currentTaskId : "subprocess-" + currentModelId;
         if (restartPolicyCallback != null) {
-            restartConfig = restartPolicyCallback.shouldRestart(effectiveTaskId, exitCode, crashReason, restartAttempts);
-            shouldAttemptRestart = restartConfig != null;
+            try {
+                restartConfig = restartPolicyCallback.shouldRestart(effectiveTaskId, exitCode, crashReason, restartAttempts);
+                shouldAttemptRestart = restartConfig != null;
+            } catch (RuntimeException e) {
+                // Fail closed, but take the same retirement path as an explicit policy decline.
+                logger.warn("Embedding restart policy failed; retiring the crashed lane", e);
+                shouldAttemptRestart = false;
+            }
         }
 
         if (!shouldAttemptRestart) {
             logger.warn("Not attempting restart: attempt {} exceeds max {} or policy declined",
                     restartAttempts, maxRestartAttempts);
+            if (!retireWithoutRestart(crashed)) {
+                // stop() or a replacement owns the lane now, so restarts for it are not over. A policy
+                // told otherwise gives up on it: the model's pauses restarts until a manual resume,
+                // which would also keep a preempted lane down once the preemption ends.
+                logger.info("Crashed embedding subprocess was already stopped or replaced; not reporting restarts exhausted");
+                return;
+            }
 
             // Notify policy callback that restarts are exhausted
             if (restartPolicyCallback != null) {
@@ -2427,6 +3285,9 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                     logger.warn("Failed to notify restart exhausted: {}", e.getMessage());
                 }
             }
+            // After the notification: a policy that pauses restarts there has paused them before
+            // an owner that sees this flag goes looking for a new lane.
+            markLaneGaveUp(crashed);
             return;
         }
 
@@ -2452,13 +3313,61 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
             }
         }
 
-        // Attempt restart with backoff
+        // Retain the generation we reload: its failure must not retire a newer replacement.
+        Process restarted = null;
         try {
             Thread.sleep(backoffMs);
-            recentErrors.clear(); // Clear errors before restart
-            start();
+            // Re-check shuttingDown AFTER the backoff sleep — stop() may have been called while we slept.
+            if (shuttingDown.get()) {
+                logger.info("[EmbeddingLauncher] Restart suppressed: shutdown was initiated during backoff sleep");
+                return;
+            }
+            synchronized (this) {
+                // A crash observer, policy callback or caller may have brought the lane back while
+                // this handler waited. start() is a no-op then: do not adopt that healthy child as
+                // this handler's replacement, reload it, or retire it if the extra load fails.
+                if (shuttingDown.get() || process != crashed || running.get()) {
+                    return;
+                }
+                recentErrors.clear(); // Clear only the generation this handler still owns
+                boolean started = false;
+                try {
+                    start();
+                    restarted = process;
+                    started = true;
+                } finally {
+                    if (!started) {
+                        // Nothing restarts the lane after this: say so, or it stays down unnoticed
+                        markLaneGaveUp(null);
+                    }
+                }
+            }
+            // Final re-check: if shutdown started while start() was running, stop the new process.
+            if (shuttingDown.get()) {
+                logger.warn("[EmbeddingLauncher] Shutdown detected immediately after subprocess restart — stopping new process");
+                stopAndKillCurrentProcess();
+                return;
+            }
 
-            // Notify policy callback of successful restart (subprocess is running)
+            // Reload with the caller's batch plan and model config, not fixed sizes.
+            EmbeddingSubprocessMessage.LoadModelRequest reload = lastLoadRequest;
+            EmbeddingSubprocessMessage.LoadModelResponse loaded = null;
+            if (reload != null) {
+                logger.info("Reloading model after restart: {}", reload.modelId());
+                loaded = loadModel(reload.modelId(), reload.optimalBatchSize(), reload.maxBatchSize(),
+                        reload.absoluteMaxBatchSize(), reload.modelConfig()).join();
+            } else if (currentModelId != null) {
+                // Known only from a heartbeat, so the load parameters are unknown.
+                logger.info("Reloading model after restart: {}", currentModelId);
+                loaded = loadModel(currentModelId, 32, 64).join();
+            }
+            if (loaded != null && !loaded.success()) {
+                throw new IllegalStateException("Model reload rejected: " + loaded.error());
+            }
+            if (shuttingDown.get() || process != restarted || !running.get()) {
+                return;
+            }
+            // A successful spawn alone is not recovery: the requested model must be loaded first.
             if (restartPolicyCallback != null) {
                 try {
                     restartPolicyCallback.onRestartSuccess(effectiveTaskId, restartAttempts);
@@ -2467,19 +3376,89 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
                 }
             }
 
-            // Reload model if one was loaded
-            if (currentModelId != null) {
-                logger.info("Reloading model after restart: {}", currentModelId);
-                loadModel(currentModelId, 32, 64).join();
-            }
-
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             logger.warn("Restart backoff interrupted, aborting restart");
             return;
         } catch (Exception e) {
             logger.error("Failed to restart subprocess: {}", e.getMessage());
+            if (restarted != null && retireFailedReload(restarted, e)) {
+                String reloadFailure = "Model reload after restart failed: " + e.getMessage();
+                lastCrashReason = reloadFailure;
+                if (restartPolicyCallback != null) {
+                    try {
+                        restartPolicyCallback.onRestartExhausted(effectiveTaskId, restartAttempts, reloadFailure);
+                    } catch (Exception notificationError) {
+                        logger.warn("Failed to notify restart exhausted: {}", notificationError.getMessage());
+                    }
+                }
+                markLaneGaveUp(restarted);
+            }
         }
+    }
+
+    /** Retire only the failed reload's generation, unless its own crash handler already owns it. */
+    private synchronized boolean retireFailedReload(Process expected, Exception failure) {
+        if (process != expected || shuttingDown.get() || !claimCrash(expected)) {
+            return false;
+        }
+        running.set(false);
+        modelLoaded = false;
+        forceTerminate(expected, "model reload failed");
+        for (CompletableFuture<EmbeddingSubprocessMessage> pending : pendingRequests.values()) {
+            pending.completeExceptionally(failure);
+        }
+        pendingRequests.clear();
+        finaliseSubprocessLog("FAILED", expected.isAlive() ? null : expected.exitValue(), failure.getMessage());
+        return retireWithoutRestart(expected);
+    }
+
+    /** Wait up to {@link #EXIT_REAP_GRACE_MS} for a child that still looks alive to be reaped. */
+    private static void awaitReap(Process child) {
+        if (!child.isAlive()) {
+            return;
+        }
+        try {
+            child.waitFor(EXIT_REAP_GRACE_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Retire a child that will not be restarted: stop its health monitor and drop its registry
+     * entry, as {@link #stop()} does. Otherwise an idle monitor thread and a dead entry remain until
+     * the next {@code stop()}. Does nothing if a {@code start()} has already replaced the child, or
+     * once {@code stop()} has run: stop() retired the child itself, and by now the registry id may
+     * belong to the launcher that replaced this one.
+     *
+     * @return whether the child still held the lane, i.e. whether it was retired here
+     */
+    private synchronized boolean retireWithoutRestart(Process crashed) {
+        if (process != crashed || shuttingDown.get()) {
+            return false;
+        }
+        // shutdown(), not shutdownNow(): this can run on the monitor's own thread (checkHealth).
+        if (healthMonitor != null) {
+            healthMonitor.shutdown();
+        }
+        if (subprocessRegistry != null) {
+            subprocessRegistry.deregister("embedding");
+        }
+        return true;
+    }
+
+    /**
+     * Record that the lane is down for good: its child died and nothing will restart it. Only while
+     * {@code expected} is still the current child (any child when null), none is running, and
+     * stop() has not run: a replacement or a stop owns the lane instead.
+     */
+    private synchronized void markLaneGaveUp(Process expected) {
+        if ((expected != null && process != expected) || running.get() || shuttingDown.get()) {
+            return;
+        }
+        laneUnavailable.set(true);
+        logger.error("Embedding lane is down: the subprocess died and will not be restarted");
     }
 
     /**
@@ -2487,6 +3466,7 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      */
     private String categorizeFailureReason(int exitCode) {
         return switch (exitCode) {
+            case DEVICE_ERROR_EXIT_CODE -> "DEVICE_ERROR";
             case 137 -> "OOM_KILLED";
             case 134, 136, 139 -> "NATIVE_CRASH";
             case 130, 143 -> "CANCELLED";
@@ -2499,15 +3479,17 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
 
     /**
      * Build a detailed crash reason including exit code and recent errors.
+     *
+     * @param unresponsive whether crash handling found the child still running, before its kill
      */
-    private String buildCrashReason() {
+    private String buildCrashReason(Process crashed, boolean unresponsive) {
         StringBuilder sb = new StringBuilder();
 
         // Check exit code if process exited
-        if (process != null) {
+        if (crashed != null) {
             try {
-                if (!process.isAlive()) {
-                    int exitCode = process.exitValue();
+                if (!unresponsive) {
+                    int exitCode = crashed.exitValue();
                     sb.append("Exit code: ").append(exitCode);
                     sb.append(interpretExitCode(exitCode));
                 } else {
@@ -2534,12 +3516,39 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
     }
 
     /**
+     * Write crash diagnostics (exit code, crash reason, stderr tail) to
+     * {@code ~/.kompile/logs/subprocesses/embedding/crash-<timestamp>.log}.
+     * Best-effort: failures are logged and ignored — never mask the crash itself.
+     */
+    private void persistCrashDiagnostics(int exitCode, String crashReason) {
+        try {
+            Path dir = Path.of(System.getProperty("user.home"),
+                    ".kompile", "logs", "subprocesses", "embedding");
+            Files.createDirectories(dir);
+            Path crashFile = dir.resolve("crash-"
+                    + System.currentTimeMillis() + ".log");
+            String report = "=== Embedding subprocess crash ===\n"
+                    + "time: " + java.time.Instant.now() + "\n"
+                    + "exitCode: " + exitCode + " ("
+                    + interpretExitCode(exitCode).trim() + ")\n"
+                    + "model: " + currentModelId + "\n"
+                    + "--- crash reason ---\n" + crashReason + "\n"
+                    + "--- recent stderr ---\n" + getRecentErrorsFormatted() + "\n";
+            Files.writeString(crashFile, report);
+            logger.warn("Crash diagnostics written to {}", crashFile);
+        } catch (Exception e) {
+            logger.warn("Failed to persist crash diagnostics: {}", e.getMessage());
+        }
+    }
+
+    /**
      * Interpret common exit codes to provide helpful context.
      */
     private String interpretExitCode(int exitCode) {
         return switch (exitCode) {
             case 0 -> " (normal exit)";
             case 1 -> " (general error)";
+            case DEVICE_ERROR_EXIT_CODE -> " (device error: CUDA context poisoned, e.g. error 700; a new process gets a new context)";
             case 137 -> " (killed by SIGKILL - likely OOM killer)";
             case 139 -> " (segmentation fault - native library crash)";
             case 143 -> " (killed by SIGTERM)";
@@ -2553,6 +3562,16 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      */
     public String getLastCrashReason() {
         return lastCrashReason;
+    }
+
+    /** Latest child-reported snapshot; old/restarted children never inherit the previous PID's memory. */
+    public Map<String, Object> getDeviceMemoryStatus() {
+        Process child = process;
+        Map<String, Object> snapshot = deviceMemoryStatus;
+        Object reportedPid = snapshot.get("pid");
+        if (child == null || !child.isAlive() || !(reportedPid instanceof Number pid)
+                || pid.longValue() != child.pid()) return Map.of();
+        return snapshot;
     }
 
     /**
@@ -2637,6 +3656,13 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable {
      */
     public void setCrashCallback(Consumer<Exception> callback) {
         this.crashCallback = callback;
+    }
+
+    /**
+     * Set the batch-resize callback (native-memory-pressure shrink decisions).
+     */
+    public void setBatchResizeCallback(Consumer<EmbeddingSubprocessMessage.BatchResizeNotice> callback) {
+        this.batchResizeCallback = callback;
     }
 
     // ===================== RESTART TRACKING METHODS =====================

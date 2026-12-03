@@ -17,11 +17,15 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.auth.CredentialStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -31,18 +35,23 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Web search tool that provides search capability to the agent chat system.
  * Uses multiple search strategies with fallback:
- * 1. Brave Search API (if BRAVE_API_KEY env var is set)
+ * 1. Brave Search API, keyed by BRAVE_API_KEY or the stored {@value #BRAVE_PROVIDER} credential
+ *    ({@code kompile auth login brave})
  * 2. DuckDuckGo HTML search (public, no API key required)
  * 3. Google search via curl (fallback)
  */
 public class WebSearchTool implements CliTool {
 
+    /** Credential-store provider id of the Brave Search API key. */
+    static final String BRAVE_PROVIDER = "brave";
     private static final int TIMEOUT_SECONDS = 30;
     private static final int MAX_RESULTS = 10;
     private static final int DEFAULT_RESULTS = 5;
@@ -57,7 +66,7 @@ public class WebSearchTool implements CliTool {
         return "Search the web for information using a query string. Returns a list of results " +
                 "with titles, URLs, and snippets. Useful for finding documentation, looking up " +
                 "error messages, researching libraries, or getting current information. " +
-                "Set BRAVE_API_KEY environment variable for higher quality results via Brave Search API.";
+                "Uses the Brave Search API when a key is configured (kompile auth login brave, or BRAVE_API_KEY).";
     }
 
     @Override
@@ -83,6 +92,9 @@ public class WebSearchTool implements CliTool {
     public String permissionKey() { return "websearch"; }
 
     @Override
+    public McpToolAnnotations mcpAnnotations() { return McpToolAnnotations.NETWORK; }
+
+    @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         context.checkPermission(permissionKey(), "Web search");
 
@@ -94,17 +106,25 @@ public class WebSearchTool implements CliTool {
         int count = params.path("count").asInt(DEFAULT_RESULTS);
         count = Math.max(1, Math.min(count, MAX_RESULTS));
 
+        // Each backend's outcome: an empty answer and a refused request are not the same.
+        List<String> outcomes = new ArrayList<>();
+        boolean anyAnswered = false;
+
         // Try Brave Search API first if key is available
-        String braveApiKey = System.getenv("BRAVE_API_KEY");
+        String braveApiKey = braveApiKey();
         if (braveApiKey != null && !braveApiKey.isEmpty()) {
             try {
                 List<SearchResult> results = searchBrave(query, count, braveApiKey);
                 if (!results.isEmpty()) {
                     return formatResults(query, results, "Brave Search");
                 }
+                anyAnswered = true;
+                outcomes.add("Brave Search: no results");
             } catch (Exception e) {
-                // Fall through to DuckDuckGo
+                outcomes.add("Brave Search: " + e.getMessage());
             }
+        } else {
+            outcomes.add("Brave Search: not configured (kompile auth login brave, or set BRAVE_API_KEY)");
         }
 
         // Try DuckDuckGo HTML search
@@ -113,8 +133,10 @@ public class WebSearchTool implements CliTool {
             if (!results.isEmpty()) {
                 return formatResults(query, results, "DuckDuckGo");
             }
+            anyAnswered = true;
+            outcomes.add("DuckDuckGo: no results");
         } catch (Exception e) {
-            // Fall through to Google via curl
+            outcomes.add("DuckDuckGo: " + e.getMessage());
         }
 
         // Fallback: Google search via curl
@@ -123,11 +145,49 @@ public class WebSearchTool implements CliTool {
             if (!results.isEmpty()) {
                 return formatResults(query, results, "Google");
             }
+            anyAnswered = true;
+            outcomes.add("Google: no results");
         } catch (Exception e) {
-            return ToolResult.error("All search strategies failed. Last error: " + e.getMessage());
+            outcomes.add("Google: " + e.getMessage());
         }
 
-        return ToolResult.error("No search results found for: " + query);
+        return ToolResult.error((anyAnswered ? "No search results found for: " + query
+                : "Web search is unavailable: no backend answered \"" + query + "\"")
+                + "\n- " + String.join("\n- ", outcomes)
+                + (anyAnswered ? "" : "\nConfigure the Brave Search API with `kompile auth login brave`, or use another search tool."));
+    }
+
+    /** The Brave key: the environment wins, then the stored credential; null when neither is set. */
+    private static String braveApiKey() {
+        return braveApiKey(System::getenv, CredentialStore.create());
+    }
+
+    static String braveApiKey(Function<String, String> environment, CredentialStore store) {
+        String fromEnv = environment.apply("BRAVE_API_KEY");
+        if (fromEnv != null && !fromEnv.isBlank()) return fromEnv.strip();
+        try {
+            String stored = store.resolveApiKey(BRAVE_PROVIDER, environment);
+            return stored == null || stored.isBlank() ? null : stored.strip();
+        } catch (Exception unreadable) {
+            return null;
+        }
+    }
+
+    /**
+     * Why a scraped results page holds no results when it is not a results page at all: a bot
+     * challenge or a JavaScript wall. Null for a real (possibly empty) results page.
+     */
+    static String blockedReason(String backend, int status, String html) {
+        String body = html == null ? "" : html;
+        if ("DuckDuckGo".equals(backend) && !body.contains("result__a")
+                && (status == 202 || body.contains("anomaly-modal") || body.contains("challenge-form"))) {
+            return "refused with a bot challenge (HTTP " + status + "), not a results page";
+        }
+        if ("Google".equals(backend) && !body.contains("/url?q=")
+                && (body.contains("enablejs") || body.contains("/sorry/") || body.contains("unusual traffic"))) {
+            return "returned its JavaScript-required or unusual-traffic page, not results";
+        }
+        return null;
     }
 
     /**
@@ -145,7 +205,7 @@ public class WebSearchTool implements CliTool {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(uri)
                 .header("Accept", "application/json")
-                .header("Accept-Encoding", "gzip")
+                // No Accept-Encoding: java.net.http never decompresses, so a gzip body would not parse.
                 .header("X-Subscription-Token", apiKey)
                 .timeout(Duration.ofSeconds(TIMEOUT_SECONDS))
                 .GET()
@@ -201,6 +261,8 @@ public class WebSearchTool implements CliTool {
         if (response.statusCode() >= 400) {
             throw new RuntimeException("DuckDuckGo returned HTTP " + response.statusCode());
         }
+        String blocked = blockedReason("DuckDuckGo", response.statusCode(), response.body());
+        if (blocked != null) throw new RuntimeException(blocked);
 
         return parseDuckDuckGoHtml(response.body(), count);
     }
@@ -287,7 +349,7 @@ public class WebSearchTool implements CliTool {
             Matcher m = uddgPattern.matcher(url);
             if (m.find()) {
                 try {
-                    return java.net.URLDecoder.decode(m.group(1), StandardCharsets.UTF_8);
+                    return URLDecoder.decode(m.group(1), StandardCharsets.UTF_8);
                 } catch (Exception e) {
                     // Return original URL if decode fails
                 }
@@ -319,18 +381,20 @@ public class WebSearchTool implements CliTool {
         Process process = pb.start();
 
         StringBuilder output = new StringBuilder();
-        try (var reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+        try (var reader = new BufferedReader(
+                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 output.append(line).append("\n");
             }
         }
 
-        process.waitFor(TIMEOUT_SECONDS + 5, java.util.concurrent.TimeUnit.SECONDS);
+        process.waitFor(TIMEOUT_SECONDS + 5, TimeUnit.SECONDS);
         if (process.exitValue() != 0) {
             throw new RuntimeException("curl exited with code " + process.exitValue());
         }
+        String blocked = blockedReason("Google", 200, output.toString());
+        if (blocked != null) throw new RuntimeException(blocked);
 
         return parseGoogleHtml(output.toString(), count);
     }
@@ -351,7 +415,7 @@ public class WebSearchTool implements CliTool {
         while (matcher.find() && results.size() < count) {
             String url;
             try {
-                url = java.net.URLDecoder.decode(matcher.group(1), StandardCharsets.UTF_8);
+                url = URLDecoder.decode(matcher.group(1), StandardCharsets.UTF_8);
             } catch (Exception e) {
                 url = matcher.group(1);
             }

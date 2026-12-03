@@ -16,12 +16,18 @@
 
 package ai.kompile.cli.main.chat.harness;
 
+import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
+import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerDiagnostics;
+import ai.kompile.cli.main.chat.config.JudgeDefaults;
 import ai.kompile.cli.main.chat.agent.PersistentAgentProcess;
+import ai.kompile.cli.main.chat.agent.PersistentJudgeProcessPool;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.core.agent.CliAgentRegistry;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -44,15 +50,24 @@ public class CliJudgeBackend implements JudgeBackend {
     private static final int JUDGE_TIMEOUT_SECONDS = 120;
     private static final int TURN_TIMEOUT_SECONDS = 60;
 
-    private final String agentName;
-    private final String agentBinary;
+    private final Path workingDirectory;
+    private volatile JudgeDefaults.Selection selection;
+    private volatile String agentName;
+    private volatile String agentBinary;
+    private volatile boolean failed;
+    private volatile String failureReason;
 
-    /** Persistent subprocess via shared infrastructure. */
-    private volatile PersistentAgentProcess persistentProcess;
+    /** Lease on the shared judge process pool (persistent mode). */
+    private volatile PersistentJudgeProcessPool.Lease judgeLease;
     /** Session ID for single-shot resume (non-claude agents). */
     private volatile String sessionId;
 
     public CliJudgeBackend(String agentName) {
+        this(agentName, ChatConfig.defaultProjectRoot());
+    }
+
+    public CliJudgeBackend(String agentName, Path workingDirectory) {
+        this.workingDirectory = workingDirectory == null ? ChatConfig.defaultProjectRoot() : workingDirectory;
         if (agentName != null && !agentName.isBlank()) {
             this.agentName = agentName;
             this.agentBinary = SubprocessAgentRunner.resolveAgentBinary(agentName);
@@ -70,29 +85,73 @@ public class CliJudgeBackend implements JudgeBackend {
             this.agentName = foundName;
             this.agentBinary = foundBinary;
         }
+        reloadSelection();
+    }
+
+    private void reloadSelection() {
+        selection = JudgeDefaults.resolve(agentName, workingDirectory, null,
+                supportsPersistentMode() ? "haiku" : null);
+    }
+
+    List<String> persistentArguments() {
+        List<String> args = new ArrayList<>(List.of("--tools", "", "--strict-mcp-config"));
+        args.addAll(AgentLaunchDefaults.commandArguments(agentName, null, selection.thinking(),
+                AgentLaunchDefaults.LaunchMode.MANAGED));
+        return List.copyOf(args);
     }
 
     @Override
     public void warmUp(String systemPrompt) {
-        if (agentBinary == null) return;
+        if (agentBinary == null) {
+            markFailure("No CLI agent is available for judge backend");
+            return;
+        }
         if (supportsPersistentMode()) {
             try {
                 ensurePersistentProcess(systemPrompt);
             } catch (IOException | InterruptedException e) {
-                // Will retry on first generate() call
+                markFailure(e.getMessage());
+                EnforcerDiagnostics.alert("[enforcer] judge unavailable: " + failureReason);
             }
+            return;
+        }
+
+        // Non-persistent CLIs used to be considered healthy solely because their
+        // executable existed on PATH. Perform a bounded real request before allowing
+        // a subordinate turn; this surfaces disabled, stale, unauthenticated, and
+        // exhausted-quota agents as a failed judge instead of a 120s "running" watcher.
+        try {
+            String response = generateSingleShot(
+                    "Reply with exactly OK. Do not use tools or modify files.",
+                    systemPrompt);
+            if (response == null || response.isBlank()) {
+                markFailure("Judge preflight returned no response");
+            }
+        } catch (Exception failure) {
+            markFailure("Judge preflight failed: " + failure.getMessage());
+            EnforcerDiagnostics.alert("[enforcer] judge unavailable: " + failureReason);
         }
     }
 
     @Override
     public String generate(String userPrompt, String systemPrompt) throws Exception {
         if (agentBinary == null) {
-            throw new IllegalStateException("No CLI agent available for judge backend");
+            markFailure("No CLI agent available for judge backend");
+            throw new IllegalStateException(failureReason);
+        }
+        if (failed) {
+            throw new IllegalStateException("Judge backend is unavailable: " + failureReason
+                    + ". Use /judge restart after fixing the agent or /judge agent <name>.");
         }
         if (supportsPersistentMode()) {
             return generatePersistent(userPrompt, systemPrompt);
         }
-        return generateSingleShot(userPrompt, systemPrompt);
+        try {
+            return generateSingleShot(userPrompt, systemPrompt);
+        } catch (Exception failure) {
+            markFailure(failure.getMessage());
+            throw failure;
+        }
     }
 
     // ========================================================================
@@ -103,21 +162,84 @@ public class CliJudgeBackend implements JudgeBackend {
         return agentName != null && agentName.toLowerCase().contains("claude");
     }
 
-    private String generatePersistent(String userPrompt, String systemPrompt) throws Exception {
-        ensurePersistentProcess(systemPrompt);
-        return persistentProcess.sendMessage(userPrompt, TURN_TIMEOUT_SECONDS);
+    /**
+     * A single-shot agent starts its CLI for every verdict; the persistent one answers from a
+     * process the shared pool keeps warm.
+     */
+    @Override
+    public boolean startsProviderProcess() {
+        return agentBinary != null && !supportsPersistentMode();
     }
 
-    private void ensurePersistentProcess(String systemPrompt) throws IOException, InterruptedException {
-        if (persistentProcess != null && persistentProcess.isAlive()) return;
+    private String generatePersistent(String userPrompt, String systemPrompt) throws Exception {
+        try {
+            ensurePersistentProcess(systemPrompt);
+            String response = judgeLease.sendMessage(userPrompt, TURN_TIMEOUT_SECONDS);
+            if (response == null || response.isBlank()) {
+                throw new IOException("Judge agent returned an empty response");
+            }
+            return response;
+        } catch (PersistentAgentProcess.NotAdmittedException queued) {
+            // This lease never wrote a request. Aborting the pooled process here
+            // would kill a different child's active verdict.
+            if (queued.wasInterrupted()) Thread.currentThread().interrupt();
+            throw queued;
+        } catch (Exception failure) {
+            invalidatePersistentProcess();
+            markFailure(failure.getMessage());
+            String message = "Judge agent '" + agentName + "' failed"
+                    + (failureReason == null || failureReason.isBlank() ? "" : ": " + failureReason);
+            EnforcerDiagnostics.alert("[enforcer] " + message);
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IOException(message, failure);
+        }
+    }
 
-        persistentProcess = PersistentAgentProcess.builder(agentBinary)
-                .systemPrompt(systemPrompt)
-                .model("haiku")
-                .skipPermissions(true)
-                .extraArgs(List.of("--tools", ""))  // disable tools — judge returns text only
-                .build();
-        persistentProcess.start(30);
+    // synchronized: the async constructor warm-up and the first generate() may race here;
+    // without the lock both would acquire a lease and one would leak.
+    private synchronized void ensurePersistentProcess(String systemPrompt) throws IOException, InterruptedException {
+        if (judgeLease != null && judgeLease.isAlive()) return;
+        if (judgeLease != null) {
+            judgeLease.abort();
+            judgeLease = null;
+        }
+
+        // Judge processes come from the shared pool: identical spec (binary, model, args,
+        // system prompt) → ONE warm process shared by every judge consumer in this JVM
+        // (turn gate, realtime tap, tool-call guard, per-call MCP tools) instead of a
+        // private agent boot each. Releasing the lease keeps it warm for the pool's idle
+        // window, so bursty per-call consumers stop paying a boot per invocation.
+        judgeLease = PersistentJudgeProcessPool.acquire(new PersistentJudgeProcessPool.Spec(
+                agentBinary,
+                selection.model(),
+                true,
+                // --tools "" : judge returns text only. --strict-mcp-config with no
+                // --mcp-config: never load project/user MCP servers — a judge that reads
+                // the project's .mcp.json spawns kompile mcp-stdio, which (with the
+                // enforcer env inherited) builds another judge, recursively.
+                persistentArguments(),
+                // Belt-and-braces against the same recursion: the judge process must not
+                // look like an enforced session to anything it spawns.
+                List.of("KOMPILE_ENFORCER_"),
+                systemPrompt,
+                30));
+        if (judgeLease == null || !judgeLease.isAlive()) {
+            invalidatePersistentProcess();
+            throw new IOException("Judge agent did not become ready");
+        }
+    }
+
+    private synchronized void invalidatePersistentProcess() {
+        if (judgeLease != null) {
+            try {
+                judgeLease.abort();
+            } catch (RuntimeException ignored) {
+                // Best effort; the process is already considered failed.
+            }
+            judgeLease = null;
+        }
     }
 
     // ========================================================================
@@ -128,14 +250,42 @@ public class CliJudgeBackend implements JudgeBackend {
         List<String> cmd = buildSingleShotCommand(agentBinary, userPrompt, systemPrompt);
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.directory(new File(System.getProperty("user.dir")));
+        pb.directory(workingDirectory.toFile());
         pb.redirectErrorStream(false);
         inheritEnv(pb.environment());
 
         Process process = pb.start();
+        try {
+            return readSingleShot(process);
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+            throw cancelled;
+        } finally {
+            // Warm-up is interruptible. Never leave its owned process (or pipe
+            // readers) alive when waitFor/join exits exceptionally.
+            boolean interrupted = Thread.interrupted();
+            try {
+                if (process.isAlive()) {
+                    process.descendants().forEach(ProcessHandle::destroyForcibly);
+                    process.destroyForcibly();
+                    process.waitFor(1, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException cancelled) {
+                interrupted = true;
+            } finally {
+                try { process.getOutputStream().close(); } catch (IOException ignored) {}
+                try { process.getInputStream().close(); } catch (IOException ignored) {}
+                try { process.getErrorStream().close(); } catch (IOException ignored) {}
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private String readSingleShot(Process process) throws Exception {
         process.getOutputStream().close();
 
         StringBuilder output = new StringBuilder();
+        StringBuilder diagnostics = new StringBuilder();
         Thread reader = new Thread(() -> {
             try (BufferedReader br = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -154,55 +304,77 @@ public class CliJudgeBackend implements JudgeBackend {
         reader.start();
 
         Thread errDrain = new Thread(() -> {
-            try { process.getErrorStream().transferTo(OutputStream.nullOutputStream()); }
-            catch (IOException ignored) {}
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    synchronized (diagnostics) {
+                        if (diagnostics.length() < 4_000) {
+                            diagnostics.append(line).append('\n');
+                        }
+                    }
+                }
+            } catch (IOException ignored) {}
         }, "cli-judge-err-drain");
         errDrain.setDaemon(true);
         errDrain.start();
 
         boolean finished = process.waitFor(JUDGE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         if (!finished) {
-            process.destroyForcibly();
-            throw new IOException("Judge agent timed out after " + JUDGE_TIMEOUT_SECONDS + "s");
+            throw new IOException("Judge agent timed out after " + JUDGE_TIMEOUT_SECONDS + "s"
+                    + diagnosticSuffix(diagnostics));
         }
         reader.join(3000);
-        return output.toString().trim();
+        errDrain.join(1000);
+        int exitCode = process.exitValue();
+        String response = output.toString().trim();
+        if (exitCode != 0) {
+            throw new IOException("Judge agent exited with code " + exitCode + diagnosticSuffix(diagnostics));
+        }
+        if (response.isBlank()) {
+            throw new IOException("Judge agent returned no response" + diagnosticSuffix(diagnostics));
+        }
+        return response;
     }
 
-    private List<String> buildSingleShotCommand(String binary, String userPrompt, String systemPrompt) {
+    List<String> buildSingleShotCommand(String binary, String userPrompt, String systemPrompt) {
         List<String> cmd = new ArrayList<>();
         cmd.add(binary);
         String name = agentName.toLowerCase();
+        List<String> modelArgs = AgentLaunchDefaults.commandArguments(agentName,
+                selection.model(), selection.thinking(), AgentLaunchDefaults.LaunchMode.MANAGED);
 
         if (name.contains("codex")) {
-            if (sessionId != null) {
-                cmd.add("exec"); cmd.add("resume"); cmd.add(sessionId);
-                cmd.add("--json"); cmd.add("--full-auto");
-                cmd.add(fallbackPrompt(userPrompt, systemPrompt));
-            } else {
-                cmd.add("exec"); cmd.add("--json"); cmd.add("--full-auto");
-                cmd.add(fallbackPrompt(userPrompt, systemPrompt));
-            }
+            cmd.add("exec");
+            if (sessionId != null) { cmd.add("resume"); cmd.add(sessionId); }
+            cmd.add("--json"); cmd.add("--full-auto");
+            cmd.addAll(modelArgs);
+            cmd.add(fallbackPrompt(userPrompt, systemPrompt));
         } else if (name.contains("gemini")) {
+            cmd.addAll(modelArgs);
             cmd.add("-p"); cmd.add(fallbackPrompt(userPrompt, systemPrompt));
             cmd.add("-o"); cmd.add("stream-json"); cmd.add("--sandbox=false");
             if (sessionId != null) { cmd.add("--resume"); cmd.add(sessionId); }
         } else if (name.contains("qwen")) {
+            cmd.addAll(modelArgs);
             cmd.add("-o"); cmd.add("stream-json"); cmd.add("--yolo");
             if (sessionId != null) cmd.add("--continue");
             cmd.add(fallbackPrompt(userPrompt, systemPrompt));
         } else if (name.contains("opencode")) {
             cmd.add("run"); cmd.add("--format"); cmd.add("json");
+            cmd.addAll(modelArgs);
             cmd.add("--dangerously-skip-permissions");
             if (sessionId != null) { cmd.add("--session"); cmd.add(sessionId); }
             cmd.add(fallbackPrompt(userPrompt, systemPrompt));
         } else if (name.contains("pi")) {
+            cmd.addAll(modelArgs);
             if (systemPrompt != null && !systemPrompt.isBlank()) {
                 cmd.add("--system-prompt"); cmd.add(systemPrompt);
             }
             cmd.add("--mode"); cmd.add("json"); cmd.add("-p"); cmd.add(userPrompt);
             if (sessionId != null) cmd.add("--continue");
         } else {
+            cmd.addAll(modelArgs);
             if (systemPrompt != null && !systemPrompt.isBlank()) {
                 cmd.add("--system-prompt"); cmd.add(systemPrompt);
             }
@@ -220,21 +392,79 @@ public class CliJudgeBackend implements JudgeBackend {
 
     @Override
     public boolean isAvailable() {
-        return agentBinary != null;
+        return agentBinary != null && !failed;
     }
 
     @Override
-    public void close() {
-        if (persistentProcess != null) {
-            persistentProcess.close();
-            persistentProcess = null;
+    public synchronized void restart() {
+        invalidatePersistentProcess();
+        PersistentJudgeProcessPool.invalidateAll();
+        sessionId = null;
+        failed = false;
+        failureReason = null;
+        agentBinary = agentName == null ? null : SubprocessAgentRunner.resolveAgentBinary(agentName);
+        reloadSelection();
+        if (agentBinary == null) {
+            markFailure("Agent '" + agentName + "' is not available on PATH");
+            EnforcerDiagnostics.alert("[enforcer] judge restart failed: " + failureReason);
+        }
+    }
+
+    @Override
+    public synchronized boolean modify(String selection) {
+        if (selection == null || selection.isBlank()) return false;
+        String next = selection.trim();
+        invalidatePersistentProcess();
+        sessionId = null;
+        agentName = next;
+        reloadSelection();
+        agentBinary = SubprocessAgentRunner.resolveAgentBinary(next);
+        failed = false;
+        failureReason = null;
+        if (agentBinary == null) {
+            markFailure("Agent '" + next + "' is not available on PATH");
+            EnforcerDiagnostics.alert("[enforcer] judge agent unavailable: " + failureReason);
+            return false;
+        }
+        return true;
+    }
+
+    @Override
+    public String failureReason() {
+        return failureReason == null ? "" : failureReason;
+    }
+
+    @Override
+    public synchronized void close() {
+        // A failed lease must be destroyed, not returned to the warm pool.
+        if (failed) {
+            invalidatePersistentProcess();
+        } else if (judgeLease != null) {
+            // Releases the pool lease — the shared process stays warm for the pool's idle
+            // window so the next judge consumer skips the agent boot entirely.
+            judgeLease.close();
+            judgeLease = null;
         }
     }
 
     @Override
     public String describe() {
         return "cli(" + (agentName != null ? agentName : "none")
+                + (selection.model() == null ? "" : ",model=" + selection.model())
+                + (selection.thinking() == null ? "" : ",thinking=" + selection.thinking())
                 + (supportsPersistentMode() ? ",persistent-stream-json" : "") + ")";
+    }
+
+    private void markFailure(String reason) {
+        failed = true;
+        failureReason = reason == null || reason.isBlank() ? "unknown judge failure" : reason;
+    }
+
+    private String diagnosticSuffix(StringBuilder diagnostics) {
+        synchronized (diagnostics) {
+            String detail = diagnostics.toString().trim();
+            return detail.isBlank() ? "" : ": " + detail;
+        }
     }
 
     public static boolean anyAgentAvailable() {

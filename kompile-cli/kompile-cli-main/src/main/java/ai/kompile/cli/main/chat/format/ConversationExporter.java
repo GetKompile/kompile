@@ -16,8 +16,12 @@
 
 package ai.kompile.cli.main.chat.format;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+import ai.kompile.cli.common.chat.sources.adapters.CodexAdapter;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.ChatHistory;
+import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.utils.HashUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -30,8 +34,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -67,9 +69,11 @@ public class ConversationExporter {
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
 
-    /** Supported export targets */
+    /** Supported export targets. Antigravity is listed for resume-token handling only:
+     * its native conversations are an opaque protobuf SQLite store, so transcript
+     * reconstruction targets the CLI's own history instead of fabricating one. */
     public static final List<String> SUPPORTED_AGENTS = List.of(
-            "kompile", "claude-code", "codex", "qwen", "opencode", "gemini"
+            "kompile", "claude-code", "codex", "qwen", "opencode", "gemini", "pi", "agy"
     );
 
     /**
@@ -105,6 +109,10 @@ public class ConversationExporter {
 
         String effectiveSessionId = sessionId != null ? sessionId : UUID.randomUUID().toString();
         Path effectiveWorkingDirectory = normalizeWorkingDirectory(workingDirectory);
+        turns = canonicalResumeTurns(turns);
+        if (turns.isEmpty()) {
+            throw new IOException("No nonblank conversation turns to export");
+        }
 
         // Dynamic provider/model resolution: discovers authenticated providers
         // from OpenCode's auth.json and session history, then maps the source
@@ -132,10 +140,148 @@ public class ConversationExporter {
                 return exportToOpenCode(turns, effectiveSessionId, providerId, modelId, effectiveWorkingDirectory);
             case "gemini":
                 return exportToGemini(turns, effectiveSessionId, effectiveWorkingDirectory);
+            case "pi":
+            case "pi-cli":
+                return exportToPi(turns, effectiveSessionId, effectiveWorkingDirectory);
+            case "agy":
+            case "agy-cli":
+                // Antigravity's native conversations live in an opaque protobuf SQLite
+                // store with no documented write path; fabricating one risks a session
+                // the CLI cannot resume. Report the CLI's own continuation instead.
+                throw new IOException("The 'agy' target cannot reconstruct native sessions: "
+                        + "Antigravity stores conversations in an opaque protobuf SQLite store. "
+                        + "Resume with `agy --conversation <id>` from Antigravity's own history.");
             default:
                 throw new IOException("Unsupported agent: " + agent +
                         ". Supported: " + String.join(", ", SUPPORTED_AGENTS));
         }
+    }
+
+    /**
+     * Produces the one canonical transcript shape consumed by every native resume exporter.
+     * Native CLIs only share user/assistant roles, so agent-specific and tool roles are
+     * represented as user context while assistant output remains assistant output.
+     */
+    static List<ChatHistory.Turn> canonicalResumeTurns(List<ChatHistory.Turn> turns) {
+        List<ChatHistory.Turn> canonical = new ArrayList<>(turns.size());
+        for (ChatHistory.Turn turn : turns) {
+            if (turn == null || turn.content() == null || turn.content().isBlank()) {
+                continue;
+            }
+            String role = "assistant".equalsIgnoreCase(turn.role()) ? "assistant" : "user";
+            canonical.add(new ChatHistory.Turn(role, turn.content(), turn.rawContentBlocks()));
+        }
+        return List.copyOf(canonical);
+    }
+
+    /**
+     * Resolve the model ID that will be associated with an exported native session.
+     * Used by callers that need to size a transcript before calling {@link #exportToAgent}.
+     */
+    public static String resolveTargetModelId(String agent, String sourceAgent, Path workingDirectory) {
+        return resolveTargetModel(agent, sourceAgent, workingDirectory).modelId();
+    }
+
+    /**
+     * Resolve the provider/model pair that will be associated with an exported native session.
+     * OpenCode uses dynamic provider resolution, so callers that need live model metadata need
+     * both values rather than only the model ID.
+     */
+    public static ResolvedTargetModel resolveTargetModel(String agent, String sourceAgent, Path workingDirectory) {
+        String target = agent != null ? agent.toLowerCase() : "";
+        Path effectiveWorkingDirectory = normalizeWorkingDirectory(workingDirectory);
+        return switch (target) {
+            case "claude-code", "claude" ->
+                    new ResolvedTargetModel("anthropic",
+                            resolveConfiguredClaudeModel().orElse("claude-sonnet-4-20250514"));
+            case "codex" ->
+                    new ResolvedTargetModel("openai",
+                            resolveConfiguredCodexModel().orElse("gpt-4o"));
+            case "qwen" -> new ResolvedTargetModel("openrouter", "qwen/qwen3-coder");
+            case "opencode" -> {
+                ProviderModel pm = resolveProviderModel(sourceAgent, effectiveWorkingDirectory);
+                yield new ResolvedTargetModel(pm.providerId(), pm.modelId());
+            }
+            case "gemini" -> new ResolvedTargetModel("google", "gemini-2.5-pro");
+            case "pi", "pi-cli" -> new ResolvedTargetModel("openai", "gpt-4o");
+            default -> new ResolvedTargetModel(null, null);
+        };
+    }
+
+    public record ResolvedTargetModel(String providerId, String modelId) {}
+
+    private static java.util.Optional<String> resolveConfiguredClaudeModel() {
+        String configured = firstNonBlank(
+                System.getProperty("kompile.claude.model"),
+                System.getenv("CLAUDE_MODEL"));
+        return configured == null ? java.util.Optional.empty() : java.util.Optional.of(configured);
+    }
+
+    private static java.util.Optional<String> resolveConfiguredCodexModel() {
+        String configured = firstNonBlank(
+                System.getProperty("kompile.codex.model"),
+                System.getenv("CODEX_MODEL"));
+        if (configured != null) {
+            return java.util.Optional.of(configured);
+        }
+
+        Path configPath = codexConfigPath();
+        if (configPath == null || !Files.exists(configPath)) {
+            return java.util.Optional.empty();
+        }
+        try {
+            for (String line : Files.readAllLines(configPath, StandardCharsets.UTF_8)) {
+                String model = parseTomlStringValue(line, "model");
+                if (model != null) {
+                    return java.util.Optional.of(model);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return java.util.Optional.empty();
+    }
+
+    private static Path codexConfigPath() {
+        String explicit = firstNonBlank(System.getProperty("kompile.codex.config"), System.getenv("CODEX_CONFIG"));
+        if (explicit != null) {
+            return Paths.get(explicit);
+        }
+        String codexHome = firstNonBlank(System.getenv("CODEX_HOME"));
+        if (codexHome != null) {
+            return Paths.get(codexHome, "config.toml");
+        }
+        return Paths.get(System.getProperty("user.home"), ".codex", "config.toml");
+    }
+
+    private static String parseTomlStringValue(String line, String key) {
+        if (line == null) return null;
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("#") || !trimmed.startsWith(key)) return null;
+
+        int equals = trimmed.indexOf('=');
+        if (equals < 0 || !trimmed.substring(0, equals).trim().equals(key)) return null;
+
+        String value = trimmed.substring(equals + 1).trim();
+        int comment = value.indexOf('#');
+        if (comment >= 0) {
+            value = value.substring(0, comment).trim();
+        }
+        if ((value.startsWith("\"") && value.endsWith("\""))
+                || (value.startsWith("'") && value.endsWith("'"))) {
+            value = value.substring(1, value.length() - 1);
+        }
+        value = value.trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    private static String firstNonBlank(String... values) {
+        if (values == null) return null;
+        for (String value : values) {
+            if (value != null && !value.isBlank()) {
+                return value.trim();
+            }
+        }
+        return null;
     }
 
     /**
@@ -507,6 +653,29 @@ public class ConversationExporter {
     }
 
     /**
+    /**
+     * Title/summary derived from the first real user turn. Reminder decoration and
+     * compaction headers are skipped so exported native sessions keep the original
+     * conversation title instead of generic infrastructure text.
+     */
+    static String deriveTitleFromTurns(List<ChatHistory.Turn> turns) {
+        for (ChatHistory.Turn turn : turns) {
+            if (turn == null || !"user".equals(turn.role())) continue;
+            String content = turn.content();
+            if (content == null || content.isBlank()) continue;
+            content = ReminderManager.stripReminderBlock(content).strip();
+            if (content.isEmpty()) continue;
+            if (content.startsWith("This is a compacted cross-agent resume context.")
+                    || content.startsWith("[Compacted cross-agent resume context]")) {
+                continue;
+            }
+            String normalized = content.replaceAll("\\s+", " ");
+            return normalized.length() > 80 ? normalized.substring(0, 77) + "..." : normalized;
+        }
+        return "Resumed conversation";
+    }
+
+    /**
      * Updates or creates the sessions-index.json for Claude Code.
      */
     private static void updateClaudeSessionsIndex(Path projectDir, String sessionId,
@@ -524,12 +693,8 @@ public class ConversationExporter {
         ObjectNode sessionMeta = index.putObject(sessionId);
         sessionMeta.put("id", sessionId);
 
-        // Generate summary from first user message
-        String summary = turns.stream()
-                .filter(t -> "user".equals(t.role()))
-                .findFirst()
-                .map(t -> t.content().length() > 80 ? t.content().substring(0, 77) + "..." : t.content())
-                .orElse("Resumed conversation");
+        // Summary from the first real user message (skips reminder/compaction wrappers)
+        String summary = deriveTitleFromTurns(turns);
         sessionMeta.put("summary", summary);
 
         sessionMeta.put("messageCount", turns.size());
@@ -556,8 +721,7 @@ public class ConversationExporter {
     private static ExportResult exportToCodex(List<ChatHistory.Turn> turns,
                                               String sessionId,
                                               Path workingDirectory) throws IOException {
-        String homeDir = System.getProperty("user.home");
-        Path codexDir = Paths.get(homeDir, ".codex", "sessions");
+        Path codexDir = CodexAdapter.configuredCodexHome().resolve("sessions");
         Files.createDirectories(codexDir);
 
         // Create date-based directory structure
@@ -630,9 +794,8 @@ public class ConversationExporter {
         // Also write to history.jsonl for discovery
         writeCodexHistory(sessionId, turns);
 
-        // Codex resume filters sessions by cwd by default. Use --all to disable cwd
-        // filtering so the specific session ID is found regardless of working directory.
-        String resumeCommand = "codex resume --all " + sessionId;
+        // UUID resumes do not need the broad --all picker path.
+        String resumeCommand = "codex resume " + sessionId;
         return new ExportResult(sessionId, "codex", sessionFile, resumeCommand, workingDirectory);
     }
 
@@ -640,8 +803,7 @@ public class ConversationExporter {
      * Appends entries to Codex's global history.jsonl
      */
     private static void writeCodexHistory(String sessionId, List<ChatHistory.Turn> turns) throws IOException {
-        String homeDir = System.getProperty("user.home");
-        Path historyFile = Paths.get(homeDir, ".codex", "history.jsonl");
+        Path historyFile = CodexAdapter.configuredCodexHome().resolve("history.jsonl");
 
         StringBuilder jsonl = new StringBuilder();
         long timestamp = Instant.now().getEpochSecond();
@@ -763,11 +925,7 @@ public class ConversationExporter {
         ObjectNode sessionMeta = index.putObject(sessionId);
         sessionMeta.put("id", sessionId);
 
-        String summary = turns.stream()
-                .filter(t -> "user".equals(t.role()))
-                .findFirst()
-                .map(t -> t.content().length() > 80 ? t.content().substring(0, 77) + "..." : t.content())
-                .orElse("Resumed conversation");
+        String summary = deriveTitleFromTurns(turns);
         sessionMeta.put("summary", summary);
         sessionMeta.put("messageCount", turns.size());
         sessionMeta.put("createdAt", Instant.now().toString());
@@ -840,11 +998,7 @@ public class ConversationExporter {
         // info.putNull("parentID");  // Omitted - optional field
         // info.putNull("workspaceID");  // Omitted - optional field
 
-        String title = turns.stream()
-                .filter(t -> "user".equals(t.role()))
-                .findFirst()
-                .map(t -> t.content().length() > 80 ? t.content().substring(0, 77) + "..." : t.content())
-                .orElse("Resumed conversation");
+        String title = deriveTitleFromTurns(turns);
         info.put("title", title);
         info.put("version", "1.3.17");
 
@@ -872,42 +1026,6 @@ public class ConversationExporter {
         String lastMsgId = null;
         long msgTimestamp = now;
         long lastTimestamp = now;
-
-        // Pre-scan: if first turn is assistant, inject a synthetic user message
-        // so every assistant message has a valid parentID (required by OpenCode Zod schema)
-        boolean needsSyntheticUser = !turns.isEmpty() && "assistant".equals(turns.get(0).role());
-        if (needsSyntheticUser) {
-            String syntheticUserId = "msg_" + UUID.randomUUID().toString().replace("-", "").substring(0, 26);
-            ObjectNode syntheticMsg = MAPPER.createObjectNode();
-            syntheticMsg.put("role", "user");
-            ObjectNode synthInfo = syntheticMsg.putObject("info");
-            synthInfo.put("id", syntheticUserId);
-            synthInfo.put("sessionID", sessId);
-            synthInfo.put("role", "user");
-            synthInfo.put("agent", "general");
-            ObjectNode synthModel = synthInfo.putObject("model");
-            synthModel.put("providerID", effectiveProviderId);
-            synthModel.put("modelID", effectiveModelId);
-            synthInfo.putObject("summary").putArray("diffs");
-            ObjectNode synthTools = synthInfo.putObject("tools");
-            synthTools.put("task", false);
-            synthInfo.putObject("time").put("created", msgTimestamp);
-            ArrayNode synthParts = syntheticMsg.putArray("parts");
-            ObjectNode synthPart = MAPPER.createObjectNode();
-            synthPart.put("type", "text");
-            synthPart.put("text", "[Imported conversation — original user prompt not available]");
-            synthPart.put("id", "prt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 26));
-            synthPart.put("sessionID", sessId);
-            synthPart.put("messageID", syntheticUserId);
-            ObjectNode synthPartTime = synthPart.putObject("time");
-            synthPartTime.put("start", msgTimestamp);
-            synthPartTime.put("end", msgTimestamp + 1000);
-            synthParts.add(synthPart);
-            messagesArray.add(syntheticMsg);
-            lastUserMsgId = syntheticUserId;
-            lastMsgId = syntheticUserId;
-            msgTimestamp += 10000;
-        }
 
         for (ChatHistory.Turn turn : turns) {
             String content = turn.content();
@@ -999,7 +1117,7 @@ public class ConversationExporter {
         time.put("updated", lastTimestamp);
 
         // Write to temp file and import via opencode CLI
-        Path tempFile = Files.createTempFile("opencode-import-", ".json");
+        Path tempFile = SessionTmpPaths.createTempFile("opencode-import-", ".json");
         String storedProjectId = actualProjectId; // Capture for post-import fix
         try {
             Files.writeString(tempFile, exportJson.toString(), StandardCharsets.UTF_8);
@@ -1060,8 +1178,8 @@ public class ConversationExporter {
         // writes all messages to the DB and file storage. Calling it again would create
         // duplicate messages with different UUIDs, causing every turn to appear twice.
 
-        // Return result - use -s without --continue (--continue causes hang on imported sessions)
-        String resumeCommand = "opencode -s " + sessId;
+        // Return result - use --session without --continue (--continue causes hang on imported sessions)
+        String resumeCommand = "opencode --session " + sessId;
 
         Path sessionPath = Paths.get(homeDir, ".local/share/opencode/storage/session/" + storedProjectId + "/" + sessId + ".json");
         return new ExportResult(sessId, "opencode", sessionPath, resumeCommand, workingDirectory);
@@ -1140,45 +1258,8 @@ public class ConversationExporter {
             long msgTimestamp = now;
             long lastTimestamp = now;
 
-            // Pre-scan: if first turn is assistant, inject a synthetic user message
-            boolean needsSyntheticUser = !turns.isEmpty() && "assistant".equals(turns.get(0).role());
-            if (needsSyntheticUser) {
-                String syntheticUserId = "msg_" + UUID.randomUUID().toString().replace("-", "").substring(0, 26);
-                Path msgDir = storageBase.resolve("message").resolve(sessId);
-                Files.createDirectories(msgDir);
-                Path msgFile = msgDir.resolve(syntheticUserId + ".json");
-
-                ObjectNode synthMsgJson = MAPPER.createObjectNode();
-                synthMsgJson.put("id", syntheticUserId);
-                synthMsgJson.put("sessionID", sessId);
-                synthMsgJson.put("role", "user");
-                synthMsgJson.put("agent", "general");
-                ObjectNode synthModel = synthMsgJson.putObject("model");
-                synthModel.put("providerID", providerId);
-                synthModel.put("modelID", modelId);
-                synthMsgJson.putObject("summary").putArray("diffs");
-                synthMsgJson.putObject("tools").put("task", false);
-                synthMsgJson.putObject("time").put("created", msgTimestamp);
-                Files.writeString(msgFile, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(synthMsgJson), StandardCharsets.UTF_8);
-
-                String synthPartId = "prt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 26);
-                Path partDir = storageBase.resolve("part").resolve(syntheticUserId);
-                Files.createDirectories(partDir);
-                Path partFile = partDir.resolve(synthPartId + ".json");
-                ObjectNode synthPartJson = MAPPER.createObjectNode();
-                synthPartJson.put("id", synthPartId);
-                synthPartJson.put("sessionID", sessId);
-                synthPartJson.put("messageID", syntheticUserId);
-                synthPartJson.put("type", "text");
-                synthPartJson.put("text", "[Imported conversation — original user prompt not available]");
-                ObjectNode synthPartTime = synthPartJson.putObject("time");
-                synthPartTime.put("start", msgTimestamp);
-                synthPartTime.put("end", msgTimestamp + 1000);
-                Files.writeString(partFile, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(synthPartJson), StandardCharsets.UTF_8);
-
-                lastUserMsgId = syntheticUserId;
-                lastMsgId = syntheticUserId;
-                msgTimestamp += 10000;
+            if (!turns.isEmpty() && "assistant".equals(turns.get(0).role())) {
+                throw new IllegalArgumentException("Cannot export assistant-first conversation to OpenCode storage without an original user turn");
             }
 
             for (ChatHistory.Turn turn : turns) {
@@ -1335,11 +1416,75 @@ public class ConversationExporter {
         return new ExportResult(sessionId, "gemini", sessionFile, resumeCommand, workingDirectory);
     }
 
+    // ─── Pi Export ───────────────────────────────────────────────────────
+
+    /**
+     * Exports to Pi's version-3 JSONL session format. Pi uses a project-encoded
+     * directory and resumes deterministically with {@code --session <id>}.
+     */
+    private static ExportResult exportToPi(List<ChatHistory.Turn> turns,
+                                           String sessionId,
+                                           Path workingDirectory) throws IOException {
+        String homeDir = System.getProperty("user.home");
+        String cwd = workingDirectory.toString();
+        String stripped = cwd.replaceFirst("^[/\\\\]", "");
+        String encoded = stripped.replaceAll("[/\\\\:]", "-");
+        Path projectDir = Paths.get(homeDir, ".pi", "agent", "sessions", "--" + encoded + "--");
+        Files.createDirectories(projectDir);
+
+        Instant now = Instant.now();
+        String timestamp = now.toString().replace(':', '-').replace('.', '-');
+        Path sessionFile = projectDir.resolve(timestamp + "_" + sessionId + ".jsonl");
+        StringBuilder jsonl = new StringBuilder();
+
+        ObjectNode header = MAPPER.createObjectNode();
+        header.put("type", "session");
+        header.put("version", 3);
+        header.put("id", sessionId);
+        header.put("timestamp", now.toString());
+        header.put("cwd", cwd);
+        jsonl.append(MAPPER.writeValueAsString(header)).append('\n');
+
+        String parentId = null;
+        for (ChatHistory.Turn turn : turns) {
+            String entryId = UUID.randomUUID().toString().substring(0, 8);
+            ObjectNode entry = MAPPER.createObjectNode();
+            entry.put("type", "message");
+            entry.put("id", entryId);
+            if (parentId == null) entry.putNull("parentId");
+            else entry.put("parentId", parentId);
+            entry.put("timestamp", now.toString());
+
+            ObjectNode message = entry.putObject("message");
+            boolean assistant = "assistant".equalsIgnoreCase(turn.role());
+            message.put("role", assistant ? "assistant" : "user");
+            ArrayNode content = message.putArray("content");
+            content.addObject().put("type", "text").put("text", turn.content());
+            if (assistant) {
+                message.put("api", "openai-completions");
+                message.put("provider", "openai");
+                message.put("model", "gpt-4o");
+                message.putObject("usage")
+                        .put("input", 0)
+                        .put("output", 0)
+                        .put("cacheRead", 0)
+                        .put("cacheWrite", 0);
+                message.put("stopReason", "stop");
+            }
+            jsonl.append(MAPPER.writeValueAsString(entry)).append('\n');
+            parentId = entryId;
+        }
+
+        Files.writeString(sessionFile, jsonl.toString(), StandardCharsets.UTF_8);
+        return new ExportResult(sessionId, "pi", sessionFile,
+                "pi --session " + sessionId, workingDirectory);
+    }
+
     /**
      * Resolves a Gemini session UUID to its 1-based index number
      * by parsing the output of `gemini --list-sessions`.
      */
-    static Integer resolveGeminiSessionIndex(Path workingDirectory, String sessionId) {
+    public static Integer resolveGeminiSessionIndex(Path workingDirectory, String sessionId) {
         try {
             ProcessBuilder pb = new ProcessBuilder("gemini", "--list-sessions");
             pb.directory(workingDirectory.toFile());
@@ -1411,17 +1556,7 @@ public class ConversationExporter {
     }
 
     private static String sha256Hex(String value) throws IOException {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest(value.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(bytes.length * 2);
-            for (byte b : bytes) {
-                sb.append(String.format("%02x", b & 0xff));
-            }
-            return sb.toString();
-        } catch (NoSuchAlgorithmException e) {
-            throw new IOException("SHA-256 is not available", e);
-        }
+        return HashUtils.sha256Hex(value);
     }
 
     /**

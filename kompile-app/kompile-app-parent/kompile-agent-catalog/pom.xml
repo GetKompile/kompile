@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ~   Copyright 2025 Kompile Inc.
+  ~
+  ~  Licensed under the Apache License, Version 2.0 (the "License");
+  ~  you may not use this file except in compliance with the License.
+  ~  You may obtain a copy of the License at
+  ~
+  ~  http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~  Unless required by applicable law or agreed to in writing, software
+  ~   distributed under the License is distributed on an "AS IS" BASIS,
+  ~  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~  See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
+
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>ai.kompile</groupId>
+        <artifactId>kompile-app-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>kompile-agent-catalog</artifactId>
+    <name>Kompile :: Agent &amp; Model Catalog</name>
+    <description>Spring-free, model-free CLI agent registry, model context window catalog, and structured chat wire contracts shared by CLI harnesses and Kompile apps.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-api</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-engine</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- Roster gate: cli-agents.json is the single source of truth for every CLI
+                 agent lane (passthrough, delegation, managed TUI). A partial roster baked
+                 into ~/.m2 silently ships agent-lockout in every downstream binary, and
+                 tests don't run in dist/native lanes — so this check is bound to validate
+                 and fires on EVERY build, including -DskipTests. Removing an agent must be
+                 deliberate: update this gate, CliAgentRegistryTest, and the matching gate
+                 in kompile-cli-main/pom.xml in the same commit. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>verify-cli-agent-roster</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <condition property="cliAgentsRosterComplete">
+                                    <and>
+                                        <resourcecontains resource="${project.basedir}/src/main/resources/cli-agents.json" substring="&quot;claude-cli&quot;"/>
+                                        <resourcecontains resource="${project.basedir}/src/main/resources/cli-agents.json" substring="&quot;codex-cli&quot;"/>
+                                        <resourcecontains resource="${project.basedir}/src/main/resources/cli-agents.json" substring="&quot;gemini-cli&quot;"/>
+                                        <resourcecontains resource="${project.basedir}/src/main/resources/cli-agents.json" substring="&quot;opencode-cli&quot;"/>
+                                        <resourcecontains resource="${project.basedir}/src/main/resources/cli-agents.json" substring="&quot;pi-cli&quot;"/>
+                                        <resourcecontains resource="${project.basedir}/src/main/resources/cli-agents.json" substring="&quot;agy-cli&quot;"/>
+                                    </and>
+                                </condition>
+                                <fail unless="cliAgentsRosterComplete">cli-agents.json is missing part of the required agent roster (claude-cli, codex-cli, gemini-cli, opencode-cli, pi-cli, agy-cli). This registry feeds ALL agent lanes; a partial roster ships agent-lockout in every downstream binary. If the roster is genuinely changing, update this gate, CliAgentRegistryTest, and the registry gate in kompile-cli-main/pom.xml in the same commit.</fail>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

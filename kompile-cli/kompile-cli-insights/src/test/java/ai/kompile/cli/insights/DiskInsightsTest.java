@@ -1,0 +1,96 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.kompile.cli.insights;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class DiskInsightsTest {
+
+    private static final Instant NOW = Instant.parse("2026-11-12T00:00:00Z");
+
+    @TempDir
+    Path home;
+
+    private static InsightReport ask(Path home, String question) throws IOException {
+        return new DiskInsights(home, InsightsConfig.defaults())
+                .report(InsightsQuery.parse("disk", question, List.of(), NOW, ZoneOffset.UTC, 7));
+    }
+
+    @Test
+    void reportsFreeSpaceAndLargestDirectoriesWithTheCacheBreakdown() throws Exception {
+        writeFile(home.resolve("cache/dsp/plan.bin"), 3000);
+        writeFile(home.resolve("cache/models/weights.bin"), 2000);
+        writeFile(home.resolve("conversations/journal.jsonl"), 500);
+        writeFile(home.resolve("logs/session.log"), 100);
+
+        InsightReport report = ask(home, "disk space under cache");
+        String text = report.getText();
+        assertTrue(text.contains("free      "), "the filesystem's free space leads the report");
+        assertTrue(text.contains("cache"), text);
+        assertTrue(text.contains("conversations"), text);
+        assertTrue(text.contains("5.4 KiB") || text.contains("5.5 KiB"), text);
+        assertTrue(text.contains("dsp"), "the cache breakdown names its subdirectories: " + text);
+        assertTrue(text.contains("Coverage: "), text);
+    }
+
+    @Test
+    void aNamedSubjectReportsThatDirectoryOnly() throws Exception {
+        writeFile(home.resolve("cache/dsp/plan.bin"), 3000);
+        writeFile(home.resolve("logs/session.log"), 100);
+
+        InsightReport report = ask(home, "disk usage for cache");
+        String text = report.getText();
+        assertTrue(text.contains("cache"), text);
+        assertFalse(text.contains("logs"), text);
+        assertTrue(text.contains("dsp"), text);
+    }
+
+    @Test
+    void anEmptyHomeDisclosesItInsteadOfFailing() throws Exception {
+        InsightReport report = ask(home, "disk usage");
+        assertTrue(report.getText().contains("Coverage: no directories"), report.getText());
+        assertTrue(report.getText().contains("free"), report.getText());
+    }
+
+    @Test
+    void thePanelRowIsCachedAndNamesHomeCacheAndFreeSpace() throws Exception {
+        writeFile(home.resolve("cache/dsp/plan.bin"), 3000);
+        var insights = new DiskInsights(home, InsightsConfig.defaults());
+        var query = InsightsQuery.session("panel-session", NOW, ZoneOffset.UTC);
+        String first = insights.panelLine(query).text();
+        String second = insights.panelLine(query).text();
+        assertEquals(first, second, "the panel reuses one scan for its TTL");
+        assertTrue(first.contains("Disk:"), first);
+        assertTrue(first.contains("cache"), first);
+    }
+
+    private static void writeFile(Path file, long size) throws IOException {
+        Files.createDirectories(file.getParent());
+        byte[] data = new byte[(int) size];
+        Files.write(file, data);
+    }
+}

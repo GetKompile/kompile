@@ -20,6 +20,7 @@ import ai.kompile.core.reranking.RerankerConfig;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.springframework.ai.document.Document;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -45,6 +46,28 @@ import java.util.Map;
  * </ul>
  */
 public interface VectorStore {
+
+    private static float[] toHostFloatVector(INDArray array) {
+        if (array == null || array.isEmpty()) {
+            return new float[0];
+        }
+        long length = array.length();
+        if (length > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("INDArray too large to materialize as float[]: " + length);
+        }
+        if (array.elementWiseStride() == 1) {
+            return array.data().getFloatsAt(array.offset(), (int) length);
+        }
+        INDArray copy = null;
+        try {
+            copy = array.dup('c');
+            return copy.data().getFloatsAt(copy.offset(), (int) length);
+        } finally {
+            if (copy != null && !copy.wasClosed()) {
+                copy.close();
+            }
+        }
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // BROWSING AND STATUS METHODS (for Index Browser)
@@ -147,7 +170,7 @@ public interface VectorStore {
             INDArray rowView = null;
             try {
                 rowView = embeddings.getRow(i);
-                float[] row = rowView.toFloatVector();
+                float[] row = toHostFloatVector(rowView);
                 List<Float> rowList = new ArrayList<>(row.length);
                 for (float v : row) {
                     rowList.add(v);
@@ -187,12 +210,12 @@ public interface VectorStore {
         // CRITICAL: If not a vector, get row view and close it after extracting float[]
         float[] vector;
         if (queryEmbedding.isVector()) {
-            vector = queryEmbedding.toFloatVector();
+            vector = toHostFloatVector(queryEmbedding);
         } else {
             INDArray rowView = null;
             try {
                 rowView = queryEmbedding.getRow(0);
-                vector = rowView.toFloatVector();
+                vector = toHostFloatVector(rowView);
             } finally {
                 if (rowView != null && !rowView.wasClosed()) {
                     try {
@@ -434,6 +457,45 @@ public interface VectorStore {
     }
 
     /**
+     * Blocks until all pending async embedding tasks (dispatched by {@link #add(List)}) have
+     * completed and their documents are committed to the store.
+     *
+     * <p>Call this before any step that reads from the vector store (VECTOR_INDEXING, KGE
+     * training) to ensure graph-node embeddings dispatched during GRAPH_PREP are visible.
+     * The default implementation is a no-op; implementations that use async embedding override it.</p>
+     */
+    default void awaitPendingEmbeddings() {
+        // No-op for implementations without async embedding.
+    }
+
+    /**
+     * Persists documents to the store as metadata-only records, WITHOUT computing or
+     * storing an embedding vector.
+     *
+     * <p>Use this for documents that carry structured metadata (id + content + metadata map)
+     * but must NOT be returned by similarity search and do NOT require an embedding model.
+     * Typical use cases: graph metadata, adjacency-matrix serialization, node-embedding
+     * matrix snapshots — all of which are stored-field blobs read back by
+     * {@link #listVectorDocuments}, never by KNN search.</p>
+     *
+     * <p>This method must work even when the vector store is in <em>read/stored-vector
+     * mode</em> (embedding model disabled, e.g. in the graph-matrix subprocess).  The
+     * default implementation falls back to {@link #add(List)}, which works in the main
+     * process (embedding model available) but silently drops documents in the subprocess
+     * (embeddingDisabled=true).  {@code AnseriniVectorStoreImpl} overrides this to write
+     * directly to the Lucene {@code IndexWriter} without a KNN vector field, so it always
+     * persists regardless of whether an embedding model is present.</p>
+     *
+     * @param documents documents to persist; id, text (content), and metadata are stored
+     * @return number of documents successfully written
+     */
+    default int addStoredOnlyDocuments(List<Document> documents) {
+        // Fallback: delegate to add() for implementations that do not override.
+        // Works in main-process mode (has embedding model); may silently drop in subprocess.
+        return add(documents);
+    }
+
+    /**
      * Switches the vector store to use a different index path.
      * <p>
      * This allows dynamic switching between different vector indices at runtime,
@@ -480,6 +542,11 @@ public interface VectorStore {
      */
     default Map<String, Object> getVectorDocument(String id) {
         return null;
+    }
+
+    /** Exact lookup that distinguishes a missing document from a storage/read failure. */
+    default Map<String, Object> getVectorDocumentStrict(String id) {
+        return getVectorDocument(id);
     }
 
     /**
@@ -531,6 +598,69 @@ public interface VectorStore {
             offset += limit;
         } while (batch.size() == limit);
         return allDocs;
+    }
+
+    /**
+     * Bounded exact-match lookup over scalar metadata fields. Stores with a metadata index should
+     * override this; the compatibility implementation scans bounded document pages without retaining
+     * the complete index.
+     */
+    default List<Map<String, Object>> listVectorDocumentsByMetadata(
+            Map<String, String> filters, int limit) {
+        if (filters == null || filters.isEmpty() || limit <= 0) return Collections.emptyList();
+        List<Map<String, Object>> matches = new ArrayList<>(Math.min(limit, 1_000));
+        int offset = 0;
+        int pageSize = 1_000;
+        List<Map<String, Object>> page;
+        do {
+            page = listVectorDocuments(offset, pageSize);
+            for (Map<String, Object> document : page) {
+                Object rawMetadata = document.get("metadata");
+                if (!(rawMetadata instanceof Map<?, ?> metadata)) continue;
+                boolean accepted = true;
+                for (Map.Entry<String, String> filter : filters.entrySet()) {
+                    if (!filter.getValue().equals(String.valueOf(metadata.get(filter.getKey())))) {
+                        accepted = false;
+                        break;
+                    }
+                }
+                if (accepted) {
+                    matches.add(document);
+                    if (matches.size() >= limit) return matches;
+                }
+            }
+            offset += page.size();
+        } while (page.size() == pageSize);
+        return matches;
+    }
+
+    /**
+     * Strict page scan used by durable migrations. Implementations must propagate storage failures
+     * instead of converting them to an empty page. Compatibility stores delegate to the legacy API.
+     */
+    default List<Map<String, Object>> listVectorDocumentsStrict(int offset, int limit) {
+        return listVectorDocuments(offset, limit);
+    }
+
+    /**
+     * Traverse one stable document snapshot in bounded pages. Implementations with snapshot readers
+     * should override this so concurrent commits cannot shift offset-based pagination.
+     */
+    @FunctionalInterface
+    interface DocumentPageConsumer {
+        void accept(List<Map<String, Object>> page) throws IOException;
+    }
+
+    default void scanVectorDocumentsStrict(
+            int pageSize, DocumentPageConsumer consumer) throws IOException {
+        if (pageSize <= 0) throw new IllegalArgumentException("pageSize must be > 0");
+        int offset = 0;
+        List<Map<String, Object>> page;
+        do {
+            page = listVectorDocumentsStrict(offset, pageSize);
+            consumer.accept(page);
+            offset += page.size();
+        } while (page.size() == pageSize);
     }
 
     /**

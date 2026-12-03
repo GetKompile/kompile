@@ -1,0 +1,145 @@
+.agent-model-config {
+  padding: 16px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+}
+
+.header h3 {
+  margin: 0;
+  font-size: 1.3em;
+  color: var(--text-primary);
+}
+
+.header .subtitle {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.9em;
+  flex: 1;
+}
+
+.loading-container {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  color: var(--text-secondary);
+}
+
+.agents-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 16px;
+}
+
+.agent-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+}
+
+.agent-card.unavailable {
+  opacity: 0.5;
+}
+
+.agent-icon {
+  font-size: 24px;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--bg-surface-elevated);
+}
+
+.agent-icon.available {
+  color: #4caf50;
+}
+
+.agent-icon.unavailable {
+  color: var(--text-tertiary);
+}
+
+.model-source {
+  font-size: 0.8em;
+  color: var(--text-tertiary);
+}
+
+.current-model {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 6px 10px;
+  background: var(--bg-surface-elevated);
+  border-radius: 4px;
+  font-size: 0.9em;
+}
+
+.current-model .label {
+  color: var(--text-secondary);
+}
+
+.current-model .model-name {
+  color: #64b5f6;
+  font-family: monospace;
+  flex: 1;
+}
+
+.current-model.default .model-name {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.clear-btn {
+  width: 24px;
+  height: 24px;
+  line-height: 24px;
+}
+
+.clear-btn mat-icon {
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+}
+
+.model-select {
+  width: 100%;
+}
+
+.custom-model-input {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin-top: -8px;
+}
+
+.custom-field {
+  flex: 1;
+}
+
+.saving {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 0.85em;
+  margin-top: 4px;
+}
+
+.model-count {
+  margin-top: 8px;
+  font-size: 0.8em;
+  color: var(--text-tertiary);
+}
+
+.model-count.empty {
+  color: var(--text-secondary);
+  font-style: italic;
+}

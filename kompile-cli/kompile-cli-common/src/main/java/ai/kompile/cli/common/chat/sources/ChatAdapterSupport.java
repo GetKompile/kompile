@@ -33,7 +33,7 @@ public final class ChatAdapterSupport {
     private ChatAdapterSupport() {}
 
     public static Path userHome() {
-        return Paths.get(System.getProperty("user.home"));
+        return ai.kompile.cli.common.KompileHome.userHomeDirectory();
     }
 
     /**

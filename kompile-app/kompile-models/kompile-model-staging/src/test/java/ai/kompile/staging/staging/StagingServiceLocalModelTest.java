@@ -3,9 +3,12 @@ package ai.kompile.staging.staging;
 import ai.kompile.core.staging.StagingModelInfo;
 import ai.kompile.core.staging.StagingStatus;
 import ai.kompile.modelmanager.registry.*;
+import ai.kompile.staging.conversion.ConversionArtifact;
 import ai.kompile.staging.conversion.ConversionResult;
+import ai.kompile.staging.download.StagingCancellation;
 import ai.kompile.staging.conversion.ConversionService;
 import ai.kompile.staging.download.DownloadService;
+import ai.kompile.staging.download.LocalDownloader;
 import ai.kompile.staging.optimization.OptimizationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -54,7 +57,10 @@ class StagingServiceLocalModelTest {
     void setUp() throws Exception {
         registryService = new RegistryService(tempDir);
         stagingService = new StagingService(
-                registryService, conversionService, List.of(), optimizationService);
+                registryService,
+                conversionService,
+                List.of(new LocalDownloader(registryService)),
+                optimizationService);
         sourceDir = tempDir.resolve("source-models");
         Files.createDirectories(sourceDir);
     }
@@ -66,18 +72,15 @@ class StagingServiceLocalModelTest {
         Files.write(ggufFile, new byte[]{1, 2, 3, 4, 5});
 
         // Mock conversion to write sharded output files in the pending dir
-        when(conversionService.convert(any(), any(), eq("gguf")))
+        when(conversionService.convert(any(), any(), eq("gguf"), any(StagingCancellation.class)))
                 .thenAnswer(invocation -> {
                     Path outputPath = invocation.getArgument(1);
-                    // Verify the output path ends with .sdnb, not .sdz
-                    assertTrue(outputPath.toString().endsWith("model.sdnb"),
-                            "GGUF conversion output should use .sdnb extension, got: " + outputPath);
-                    // Simulate saveAutoShard producing sharded files
-                    Path dir = outputPath.getParent();
-                    Files.write(dir.resolve("model.shard0-of-1.sdnb"), new byte[100]);
+                    assertTrue(outputPath.toString().endsWith("model.sdz"),
+                            "GGUF conversion output must be one canonical SDZ, got: " + outputPath);
+                    Files.write(outputPath, new byte[100]);
                     return ConversionResult.builder()
                             .success(true)
-                            .outputModelPath(outputPath)
+                            .artifact(ConversionArtifact.canonicalSdz(outputPath))
                             .checksum("sha256:fake")
                             .build();
                 });
@@ -107,15 +110,13 @@ class StagingServiceLocalModelTest {
         Files.writeString(sourceDir.resolve("tokenizer.json"),
                 "{\"type\": \"BPE\", \"model\": {\"vocab\": {}}}" + "x".repeat(100));
 
-        when(conversionService.convert(any(), any(), eq("gguf")))
+        when(conversionService.convert(any(), any(), eq("gguf"), any(StagingCancellation.class)))
                 .thenAnswer(invocation -> {
                     Path outputPath = invocation.getArgument(1);
-                    Path dir = outputPath.getParent();
-                    Files.write(dir.resolve("model.shard0-of-2.sdnb"), new byte[100]);
-                    Files.write(dir.resolve("model.shard1-of-2.sdnb"), new byte[100]);
+                    Files.write(outputPath, new byte[100]);
                     return ConversionResult.builder()
                             .success(true)
-                            .outputModelPath(outputPath)
+                            .artifact(ConversionArtifact.canonicalSdz(outputPath))
                             .checksum("sha256:fake")
                             .build();
                 });
@@ -135,8 +136,8 @@ class StagingServiceLocalModelTest {
 
         ModelEntry model = entry.get();
         assertEquals(ModelType.LLM_GGML, model.getType());
-        assertEquals("model.sdnb", model.getModelFile(),
-                "Sharded GGUF model should have model.sdnb in registry");
+        assertEquals("model.sdz", model.getModelFile(),
+                "Converted GGUF model should retain the canonical SDZ in the registry");
         assertEquals("tokenizer.json", model.getVocabFile(),
                 "GGUF model should have tokenizer.json in registry");
 
@@ -145,10 +146,8 @@ class StagingServiceLocalModelTest {
         assertTrue(Files.exists(productionDir), "Production directory should exist");
         assertTrue(Files.exists(productionDir.resolve("tokenizer.json")),
                 "tokenizer.json should be copied to production dir");
-        assertTrue(Files.exists(productionDir.resolve("model.shard0-of-2.sdnb")),
-                "Shard files should be in production dir");
-        assertTrue(Files.exists(productionDir.resolve("model.sdnb")),
-                "0-byte marker file should be created in production dir");
+        assertTrue(Files.size(productionDir.resolve("model.sdz")) > 0L,
+                "Canonical model.sdz should be in the production directory");
     }
 
     @Test
@@ -161,14 +160,13 @@ class StagingServiceLocalModelTest {
         String tokenizerContent = "{\"type\": \"BPE\", \"model\": {}}" + "x".repeat(100);
         Files.writeString(sourceDir.resolve("tokenizer.json"), tokenizerContent);
 
-        when(conversionService.convert(any(), any(), eq("gguf")))
+        when(conversionService.convert(any(), any(), eq("gguf"), any(StagingCancellation.class)))
                 .thenAnswer(invocation -> {
                     Path outputPath = invocation.getArgument(1);
-                    Path dir = outputPath.getParent();
-                    Files.write(dir.resolve("model.shard0-of-1.sdnb"), new byte[100]);
+                    Files.write(outputPath, new byte[100]);
                     return ConversionResult.builder()
                             .success(true)
-                            .outputModelPath(outputPath)
+                            .artifact(ConversionArtifact.canonicalSdz(outputPath))
                             .build();
                 });
 
@@ -193,7 +191,7 @@ class StagingServiceLocalModelTest {
         Path onnxFile = sourceDir.resolve("model.onnx");
         Files.write(onnxFile, new byte[]{1, 2, 3});
 
-        when(conversionService.convert(any(), any(), eq("onnx")))
+        when(conversionService.convert(any(), any(), eq("onnx"), any(StagingCancellation.class)))
                 .thenAnswer(invocation -> {
                     Path outputPath = invocation.getArgument(1);
                     assertTrue(outputPath.toString().endsWith("model.sdz"),
@@ -201,7 +199,7 @@ class StagingServiceLocalModelTest {
                     Files.write(outputPath, new byte[100]);
                     return ConversionResult.builder()
                             .success(true)
-                            .outputModelPath(outputPath)
+                            .artifact(ConversionArtifact.canonicalSdz(outputPath))
                             .build();
                 });
 
@@ -217,6 +215,131 @@ class StagingServiceLocalModelTest {
         assertEquals("model.sdz", model.getModelFile());
         assertEquals("vocab.txt", model.getVocabFile(),
                 "Encoder model without vocab file should default to vocab.txt");
+    }
+
+    @Test
+    void stageLocalSafeTensorsModel_routesThroughCanonicalConversion() throws Exception {
+        String modelId = "safetensors-test";
+        Path modelFile = sourceDir.resolve("model.safetensors");
+        Files.write(modelFile, new byte[]{1, 2, 3});
+
+        when(conversionService.convert(any(), any(), eq("safetensors"), any(StagingCancellation.class)))
+                .thenAnswer(invocation -> {
+                    Path outputPath = invocation.getArgument(1);
+                    assertTrue(outputPath.toString().endsWith("model.sdz"),
+                            "SafeTensors conversion should use .sdz output, got: " + outputPath);
+                    Files.write(outputPath, new byte[100]);
+                    return ConversionResult.builder()
+                            .success(true)
+                            .artifact(ConversionArtifact.canonicalSdz(outputPath))
+                            .build();
+                });
+        when(conversionService.validate(any()))
+                .thenReturn(ConversionService.ValidationResult.success(5, 10));
+
+        stagingService.stageLocalModel(modelId, modelFile.toString(), "safetensors", true);
+        awaitStatus(modelId, StagingStatus.COMPLETED, 15);
+
+        ModelEntry model = registryService.getModel(modelId).orElseThrow();
+        assertEquals(ModelType.DENSE_ENCODER, model.getType());
+        assertEquals("model.sdz", model.getModelFile());
+        verify(conversionService).convert(any(), any(), eq("safetensors"), any(StagingCancellation.class));
+    }
+
+    @Test
+    void stageLocalVlmPipeline_promotesPipelineManifestWithoutSameDiffValidation() throws Exception {
+        String modelId = "vlm-pipeline-test";
+        Path pipelineFile = sourceDir.resolve("pipeline.json");
+        Files.writeString(pipelineFile, "{\"id\":\"vlm-pipeline-test\"}");
+
+        stagingService.stageLocalModel(modelId, pipelineFile.toString(), "vlm", true);
+        awaitStatus(modelId, StagingStatus.COMPLETED, 15);
+
+        ModelEntry model = registryService.getModel(modelId).orElseThrow();
+        assertEquals(ModelType.VLM_PIPELINE, model.getType());
+        assertEquals("pipeline.json", model.getModelFile());
+        verify(conversionService, never()).convert(any(), any(), any(), any(StagingCancellation.class));
+        verify(conversionService, never()).convertVlmOnnx(any(), any(), any());
+        verify(conversionService, never()).validate(any());
+    }
+
+    @Test
+    void stageLocalVlmOnnx_convertsCompleteBundleBeforePromotion() throws Exception {
+        String modelId = "vlm-onnx-test";
+        Path decoderFile = sourceDir.resolve("decoder_model_merged.onnx");
+        Files.write(decoderFile, new byte[]{1, 2, 3});
+        Files.write(sourceDir.resolve("vision_encoder.onnx"), new byte[]{4, 5, 6});
+        Files.write(sourceDir.resolve("embed_tokens.onnx"), new byte[]{7, 8, 9});
+        Files.writeString(sourceDir.resolve("tokenizer.json"), "{\"model\":{\"vocab\":{}}}");
+
+        when(conversionService.convertVlmOnnx(any(), any(), any()))
+                .thenAnswer(invocation -> {
+                    Path outputPath = invocation.getArgument(1);
+                    Files.write(outputPath, new byte[100]);
+                    return ConversionResult.builder()
+                            .success(true)
+                            .artifact(ConversionArtifact.canonicalSdz(outputPath))
+                            .build();
+                });
+
+        stagingService.stageLocalModel(modelId, decoderFile.toString(), "vlm", true);
+        awaitStatus(modelId, StagingStatus.COMPLETED, 15);
+
+        ModelEntry model = registryService.getModel(modelId).orElseThrow();
+        assertEquals(ModelType.VLM_PIPELINE, model.getType());
+        assertEquals("decoder.sdz", model.getModelFile());
+
+        Path productionDir = tempDir.resolve(model.getPath());
+        assertTrue(Files.isRegularFile(productionDir.resolve("vision_encoder.sdz")));
+        assertTrue(Files.isRegularFile(productionDir.resolve("embed_tokens.sdz")));
+        assertTrue(Files.isRegularFile(productionDir.resolve("decoder.sdz")));
+        verify(conversionService, times(3)).convertVlmOnnx(any(), any(), any());
+        verify(conversionService, never()).validate(any());
+    }
+
+    /**
+     * Verify that stageLocalModel cleans up stale pending-dir artifacts left by a
+     * prior failed/cancelled attempt before starting the new one.  Without the fix
+     * the ONNX importer can encounter "duplicate variable" errors from leftover
+     * graph artifacts written by the previous run.
+     */
+    @Test
+    void stageLocalModel_retryAfterPartialFailure_cleansStalePendingWorkspace() throws Exception {
+        String modelId = "stale-workspace-retry";
+        Path onnxFile = sourceDir.resolve("model.onnx");
+        Files.write(onnxFile, new byte[]{1, 2, 3, 4, 5});
+
+        // Simulate stale artifacts from a prior failed attempt that was not fully
+        // cleaned up by moveToFailed (e.g. the JVM was killed, or the move failed).
+        Path stalePendingDir = tempDir.resolve(".staging/pending").resolve(modelId);
+        Files.createDirectories(stalePendingDir);
+        Path staleFile = stalePendingDir.resolve("stale-poison-artifact.bin");
+        Files.write(staleFile, new byte[]{(byte) 0xDE, (byte) 0xAD, (byte) 0xBE, (byte) 0xEF});
+
+        // When conversion runs the pending directory must be clean — no stale file.
+        when(conversionService.convert(any(), any(), eq("onnx"), any(StagingCancellation.class)))
+                .thenAnswer(invocation -> {
+                    Path outputPath = invocation.getArgument(1);
+                    Path pendingDir = outputPath.getParent();
+                    assertFalse(
+                            Files.exists(pendingDir.resolve("stale-poison-artifact.bin")),
+                            "Stale artifact from a prior failed attempt must not survive into the new run");
+                    Files.write(outputPath, new byte[100]);
+                    return ConversionResult.builder()
+                            .success(true)
+                            .artifact(ConversionArtifact.canonicalSdz(outputPath))
+                            .build();
+                });
+
+        when(conversionService.validate(any()))
+                .thenReturn(ConversionService.ValidationResult.success(5, 10));
+
+        stagingService.stageLocalModel(modelId, onnxFile.toString(), "onnx", true);
+        awaitStatus(modelId, StagingStatus.COMPLETED, 15);
+
+        // Verify staging succeeded end-to-end
+        assertTrue(registryService.getModel(modelId).isPresent(),
+                "Model should be in registry after successful retry");
     }
 
     /**

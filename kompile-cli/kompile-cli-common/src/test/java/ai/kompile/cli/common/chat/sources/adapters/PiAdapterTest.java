@@ -122,6 +122,12 @@ class PiAdapterTest {
         // Sorted by modification time descending
         assertTrue(sessions.stream().anyMatch(s -> "sess-abc".equals(s.sessionId())));
         assertTrue(sessions.stream().anyMatch(s -> "sess-def".equals(s.sessionId())));
+        ChatSessionSummary abc = sessions.stream()
+                .filter(s -> "sess-abc".equals(s.sessionId()))
+                .findFirst().orElseThrow();
+        assertEquals("Hello", abc.title());
+        assertEquals(2, abc.messageCount());
+        assertEquals("/home/user/project", abc.workingDirectory());
     }
 
     @Test
@@ -316,15 +322,17 @@ class PiAdapterTest {
     }
 
     @Test
-    void testResolveTitleTruncatesLongFirstMessage() throws IOException {
+    void testResolveTitleAndListingPreserveLongFirstMessage() throws IOException {
         Path projectDir = createProjectDir("home-user-project");
         String longMessage = "A".repeat(100);
         writeSession(projectDir, "1234_sess-long.jsonl", "sess-long", "/home/user/project",
                 userEntry(longMessage));
 
         String title = adapter.resolveTitle("sess-long");
-        assertEquals(80, title.length());
-        assertTrue(title.endsWith("..."));
+        assertEquals(longMessage, title);
+        assertEquals(longMessage, adapter.list().stream()
+                .filter(session -> "sess-long".equals(session.sessionId()))
+                .findFirst().orElseThrow().title());
     }
 
     @Test

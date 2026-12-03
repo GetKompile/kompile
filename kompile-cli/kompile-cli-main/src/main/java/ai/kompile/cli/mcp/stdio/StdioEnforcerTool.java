@@ -23,6 +23,8 @@ import java.util.Map;
  */
 public class StdioEnforcerTool {
 
+    private static final String CODEX_AGENT = "codex";
+
     private final DirectSubagentRunnerStdio subagentRunner;
     private final ObjectMapper objectMapper;
     private final Path workDir;
@@ -67,13 +69,9 @@ public class StdioEnforcerTool {
 
         var agent = props.putObject("agent");
         agent.put("type", "string");
-        agent.put("description", "Designated agent to launch. Default: qwen.");
+        agent.put("description", "Designated agent to launch. Codex is the only available agent and the default.");
         ArrayNode enumValues = agent.putArray("enum");
-        enumValues.add("qwen");
-        enumValues.add("claude");
-        enumValues.add("codex");
-        enumValues.add("gemini");
-        enumValues.add("opencode");
+        enumValues.add(CODEX_AGENT);
 
         props.putObject("rules")
                 .put("type", "string")
@@ -96,7 +94,7 @@ public class StdioEnforcerTool {
                 .put("description", "Optional judge backend mode override: auto, remote, local, auto-server.");
         props.putObject("judge_provider")
                 .put("type", "string")
-                .put("description", "Optional judge provider override, e.g. anthropic, openai, ollama.");
+                .put("description", "Optional judge provider override, e.g. anthropic, openai, gemini.");
         props.putObject("judge_model")
                 .put("type", "string")
                 .put("description", "Optional judge model override.");
@@ -112,6 +110,10 @@ public class StdioEnforcerTool {
     }
 
     public ToolResult execute(Map<String, Object> arguments) {
+        if (!HarnessConfig.load(objectMapper).isJudgeGlobalEnabled()) {
+            return ToolResult.error("Judge is globally disabled by "
+                    + HarnessConfig.getConfigFilePath());
+        }
         String prompt = stringArg(arguments, "prompt", "");
         if (prompt.isBlank()) {
             return ToolResult.error("prompt is required");
@@ -129,7 +131,11 @@ public class StdioEnforcerTool {
             return ToolResult.error("rules or rules_file is required");
         }
 
-        String agentName = stringArg(arguments, "agent", "qwen");
+        String agentName = stringArg(arguments, "agent", CODEX_AGENT);
+        if (!CODEX_AGENT.equals(agentName)) {
+            return ToolResult.error("Agent '" + agentName
+                    + "' is not available. Available agent: codex.");
+        }
         String roleName = stringArg(arguments, "role", null);
         int maxCorrections = intArg(arguments, "max_corrections", EnforcerPolicy.DEFAULT_MAX_CORRECTIONS);
         boolean returnAttempts = boolArg(arguments, "return_attempts", false);
@@ -142,7 +148,7 @@ public class StdioEnforcerTool {
         } catch (Exception e) {
             return ToolResult.error("Could not create enforcer runtime policy: " + e.getMessage());
         }
-        EnforcerJudge judge = new EnforcerJudge(config, objectMapper);
+        EnforcerJudge judge = new EnforcerJudge(config, objectMapper, workDir);
         BackgroundProcessManager.ProcessEntry processEntry = registerEnforcerProcess(
                 runtimePolicy.getSessionId(), agentName, judge.describe());
         EnforcerConversationWindow conversationWindow =
@@ -157,7 +163,6 @@ public class StdioEnforcerTool {
                     .displayName(displayName(agentName))
                     .description("External " + agentName + " agent controlled by enforcer")
                     .systemPrompt("")
-                    .maxSteps(50)
                     .isSubagent(true)
                     .canSpawnSubagents(false)
                     .roleName(roleName)
@@ -184,8 +189,12 @@ public class StdioEnforcerTool {
                 meta.put("lastTaskId", taskId);
             }
 
-            completed = true;
-            String started = "Enforcer watcher started: "
+            // An unavailable/error result means the judge could not run; leave the
+            // watcher in FAILED state so /processes cannot report a dead judge as
+            // successful background work.
+            completed = result.getStatus() != EnforcerResult.Status.UNAVAILABLE
+                    && result.getStatus() != EnforcerResult.Status.ERROR;
+            String started = "Enforcer watcher " + (completed ? "completed" : "failed") + ": "
                     + (processEntry != null ? processEntry.getId() : "untracked")
                     + " session=" + runtimePolicy.getSessionId()
                     + " agent=" + agentName
@@ -218,11 +227,11 @@ public class StdioEnforcerTool {
         metadata.put("judge", judgeBackend != null ? judgeBackend : "");
         metadata.put("workingDirectory", workDir.toString());
         BackgroundProcessManager.ProcessEntry entry = processManager.registerVirtual(
-                BackgroundProcessManager.ProcessKind.ENFORCER,
-                "enforcer " + (agentName != null ? agentName : "agent"),
-                "Enforcer watcher for " + (agentName != null ? agentName : "agent"),
+                BackgroundProcessManager.ProcessKind.JUDGE,
+                "judge " + (agentName != null ? agentName : "agent"),
+                "Judge policy supervising " + (agentName != null ? agentName : "agent"),
                 metadata);
-        System.out.println("[enforcer] watcher started: " + entry.getId()
+        System.out.println("[judge] watcher started: " + entry.getId()
                 + " session=" + sessionId
                 + " judge=" + judgeBackend);
         return entry;

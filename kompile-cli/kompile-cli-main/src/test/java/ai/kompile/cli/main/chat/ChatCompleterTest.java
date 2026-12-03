@@ -36,7 +36,7 @@ class ChatCompleterTest {
                 new McpSseClient.ToolInfo("glob", "Find files by pattern", null),
                 new McpSseClient.ToolInfo("bash", "Execute shell command", null)
         );
-        skillNames = new LinkedHashSet<>(List.of("commit", "review", "fix", "test", "explain", "simplify", "pr"));
+        skillNames = new LinkedHashSet<>(List.of("commit", "review", "fix", "test", "explain-code", "simplify", "pr"));
 
         completer = new ChatCompleter(
                 () -> toolList,
@@ -58,9 +58,22 @@ class ChatCompleterTest {
         assertTrue(values.contains("/help"), "missing /help");
         assertTrue(values.contains("/tools"), "missing /tools");
         assertTrue(values.contains("/quit"), "missing /quit");
-        assertTrue(values.contains("/enforce"), "missing /enforce");
+        assertTrue(values.contains("/judge"), "missing /judge");
+        assertTrue(values.contains("/judge-global"), "missing /judge-global");
+        assertFalse(values.contains("/enforcer"), "legacy enforcer alias must not be advertised");
+        assertTrue(values.contains("/activity"), "missing /activity");
+        assertTrue(values.contains("/render"), "missing /render");
+        assertTrue(values.contains("/title"), "missing /title");
+        assertTrue(values.contains("/diffs"), "missing /diffs");
+        assertTrue(values.contains("/dashboard"), "missing /dashboard");
         assertTrue(values.contains("/image"), "missing /image");
+        assertTrue(values.contains("/reset"), "missing /reset");
+        assertTrue(values.contains("/reset-all"), "missing /reset-all");
         assertTrue(values.contains("/queue-send-all"), "missing /queue-send-all");
+        assertTrue(values.contains("/queue-edit"), "missing /queue-edit");
+        assertTrue(values.contains("/queue-move"), "missing /queue-move");
+        assertTrue(values.contains("/loop"), "missing /loop");
+        assertTrue(values.contains("/loop-global"), "missing /loop-global");
         // Skills too
         assertTrue(values.contains("/commit"), "missing /commit skill");
         assertTrue(values.contains("/review"), "missing /review skill");
@@ -83,6 +96,74 @@ class ChatCompleterTest {
         List<Candidate> candidates = complete("/help");
         Set<String> values = candidateValues(candidates);
         assertTrue(values.contains("/help"));
+    }
+
+    @Test
+    void dashboardCompletesControlsAndCollapsedTopics() {
+        Set<String> values = candidateValues(complete("/dashboard "));
+        assertTrue(values.containsAll(Set.of("refresh", "show", "hide", "status")), values.toString());
+        assertTrue(values.containsAll(Set.of("tools", "disk", "messages", "timeline")), values.toString());
+    }
+
+    @Test
+    void dashboardMessagesTopicSelectorIsCompletable() {
+        Set<String> messages = candidateValues(complete("/dashboard-messages "));
+        assertTrue(messages.contains("session:"), messages.toString());
+    }
+
+    @Test
+    void dashboardReportNamesAndActualTopicSelectorsAreCompletable() {
+        Set<String> names = candidateValues(complete("/dashboard-"));
+        for (String topic : DashboardCommands.TOPICS) assertTrue(names.contains("/dashboard-" + topic));
+        Set<String> tools = candidateValues(complete("/dashboard-tools "));
+        assertTrue(tools.containsAll(Set.of("session:", "tool:", "call:", "offset:", "last 2 hours")));
+        Set<String> timeline = candidateValues(complete("/dashboard-timeline "));
+        assertTrue(timeline.containsAll(Set.of("session:", "run:", "next", "inspect:", "follow", "stop")));
+        assertFalse(timeline.contains("offset:"), "timeline uses its own cursor, never tool-row offsets");
+        assertEquals(timeline, candidateValues(complete("/timeline ")));
+        assertTrue(candidateValues(complete("/ti")).contains("/timeline"));
+        assertTrue(ChatCommandCatalog.isBuiltin("timeline"));
+        assertTrue(ChatCommandCatalog.isBuiltin("dashboard-timeline"));
+    }
+
+    // ========================================================================
+    // Image paste chip numbering ([Image #N] derivation)
+    // ========================================================================
+
+    @Test
+    void imageChipNumberingDerivesFromBufferChips(@TempDir Path tempDir) throws IOException {
+        // insertImageChip is package-private and needs a LineReaderImpl buffer;
+        // exercise the numbering path via a LineReader built like the REPL's.
+        org.jline.terminal.Terminal terminal = org.jline.terminal.TerminalBuilder
+                .builder().dumb(true).build();
+        org.jline.reader.impl.LineReaderImpl reader =
+                (org.jline.reader.impl.LineReaderImpl) org.jline.reader.LineReaderBuilder.builder()
+                        .terminal(terminal)
+                        .completer(completer)
+                        .build();
+        List<Path> attached = new ArrayList<>();
+        ChatCompleter.setImageChipAttacher(attached::add);
+        try {
+            Path first = Files.createFile(tempDir.resolve("one.png"));
+            Path second = Files.createFile(tempDir.resolve("two.png"));
+            reader.getBuffer().write("[Image #1]");
+            assertEquals(2, ChatCompleter.insertImageChip(reader, second),
+                    "chip number must continue after existing chips");
+            reader.getBuffer().clear();
+            assertEquals(1, ChatCompleter.insertImageChip(reader, first),
+                    "empty buffer numbers the first chip #1");
+            assertEquals(2, attached.size(), "attacher must receive both staged images");
+        } finally {
+            ChatCompleter.setImageChipAttacher(null);
+            try { terminal.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    @Test
+    void resourcesCompletesPlainTextControls() {
+        Set<String> values = candidateValues(complete("/resources "));
+        assertTrue(values.containsAll(Set.of("show", "sources", "rules", "check", "rule",
+                "remove", "default", "unknown-shell", "inherit", "global", "json", "help")));
     }
 
     @Test
@@ -128,18 +209,23 @@ class ChatCompleterTest {
         // when the user types that exact command
         List<String> allCases = List.of(
                 "/quit", "/exit", "/help", "/setup", "/tools", "/subagents",
-                "/local-tools", "/tool", "/local-tool", "/status", "/history",
-                "/clear", "/compact", "/rag", "/agents", "/local-agents",
-                "/agent", "/local-agent", "/config", "/sessions", "/ask",
+                "/local-tools", "/tool", "/local-tool", "/status", "/dashboard", "/history",
+                "/clear", "/reset", "/reset-all", "/restart", "/compact", "/auto-compact",
+                "/rag", "/agents", "/local-agents", "/install",
+                "/agent", "/local-agent", "/config", "/sessions", "/ask", "/btw",
                 "/agent-chat", "/conversations", "/transcript", "/memory",
-                "/recall", "/permissions", "/todos", "/plan", "/queue",
+                "/recall", "/reminder", "/reminder-global", "/policy-enforce",
+                "/policy-enforce-global", "/permissions", "/todos",
+                "/todos-ongoing", "/todos-completed", "/todos-canceled",
+                "/plan", "/title", "/queue",
                 "/queues", "/queue-send", "/queue-send-all", "/queue-remove",
-                "/queue-clear", "/queue-status", "/jobs", "/jobs-remove",
-                "/jobs-clear", "/processes", "/process-kill", "/process-output",
-                "/statusbar", "/auto-dequeue", "/enforce", "/stats",
-                "/passthrough", "/resume", "/mode", "/menu", "/skills",
-                "/roles", "/role", "/model", "/forward", "/image", "/file",
-                "/attach", "/attachments"
+                "/queue-edit", "/queue-move", "/queue-clear", "/queue-status",
+                "/loop", "/loop-global", "/loop-bounded", "/jobs", "/jobs-remove",
+                "/jobs-clear", "/activity", "/processes", "/process-kill", "/process-output",
+                "/process-status", "/process-monitors", "/process-config", "/statusbar", "/auto-dequeue", "/judge", "/judge-global", "/stats",
+                "/passthrough", "/keys", "/render", "/resume", "/resume-all", "/mode", "/menu", "/skills",
+                "/roles", "/role", "/model", "/forward", "/archive", "/rollback", "/diff", "/purge",
+                "/rules", "/image", "/file", "/attach", "/attachments"
         );
 
         for (String cmd : allCases) {
@@ -148,6 +234,16 @@ class ChatCompleterTest {
             assertTrue(values.contains(cmd),
                     "Command " + cmd + " should be completable but was not found in candidates: " + values);
         }
+    }
+
+    @Test
+    void sessionAndGlobalLoopCommandsCompleteTheSameControls() {
+        Set<String> session = candidateValues(complete("/loop "));
+        Set<String> global = candidateValues(complete("/loop-global "));
+
+        assertEquals(Set.of("add", "list", "clear", "pause", "resume", "run", "remove"),
+                session);
+        assertEquals(session, global);
     }
 
     // ========================================================================
@@ -268,19 +364,42 @@ class ChatCompleterTest {
     }
 
     // ========================================================================
-    // Sub-argument completion (enforce, rag, plan, mode)
+    // Sub-argument completion (judge, rag, plan, mode)
     // ========================================================================
 
     @Test
-    void enforceSubArgs() {
-        List<Candidate> candidates = complete("/enforce ");
+    void judgeSubArgs() {
+        List<Candidate> candidates = complete("/judge ");
         Set<String> values = candidateValues(candidates);
-        assertEquals(Set.of("on", "off", "rules", "score"), values);
+        assertEquals(Set.of("status", "on", "off", "pause", "resume", "global",
+                "workflow", "judgements", "cost", "config", "show", "rules", "init", "delete", "reload", "run",
+                "direction", "memory", "chat", "feedback", "override", "restart", "agent"), values);
     }
 
     @Test
-    void enforceSubArgWithPrefix() {
-        List<Candidate> candidates = complete("/enforce o");
+    void enforcerAliasSubArgs() {
+        List<Candidate> candidates = complete("/enforcer ");
+        Set<String> values = candidateValues(candidates);
+        assertTrue(values.contains("status"));
+        assertTrue(values.contains("pause"));
+        assertTrue(values.contains("resume"));
+        assertTrue(values.contains("judgements"));
+        assertTrue(values.contains("global"));
+        assertTrue(values.contains("workflow"));
+    }
+
+    @Test
+    void resumeAllSubArgsExposeEverySupportedControl() {
+        Set<String> values = candidateValues(complete("/resume-all "));
+        assertEquals(Set.of(
+                "--dry-run", "--list", "--active-within", "--recent", "--all", "--agent", "--project",
+                "--status", "--terminal", "--set-recent", "--set-terminal",
+                "--set-terminal-args", "--prune"), values);
+    }
+
+    @Test
+    void judgeSubArgWithPrefix() {
+        List<Candidate> candidates = complete("/judge o");
         Set<String> values = candidateValues(candidates);
         assertTrue(values.contains("on"));
         assertTrue(values.contains("off"));
@@ -288,13 +407,36 @@ class ChatCompleterTest {
     }
 
     @Test
-    void enforceSubArgHasDescription() {
-        List<Candidate> candidates = complete("/enforce ru");
+    void judgeSubArgHasDescription() {
+        List<Candidate> candidates = complete("/judge ru");
         Candidate rules = candidates.stream()
                 .filter(c -> "rules".equals(c.value()))
                 .findFirst().orElse(null);
         assertNotNull(rules);
-        assertEquals("Show or set enforcer rules", rules.descr());
+        assertEquals("Show active judge policy rules", rules.descr());
+    }
+
+    @Test
+    void activitySubArgsIncludeInspectionAndCleanup() {
+        List<Candidate> candidates = complete("/activity ");
+        Set<String> values = candidateValues(candidates);
+        assertEquals(Set.of("agents", "agent", "refresh", "local",
+                "session", "project", "global", "history", "outcomes", "transcript",
+                "detail", "search", "next", "previous", "confirm", "annotate",
+                "enter", "inspect", "status", "logs", "kill", "remove", "clear", "close"), values);
+    }
+
+    @Test
+    void processAndJobsShareActivitySubArgs() {
+        assertTrue(candidateValues(complete("/processes ")).contains("enter"));
+        assertTrue(candidateValues(complete("/jobs ")).contains("clear"));
+    }
+
+    @Test
+    void renderSubArgs() {
+        List<Candidate> candidates = complete("/render ");
+        Set<String> values = candidateValues(candidates);
+        assertEquals(Set.of("mirror", "decoded", "decode"), values);
     }
 
     @Test
@@ -316,6 +458,23 @@ class ChatCompleterTest {
         List<Candidate> candidates = complete("/mode ");
         Set<String> values = candidateValues(candidates);
         assertEquals(Set.of("standard", "passthrough", "plan"), values);
+    }
+
+    @Test
+    void reminderSubArgs() {
+        assertEquals(Set.of("list", "add", "clear"),
+                candidateValues(complete("/reminder ")));
+        assertEquals(Set.of("list", "add", "clear"),
+                candidateValues(complete("/reminder-global ")));
+    }
+
+    @Test
+    void policyEnforceSubArgs() {
+        Set<String> expected = Set.of("status", "add", "list", "remove", "clear", "every", "off", "reset", "agent", "run");
+        assertEquals(expected, candidateValues(complete("/policy-enforce ")));
+        assertEquals(expected, candidateValues(complete("/policy-enforce-global ")));
+        assertTrue(ChatCommandCatalog.isBuiltin("policy-enforce"));
+        assertTrue(ChatCommandCatalog.isBuiltin("policy-enforce-global"));
     }
 
     @Test
@@ -457,9 +616,10 @@ class ChatCompleterTest {
 
     @Test
     void commandWithTrailingSpaceAndNoSubArgs() {
-        // "/stats " has no sub-args — should produce empty list
-        List<Candidate> candidates = complete("/stats ");
+        // "/help " has no sub-args — should produce empty list
+        List<Candidate> candidates = complete("/help ");
         assertTrue(candidates.isEmpty());
+        assertTrue(candidateValues(complete("/stats ")).contains("tools"));
     }
 
     @Test

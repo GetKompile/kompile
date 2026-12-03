@@ -16,13 +16,22 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
+import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.HashUtils;
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.ChatSessionMetrics;
+import ai.kompile.cli.main.chat.ChatUiSession;
+import ai.kompile.cli.main.chat.ResumeAllCommand;
+import ai.kompile.cli.main.chat.ResumeConfig;
 import ai.kompile.cli.main.chat.SessionIndex;
+import ai.kompile.cli.main.chat.SessionRegistry;
 import ai.kompile.cli.main.chat.format.ConversationExporter;
 import ai.kompile.cli.main.chat.format.ConversationFormatter;
 import ai.kompile.cli.main.chat.format.ConversationReader;
+import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
@@ -38,6 +47,7 @@ import org.jline.terminal.TerminalBuilder;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.IOError;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -97,19 +107,40 @@ public class ResumeTool implements CliTool {
     private List<ConversationSummary> allConversations;
     private List<ConversationSummary> filteredConversations;
     private int currentTab = 0;
-    private int currentPage = 0;
+    private int pageStart = 0;
     private static final int PAGE_SIZE = 15;
+    private static final String STANDARD_CHAT_AGENT = "kompile";
+    private static final String STANDARD_CHAT_TAB_LABEL = "Kompile Chat";
+    private static final long LEGACY_WRAPPER_DEDUP_WINDOW_MILLIS = TimeUnit.MINUTES.toMillis(5);
     private String searchQuery = "";
     private String filterAgent = "";
     private String filterSource = "";
+    private final Set<String> expandedConversationKeys = new HashSet<>();
+    private final Map<String, List<String>> previewCache = new HashMap<>();
 
     // Sort state
     private String sortField = "date"; // date, title, agent
     private boolean sortAscending = false; // default: most recent first for date
 
+    /**
+     * Disables every DECSET mouse-tracking mode (X10, button-motion, any-motion,
+     * SGR/urxvt encodings) plus focus reporting and bracketed paste.
+     *
+     * <p>Standard chat leaves the real terminal's mouse capture on so the wheel
+     * scrolls its managed transcript. The resume browser is a line-oriented
+     * pager with no mouse widget, so any wheel report it inherits arrives at a
+     * plain {@code self-insert} and is typed into the command prompt as literal
+     * characters (e.g. {@code <64;20;5M}). The browser must therefore restore
+     * native scrollback for the wheel itself, and re-assert after each agent
+     * subprocess, which may exit with the modes still on.</p>
+     */
+    private static final String DISABLE_MOUSE_TRACKING =
+            "\033[?9l\033[?1000l\033[?1001l\033[?1002l\033[?1003l\033[?1004l"
+                    + "\033[?1005l\033[?1006l\033[?1007l\033[?1015l\033[?1016l\033[?2004l";
+
     // Scope state: local-only (current directory) vs all projects
     private boolean localOnly = true;
-    private final String currentWorkingDir = Path.of(System.getProperty("user.dir"))
+    private String currentWorkingDir = Path.of(System.getProperty("user.dir"))
             .toAbsolutePath().normalize().toString();
 
     private record LoadedConversation(String sessionId, List<ChatHistory.Turn> turns, String source, Path workingDirectory) {}
@@ -126,7 +157,8 @@ public class ResumeTool implements CliTool {
      */
     public ResumeTool(boolean mcpMode) throws IOException {
         this.mcpMode = mcpMode;
-        if (mcpMode) {
+        if (mcpMode || ChatUiSession.current().isIsolated()) {
+            // Isolated chat keeps the host's terminal; data-only actions still work.
             // No terminal, no line reader — avoid all TTY/signal interference
             this.terminal = null;
             this.lineReader = null;
@@ -144,7 +176,7 @@ public class ResumeTool implements CliTool {
     }
 
     /**
-     * Constructor initializes the Resume Tool with a full system terminal for interactive use.
+     * Constructor initializes a system terminal for legacy interactive use only.
      */
     public ResumeTool() throws IOException {
         this(false);
@@ -180,6 +212,13 @@ public class ResumeTool implements CliTool {
     }
 
     @Override
+    public String compactHint() {
+        return "Browse/search/view/resume saved conversations. Standard Kompile Chat transcript UUIDs and legacy " +
+                "cli-* ids are resumed directly in Kompile; passthrough/emulated ids only name local transcripts, " +
+                "so native agent resume uses the native_session_id from search/resume results.";
+    }
+
+    @Override
     public JsonNode parameterSchema() {
         ObjectMapper om = JsonUtils.standardMapper();
         ObjectNode schema = om.createObjectNode();
@@ -188,7 +227,9 @@ public class ResumeTool implements CliTool {
 
         ObjectNode action = props.putObject("action");
         action.put("type", "string");
-        action.put("description", "Action: 'browse' (interactive TUI), 'search', 'migrate', 'resume', 'view'");
+        action.put("description", "Action: 'browse' (interactive TUI), 'search', 'recent' (list N most recent " +
+                "tracked sessions), 'resume_all' (batch-restore recent sessions), 'migrate', 'resume', 'view', " +
+                "'clear_locks' (repair stuck session-registry locks after a bad/corrupt shutdown)");
 
         ObjectNode query = props.putObject("query");
         query.put("type", "string");
@@ -204,11 +245,12 @@ public class ResumeTool implements CliTool {
 
         ObjectNode sessionId = props.putObject("session_id");
         sessionId.put("type", "string");
-        sessionId.put("description", "Session ID for view/migrate/resume actions");
+        sessionId.put("description", "Session ID for view/migrate/resume actions; with 'clear_locks', " +
+                "forces only that session's stuck lock back to resumable (omit to repair all)");
 
         ObjectNode targetAgent = props.putObject("target_agent");
         targetAgent.put("type", "string");
-        targetAgent.put("description", "Target agent for resume/migrate actions");
+        targetAgent.put("description", "Target agent for resume/migrate actions. Omit to resume standard chats in Kompile and use Claude for other sessions.");
 
         ObjectNode outputFormat = props.putObject("output_format");
         outputFormat.put("type", "string");
@@ -217,6 +259,10 @@ public class ResumeTool implements CliTool {
         ObjectNode targetSessionId = props.putObject("target_session_id");
         targetSessionId.put("type", "string");
         targetSessionId.put("description", "UUID to use as the target session ID when resuming (instead of generating a new one)");
+
+        ObjectNode limit = props.putObject("limit");
+        limit.put("type", "integer");
+        limit.put("description", "For 'recent'/'resume_all': how many sessions (default: the configured limit, 10 unless changed via 'kompile resume-all --set-recent N')");
 
         schema.putArray("required").add("action");
         return schema;
@@ -230,6 +276,14 @@ public class ResumeTool implements CliTool {
     @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         try {
+            if (context != null && context.getWorkingDirectory() != null) {
+                String contextDirectory = context.getWorkingDirectory()
+                        .toAbsolutePath().normalize().toString();
+                if (!contextDirectory.equals(currentWorkingDir)) {
+                    currentWorkingDir = contextDirectory;
+                    conversationsLoaded = false;
+                }
+            }
             String action = params.has("action") ? params.get("action").asText() : "browse";
 
             switch (action.toLowerCase()) {
@@ -237,6 +291,14 @@ public class ResumeTool implements CliTool {
                     return runInteractiveBrowser();
                 case "search":
                     return runSearch(params);
+                case "recent":
+                    return runRecent(params);
+                case "resume_all":
+                case "resume-all":
+                    return runResumeAll(params);
+                case "clear_locks":
+                case "unlock":
+                    return runClearLocks(params);
                 case "migrate":
                     return runMigrate(params);
                 case "resume":
@@ -262,15 +324,22 @@ public class ResumeTool implements CliTool {
     private String resolveSessionId(String input) {
         try {
             int displayNum = Integer.parseInt(input);
-            int start = currentPage * PAGE_SIZE;
-            int index = start + displayNum - 1; // 1-based to 0-based
-            if (index >= 0 && index < filteredConversations.size()) {
+            int index = renderedPageStart + displayNum - 1; // 1-based row on the logical page window
+            if (displayNum > 0 && index >= renderedPageStart && index < renderedPageEnd) {
                 return filteredConversations.get(index).sessionId();
             }
             // Index out of range — return null to signal invalid selection
             return null;
         } catch (NumberFormatException e) {
-            // Not a number, try alias resolution then fall back to raw input
+            // Not a number, resolve against both stored and displayed identifiers.
+        }
+
+        ConversationSummary listed = findListedConversation(input, IdentifierMatch.EXACT);
+        if (listed == null) {
+            listed = findListedConversation(input, IdentifierMatch.PREFIX);
+        }
+        if (listed != null) {
+            return listed.sessionId();
         }
 
         // Try to resolve as a Claude Code alias (slug / customTitle) before returning raw
@@ -317,64 +386,16 @@ public class ResumeTool implements CliTool {
             if (zeroBasedIndex >= 0 && zeroBasedIndex < filteredConversations.size()) {
                 return filteredConversations.get(zeroBasedIndex).sessionId();
             }
-            // Number but out of range — fall through to partial match
-            // (the number might be part of a session ID)
+            // Number but out of range — fall through to identifier matching.
         } catch (NumberFormatException e) {
-            // Not a number — continue to partial matching
+            // Not a number — continue to identifier matching.
         }
 
-        // Partial string matching: check if input is a prefix or substring of any session ID
-        String lower = trimmed.toLowerCase();
-
-        // Exact match first
-        for (ConversationSummary convo : filteredConversations) {
-            if (convo.sessionId().equalsIgnoreCase(trimmed)) {
-                return convo.sessionId();
+        for (IdentifierMatch match : IdentifierMatch.values()) {
+            ConversationSummary conversation = findListedConversation(trimmed, match);
+            if (conversation != null) {
+                return conversation.sessionId();
             }
-        }
-
-        // Prefix match (e.g., first few chars of a UUID)
-        ConversationSummary prefixMatch = null;
-        int prefixCount = 0;
-        for (ConversationSummary convo : filteredConversations) {
-            if (convo.sessionId().toLowerCase().startsWith(lower)) {
-                prefixMatch = convo;
-                prefixCount++;
-            }
-        }
-        if (prefixCount == 1) {
-            return prefixMatch.sessionId();
-        }
-
-        // Substring match (e.g., partial UUID from the middle)
-        ConversationSummary substringMatch = null;
-        int substringCount = 0;
-        for (ConversationSummary convo : filteredConversations) {
-            if (convo.sessionId().toLowerCase().contains(lower)) {
-                substringMatch = convo;
-                substringCount++;
-            }
-        }
-        if (substringCount == 1) {
-            return substringMatch.sessionId();
-        }
-
-        // Also check allConversations in case filtered list is narrower
-        for (ConversationSummary convo : allConversations) {
-            if (convo.sessionId().equalsIgnoreCase(trimmed)) {
-                return convo.sessionId();
-            }
-        }
-        prefixMatch = null;
-        prefixCount = 0;
-        for (ConversationSummary convo : allConversations) {
-            if (convo.sessionId().toLowerCase().startsWith(lower)) {
-                prefixMatch = convo;
-                prefixCount++;
-            }
-        }
-        if (prefixCount == 1) {
-            return prefixMatch.sessionId();
         }
 
         // No match found — return the raw input so loadConversation can try
@@ -382,11 +403,78 @@ public class ResumeTool implements CliTool {
         return trimmed;
     }
 
+    private ConversationSummary findListedConversation(String selection, IdentifierMatch match) {
+        ConversationSummary conversation = findUniqueIdentifierMatch(
+                filteredConversations, selection, match);
+        return conversation != null
+                ? conversation
+                : findUniqueIdentifierMatch(allConversations, selection, match);
+    }
+
+    private ConversationSummary findUniqueIdentifierMatch(
+            List<ConversationSummary> conversations,
+            String selection,
+            IdentifierMatch match) {
+        if (conversations == null || selection == null || selection.isBlank()) {
+            return null;
+        }
+        List<ConversationSummary> matches = conversations.stream()
+                .filter(conversation -> sessionIdentifierMatches(
+                        conversation.sessionId(),
+                        displaySessionIdentifier(conversation),
+                        selection,
+                        match))
+                .toList();
+        return matches.size() == 1 ? matches.get(0) : null;
+    }
+
+    static boolean sessionIdentifierMatches(
+            String storedId,
+            String displayedId,
+            String selection,
+            IdentifierMatch match) {
+        if (selection == null || match == null) {
+            return false;
+        }
+        String needle = selection.toLowerCase(Locale.ROOT);
+        return identifierMatches(storedId, needle, match)
+                || (!Objects.equals(storedId, displayedId)
+                && identifierMatches(displayedId, needle, match));
+    }
+
+    private static boolean identifierMatches(
+            String candidate,
+            String lowerSelection,
+            IdentifierMatch match) {
+        if (candidate == null) {
+            return false;
+        }
+        String normalized = candidate.toLowerCase(Locale.ROOT);
+        return switch (match) {
+            case EXACT -> normalized.equals(lowerSelection);
+            case PREFIX -> normalized.startsWith(lowerSelection);
+            case SUBSTRING -> normalized.contains(lowerSelection);
+        };
+    }
+
+    enum IdentifierMatch {
+        EXACT,
+        PREFIX,
+        SUBSTRING
+    }
+
     /**
      * Run the interactive multi-tab browser.
      * In MCP mode, upgrades to a real system terminal for interactive use.
      */
     public ToolResult runInteractiveBrowser() {
+        // Check at invocation, not construction: registered tools can predate the owner binding.
+        // Stay outside the try/catch so rejection cannot enter terminal cleanup either.
+        if (ChatUiSession.current().isIsolated()) {
+            return ToolResult.error("Interactive resume browsing, migration, and launching are unavailable "
+                    + "in multi-session chat: the host owns the physical terminal. "
+                    + "Use search/recent/view or data-only resume/migrate actions instead.");
+        }
         try {
             // In MCP mode, we started with no terminal — create one for interactive use
             if (terminal == null || lineReader == null) {
@@ -396,6 +484,11 @@ public class ResumeTool implements CliTool {
 
             terminal.writer().print("\033[2J");
             terminal.writer().flush();
+            // Standard chat leaves the real terminal in mouse-tracking mode for its
+            // managed transcript wheel. This browser has no mouse binding, so reports
+            // would land in the prompt as literal characters — restore native
+            // scrollback for the wheel and keep JLine line-discipline clean.
+            disableTerminalMouseTracking(terminal);
             // Small delay to let terminal settle after creation
             try { Thread.sleep(100); } catch (InterruptedException e) {}
             loadAllConversations();
@@ -406,9 +499,10 @@ public class ResumeTool implements CliTool {
 
             while (true) {
                 renderMainView();
+                disableTerminalMouseTracking(terminal);
                 String input;
                 try {
-                    input = lineReader.readLine("Command (h for help, q to quit): ");
+                    input = lineReader.readLine("> ");
                 } catch (UserInterruptException e) {
                     // Ctrl+C pressed - treat as quit
                     input = "q";
@@ -441,6 +535,9 @@ public class ResumeTool implements CliTool {
                         break;
                     }
                     processCommand(line);
+                    if (ai.kompile.cli.main.chat.SessionRestartLauncher.isRestartPending()) {
+                        return ToolResult.success("Session restart requested.");
+                    }
                 }
                 if (shouldQuit) {
                     // Clean up terminal state before exiting
@@ -482,6 +579,36 @@ public class ResumeTool implements CliTool {
         }
     }
 
+    private void runResumeAllCommand(String args) {
+        int exitCode = ResumeAllCommand.executeInline(args, (lines, question) -> {
+            lines.forEach(terminal.writer()::println);
+            terminal.writer().flush();
+            return lineReader.readLine(question);
+        });
+        terminal.writer().println();
+        terminal.writer().println(exitCode == 0
+                ? GREEN + "Resume-all command completed." + RESET
+                : RED + "Resume-all exited with code " + exitCode + "." + RESET);
+        terminal.writer().println(DIM + "Press Enter to return to the browser..." + RESET);
+        terminal.writer().flush();
+        lineReader.readLine();
+    }
+
+    /**
+     * Disable all real-terminal mouse tracking on {@code target} so the wheel
+     * scrolls the host scrollback instead of reporting to the application.
+     * Best-effort: the terminal may be shutting down or redirected.
+     */
+    static void disableTerminalMouseTracking(Terminal target) {
+        if (target == null) return;
+        try {
+            target.writer().print(DISABLE_MOUSE_TRACKING);
+            target.writer().flush();
+        } catch (RuntimeException | IOError ignored) {
+            // Native scrolling is best-effort; keyboard commands remain available.
+        }
+    }
+
     /**
      * Process a single command from the user.
      */
@@ -512,7 +639,7 @@ public class ResumeTool implements CliTool {
                 case "s":
                     if (!rest.isEmpty()) {
                         searchQuery = rest;
-                        currentPage = 0;
+                        resetPage();
                         refreshView();
                     }
                     break;
@@ -532,6 +659,13 @@ public class ResumeTool implements CliTool {
                         } else {
                             viewConversation(sid);
                         }
+                    }
+                    break;
+                case "expand":
+                case "preview":
+                case "x":
+                    if (!rest.isEmpty()) {
+                        toggleConversationExpansion(rest.trim());
                     }
                     break;
                 case "migrate":
@@ -561,6 +695,10 @@ public class ResumeTool implements CliTool {
                         }
                     }
                     break;
+                case "resume-all":
+                case "restore-all":
+                    runResumeAllCommand(rest);
+                    break;
                 case "next":
                 case "n":
                     nextPage();
@@ -583,7 +721,7 @@ public class ResumeTool implements CliTool {
                 case "global":
                     // Load conversations from ALL projects, not just current directory
                     localOnly = false;
-                    currentPage = 0;
+                    resetPage();
                     loadAllConversations();
                     setFilterForCurrentTab();
                     refreshView();
@@ -593,7 +731,7 @@ public class ResumeTool implements CliTool {
                 case "local":
                     // Switch back to local-only mode
                     localOnly = true;
-                    currentPage = 0;
+                    resetPage();
                     loadAllConversations();
                     setFilterForCurrentTab();
                     refreshView();
@@ -640,27 +778,69 @@ public class ResumeTool implements CliTool {
      */
     private final Set<String> harvestedExternalIds = new HashSet<>();
     private final Map<String, Path> sessionFilePaths = new HashMap<>();
+    // kompile session id (passthrough-*/emulated-*) → the underlying agent's REAL session id
+    private final Map<String, String> nativeSessionIds = new HashMap<>();
     private boolean conversationsLoaded = false;
 
     private void loadAllConversations() {
         allConversations.clear();
         harvestedExternalIds.clear();
         sessionFilePaths.clear();
+        nativeSessionIds.clear();
+        expandedConversationKeys.clear();
+        previewCache.clear();
 
         // Load kompile sessions (always loaded - these are local passthrough sessions)
         try {
-            List<ChatHistory.ConversationSummary> kompileSessions = ChatHistory.listConversations();
+            List<ChatHistory.ConversationSummary> kompileSessions = localOnly
+                    ? ChatHistory.listResumableConversations(Path.of(currentWorkingDir))
+                    : ChatHistory.listResumableConversations();
             for (ChatHistory.ConversationSummary session : kompileSessions) {
-                // Collect harvested external session IDs for deduplication
-                harvestedExternalIds.addAll(session.harvestedSourceIds());
+                if (!isResumableKompileSession(session.sessionId())) {
+                    continue;
+                }
+                String normalizedAgent = normalizeAgentName(session.agent());
+                if (localOnly && isProviderBackedSyntheticWrapper(
+                        session.sessionId(), normalizedAgent)) {
+                    continue;
+                }
+                // Collect both recorded and canonical native IDs for stable deduplication.
+                for (String harvestedId : session.harvestedSourceIds()) {
+                    harvestedExternalIds.add(harvestedId);
+                    String canonicalId = ChatHistory.normalizeNativeSessionId(
+                            harvestedId, normalizedAgent);
+                    if (canonicalId != null && !canonicalId.isBlank()) {
+                        harvestedExternalIds.add(canonicalId);
+                    }
+                }
+                // The last harvested id IS the underlying agent's real session id —
+                // the one native resume must be given instead of the kompile id.
+                String nativeId = null;
+                if (!session.harvestedSourceIds().isEmpty()) {
+                    nativeId = ChatHistory.normalizeNativeSessionId(
+                            session.harvestedSourceIds().get(session.harvestedSourceIds().size() - 1),
+                            normalizedAgent);
+                    if (nativeId != null) {
+                        nativeSessionIds.put(session.sessionId(), nativeId);
+                    }
+                }
+                // Literal standard chat historically recorded a blank/coder agent, which
+                // produced an empty or misleading tab in the resume picker. Give it a
+                // stable Kompile identity while retaining provider labels for wrappers.
+                String displayAgent = isStandardKompileChatSession(
+                        session.sessionId(), "kompile", normalizedAgent, nativeId)
+                        ? "kompile"
+                        : normalizedAgent;
                 allConversations.add(new ConversationSummary(
                         session.sessionId(),
-                        formatTitle(session.title()),
+                        ai.kompile.cli.common.chat.sources.KompileTranscriptFormat.normalizeTitle(session.title()),
                         session.started(),
-                        normalizeAgentName(session.agent()),
+                        displayAgent,
                         "kompile",
                         formatDate(session.lastModified()),
-                        session.lastModified()
+                        session.lastModified(),
+                        -1,
+                        session.workingDirectory()
                 ));
             }
         } catch (Exception e) {
@@ -677,50 +857,210 @@ public class ResumeTool implements CliTool {
         loadExternalConversations("codex", "codex");
         loadExternalConversations("qwen", "qwen");
         loadExternalConversations("gemini", "gemini");
+        loadExternalConversations("pi", "pi");
 
-        // Fallback dedup: for sessions that predate the [harvested:] marker,
-        // remove external sessions that overlap in time with a kompile passthrough session.
-        // A kompile passthrough session and its source JSONL will have very close modification times.
-        deduplicateByTimeProximity();
+        // Deduplicate by canonical source/session identity. For harvested Kompile wrappers,
+        // use the underlying native ID so repeated harvests collapse deterministically.
+        deduplicateConversations();
 
         // Sort by last modified (most recent first)
         allConversations.sort(Comparator.comparing(ConversationSummary::lastModifiedTimestamp).reversed());
         conversationsLoaded = true;
     }
 
-    /**
-     * Remove external agent sessions that are likely duplicates of kompile passthrough sessions.
-     * A kompile passthrough session harvests the agent's JSONL, so both appear with very close
-     * modification times and matching agents. This catches pre-[harvested:] sessions.
-     */
-    private void deduplicateByTimeProximity() {
-        // Collect kompile passthrough sessions with their timestamps
-        List<ConversationSummary> kompileSessions = allConversations.stream()
-                .filter(c -> "kompile".equals(c.source()) && c.sessionId().startsWith("passthrough-"))
-                .collect(Collectors.toList());
-        if (kompileSessions.isEmpty()) return;
+    private ConversationSummary findConversationSummaryForExplicitId(String sessionId) {
+        ConversationSummary listed = allConversations.stream()
+                .filter(candidate -> candidate.sessionId().equals(sessionId))
+                .findFirst()
+                .orElse(null);
+        if (listed != null || !ChatHistory.exists(sessionId)) {
+            return listed;
+        }
 
-        // For each external session, check if it's within 2 minutes of a kompile passthrough
-        // session with a matching agent — if so, it's likely the same conversation
-        Set<String> toRemove = new HashSet<>();
-        for (ConversationSummary external : allConversations) {
-            if ("kompile".equals(external.source())) continue;
-            for (ConversationSummary kompile : kompileSessions) {
-                if (!kompile.agent().equals(external.agent())) continue;
-                long timeDiff = Math.abs(kompile.lastModifiedTimestamp() - external.lastModifiedTimestamp());
-                if (timeDiff < 120_000) { // 2 minutes
-                    toRemove.add(external.sessionId());
-                    break;
-                }
-            }
+        ChatHistory.ConversationSummary stored = ChatHistory.listResumableConversations().stream()
+                .filter(candidate -> candidate.sessionId().equals(sessionId))
+                .findFirst()
+                .orElse(null);
+        if (stored == null) {
+            return null;
         }
-        if (!toRemove.isEmpty()) {
-            allConversations.removeIf(c -> toRemove.contains(c.sessionId()) && !"kompile".equals(c.source()));
-        }
+        String normalizedAgent = normalizeAgentName(stored.agent());
+        String nativeId = resolveUnderlyingNativeSessionId(sessionId, normalizedAgent);
+        String displayAgent = isStandardKompileChatSession(
+                sessionId, "kompile", normalizedAgent, nativeId)
+                ? "kompile" : normalizedAgent;
+        return new ConversationSummary(
+                stored.sessionId(),
+                ai.kompile.cli.common.chat.sources.KompileTranscriptFormat.normalizeTitle(stored.title()),
+                stored.started(),
+                displayAgent,
+                "kompile",
+                formatDate(stored.lastModified()),
+                stored.lastModified(),
+                -1,
+                stored.workingDirectory());
     }
 
     /**
-     * Format a title - extract meaningful preview from content, truncate long titles.
+     * Remove duplicates using provider-owned session identities. Provider-native rows win over
+     * Kompile wrappers so the title, UUID, and transcript metadata match the provider's picker.
+     * Legacy synthetic wrappers that predate native-ID harvesting are collapsed only when there is
+     * one uniquely closest native session for the same agent in a tight completion-time window.
+     */
+    private void deduplicateConversations() {
+        List<ConversationSummary> unique = deduplicateConversations(allConversations, nativeSessionIds);
+        allConversations.clear();
+        allConversations.addAll(unique);
+    }
+
+    static List<ConversationSummary> deduplicateConversations(
+            List<ConversationSummary> conversations,
+            Map<String, String> nativeSessionIds) {
+        Map<String, ConversationSummary> unique = new LinkedHashMap<>();
+        for (ConversationSummary conversation : conversations) {
+            String nativeId = "kompile".equals(conversation.source())
+                    ? nativeSessionIds.get(conversation.sessionId())
+                    : conversation.sessionId();
+            String key = nativeId == null || nativeId.isBlank()
+                    ? conversationKey(conversation)
+                    : "native\u0000" + conversation.agent() + "\u0000" + nativeId;
+            ConversationSummary previous = unique.get(key);
+            if (previous == null || preferConversation(conversation, previous)) {
+                unique.put(key, conversation);
+            }
+        }
+
+        List<ConversationSummary> canonical = new ArrayList<>(unique.values());
+        Set<String> redundantLegacyWrappers = new HashSet<>();
+        for (ConversationSummary conversation : canonical) {
+            if (isLegacySyntheticWrapper(conversation, nativeSessionIds)
+                    && hasUniqueNearbyNativeSession(conversation, canonical)) {
+                redundantLegacyWrappers.add(conversationKey(conversation));
+            }
+        }
+        canonical.removeIf(conversation -> redundantLegacyWrappers.contains(conversationKey(conversation)));
+        return canonical;
+    }
+
+    private static boolean preferConversation(
+            ConversationSummary candidate,
+            ConversationSummary previous) {
+        boolean candidateNative = !"kompile".equals(candidate.source());
+        boolean previousNative = !"kompile".equals(previous.source());
+        if (candidateNative != previousNative) {
+            return candidateNative;
+        }
+        return candidate.lastModifiedTimestamp() > previous.lastModifiedTimestamp();
+    }
+
+    private static boolean isLegacySyntheticWrapper(
+            ConversationSummary conversation,
+            Map<String, String> nativeSessionIds) {
+        String nativeSessionId = nativeSessionIds.get(conversation.sessionId());
+        if (!"kompile".equals(conversation.source())
+                || (nativeSessionId != null && !nativeSessionId.isBlank())
+                || isStandardKompileChatSession(conversation.sessionId(), conversation.source(),
+                conversation.agent(), nativeSessionId)) {
+            return false;
+        }
+        return isSyntheticWrapperId(conversation.sessionId());
+    }
+
+    private static boolean hasUniqueNearbyNativeSession(
+            ConversationSummary wrapper,
+            List<ConversationSummary> conversations) {
+        if (wrapper.lastModifiedTimestamp() <= 0) {
+            return false;
+        }
+
+        long closestDelta = Long.MAX_VALUE;
+        int closestCount = 0;
+        for (ConversationSummary candidate : conversations) {
+            if ("kompile".equals(candidate.source())
+                    || !Objects.equals(wrapper.agent(), candidate.agent())
+                    || candidate.lastModifiedTimestamp() <= 0) {
+                continue;
+            }
+            long delta = Math.abs(wrapper.lastModifiedTimestamp() - candidate.lastModifiedTimestamp());
+            if (delta > LEGACY_WRAPPER_DEDUP_WINDOW_MILLIS) {
+                continue;
+            }
+            if (delta < closestDelta) {
+                closestDelta = delta;
+                closestCount = 1;
+            } else if (delta == closestDelta) {
+                closestCount++;
+            }
+        }
+        return closestCount == 1;
+    }
+
+    private static String conversationKey(ConversationSummary conversation) {
+        return conversation.source() + "\u0000" + conversation.sessionId();
+    }
+
+    static boolean isProviderBackedSyntheticWrapper(String sessionId, String normalizedAgent) {
+        if (!isSyntheticWrapperId(sessionId)) {
+            return false;
+        }
+        return switch (normalizedAgent) {
+            case "claude", "codex", "gemini", "opencode", "qwen", "pi" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isSyntheticWrapperId(String sessionId) {
+        if (sessionId == null) {
+            return false;
+        }
+        String normalized = sessionId.toLowerCase(Locale.ROOT);
+        return normalized.startsWith("emulated-")
+                || normalized.startsWith("passthrough-")
+                || normalized.startsWith("managed-")
+                || normalized.startsWith("enforcer-")
+                || normalized.startsWith("cli-");
+    }
+
+    /**
+     * Distinguish standard Kompile chat from passthrough wrappers. A native session
+     * id describes the transport, not the harness: standard Claude chat records one
+     * too. Prefer the session's saved chat mode; legacy transcripts use the Kompile
+     * role and wrapper prefix to distinguish their harness.
+     */
+    public static boolean isStandardKompileChatSession(String sessionId, String source,
+                                                        String agent, String nativeSessionId) {
+        if (sessionId == null || !"kompile".equalsIgnoreCase(source)) {
+            return false;
+        }
+        String normalizedSessionId = sessionId.trim().toLowerCase(Locale.ROOT);
+        if (normalizedSessionId.isEmpty()
+                || normalizedSessionId.contains("subagent-")
+                || normalizedSessionId.startsWith("emulated-")
+                || normalizedSessionId.startsWith("passthrough-")
+                || normalizedSessionId.startsWith("managed-")
+                || normalizedSessionId.startsWith("enforcer-")) {
+            return false;
+        }
+        if (sessionId.matches("[A-Za-z0-9_-]+")) {
+            var saved = ai.kompile.cli.main.chat.config.ChatConfig.loadSession(sessionId);
+            if (saved != null) {
+                return "standard".equalsIgnoreCase(saved.getChatMode());
+            }
+        }
+        String normalizedAgent = agent == null ? "" : agent.trim().toLowerCase(Locale.ROOT);
+        return switch (normalizedAgent) {
+            case "claude", "codex", "gemini", "opencode", "qwen", "pi" -> false;
+            default -> true;
+        };
+    }
+
+    static boolean isResumableKompileSession(String sessionId) {
+        return sessionId != null
+                && !sessionId.toLowerCase(Locale.ROOT).contains("subagent-");
+    }
+
+    /**
+     * Derive a title from legacy prompt content without clipping it.
      * Returns empty string if no usable title can be derived (callers use sessionId as fallback).
      */
     private String formatTitle(String title) {
@@ -769,10 +1109,6 @@ public class ResumeTool implements CliTool {
         if (newlineIdx > 0) {
             cleaned = cleaned.substring(0, newlineIdx).trim();
         }
-        // Truncate to 60 chars
-        if (cleaned.length() > 60) {
-            cleaned = cleaned.substring(0, 57) + "...";
-        }
         return cleaned;
     }
 
@@ -801,6 +1137,7 @@ public class ResumeTool implements CliTool {
         if (lower.contains("gemini")) return "gemini";
         if (lower.contains("qwen")) return "qwen";
         if (lower.contains("opencode") || lower.contains("open-code")) return "opencode";
+        if (lower.equals("pi-cli") || lower.equals("pi") || lower.contains("pi-coding-agent")) return "pi";
         return lower;
     }
 
@@ -811,6 +1148,11 @@ public class ResumeTool implements CliTool {
      */
     private void loadExternalConversations(String source, String agentName) {
         try {
+            if (Set.of("claude-code", "opencode", "codex", "pi").contains(source)) {
+                loadAdapterConversations(source, agentName);
+                return;
+            }
+
             String homeDir = System.getProperty("user.home");
 
             switch (source) {
@@ -948,7 +1290,7 @@ public class ResumeTool implements CliTool {
                             List<Path> projectDirsToScan;
                             if (localOnly) {
                                 // Gemini uses SHA256(path) as project directory name
-                                String hash = sha256(currentWorkingDir);
+                                String hash = HashUtils.sha256Hex(currentWorkingDir);
                                 Path matchDir = tmpDir.resolve(hash);
                                 projectDirsToScan = Files.isDirectory(matchDir)
                                         ? List.of(matchDir) : List.of();
@@ -995,6 +1337,56 @@ public class ResumeTool implements CliTool {
             }
         } catch (Exception e) {
             // Silently skip sources that fail
+        }
+    }
+
+    /**
+     * Load provider-native resume entries through the same adapters used by transcript imports.
+     * This keeps native titles, canonical IDs, and root-session filtering consistent everywhere.
+     */
+    private void loadAdapterConversations(String source, String agentName) throws IOException {
+        Optional<ChatSourceAdapter> optionalAdapter = ChatSourceRegistry.getInstance().find(source);
+        if (optionalAdapter.isEmpty()) {
+            return;
+        }
+
+        ChatSourceAdapter adapter = optionalAdapter.get();
+        boolean nativeLocalScope = localOnly && adapter.isWorkingDirectoryScopeAuthoritative();
+        List<ChatSessionSummary> sessions = localOnly
+                ? adapter.list(Path.of(currentWorkingDir))
+                : adapter.list();
+        for (ChatSessionSummary summary : sessions) {
+            String sessionId = summary.sessionId();
+            if (sessionId == null || sessionId.isBlank()) {
+                continue;
+            }
+
+            String workingDirectory = summary.workingDirectory();
+            if ((workingDirectory == null || workingDirectory.isBlank()) && localOnly) {
+                try {
+                    workingDirectory = adapter.resolveWorkingDirectory(sessionId)
+                            .map(Path::toString)
+                            .orElse(null);
+                } catch (Exception ignore) {
+                }
+            }
+            if (localOnly && !nativeLocalScope
+                    && !cwdMatches(workingDirectory, currentWorkingDir)) {
+                continue;
+            }
+
+            long modified = summary.lastModifiedMillis();
+            String title = summary.title() == null ? "" : summary.title().trim();
+            allConversations.add(new ConversationSummary(
+                    sessionId,
+                    title,
+                    String.valueOf(modified),
+                    agentName.toLowerCase(Locale.ROOT),
+                    source,
+                    formatDate(modified),
+                    modified,
+                    summary.messageCount(),
+                    workingDirectory));
         }
     }
 
@@ -1151,7 +1543,7 @@ public class ResumeTool implements CliTool {
                 // Build O(1) index for allConversations persistence
                 Map<String, Integer> allConvoIndex = new HashMap<>();
                 for (int j = 0; j < allConversations.size(); j++) {
-                    allConvoIndex.put(allConversations.get(j).sessionId(), j);
+                    allConvoIndex.put(conversationKey(allConversations.get(j)), j);
                 }
 
                 // Load titles in parallel (file path lookup is O(1) via sessionFilePaths cache)
@@ -1168,12 +1560,9 @@ public class ResumeTool implements CliTool {
                 for (Map.Entry<Integer, String> entry : loadedTitles.entrySet()) {
                     int i = entry.getKey();
                     ConversationSummary convo = filteredConversations.get(i);
-                    ConversationSummary updated = new ConversationSummary(
-                            convo.sessionId(), entry.getValue(), convo.started(),
-                            convo.agent(), convo.source(), convo.lastModified(),
-                            convo.lastModifiedTimestamp());
+                ConversationSummary updated = convo.withTitle(entry.getValue());
                     filteredConversations.set(i, updated);
-                    Integer allIdx = allConvoIndex.get(convo.sessionId());
+                    Integer allIdx = allConvoIndex.get(conversationKey(convo));
                     if (allIdx != null) {
                         allConversations.set(allIdx, updated);
                     }
@@ -1242,14 +1631,33 @@ public class ResumeTool implements CliTool {
     }
 
     /**
+     * Return the numbered resume tabs. Kompile standard chat is a first-class
+     * resume target, so its tab remains visible even when transcript discovery
+     * returns no standard sessions yet.
+     */
+    static List<String> agentTabs(List<ConversationSummary> conversations) {
+        SortedSet<String> agents = new TreeSet<>();
+        agents.add(STANDARD_CHAT_AGENT);
+        if (conversations != null) {
+            conversations.stream()
+                    .map(ConversationSummary::agent)
+                    .filter(Objects::nonNull)
+                    .forEach(agents::add);
+        }
+        return List.copyOf(agents);
+    }
+
+    static String agentTabLabel(String agent) {
+        return STANDARD_CHAT_AGENT.equalsIgnoreCase(agent)
+                ? STANDARD_CHAT_TAB_LABEL
+                : agent;
+    }
+
+    /**
      * Set the agent filter based on the current tab index.
      */
     private void setFilterForCurrentTab() {
-        List<String> agents = allConversations.stream()
-                .map(ConversationSummary::agent)
-                .distinct()
-                .sorted()
-                .collect(Collectors.toList());
+        List<String> agents = agentTabs(allConversations);
         
         if (currentTab >= 0 && currentTab < agents.size()) {
             filterAgent = agents.get(currentTab);
@@ -1261,6 +1669,8 @@ public class ResumeTool implements CliTool {
      */
     private void refreshView() {
         applyFilters();
+        refreshPageGeometry();
+        syncPageWindow();
         loadTitlesForVisiblePage();
     }
 
@@ -1268,73 +1678,126 @@ public class ResumeTool implements CliTool {
      * Render the main view with tabs and conversation list.
      */
     private void renderMainView() {
-        terminal.writer().print("\033[2J\033[H"); // clear screen + cursor home
-        terminal.writer().println();
-
-        // Header
-        terminal.writer().println(BOLD + CYAN + "╔══════════════════════════════════════════════════════════╗" + RESET);
-        terminal.writer().println(BOLD + CYAN + "║" + WHITE + "           Kompile Conversation Resume Tool               " + CYAN + "║" + RESET);
-        terminal.writer().println(BOLD + CYAN + "╚══════════════════════════════════════════════════════════╝" + RESET);
-        terminal.writer().println();
-
-        // Tabs
+        refreshPageGeometry();
+        syncPageWindow();
+        loadTitlesForVisiblePage();
+        syncPageWindow();
+        terminal.writer().print("\033[r\033[2J\033[H");
+        printViewportLine(BOLD + CYAN + "Kompile Conversation Resume" + RESET);
         renderTabs();
-        terminal.writer().println();
-
-        // Filters info
-        terminal.writer().println(DIM + "Filters: " + RESET);
-        terminal.writer().println(DIM + "  Scope: " + RESET + GREEN
-                + (localOnly ? "local" : "all projects")
-                + RESET + DIM + (localOnly ? " (use 'all' for global)" : " (use 'local' to filter)") + RESET);
-        if (!searchQuery.isEmpty()) {
-            terminal.writer().println(DIM + "  Search: " + RESET + GREEN + searchQuery + RESET);
-        }
-        if (!filterAgent.isEmpty()) {
-            terminal.writer().println(DIM + "  Agent: " + RESET + GREEN + filterAgent + RESET);
-        }
-        if (!filterSource.isEmpty()) {
-            terminal.writer().println(DIM + "  Source: " + RESET + GREEN + filterSource + RESET);
-        }
-
-        // Sort info
-        String sortDirection = sortAscending ? "asc" : "desc";
-        terminal.writer().println(DIM + "  Sort: " + RESET + GREEN + sortField + " " + sortDirection + RESET);
-        terminal.writer().println();
-
-        // Conversation list
+        printViewportLine("Scope: " + (localOnly ? "local" : "all projects")
+                + " | Sort: " + sortField + (sortAscending ? " asc" : " desc"));
+        printViewportLine("Search: " + terminalSafe(searchQuery)
+                + " | Agent: " + terminalSafe(filterAgent)
+                + " | Source: " + terminalSafe(filterSource));
         renderConversationList();
-        terminal.writer().println();
-
-        // Pagination
         renderPagination();
-        terminal.writer().println();
-
-        // Commands
-        terminal.writer().println(DIM + "Commands: <agent#> (1-5) or tab <n> | search <query> | filter agent=<name> | sort <field> [asc|desc] | all | local | page <n> | view <id> | resume <id> [uuid] | next | prev | clear | q" + RESET);
-        terminal.writer().println();
+        printViewportLine(DIM + "next / prev / page <n> | search <text> | tab <n>" + RESET);
+        printViewportLine(DIM + "resume / view / expand <row|id> | h help | q back" + RESET);
         terminal.writer().flush();
+    }
+
+    private int viewportHeight() {
+        return terminal != null && terminal.getHeight() > 0 ? terminal.getHeight() : 24;
+    }
+
+    private int visiblePageSize = PAGE_SIZE;
+    private int pageEndLimit = Integer.MAX_VALUE;
+    private int renderedPageStart = 0;
+    private int renderedPageEnd = 0;
+
+    private int pageSize() {
+        return visiblePageSize;
+    }
+
+    private int pageCount() {
+        return Math.max(1, (filteredConversations.size() + pageSize() - 1) / pageSize());
+    }
+
+    private void refreshPageGeometry() {
+        visiblePageSize = Math.max(1, Math.min(PAGE_SIZE, (viewportHeight() - 14) / 4));
+        pageStart = filteredConversations.isEmpty()
+                ? 0
+                : Math.max(0, Math.min(pageStart, filteredConversations.size() - 1));
+        if (pageEndLimit <= pageStart) {
+            pageEndLimit = Integer.MAX_VALUE;
+        }
+    }
+
+    private int effectivePageEnd() {
+        int naturalEnd = Math.min(pageEndLimit, Math.min(pageStart + pageSize(), filteredConversations.size()));
+        int remaining = Math.max(1, viewportHeight() - 14);
+        int end = pageStart;
+        while (end < naturalEnd) {
+            int rows = conversationRowCount(filteredConversations.get(end));
+            // Always show one complete title. Oversized titles use native terminal
+            // scrollback (mouse tracking is disabled here), never silent truncation.
+            if (end > pageStart && rows > remaining) break;
+            remaining -= rows;
+            end++;
+        }
+        return end;
+    }
+
+    private int wrappedRows(String text) {
+        int width = terminal.getWidth() > 0 ? terminal.getWidth() : 80;
+        return Math.max(1, new org.jline.utils.AttributedString(terminalSafe(text))
+                .columnSplitLength(Math.max(1, width - 1)).size());
+    }
+
+    private int conversationRowCount(ConversationSummary conversation) {
+        return wrappedRows("  ▸99 " + java.util.Objects.toString(conversation.title(), "session"))
+                + wrappedRows("      " + wizardSessionIdentifier(conversation.sessionId(),
+                        nativeSessionIds.get(conversation.sessionId())) + "  " + conversation.agent()
+                        + "  " + conversation.lastModified());
+    }
+
+    private void syncPageWindow() {
+        int naturalEnd = Math.min(pageStart + pageSize(), filteredConversations.size());
+        if (pageEndLimit >= naturalEnd) {
+            pageEndLimit = Integer.MAX_VALUE;
+        }
+        renderedPageStart = pageStart;
+        renderedPageEnd = effectivePageEnd();
+    }
+
+    private void resetPage() {
+        pageStart = 0;
+        pageEndLimit = Integer.MAX_VALUE;
+        renderedPageStart = 0;
+        renderedPageEnd = 0;
+    }
+
+    private void printViewportLine(String text) {
+        int width = terminal.getWidth() > 0 ? terminal.getWidth() : 80;
+        var line = org.jline.utils.AttributedString.fromAnsi(
+                text.replace('\n', ' ').replace('\r', ' ').replace('\t', ' '));
+        for (var row : line.columnSplitLength(Math.max(1, width - 1))) {
+            terminal.writer().println(row.toAnsi());
+        }
     }
 
     /**
      * Render tab bar for different agent groups with numbered selection.
      */
     private void renderTabs() {
-        Set<String> agents = allConversations.stream()
-                .map(ConversationSummary::agent)
-                .collect(Collectors.toSet());
-
-        List<String> sortedAgents = agents.stream().sorted().collect(Collectors.toList());
+        List<String> agents = agentTabs(allConversations);
+        StringBuilder tabs = new StringBuilder();
         int tabIndex = 0;
-        for (String agent : sortedAgents) {
-            String tabLabel = agent.length() > 14 ? agent.substring(0, 14) : agent;
+        for (String agent : agents) {
+            String displayLabel = terminalSafe(agentTabLabel(agent));
+            String tabLabel = displayLabel.length() > 14
+                    ? displayLabel.substring(0, 14)
+                    : displayLabel;
             if (tabIndex == currentTab) {
-                terminal.writer().print(BOLD + GREEN + " [" + (tabIndex + 1) + " " + tabLabel + "]" + RESET + " ");
+                tabs.append(BOLD).append(GREEN).append(" [").append(tabIndex + 1).append(" ")
+                        .append(tabLabel).append("]").append(RESET).append(" ");
             } else {
-                terminal.writer().print(DIM + (tabIndex + 1) + " " + tabLabel + DIM + "  " + RESET);
+                tabs.append(DIM).append(tabIndex + 1).append(" ").append(tabLabel).append("  ").append(RESET);
             }
             tabIndex++;
         }
-        terminal.writer().println();
+        printViewportLine(tabs.toString());
     }
 
     /**
@@ -1342,32 +1805,209 @@ public class ResumeTool implements CliTool {
      * Lazily loads titles for external conversations on the visible page only.
      */
     private void renderConversationList() {
-        int start = currentPage * PAGE_SIZE;
-        int end = Math.min(start + PAGE_SIZE, filteredConversations.size());
+        int start = renderedPageStart;
+        int end = renderedPageEnd;
 
         if (start >= filteredConversations.size()) {
-            terminal.writer().println(YELLOW + "  No conversations to display." + RESET);
+            printViewportLine(YELLOW + "  No conversations to display." + RESET);
             return;
         }
 
-        // Header - show title instead of ID
-        terminal.writer().println(BOLD + "  #" + DIM + "  Title" + " ".repeat(54) + "Agent" + " ".repeat(14) + "Date" + RESET);
-        terminal.writer().println(DIM + "  " + "─".repeat(100) + RESET);
+        printViewportLine(BOLD + "  # Title / Session ID / Agent / Date" + RESET);
+        printViewportLine(DIM + "  " + "─".repeat(Math.max(1, (terminal.getWidth() > 0 ? terminal.getWidth() : 80) - 3)) + RESET);
 
-        // Conversations - load titles lazily for external conversations on this page only
+        int listRows = 0;
+        for (int i = start; i < end; i++) listRows += conversationRowCount(filteredConversations.get(i));
+        int detailBudget = Math.max(0, viewportHeight() - 14 - listRows);
+
         for (int i = start; i < end; i++) {
-            ConversationSummary convo = filteredConversations.get(i);
-            int num = i - start + 1;
-            String title = convo.title() != null && !convo.title().isEmpty() ? convo.title() :
-                    convo.agent() + " session " + convo.sessionId().substring(0, Math.min(8, convo.sessionId().length()));
-            String titleDisplay = title.length() > 60 ? title.substring(0, 57) + "..." : title;
-            String agentDisplay = convo.agent().length() > 14 ? convo.agent().substring(0, 14) : convo.agent();
-            String dateDisplay = convo.lastModified() != null ? convo.lastModified() : "";
+            ConversationSummary conversation = filteredConversations.get(i);
+            int number = i - start + 1;
+            String key = conversationKey(conversation);
+            boolean expanded = expandedConversationKeys.contains(key);
+            String title = conversation.title() == null || conversation.title().isBlank()
+                    ? conversation.agent() + " session"
+                    : conversation.title();
+            String marker = expanded ? "▾" : "▸";
+            String color = number % 2 == 0 ? WHITE : DIM;
 
-            String color = (num % 2 == 0) ? WHITE : DIM;
-            terminal.writer().println(color + String.format("  %2d %-60s  %-14s  %s",
-                    num, titleDisplay, agentDisplay, dateDisplay) + RESET);
+            printViewportLine(color + String.format("  %s%2d %s", marker, number, terminalSafe(title)) + RESET);
+            printViewportLine(DIM + "      " + wizardSessionIdentifier(
+                    conversation.sessionId(), nativeSessionIds.get(conversation.sessionId()))
+                    + "  " + terminalSafe(conversation.agent()) + "  "
+                    + terminalSafe(conversation.lastModified()) + RESET);
+
+            if (expanded && detailBudget > 0) {
+                detailBudget -= renderExpandedConversation(conversation, detailBudget);
+            }
         }
+    }
+
+    private void toggleConversationExpansion(String selection) {
+        ConversationSummary conversation = resolveConversationSummary(selection);
+        if (conversation == null) {
+            terminal.writer().println(RED + "Invalid selection — use a visible row number or session ID." + RESET);
+            terminal.writer().flush();
+            return;
+        }
+
+        String key = conversationKey(conversation);
+        if (!expandedConversationKeys.remove(key)) {
+            expandedConversationKeys.add(key);
+        }
+    }
+
+    private ConversationSummary resolveConversationSummary(String selection) {
+        try {
+            int displayNumber = Integer.parseInt(selection);
+            int index = renderedPageStart + displayNumber - 1;
+            if (displayNumber > 0 && index >= renderedPageStart && index < renderedPageEnd) {
+                return filteredConversations.get(index);
+            }
+            return null;
+        } catch (NumberFormatException ignore) {
+        }
+
+        ConversationSummary exact = findUniqueIdentifierMatch(
+                filteredConversations, selection, IdentifierMatch.EXACT);
+        return exact != null
+                ? exact
+                : findUniqueIdentifierMatch(
+                        filteredConversations, selection, IdentifierMatch.PREFIX);
+    }
+
+    private int renderExpandedConversation(ConversationSummary conversation, int budget) {
+        String displayId = displaySessionIdentifier(conversation);
+        List<String> details = new ArrayList<>(expandedMetadataLines(
+                displayId,
+                conversation.sessionId(),
+                conversation.source(),
+                conversation.messageCount(),
+                conversation.workingDirectory()));
+
+        List<String> preview = previewCache.computeIfAbsent(
+                conversationKey(conversation),
+                ignored -> loadConversationPreview(conversation));
+        details.addAll(preview);
+        int count = Math.min(details.size(), budget);
+        for (int i = 0; i < count; i++) {
+            String line = i == count - 1 && details.size() > budget
+                    ? "… use view <row> for the full conversation" : details.get(i);
+            printViewportLine(DIM + "       " + terminalSafe(line) + RESET);
+        }
+        return count;
+    }
+
+    static List<String> expandedMetadataLines(
+            String displayId,
+            String transcriptId,
+            String source,
+            int messageCount,
+            String workingDirectory) {
+        String identifier = displayId == null || displayId.isBlank() ? "unknown" : displayId;
+        String count = messageCount < 0 ? "unknown" : Integer.toString(messageCount);
+        String directory = workingDirectory == null || workingDirectory.isBlank()
+                ? "unknown"
+                : workingDirectory;
+        String sourceName = source == null || source.isBlank() ? "unknown" : source;
+
+        List<String> lines = new ArrayList<>();
+        lines.add("Session ID / UUID: " + identifier);
+        if (transcriptId != null
+                && !transcriptId.isBlank()
+                && !Objects.equals(identifier, transcriptId)) {
+            lines.add("Kompile transcript ID: " + transcriptId);
+        }
+        lines.add("Source: " + sourceName
+                + "  ·  Messages: " + count
+                + "  ·  Working directory: " + directory);
+        return List.copyOf(lines);
+    }
+
+    private List<String> loadConversationPreview(ConversationSummary summary) {
+        try {
+            List<ChatHistory.Turn> turns;
+            if ("kompile".equals(summary.source())) {
+                turns = reader.readKompileSession(summary.sessionId());
+            } else {
+                turns = reader.readExternalSession(summary.source(), summary.sessionId());
+            }
+
+            List<String> preview = new ArrayList<>();
+            for (ChatHistory.Turn turn : turns) {
+                if (turn == null || turn.content() == null || turn.content().isBlank()) {
+                    continue;
+                }
+                String role = turn.role() == null ? "message" : turn.role().toLowerCase(Locale.ROOT);
+                if (!"user".equals(role) && !"assistant".equals(role)) {
+                    continue;
+                }
+                String content = turn.content().replaceAll("\\s+", " ").trim();
+                preview.add(role + ": " + truncateColumn(content, 104));
+                if (preview.size() == 3) {
+                    break;
+                }
+            }
+            return preview.isEmpty() ? List.of("(no user/assistant preview available)") : preview;
+        } catch (Exception e) {
+            return List.of("(preview unavailable: " + truncateColumn(
+                    e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(), 88) + ")");
+        }
+    }
+
+    private String displaySessionIdentifier(ConversationSummary conversation) {
+        return nativeSessionIds.getOrDefault(conversation.sessionId(), conversation.sessionId());
+    }
+
+    static String wizardSessionIdentifier(String transcriptId, String nativeSessionId) {
+        String identifier = nativeSessionId == null || nativeSessionId.isBlank()
+                ? transcriptId
+                : nativeSessionId;
+        return fitSessionIdentifier(identifier, 36);
+    }
+
+    static String fitSessionIdentifier(String sessionId, int width) {
+        if (sessionId == null) {
+            return "";
+        }
+        String safeSessionId = terminalSafe(sessionId);
+        if (safeSessionId.length() <= width) {
+            return safeSessionId;
+        }
+        if (width < 5) {
+            return safeSessionId.substring(0, width);
+        }
+        int prefixLength = (width - 1) / 2;
+        int suffixLength = width - prefixLength - 1;
+        return safeSessionId.substring(0, prefixLength)
+                + "…"
+                + safeSessionId.substring(safeSessionId.length() - suffixLength);
+    }
+
+    private static String truncateColumn(String value, int width) {
+        String safeValue = terminalSafe(value);
+        if (safeValue.length() <= width) {
+            return safeValue;
+        }
+        if (width <= 3) {
+            return safeValue.substring(0, width);
+        }
+        return safeValue.substring(0, width - 3) + "...";
+    }
+
+    private static String terminalSafe(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        StringBuilder safe = new StringBuilder(value.length());
+        value.codePoints().forEach(codePoint -> {
+            if (codePoint == '\n' || codePoint == '\r' || codePoint == '\t') {
+                safe.append(' ');
+            } else if (!Character.isISOControl(codePoint)) {
+                safe.appendCodePoint(codePoint);
+            }
+        });
+        return safe.toString();
     }
 
     /**
@@ -1375,8 +2015,8 @@ public class ResumeTool implements CliTool {
      * Called after filtering to populate titles for display.
      */
     private void loadTitlesForVisiblePage() {
-        int start = currentPage * PAGE_SIZE;
-        int end = Math.min(start + PAGE_SIZE, filteredConversations.size());
+        int start = pageStart;
+        int end = effectivePageEnd();
 
         // Collect page items needing titles
         List<Integer> needTitles = new ArrayList<>();
@@ -1391,19 +2031,16 @@ public class ResumeTool implements CliTool {
         // Build O(1) index for allConversations persistence
         Map<String, Integer> allConvoIndex = new HashMap<>();
         for (int j = 0; j < allConversations.size(); j++) {
-            allConvoIndex.put(allConversations.get(j).sessionId(), j);
+            allConvoIndex.put(conversationKey(allConversations.get(j)), j);
         }
 
         // Load titles (small batch — up to PAGE_SIZE items)
         for (int i : needTitles) {
             ConversationSummary convo = filteredConversations.get(i);
             String title = loadTitleForConversation(convo.sessionId(), convo.source());
-            ConversationSummary updated = new ConversationSummary(
-                    convo.sessionId(), title, convo.started(),
-                    convo.agent(), convo.source(), convo.lastModified(),
-                    convo.lastModifiedTimestamp());
+            ConversationSummary updated = convo.withTitle(title);
             filteredConversations.set(i, updated);
-            Integer allIdx = allConvoIndex.get(convo.sessionId());
+            Integer allIdx = allConvoIndex.get(conversationKey(convo));
             if (allIdx != null) {
                 allConversations.set(allIdx, updated);
             }
@@ -1414,11 +2051,16 @@ public class ResumeTool implements CliTool {
      * Render pagination controls.
      */
     private void renderPagination() {
-        int totalPages = (int) Math.ceil((double) filteredConversations.size() / PAGE_SIZE);
-        int currentPageNum = currentPage + 1;
-
-        terminal.writer().println(DIM + String.format("  Page %d of %d (%d conversations)",
-                currentPageNum, totalPages, filteredConversations.size()) + RESET);
+        int totalPages = pageCount();
+        int total = filteredConversations.size();
+        if (total == 0 || (pageEndLimit == Integer.MAX_VALUE && renderedPageStart % pageSize() == 0)) {
+            int currentPageNum = total == 0 ? 1 : renderedPageStart / pageSize() + 1;
+            printViewportLine(DIM + String.format("  Page %d of %d (%d conversations)",
+                    currentPageNum, totalPages, total) + RESET);
+            return;
+        }
+        printViewportLine(DIM + String.format("  Showing %d-%d of %d conversations",
+                renderedPageStart + 1, renderedPageEnd, total) + RESET);
     }
 
     /**
@@ -1428,11 +2070,7 @@ public class ResumeTool implements CliTool {
     private void switchTab(String tabStr) {
         try {
             int displayNum = Integer.parseInt(tabStr);
-            List<String> agents = allConversations.stream()
-                    .map(ConversationSummary::agent)
-                    .distinct()
-                    .sorted()
-                    .collect(Collectors.toList());
+            List<String> agents = agentTabs(allConversations);
 
             // Convert 1-based display number to 0-based index
             int tabIndex = displayNum - 1;
@@ -1440,7 +2078,7 @@ public class ResumeTool implements CliTool {
             if (tabIndex >= 0 && tabIndex < agents.size()) {
                 filterAgent = agents.get(tabIndex);
                 currentTab = tabIndex;
-                currentPage = 0;
+                resetPage();
                 refreshView();
             } else {
                 terminal.writer().println(RED + "Invalid tab number: " + displayNum + " (1-" + agents.size() + ")" + RESET);
@@ -1461,7 +2099,7 @@ public class ResumeTool implements CliTool {
         } else {
             terminal.writer().println(RED + "Unknown filter type. Use: agent=<name> or source=<name>" + RESET);
         }
-        currentPage = 0;
+        resetPage();
         refreshView();
     }
 
@@ -1504,7 +2142,7 @@ public class ResumeTool implements CliTool {
                 return;
         }
 
-        currentPage = 0;
+        resetPage();
         refreshView();
     }
 
@@ -1517,7 +2155,7 @@ public class ResumeTool implements CliTool {
         currentTab = 0;
         sortField = "date";
         sortAscending = false;
-        currentPage = 0;
+        resetPage();
         setFilterForCurrentTab();
         refreshView();
     }
@@ -1527,8 +2165,9 @@ public class ResumeTool implements CliTool {
      */
     private void goToPage(String pageStr) {
         try {
+            refreshPageGeometry();
             int pageNum = Integer.parseInt(pageStr);
-            int totalPages = (int) Math.ceil((double) filteredConversations.size() / PAGE_SIZE);
+            int totalPages = pageCount();
             
             if (pageNum < 1) {
                 pageNum = 1;
@@ -1536,7 +2175,9 @@ public class ResumeTool implements CliTool {
                 pageNum = totalPages;
             }
             
-            currentPage = pageNum - 1; // Convert 1-based to 0-based
+            pageStart = (pageNum - 1) * pageSize();
+            pageEndLimit = Integer.MAX_VALUE;
+            syncPageWindow();
             loadTitlesForVisiblePage();
         } catch (NumberFormatException e) {
             terminal.writer().println(RED + "Invalid page number: " + pageStr + RESET);
@@ -1548,9 +2189,14 @@ public class ResumeTool implements CliTool {
      * Navigate to next page.
      */
     private void nextPage() {
-        int totalPages = (int) Math.ceil((double) filteredConversations.size() / PAGE_SIZE);
-        if (currentPage < totalPages - 1) {
-            currentPage++;
+        refreshPageGeometry();
+        int nextStart = renderedPageEnd > renderedPageStart
+                ? renderedPageEnd
+                : Math.min(pageStart + pageSize(), filteredConversations.size());
+        if (nextStart < filteredConversations.size()) {
+            pageStart = nextStart;
+            pageEndLimit = Integer.MAX_VALUE;
+            syncPageWindow();
             loadTitlesForVisiblePage();
         }
     }
@@ -1559,8 +2205,21 @@ public class ResumeTool implements CliTool {
      * Navigate to previous page.
      */
     private void prevPage() {
-        if (currentPage > 0) {
-            currentPage--;
+        refreshPageGeometry();
+        int currentStart = renderedPageStart > 0 ? renderedPageStart : pageStart;
+        if (currentStart > 0) {
+            // Fill backwards so wrapped titles cannot leave a gap before the current page.
+            int start = currentStart;
+            int remaining = Math.max(1, viewportHeight() - 14);
+            while (start > 0 && currentStart - start < pageSize()) {
+                int rows = conversationRowCount(filteredConversations.get(start - 1));
+                if (start < currentStart && rows > remaining) break;
+                remaining -= rows;
+                start--;
+            }
+            pageStart = start;
+            pageEndLimit = currentStart;
+            syncPageWindow();
             loadTitlesForVisiblePage();
         }
     }
@@ -1673,17 +2332,17 @@ public class ResumeTool implements CliTool {
         try {
             // Find the conversation summary to get the source, and lazily load title
             String convoSource = "external";
+            String convoAgent = "";
             String displayTitle = sessionId;
-            for (ConversationSummary cs : allConversations) {
-                if (cs.sessionId().equals(sessionId)) {
-                    convoSource = cs.source();
-                    if (cs.title() != null && !cs.title().isEmpty()) {
-                        displayTitle = cs.title();
-                    } else {
-                        // Lazy load title for external conversations
-                        displayTitle = loadTitleForConversation(sessionId, convoSource);
-                    }
-                    break;
+            ConversationSummary summary = findConversationSummaryForExplicitId(sessionId);
+            if (summary != null) {
+                convoSource = summary.source();
+                convoAgent = summary.agent();
+                if (summary.title() != null && !summary.title().isEmpty()) {
+                    displayTitle = summary.title();
+                } else {
+                    // Lazy load title for external conversations
+                    displayTitle = loadTitleForConversation(sessionId, convoSource);
                 }
             }
 
@@ -1738,11 +2397,21 @@ public class ResumeTool implements CliTool {
             terminal.writer().println();
 
             if (choice.trim().equals("1")) {
-                // Option 1: Resume normally — same agent, use native resume directly
+                String nativeSessionId = resolveUnderlyingNativeSessionId(sessionId, convoAgent);
+                if (isStandardKompileChatSession(sessionId, conversation.source(),
+                        convoAgent, nativeSessionId)) {
+                    launchStandardChatResume(sessionId, conversation.workingDirectory());
+                    return;
+                }
+
+                // Native/passthrough session: resume with the same underlying CLI agent.
+                // For kompile-stored wrappers the original agent is recorded on the summary.
+                String sourceAgent = "kompile".equals(conversation.source()) && isKnownAgent(convoAgent)
+                        ? convoAgent
+                        : determineAgentFromSource(conversation.source());
                 String agent = (selectedAgent != null && !selectedAgent.isBlank())
                         ? selectedAgent
-                        : determineAgentFromSource(conversation.source());
-                String sourceAgent = determineAgentFromSource(conversation.source());
+                        : sourceAgent;
 
                 // Same agent → skip export, just launch with native resume flag
                 if (targetUuid == null && sourceAgent.equals(agent)) {
@@ -1763,7 +2432,9 @@ public class ResumeTool implements CliTool {
 
             if (choice.trim().equals("2")) {
                 // Option 2: Resume with different agent
-                String currentAgent = determineAgentFromSource(conversation.source());
+                String currentAgent = "kompile".equals(conversation.source()) && isKnownAgent(convoAgent)
+                        ? convoAgent
+                        : determineAgentFromSource(conversation.source());
                 String agent = lineReader.readLine("Target agent (current: " + currentAgent + ") [claude]: ");
                 if (agent.isEmpty()) {
                     agent = "claude";
@@ -1775,7 +2446,9 @@ public class ResumeTool implements CliTool {
 
             if (choice.trim().equals("3")) {
                 // Option 3: Resume with specific UUID
-                String currentAgent = determineAgentFromSource(conversation.source());
+                String currentAgent = "kompile".equals(conversation.source()) && isKnownAgent(convoAgent)
+                        ? convoAgent
+                        : determineAgentFromSource(conversation.source());
                 String agent = lineReader.readLine("Target agent (current: " + currentAgent + ") [claude]: ");
                 if (agent.isEmpty()) {
                     agent = "claude";
@@ -1821,8 +2494,56 @@ public class ResumeTool implements CliTool {
                 return "qwen";
             case "opencode":
                 return "opencode";
+            case "pi":
+            case "pi-cli":
+                return "pi";
             default:
                 return "claude";
+        }
+    }
+
+    /**
+     * True when the name is a concrete agent we know how to launch (as opposed to
+     * "unknown" or a server-side model label recorded on old kompile sessions).
+     */
+    private boolean isKnownAgent(String agent) {
+        if (agent == null) return false;
+        return switch (agent) {
+            case "claude", "codex", "gemini", "qwen", "opencode", "pi" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Map a kompile-stored session ({@code passthrough-}/{@code emulated-} ids) to the
+     * underlying agent's real session id. Returns null when the session never recorded
+     * one (e.g. the transcript harvest failed), in which case native resume is impossible.
+     */
+    private String resolveUnderlyingNativeSessionId(String sessionId, String agent) {
+        String cached = nativeSessionIds.get(sessionId);
+        if (cached != null) return cached;
+        return ChatHistory.resolveNativeSessionId(sessionId, agent);
+    }
+
+    /**
+     * Best-effort lookup of the working directory the native session actually ran in,
+     * so {@code claude --resume <id>} finds the session in its own project directory.
+     */
+    private Path resolveNativeWorkingDirectory(String agent, String nativeSessionId) {
+        String source = switch (agent.toLowerCase()) {
+            case "claude", "claude-code" -> "claude-code";
+            case "codex" -> "codex";
+            case "qwen" -> "qwen";
+            case "opencode" -> "opencode";
+            case "gemini" -> "gemini";
+            case "pi", "pi-cli" -> "pi";
+            default -> null;
+        };
+        if (source == null) return null;
+        try {
+            return ConversationReader.resolveExternalWorkingDirectory(source, nativeSessionId);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -1839,40 +2560,78 @@ public class ResumeTool implements CliTool {
                     ? workingDirectory
                     : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
 
+            // Kompile-stored sessions (passthrough-*/emulated-*) carry a synthetic id the
+            // native agent knows nothing about. Resume with the harvested underlying agent
+            // session id instead; if none was ever recorded, export into a fresh native
+            // session rather than handing the agent an id it will reject.
+            String nativeSessionId = sessionId;
+            String nativeLaunchToken = sessionId;
+            boolean nativeResumeCapable = switch (agent.toLowerCase()) {
+                case "claude", "claude-code", "codex", "qwen", "opencode", "gemini", "pi", "pi-cli" -> true;
+                default -> false;
+            };
+            if (nativeResumeCapable && ChatHistory.exists(sessionId)) {
+                String resolved = resolveUnderlyingNativeSessionId(sessionId, agent);
+                if (resolved != null && !resolved.isBlank()) {
+                    nativeSessionId = resolved;
+                    terminal.writer().println(DIM + "  Underlying " + agent + " session: " + nativeSessionId + RESET);
+                    // Resume in the directory the native session actually ran in — agents
+                    // scope their session stores per project directory.
+                    Path nativeWorkDir = resolveNativeWorkingDirectory(agent, nativeSessionId);
+                    if (nativeWorkDir != null) {
+                        effectiveWorkDir = nativeWorkDir;
+                    }
+                }
+
+                // A Kompile transcript is the recovery source of truth. Probe the vendor's
+                // own store first, then reconstruct only when the native record is absent.
+                LoadedConversation conv = loadConversation(sessionId);
+                NativeResumeCoordinator.Result ensured = NativeResumeCoordinator.ensure(
+                        sessionId, agent, nativeSessionId, conv.turns(), agent, effectiveWorkDir);
+                nativeSessionId = ensured.nativeSessionId();
+                nativeLaunchToken = ensured.launchToken();
+                effectiveWorkDir = ensured.workingDirectory();
+                if (ensured.recreated()) {
+                    terminal.writer().println(GREEN + "✓ Recreated missing native " + agent
+                            + " session " + nativeSessionId + RESET);
+                    terminal.writer().flush();
+                }
+            }
+
             // Build the native resume command for this agent
             List<String> agentCommand = new ArrayList<>();
             switch (agent.toLowerCase()) {
                 case "claude", "claude-code" -> {
                     agentCommand.add("claude");
                     agentCommand.add("--resume");
-                    agentCommand.add(sessionId);
+                    agentCommand.add(nativeSessionId);
                 }
                 case "codex" -> {
                     agentCommand.add("codex");
                     agentCommand.add("resume");
-                    agentCommand.add("--all");
-                    agentCommand.add(sessionId);
+                    agentCommand.add(nativeSessionId);
                     agentCommand.add("-C");
                     agentCommand.add(effectiveWorkDir.toString());
                 }
                 case "qwen" -> {
                     agentCommand.add("qwen");
                     agentCommand.add("--resume");
-                    agentCommand.add(sessionId);
+                    agentCommand.add(nativeSessionId);
                 }
                 case "opencode" -> {
                     agentCommand.add("opencode");
-                    agentCommand.add("-s");
-                    agentCommand.add(sessionId);
+                    agentCommand.add("--session");
+                    agentCommand.add(nativeSessionId);
+                }
+                case "pi", "pi-cli" -> {
+                    agentCommand.add("pi");
+                    agentCommand.add("--session");
+                    agentCommand.add(nativeSessionId);
                 }
                 case "gemini" -> {
-                    // Gemini uses index-based resume, not session ID — fall through to export path
-                    terminal.writer().println(YELLOW + "Gemini requires index-based resume — exporting instead." + RESET);
-                    terminal.writer().flush();
-                    // launchAgentWithSession manages its own terminal lifecycle
-                    LoadedConversation conv = loadConversation(sessionId);
-                    launchAgentWithSession(conv, agent, null);
-                    return;
+                    agentCommand.add("gemini");
+                    agentCommand.add("--resume");
+                    agentCommand.add(nativeLaunchToken);
                 }
                 case "kompile" -> {
                     // "kompile" target: launch managed TUI with original source agent
@@ -1887,21 +2646,24 @@ public class ResumeTool implements CliTool {
                 }
             }
 
-            // Add permission bypass flags
-            ai.kompile.cli.main.chat.agent.AgentFlagOverrides.addPermissionBypassFlags(
-                    agentCommand, agent, true, effectiveWorkDir);
-
-            // Inject MCP tools before launching — probe for running kompile-app (SSE),
-            // fall back to stdio if not found
-            String sseUrl = ai.kompile.cli.main.chat.McpUrlResolver.resolveOnce(null, 0);
-            try {
-                injectedSettingsFile = ai.kompile.cli.main.chat.mcp.McpToolInjection.injectTools(
-                        effectiveWorkDir, agent, sseUrl);
-            } catch (Exception e) {
-                terminal.writer().println(YELLOW + "Warning: Could not inject MCP tools: " + e.getMessage() + RESET);
+            // OpenCode only supports --dangerously-skip-permissions on `opencode run`,
+            // not on native TUI resume (`opencode --session <id>`).
+            if (supportsNativeResumePermissionBypass(agent)) {
+                ai.kompile.cli.main.chat.agent.AgentFlagOverrides.addPermissionBypassFlags(
+                        agentCommand, agent, true, effectiveWorkDir);
             }
 
-            String mcpMode = (sseUrl != null && !sseUrl.isBlank()) ? "sse" : "stdio";
+            // Configure MCP tools before launching. Codex, Claude Code, Qwen Code and OpenCode
+            // receive invocation-local config so concurrent resumes never race through a shared file.
+            String sseUrl = resolveResumeMcpSseUrl(agent);
+            try {
+                injectedSettingsFile = configureNativeResumeMcp(
+                        agentCommand, effectiveWorkDir, agent, sseUrl);
+            } catch (Exception e) {
+                terminal.writer().println(YELLOW + "Warning: Could not configure MCP tools: " + e.getMessage() + RESET);
+            }
+
+            String mcpMode = mcpModeForResume(agent, sseUrl);
             terminal.writer().println(DIM + "  MCP: " + mcpMode + RESET);
             terminal.writer().println(DIM + "  Command: " + String.join(" ", agentCommand) + RESET);
             terminal.writer().println();
@@ -1914,6 +2676,7 @@ public class ResumeTool implements CliTool {
             ProcessBuilder pb = new ProcessBuilder(agentCommand);
             pb.directory(effectiveWorkDir.toFile());
             pb.inheritIO();
+            McpToolInjection.applyLaunchEnvironment(pb.environment(), injectedSettingsFile);
             Process process = pb.start();
 
             boolean interrupted = false;
@@ -1930,7 +2693,7 @@ public class ResumeTool implements CliTool {
                 Thread.currentThread().interrupt();
             } finally {
                 // Always clean up MCP tools
-                ai.kompile.cli.main.chat.mcp.McpToolInjection.removeTools(injectedSettingsFile);
+                McpToolInjection.removeTools(injectedSettingsFile);
             }
 
             // Clean up terminal state after agent exits
@@ -1945,6 +2708,7 @@ public class ResumeTool implements CliTool {
             LineReader newLineReader = LineReaderBuilder.builder().terminal(newTerminal).build();
             this.terminal = newTerminal;
             this.lineReader = newLineReader;
+            disableTerminalMouseTracking(newTerminal);
             terminalClosed = false;
 
             newTerminal.writer().println();
@@ -1963,7 +2727,7 @@ public class ResumeTool implements CliTool {
             }
         } catch (Exception e) {
             // Clean up MCP tools on error path too
-            ai.kompile.cli.main.chat.mcp.McpToolInjection.removeTools(injectedSettingsFile);
+            McpToolInjection.removeTools(injectedSettingsFile);
 
             String errorMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             boolean restored = !terminalClosed || restoreTerminalAfterLaunchFailure();
@@ -1974,6 +2738,68 @@ public class ResumeTool implements CliTool {
                 try { lineReader.readLine(); } catch (Exception ignored) {}
             } else {
                 System.err.println("Error launching agent: " + errorMsg);
+            }
+        }
+    }
+
+    /** Resume a literal Kompile standard-chat transcript in the standard REPL. */
+    private void launchStandardChatResume(String sessionId, Path workingDirectory) {
+        boolean terminalClosed = false;
+        try {
+            // Resolve/refresh saved auth while the browser still owns its working TTY.
+            // Missing/revoked pins must not tear down the picker just to fail in ChatCommand.
+            var saved = ai.kompile.cli.main.chat.config.ChatConfig.loadSession(sessionId);
+            if (saved != null) {
+                saved.resolveRequestAuth();
+                if (!saved.isValid()) {
+                    throw new IllegalStateException("Saved chat configuration is incomplete. "
+                            + "Run kompile auth login or kompile chat --setup, then retry.");
+                }
+            }
+            terminal.writer().println(GREEN + "Resuming Kompile standard chat "
+                    + sessionId + "..." + RESET);
+            terminal.writer().flush();
+            terminal.close();
+            terminalClosed = true;
+
+            List<String> args = new ArrayList<>(List.of(
+                    "--resume", sessionId, "--mode", "standard"));
+            if (workingDirectory != null) {
+                args.add("--working-dir");
+                args.add(workingDirectory.toString());
+            }
+            int exitCode = new picocli.CommandLine(new ai.kompile.cli.main.chat.ChatCommand())
+                    .execute(args.toArray(String[]::new));
+            if (ai.kompile.cli.main.chat.SessionRestartLauncher.isRestartPending()) return;
+
+            Terminal newTerminal = TerminalBuilder.builder().system(true).build();
+            LineReader newLineReader = LineReaderBuilder.builder().terminal(newTerminal).build();
+            this.terminal = newTerminal;
+            this.lineReader = newLineReader;
+            disableTerminalMouseTracking(newTerminal);
+            terminalClosed = false;
+
+            newTerminal.writer().println();
+            newTerminal.writer().println(exitCode == 0
+                    ? GREEN + "✓ Standard chat ended" + RESET
+                    : RED + "Standard chat could not continue (exit code: " + exitCode
+                            + "). Returning to the resume browser." + RESET);
+            newTerminal.writer().println(DIM + "Press Enter to continue..." + RESET);
+            newTerminal.writer().flush();
+            try {
+                newLineReader.readLine();
+            } catch (UserInterruptException | EndOfFileException ignored) {
+            }
+        } catch (Exception e) {
+            String errorMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            boolean restored = !terminalClosed || restoreTerminalAfterLaunchFailure();
+            if (restored) {
+                terminal.writer().println(RED + "Error resuming standard chat: " + errorMsg + RESET);
+                terminal.writer().println(DIM + "Press Enter to return to the resume browser..." + RESET);
+                terminal.writer().flush();
+                try { lineReader.readLine(); } catch (UserInterruptException | EndOfFileException ignored) {}
+            } else {
+                System.err.println("Error resuming standard chat: " + errorMsg);
             }
         }
     }
@@ -2015,12 +2841,14 @@ public class ResumeTool implements CliTool {
             int exitCode = new picocli.CommandLine(
                     new ai.kompile.cli.main.chat.EmulatedPassthroughCommand())
                     .execute(args.toArray(new String[0]));
+            if (ai.kompile.cli.main.chat.SessionRestartLauncher.isRestartPending()) return;
 
             // Re-open terminal after managed UI exits
             Terminal newTerminal = TerminalBuilder.builder().system(true).build();
             LineReader newLineReader = LineReaderBuilder.builder().terminal(newTerminal).build();
             this.terminal = newTerminal;
             this.lineReader = newLineReader;
+            disableTerminalMouseTracking(newTerminal);
             terminalClosed = false;
 
             newTerminal.writer().println();
@@ -2068,8 +2896,22 @@ public class ResumeTool implements CliTool {
             // Export to agent's native format
             ConversationExporter.ExportResult exportResult;
             try {
+                CrossAgentResumeCompactor.TargetBudget targetBudget =
+                        CrossAgentResumeCompactor.targetBudget(
+                                agent,
+                                conversation.source(),
+                                conversation.workingDirectory());
+                CrossAgentResumeCompactor.Result compaction =
+                        CrossAgentResumeCompactor.compactToFit(conversation.turns(), targetBudget);
+                if (compaction.compacted()) {
+                    terminal.writer().println(YELLOW + "Compacted transcript for target context: "
+                            + compaction.tokensBefore() + " → " + compaction.tokensAfter()
+                            + " tokens (" + compaction.summarizedTurns() + " older turns, "
+                            + compaction.stages() + " stage" + (compaction.stages() == 1 ? "" : "s")
+                            + ", model " + targetBudget.modelId() + ")" + RESET);
+                }
                 exportResult = ConversationExporter.exportToAgent(
-                        conversation.turns(),
+                        compaction.turns(),
                         agent,
                         targetSessionId,
                         conversation.source(),
@@ -2090,14 +2932,28 @@ public class ResumeTool implements CliTool {
             terminal.writer().println();
             terminal.writer().flush();
 
-            // Inject MCP tools before launching — probe for running kompile-app (SSE),
-            // fall back to stdio if not found
+            // Track the CURRENT vendor on the source Kompile transcript: the next
+            // resume (especially --agent auto) must land on the vendor the
+            // conversation now lives in, not the one that created it.
+            if ("kompile".equalsIgnoreCase(conversation.source())
+                    && ChatHistory.exists(conversation.sessionId())) {
+                try {
+                    ChatHistory.recordAgent(conversation.sessionId(), agent);
+                    ChatHistory.recordNativeSessionId(conversation.sessionId(), exportResult.getSessionId());
+                } catch (Exception e) {
+                    terminal.writer().println(YELLOW + "Warning: Could not record resumed agent: "
+                            + e.getMessage() + RESET);
+                }
+            }
+
+            // Inject MCP tools before launching. Codex uses stdio config here;
+            // probing the HTTP app only slows the resume path and reports the wrong mode.
             Path agentWorkingDir = exportResult.getWorkingDirectory() != null
                     ? exportResult.getWorkingDirectory()
                     : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
-            String sseUrl = ai.kompile.cli.main.chat.McpUrlResolver.resolveOnce(null, 0);
+            String sseUrl = resolveResumeMcpSseUrl(agent);
             try {
-                injectedSettingsFile = ai.kompile.cli.main.chat.mcp.McpToolInjection.injectTools(
+                injectedSettingsFile = McpToolInjection.injectTools(
                         agentWorkingDir, agent, sseUrl);
             } catch (Exception e) {
                 terminal.writer().println(YELLOW + "Warning: Could not inject MCP tools: " + e.getMessage() + RESET);
@@ -2107,32 +2963,17 @@ public class ResumeTool implements CliTool {
             terminal.close();
             terminalClosed = true;
 
-            List<String> agentCommand = new ArrayList<>();
-            String[] resumeParts = exportResult.getResumeCommand().split("\\s+");
-            if (resumeParts.length == 0 || resumeParts[0].isEmpty()) {
+            List<String> agentCommand = buildAgentResumeCommand(agent, exportResult, injectedSettingsFile);
+            if (agentCommand.isEmpty()) {
                 throw new IllegalArgumentException("Resume command is empty for agent: " + agent);
             }
-            agentCommand.add(resumeParts[0]);
-            if (agent.toLowerCase().contains("codex") && exportResult.getWorkingDirectory() != null) {
-                agentCommand.add("-C");
-                agentCommand.add(exportResult.getWorkingDirectory().toString());
-            }
-            for (int i = 1; i < resumeParts.length; i++) {
-                String part = resumeParts[i];
-                if (!part.isEmpty()) {
-                    agentCommand.add(part);
-                }
-            }
-
-            // Add permission bypass flags via centralized overrides
-            ai.kompile.cli.main.chat.agent.AgentFlagOverrides.addPermissionBypassFlags(
-                    agentCommand, agent, true, exportResult.getWorkingDirectory());
 
             ProcessBuilder pb = new ProcessBuilder(agentCommand);
             if (exportResult.getWorkingDirectory() != null) {
                 pb.directory(exportResult.getWorkingDirectory().toFile());
             }
             pb.inheritIO();
+            McpToolInjection.applyLaunchEnvironment(pb.environment(), injectedSettingsFile);
             Process process = pb.start();
 
             boolean interrupted = false;
@@ -2149,7 +2990,7 @@ public class ResumeTool implements CliTool {
                 Thread.currentThread().interrupt();
             } finally {
                 // Always clean up MCP tools
-                ai.kompile.cli.main.chat.mcp.McpToolInjection.removeTools(injectedSettingsFile);
+                McpToolInjection.removeTools(injectedSettingsFile);
             }
 
             // Clean up terminal state after agent exits
@@ -2166,6 +3007,7 @@ public class ResumeTool implements CliTool {
             // Update our terminal and lineReader references for continued use
             this.terminal = newTerminal;
             this.lineReader = newLineReader;
+            disableTerminalMouseTracking(newTerminal);
             terminalClosed = false;
 
             newTerminal.writer().println();
@@ -2184,7 +3026,7 @@ public class ResumeTool implements CliTool {
             }
         } catch (Exception e) {
             // Clean up MCP tools on error path too
-            ai.kompile.cli.main.chat.mcp.McpToolInjection.removeTools(injectedSettingsFile);
+            McpToolInjection.removeTools(injectedSettingsFile);
 
             String errorMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             boolean restored = !terminalClosed || restoreTerminalAfterLaunchFailure();
@@ -2218,6 +3060,7 @@ public class ResumeTool implements CliTool {
             LineReader newLineReader = LineReaderBuilder.builder().terminal(newTerminal).build();
             this.terminal = newTerminal;
             this.lineReader = newLineReader;
+            disableTerminalMouseTracking(newTerminal);
             return true;
         } catch (IOException ioException) {
             return false;
@@ -2232,7 +3075,9 @@ public class ResumeTool implements CliTool {
         try {
             List<ChatHistory.Turn> turns = reader.readKompileSession(sessionId);
             if (turns != null && !turns.isEmpty()) {
-                return new LoadedConversation(sessionId, turns, "kompile", defaultWorkingDirectory);
+                Path workingDirectory = ChatHistory.resolveWorkingDirectory(sessionId)
+                        .orElse(defaultWorkingDirectory);
+                return new LoadedConversation(sessionId, turns, "kompile", workingDirectory);
             }
         } catch (Exception ignored) {
             // Fall through to external sources only if not a known kompile session.
@@ -2246,7 +3091,7 @@ public class ResumeTool implements CliTool {
         }
 
         IOException lastError = null;
-        for (String source : List.of("claude-code", "codex", "qwen", "opencode", "gemini")) {
+        for (String source : List.of("claude-code", "codex", "qwen", "opencode", "gemini", "pi")) {
             try {
                 List<ChatHistory.Turn> turns = reader.readExternalSession(source, sessionId);
                 if (turns == null || turns.isEmpty()) {
@@ -2438,23 +3283,6 @@ public class ResumeTool implements CliTool {
     }
 
     /**
-     * Compute SHA256 hex digest of a string (used for Gemini project hash matching).
-     */
-    private String sha256(String input) {
-        try {
-            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] hash = md.digest(input.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
-            for (byte b : hash) {
-                sb.append(String.format("%02x", b));
-            }
-            return sb.toString();
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new RuntimeException("SHA-256 not available", e);
-        }
-    }
-
-    /**
      * Load sessions from a Qwen chats directory.
      */
     private void loadQwenChatsDir(Path chatsDir, String agentName) {
@@ -2510,7 +3338,31 @@ public class ResumeTool implements CliTool {
             convoNode.put("title", convo.title());
             convoNode.put("agent", convo.agent());
             convoNode.put("source", convo.source());
+            boolean standardChat = isStandardKompileChatSession(
+                    convo.sessionId(), convo.source(), convo.agent(),
+                    nativeSessionIds.get(convo.sessionId()));
+            convoNode.put("session_type", standardChat
+                    ? "standard_chat"
+                    : ("kompile".equals(convo.source()) ? "managed_chat" : "provider_chat"));
+            if (standardChat) {
+                convoNode.put("resume_target", "kompile");
+                convoNode.put("resume_command",
+                        "kompile chat --resume " + convo.sessionId() + " --mode standard");
+            }
             convoNode.put("last_modified", convo.lastModified());
+            if (convo.messageCount() >= 0) {
+                convoNode.put("message_count", convo.messageCount());
+            }
+            if (convo.workingDirectory() != null && !convo.workingDirectory().isBlank()) {
+                convoNode.put("working_directory", convo.workingDirectory());
+            }
+            // Kompile session ids (passthrough-*/emulated-*) only name the local
+            // transcript — surface the underlying agent's real session id for callers
+            // that resume via the agent's own CLI.
+            String nativeId = nativeSessionIds.get(convo.sessionId());
+            if (!standardChat && nativeId != null) {
+                convoNode.put("native_session_id", nativeId);
+            }
         }
 
         return ToolResult.success("Search results", result.toString());
@@ -2567,7 +3419,7 @@ public class ResumeTool implements CliTool {
      */
     private ToolResult runResume(JsonNode params) {
         String sessionIdInput = params.has("session_id") ? params.get("session_id").asText() : "";
-        String agent = params.has("target_agent") ? params.get("target_agent").asText() : "claude";
+        String requestedAgent = params.has("target_agent") ? params.get("target_agent").asText() : "";
         String targetSessionId = params.has("target_session_id") ? params.get("target_session_id").asText() : null;
         boolean compact = params.has("compact") && params.get("compact").asBoolean(false);
         int compactRecentTurns = params.has("compact_recent_turns") ? params.get("compact_recent_turns").asInt(2) : 2;
@@ -2585,8 +3437,39 @@ public class ResumeTool implements CliTool {
                     "Otherwise, provide the full session UUID.");
         }
 
+        return resumeOne(sessionId, requestedAgent, targetSessionId, compact,
+                compactRecentTurns, compactMaxChars);
+    }
+
+    /**
+     * Produce the resume payload for exactly one session. Shared by the
+     * single-session 'resume' action and the batch 'resume_all' action so both
+     * return the same shape.
+     */
+    private ToolResult resumeOne(String sessionId, String requestedAgent, String targetSessionId,
+                                 boolean compact, int compactRecentTurns, int compactMaxChars) {
         try {
             LoadedConversation conversation = loadConversation(sessionId);
+            ConversationSummary listedConversation =
+                    findConversationSummaryForExplicitId(sessionId);
+            String nativeId = "kompile".equals(conversation.source())
+                    ? resolveUnderlyingNativeSessionId(
+                            sessionId, listedConversation == null ? null : listedConversation.agent())
+                    : null;
+            boolean standardChat = listedConversation != null
+                    && isStandardKompileChatSession(
+                    listedConversation.sessionId(), listedConversation.source(),
+                    listedConversation.agent(), nativeId);
+            String defaultAgent = standardChat ? "kompile"
+                    : (listedConversation != null
+                    && listedConversation.agent() != null
+                    && !listedConversation.agent().isBlank()
+                    && !"unknown".equalsIgnoreCase(listedConversation.agent())
+                    ? listedConversation.agent() : "claude");
+            String agent = requestedAgent == null || requestedAgent.isBlank()
+                    || "auto".equalsIgnoreCase(requestedAgent)
+                    ? defaultAgent
+                    : requestedAgent;
 
             // Export conversation turns as structured JSON
             List<ChatHistory.Turn> turns = conversation.turns();
@@ -2596,10 +3479,30 @@ public class ResumeTool implements CliTool {
             ObjectNode result = om.createObjectNode();
             result.put("session_id", sessionId);
             result.put("target_agent", agent);
+            result.put("session_type", standardChat ? "standard_chat" : "provider_or_managed_chat");
+            if (standardChat && "kompile".equalsIgnoreCase(agent)) {
+                result.put("resume_mode", "standard");
+                result.put("resume_command",
+                        "kompile chat --resume " + sessionId + " --mode standard");
+            }
             if (targetSessionId != null && !targetSessionId.isBlank()) {
                 result.put("target_session_id", targetSessionId);
             }
             result.put("source", conversation.source());
+            if (conversation.workingDirectory() != null) {
+                result.put("working_directory", conversation.workingDirectory().toString());
+            }
+            // For kompile-stored sessions, also report the underlying agent's real
+            // session id — the kompile id is invalid for native --resume/--session flags.
+            // Agent hint is null: the target agent may differ from the agent that ran
+            // the session, so normalize by id shape instead.
+            if (!standardChat && "kompile".equals(conversation.source())) {
+                if (nativeId != null && !nativeId.isBlank()) {
+                    result.put("native_session_id", nativeId);
+                    result.put("native_session_note",
+                            "Use native_session_id (not session_id) when resuming with the agent's own resume flags.");
+                }
+            }
             result.put("original_message_count", originalCount);
             result.put("compact", compact);
 
@@ -2660,6 +3563,152 @@ public class ResumeTool implements CliTool {
         } catch (Exception e) {
             return ToolResult.error("Resume error: " + e.getMessage());
         }
+    }
+
+    /**
+     * List the N most recent resumable sessions across all sources, newest first.
+     * Default N comes from {@code ~/.kompile/config/resume.json} (10 unless changed
+     * via {@code kompile resume-all --set-recent N}). Covers crashed sessions too —
+     * a crashed kompile chat still wrote its transcript, and its registry entry is
+     * flipped to exited via dead-PID refresh.
+     */
+    private ToolResult runRecent(JsonNode params) {
+        int limit = params.has("limit") && params.get("limit").asInt(0) > 0
+                ? params.get("limit").asInt()
+                : ResumeConfig.load().getRecentSessions();
+
+        refreshRecentSnapshot();
+
+        ObjectMapper om = JsonUtils.standardMapper();
+        ObjectNode result = om.createObjectNode();
+        result.put("limit", limit);
+        result.put("count", Math.min(limit, filteredConversations.size()));
+        result.put("hint", "Pass session_id to the 'resume' action to restore one session, " +
+                "or use 'resume_all' to restore every listed session in one call.");
+        var array = result.putArray("conversations");
+        for (int i = 0; i < filteredConversations.size() && i < limit; i++) {
+            ConversationSummary convo = filteredConversations.get(i);
+            ObjectNode convoNode = array.addObject();
+            convoNode.put("index", i + 1);
+            convoNode.put("session_id", convo.sessionId());
+            convoNode.put("title", convo.title());
+            convoNode.put("agent", convo.agent());
+            convoNode.put("source", convo.source());
+            boolean standardChat = isStandardKompileChatSession(
+                    convo.sessionId(), convo.source(), convo.agent(),
+                    nativeSessionIds.get(convo.sessionId()));
+            convoNode.put("session_type", standardChat
+                    ? "standard_chat"
+                    : ("kompile".equals(convo.source()) ? "managed_chat" : "provider_chat"));
+            if (standardChat) {
+                convoNode.put("resume_target", "kompile");
+                convoNode.put("resume_command",
+                        "kompile chat --resume " + convo.sessionId() + " --mode standard");
+            }
+            convoNode.put("last_modified", convo.lastModified());
+            if (convo.workingDirectory() != null && !convo.workingDirectory().isBlank()) {
+                convoNode.put("working_directory", convo.workingDirectory());
+            }
+            String nativeId = nativeSessionIds.get(convo.sessionId());
+            if (!standardChat && nativeId != null) {
+                convoNode.put("native_session_id", nativeId);
+            }
+        }
+
+        return ToolResult.success("Recent sessions", result.toString());
+    }
+
+    /**
+     * Batch-restore the N most recent sessions in one call. Each entry carries the
+     * same payload as the single-session 'resume' action (compacted by default so a
+     * large batch stays bounded) — one round trip instead of N sequential calls.
+     * A failing session reports an 'error' entry and never aborts the batch.
+     */
+    private ToolResult runResumeAll(JsonNode params) {
+        int limit = params.has("limit") && params.get("limit").asInt(0) > 0
+                ? params.get("limit").asInt()
+                : ResumeConfig.load().getRecentSessions();
+        String requestedAgent = params.has("target_agent") ? params.get("target_agent").asText() : "";
+        boolean compact = !params.has("compact") || params.get("compact").asBoolean(true);
+        int compactRecentTurns = params.has("compact_recent_turns") ? params.get("compact_recent_turns").asInt(2) : 2;
+        int compactMaxChars = params.has("compact_max_chars") ? params.get("compact_max_chars").asInt(4000) : 4000;
+
+        refreshRecentSnapshot();
+
+        ObjectMapper om = JsonUtils.standardMapper();
+        ObjectNode result = om.createObjectNode();
+        result.put("limit", limit);
+        result.put("compact", compact);
+        result.put("hint", "Each entry matches the single-session 'resume' payload; " +
+                "failed sessions report an 'error' field and never abort the batch.");
+
+        var array = result.putArray("sessions");
+        int restored = 0;
+        int failed = 0;
+        for (int i = 0; i < filteredConversations.size() && restored + failed < limit; i++) {
+            ConversationSummary convo = filteredConversations.get(i);
+            ToolResult one = resumeOne(convo.sessionId(), requestedAgent, null,
+                    compact, compactRecentTurns, compactMaxChars);
+            ObjectNode entry = array.addObject();
+            entry.put("session_id", convo.sessionId());
+            if (one.isError()) {
+                failed++;
+                entry.put("error", one.getOutput());
+                continue;
+            }
+            restored++;
+            try {
+                entry.set("payload", om.readTree(one.getOutput()));
+            } catch (Exception e) {
+                entry.put("error", "Could not parse resume payload: " + e.getMessage());
+            }
+        }
+
+        result.put("restored", restored);
+        result.put("failed", failed);
+        return ToolResult.success("Batch resume complete", result.toString());
+    }
+
+    /**
+     * Repair the session registry after a bad/corrupt shutdown. With
+     * {@code session_id}, force that one row back to resumable; without it,
+     * repair every stuck row — abandoned {@code resume-all} claims and
+     * dead-PID {@code running} rows. Genuinely live sessions are never touched.
+     */
+    private ToolResult runClearLocks(JsonNode params) {
+        String sessionId = params.has("session_id") && !params.get("session_id").asText().isBlank()
+                ? params.get("session_id").asText()
+                : null;
+        ObjectMapper om = JsonUtils.standardMapper();
+        ObjectNode result = om.createObjectNode();
+        try {
+            if (sessionId != null) {
+                boolean cleared = SessionRegistry.load().clearResumeLock(sessionId);
+                result.put("session_id", sessionId);
+                result.put("cleared", cleared);
+                if (!cleared) {
+                    result.put("hint", "No tracked session matches this ID; use action 'recent' to list IDs.");
+                    return ToolResult.error(result.toString());
+                }
+            } else {
+                result.put("repaired", SessionRegistry.load().clearAllResumeLocks());
+                result.put("hint", "Live sessions are never force-unlocked; use session_id to target one.");
+            }
+            return ToolResult.success("Lock repair complete", result.toString());
+        } catch (Exception e) {
+            return ToolResult.error("Could not clear transcript locks: " + e.getMessage());
+        }
+    }
+
+    private void refreshRecentSnapshot() {
+        localOnly = false;
+        loadAllConversations();
+        searchQuery = "";
+        filterAgent = "";
+        filterSource = "";
+        sortField = "date";
+        sortAscending = false;
+        applyFilters();
     }
 
     /**
@@ -2849,8 +3898,12 @@ public class ResumeTool implements CliTool {
      * For agents that use subcommands (like codex), permission bypass flags are
      * inserted BEFORE the subcommand so they are correctly positioned.
      * Returns the full command as a list suitable for ProcessBuilder.
+     *
+     * @param injectedSettingsFile the file {@code McpToolInjection.injectTools} returned,
+     *                             or null when no tools were injected
      */
-    private List<String> buildAgentResumeCommand(String agent, ConversationExporter.ExportResult exportResult) {
+    private List<String> buildAgentResumeCommand(String agent, ConversationExporter.ExportResult exportResult,
+                                                 Path injectedSettingsFile) {
         List<String> agentCommand = new ArrayList<>();
         String[] resumeParts = exportResult.getResumeCommand().split("\\s+");
         if (resumeParts.length == 0 || resumeParts[0].isEmpty()) {
@@ -2859,6 +3912,18 @@ public class ResumeTool implements CliTool {
 
         // Add executable
         agentCommand.add(resumeParts[0]);
+
+        // Pi loads MCP support as an extension rather than from the working-directory
+        // config alone, and Claude Code, Qwen Code and Codex read the config written for
+        // this launch. Keep those arguments before --session/other resume args.
+        try {
+            agentCommand.addAll(McpToolInjection.commandLineOverrides(
+                    exportResult.getWorkingDirectory() != null
+                            ? exportResult.getWorkingDirectory()
+                            : Path.of(System.getProperty("user.dir")), agent, injectedSettingsFile));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Could not provision Pi MCP adapter", e);
+        }
 
         // For agents where bypass flags must come before the subcommand,
         // insert them here (after executable, before remaining parts)
@@ -2884,12 +3949,58 @@ public class ResumeTool implements CliTool {
         }
 
         // For non-codex agents, append bypass flags at the end
-        if (!agentKey.contains("codex")) {
+        if (!agentKey.contains("codex") && supportsNativeResumePermissionBypass(agent)) {
             ai.kompile.cli.main.chat.agent.AgentFlagOverrides.addPermissionBypassFlags(
                     agentCommand, agent, true, exportResult.getWorkingDirectory());
         }
 
         return agentCommand;
+    }
+
+    private boolean supportsNativeResumePermissionBypass(String agent) {
+        return agent == null || !agent.toLowerCase(Locale.ROOT).contains("opencode");
+    }
+
+    /**
+     * Configure MCP access for a native resume. Codex's, Claude Code's, Qwen Code's and
+     * OpenCode's configs are process-local because rewriting a shared config races with
+     * concurrent Kompile processes. An OpenCode launch also needs
+     * {@link McpToolInjection#applyLaunchEnvironment} with the returned file.
+     *
+     * @return the settings file to restore after exit, or {@code null} for Codex
+     */
+    static Path configureNativeResumeMcp(List<String> agentCommand, Path workingDirectory,
+                                         String agent, String sseUrl) throws IOException {
+        String agentKey = agent != null ? agent.toLowerCase(Locale.ROOT) : "";
+        if (agentKey.contains("codex")) {
+            List<String> overrides =
+                    McpToolInjection.codexCommandLineOverrides(workingDirectory);
+            if (overrides.isEmpty()) {
+                throw new IOException("Could not resolve kompile CLI launcher for MCP injection");
+            }
+            agentCommand.addAll(1, overrides);
+            return null;
+        }
+        Path settingsFile = McpToolInjection.injectTools(
+                workingDirectory, agent, sseUrl);
+        agentCommand.addAll(1, McpToolInjection.commandLineOverrides(workingDirectory, agent, settingsFile));
+        return settingsFile;
+    }
+
+    private String resolveResumeMcpSseUrl(String agent) {
+        if (prefersStdioMcpForResume(agent)) {
+            return null;
+        }
+        return ai.kompile.cli.main.chat.McpUrlResolver.resolveOnce(null, 0);
+    }
+
+    private boolean prefersStdioMcpForResume(String agent) {
+        String agentKey = agent != null ? agent.toLowerCase(Locale.ROOT) : "";
+        return agentKey.contains("codex");
+    }
+
+    private String mcpModeForResume(String agent, String sseUrl) {
+        return prefersStdioMcpForResume(agent) || sseUrl == null || sseUrl.isBlank() ? "stdio" : "sse";
     }
 
     /**
@@ -2910,10 +4021,13 @@ public class ResumeTool implements CliTool {
         terminal.writer().println("  " + GREEN + "sort title [asc|desc]" + RESET + "         Sort by title (default: asc, A-Z)");
         terminal.writer().println("  " + GREEN + "sort agent [asc|desc]" + RESET + "         Sort by agent name (default: asc, with date secondary)");
         terminal.writer().println("  " + GREEN + "page <n>" + RESET + "                      Go to specific page number (1-based)");
+        terminal.writer().println("  " + GREEN + "expand <row|session-id>" + RESET + "       Toggle inline metadata and transcript preview");
         terminal.writer().println("  " + GREEN + "view <session-id>" + RESET + "             View conversation transcript");
         terminal.writer().println("  " + GREEN + "migrate <session-id>" + RESET + "          Migrate conversation to different format");
         terminal.writer().println("  " + GREEN + "resume <session-id>" + RESET + "           Resume conversation with designated agent");
         terminal.writer().println("  " + GREEN + "resume <session-id> <uuid>" + RESET + "    Resume with a specific target session UUID");
+        terminal.writer().println("  " + GREEN + "resume-all [options]" + RESET + "          Restore recently active exited/crashed chats in new terminals");
+        terminal.writer().println("                                   Options: --active-within MINUTES (default 30), --dry-run, --recent N, --all, --yes, --list, --unlock-all");
         terminal.writer().println("  " + GREEN + "all" + RESET + "                           Load conversations from ALL projects");
         terminal.writer().println("  " + GREEN + "local" + RESET + "                         Show only current directory's conversations");
         terminal.writer().println("  " + GREEN + "next" + RESET + "                          Next page of conversations");
@@ -2929,14 +4043,33 @@ public class ResumeTool implements CliTool {
     /**
      * Conversation summary record for the resume tool.
      */
-    private record ConversationSummary(
+    record ConversationSummary(
             String sessionId,
             String title,
             String started,
             String agent,
             String source,
             String lastModified,
-            long lastModifiedTimestamp
+            long lastModifiedTimestamp,
+            int messageCount,
+            String workingDirectory
     ) {
+        private ConversationSummary(
+                String sessionId,
+                String title,
+                String started,
+                String agent,
+                String source,
+                String lastModified,
+                long lastModifiedTimestamp) {
+            this(sessionId, title, started, agent, source, lastModified,
+                    lastModifiedTimestamp, -1, null);
+        }
+
+        private ConversationSummary withTitle(String newTitle) {
+            return new ConversationSummary(
+                    sessionId, newTitle, started, agent, source, lastModified,
+                    lastModifiedTimestamp, messageCount, workingDirectory);
+        }
     }
 }

@@ -78,6 +78,7 @@ public class ComponentCliMain implements Callable<Integer> {
     }
 
     public static void main(String[] args) {
+        ai.kompile.cli.common.KompileHome.normalizeUserHomeProperty();
         int exitCode = new CommandLine(new ComponentCliMain())
                 .setExitCodeExceptionMapper(new ComponentExitCodeMapper())
                 .execute(args);

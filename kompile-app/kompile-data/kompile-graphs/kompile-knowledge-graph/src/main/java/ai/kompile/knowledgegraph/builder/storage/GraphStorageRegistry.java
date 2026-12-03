@@ -33,8 +33,8 @@ public class GraphStorageRegistry {
     private final List<GraphStorageStrategy> strategies;
     private final Map<String, GraphStorageStrategy> strategyMap = new HashMap<>();
 
-    @Value("${kompile.graph-builder.storage:jpa}")
-    private String defaultStorageType;
+    @Value("${kompile.graph-builder.storage:matrix}")
+    String defaultStorageType;
 
     public GraphStorageRegistry(List<GraphStorageStrategy> strategies) {
         this.strategies = strategies;

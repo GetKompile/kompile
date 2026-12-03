@@ -17,18 +17,23 @@
 package ai.kompile.cli.main.coordination;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.FormatUtils;
 import ai.kompile.utils.StringUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 
 /**
  * CLI command for inspecting and managing the agent coordination state.
@@ -38,9 +43,14 @@ import java.util.concurrent.Callable;
  * kompile edit-coordinator edits [--file path]        # list edit locks
  * kompile edit-coordinator agents                     # list active agents
  * kompile edit-coordinator processes                  # list active processes
- * kompile edit-coordinator release --lock-id id       # force-release a lock
- * kompile edit-coordinator release --file path        # force-release by file
- * kompile edit-coordinator clean                      # evict stale entries
+     * kompile edit-coordinator release --lock-id id       # force-release a lock
+     * kompile edit-coordinator release --file path        # force-release by file
+     * kompile edit-coordinator release --all              # release every lock
+     * kompile edit-coordinator clean                      # evict stale entries
+     * kompile edit-coordinator locks                      # named locks: holders and queues
+     * kompile edit-coordinator lock-run --name n -- cmd   # run cmd while holding lock n
+     * kompile edit-coordinator lock-hold --name n         # hold lock n for the calling script until it exits
+     * kompile edit-coordinator unlock --name n --reason r # take lock n from its holder
  * </pre>
  */
 @Command(
@@ -52,7 +62,11 @@ import java.util.concurrent.Callable;
                 EditCoordinatorCommand.AgentsCmd.class,
                 EditCoordinatorCommand.ProcessesCmd.class,
                 EditCoordinatorCommand.ReleaseCmd.class,
-                EditCoordinatorCommand.CleanCmd.class
+                EditCoordinatorCommand.CleanCmd.class,
+                EditCoordinatorCommand.LocksCmd.class,
+                EditCoordinatorCommand.LockRunCmd.class,
+                EditCoordinatorCommand.LockHoldCmd.class,
+                EditCoordinatorCommand.UnlockCmd.class
         },
         mixinStandardHelpOptions = true
 )
@@ -132,14 +146,17 @@ public class EditCoordinatorCommand implements Callable<Integer> {
                 } else if (edits.isEmpty()) {
                     System.out.println("No active file edits.");
                 } else {
-                    System.out.printf("%-50s %-15s %-6s %s%n", "FILE", "AGENT", "TYPE", "AGE");
-                    System.out.println("-".repeat(90));
+                    // Full lock id so `release --lock-id` can be used directly.
+                    System.out.printf("%-50s %-20s %-6s %-8s %s%n",
+                            "FILE", "AGENT", "TYPE", "AGE", "LOCK_ID");
+                    System.out.println("-".repeat(120));
                     for (EditLockEntry e : edits) {
-                        System.out.printf("%-50s %-15s %-6s %s%n",
+                        System.out.printf("%-50s %-20s %-6s %-8s %s%n",
                                 StringUtils.truncate(e.getFilePath(), 50),
                                 e.getAgentName(),
                                 e.getEditType(),
-                                formatAge(e.getAcquiredAt()));
+                                formatAge(e.getAcquiredAt()),
+                                e.getLockId());
                     }
                     System.out.println("\n" + edits.size() + " active edit(s)");
                 }
@@ -241,7 +258,7 @@ public class EditCoordinatorCommand implements Callable<Integer> {
                                 p.getAgentName(),
                                 StringUtils.truncate(p.getCommand(), 30),
                                 p.getState(),
-                                formatAge(p.getStartedAt()));
+                                FormatUtils.formatDuration(p.getDuration()));
                     }
                     System.out.println("\n" + processes.size() + " process(es)");
                 }
@@ -257,7 +274,7 @@ public class EditCoordinatorCommand implements Callable<Integer> {
 
     // ── release ───────────────────────────────────────────────────────────
 
-    @Command(name = "release", description = "Force-release an edit lock by ID or file path",
+    @Command(name = "release", description = "Force-release edit locks by ID, file path, or all",
             mixinStandardHelpOptions = true)
     static class ReleaseCmd implements Callable<Integer> {
 
@@ -270,10 +287,13 @@ public class EditCoordinatorCommand implements Callable<Integer> {
         @Option(names = {"--file"}, description = "File path to release all locks on")
         private String file;
 
+        @Option(names = {"--all"}, description = "Release every active edit lock regardless of owner")
+        private boolean all;
+
         @Override
         public Integer call() {
-            if (lockId == null && file == null) {
-                System.err.println("Either --lock-id or --file is required");
+            if (lockId == null && file == null && !all) {
+                System.err.println("Either --all, --lock-id or --file is required");
                 return 1;
             }
 
@@ -281,7 +301,10 @@ public class EditCoordinatorCommand implements Callable<Integer> {
                     : Paths.get(System.getProperty("user.dir"));
             CoordinationStateManager mgr = CoordinationStateManager.forCli(wd);
             try {
-                if (lockId != null) {
+                if (all) {
+                    int released = mgr.forceReleaseAllLocks();
+                    System.out.println("Released " + released + " active edit lock(s).");
+                } else if (lockId != null) {
                     boolean released = mgr.releaseEditLock(lockId);
                     System.out.println(released ? "Lock " + lockId + " released."
                             : "Lock " + lockId + " not found.");
@@ -318,6 +341,241 @@ public class EditCoordinatorCommand implements Callable<Integer> {
                 mgr.shutdown();
             }
             return 0;
+        }
+    }
+
+    // ── named locks ───────────────────────────────────────────────────────
+
+    @Command(name = "locks", description = "List the coordinator's named locks with their holders and queues",
+            mixinStandardHelpOptions = true)
+    static class LocksCmd implements Callable<Integer> {
+
+        @CommandLine.ParentCommand
+        private EditCoordinatorCommand parent;
+
+        @Override
+        public Integer call() throws Exception {
+            Path wd = parent != null ? parent.resolveWorkDir()
+                    : Paths.get(System.getProperty("user.dir"));
+            CoordinationStateManager mgr = CoordinationStateManager.forCli(wd);
+            try {
+                // Settle first: a script that has exited no longer holds anything.
+                mgr.namedLocks().maintain(null);
+                System.out.println(CoordinationLockManager.describe(mgr.namedLocks().query()));
+            } finally {
+                mgr.shutdown();
+            }
+            return 0;
+        }
+    }
+
+    /**
+     * Runs a command while holding a named lock: what a script uses where it would have
+     * used {@code flock}. The lock is the coordinator's, so sessions see the holder, queue
+     * behind it in order and are woken when it is released; it works on every platform.
+     */
+    @Command(name = "lock-run", description = "Run a command while holding a named coordinator lock",
+            mixinStandardHelpOptions = true)
+    static class LockRunCmd implements Callable<Integer> {
+
+        /** Exit code when the lock could not be taken in time (sysexits EX_TEMPFAIL). */
+        static final int BUSY_EXIT_CODE = 75;
+
+        @CommandLine.ParentCommand
+        private EditCoordinatorCommand parent;
+
+        @Option(names = {"--name"}, required = true, description = "Lock name")
+        private String name;
+
+        @Option(names = {"--wait"}, description = "Seconds to wait in the queue (default 0: fail at once when held)")
+        private long waitSeconds;
+
+        @Option(names = {"--purpose"}, description = "What the lock is wanted for (shown to other sessions)")
+        private String purpose;
+
+        @CommandLine.Parameters(arity = "1..*", paramLabel = "COMMAND", description = "Command and its arguments")
+        private List<String> command;
+
+        @Override
+        public Integer call() throws Exception {
+            Path wd = parent != null ? parent.resolveWorkDir()
+                    : Paths.get(System.getProperty("user.dir"));
+            CoordinationStateManager mgr = CoordinationStateManager.forCli(wd);
+            CoordinationLockManager locks = mgr.namedLocks();
+            long pid = ProcessHandle.current().pid();
+            String owner = CoordinationLockManager.PROCESS_OWNER_PREFIX + pid + "-" + System.currentTimeMillis();
+            String label = "command line (pid " + pid + ")";
+            String wanted = purpose != null && !purpose.isBlank() ? purpose : String.join(" ", command);
+            // Started under the lock's holder (a session, or a script holding it): run under that lock.
+            List<Long> lineage = lineage(ProcessHandle.current());
+            Thread releaseOnExit = new Thread(() -> {
+                try {
+                    locks.release(name, owner);
+                } catch (Exception ignored) {
+                    // The lock is reclaimed once this process is seen gone.
+                }
+            }, "lock-run-release");
+            Runtime.getRuntime().addShutdownHook(releaseOnExit);
+            try {
+                CoordinationLockManager.Acquire taken = locks.acquireFor(name, owner, lineage, label, wanted);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Math.max(0, waitSeconds));
+                while (!taken.held()) {
+                    if (System.nanoTime() >= deadline) {
+                        locks.release(name, owner);
+                        System.err.println("Lock '" + name + "' is held by " + taken.lock().getHolder().display()
+                                + " since " + taken.lock().getHolder().getSince() + "; not run.");
+                        return BUSY_EXIT_CODE;
+                    }
+                    Thread.sleep(1000);
+                    locks.maintain(owner);
+                    taken = locks.acquireFor(name, owner, lineage, label, wanted);
+                }
+                return new ProcessBuilder(command).directory(wd.toFile()).inheritIO().start().waitFor();
+            } finally {
+                locks.release(name, owner);
+                try {
+                    Runtime.getRuntime().removeShutdownHook(releaseOnExit);
+                } catch (IllegalStateException exiting) {
+                    // The JVM is already shutting down; the hook finds nothing left to release.
+                }
+                mgr.shutdown();
+            }
+        }
+    }
+
+    /**
+     * Holds a named lock for the script that calls it, until that script exits: what a
+     * script uses where it would have opened a descriptor and called {@code flock} on it.
+     * Nothing stays running and nothing has to be released. A script started by the holder
+     * (a session that took the lock, or another script holding it) runs under that lock.
+     */
+    @Command(name = "lock-hold",
+            description = "Hold a named coordinator lock for the calling script until that script exits",
+            mixinStandardHelpOptions = true)
+    static class LockHoldCmd implements Callable<Integer> {
+
+        @CommandLine.ParentCommand
+        private EditCoordinatorCommand parent;
+
+        @Option(names = {"--name"}, required = true, description = "Lock name")
+        private String name;
+
+        @Option(names = {"--wait"}, description = "Seconds to wait in the queue (default 0: fail at once when held)")
+        private long waitSeconds;
+
+        @Option(names = {"--purpose"}, description = "What the lock is wanted for (shown to other sessions)")
+        private String purpose;
+
+        @Option(names = {"--pid"},
+                description = "Process to hold the lock for (default: the process that ran this command)")
+        private Long pid;
+
+        @Override
+        public Integer call() throws Exception {
+            Path wd = parent != null ? parent.resolveWorkDir()
+                    : Paths.get(System.getProperty("user.dir"));
+            ProcessHandle script = (pid != null ? ProcessHandle.of(pid) : ProcessHandle.current().parent())
+                    .filter(ProcessHandle::isAlive).orElse(null);
+            if (script == null) {
+                System.err.println("Lock '" + name + "': there is no live process to hold it for"
+                        + (pid != null ? " (pid " + pid + ")" : "") + ".");
+                return 2;
+            }
+            CoordinationStateManager mgr = CoordinationStateManager.forCli(wd);
+            try {
+                CoordinationLockManager locks = mgr.namedLocks();
+                String owner = processOwner(script);
+                String label = "script (pid " + script.pid() + ")";
+                String wanted = purpose != null && !purpose.isBlank() ? purpose
+                        : script.info().commandLine().orElse(null);
+                List<Long> lineage = lineage(script);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Math.max(0, waitSeconds));
+                // A busy coordinator guard (other managers polling the same files) is not an
+                // answer about the lock: nothing was read or changed, so a caller that is
+                // waiting anyway asks again instead of exiting 1 and dropping out of the queue.
+                CoordinationLockManager.Acquire taken = acquireOrBusy(locks, owner, lineage, label, wanted);
+                while (taken == null || !taken.held()) {
+                    if (System.nanoTime() >= deadline) {
+                        try {
+                            locks.release(name, owner);
+                        } catch (CoordinationLockManager.CoordinatorBusyException busy) {
+                            // The waiter entry is bound to the script's process and settles when it exits.
+                        }
+                        System.err.println(taken == null
+                                ? "Lock '" + name + "': the coordinator stayed busy until the wait ended; not taken."
+                                : "Lock '" + name + "' is held by " + taken.lock().getHolder().display()
+                                        + " since " + taken.lock().getHolder().getSince() + "; not taken.");
+                        return LockRunCmd.BUSY_EXIT_CODE;
+                    }
+                    Thread.sleep(1000);
+                    CoordinationLockManager.Acquire next = acquireOrBusy(locks, owner, lineage, label, wanted);
+                    if (next != null) taken = next;
+                }
+                // On stderr: the calling script's own output may be read by its caller.
+                System.err.println(taken.outcome() == CoordinationLockManager.Outcome.COVERED
+                        ? "Lock '" + name + "': pid " + script.pid() + " runs under its holder, "
+                                + taken.lock().getHolder().display() + "."
+                        : "Lock '" + name + "' is held for pid " + script.pid() + " until it exits.");
+                return 0;
+            } finally {
+                mgr.shutdown();
+            }
+        }
+
+        /** One acquire attempt; null when the coordinator guard stayed busy (state unchanged). */
+        private CoordinationLockManager.Acquire acquireOrBusy(CoordinationLockManager locks, String owner,
+                List<Long> lineage, String label, String wanted) throws IOException {
+            try {
+                return locks.acquireFor(name, owner, lineage, label, wanted);
+            } catch (CoordinationLockManager.CoordinatorBusyException busy) {
+                return null;
+            }
+        }
+    }
+
+    /** {@code start} and its ancestors, nearest first: what a process was started under. */
+    static List<Long> lineage(ProcessHandle start) {
+        List<Long> pids = new ArrayList<>();
+        Optional<ProcessHandle> next = Optional.of(start);
+        while (next.isPresent() && pids.size() < 64) {
+            pids.add(next.get().pid());
+            next = next.get().parent();
+        }
+        return pids;
+    }
+
+    /** One owner per process: the start time tells it from a later process given the same pid. */
+    static String processOwner(ProcessHandle process) {
+        return CoordinationLockManager.PROCESS_OWNER_PREFIX + process.pid() + "-"
+                + process.info().startInstant().map(Instant::toEpochMilli).orElse(0L);
+    }
+
+    @Command(name = "unlock", description = "Take a named lock from its holder and pass it to the first waiter",
+            mixinStandardHelpOptions = true)
+    static class UnlockCmd implements Callable<Integer> {
+
+        @CommandLine.ParentCommand
+        private EditCoordinatorCommand parent;
+
+        @Option(names = {"--name"}, required = true, description = "Lock name")
+        private String name;
+
+        @Option(names = {"--reason"}, required = true, description = "Why; sent to the holder it is taken from")
+        private String reason;
+
+        @Override
+        public Integer call() throws Exception {
+            Path wd = parent != null ? parent.resolveWorkDir()
+                    : Paths.get(System.getProperty("user.dir"));
+            CoordinationStateManager mgr = CoordinationStateManager.forCli(wd);
+            try {
+                CoordinationLockManager.Release result =
+                        mgr.namedLocks().forceRelease(name, "the user (command line)", reason);
+                System.out.println("Lock '" + name + "': " + result.detail() + ".");
+                return result.changed() ? 0 : 1;
+            } finally {
+                mgr.shutdown();
+            }
         }
     }
 

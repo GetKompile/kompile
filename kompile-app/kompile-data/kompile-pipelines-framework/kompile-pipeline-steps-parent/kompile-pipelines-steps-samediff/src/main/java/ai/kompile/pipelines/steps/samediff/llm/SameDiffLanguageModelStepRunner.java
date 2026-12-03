@@ -21,13 +21,16 @@ import ai.kompile.pipelines.framework.api.StepConfig;
 import ai.kompile.pipelines.framework.api.context.Context;
 import ai.kompile.pipelines.framework.api.data.*;
 import ai.kompile.pipelines.framework.api.llm.LLMStepConfig;
+import ai.kompile.pipelines.steps.nd4j.llm.StrictToolCallParser;
 import ai.kompile.pipelines.steps.samediff.nlp.SameDiffHuggingFaceTokenizer;
 import ai.kompile.pipelines.steps.samediff.nlp.SameDiffLLMTokenizer; // Using the SameDiff specific tokenizer
 import ai.kompile.pipelines.steps.samediff.nlp.SameDiffWordPieceTokenizer; // Concrete SameDiff tokenizer
-import com.fasterxml.jackson.core.type.TypeReference;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.generation.DecoderInputBuilder;
+import org.eclipse.deeplearning4j.llm.generation.ToolCallParser;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.primitives.Pair;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -44,9 +47,6 @@ import java.util.stream.Collectors;
 @Slf4j
 public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
 
-    private static final String TOOL_CALL_MARKER_START = "<tool_call_json>";
-    private static final String TOOL_CALL_MARKER_END = "</tool_call_json>";
-
     // Default names for SameDiff graph placeholders/outputs if not specified in config
     private static final String DEFAULT_INPUT_IDS_PLACEHOLDER = "input_ids";
     private static final String DEFAULT_ATTENTION_MASK_PLACEHOLDER = "attention_mask"; // Optional
@@ -56,6 +56,7 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
     private LLMStepConfig config;
     private SameDiff sameDiffModel;
     private SameDiffLLMTokenizer tokenizer;
+    private String logitsOutputName = DEFAULT_LOGITS_OUTPUT_NAME;
     private final ObjectMapper objectMapper = JsonUtils.standardMapper();
     private final Random random = new Random();
     private volatile boolean initialized = false;
@@ -87,7 +88,22 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
                 throw new IOException("SameDiff model file not found at: " + modelFile.getAbsolutePath());
             }
             this.sameDiffModel = SameDiff.load(modelFile, true);
+            Object dspSetting = this.config.getGenerationParameters().get("dspEnabled");
+            boolean dspEnabled = dspSetting == null || Boolean.parseBoolean(String.valueOf(dspSetting));
+            if (!dspEnabled) {
+                this.sameDiffModel.setDspAutoCompileEnabled(false);
+                this.sameDiffModel.setDspNativeAutoCompileEnabled(false);
+                log.info("Disabled SameDiff DSP compilation for Java generation recovery on step '{}'", config.getName());
+            }
             log.info("Loaded SameDiff model for step '{}' from: {}", config.getName(), this.config.getModelUri());
+
+            String configuredLogitsOutputName = (String) this.config.getGenerationParameters()
+                    .getOrDefault("logitsOutputName", DEFAULT_LOGITS_OUTPUT_NAME);
+            this.logitsOutputName = resolveLogitsOutputName(configuredLogitsOutputName, this.sameDiffModel.outputs());
+            if (!Objects.equals(configuredLogitsOutputName, this.logitsOutputName)) {
+                log.info("SameDiff model for step '{}' does not export the default logits output '{}'; using discovered output '{}'.",
+                        config.getName(), DEFAULT_LOGITS_OUTPUT_NAME, this.logitsOutputName);
+            }
 
             if (this.config.getTokenizerUri() == null || this.config.getTokenizerUri().isEmpty()) {
                 throw new IllegalArgumentException("Tokenizer URI must be specified in LLMStepConfig for step '" + config.getName() + "'.");
@@ -196,7 +212,7 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
 
         String inputIdsName = (String) config.getGenerationParameters().getOrDefault("inputIdsPlaceholderName", DEFAULT_INPUT_IDS_PLACEHOLDER);
         String attentionMaskName = (String) config.getGenerationParameters().getOrDefault("attentionMaskPlaceholderName", DEFAULT_ATTENTION_MASK_PLACEHOLDER);
-        String logitsName = (String) config.getGenerationParameters().getOrDefault("logitsOutputName", DEFAULT_LOGITS_OUTPUT_NAME);
+        String logitsName = logitsOutputName;
 
         Data resultData = Data.empty(); // Corrected: Use Data.empty()
 
@@ -206,13 +222,19 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
 
         try {
             for (int i = 0; i < maxNewTokens; i++) {
-                Map<String, INDArray> placeholderMap = new HashMap<>();
-                placeholderMap.put(inputIdsName, currentSequenceIds);
-                if (attentionMask != null && sameDiffModel.getVariable(attentionMaskName) != null) {
-                    placeholderMap.put(attentionMaskName, attentionMask);
+                Map<String, INDArray> placeholderMap =
+                        DecoderInputBuilder.buildScoringInputMap(sameDiffModel, currentSequenceIds);
+                Map<String, INDArray> outputMap;
+                try {
+                    outputMap = sameDiffModel.output(placeholderMap, logitsName);
+                } finally {
+                    Set<INDArray> releasedInputs = Collections.newSetFromMap(new IdentityHashMap<>());
+                    for (INDArray arr : placeholderMap.values()) {
+                        if (arr != null && arr != currentSequenceIds && releasedInputs.add(arr)) {
+                            closeArraySafely(arr);
+                        }
+                    }
                 }
-
-                Map<String, INDArray> outputMap = sameDiffModel.output(placeholderMap, logitsName);
                 INDArray logits = outputMap.get(logitsName);
 
                 // Track output arrays for cleanup
@@ -327,6 +349,53 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
         return resultData;
     }
 
+    static String resolveLogitsOutputName(String configuredOutputName, Collection<String> graphOutputs) {
+        String requestedOutputName = configuredOutputName == null || configuredOutputName.isBlank()
+                ? DEFAULT_LOGITS_OUTPUT_NAME
+                : configuredOutputName.trim();
+        List<String> availableOutputs = graphOutputs == null
+                ? Collections.emptyList()
+                : graphOutputs.stream()
+                .filter(Objects::nonNull)
+                .collect(Collectors.toList());
+
+        if (availableOutputs.contains(requestedOutputName)) {
+            return requestedOutputName;
+        }
+
+        if (!DEFAULT_LOGITS_OUTPUT_NAME.equals(requestedOutputName)) {
+            throw new IllegalArgumentException("Configured SameDiff logits output '" + requestedOutputName
+                    + "' is not present in graph outputs " + availableOutputs + ".");
+        }
+
+        if (availableOutputs.contains("lm_logits")) {
+            return "lm_logits";
+        }
+
+        List<String> conventionalCandidates = availableOutputs.stream()
+                .filter(SameDiffLanguageModelStepRunner::isConventionalLogitsOutput)
+                .collect(Collectors.toList());
+        if (conventionalCandidates.size() == 1) {
+            return conventionalCandidates.get(0);
+        }
+        if (conventionalCandidates.size() > 1) {
+            throw new IllegalArgumentException("SameDiff graph does not export the default logits output '"
+                    + DEFAULT_LOGITS_OUTPUT_NAME + "' and has ambiguous conventional logits outputs "
+                    + conventionalCandidates + ". Configure generationParameters.logitsOutputName explicitly.");
+        }
+        throw new IllegalArgumentException("SameDiff graph does not export the default logits output '"
+                + DEFAULT_LOGITS_OUTPUT_NAME + "' and no conventional logits output was found in "
+                + availableOutputs + ". Configure generationParameters.logitsOutputName explicitly.");
+    }
+
+    private static boolean isConventionalLogitsOutput(String outputName) {
+        String normalized = outputName.toLowerCase(Locale.ROOT);
+        return normalized.equals("lm_logits")
+                || normalized.endsWith("_logits")
+                || normalized.endsWith("/logits")
+                || normalized.endsWith(".logits");
+    }
+
     private boolean lastMessageWasUserPrompt(List<String> history, String currentPromptText) {
         if (history.isEmpty()) return false;
         String lastMessage = history.get(history.size() - 1);
@@ -358,9 +427,10 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
             else if (kValue == 0) return tokenizer.getUnkTokenId();
 
 
-            List<Pair<Integer, Double>> tokenProbs = new ArrayList<>();
-            for (int k_idx = 0; k_idx < probabilities.length(); k_idx++) {
-                tokenProbs.add(Pair.of(k_idx, probabilities.getDouble(k_idx)));
+            double[] probabilityValues = toHostDoubleVector(probabilities);
+            List<Pair<Integer, Double>> tokenProbs = new ArrayList<>(probabilityValues.length);
+            for (int k_idx = 0; k_idx < probabilityValues.length; k_idx++) {
+                tokenProbs.add(Pair.of(k_idx, probabilityValues[k_idx]));
             }
             tokenProbs.sort((p1, p2) -> Double.compare(p2.getRight(), p1.getRight()));
 
@@ -395,6 +465,24 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
         }
     }
 
+    private double[] toHostDoubleVector(INDArray array) {
+        if (array == null) return new double[0];
+        long length = array.length();
+        if (length > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("INDArray too large to materialize as double[]: " + length);
+        }
+        if (array.elementWiseStride() == 1) {
+            return array.data().getDoublesAt(array.offset(), (int) length);
+        }
+        INDArray copy = null;
+        try {
+            copy = array.dup('c');
+            return copy.data().getDoublesAt(copy.offset(), (int) length);
+        } finally {
+            closeArraySafely(copy);
+        }
+    }
+
     /**
      * Safely close an INDArray, catching any exceptions.
      */
@@ -412,79 +500,40 @@ public class SameDiffLanguageModelStepRunner implements PipelineStepRunner {
         if (config.getToolChoice() == LLMStepConfig.ToolChoiceMode.NONE) return null;
 
         LLMStepConfig.ToolCallOutputFormat format = config.getToolCallOutputFormat() != null ?
-                config.getToolCallOutputFormat() : LLMStepConfig.ToolCallOutputFormat.JSON_MARKER_BASED;
-
-        switch (format) {
-            case JSON_MARKER_BASED:
-                return parseToolCallWithJsonMarkers(llmOutputText);
-            case OPENAI_JSON:
-                return parseToolCallWithOpenAIJson(llmOutputText);
-            default:
-                log.warn("Unsupported/unhandled toolCallOutputFormat: {} for step '{}'", format, config.getName());
-                return parseToolCallWithJsonMarkers(llmOutputText);
+                config.getToolCallOutputFormat() : LLMStepConfig.ToolCallOutputFormat.OPENAI_JSON;
+        if (format == LLMStepConfig.ToolCallOutputFormat.GGUF_NATIVE_FUNCTIONARY_V2) {
+            throw new IllegalStateException("GGUF_NATIVE_FUNCTIONARY_V2 requires a model-owned "
+                    + "Functionary chat adapter; this raw SameDiff runner cannot parse it");
         }
-    }
 
-    private PipelineToolCallRequest parseToolCallWithJsonMarkers(String text) {
-        int startIndex = text.indexOf(TOOL_CALL_MARKER_START);
-        int endIndex = text.indexOf(TOOL_CALL_MARKER_END, startIndex);
-        if (startIndex != -1 && endIndex != -1 && startIndex < endIndex) {
-            String jsonPayload = text.substring(startIndex + TOOL_CALL_MARKER_START.length(), endIndex).trim();
-            return deserializeToolCallRequest(jsonPayload);
-        }
-        return null;
-    }
-
-    private PipelineToolCallRequest parseToolCallWithOpenAIJson(String text) {
-        try {
-            return deserializeToolCallRequest(text.trim());
-        } catch (Exception e) {
+        List<String> declaredNames = config.getToolDefinitions() == null
+                ? List.of()
+                : config.getToolDefinitions().stream()
+                .map(PipelineToolDefinition::getName)
+                .toList();
+        ToolCallParser.ParseResult parsed =
+                StrictToolCallParser.parseJson(llmOutputText, declaredNames);
+        if (parsed.getToolCalls().size() != 1 || !parsed.getErrors().isEmpty()) {
             return null;
         }
-    }
-
-    private PipelineToolCallRequest deserializeToolCallRequest(String jsonPayload) {
-        try {
-            Map<String, Object> parsed = objectMapper.readValue(jsonPayload, new TypeReference<Map<String, Object>>() {});
-            String toolName = (String) parsed.get("toolName");
-            Object argsObject = parsed.get("arguments");
-            Map<String, Object> argumentsMap;
-
-            if (argsObject instanceof String) {
-                argumentsMap = objectMapper.readValue((String) argsObject, new TypeReference<Map<String, Object>>() {});
-            } else if (argsObject instanceof Map) {
-                argumentsMap = (Map<String, Object>) argsObject;
-            } else {
-                log.warn("Tool call arguments for step '{}' are not in expected format (Map or JSON string). Found: {}",
-                        config.getName(), argsObject != null ? argsObject.getClass().getName() : "null");
-                return null;
-            }
-
-            if (toolName != null && argumentsMap != null) {
-                if (config.getToolDefinitions() == null || config.getToolDefinitions().stream().noneMatch(td -> td.getName().equals(toolName))) {
-                    log.warn("LLM (step '{}') attempted to call undefined tool: {}", config.getName(), toolName);
-                    return null;
-                }
-                if (config.getToolChoice() == LLMStepConfig.ToolChoiceMode.SPECIFIC_TOOL &&
-                        !toolName.equals(config.getSpecificToolNameForCall())) {
-                    log.warn("LLM (step '{}') called tool '{}' but was required to call '{}'. Ignoring.",
-                            config.getName(), toolName, config.getSpecificToolNameForCall());
-                    return null;
-                }
-
-                String argumentsJsonString = objectMapper.writeValueAsString(argumentsMap);
-                String callId = UUID.randomUUID().toString();
-
-                return PipelineToolCallRequest.builder()
-                        .id(callId)
-                        .name(toolName)
-                        .arguments(argumentsJsonString)
-                        .build();
-            }
-        } catch (Exception e) {
-            log.error("Failed to deserialize tool call JSON payload for step '{}': '{}'", config.getName(), jsonPayload, e);
+        ChatTemplate.ToolCall call = parsed.getToolCalls().get(0);
+        if (config.getToolChoice() == LLMStepConfig.ToolChoiceMode.SPECIFIC_TOOL
+                && !call.getName().equals(config.getSpecificToolNameForCall())) {
+            log.warn("LLM (step '{}') called tool '{}' but was required to call '{}'. Ignoring.",
+                    config.getName(), call.getName(), config.getSpecificToolNameForCall());
+            return null;
         }
-        return null;
+        try {
+            return PipelineToolCallRequest.builder()
+                    .id(call.getId() == null ? UUID.randomUUID().toString() : call.getId())
+                    .name(call.getName())
+                    .arguments(objectMapper.writeValueAsString(call.getArguments()))
+                    .build();
+        } catch (Exception e) {
+            log.error("Failed to serialize parsed tool-call arguments for step '{}'",
+                    config.getName(), e);
+            return null;
+        }
     }
 
     @Override

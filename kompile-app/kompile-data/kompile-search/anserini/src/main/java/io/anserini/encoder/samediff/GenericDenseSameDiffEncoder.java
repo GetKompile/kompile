@@ -17,24 +17,68 @@
 package io.anserini.encoder.samediff;
 
 import ai.kompile.modelmanager.ModelConstants;
+import ai.kompile.utils.inference.InferenceBatchPlanner;
+import org.nd4j.common.config.ND4JSystemProperties;
 import io.anserini.encoder.samediff.tokenizer.SamediffBertTokenizerPreProcessor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
-import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.BooleanIndexing;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
+import org.bytedeco.javacpp.Pointer;
+
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     private static final Logger LOG = LogManager.getLogger(GenericDenseSameDiffEncoder.class);
+    // Must remain representable in float16; a 1e-12 scalar underflows to zero before division.
+    private static final double MIN_L2_NORM = 1e-6;
+
+    public enum PoolingStrategy {
+        AUTO,
+        CLS,
+        MEAN
+    }
+
+    /**
+     * Listener notified when the encoder shrinks a sub-batch due to native-memory pressure.
+     * Implemented by the subprocess main class to forward decisions over the stdout protocol.
+     */
+    @FunctionalInterface
+    public interface BatchResizeListener {
+        /**
+         * @param oldBatch        batch size before shrink
+         * @param newBatch        batch size after shrink
+         * @param reason          human-readable reason
+         * @param physicalBytes   {@code org.bytedeco.javacpp.Pointer.physicalBytes()} at decision time
+         * @param maxPhysicalBytes {@code org.bytedeco.javacpp.Pointer.maxPhysicalBytes()} at decision time
+         */
+        void onBatchResize(int oldBatch, int newBatch, String reason, long physicalBytes, long maxPhysicalBytes);
+    }
+
+    /** Optional listener set by the subprocess to forward decisions over the protocol. */
+    private volatile BatchResizeListener batchResizeListener;
+
+    /**
+     * Register a listener for native-memory-pressure batch-resize decisions.
+     * Called by {@code EmbeddingSubprocessMain} after the encoder is created.
+     */
+    public void setBatchResizeListener(BatchResizeListener listener) {
+        this.batchResizeListener = listener;
+    }
 
     public static final boolean DEFAULT_DO_LOWERCASE_AND_STRIP_ACCENTS = true;
     public static final int DEFAULT_MAX_SEQUENCE_LENGTH = 512;
@@ -42,17 +86,19 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     public static final boolean DEFAULT_NORMALIZE = true;
 
     private final boolean normalizeOutput;
+    private final PoolingStrategy poolingStrategy;
+    private final String inputPrefix;
 
     // ========== INFERENCE BENCHMARKING STATS ==========
     // These track cumulative timing to identify bottlenecks
-    private final java.util.concurrent.atomic.AtomicLong totalTokenizeTimeNanos = new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicLong totalInferenceTimeNanos = new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicLong totalPostProcessTimeNanos = new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicLong totalArrayCreationTimeNanos = new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicLong totalEncodeCalls = new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicLong totalTokensProcessed = new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicLong slowestInferenceNanos = new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicInteger slowestInferenceTokens = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final AtomicLong totalTokenizeTimeNanos = new AtomicLong(0);
+    private final AtomicLong totalInferenceTimeNanos = new AtomicLong(0);
+    private final AtomicLong totalPostProcessTimeNanos = new AtomicLong(0);
+    private final AtomicLong totalArrayCreationTimeNanos = new AtomicLong(0);
+    private final AtomicLong totalEncodeCalls = new AtomicLong(0);
+    private final AtomicLong totalTokensProcessed = new AtomicLong(0);
+    private final AtomicLong slowestInferenceNanos = new AtomicLong(0);
+    private final AtomicInteger slowestInferenceTokens = new AtomicInteger(0);
 
     // Stats reporting interval
     private static final int STATS_REPORT_INTERVAL = 10;
@@ -85,11 +131,37 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                                        boolean addSpecialTokens,
                                        boolean normalizeOutput)
             throws IOException {
+        this(modelIdentifier, doLowerCaseAndStripAccents, maxSequenceLength,
+                addSpecialTokens, normalizeOutput, PoolingStrategy.AUTO);
+    }
+
+    public GenericDenseSameDiffEncoder(@NotNull String modelIdentifier,
+                                       boolean doLowerCaseAndStripAccents,
+                                       int maxSequenceLength,
+                                       boolean addSpecialTokens,
+                                       boolean normalizeOutput,
+                                       PoolingStrategy poolingStrategy)
+            throws IOException {
+        this(modelIdentifier, doLowerCaseAndStripAccents, maxSequenceLength,
+                addSpecialTokens, normalizeOutput, poolingStrategy, "");
+    }
+
+    public GenericDenseSameDiffEncoder(@NotNull String modelIdentifier,
+                                       boolean doLowerCaseAndStripAccents,
+                                       int maxSequenceLength,
+                                       boolean addSpecialTokens,
+                                       boolean normalizeOutput,
+                                       PoolingStrategy poolingStrategy,
+                                       String inputPrefix)
+            throws IOException {
         super(modelIdentifier, doLowerCaseAndStripAccents, maxSequenceLength, addSpecialTokens);
         this.normalizeOutput = normalizeOutput;
+        this.poolingStrategy = poolingStrategy == null ? PoolingStrategy.AUTO : poolingStrategy;
+        this.inputPrefix = inputPrefix == null ? "" : inputPrefix;
         initBatchSizeDefaults();
-        LOG.info("[{}] GenericDenseSameDiffEncoder initialized. Normalize output: {}, batchSize: optimal={}, max={}",
-                this.modelIdentifier, this.normalizeOutput, this.instanceOptimalBatchSize, this.instanceMaxBatchSize);
+        LOG.info("[{}] GenericDenseSameDiffEncoder initialized. Normalize output: {}, pooling: {}, inputPrefix: {}, batchSize: optimal={}, max={}",
+                this.modelIdentifier, this.normalizeOutput, this.poolingStrategy, this.inputPrefix,
+                this.instanceOptimalBatchSize, this.instanceMaxBatchSize);
     }
 
     // Simplified constructor using all defaults
@@ -113,6 +185,63 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                                        boolean addSpecialTokens,
                                        boolean normalizeOutput)
             throws IOException {
+        this(modelIdentifier, kompileManagedOnnxModelPath, kompileManagedVocabPath,
+                inputTensorNamesForModel, outputTensorNameFromModel,
+                doLowerCaseAndStripAccents, maxSequenceLength, addSpecialTokens,
+                normalizeOutput, PoolingStrategy.AUTO);
+    }
+
+    @Deprecated
+    public GenericDenseSameDiffEncoder(@NotNull String modelIdentifier,
+                                       @NotNull String kompileManagedOnnxModelPath,
+                                       @NotNull String kompileManagedVocabPath,
+                                       List<String> inputTensorNamesForModel,
+                                       String outputTensorNameFromModel,
+                                       boolean doLowerCaseAndStripAccents,
+                                       int maxSequenceLength,
+                                       boolean addSpecialTokens,
+                                       boolean normalizeOutput,
+                                       PoolingStrategy poolingStrategy)
+            throws IOException {
+        this(modelIdentifier, kompileManagedOnnxModelPath, kompileManagedVocabPath,
+                inputTensorNamesForModel, outputTensorNameFromModel,
+                doLowerCaseAndStripAccents, maxSequenceLength, addSpecialTokens,
+                normalizeOutput, poolingStrategy, "");
+    }
+
+    @Deprecated
+    public GenericDenseSameDiffEncoder(@NotNull String modelIdentifier,
+                                       @NotNull String kompileManagedOnnxModelPath,
+                                       @NotNull String kompileManagedVocabPath,
+                                       List<String> inputTensorNamesForModel,
+                                       String outputTensorNameFromModel,
+                                       boolean doLowerCaseAndStripAccents,
+                                       int maxSequenceLength,
+                                       boolean addSpecialTokens,
+                                       boolean normalizeOutput,
+                                       PoolingStrategy poolingStrategy,
+                                       String inputPrefix)
+            throws IOException {
+        this(modelIdentifier, kompileManagedOnnxModelPath, kompileManagedVocabPath,
+                inputTensorNamesForModel, outputTensorNameFromModel,
+                doLowerCaseAndStripAccents, maxSequenceLength, addSpecialTokens,
+                normalizeOutput, poolingStrategy, inputPrefix, null);
+    }
+
+    @Deprecated
+    public GenericDenseSameDiffEncoder(@NotNull String modelIdentifier,
+                                       @NotNull String kompileManagedOnnxModelPath,
+                                       @NotNull String kompileManagedVocabPath,
+                                       List<String> inputTensorNamesForModel,
+                                       String outputTensorNameFromModel,
+                                       boolean doLowerCaseAndStripAccents,
+                                       int maxSequenceLength,
+                                       boolean addSpecialTokens,
+                                       boolean normalizeOutput,
+                                       PoolingStrategy poolingStrategy,
+                                       String inputPrefix,
+                                       Integer embeddingDimension)
+            throws IOException {
         // Handle null tensor names by passing empty lists - the parent will auto-detect from the model
         super(modelIdentifier, kompileManagedOnnxModelPath, kompileManagedVocabPath,
                 inputTensorNamesForModel != null ? inputTensorNamesForModel : List.of(),
@@ -122,9 +251,30 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 addSpecialTokens);
 
         this.normalizeOutput = normalizeOutput;
+        this.poolingStrategy = poolingStrategy == null ? PoolingStrategy.AUTO : poolingStrategy;
+        this.inputPrefix = inputPrefix == null ? "" : inputPrefix;
+        if (embeddingDimension != null && embeddingDimension > 0) {
+            this.cachedEmbeddingDimension = embeddingDimension;
+        }
         initBatchSizeDefaults();
-        LOG.info("[{}] GenericDenseSameDiffEncoder initialized (legacy). Normalize output: {}, batchSize: optimal={}, max={}",
-                this.modelIdentifier, this.normalizeOutput, this.instanceOptimalBatchSize, this.instanceMaxBatchSize);
+        LOG.info("[{}] GenericDenseSameDiffEncoder initialized (legacy). Normalize output: {}, pooling: {}, inputPrefix: {}, batchSize: optimal={}, max={}",
+                this.modelIdentifier, this.normalizeOutput, this.poolingStrategy, this.inputPrefix,
+                this.instanceOptimalBatchSize, this.instanceMaxBatchSize);
+    }
+
+    @Override
+    protected String getInstructionPrefix() {
+        return inputPrefix;
+    }
+
+    private String prefixed(String text) {
+        return applyInputPrefix(inputPrefix, text);
+    }
+
+    static String applyInputPrefix(String prefix, String text) {
+        String effectivePrefix = prefix == null ? "" : prefix;
+        return effectivePrefix.isEmpty() || text.startsWith(effectivePrefix)
+                ? text : effectivePrefix + text;
     }
 
     @Override
@@ -144,7 +294,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
 
         // ========== BENCHMARK: Tokenization ==========
         long tokenizeStart = System.nanoTime();
-        SamediffBertTokenizerPreProcessor.BertEncoding encoding = this.tokenizerPreProcessor.encode(query);
+        SamediffBertTokenizerPreProcessor.BertEncoding encoding = this.tokenizerPreProcessor.encode(prefixed(query));
         long tokenizeEnd = System.nanoTime();
         long tokenizeTimeNanos = tokenizeEnd - tokenizeStart;
         // Null check for AtomicLong fields - they may be null during super() constructor validation
@@ -249,21 +399,25 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
             // Test for existence of each standard input in the model and provide if needed
             for (String inputName : modelInputs) {
                 if (isInputIdsInput(inputName)) {
-                    // CRITICAL: Create 2D array directly to avoid intermediate array leak from castTo()
-                    INDArray inputIds = Nd4j.createFromArray(new long[][]{encoding.inputIds});
+                    // Use Nd4j.create (not createFromArray) to avoid the constant-buffer cache path.
+                    // createFromArray routes through the ND4J constant allocator whose buffers are
+                    // not freed by arr.close() if the InferenceSession retains them in
+                    // externalPlaceholderBuffers. Nd4j.create produces regular heap-backed buffers
+                    // that are correctly freed when closed.
+                    INDArray inputIds = Nd4j.create(new long[][]{encoding.inputIds});
                     placeholderMap.put(inputName, inputIds);
                     LOG.info("[{}] SHAPE CREATE: input_ids '{}' -> shape={}, dtype={}, first5={}",
                             this.modelIdentifier, inputName,
                             Arrays.toString(inputIds.shape()), inputIds.dataType(),
                             Arrays.toString(Arrays.copyOf(encoding.inputIds, Math.min(5, encoding.inputIds.length))));
                 } else if (isAttentionMaskInput(inputName)) {
-                    INDArray attentionMask = Nd4j.createFromArray(new long[][]{encoding.attentionMask});
+                    INDArray attentionMask = Nd4j.create(new long[][]{encoding.attentionMask});
                     placeholderMap.put(inputName, attentionMask);
                     LOG.info("[{}] SHAPE CREATE: attention_mask '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName,
                             Arrays.toString(attentionMask.shape()), attentionMask.dataType());
                 } else if (isTokenTypeIdsInput(inputName)) {
-                    INDArray tokenTypeIds = Nd4j.createFromArray(new long[][]{encoding.tokenTypeIds});
+                    INDArray tokenTypeIds = Nd4j.create(new long[][]{encoding.tokenTypeIds});
                     placeholderMap.put(inputName, tokenTypeIds);
                     LOG.info("[{}] SHAPE CREATE: token_type_ids '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName,
@@ -391,11 +545,19 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
 
             // ========== BENCHMARK: Post-processing ==========
             long postProcessStart = System.nanoTime();
-            float[] result = processOutputTensor(embeddingTensor);
+            float[] result = processOutputTensor(embeddingTensor, encoding.attentionMask);
             long postProcessEnd = System.nanoTime();
             long postProcessTimeNanos = postProcessEnd - postProcessStart;
             // Null check for AtomicLong fields - they may be null during super() constructor validation
             if (totalPostProcessTimeNanos != null) totalPostProcessTimeNanos.addAndGet(postProcessTimeNanos);
+
+            // MEMORY FIX: Clear InferenceSession.nodeValueOutputs AFTER extraction.
+            // processOutputTensor() copies all values to a heap float[] via toFloatVector()
+            // so no INDArray created during this forward pass is still needed.
+            // Clearing HERE (not before extraction) avoids the "closed before call" error
+            // that occurred when the session clear freed activation buffers that
+            // processOutputTensor still needed to read.
+            clearSessionCaches();
 
             // Increment total calls and maybe report stats
             long callCount = totalEncodeCalls != null ? totalEncodeCalls.incrementAndGet() : 0;
@@ -489,7 +651,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                lower.equals("segmentids");
     }
 
-    protected float[] processOutputTensor(INDArray embeddingTensor) {
+    protected float[] processOutputTensor(INDArray embeddingTensor, long[] attentionMask) {
         // Validate input tensor
         if (embeddingTensor == null || embeddingTensor.isEmpty() || embeddingTensor.length() == 0) {
             LOG.error("[{}] Invalid embedding tensor - null or empty", this.modelIdentifier);
@@ -514,10 +676,17 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
 
         try {
             if (embeddingTensor.rank() == 3 && embeddingTensor.shape()[0] == 1 && embeddingTensor.shape()[1] > 0) {
-                // 3D tensor [batch, sequence, hidden] - extract CLS token (first token)
-                clsEmbedding = embeddingTensor.get(NDArrayIndex.point(0), NDArrayIndex.point(0), NDArrayIndex.all());
-                LOG.info("[{}] SHAPE PROCESS: Extracted CLS from 3D tensor -> clsEmbedding shape={}",
-                        this.modelIdentifier, Arrays.toString(clsEmbedding.shape()));
+                if (poolingStrategy == PoolingStrategy.MEAN) {
+                    clsEmbedding = maskedMeanPool(embeddingTensor, attentionMask);
+                    LOG.info("[{}] SHAPE PROCESS: Applied masked mean pooling -> embedding shape={}",
+                            this.modelIdentifier, Arrays.toString(clsEmbedding.shape()));
+                } else {
+                    // AUTO preserves the legacy generic-encoder contract: first-token pooling.
+                    clsEmbedding = embeddingTensor.get(
+                            NDArrayIndex.point(0), NDArrayIndex.point(0), NDArrayIndex.all());
+                    LOG.info("[{}] SHAPE PROCESS: Extracted CLS from 3D tensor -> clsEmbedding shape={}",
+                            this.modelIdentifier, Arrays.toString(clsEmbedding.shape()));
+                }
             } else if (embeddingTensor.rank() == 2 && embeddingTensor.shape()[0] == 1) {
                 // 2D tensor [batch, hidden] - already pooled
                 clsEmbedding = embeddingTensor.getRow(0);
@@ -571,6 +740,15 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
             }
 
             if (this.normalizeOutput) {
+                // SANITIZE: Replace NaN and ±Inf with 0 BEFORE normalization (two vectorized in-place ops:
+                // isNan() pass + isInfinite() pass).  FP16 forward passes occasionally produce non-finite
+                // values; the DENOMINATOR-only epsilon band-aid (sumVal=0 → normVal=1e-6) leaves NaN in
+                // the numerator, which propagates through div() → NaN output → non-indexable dead-letter.
+                // Correcting the numerator first makes finite components survive as a valid unit vector.
+                // A fully-NaN row becomes all-zeros here; the subsequent sumVal==0 path logs a warning
+                // and uses the epsilon floor — the caller's isIndexableEmbedding() will still reject it,
+                // which is the correct behaviour for a completely-broken forward pass.
+                sanitizeNonFinite(reshapedEmbedding);
                 // Compute L2 norm manually: L2 norm = sqrt(sum(x^2))
                 // Using manual computation as reduce_norm2 has had issues with native ops
                 INDArray squared = null;
@@ -590,16 +768,15 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                         LOG.warn("[{}] Sum of squares returned invalid value: {}. Using epsilon.", this.modelIdentifier, sumVal);
                         sumVal = 0.0;
                     }
-                    double clampedVal = Math.max(sumVal, 1e-12);
-                    // Compute sqrt in Java as well to avoid any ND4J scalar issues
-                    double normVal = Math.sqrt(clampedVal);
+                    // Clamp the norm itself, matching vectorized and sequential batch paths.
+                    double normVal = l2Denominator(sumVal);
                     norm = Nd4j.scalar(sumOfSquares.dataType(), normVal);
                 } finally {
                     if (squared != null) squared.close();
                     if (sumOfSquares != null) sumOfSquares.close();
                 }
 
-                // With clamp already applied, norm is guaranteed to be >= sqrt(1e-12) ≈ 1e-6
+                // With clamp already applied, norm is guaranteed to be >= 1e-6.
                 normMax = norm;
                 // Use div instead of divi to avoid modifying reshapedEmbedding in place
                 // since we need to close it properly
@@ -638,6 +815,127 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
         }
     }
 
+    static INDArray maskedMeanPool(INDArray embeddingTensor, long[] attentionMask) {
+        if (attentionMask == null || attentionMask.length != embeddingTensor.size(1)) {
+            throw new IllegalArgumentException("Masked mean pooling requires one attention value per token");
+        }
+        INDArray maskIds = null;
+        INDArray castMask = null;
+        INDArray mask = null;
+        INDArray weighted = null;
+        INDArray sum = null;
+        INDArray pooled = null;
+        try {
+            maskIds = Nd4j.createFromArray(new long[][]{attentionMask});
+            castMask = maskIds.castTo(embeddingTensor.dataType());
+            mask = castMask.reshape(1, attentionMask.length, 1).dup();
+            weighted = embeddingTensor.mul(mask);
+            sum = weighted.sum(1);
+            double count = 0.0;
+            for (long value : attentionMask) {
+                count += value;
+            }
+            pooled = sum.div(Math.max(count, 1.0e-12));
+            return pooled.reshape(-1).dup();
+        } finally {
+            if (pooled != null) pooled.close();
+            if (sum != null) sum.close();
+            if (weighted != null) weighted.close();
+            if (mask != null) mask.close();
+            if (castMask != null) castMask.close();
+            if (maskIds != null) maskIds.close();
+        }
+    }
+
+    static INDArray maskedMeanPoolBatch(
+            INDArray embeddingTensor, long[][] attentionMasks, int logicalRows) {
+        if (embeddingTensor == null || embeddingTensor.rank() != 3
+                || attentionMasks == null || attentionMasks.length < logicalRows
+                || logicalRows < 1 || embeddingTensor.size(0) < logicalRows) {
+            throw new IllegalArgumentException(
+                    "Masked batch mean pooling requires aligned [batch,seq,hidden] output and masks");
+        }
+        int sequenceLength = Math.toIntExact(embeddingTensor.size(1));
+        for (int row = 0; row < logicalRows; row++) {
+            if (attentionMasks[row] == null || attentionMasks[row].length != sequenceLength) {
+                throw new IllegalArgumentException(
+                        "Masked batch mean pooling requires one attention value per token");
+            }
+        }
+
+        INDArray logicalOutput = null;
+        INDArray maskIds = null;
+        INDArray logicalMaskIds = null;
+        INDArray castMask = null;
+        INDArray mask = null;
+        INDArray weighted = null;
+        INDArray sum = null;
+        INDArray rawCounts = null;
+        INDArray counts = null;
+        INDArray boundedCounts = null;
+        INDArray pooled = null;
+        try {
+            logicalOutput = embeddingTensor.get(
+                    NDArrayIndex.interval(0, logicalRows),
+                    NDArrayIndex.all(), NDArrayIndex.all());
+            maskIds = Nd4j.create(attentionMasks);
+            logicalMaskIds = maskIds.get(
+                    NDArrayIndex.interval(0, logicalRows), NDArrayIndex.all());
+            castMask = logicalMaskIds.castTo(embeddingTensor.dataType());
+            mask = castMask.reshape(logicalRows, sequenceLength, 1).dup();
+            weighted = logicalOutput.mul(mask);
+            sum = weighted.sum(1);
+            rawCounts = mask.sum(1);
+            counts = rawCounts.reshape(logicalRows, 1).dup();
+            INDArray epsilon = Nd4j.scalar(1.0f);
+            try {
+                boundedCounts = Transforms.max(counts, epsilon, false);
+            } finally {
+                epsilon.close();
+            }
+            pooled = sum.div(boundedCounts);
+            return pooled.dup();
+        } finally {
+            if (pooled != null) pooled.close();
+            if (boundedCounts != null && boundedCounts != counts) boundedCounts.close();
+            if (counts != null) counts.close();
+            if (rawCounts != null) rawCounts.close();
+            if (sum != null) sum.close();
+            if (weighted != null) weighted.close();
+            if (mask != null) mask.close();
+            if (castMask != null) castMask.close();
+            if (logicalMaskIds != null) logicalMaskIds.close();
+            if (maskIds != null) maskIds.close();
+            if (logicalOutput != null) logicalOutput.close();
+        }
+    }
+
+    /**
+     * Replace every non-finite element (NaN, +Inf, -Inf) with 0.0 IN PLACE using vectorized ND4J ops.
+     *
+     * <p>Two {@link BooleanIndexing#replaceWhere} calls are used — one for NaN ({@link Conditions#isNan()})
+     * and one for ±Inf ({@link Conditions#isInfinite()}).  Each issues a single {@code CompareAndSet}
+     * native kernel call, so the total cost is 2 vectorized passes over the buffer rather than
+     * O(n) scalar JNI round-trips.  The array is modified in place.
+     *
+     * <p>Note: {@link Conditions#notFinite()} has condition-mode 15 on the native side but its Java
+     * {@code apply()} method only checks {@code isInfinite}, not NaN — so it cannot be relied upon
+     * to replace NaN.  Using explicit {@code isNan()} + {@code isInfinite()} is correct and sufficient.
+     *
+     * <p>After sanitization a partially-non-finite row retains all its finite components and can be
+     * L2-normalized to a valid unit vector.  A row that was <em>entirely</em> non-finite becomes
+     * all-zero; the downstream epsilon clamp keeps it numerically stable, but its magnitude will
+     * remain near zero and {@code isIndexableEmbedding()} will correctly reject it.
+     *
+     * @param arr the array to sanitize; modified in place
+     */
+    static void sanitizeNonFinite(INDArray arr) {
+        // Pass 1: replace NaN with 0.  Conditions.isNan() → condition mode IS_NAN (9) → CompareAndSet.
+        BooleanIndexing.replaceWhere(arr, 0.0, Conditions.isNan());
+        // Pass 2: replace ±Inf with 0.  Conditions.isInfinite() → IS_INFINITE (8) → CompareAndSet.
+        BooleanIndexing.replaceWhere(arr, 0.0, Conditions.isInfinite());
+    }
+
     /**
      * Safely close an INDArray, checking for null.
      */
@@ -660,30 +958,59 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     }
 
     /**
-     * Safely converts an INDArray to a float[] vector, catching any native pointer exceptions.
-     * This handles cases where the data buffer exists but the underlying native pointer is null.
+     * Bulk-extract an INDArray to a heap {@code float[]} with a SINGLE device→host copy,
+     * catching native-pointer exceptions.
+     *
+     * <p><b>Why not {@code INDArray.toFloatVector()}:</b> toFloatVector loops {@code getFloat(i)},
+     * and on a CUDA {@code DataBuffer} every {@code getFloat} triggers
+     * {@code AtomicAllocator.synchronizeHostData → CudaExecutioner.commit} — i.e. O(n) GPU→host
+     * syncs (~24k per [32×768] batch). Thread dumps showed this per-element commit loop, not the
+     * forward pass, dominated embedding wall-clock (~28s of host-side dispatch between batches).
+     *
+     * <p>{@code DataBuffer.asFloat()} instead does ONE {@code synchronizeHostData()} for the whole
+     * buffer, then a sync-free host read ({@code getFloatUnsynced}) — the established kompile bulk
+     * idiom (AnseriniVectorStoreImpl, VlmExecutionService, TransEModel, INDArrayConverter, …).
+     * Because {@code data()} exposes the raw backing buffer, a view / Fortran-order array is first
+     * compacted with {@code dup('c')} so the buffer holds exactly the array's elements in row-major
+     * order; contiguous c-order arrays skip the copy. (dl4j's toFloatVector should itself delegate
+     * to asFloat — noted in docs/dl4j-handoff-dsp-embedding-slowness.md.)
      */
     protected float[] safeToFloatVector(INDArray array) {
         if (array == null) {
             LOG.error("[{}] Cannot convert null array to float vector", this.modelIdentifier);
             return null;
         }
+        INDArray compact = null;
+        boolean compacted = false;
         try {
-            return array.toFloatVector();
+            // Compact only when the backing buffer would not already equal the array's elements in
+            // row-major order (a view or Fortran-order array). Fresh c-order op outputs skip the copy.
+            if (array.isView() || array.ordering() != 'c') {
+                compact = array.dup('c');
+                compacted = true;
+            } else {
+                compact = array;
+            }
+            float[] flat = compact.data().asFloat();   // ONE device→host sync + bulk host read
+            int len = (int) compact.length();
+            // Defensive: if the backing buffer is larger than the logical array, trim to length.
+            return flat.length == len ? flat : java.util.Arrays.copyOf(flat, len);
         } catch (NullPointerException e) {
             // This catches JavaCPP "Pointer address of argument X is NULL" errors
-            LOG.error("[{}] Native pointer is null during toFloatVector - array may have been closed or corrupted: {}",
+            LOG.error("[{}] Native pointer is null during bulk float extraction - array may have been closed or corrupted: {}",
                     this.modelIdentifier, e.getMessage());
             return null;
         } catch (IllegalStateException e) {
             // This catches "DataBuffer was already released" errors
-            LOG.error("[{}] DataBuffer was released during toFloatVector: {}",
+            LOG.error("[{}] DataBuffer was released during bulk float extraction: {}",
                     this.modelIdentifier, e.getMessage());
             return null;
         } catch (Exception e) {
-            LOG.error("[{}] Unexpected error during toFloatVector: {}",
+            LOG.error("[{}] Unexpected error during bulk float extraction: {}",
                     this.modelIdentifier, e.getMessage(), e);
             return null;
+        } finally {
+            if (compacted) closeArraySafely(compact);
         }
     }
 
@@ -792,6 +1119,26 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     private static final int REFERENCE_SEQ_LENGTH = 512;
     private static final int ABSOLUTE_MIN_BATCH_SIZE = 1;
 
+    /**
+     * Maximum fraction of JavaCPP {@code maxPhysicalBytes} that may be in use
+     * before a sub-batch is considered unsafe to run at the current size.
+     * If native pressure exceeds this fraction the sub-batch is halved and retried.
+     * Read from system property {@code kompile.encoder.nativeMemSafetyFraction}; default 0.75.
+     */
+    private static final double NATIVE_MEM_SAFETY_FRACTION;
+
+    static {
+        double fraction;
+        try {
+            fraction = Double.parseDouble(
+                    System.getProperty("kompile.encoder.nativeMemSafetyFraction", "0.75"));
+            if (fraction <= 0.0 || fraction >= 1.0) fraction = 0.75;
+        } catch (NumberFormatException e) {
+            fraction = 0.75;
+        }
+        NATIVE_MEM_SAFETY_FRACTION = fraction;
+    }
+
     // Static defaults (used as initial values, can be overridden per-instance)
     private static final int DEFAULT_BASE_OPTIMAL_BATCH_SIZE;
     private static final int DEFAULT_BASE_MAX_BATCH_SIZE;
@@ -804,6 +1151,13 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     private volatile int instanceAbsoluteMaxBatchSize;
     private volatile double instanceMemoryScaleFactor;
     private volatile boolean batchSizeConfigured = false;
+
+    // When > 0, every forward pass is padded up to this fixed row count (at the seq hard cap) so EXACTLY
+    // ONE [maxRows x seqHardCap] DSP plan/workspace is ever compiled and retained — smaller inputs run on
+    // the same max shape (extra rows discarded), instead of each distinct row count compiling+retaining its
+    // own plan. Set per encodeBatch from the budget's maxRows; transiently zeroed during OOM-split retry so
+    // the reactive backstop can still shrink. Inference is serial in the subprocess, so a field is safe.
+    private volatile int fixedForwardRows = 0;
 
     // Legacy static batch sizes for backward compatibility
     private static final int OPTIMAL_INFERENCE_BATCH_SIZE;
@@ -984,7 +1338,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     @Override
     public List<float[]> encodeBatch(@NotNull List<String> texts) {
         if (texts.isEmpty()) {
-            return new java.util.ArrayList<>();
+            return new ArrayList<>();
         }
 
         // Check for shutdown before acquiring lock
@@ -1014,14 +1368,14 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
      */
     private List<float[]> encodeSequential(List<String> texts) {
         long startTime = System.currentTimeMillis();
-        List<float[]> results = new java.util.ArrayList<>(texts.size());
+        List<float[]> results = new ArrayList<>(texts.size());
         for (int i = 0; i < texts.size(); i++) {
             if (Thread.currentThread().isInterrupted()) {
                 LOG.debug("[{}] Sequential encoding interrupted at {}/{}", modelIdentifier, i, texts.size());
                 return null;
             }
             String text = texts.get(i);
-            SamediffBertTokenizerPreProcessor.BertEncoding encoding = this.tokenizerPreProcessor.encode(text);
+            SamediffBertTokenizerPreProcessor.BertEncoding encoding = this.tokenizerPreProcessor.encode(prefixed(text));
             results.add(encodeFromTokenized(text, encoding));
         }
         long elapsed = System.currentTimeMillis() - startTime;
@@ -1033,15 +1387,24 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     }
 
     /**
-     * Encode batch with dynamic sizing based on actual sequence lengths.
-     * Sorts by sequence length to minimize padding waste, then groups into optimal sub-batches.
+     * Encode a caller batch as logical micro-batches. In fixed-shape mode each logical batch still
+     * runs through the one physical SameDiff shape {@code [maxRows x seqHardCap]}.
      */
     private List<float[]> encodeBatchWithDynamicSizing(List<String> texts) {
         long totalStartTime = System.currentTimeMillis();
         int numTexts = texts.size();
 
+        // NOTE: seq-length bucketing (variable padToMaxLength) was reverted — it produced variable
+        // SameDiff input shapes, which churned DSP plans and triggered a C++ "stale buffer"
+        // use-after-free in DynamicShapePlanExecutor (encodeFromTokenized). The tokenizer keeps its
+        // default fixed-maxLength padding (one stable shape) so DSP plans/buffers stay valid; the
+        // shared planner below still batches ROWS for throughput, just at a stable seq length.
+        if (this.tokenizerPreProcessor != null && !this.tokenizerPreProcessor.isPadToMaxLength()) {
+            this.tokenizerPreProcessor.setPadToMaxLength(true);
+        }
+
         // Step 1: Tokenize all texts and track sequence lengths with original indices
-        List<IndexedEncoding> indexedEncodings = new java.util.ArrayList<>(numTexts);
+        List<IndexedEncoding> indexedEncodings = new ArrayList<>(numTexts);
         int maxSeqLength = 0;
         int totalTokens = 0;
         int minSeqLength = Integer.MAX_VALUE;
@@ -1054,7 +1417,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
             }
 
             String text = texts.get(i);
-            SamediffBertTokenizerPreProcessor.BertEncoding enc = this.tokenizerPreProcessor.encode(text);
+            SamediffBertTokenizerPreProcessor.BertEncoding enc = this.tokenizerPreProcessor.encode(prefixed(text));
             int seqLen = enc.inputIds.length;
             indexedEncodings.add(new IndexedEncoding(i, text, enc, seqLen));
 
@@ -1068,139 +1431,207 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
         LOG.debug("[{}] Tokenization: {}ms, minSeq={}, maxSeq={}, avgSeq={}",
                 modelIdentifier, tokenizeTime, minSeqLength, maxSeqLength, String.format("%.1f", avgSeqLength));
 
-        // Step 2: Sort by sequence length to minimize padding waste
-        indexedEncodings.sort((a, b) -> Integer.compare(a.seqLength, b.seqLength));
-
-        // Calculate padding cost for metrics
-        int unsortedPaddingCost = numTexts * maxSeqLength;
-        int sortedPaddingCost = 0;
-
-        // Step 3: Calculate optimal batch size based on average sequence length
-        int avgBasedOptimal = calculateOptimalBatchSize((int) avgSeqLength);
-
-        // Step 4: Check if single batch is sufficient
-        if (numTexts <= avgBasedOptimal) {
-            int actualMaxSeq = indexedEncodings.get(numTexts - 1).seqLength;
-
-            List<String> sortedTexts = new java.util.ArrayList<>(numTexts);
-            List<SamediffBertTokenizerPreProcessor.BertEncoding> sortedEncodings = new java.util.ArrayList<>(numTexts);
-            for (IndexedEncoding ie : indexedEncodings) {
-                sortedTexts.add(ie.text);
-                sortedEncodings.add(ie.encoding);
-            }
-
-            List<float[]> sortedResults = encodeSingleInferenceBatchFromEncodings(sortedTexts, sortedEncodings, actualMaxSeq);
-
-            if (sortedResults == null && batchInferenceSupported) {
-                LOG.warn("[{}] Batch inference failed - falling back to sequential", modelIdentifier);
-                batchInferenceSupported = false;
-                sortedResults = encodeSequentialFromEncodings(sortedTexts, sortedEncodings);
-            }
-
-            if (sortedResults == null) return null;
-
-            // Reorder results back to original order
-            float[][] reorderedResults = new float[numTexts][];
-            for (int i = 0; i < numTexts; i++) {
-                reorderedResults[indexedEncodings.get(i).originalIndex] = sortedResults.get(i);
-            }
-
-            long totalTime = System.currentTimeMillis() - totalStartTime;
-            LOG.debug("[{}] Single batch: {} texts in {}ms ({} ms/text)",
-                    modelIdentifier, numTexts, totalTime, String.format("%.2f", (double)totalTime / numTexts));
-
-            return java.util.Arrays.asList(reorderedResults);
+        // Plan logical row groups. With fixed-shape mode on, the budget has a single seq bucket
+        // (seqHardCap), and each logical group is physically padded to [maxRows x seqHardCap] below.
+        // That keeps exactly one DSP plan while still bounding caller-visible batch sizes by memory.
+        int[] tokenLengths = new int[numTexts];
+        SamediffBertTokenizerPreProcessor.BertEncoding[] encByIndex =
+                new SamediffBertTokenizerPreProcessor.BertEncoding[numTexts];
+        for (IndexedEncoding ie : indexedEncodings) {
+            tokenLengths[ie.originalIndex] = ie.seqLength;
+            encByIndex[ie.originalIndex] = ie.encoding;
         }
 
-        // Step 5: Adaptive sub-batch processing with length-aware grouping
+        InferenceBatchPlanner.Budget budget = buildEmbeddingBatchBudget();
+        boolean fixedShape = fixedShapeEnabled();
+        // Pin every forward pass to the single max shape [budget.maxRows x seqHardCap] so only ONE DSP
+        // plan/workspace is ever compiled and retained (config kompile.encoder.fixedShape, default true).
+        this.fixedForwardRows = fixedShape ? budget.maxRows() : 0;
+        List<InferenceBatchPlanner.Batch> plannedBatches = InferenceBatchPlanner.plan(tokenLengths, budget);
+
         float[][] reorderedResults = new float[numTexts][];
         long embeddingStartTime = System.currentTimeMillis();
-        int processedCount = 0;
-        int subBatchNum = 0;
-
-        while (processedCount < numTexts) {
+        int batchNum = 0;
+        for (InferenceBatchPlanner.Batch batch : plannedBatches) {
             if (Thread.currentThread().isInterrupted()) {
-                LOG.info("[{}] Sub-batch processing interrupted at {}/{}", modelIdentifier, processedCount, numTexts);
+                LOG.info("[{}] Batch processing interrupted at batch {}/{}",
+                        modelIdentifier, batchNum, plannedBatches.size());
                 return null;
             }
-
-            int remaining = numTexts - processedCount;
-
-            // Sample max sequence length and calculate optimal batch size
-            int sampleEnd = Math.min(processedCount + 32, numTexts);
-            int sampleMaxSeq = indexedEncodings.get(sampleEnd - 1).seqLength;
-            int optimalForSample = calculateOptimalBatchSize(sampleMaxSeq);
-
-            int subBatchSize = Math.min(optimalForSample, remaining);
-            int subBatchMaxSeq = indexedEncodings.get(processedCount + subBatchSize - 1).seqLength;
-            int refinedOptimal = calculateOptimalBatchSize(subBatchMaxSeq);
-
-            // Expand batch if more items fit at this sequence length
-            while (subBatchSize < remaining && subBatchSize < refinedOptimal) {
-                int nextIdx = processedCount + subBatchSize;
-                int nextSeqLen = indexedEncodings.get(nextIdx).seqLength;
-                int newOptimal = calculateOptimalBatchSize(nextSeqLen);
-                if (subBatchSize + 1 <= newOptimal) {
-                    subBatchSize++;
-                    subBatchMaxSeq = nextSeqLen;
-                    refinedOptimal = newOptimal;
-                } else {
-                    break;
-                }
+            int[] idxs = batch.itemIndices();
+            int logicalSeq = fixedShape ? budget.seqHardCap() : batch.seqBucket();
+            List<String> subTexts = new ArrayList<>(idxs.length);
+            List<SamediffBertTokenizerPreProcessor.BertEncoding> subEncodings =
+                    new ArrayList<>(idxs.length);
+            for (int idx : idxs) {
+                subTexts.add(texts.get(idx));
+                subEncodings.add(encByIndex[idx]);
             }
+            batchNum++;
 
-            sortedPaddingCost += subBatchSize * subBatchMaxSeq;
-            subBatchNum++;
+            LOG.debug("[{}] Batch {}/{}: {} logical rows x {} seq (fixedShape={}, plannerTokens={})",
+                    modelIdentifier, batchNum, plannedBatches.size(), idxs.length, logicalSeq, fixedShape, batch.tokens());
 
-            // Extract sub-batch
-            List<String> subTexts = new java.util.ArrayList<>(subBatchSize);
-            List<SamediffBertTokenizerPreProcessor.BertEncoding> subEncodings = new java.util.ArrayList<>(subBatchSize);
-            List<Integer> subOriginalIndices = new java.util.ArrayList<>(subBatchSize);
-
-            for (int i = 0; i < subBatchSize; i++) {
-                IndexedEncoding ie = indexedEncodings.get(processedCount + i);
-                subTexts.add(ie.text);
-                subEncodings.add(ie.encoding);
-                subOriginalIndices.add(ie.originalIndex);
-            }
-
-            LOG.debug("[{}] Sub-batch {}: {} texts, seqRange=[{}-{}]",
-                    modelIdentifier, subBatchNum, subBatchSize,
-                    indexedEncodings.get(processedCount).seqLength, subBatchMaxSeq);
-
-            List<float[]> subResults = encodeSingleInferenceBatchFromEncodings(subTexts, subEncodings, subBatchMaxSeq);
+            List<float[]> subResults = encodeSingleInferenceBatchFromEncodings(subTexts, subEncodings, logicalSeq);
 
             if (subResults == null) {
                 if (Thread.currentThread().isInterrupted()) return null;
 
                 if (SameDiffEncoder.isFailFastOnError()) {
-                    String errMsg = String.format("Sub-batch %d failed", subBatchNum);
+                    String errMsg = String.format("Batch %d failed", batchNum);
                     LOG.error("[{}] {}", modelIdentifier, errMsg);
-                    throw new SameDiffEncoder.EncodingException(modelIdentifier, "sub-batch encoding", errMsg, null);
+                    throw new SameDiffEncoder.EncodingException(modelIdentifier, "batch encoding", errMsg, null);
                 }
 
-                LOG.warn("[{}] Sub-batch {} failed - using sequential", modelIdentifier, subBatchNum);
+                LOG.warn("[{}] Batch {} failed - using sequential", modelIdentifier, batchNum);
                 subResults = encodeSequentialFromEncodings(subTexts, subEncodings);
                 if (subResults == null) return null;
             }
 
-            for (int i = 0; i < subBatchSize; i++) {
-                reorderedResults[subOriginalIndices.get(i)] = subResults.get(i);
+            for (int i = 0; i < idxs.length; i++) {
+                reorderedResults[idxs[i]] = subResults.get(i);
             }
-
-            processedCount += subBatchSize;
         }
 
         long totalTime = System.currentTimeMillis() - totalStartTime;
         long embeddingTime = System.currentTimeMillis() - embeddingStartTime;
-        double paddingSavings = unsortedPaddingCost > 0
-                ? (1.0 - (double) sortedPaddingCost / unsortedPaddingCost) * 100.0 : 0.0;
-
-        LOG.info("[{}] {} sub-batches: {} texts in {}ms (tokenize={}ms, embed={}ms, {} texts/sec, padding saved: {}%)",
-                modelIdentifier, subBatchNum, numTexts, totalTime, tokenizeTime, embeddingTime,
-                String.format("%.1f", numTexts * 1000.0 / totalTime), String.format("%.1f", paddingSavings));
+        LOG.info("[{}] {} token-budgeted batches: {} texts in {}ms (tokenize={}ms, embed={}ms, {} texts/sec, budget={} tok)",
+                modelIdentifier, plannedBatches.size(), numTexts, totalTime, tokenizeTime, embeddingTime,
+                String.format("%.1f", numTexts * 1000.0 / Math.max(1, totalTime)), budget.maxBatchTokens());
 
         return java.util.Arrays.asList(reorderedResults);
+    }
+
+    /**
+     * Build the shared {@link InferenceBatchPlanner.Budget} for embedding batches from this model's
+     * geometry and the subprocess native-memory ceiling. Every knob is configurable via system
+     * properties — nothing is hardcoded; reactive OOM handling in the inference path remains the
+     * backstop if the estimate proves optimistic.
+     */
+    private InferenceBatchPlanner.Budget buildEmbeddingBatchBudget() {
+        int seqHardCap = resolveSeqHardCap();
+        boolean fixedShape = fixedShapeEnabled();
+        int[] buckets = fixedShape
+                ? new int[]{seqHardCap}
+                : parseSeqBuckets(System.getProperty("kompile.encoder.seqBuckets", "64,128,256,512"), seqHardCap);
+        int hidden = Math.max(1, getEmbeddingDimension());
+        double safety = parseDoubleProp("kompile.encoder.nativeMemSafetyFraction", 0.6);
+        double linFactor = parseDoubleProp("kompile.encoder.activationFactor", 320.0);
+        double attnFactor = parseDoubleProp("kompile.encoder.attentionFactor", 600.0);
+        long memCeil = readNativeMemoryCeilingBytes();
+
+        // THE dynamic default. A full-attention forward pass costs linear (hidden*seq) PLUS quadratic
+        // (seq^2) native memory; the quadratic attention term dominates at 512 seq, so a flat token
+        // budget under-counts it and a 64-row batch balloons past the subprocess RSS watchdog. Sizing
+        // the row cap at the worst-case sequence length is what lets fixed-shape mode use one hard-cap
+        // bucket safely. An explicitly configured absolute-max can only TIGHTEN this, never raise it
+        // past the memory-safe estimate. Default factors are calibrated to the observed 64x512 -> ~1 GB/row.
+        int memMaxRows = InferenceBatchPlanner.estimateMaxRowsForSeq(
+                memCeil, hidden, 4, safety, linFactor, attnFactor, seqHardCap);
+        int configMaxRows = this.instanceAbsoluteMaxBatchSize > 0
+                ? this.instanceAbsoluteMaxBatchSize : Integer.MAX_VALUE;
+        int maxRows = Math.max(1, Math.min(memMaxRows, configMaxRows));
+
+        // Token budget is consistent with the memory-derived row cap at the hard cap. In fixed-shape
+        // mode that is the only sequence bucket, so the planner cannot produce another physical shape.
+        long maxBatchTokens = Long.getLong("kompile.encoder.batch.maxTokens", 0L);
+        if (maxBatchTokens <= 0L) {
+            maxBatchTokens = (long) maxRows * seqHardCap;
+        }
+        LOG.info("[{}] Embedding batch budget: maxRows={} (mem-derived={}, config-cap={}), seqHardCap={}, "
+                        + "fixedShape={}, hidden={}, memCeil={}MB, safety={}, linFactor={}, attnFactor={}, maxBatchTokens={}",
+                modelIdentifier, maxRows, memMaxRows,
+                this.instanceAbsoluteMaxBatchSize > 0 ? this.instanceAbsoluteMaxBatchSize : -1,
+                seqHardCap, fixedShape, hidden, memCeil >> 20, safety, linFactor, attnFactor, maxBatchTokens);
+        return InferenceBatchPlanner.Budget.builder()
+                .seqHardCap(seqHardCap)
+                .seqBuckets(buckets)
+                .maxBatchTokens(maxBatchTokens)
+                .maxRows(maxRows)
+                .build();
+    }
+
+    /**
+     * Memory-derived maximum rows per batch under the current native-memory budget. DSP warmup combines
+     * this with {@link #getMaxSequenceLength()} to pre-compile the single fixed physical shape used by
+     * real inference: {@code [plannedMaxRows() x getMaxSequenceLength()]}.
+     * Returns at least 1.
+     */
+    public int plannedMaxRows() {
+        return buildEmbeddingBatchBudget().maxRows();
+    }
+
+    /** Whether to pin every forward pass to a single [maxRows x seqHardCap] shape (one retained DSP plan). Default on. */
+    private static boolean fixedShapeEnabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("kompile.encoder.fixedShape", "true"));
+    }
+
+    /** Maximum sequence length this model runs at (the seq hard cap) — the single retained plan's seq dimension. */
+    public int getMaxSequenceLength() {
+        return resolveSeqHardCap();
+    }
+
+    private int resolveSeqHardCap() {
+        if (this.tokenizerPreProcessor != null && this.tokenizerPreProcessor.getMaxLength() > 0) {
+            return this.tokenizerPreProcessor.getMaxLength();
+        }
+        return DEFAULT_MAX_SEQUENCE_LENGTH;
+    }
+
+    private static double parseDoubleProp(String key, double def) {
+        try {
+            String v = System.getProperty(key);
+            return v != null ? Double.parseDouble(v.trim()) : def;
+        } catch (NumberFormatException e) {
+            return def;
+        }
+    }
+
+    private static int[] parseSeqBuckets(String csv, int seqHardCap) {
+        if (csv == null || csv.isBlank()) {
+            return new int[]{seqHardCap};
+        }
+        String[] parts = csv.split(",");
+        List<Integer> vals = new ArrayList<>(parts.length);
+        for (String p : parts) {
+            try {
+                int v = Integer.parseInt(p.trim());
+                if (v > 0) {
+                    vals.add(v);
+                }
+            } catch (NumberFormatException ignored) {
+                // skip malformed bucket entries
+            }
+        }
+        if (vals.isEmpty()) {
+            return new int[]{seqHardCap};
+        }
+        int[] out = new int[vals.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = vals.get(i);
+        }
+        return out;
+    }
+
+    /**
+     * Per-process native off-heap ceiling for THIS subprocess, read from the JavaCPP
+     * {@code -Dorg.bytedeco.javacpp.maxbytes} the launcher sets; falls back to a heap-derived figure
+     * when unset.
+     *
+     * <p>Deliberately does NOT read {@code maxphysicalbytes}: that property is a near-machine-TOTAL
+     * system-wide guard (≈95% of host RAM) the launcher sets so sibling subprocesses don't false-trip
+     * each other's OOM restart. Using it as this process's budget made the planner size batches
+     * against all host RAM (e.g. 119 GB) — so a "reasonable" 64-row × 512-seq batch ballooned past
+     * the parent RSS watchdog (≈50% of RAM) and got SIGKILLed. {@code maxbytes} is the real
+     * per-process lever.</p>
+     */
+    private static long readNativeMemoryCeilingBytes() {
+        long v = InferenceBatchPlanner.parseByteSize(
+                System.getProperty(ND4JSystemProperties.JAVACPP_MEMORY_MAX_BYTES));
+        if (v <= 0) {
+            v = Math.max(2L << 30, Runtime.getRuntime().maxMemory());
+        }
+        return v;
     }
 
     /**
@@ -1208,7 +1639,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
      */
     private List<float[]> encodeSequentialFromEncodings(List<String> texts,
                                                          List<SamediffBertTokenizerPreProcessor.BertEncoding> encodings) {
-        List<float[]> results = new java.util.ArrayList<>(texts.size());
+        List<float[]> results = new ArrayList<>(texts.size());
         for (int i = 0; i < texts.size(); i++) {
             if (Thread.currentThread().isInterrupted()) return null;
             results.add(encodeFromTokenized(texts.get(i), encodings.get(i)));
@@ -1217,12 +1648,76 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
     }
 
     /**
+     * Check whether the current native-memory usage is above the safety threshold.
+     *
+     * @return {@code true} if {@code Pointer.physicalBytes() / Pointer.maxPhysicalBytes() >= NATIVE_MEM_SAFETY_FRACTION}
+     *         and maxPhysicalBytes is positive.  Returns {@code false} if the JVM has no cap set.
+     */
+    private boolean isNativeMemoryPressureHigh() {
+        try {
+            long maxPhysBytes = Pointer.maxPhysicalBytes();
+            if (maxPhysBytes <= 0) return false;  // No cap set — cannot detect pressure
+            long physBytes = Pointer.physicalBytes();
+            return physBytes >= (long) (maxPhysBytes * NATIVE_MEM_SAFETY_FRACTION);
+        } catch (Exception e) {
+            LOG.debug("[{}] Could not read JavaCPP physical bytes: {}", modelIdentifier, e.getMessage());
+            return false;
+        }
+    }
+
+    /** True if a throwable (or its cause chain) is a native out-of-memory we should free + split + retry on. */
+    private static boolean isNativeOomException(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof OutOfMemoryError) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null) {
+                String lm = m.toLowerCase(Locale.ROOT);
+                if (lm.contains("physical memory") || lm.contains("cannot allocate")
+                        || lm.contains("maxphysicalbytes") || lm.contains("out of memory")
+                        || lm.contains("bad_alloc")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Notify the listener (if registered) and log the resize decision.
+     */
+    private void notifyBatchResize(int oldBatch, int newBatch, String reason) {
+        long physBytes = 0, maxPhysBytes = 0;
+        try {
+            physBytes = Pointer.physicalBytes();
+            maxPhysBytes = Pointer.maxPhysicalBytes();
+        } catch (Exception ignored) {}
+        LOG.warn("[{}] EMBED_DECISION batchResize old={} new={} reason={} physicalBytes={} maxPhysicalBytes={}",
+                modelIdentifier, oldBatch, newBatch, reason, physBytes, maxPhysBytes);
+        BatchResizeListener listener = this.batchResizeListener;
+        if (listener != null) {
+            try {
+                listener.onBatchResize(oldBatch, newBatch, reason, physBytes, maxPhysBytes);
+            } catch (Exception e) {
+                LOG.debug("[{}] BatchResizeListener threw: {}", modelIdentifier, e.getMessage());
+            }
+        }
+    }
+
+    /**
      * Encode a batch using pre-computed tokenizations.
      * Avoids re-tokenizing when dynamic batching has already tokenized the texts.
      *
+     * <p>Includes a native-memory-pressure backoff guard: before each forward pass
+     * {@link Pointer#physicalBytes()} is checked against {@link Pointer#maxPhysicalBytes()}.
+     * If usage exceeds {@link #NATIVE_MEM_SAFETY_FRACTION} the sub-batch is halved and retried
+     * down to size 1.  At size 1, if pressure is still above the threshold a recoverable
+     * {@link OutOfMemoryError} is thrown rather than crashing the host.
+     *
      * @param texts Original texts (for logging)
      * @param encodings Pre-computed tokenizations
-     * @param maxSeqLength Maximum sequence length (for padding)
+     * @param maxSeqLength Logical maximum sequence length; fixed-shape mode physically pads to seqHardCap
      * @return List of embeddings, or null on failure
      */
     private List<float[]> encodeSingleInferenceBatchFromEncodings(
@@ -1230,20 +1725,36 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
             List<SamediffBertTokenizerPreProcessor.BertEncoding> encodings,
             int maxSeqLength) {
 
-        if (encodings.isEmpty()) return new java.util.ArrayList<>();
+        if (encodings.isEmpty()) return new ArrayList<>();
 
         int batchSize = encodings.size();
 
-        // Create padded arrays
-        long[][] batchInputIds = new long[batchSize][maxSeqLength];
-        long[][] batchAttentionMask = new long[batchSize][maxSeqLength];
-        long[][] batchTokenTypeIds = new long[batchSize][maxSeqLength];
+        // Native-memory safety is handled REACTIVELY (see the catch/retry at the end of this method):
+        // we attempt the batch and, only if the forward pass actually hits the JavaCPP native cap, do we
+        // free + split + retry down to size 1. No predictive soft-threshold rejection — the model's
+        // resident footprint dominates physicalBytes(), so an absolute-fraction check falsely trips and
+        // would reject even a single irreducible chunk (which is exactly what broke embedding before).
+
+        // Single-plan shaping: pad the forward pass up to a FIXED [allocRows x allocSeq] shape so only ONE
+        // DSP plan/workspace is ever compiled (smaller inputs reuse the max shape; the extra rows are
+        // discarded after extraction). When fixedForwardRows==0 (disabled, or during OOM-split retry) this
+        // is a no-op and the batch runs at its natural size.
+        int fixedRows = this.fixedForwardRows;
+        int allocRows = (fixedRows >= batchSize) ? fixedRows : batchSize;
+        int allocSeq = (fixedRows > 0) ? Math.max(maxSeqLength, resolveSeqHardCap()) : maxSeqLength;
+
+        // Create padded arrays at the (possibly row/seq-pinned) shape
+        long[][] batchInputIds = new long[allocRows][allocSeq];
+        long[][] batchAttentionMask = new long[allocRows][allocSeq];
+        long[][] batchTokenTypeIds = new long[allocRows][allocSeq];
 
         int totalTokens = 0;
         int[] passageTokenCounts = new int[batchSize];
         for (int i = 0; i < batchSize; i++) {
             SamediffBertTokenizerPreProcessor.BertEncoding enc = encodings.get(i);
-            int seqLen = enc.inputIds.length;
+            // Clamp to the allocated seq width: the planner guarantees bucket >= real length, but this
+            // keeps the copy in-bounds even if an oversized encoding ever slips through.
+            int seqLen = Math.min(enc.inputIds.length, allocSeq);
             totalTokens += seqLen;
             passageTokenCounts[i] = seqLen;
             System.arraycopy(enc.inputIds, 0, batchInputIds[i], 0, seqLen);
@@ -1252,35 +1763,51 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 System.arraycopy(enc.tokenTypeIds, 0, batchTokenTypeIds[i], 0, seqLen);
             }
         }
+        // Pad the row dimension up to allocRows by replicating row 0 (a real, valid input) so the forward
+        // pass is well-formed; these rows' outputs are never read (extractAllEmbeddings takes only batchSize).
+        for (int i = batchSize; i < allocRows; i++) {
+            System.arraycopy(batchInputIds[0], 0, batchInputIds[i], 0, allocSeq);
+            System.arraycopy(batchAttentionMask[0], 0, batchAttentionMask[i], 0, allocSeq);
+            System.arraycopy(batchTokenTypeIds[0], 0, batchTokenTypeIds[i], 0, allocSeq);
+        }
+        if (allocRows != batchSize || allocSeq != maxSeqLength) {
+            LOG.debug("[{}] Fixed-shape pad: {} real rows -> [{} x {}] (1-plan mode)",
+                    modelIdentifier, batchSize, allocRows, allocSeq);
+        }
 
         // Update BatchInfo so pipeline can read actual shapes
         long batchStartMs = System.currentTimeMillis();
-        updateBatchInfo(batchSize, maxSeqLength, getEmbeddingDimension(), totalTokens,
-                new long[]{batchSize, maxSeqLength}, new long[]{batchSize, getEmbeddingDimension()},
+        updateBatchInfo(batchSize, allocSeq, getEmbeddingDimension(), totalTokens,
+                new long[]{allocRows, allocSeq}, new long[]{batchSize, getEmbeddingDimension()},
                 "FORWARD_PASS", passageTokenCounts);
 
         Map<String, INDArray> placeholderMap = new HashMap<>();
         Map<String, INDArray> outputMap = null;
-        List<float[]> results = new java.util.ArrayList<>(batchSize);
+        List<float[]> results = new ArrayList<>(batchSize);
+        boolean nativeOom = false;
 
         try {
             // ========== SHAPE LOGGING: Batch Input Array Creation ==========
-            LOG.info("[{}] SHAPE BATCH CREATE: Creating batch arrays for {} texts, maxSeqLen={}, totalTokens={}",
-                    this.modelIdentifier, batchSize, maxSeqLength, totalTokens);
+            LOG.info("[{}] SHAPE BATCH CREATE: Creating fixed-shape arrays for {} logical texts as [{} x {}], totalTokens={}",
+                    this.modelIdentifier, batchSize, allocRows, allocSeq, totalTokens);
 
+            // MEMORY FIX (1/2): Use Nd4j.create (not createFromArray) for per-batch input arrays.
+            // createFromArray routes through the constant-buffer allocator; those buffers are
+            // retained by InferenceSession.externalPlaceholderBuffers even after arr.close().
+            // Nd4j.create produces regular native buffers that close() correctly frees.
             for (String inputName : this.inputTensorNamesForModel) {
                 if (isInputIdsInput(inputName)) {
-                    INDArray arr = Nd4j.createFromArray(batchInputIds);
+                    INDArray arr = Nd4j.create(batchInputIds);
                     placeholderMap.put(inputName, arr);
                     LOG.info("[{}] SHAPE BATCH CREATE: input_ids '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName, Arrays.toString(arr.shape()), arr.dataType());
                 } else if (isAttentionMaskInput(inputName)) {
-                    INDArray arr = Nd4j.createFromArray(batchAttentionMask);
+                    INDArray arr = Nd4j.create(batchAttentionMask);
                     placeholderMap.put(inputName, arr);
                     LOG.info("[{}] SHAPE BATCH CREATE: attention_mask '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName, Arrays.toString(arr.shape()), arr.dataType());
                 } else if (isTokenTypeIdsInput(inputName)) {
-                    INDArray arr = Nd4j.createFromArray(batchTokenTypeIds);
+                    INDArray arr = Nd4j.create(batchTokenTypeIds);
                     placeholderMap.put(inputName, arr);
                     LOG.info("[{}] SHAPE BATCH CREATE: token_type_ids '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName, Arrays.toString(arr.shape()), arr.dataType());
@@ -1289,11 +1816,12 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
 
             if (Thread.currentThread().isInterrupted()) return null;
 
+            // (native-memory safety handled reactively in the catch/retry below — no predictive throw)
             String outputTensorName = this.outputTensorNamesFromModel.get(0);
 
             // ========== SHAPE LOGGING: Pre-Inference Summary ==========
-            LOG.info("[{}] SHAPE BATCH INFERENCE INPUT: Calling model.output() for batch of {} texts",
-                    this.modelIdentifier, batchSize);
+            LOG.info("[{}] SHAPE BATCH INFERENCE INPUT: Calling model.output() for {} logical rows using physical shape [{} x {}]",
+                    this.modelIdentifier, batchSize, allocRows, allocSeq);
             for (Map.Entry<String, INDArray> entry : placeholderMap.entrySet()) {
                 INDArray arr = entry.getValue();
                 LOG.info("[{}] SHAPE BATCH INFERENCE INPUT:   {} -> shape={}, dtype={}, rank={}",
@@ -1325,39 +1853,60 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 return null;
             }
 
-            // Use vectorized extraction for all embeddings at once
-            List<float[]> extracted = extractAllEmbeddings(batchOutput, batchSize);
-
-            // Update BatchInfo with timing after inference completes
-            long totalTimeMs = System.currentTimeMillis() - batchStartMs;
-            double tokensPerSec = totalTimeMs > 0 ? (totalTokens * 1000.0 / totalTimeMs) : 0;
-            double chunksPerSec = totalTimeMs > 0 ? (batchSize * 1000.0 / totalTimeMs) : 0;
-            updateBatchInfoWithTiming(batchSize, maxSeqLength, getEmbeddingDimension(), totalTokens,
-                    new long[]{batchSize, maxSeqLength}, new long[]{batchSize, getEmbeddingDimension()},
-                    "COMPLETE", batchStartMs, 0, 0, 0, totalTimeMs, 0, totalTimeMs, tokensPerSec, chunksPerSec);
+            // Extract embeddings to heap float[] before clearing session caches.
+            // extractAllEmbeddings copies all values via getFloat(i,j) / System.arraycopy
+            // into new float[] arrays (plain Java heap). These do NOT reference native
+            // memory and are therefore safe after clearSessionCaches() runs.
+            List<float[]> extracted = extractAllEmbeddings(
+                    batchOutput, batchSize, batchAttentionMask);
 
             if (extracted == null) {
                 LOG.warn("[{}] Vectorized extraction failed, falling back to sequential", modelIdentifier);
-                // Fallback to sequential extraction
                 for (int i = 0; i < batchSize; i++) {
                     try {
-                        results.add(extractSingleEmbedding(batchOutput, i));
+                        results.add(extractSingleEmbedding(
+                                batchOutput, i, batchAttentionMask[i]));
                     } catch (Exception e) {
                         LOG.warn("[{}] Failed to extract embedding {}: {}", modelIdentifier, i, e.getMessage());
                         results.add(null);
                     }
                 }
-                return results;
+                extracted = results;
             }
+
+            // MEMORY FIX: Clear InferenceSession.nodeValueOutputs AFTER extraction.
+            // At this point all embeddings are in heap float[] arrays. Clearing the session
+            // releases the ~47 MB of intermediate activation SDValues accumulated per forward
+            // pass without touching any buffer that extraction still needed.
+            clearSessionCaches();
+
+            // Update BatchInfo with timing after inference completes
+            long totalTimeMs = System.currentTimeMillis() - batchStartMs;
+            double tokensPerSec = totalTimeMs > 0 ? (totalTokens * 1000.0 / totalTimeMs) : 0;
+            double chunksPerSec = totalTimeMs > 0 ? (batchSize * 1000.0 / totalTimeMs) : 0;
+            updateBatchInfoWithTiming(batchSize, allocSeq, getEmbeddingDimension(), totalTokens,
+                    new long[]{allocRows, allocSeq}, new long[]{batchSize, getEmbeddingDimension()},
+                    "COMPLETE", batchStartMs, 0, 0, 0, totalTimeMs, 0, totalTimeMs, tokensPerSec, chunksPerSec);
+
             return extracted;
 
+        } catch (OutOfMemoryError oomErr) {
+            nativeOom = true;
+            LOG.warn("[{}] Native OOM during forward pass at batchSize={} — will free, split and retry. ({})",
+                    modelIdentifier, batchSize, oomErr.getMessage());
         } catch (Exception e) {
             if (Thread.currentThread().isInterrupted()) return null;
-            LOG.error("[{}] Error in batch from encodings: {}", modelIdentifier, e.getMessage(), e);
-            if (SameDiffEncoder.isFailFastOnError()) {
-                throw new SameDiffEncoder.EncodingException(modelIdentifier, "batch from encodings", e.getMessage(), e);
+            if (isNativeOomException(e)) {
+                nativeOom = true;
+                LOG.warn("[{}] Native memory limit hit during forward pass at batchSize={} — will free, split and retry. ({})",
+                        modelIdentifier, batchSize, e.getMessage());
+            } else {
+                LOG.error("[{}] Error in batch from encodings: {}", modelIdentifier, e.getMessage(), e);
+                if (SameDiffEncoder.isFailFastOnError()) {
+                    throw new SameDiffEncoder.EncodingException(modelIdentifier, "batch from encodings", e.getMessage(), e);
+                }
+                return null;
             }
-            return null;
         } finally {
             for (INDArray arr : placeholderMap.values()) {
                 if (arr != null) try { arr.close(); } catch (Exception ignored) {}
@@ -1368,6 +1917,49 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 }
             }
         }
+
+        // ===== REACTIVE NATIVE-OOM RECOVERY =====
+        // The per-batch arrays were freed by the finally above. Free native memory, then split the batch
+        // and retry down to size 1. Only reached when the forward pass ACTUALLY exhausted the native cap —
+        // never a host crash, never a predictive pre-rejection.
+        if (nativeOom) {
+            try { Nd4j.getMemoryManager().invokeGc(); } catch (Throwable ignored) {}
+            if (batchSize > 1) {
+                int half = Math.max(1, batchSize / 2);
+                notifyBatchResize(batchSize, half, "native OOM — split and retry");
+                // Disable fixed-shape padding for the retry so the split ACTUALLY shrinks native memory —
+                // otherwise each chunk would pad back up to the same max shape and OOM again. The retry may
+                // transiently compile a smaller-shape plan; acceptable, because under OOM surviving beats
+                // keeping exactly one plan. Restored after the retry completes.
+                int savedFixedRows = this.fixedForwardRows;
+                this.fixedForwardRows = 0;
+                try {
+                    List<float[]> combined = new ArrayList<>(batchSize);
+                    int offset = 0;
+                    while (offset < batchSize) {
+                        int chunk = Math.min(half, batchSize - offset);
+                        List<String> chunkTexts = texts.subList(offset, offset + chunk);
+                        List<SamediffBertTokenizerPreProcessor.BertEncoding> chunkEncodings = encodings.subList(offset, offset + chunk);
+                        int chunkMaxSeq = 0;
+                        for (SamediffBertTokenizerPreProcessor.BertEncoding e : chunkEncodings) {
+                            chunkMaxSeq = Math.max(chunkMaxSeq, e.inputIds.length);
+                        }
+                        List<float[]> chunkResults = encodeSingleInferenceBatchFromEncodings(chunkTexts, chunkEncodings, chunkMaxSeq);
+                        if (chunkResults == null) return null;
+                        combined.addAll(chunkResults);
+                        offset += chunk;
+                    }
+                    return combined;
+                } finally {
+                    this.fixedForwardRows = savedFixedRows;
+                }
+            }
+            LOG.error("[{}] Native OOM even at batchSize=1 — the model's resident size plus one sample exceed the "
+                    + "native cap. Skipping this chunk. Raise kompile.embedding.anserini.subprocessMaxPhysicalMb.",
+                    modelIdentifier);
+            return null;
+        }
+        return results; // unreachable: every try path returns; OOM paths handled above
     }
 
     /**
@@ -1375,7 +1967,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
      * Includes detailed timing instrumentation for performance analysis.
      */
     private List<float[]> encodeSingleInferenceBatch(List<String> texts) {
-        if (texts.isEmpty()) return new java.util.ArrayList<>();
+        if (texts.isEmpty()) return new ArrayList<>();
 
         final int batchSize = texts.size();
         final long batchStartMs = System.currentTimeMillis();
@@ -1389,14 +1981,14 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 new long[0], new long[0], "TOKENIZING");
 
         long tokenizeStart = System.nanoTime();
-        List<SamediffBertTokenizerPreProcessor.BertEncoding> encodings = new java.util.ArrayList<>(texts.size());
+        List<SamediffBertTokenizerPreProcessor.BertEncoding> encodings = new ArrayList<>(texts.size());
         int maxLen = 0;
         int totalTokens = 0;
         int[] passageTokenCounts = new int[texts.size()];
 
         for (int i = 0; i < texts.size(); i++) {
             if (Thread.currentThread().isInterrupted()) return null;
-            SamediffBertTokenizerPreProcessor.BertEncoding enc = this.tokenizerPreProcessor.encode(texts.get(i));
+            SamediffBertTokenizerPreProcessor.BertEncoding enc = this.tokenizerPreProcessor.encode(prefixed(texts.get(i)));
             encodings.add(enc);
             passageTokenCounts[i] = enc.inputIds.length;
             if (enc.inputIds.length > maxLen) maxLen = enc.inputIds.length;
@@ -1430,7 +2022,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
         // Create ND4J tensors and run single forward pass
         Map<String, INDArray> placeholderMap = new HashMap<>();
         Map<String, INDArray> outputMap = null;
-        List<float[]> results = new java.util.ArrayList<>(batchSize);
+        List<float[]> results = new ArrayList<>(batchSize);
 
         try {
             // ========== STEP 3: TENSOR CREATION ==========
@@ -1444,19 +2036,20 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
             LOG.info("[{}] SHAPE SINGLE_BATCH CREATE: Creating tensors for {} texts, maxLen={}, totalTokens={}",
                     this.modelIdentifier, batchSize, maxLen, totalTokens);
 
+            // MEMORY FIX: Use Nd4j.create (not createFromArray) to avoid constant-buffer path.
             for (String inputName : this.inputTensorNamesForModel) {
                 if (isInputIdsInput(inputName)) {
-                    INDArray arr = Nd4j.createFromArray(batchInputIds);
+                    INDArray arr = Nd4j.create(batchInputIds);
                     placeholderMap.put(inputName, arr);
                     LOG.info("[{}] SHAPE SINGLE_BATCH CREATE: input_ids '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName, Arrays.toString(arr.shape()), arr.dataType());
                 } else if (isAttentionMaskInput(inputName)) {
-                    INDArray arr = Nd4j.createFromArray(batchAttentionMask);
+                    INDArray arr = Nd4j.create(batchAttentionMask);
                     placeholderMap.put(inputName, arr);
                     LOG.info("[{}] SHAPE SINGLE_BATCH CREATE: attention_mask '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName, Arrays.toString(arr.shape()), arr.dataType());
                 } else if (isTokenTypeIdsInput(inputName)) {
-                    INDArray arr = Nd4j.createFromArray(batchTokenTypeIds);
+                    INDArray arr = Nd4j.create(batchTokenTypeIds);
                     placeholderMap.put(inputName, arr);
                     LOG.info("[{}] SHAPE SINGLE_BATCH CREATE: token_type_ids '{}' -> shape={}, dtype={}",
                             this.modelIdentifier, inputName, Arrays.toString(arr.shape()), arr.dataType());
@@ -1520,14 +2113,17 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
 
             long extractStart = System.nanoTime();
 
-            // Use vectorized extraction for all embeddings at once
-            List<float[]> extracted = extractAllEmbeddings(batchOutput, batchSize);
+            // Extract embeddings to heap float[] BEFORE clearing session caches.
+            // extractAllEmbeddings copies all values into new float[] (plain Java heap).
+            // These survive clearSessionCaches() because they hold no native pointers.
+            List<float[]> extracted = extractAllEmbeddings(
+                    batchOutput, batchSize, batchAttentionMask);
             if (extracted == null) {
                 LOG.warn("[{}] Vectorized extraction failed, falling back to sequential", modelIdentifier);
-                // Fallback to sequential extraction
                 for (int i = 0; i < batchSize; i++) {
                     try {
-                        results.add(extractSingleEmbedding(batchOutput, i));
+                        results.add(extractSingleEmbedding(
+                                batchOutput, i, batchAttentionMask[i]));
                     } catch (Exception e) {
                         LOG.warn("[{}] Failed to extract embedding {}: {}", modelIdentifier, i, e.getMessage());
                         results.add(null);
@@ -1538,6 +2134,13 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
             }
 
             long extractEnd = System.nanoTime();
+
+            // MEMORY FIX: Clear InferenceSession.nodeValueOutputs AFTER extraction.
+            // All embeddings are now in heap float[] arrays. Clearing the session releases
+            // the ~47 MB of intermediate activation SDValues per batch without touching
+            // any buffer that extraction still needed.
+            clearSessionCaches();
+
             long extractTimeMs = (extractEnd - extractStart) / 1_000_000;
 
             // Calculate totals and throughput
@@ -1595,7 +2198,8 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
      * @param batchSize The number of embeddings to extract
      * @return List of float[] embeddings, or null on error
      */
-    private List<float[]> extractAllEmbeddings(INDArray batchOutput, int batchSize) {
+    private List<float[]> extractAllEmbeddings(
+            INDArray batchOutput, int batchSize, long[][] attentionMasks) {
         if (batchOutput == null || batchOutput.isEmpty()) {
             LOG.error("[{}] Cannot extract embeddings from null/empty batch output", modelIdentifier);
             return null;
@@ -1607,6 +2211,10 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
 
         INDArray clsEmbeddings = null;
         INDArray normalized = null;
+        INDArray logicalEmbeddings = null;
+        boolean logicalEmbeddingsIsView = false;
+        INDArray rawNorms = null;
+        INDArray boundedNorms = null;
         INDArray norms = null;
 
         try {
@@ -1625,10 +2233,18 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 LOG.info("[{}] VECTORIZED EXTRACT: From 4D tensor -> clsEmbeddings shape={}",
                         modelIdentifier, Arrays.toString(clsEmbeddings.shape()));
             } else if (shape.length == 3) {
-                // [batch, seq_len, hidden] - extract CLS token (position 0) for all batches
-                clsEmbeddings = batchOutput.get(NDArrayIndex.all(), NDArrayIndex.point(0), NDArrayIndex.all());
-                LOG.info("[{}] VECTORIZED EXTRACT: From 3D tensor [all][0][all] -> clsEmbeddings shape={}",
-                        modelIdentifier, Arrays.toString(clsEmbeddings.shape()));
+                if (poolingStrategy == PoolingStrategy.MEAN) {
+                    clsEmbeddings = maskedMeanPoolBatch(
+                            batchOutput, attentionMasks, batchSize);
+                    LOG.info("[{}] VECTORIZED EXTRACT: Applied masked mean pooling to {} rows -> shape={}",
+                            modelIdentifier, batchSize, Arrays.toString(clsEmbeddings.shape()));
+                } else {
+                    // AUTO preserves the generic encoder's legacy first-token contract.
+                    clsEmbeddings = batchOutput.get(
+                            NDArrayIndex.all(), NDArrayIndex.point(0), NDArrayIndex.all());
+                    LOG.info("[{}] VECTORIZED EXTRACT: From 3D tensor [all][0][all] -> clsEmbeddings shape={}",
+                            modelIdentifier, Arrays.toString(clsEmbeddings.shape()));
+                }
             } else if (shape.length == 2) {
                 // [batch, hidden] - already pooled, use directly
                 clsEmbeddings = batchOutput;
@@ -1645,67 +2261,88 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 return null;
             }
 
-            // Ensure we have 2D [batch, hidden] shape
+            // Ensure we have 2D [physicalRows, hidden] shape; fixed-shape mode may have more
+            // physical rows than the logical batchSize, and those extra rows are sliced below.
             if (clsEmbeddings.rank() != 2) {
-                clsEmbeddings = clsEmbeddings.reshape(batchSize, -1);
+                long physicalRowsForReshape = clsEmbeddings.shape().length > 0
+                        ? Math.max(batchSize, clsEmbeddings.shape()[0]) : batchSize;
+                clsEmbeddings = clsEmbeddings.reshape(physicalRowsForReshape, -1);
             }
 
-            // Verify batch dimension matches
-            if (clsEmbeddings.shape()[0] != batchSize) {
-                LOG.error("[{}] Batch size mismatch: expected {} but got shape {}",
+            // In fixed-shape mode the physical DSP output can have padded rows
+            // (for example [18, hidden]) while this logical batch only requested
+            // fewer rows. Keep the single physical plan, but return only the
+            // logical rows that correspond to caller inputs.
+            long physicalRows = clsEmbeddings.shape()[0];
+            if (physicalRows < batchSize) {
+                LOG.error("[{}] Batch size mismatch: expected at least {} rows but got shape {}",
                         modelIdentifier, batchSize, Arrays.toString(clsEmbeddings.shape()));
                 return null;
             }
+            if (physicalRows > batchSize) {
+                logicalEmbeddings = clsEmbeddings.get(
+                        NDArrayIndex.interval(0, batchSize),
+                        NDArrayIndex.all());
+                logicalEmbeddingsIsView = true;
+                LOG.debug("[{}] VECTORIZED EXTRACT: using first {} logical rows from fixed-shape output {}",
+                        modelIdentifier, batchSize, Arrays.toString(clsEmbeddings.shape()));
+            } else {
+                logicalEmbeddings = clsEmbeddings;
+            }
 
-            int embeddingDim = (int) clsEmbeddings.shape()[1];
+            int embeddingDim = (int) logicalEmbeddings.shape()[1];
 
             if (this.normalizeOutput) {
+                // SANITIZE: Replace NaN and ±Inf with 0 BEFORE computing norms (two vectorized in-place
+                // ops: isNan() pass + isInfinite() pass).  A NaN in any element makes norm2() return NaN
+                // for that row, which Transforms.max PROPAGATES (max(NaN, epsilon) == NaN on most
+                // platforms), cascading into NaN after div.  Zeroing non-finite values preserves all
+                // finite components and produces a valid unit vector after normalization.  A row that was
+                // entirely NaN becomes all-zero; norm2 returns 0 for that row; the epsilon clamp raises
+                // it to the float16-safe norm floor; division yields a finite vector; isIndexableEmbedding
+                // correctly rejects it (completely broken FP16 forward pass).
+                sanitizeNonFinite(logicalEmbeddings);
                 // VECTORIZED L2 normalization using ND4J's native norm2 operation
                 // norm2(1) computes L2 norm along dimension 1 (hidden dim) for each row
-                norms = clsEmbeddings.norm2(1);  // [batch] - L2 norm per row
+                rawNorms = logicalEmbeddings.norm2(1);  // [batch] - L2 norm per row
 
                 // Clamp norms to avoid division by zero, then reshape for broadcast
                 // Use Transforms.max for vectorized clamping with epsilon
-                INDArray epsilon = Nd4j.scalar(1e-12f);
+                INDArray epsilon = Nd4j.scalar((float) MIN_L2_NORM);
                 try {
-                    norms = Transforms.max(norms, epsilon, false);  // in-place max with epsilon
+                    boundedNorms = Transforms.max(rawNorms, epsilon, false);
                 } finally {
                     epsilon.close();
                 }
-                norms = norms.reshape(batchSize, 1);  // [batch, 1] for broadcast
+                norms = boundedNorms.reshape(batchSize, 1).dup();
 
                 // Broadcast divide: [batch, hidden] / [batch, 1] -> [batch, hidden]
-                normalized = clsEmbeddings.div(norms);
+                normalized = logicalEmbeddings.div(norms);
 
                 LOG.info("[{}] VECTORIZED EXTRACT: Normalized {} embeddings using norm2(), output shape={}",
                         modelIdentifier, batchSize, Arrays.toString(normalized.shape()));
             } else {
-                normalized = clsEmbeddings;
+                normalized = logicalEmbeddings;
             }
 
-            // OPTIMIZED EXTRACTION: Use single bulk read + System.arraycopy
-            // Avoids toFloatMatrix() which creates intermediate getRow().dup() allocations per row
-            List<float[]> results = new java.util.ArrayList<>(batchSize);
-
-            // Fast path: contiguous row-major data - single bulk read + arraycopy
-            if (normalized.ordering() == 'c' && !normalized.isView()
-                    && normalized.stride(0) == embeddingDim && normalized.stride(1) == 1) {
-                float[] flat = normalized.data().getFloatsAt(normalized.offset(), batchSize * embeddingDim);
-                for (int i = 0; i < batchSize; i++) {
-                    float[] embedding = new float[embeddingDim];
-                    System.arraycopy(flat, i * embeddingDim, embedding, 0, embeddingDim);
-                    results.add(embedding);
-                }
-            } else {
-                // General path: direct element access avoids intermediate INDArray allocations
-                // This handles views, non-contiguous data, and Fortran-order arrays
-                for (int i = 0; i < batchSize; i++) {
-                    float[] embedding = new float[embeddingDim];
-                    for (int j = 0; j < embeddingDim; j++) {
-                        embedding[j] = normalized.getFloat(i, j);
-                    }
-                    results.add(embedding);
-                }
+            // BULK EXTRACTION: ONE device→host copy, then split into per-row arrays.
+            // safeToFloatVector() does a SINGLE synchronizeHostData() for the whole buffer via
+            // DataBuffer.asFloat() (sync-free getFloatUnsynced host read). It deliberately does NOT use
+            // INDArray.toFloatVector(): toFloatVector loops getFloat(i), and on a CUDA DataBuffer every
+            // getFloat triggers synchronizeHostData → CudaExecutioner.commit — ~(batch*dim ≈ 24k) GPU→host
+            // syncs PER forward pass. Thread dumps showed that per-element commit loop, not the forward
+            // pass, dominated embedding wall-clock (~28s of host-side dispatch between batches). This is
+            // the mandate's "batch the retrieval, never getFloat per element to avoid JNI/GPU round-trips."
+            float[] flat = safeToFloatVector(normalized);
+            if (flat == null) {
+                LOG.error("[{}] Bulk float extraction returned null for batch of {}", modelIdentifier, batchSize);
+                return null;
+            }
+            List<float[]> results = new ArrayList<>(batchSize);
+            for (int i = 0; i < batchSize; i++) {
+                float[] embedding = new float[embeddingDim];
+                System.arraycopy(flat, i * embeddingDim, embedding, 0, embeddingDim);
+                results.add(embedding);
             }
 
             LOG.info("[{}] VECTORIZED EXTRACT COMPLETE: Returned {} embeddings of dim {}",
@@ -1718,9 +2355,16 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
         } finally {
             // Clean up intermediate arrays (but not the input batchOutput)
             if (norms != null) try { norms.close(); } catch (Exception ignored) {}
+            if (boundedNorms != null && boundedNorms != rawNorms) {
+                try { boundedNorms.close(); } catch (Exception ignored) {}
+            }
+            if (rawNorms != null) try { rawNorms.close(); } catch (Exception ignored) {}
             // Only close normalized if it's a new array (not the same as clsEmbeddings)
             if (normalized != null && normalized != clsEmbeddings && this.normalizeOutput) {
                 try { normalized.close(); } catch (Exception ignored) {}
+            }
+            if (logicalEmbeddingsIsView && logicalEmbeddings != null) {
+                try { logicalEmbeddings.close(); } catch (Exception ignored) {}
             }
             // Only close clsEmbeddings if it's not the same as batchOutput
             if (clsEmbeddings != null && clsEmbeddings != batchOutput) {
@@ -1739,7 +2383,8 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
      *
      * @deprecated Use extractAllEmbeddings() for batch extraction - more efficient
      */
-    private float[] extractSingleEmbedding(INDArray batchOutput, int batchIndex) {
+    private float[] extractSingleEmbedding(
+            INDArray batchOutput, int batchIndex, long[] attentionMask) {
         INDArray singleOutput = null;
         INDArray clsEmbedding = null;
         INDArray reshapedEmbedding = null;
@@ -1771,11 +2416,20 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 LOG.info("[{}] SHAPE EXTRACT: From 4D tensor [{}][0][0][*] -> clsEmbedding shape={}",
                         modelIdentifier, batchIndex, Arrays.toString(clsEmbedding.shape()));
             } else if (shape.length == 3) {
-                // [batch, seq_len, hidden] - extract CLS token (index 0 of sequence)
-                singleOutput = batchOutput.get(NDArrayIndex.point(batchIndex), NDArrayIndex.point(0), NDArrayIndex.all());
-                clsEmbedding = singleOutput;
-                LOG.info("[{}] SHAPE EXTRACT: From 3D tensor [{}][0][*] -> clsEmbedding shape={}",
-                        modelIdentifier, batchIndex, Arrays.toString(clsEmbedding.shape()));
+                if (poolingStrategy == PoolingStrategy.MEAN) {
+                    singleOutput = batchOutput.get(
+                            NDArrayIndex.interval(batchIndex, batchIndex + 1),
+                            NDArrayIndex.all(), NDArrayIndex.all());
+                    clsEmbedding = maskedMeanPool(singleOutput, attentionMask);
+                    LOG.info("[{}] SHAPE EXTRACT: Applied masked mean pooling to row {} -> shape={}",
+                            modelIdentifier, batchIndex, Arrays.toString(clsEmbedding.shape()));
+                } else {
+                    singleOutput = batchOutput.get(
+                            NDArrayIndex.point(batchIndex), NDArrayIndex.point(0), NDArrayIndex.all());
+                    clsEmbedding = singleOutput;
+                    LOG.info("[{}] SHAPE EXTRACT: From 3D tensor [{}][0][*] -> clsEmbedding shape={}",
+                            modelIdentifier, batchIndex, Arrays.toString(clsEmbedding.shape()));
+                }
             } else if (shape.length == 2) {
                 // [batch, hidden] - already pooled
                 singleOutput = batchOutput.getRow(batchIndex);
@@ -1797,6 +2451,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                     modelIdentifier, Arrays.toString(reshapedEmbedding.shape()));
 
             if (this.normalizeOutput) {
+                sanitizeNonFinite(reshapedEmbedding);
                 // L2 normalization
                 squared = reshapedEmbedding.mul(reshapedEmbedding);
                 sumOfSquares = squared.sum(true, 1);
@@ -1804,7 +2459,7 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 if (Double.isNaN(sumVal) || sumVal < 0) {
                     sumVal = 0.0;
                 }
-                double normVal = Math.sqrt(Math.max(sumVal, 1e-12));
+                double normVal = l2Denominator(sumVal);
                 normalized = reshapedEmbedding.div(normVal);
 
                 LOG.info("[{}] SHAPE EXTRACT FINAL: Normalized output shape={}, returning float[{}]",
@@ -1837,5 +2492,12 @@ public class GenericDenseSameDiffEncoder extends SameDiffEncoder<float[]> {
                 try { singleOutput.close(); } catch (Exception ignored) {}
             }
         }
+    }
+
+    static double l2Denominator(double sumOfSquares) {
+        if (!Double.isFinite(sumOfSquares) || sumOfSquares <= 0.0) {
+            return MIN_L2_NORM;
+        }
+        return Math.max(Math.sqrt(sumOfSquares), MIN_L2_NORM);
     }
 }

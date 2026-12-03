@@ -1,0 +1,316 @@
+<!--
+  ~   Copyright 2025 Kompile Inc.
+  ~
+  ~  Licensed under the Apache License, Version 2.0 (the "License");
+  ~  you may not use this file except in compliance with the License.
+  ~  You may obtain a copy of the License at
+  ~
+  ~  http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~  Unless required by applicable law or agreed to in writing, software
+  ~   distributed under the License is distributed on an "AS IS" BASIS,
+  ~  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~  See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
+
+<div class="simple-debugger">
+  <div class="header-section">
+    <h1>📄 Document Debugger</h1>
+    <p class="subtitle">Upload a file to analyze its content and chunking.</p>
+  </div>
+
+  <!-- OCR Status Banner -->
+  <div class="ocr-status-banner" [ngClass]="getOcrStatusColorClass()">
+    <div class="ocr-status-header" (click)="toggleOcrStatusDetails()">
+      <div class="ocr-status-info">
+        <mat-icon [ngClass]="getOcrStatusColorClass()">{{ getOcrStatusIcon() }}</mat-icon>
+        <span class="ocr-status-text">{{ getOcrStatusText() }}</span>
+        <span *ngIf="ocrModels.length > 0" class="ocr-model-count">
+          ({{ getLoadedOcrModelCount() }}/{{ ocrModels.length }} models loaded)
+        </span>
+      </div>
+      <div class="ocr-status-actions">
+        <button mat-icon-button
+                matTooltip="Refresh OCR status"
+                (click)="refreshOcrStatus(); $event.stopPropagation()"
+                [disabled]="isLoadingOcrStatus">
+          <mat-icon [class.spinning]="isLoadingOcrStatus">refresh</mat-icon>
+        </button>
+        <mat-icon class="expand-indicator">{{ showOcrStatusDetails ? 'expand_less' : 'expand_more' }}</mat-icon>
+      </div>
+    </div>
+
+    <!-- OCR Status Details (Expandable) -->
+    <div *ngIf="showOcrStatusDetails" class="ocr-status-details">
+      <mat-divider></mat-divider>
+      <div class="ocr-details-grid">
+        <div class="ocr-detail-item">
+          <mat-icon [class.active]="ocrStatus?.ocrEnabled">{{ ocrStatus?.ocrEnabled ? 'check_circle' : 'cancel' }}</mat-icon>
+          <span>OCR Enabled</span>
+        </div>
+        <div class="ocr-detail-item">
+          <mat-icon [class.active]="ocrStatus?.pipelineReady">{{ ocrStatus?.pipelineReady ? 'check_circle' : 'cancel' }}</mat-icon>
+          <span>Pipeline Ready</span>
+        </div>
+        <div class="ocr-detail-item">
+          <mat-icon [class.active]="ocrStatus?.postProcessorAvailable">{{ ocrStatus?.postProcessorAvailable ? 'check_circle' : 'cancel' }}</mat-icon>
+          <span>Post-Processor</span>
+        </div>
+        <div class="ocr-detail-item" *ngIf="ocrConfig?.useVlm !== undefined">
+          <mat-icon [class.active]="ocrConfig?.useVlm">{{ ocrConfig?.useVlm ? 'check_circle' : 'cancel' }}</mat-icon>
+          <span>VLM Mode</span>
+        </div>
+      </div>
+
+      <!-- Model List -->
+      <div *ngIf="ocrModels.length > 0" class="ocr-models-section">
+        <h4>Available Models</h4>
+        <div class="ocr-models-list">
+          <div *ngFor="let model of ocrModels" class="ocr-model-item" [class.loaded]="model.isLoaded">
+            <mat-icon [color]="model.isLoaded ? 'primary' : 'warn'">
+              {{ model.isLoaded ? 'check_circle' : 'radio_button_unchecked' }}
+            </mat-icon>
+            <span class="model-name">{{ model.name }}</span>
+            <mat-chip class="model-type-chip">{{ model.type }}</mat-chip>
+          </div>
+        </div>
+      </div>
+
+      <p *ngIf="ocrStatusError" class="ocr-error-detail">
+        <mat-icon color="warn">error</mat-icon>
+        {{ ocrStatusError }}
+      </p>
+    </div>
+  </div>
+
+  <mat-card class="file-upload-card">
+    <mat-card-header>
+      <mat-card-title>📁 Upload File</mat-card-title>
+    </mat-card-header>
+    <mat-card-content>
+      <div class="file-upload-controls">
+        <input type="file" #fileUploadInput (change)="onFileSelected($event); fileUploadInput.value = ''"
+               class="file-input" aria-label="Upload file for analysis">
+
+        <button mat-stroked-button color="accent" (click)="uploadTestFile()"
+                [disabled]="!selectedFile || isUploading" class="upload-btn">
+          <mat-icon>cloud_upload</mat-icon>
+          {{ isUploading ? 'Uploading...' : (selectedFile ? 'Upload: ' + selectedFile.name : 'Select File to Upload') }}
+        </button>
+      </div>
+
+      <mat-divider *ngIf="selectedFileName" style="margin-top: 1rem; margin-bottom: 1rem;"></mat-divider>
+
+      <div class="analysis-trigger-section" *ngIf="selectedFileName">
+        <p class="selected-file-info">
+          Selected for analysis: <strong>📄 {{ selectedFileName }}</strong>
+        </p>
+        <button mat-raised-button color="primary"
+                (click)="analyzeFile()"
+                [disabled]="!selectedFileName || isAnalyzing"
+                class="analyze-btn main-analyze-btn">
+          <mat-icon>analytics</mat-icon>
+          {{ isAnalyzing ? 'Analyzing...' : 'Analyze Selected File' }}
+        </button>
+      </div>
+      <p *ngIf="!selectedFileName" class="no-file-notice">
+        <mat-icon>info_outline</mat-icon>
+        Please upload a file. Once uploaded, its name will appear here, and you can start the analysis.
+      </p>
+
+      <!-- OCR Warning for selected/uploaded files -->
+      <div *ngIf="shouldShowOcrWarning()" class="ocr-warning-message">
+        <mat-icon color="warn">warning</mat-icon>
+        <div class="ocr-warning-content">
+          <strong>⚠️ OCR Required</strong>
+          <p>{{ getOcrWarningMessage() }}</p>
+          <p class="ocr-warning-hint">
+            <mat-icon>info</mat-icon>
+            Processing may fail or return empty content without OCR. Visit the
+            <a routerLink="/developer" [queryParams]="{section: 'debuggers'}">OCR Debug</a> panel to configure OCR models.
+          </p>
+        </div>
+      </div>
+    </mat-card-content>
+  </mat-card>
+
+  <div class="loading-overlay" *ngIf="isAnalyzing">
+    <mat-card>
+      <mat-card-content class="loading-content">
+        <mat-spinner diameter="60"></mat-spinner>
+        <h2>🔬 Analyzing...</h2>
+        <p>Processing document and generating chunks...</p>
+      </mat-card-content>
+    </mat-card>
+  </div>
+
+  <div class="analysis-results" *ngIf="analysisResult && !isAnalyzing">
+
+    <!-- Document Content Output -->
+    <mat-card class="content-output-card" *ngIf="analysisResult?.loadedDocuments && analysisResult.loadedDocuments.length > 0 && analysisResult.loadedDocuments[0].content">
+      <mat-card-header>
+        <mat-card-title>📄 Document Content</mat-card-title>
+        <mat-card-subtitle>{{ analysisResult.fileName }}</mat-card-subtitle>
+      </mat-card-header>
+      <mat-card-content>
+        <div class="content-controls">
+          <button mat-icon-button (click)="copyFirstLoadedDocumentContent()" matTooltip="Copy content to clipboard">
+            <mat-icon>content_copy</mat-icon>
+          </button>
+          <button mat-icon-button (click)="downloadFirstLoadedDocumentContent()" matTooltip="Download content">
+            <mat-icon>download</mat-icon>
+          </button>
+        </div>
+
+        <div class="content-stats" *ngIf="analysisResult.loadedDocuments[0].contentStats">
+          <span *ngIf="analysisResult.loadedDocuments[0].contentStats.totalCharacters !== undefined">
+            📊 {{ analysisResult.loadedDocuments[0].contentStats.totalCharacters | number }} characters
+          </span>
+          <span *ngIf="analysisResult.loadedDocuments[0].contentStats.totalWords !== undefined">
+            📝 {{ analysisResult.loadedDocuments[0].contentStats.totalWords | number }} words
+          </span>
+          <span *ngIf="analysisResult.loadedDocuments[0].contentStats.totalLines !== undefined">
+            📋 {{ analysisResult.loadedDocuments[0].contentStats.totalLines | number }} lines
+          </span>
+        </div>
+
+        <mat-form-field appearance="outline" class="content-textarea">
+          <mat-label>Document Content</mat-label>
+          <textarea matInput
+                    [value]="analysisResult.loadedDocuments[0].content"
+                    readonly
+                    rows="15"
+                    class="content-display">
+          </textarea>
+        </mat-form-field>
+      </mat-card-content>
+    </mat-card>
+
+    <!-- Chunks Table -->
+    <mat-card class="chunks-table-card" *ngIf="analysisResult.chunks && analysisResult.chunks.length > 0">
+      <mat-card-header>
+        <mat-card-title>🧩 Generated Chunks</mat-card-title>
+        <mat-card-subtitle>{{ analysisResult.chunks.length }} chunks created</mat-card-subtitle>
+      </mat-card-header>
+      <mat-card-content>
+        <div class="table-container">
+          <table mat-table [dataSource]="chunksDataSource" matSort #chunksSort="matSort" class="chunks-table">
+            <ng-container matColumnDef="chunkIndex">
+              <th mat-header-cell *matHeaderCellDef mat-sort-header>Index</th>
+              <td mat-cell *matCellDef="let chunk">
+                <div class="chunk-index-cell">
+                  <mat-chip color="accent" selected>{{ chunk.chunkIndex }}</mat-chip>
+                  <!-- Content type indicator -->
+                  <mat-chip *ngIf="isTableChunk(chunk)" color="primary" class="type-chip">
+                    <mat-icon>table_chart</mat-icon>
+                    Table
+                  </mat-chip>
+                  <mat-chip *ngIf="!isTableChunk(chunk)" class="type-chip">
+                    <mat-icon>notes</mat-icon>
+                    Text
+                  </mat-chip>
+                </div>
+              </td>
+            </ng-container>
+
+            <ng-container matColumnDef="contentLength">
+              <th mat-header-cell *matHeaderCellDef mat-sort-header>Length</th>
+              <td mat-cell *matCellDef="let chunk">
+                <span class="content-length">{{ chunk.contentLength }} chars</span>
+                <!-- Table dimensions if applicable -->
+                <div *ngIf="isTableChunk(chunk) && chunk.tableRowCount" class="table-dimensions">
+                  {{ chunk.tableRowCount }} rows × {{ chunk.tableColumnCount }} cols
+                </div>
+              </td>
+            </ng-container>
+
+            <ng-container matColumnDef="preview">
+              <th mat-header-cell *matHeaderCellDef>Content Preview</th>
+              <td mat-cell *matCellDef="let chunk; let i = index">
+                <div class="chunk-preview">
+                  <!-- Table preview summary -->
+                  <div *ngIf="isTableChunk(chunk)" class="table-preview-summary">
+                    <mat-icon color="primary">table_chart</mat-icon>
+                    <span *ngIf="chunk.tableHeaders">
+                      Columns: {{ chunk.tableHeaders }}
+                    </span>
+                    <span *ngIf="!chunk.tableHeaders">
+                      {{ getContentPreview(chunk.content, 100) }}
+                    </span>
+                  </div>
+                  <!-- Text preview -->
+                  <div *ngIf="!isTableChunk(chunk)" class="preview-text">
+                    {{ getContentPreview(chunk.content, 100) }}
+                  </div>
+                  <div class="chunk-actions">
+                    <button mat-icon-button (click)="toggleChunkContent(i)"
+                            [matTooltip]="expandedChunkIndex === i ? 'Hide full content' : 'Show full content'">
+                      <mat-icon>{{ expandedChunkIndex === i ? 'expand_less' : 'expand_more' }}</mat-icon>
+                    </button>
+                    <button mat-icon-button (click)="copyChunkContent(chunk.content)" matTooltip="Copy chunk content">
+                      <mat-icon>content_copy</mat-icon>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Expanded Content -->
+                <div class="expanded-content" *ngIf="expandedChunkIndex === i">
+                  <mat-divider></mat-divider>
+                  <h4>
+                    <mat-icon *ngIf="isTableChunk(chunk)">table_chart</mat-icon>
+                    <mat-icon *ngIf="!isTableChunk(chunk)">article</mat-icon>
+                    Full Chunk Content (Chunk {{chunk.chunkIndex}})
+                  </h4>
+
+                  <!-- Table Renderer for table chunks -->
+                  <div *ngIf="isTableChunk(chunk)" class="table-content-wrapper">
+                    <app-table-renderer
+                      [markdownContent]="getTableContent(chunk)"
+                      [showMetadata]="true"
+                      [showExport]="true"
+                      [compact]="false">
+                    </app-table-renderer>
+                  </div>
+
+                  <!-- Text area for non-table chunks -->
+                  <mat-form-field *ngIf="!isTableChunk(chunk)" appearance="outline" class="expanded-textarea">
+                    <mat-label>Chunk {{ chunk.chunkIndex }} Content</mat-label>
+                    <textarea matInput
+                              [value]="chunk.content"
+                              readonly
+                              rows="8"
+                              class="chunk-content-display">
+                    </textarea>
+                  </mat-form-field>
+                </div>
+              </td>
+            </ng-container>
+
+            <tr mat-header-row *matHeaderRowDef="chunksColumns"></tr>
+            <tr mat-row *matRowDef="let row; columns: chunksColumns;"
+                [class.expanded-row]="expandedChunkIndex === chunksDataSource.data.indexOf(row)"
+                [class.table-chunk-row]="isTableChunk(row)"></tr>
+          </table>
+          <mat-paginator #chunksPaginator [pageSizeOptions]="[5, 10, 25]" showFirstLastButtons></mat-paginator>
+        </div>
+      </mat-card-content>
+    </mat-card>
+
+  </div>
+
+  <mat-card class="error-card" *ngIf="analysisError && !isAnalyzing">
+    <mat-card-content>
+      <div class="error-content">
+        <mat-icon color="warn">error</mat-icon>
+        <h3>Analysis Error</h3>
+        <p>{{ analysisError }}</p>
+        <button mat-button color="warn" (click)="retryAnalysis()">
+          <mat-icon>refresh</mat-icon>
+          Retry Analysis
+        </button>
+      </div>
+    </mat-card-content>
+  </mat-card>
+
+</div>

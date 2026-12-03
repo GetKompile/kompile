@@ -20,16 +20,19 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
 import ai.kompile.cli.main.chat.skill.SkillConfig;
 import ai.kompile.cli.main.chat.skill.SkillRegistry;
+import ai.kompile.cli.main.chat.skill.SkillPathPolicy;
 import ai.kompile.cli.main.chat.skill.SkillsMarkdownGenerator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * MCP tool for managing kompile skills (slash command prompt templates).
@@ -63,9 +66,9 @@ public class SkillManagerTool implements CliTool {
 
     @Override
     public String description() {
-        return "Manage kompile skills (slash command prompt templates). Supports operations: list_skills, get_skill, create_skill, update_skill, delete_skill, generate_markdown, expand_template. " +
+        return "Manage kompile skills (slash command prompt templates). Supports operations: list_skills, get_skill, create_skill, update_skill, delete_skill, generate_markdown, expand_template, scan_provider_skills. " +
                "Skills are reusable prompt templates invoked as /skillname [args] in chat. " +
-               "Use list_skills to see all available skills, create_skill to add new ones.";
+               "Use scan_provider_skills to read project-local Claude/Codex/Gemini/Qwen/OpenCode skill or command files for cross-CLI reuse.";
     }
 
     @Override
@@ -86,7 +89,8 @@ public class SkillManagerTool implements CliTool {
                 .add("update_skill")
                 .add("delete_skill")
                 .add("generate_markdown")
-                .add("expand_template"));
+                .add("expand_template")
+                .add("scan_provider_skills"));
         actionNode.put("description", "The skill management action to perform");
         properties.set("action", actionNode);
 
@@ -101,6 +105,18 @@ public class SkillManagerTool implements CliTool {
         descNode.put("type", "string");
         descNode.put("description", "Description of what the skill does (for create_skill, update_skill)");
         properties.set("description", descNode);
+
+        // source (for provider scan)
+        ObjectNode sourceNode = objectMapper.createObjectNode();
+        sourceNode.put("type", "string");
+        sourceNode.put("description", "Provider filter for scan_provider_skills: claude-code|codex|gemini|qwen|opencode");
+        properties.set("source", sourceNode);
+
+        // query (for provider scan)
+        ObjectNode queryNode = objectMapper.createObjectNode();
+        queryNode.put("type", "string");
+        queryNode.put("description", "Optional text filter for scan_provider_skills");
+        properties.set("query", queryNode);
 
         // category (for create, update, list filter)
         ObjectNode categoryNode = objectMapper.createObjectNode();
@@ -132,17 +148,17 @@ public class SkillManagerTool implements CliTool {
         modelNode.put("description", "Suggested model for this skill (for create_skill, update_skill). Optional.");
         properties.set("model_hint", modelNode);
 
-        // max_steps (for create, update)
-        ObjectNode maxStepsNode = objectMapper.createObjectNode();
-        maxStepsNode.put("type", "integer");
-        maxStepsNode.put("description", "Maximum steps for this skill (0 = inherit from agent). For create_skill/update_skill.");
-        properties.set("max_steps", maxStepsNode);
-
         // project_scope (for create)
         ObjectNode scopeNode = objectMapper.createObjectNode();
         scopeNode.put("type", "boolean");
-        scopeNode.put("description", "If true, create in project scope (.kompile/skills/) instead of user scope (~/.kompile/skills/). Default: false.");
+        scopeNode.put("description", "Select project .kompile/skills (true) or user ~/.kompile/skills (false). Create defaults to user; update/delete default to project first, then user, modifying only one scope.");
         properties.set("project_scope", scopeNode);
+
+        ObjectNode layoutNode = objectMapper.createObjectNode();
+        layoutNode.put("type", "string");
+        layoutNode.set("enum", objectMapper.createArrayNode().add("flat").add("package"));
+        layoutNode.put("description", "create_skill layout: flat (default) writes <name>.md; package writes <name>/SKILL.md. Updates preserve the existing layout; deleting a package removes its supporting files too.");
+        properties.set("layout", layoutNode);
 
         // args (for expand_template)
         ObjectNode argsNode = objectMapper.createObjectNode();
@@ -178,7 +194,8 @@ public class SkillManagerTool implements CliTool {
                 case "delete_skill" -> deleteSkill(params);
                 case "generate_markdown" -> generateMarkdown(params);
                 case "expand_template" -> expandTemplate(params);
-                default -> errorResult("Unknown action: " + action + ". Valid actions: list_skills, get_skill, create_skill, update_skill, delete_skill, generate_markdown, expand_template");
+                case "scan_provider_skills" -> scanProviderSkills(params);
+                default -> errorResult("Unknown action: " + action + ". Valid actions: list_skills, get_skill, create_skill, update_skill, delete_skill, generate_markdown, expand_template, scan_provider_skills");
             };
         } catch (IllegalArgumentException e) {
             return errorResult(e.getMessage());
@@ -270,9 +287,6 @@ public class SkillManagerTool implements CliTool {
         if (skill.getModelHint() != null) {
             sb.append("Model Hint: ").append(skill.getModelHint()).append("\n");
         }
-        if (skill.getMaxSteps() > 0) {
-            sb.append("Max Steps: ").append(skill.getMaxSteps()).append("\n");
-        }
         sb.append("\nPrompt Template:\n");
         sb.append(skill.getPromptTemplate());
 
@@ -284,8 +298,9 @@ public class SkillManagerTool implements CliTool {
         if (name.isBlank()) {
             return errorResult("Parameter 'name' is required for create_skill");
         }
-        if (!name.matches("[a-zA-Z][a-zA-Z0-9_-]*")) {
-            return errorResult("Invalid skill name '" + name + "'. Must start with a letter and contain only letters, digits, hyphens, or underscores.");
+        if (!SkillRegistry.isInvokableName(name)) {
+            return errorResult("Invalid or reserved skill name '" + name
+                    + "'. Use a letter-led identifier that does not conflict with a chat command.");
         }
 
         // Check if built-in
@@ -304,7 +319,6 @@ public class SkillManagerTool implements CliTool {
         String displayName = params.path("display_name").asText(null);
         String tools = params.path("tools").asText(null);
         String modelHint = params.path("model_hint").asText(null);
-        int maxSteps = params.path("max_steps").asInt(0);
         boolean projectScope = params.path("project_scope").asBoolean(false);
 
         Path targetDir;
@@ -314,12 +328,18 @@ public class SkillManagerTool implements CliTool {
             targetDir = KompileHome.homeDirectory().toPath().resolve("skills");
         }
 
-        Files.createDirectories(targetDir);
-        Path skillFile = targetDir.resolve(name + ".md");
-
-        if (Files.exists(skillFile)) {
-            return errorResult("Skill file already exists: " + skillFile + ". Use update_skill to modify it, or delete_skill first.");
+        String layout = params.path("layout").asText("flat");
+        if (!layout.equals("flat") && !layout.equals("package")) {
+            return errorResult("layout must be flat or package");
         }
+        Path packaged = SkillPathPolicy.resolvePackage(targetDir, name);
+        if (SkillPathPolicy.existing(targetDir, name) != null
+                || Files.exists(packaged.getParent(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return errorResult("Skill file or package already exists: " + name + ". Use update_skill.");
+        }
+        Path skillFile = layout.equals("package") ? packaged : SkillPathPolicy.resolve(targetDir, name);
+        Files.createDirectories(targetDir);
+        if (layout.equals("package")) Files.createDirectory(packaged.getParent());
 
         StringBuilder content = new StringBuilder();
         content.append("---\n");
@@ -335,13 +355,12 @@ public class SkillManagerTool implements CliTool {
         if (modelHint != null && !modelHint.isBlank()) {
             content.append("model: ").append(modelHint).append("\n");
         }
-        if (maxSteps > 0) {
-            content.append("max_steps: ").append(maxSteps).append("\n");
-        }
         content.append("---\n");
         content.append(promptTemplate);
 
-        Files.writeString(skillFile, content.toString());
+        Files.writeString(skillFile, content.toString(),
+                java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE);
 
         String scope = projectScope ? "project" : "user";
         return ToolResult.success("Skill created successfully:\n" +
@@ -355,8 +374,8 @@ public class SkillManagerTool implements CliTool {
 
     private ToolResult updateSkill(JsonNode params) throws IOException {
         String name = params.path("name").asText("");
-        if (name.isBlank()) {
-            return errorResult("Parameter 'name' is required for update_skill");
+        if (!SkillRegistry.isInvokableName(name)) {
+            return errorResult("Invalid or reserved skill name for update_skill: " + name);
         }
 
         // Check built-in
@@ -365,19 +384,10 @@ public class SkillManagerTool implements CliTool {
             return errorResult("Cannot update built-in skill: " + name);
         }
 
-        // Find existing file
-        Path projectFile = workingDirectory.resolve(".kompile").resolve("skills").resolve(name + ".md");
-        Path userFile = KompileHome.homeDirectory().toPath().resolve("skills").resolve(name + ".md");
-
-        Path existingFile = null;
-        if (Files.exists(projectFile)) {
-            existingFile = projectFile;
-        } else if (Files.exists(userFile)) {
-            existingFile = userFile;
-        }
-
+        Path existingFile = findMutableSkill(params, name);
         if (existingFile == null) {
-            return errorResult("Custom skill not found: " + name + ". Checked: " + projectFile + " and " + userFile);
+            return errorResult("Custom skill not found in selected .kompile scope: " + name
+                    + ". Bundled/provider skills are read-only; create a user or project override.");
         }
 
         // Load current skill to preserve fields not being updated
@@ -393,7 +403,6 @@ public class SkillManagerTool implements CliTool {
         String displayName = params.has("display_name") ? params.path("display_name").asText() : current.getDisplayName();
         String promptTemplate = params.has("prompt_template") ? params.path("prompt_template").asText() : current.getPromptTemplate();
         String modelHint = params.has("model_hint") ? params.path("model_hint").asText() : current.getModelHint();
-        int maxSteps = params.has("max_steps") ? params.path("max_steps").asInt() : current.getMaxSteps();
 
         String tools;
         if (params.has("tools")) {
@@ -419,13 +428,13 @@ public class SkillManagerTool implements CliTool {
         if (modelHint != null && !modelHint.isBlank()) {
             content.append("model: ").append(modelHint).append("\n");
         }
-        if (maxSteps > 0) {
-            content.append("max_steps: ").append(maxSteps).append("\n");
-        }
         content.append("---\n");
         content.append(promptTemplate);
 
-        Files.writeString(existingFile, content.toString());
+        Files.writeString(existingFile, content.toString(),
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
 
         return ToolResult.success("Skill updated successfully:\n" +
                 "  Name: /" + name + "\n" +
@@ -436,8 +445,8 @@ public class SkillManagerTool implements CliTool {
 
     private ToolResult deleteSkill(JsonNode params) throws IOException {
         String name = params.path("name").asText("");
-        if (name.isBlank()) {
-            return errorResult("Parameter 'name' is required for delete_skill");
+        if (!SkillRegistry.isInvokableName(name)) {
+            return errorResult("Invalid or reserved skill name for delete_skill: " + name);
         }
 
         // Check built-in
@@ -446,24 +455,37 @@ public class SkillManagerTool implements CliTool {
             return errorResult("Cannot delete built-in skill: " + name);
         }
 
-        Path projectFile = workingDirectory.resolve(".kompile").resolve("skills").resolve(name + ".md");
-        Path userFile = KompileHome.homeDirectory().toPath().resolve("skills").resolve(name + ".md");
-
-        List<String> deleted = new ArrayList<>();
-        if (Files.exists(projectFile)) {
-            Files.delete(projectFile);
-            deleted.add("project: " + projectFile);
+        Path entry = findMutableSkill(params, name);
+        if (entry == null) {
+            return errorResult("Custom skill not found in selected .kompile scope: " + name
+                    + ". Bundled/provider skills are read-only.");
         }
-        if (Files.exists(userFile)) {
-            Files.delete(userFile);
-            deleted.add("user: " + userFile);
+        Path target = entry.getFileName().toString().equals("SKILL.md")
+                && entry.getParent().getFileName().toString().equals(name) ? entry.getParent() : entry;
+        // Walk without following links; validate the entire package before deleting anything.
+        List<Path> paths;
+        try (Stream<Path> tree = Files.walk(target)) {
+            paths = tree.sorted(Comparator.reverseOrder()).toList();
         }
-
-        if (deleted.isEmpty()) {
-            return errorResult("Skill file not found: " + name + ". Checked: " + projectFile + " and " + userFile);
+        for (Path path : paths) {
+            if (SkillPathPolicy.hasSymlinkComponent(path)
+                    || (!Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
+                throw new IOException("Refusing to delete unsafe skill package path: " + path);
+            }
         }
+        for (Path path : paths) Files.delete(path);
+        return ToolResult.success("Skill deleted: /" + name + "\n  Removed: " + target);
+    }
 
-        return ToolResult.success("Skill deleted: /" + name + "\n  Removed: " + String.join(", ", deleted));
+    private Path findMutableSkill(JsonNode params, String name) throws IOException {
+        Path projectRoot = workingDirectory.resolve(".kompile/skills");
+        Path userRoot = KompileHome.homeDirectory().toPath().resolve("skills");
+        if (params.has("project_scope")) {
+            return SkillPathPolicy.existing(params.path("project_scope").asBoolean() ? projectRoot : userRoot, name);
+        }
+        Path project = SkillPathPolicy.existing(projectRoot, name);
+        return project != null ? project : SkillPathPolicy.existing(userRoot, name);
     }
 
     private ToolResult generateMarkdown(JsonNode params) {
@@ -500,6 +522,149 @@ public class SkillManagerTool implements CliTool {
         String expanded = skill.expandTemplate(args);
 
         return ToolResult.success("Expanded template for /" + name + ":\n\n" + expanded);
+    }
+
+    private ToolResult scanProviderSkills(JsonNode params) {
+        String sourceFilter = params.path("source").asText("").trim().toLowerCase();
+        String query = params.path("query").asText("").trim().toLowerCase();
+
+        List<ProviderSkillFile> matches = new ArrayList<>();
+        for (ProviderSkillSpec spec : providerSkillSpecs()) {
+            if (!sourceFilter.isEmpty() && !spec.source.equals(sourceFilter)) continue;
+            for (Path file : collectProviderSkillFiles(spec)) {
+                String content = readProviderSkillFile(file);
+                if (content == null || content.isBlank()) continue;
+                String name = skillNameFromPath(file);
+                String haystack = (spec.source + " " + name + " " + file + " " + content).toLowerCase();
+                if (!query.isEmpty() && !haystack.contains(query)) continue;
+                matches.add(new ProviderSkillFile(spec.source, spec.label, workingDirectory.relativize(file), name, content));
+            }
+        }
+
+        if (matches.isEmpty()) {
+            String suffix = sourceFilter.isEmpty() ? "" : " for source=" + sourceFilter;
+            return ToolResult.success("No provider skill files found" + suffix + " under " + workingDirectory);
+        }
+
+        matches.sort(Comparator.comparing((ProviderSkillFile f) -> f.source)
+                .thenComparing(f -> f.path.toString()));
+        StringBuilder sb = new StringBuilder();
+        sb.append("Project provider skill scan: ").append(workingDirectory).append("\n\n");
+        for (ProviderSkillFile match : matches) {
+            sb.append("## ").append(match.source).append(" /").append(match.name)
+                    .append(" - ").append(match.path).append("\n");
+            sb.append(trimForScan(match.content, 12_000)).append("\n\n");
+        }
+
+        return ToolResult.success("skill_manager: scan_provider_skills " + matches.size() + " file(s)",
+                sb.toString(),
+                Map.of("count", matches.size(), "project", workingDirectory.toString()));
+    }
+
+    private List<ProviderSkillSpec> providerSkillSpecs() {
+        return List.of(
+                new ProviderSkillSpec("claude-code", "Claude Code", List.of(
+                        ".claude/commands", ".claude/agents", ".claude/skills")),
+                new ProviderSkillSpec("codex", "Codex", List.of(
+                        ".codex/skills", ".codex/prompts", ".codex/commands")),
+                new ProviderSkillSpec("gemini", "Gemini CLI", List.of(
+                        ".gemini/commands", ".gemini/skills")),
+                new ProviderSkillSpec("qwen", "Qwen Code", List.of(
+                        ".qwen/commands", ".qwen/skills")),
+                new ProviderSkillSpec("opencode", "OpenCode", List.of(
+                        ".opencode/command", ".opencode/commands", ".opencode/skill", ".opencode/skills"))
+        );
+    }
+
+    private List<Path> collectProviderSkillFiles(ProviderSkillSpec spec) {
+        Set<Path> files = new LinkedHashSet<>();
+        Path normalizedWorkDir = workingDirectory.toAbsolutePath().normalize();
+        for (String rel : spec.paths) {
+            Path candidate = normalizedWorkDir.resolve(rel).normalize();
+            if (!candidate.startsWith(normalizedWorkDir)
+                    || SkillPathPolicy.hasSymlinkComponent(candidate)) continue;
+            if (Files.isRegularFile(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && isProviderSkillFile(candidate)) {
+                files.add(candidate);
+            } else if (Files.isDirectory(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                try (Stream<Path> stream = Files.walk(candidate, 5)) {
+                    stream.map(path -> path.toAbsolutePath().normalize())
+                            .filter(path -> path.startsWith(candidate))
+                            .filter(path -> !SkillPathPolicy.hasSymlinkComponent(path))
+                            .filter(path -> Files.isRegularFile(
+                                    path, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                            .filter(this::isProviderSkillFile)
+                            .sorted()
+                            .forEach(files::add);
+                } catch (IOException ignored) {
+                    // Ignore unreadable provider directories.
+                }
+            }
+        }
+        return new ArrayList<>(files);
+    }
+
+    private boolean isProviderSkillFile(Path file) {
+        String name = file.getFileName().toString().toLowerCase();
+        return name.endsWith(".md") || name.endsWith(".txt") || name.equals("skill.md");
+    }
+
+    private String readProviderSkillFile(Path file) {
+        try {
+            if (SkillPathPolicy.hasSymlinkComponent(file)
+                    || !Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(file) > 200_000L) return null;
+            try (var input = Files.newInputStream(file,
+                    java.nio.file.StandardOpenOption.READ,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private String skillNameFromPath(Path file) {
+        String filename = file.getFileName().toString();
+        String lower = filename.toLowerCase();
+        if ("skill.md".equals(lower) && file.getParent() != null && file.getParent().getFileName() != null) {
+            return file.getParent().getFileName().toString();
+        }
+        int dot = filename.lastIndexOf('.');
+        return dot > 0 ? filename.substring(0, dot) : filename;
+    }
+
+    private String trimForScan(String content, int maxChars) {
+        if (content.length() <= maxChars) return content;
+        return content.substring(0, maxChars) + "\n\n... (truncated; source file is longer)";
+    }
+
+    private static class ProviderSkillSpec {
+        final String source;
+        final String label;
+        final List<String> paths;
+
+        ProviderSkillSpec(String source, String label, List<String> paths) {
+            this.source = source;
+            this.label = label;
+            this.paths = paths;
+        }
+    }
+
+    private static class ProviderSkillFile {
+        final String source;
+        final String label;
+        final Path path;
+        final String name;
+        final String content;
+
+        ProviderSkillFile(String source, String label, Path path, String name, String content) {
+            this.source = source;
+            this.label = label;
+            this.path = path;
+            this.name = name;
+            this.content = content;
+        }
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────

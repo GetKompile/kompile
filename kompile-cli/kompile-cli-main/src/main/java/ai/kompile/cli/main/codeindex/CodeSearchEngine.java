@@ -17,10 +17,15 @@
 package ai.kompile.cli.main.codeindex;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.file.*;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -110,8 +115,9 @@ public class CodeSearchEngine {
         int filesWithMatches = 0;
         boolean truncated = false;
 
+        Predicate<String> inScope = fileFilter(options.filePattern());
         for (String relPath : fingerprints.keySet()) {
-            if (options.filePattern() != null && !matchesGlob(relPath, options.filePattern())) {
+            if (!inScope.test(relPath)) {
                 continue;
             }
 
@@ -181,8 +187,9 @@ public class CodeSearchEngine {
         List<Replacement> replacements = new ArrayList<>();
         Set<Path> modifiedFiles = new LinkedHashSet<>();
 
+        Predicate<String> inScope = fileFilter(options.filePattern());
         for (String relPath : fingerprints.keySet()) {
-            if (options.filePattern() != null && !matchesGlob(relPath, options.filePattern())) {
+            if (!inScope.test(relPath)) {
                 continue;
             }
 
@@ -218,11 +225,20 @@ public class CodeSearchEngine {
             }
         }
 
-        // Trigger incremental re-index after modifications
+        // Trigger targeted incremental re-index after modifications
         ReplaceResult.IndexResult indexResult = null;
         if (!dryRun && !modifiedFiles.isEmpty()) {
             if (out != null) out.println("Re-indexing " + modifiedFiles.size() + " modified file(s)...");
-            LocalCodeIndexer.IndexResult ir = indexer.index(rootDir, projectId, null, null, out != null ? out : nullOut());
+            // The re-index keeps the scope the index records: a replacement never changes it.
+            LocalCodeIndexer.IndexResult ir = indexer.indexChangedFiles(rootDir, projectId, modifiedFiles,
+                    out != null ? out : nullOut());
+            if (BackgroundIndexService.getInstance().autoProjectEnabled()) {
+                try {
+                    LocalCodeKGraphPublisher.publish(rootDir, projectId, null, null);
+                } catch (Exception e) {
+                    throw new IOException("KGraph publication failed after replacement: " + e.getMessage(), e);
+                }
+            }
             indexResult = new ReplaceResult.IndexResult(ir.projectId(), ir.filesProcessed(), ir.entitiesFound());
         }
 
@@ -592,21 +608,49 @@ public class CodeSearchEngine {
 
     private Map<String, IndexFileStore.FileFingerprint> loadFingerprints(String projectId) throws IOException {
         Path indexDir = LocalCodeIndexer.getIndexDir(projectId);
-        com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
-        om.registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule());
+        if (Files.isRegularFile(indexDir.resolve("index.db"))) {
+            try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
+                Map<String, IndexFileStore.FileFingerprint> fromDb = db.getAllFileFingerprints();
+                if (!fromDb.isEmpty()) return fromDb;
+            } catch (java.sql.SQLException ignored) {
+                // Fall back to fingerprints.json if read-only DB open fails.
+            }
+        }
+        ObjectMapper om = new ObjectMapper();
+        om.registerModule(new JavaTimeModule());
         IndexFileStore store = new IndexFileStore(indexDir, om);
         return store.loadFingerprints();
     }
 
-    private boolean matchesGlob(String path, String globPattern) {
-        // Simple glob matching
-        if (globPattern.startsWith("*.")) {
-            return path.endsWith(globPattern.substring(1));
+    /**
+     * The filter a find or replace applies to indexed paths. The forms it has always
+     * taken keep their meaning: {@code *.ext} matches the end of the path,
+     * {@code prefix*} its start, and a plain string any part of it. Anything else is a
+     * {@link PathPatterns} glob, so {@code **} spans directories and {@code src/**}
+     * is anchored at the project root.
+     */
+    private static Predicate<String> fileFilter(String filePattern) {
+        if (filePattern == null) {
+            return path -> true;
         }
-        if (globPattern.endsWith("*")) {
-            return path.startsWith(globPattern.substring(0, globPattern.length() - 1));
+        String glob = filePattern.replace('\\', '/');
+        if (glob.startsWith("*.") && isPlain(glob.substring(2))) {
+            String suffix = glob.substring(1);
+            return path -> path.replace('\\', '/').endsWith(suffix);
         }
-        return path.contains(globPattern);
+        if (glob.endsWith("*") && isPlain(glob.substring(0, glob.length() - 1))) {
+            String prefix = glob.substring(0, glob.length() - 1);
+            return path -> path.replace('\\', '/').startsWith(prefix);
+        }
+        if (isPlain(glob)) {
+            return path -> path.replace('\\', '/').contains(glob);
+        }
+        return PathPatterns.parse(glob)::matchesFile;
+    }
+
+    /** True if {@code text} has none of the characters that make a pattern a glob or a list. */
+    private static boolean isPlain(String text) {
+        return text.chars().noneMatch(c -> "*?[{,".indexOf(c) >= 0);
     }
 
     private String detectLanguageFromPath(String path) {
@@ -626,6 +670,6 @@ public class CodeSearchEngine {
     }
 
     private static PrintStream nullOut() {
-        return new PrintStream(java.io.OutputStream.nullOutputStream());
+        return new PrintStream(OutputStream.nullOutputStream());
     }
 }

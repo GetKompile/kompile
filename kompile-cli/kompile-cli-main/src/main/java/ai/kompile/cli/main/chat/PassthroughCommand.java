@@ -16,7 +16,15 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.main.chat.agent.AgentFlagOverrides;
+import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
+import ai.kompile.cli.main.chat.enforcer.RealtimeEnforcementTap;
+import ai.kompile.cli.main.chat.harness.HarnessConfig;
+import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.utils.FormatUtils;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
 import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
@@ -28,6 +36,12 @@ import ai.kompile.cli.main.chat.render.AsciiRenderer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import picocli.CommandLine;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -47,7 +61,7 @@ import org.jline.terminal.Terminal;
 import org.jline.terminal.TerminalBuilder;
 
 /**
- * Passthrough command that launches a CLI agent (Claude Code, Codex, Gemini)
+ * Passthrough command that launches a CLI agent (Claude Code, Codex, OpenCode, Gemini)
  * with direct terminal inheritance. The agent owns the terminal and provides
  * its full native interactive experience (colors, spinners, prompts, etc.).
  * <p>
@@ -57,7 +71,7 @@ import org.jline.terminal.TerminalBuilder;
  */
 @CommandLine.Command(
         name = "passthrough",
-        description = "Interactive passthrough to a CLI agent (claude, codex, gemini)",
+        description = "Interactive passthrough to a CLI agent (claude, codex, opencode, gemini; DeepSeek Harness uses managed chat passthrough)",
         mixinStandardHelpOptions = true
 )
 public class PassthroughCommand implements Callable<Integer> {
@@ -83,6 +97,16 @@ public class PassthroughCommand implements Callable<Integer> {
     @CommandLine.Option(names = {"--mcp-port"}, description = "Port for embedded MCP server (0 = auto-detect kompile-app)", defaultValue = "0")
     int mcpPort;
 
+    @CommandLine.Option(names = {"--model", "-m"}, description = {
+            "Model passed to the agent CLI.",
+            "Examples: haiku, gpt-5.2-codex, anthropic/claude-haiku-4-5"
+    })
+    String model;
+
+    @CommandLine.Option(names = {"--thinking", "--effort"}, description =
+            "Thinking/effort override (Codex reasoning effort, Claude effort; OpenCode variants apply to managed run tasks)")
+    String thinking;
+
     /** System prompt manager — set by ChatCommand when launching passthrough mode. */
     SystemPromptManager systemPromptManager;
 
@@ -101,6 +125,11 @@ public class PassthroughCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
+        if (SubprocessAgentRunner.requiresManagedOneShot(agent)) {
+            System.err.println("DeepSeek Harness does not ship an interactive terminal profile.");
+            System.err.println("Use: kompile chat --mode passthrough --agent dsh");
+            return 2;
+        }
         try (Terminal terminal = TerminalBuilder.builder().system(true).build()) {
             LineReader lineReader = LineReaderBuilder.builder()
                     .terminal(terminal)
@@ -108,13 +137,18 @@ public class PassthroughCommand implements Callable<Integer> {
 
             int lastExitCode = 0;
             while (true) {
-                // Resolve agent binary (re-resolve each loop in case agent changed)
+                // Resolve agent binary (downloads in-harness on first use when a managed installer exists)
                 String agentBinary = resolveAgent(agent);
+                if (agentBinary == null) {
+                    agentBinary = HarnessInstaller.ensureInstalled(agent, System.out::println);
+                }
                 if (agentBinary == null) {
                     System.err.println("Agent '" + agent + "' not found on PATH.");
                     System.err.println("Supported agents: " + String.join(", ",
-                            ai.kompile.cli.main.chat.config.ChatConfig.getPassthroughAgentOrder()));
-                    System.err.println("Install the agent and make sure it is on your PATH.");
+                            ChatConfig.getPassthroughAgentOrder()));
+                    System.err.println(HarnessInstaller.canInstall(agent)
+                            ? "Install it manually with /install " + agent + " from kompile chat, or put it on your PATH."
+                            : "Install the agent and make sure it is on your PATH.");
                     return 1;
                 }
 
@@ -128,14 +162,18 @@ public class PassthroughCommand implements Callable<Integer> {
                     // Pre-configure Claude Code hooks BEFORE injection/launch so that
                     // settings.local.json is stable when Claude starts watching it.
                     if (agent.toLowerCase(Locale.ROOT).contains("claude")) {
-                        ai.kompile.cli.main.chat.mcp.McpToolInjection.ensureHooksPreConfigured(
+                        McpToolInjection.ensureHooksPreConfigured(
                                 Path.of(workingDir).toAbsolutePath().normalize());
                     }
                     try {
                         String sseUrl = resolveMcpUrl();
-                        injectedSettingsFile = ai.kompile.cli.main.chat.mcp.McpToolInjection.injectTools(
+                        injectedSettingsFile = McpToolInjection.injectTools(
                                 Path.of(workingDir), agent, sseUrl);
                         if (injectedSettingsFile != null) {
+                            agentCommand = SubprocessAgentRunner.prependGlobalOptions(
+                                    agentCommand,
+                                    McpToolInjection.commandLineOverrides(
+                                            Path.of(workingDir), agent, injectedSettingsFile));
                             String mode = (sseUrl != null && !sseUrl.isBlank()) ? "sse" : "stdio";
                             System.out.println(GREEN + "Kompile tools injected (" + mode + ")" + RESET
                                     + DIM + " (" + injectedSettingsFile + ")" + RESET);
@@ -167,23 +205,44 @@ public class PassthroughCommand implements Callable<Integer> {
                         System.out.println(GREEN + "Skills installed (" + installed + " into " + agent + " native commands)" + RESET);
                     }
                 }
-                // Auto-inject enforcer rules into agent system prompt if config exists
+                // Project judge policy activates deterministically; the persistent global
+                // switch disables it everywhere without another startup question.
                 Path enforcerRulesFile = null;
-                ai.kompile.cli.main.chat.enforcer.EnforcerConfig enforcerConfig =
-                        ai.kompile.cli.main.chat.enforcer.EnforcerConfig.load(Path.of(workingDir).toAbsolutePath());
+                RealtimeEnforcementTap realtimeTap =
+                        RealtimeEnforcementTap.inactive();
+                EnforcerConfig enforcerConfig =
+                        EnforcerConfig.load(Path.of(workingDir).toAbsolutePath());
+                if (!HarnessConfig.load(objectMapper).isJudgeGlobalEnabled()
+                        || enforcerConfig == null || !enforcerConfig.isEnforcementEnabled()) {
+                    enforcerConfig = null;
+                }
                 if (enforcerConfig != null && enforcerConfig.isKeywordMode()) {
                     try {
                         String rulesText = enforcerConfig.buildRulesText(Path.of(workingDir).toAbsolutePath());
                         if (rulesText != null && !rulesText.isBlank()) {
                             enforcerRulesFile = injectEnforcerRules(Path.of(workingDir).toAbsolutePath(), rulesText);
                             if (enforcerRulesFile != null) {
-                                System.out.println(GREEN + "Enforcer active" + RESET
+                                System.out.println(GREEN + "Judge policy active" + RESET
                                         + DIM + " (keyword mode, "
                                         + rulesText.split("\n").length + " rules)" + RESET);
                             }
                         }
                     } catch (Exception e) {
                         // Don't block on enforcer init failure
+                    }
+                } else if (enforcerConfig != null) {
+                    // Judge mode: the pixel-perfect inheritIO passthrough gains realtime judge-based
+                    // enforcement via the shared JSONL tap (WP12/F3) — previously it had NONE. The tap
+                    // observes the agent's native session log, has the judge evaluate text + tool calls,
+                    // and logs to judgements.jsonl; violations are surfaced to stderr. It never signals
+                    // the agent (the agent owns the terminal); actuation stays with the rule pre-injection.
+                    realtimeTap = RealtimeEnforcementTap.fromConfig(
+                            agent, Path.of(workingDir).toAbsolutePath(), enforcerConfig, objectMapper,
+                            (reason, correction, toolCall) -> System.err.println(YELLOW
+                                    + "[judge] realtime " + (toolCall ? "tool call" : "output")
+                                    + " violation: " + reason + RESET));
+                    if (realtimeTap.isActive()) {
+                        System.out.println(GREEN + "Judge active" + RESET + DIM + " (policy mode, realtime)" + RESET);
                     }
                 }
                 System.out.println();
@@ -199,6 +258,13 @@ public class PassthroughCommand implements Callable<Integer> {
                     history.open("", agent, false);
                 } catch (IOException e) {
                     System.err.println("Warning: Could not open chat history: " + e.getMessage());
+                }
+                if (history.getTranscriptFile() != null) {
+                    metrics.enableLivePersistence(history.getTranscriptFile().resolveSibling(
+                            sessionId + ".metrics.json"), objectMapper);
+                    metrics.enableUsageJournal(TokenUsageJournal.pathFor(
+                            history.getTranscriptFile().getParent(), sessionId),
+                            workingDir == null ? null : Path.of(workingDir));
                 }
 
                 try {
@@ -219,8 +285,12 @@ public class PassthroughCommand implements Callable<Integer> {
                             pb.environment().putAll(extraEnv);
                         }
                     }
+                    McpToolInjection.applyLaunchEnvironment(pb.environment(), injectedSettingsFile);
 
                     Process process = pb.start();
+                    // Begin realtime enforcement tailing now that the agent (and its native session
+                    // log) is starting. No-op unless a judge-mode enforcer config is present.
+                    realtimeTap.start();
                     try {
                         lastExitCode = process.waitFor();
                     } catch (InterruptedException ie) {
@@ -234,15 +304,17 @@ public class PassthroughCommand implements Callable<Integer> {
                     System.err.println("Error running agent: " + e.getMessage());
                     lastExitCode = 1;
                 } finally {
+                    // Stop the realtime enforcement tap (joins its poll thread, closes the judge it owns).
+                    realtimeTap.close();
                     // Restore original settings to prevent pollution
-                    ai.kompile.cli.main.chat.mcp.McpToolInjection.removeTools(injectedSettingsFile);
-                    // Restore instruction files modified by system prompt injection
-                    if (systemPromptManager != null) {
-                        systemPromptManager.cleanup();
-                    }
-                    // Restore instruction files modified by skills injection
+                    McpToolInjection.removeTools(injectedSettingsFile);
+                    // Restore context mutations in reverse installation order. Skills may
+                    // augment the AGENTS.md produced by system-prompt injection.
                     if (skillsInjection != null) {
                         skillsInjection.cleanup();
+                    }
+                    if (systemPromptManager != null) {
+                        systemPromptManager.cleanup();
                     }
                     // Remove injected enforcer rules from CLAUDE.md, AGENTS.md, and the standalone file
                     if (enforcerRulesFile != null) {
@@ -429,7 +501,9 @@ public class PassthroughCommand implements Callable<Integer> {
      * Claude stores conversations at ~/.claude/projects/{project-hash}/{session-id}.jsonl.
      */
     private void harvestClaudeTranscript(ChatHistory history, ChatSessionMetrics metrics, Instant sessionStart) {
-        Path claudeProjectsDir = Path.of(System.getProperty("user.home"), ".claude", "projects");
+        Path claudeProjectsDir = ai.kompile.cli.common.chat.sources.adapters.ClaudeCodeAdapter
+                .configDirectory(System.getenv(), Path.of(System.getProperty("user.home")))
+                .resolve("projects");
         if (!Files.isDirectory(claudeProjectsDir)) {
             System.err.println(YELLOW + "Warning: Could not harvest Claude transcript - projects dir not found" + RESET);
             return;
@@ -760,10 +834,13 @@ public class PassthroughCommand implements Callable<Integer> {
                             // Token usage from usageMetadata
                             JsonNode usage = node.path("usageMetadata");
                             if (!usage.isMissingNode()) {
-                                long inputTok = usage.path("promptTokenCount").asLong(0);
-                                long outputTok = usage.path("candidatesTokenCount").asLong(0);
-                                long cacheTok = usage.path("cachedContentTokenCount").asLong(0);
-                                metrics.recordTokenUsage(inputTok, outputTok, cacheTok, 0);
+                                long inputTok = Math.max(0, usage.path("promptTokenCount").asLong(0));
+                                long outputTok = Math.max(0, usage.path("candidatesTokenCount").asLong(0))
+                                        + Math.max(0, usage.path("thoughtsTokenCount").asLong(0));
+                                long cacheTok = Math.max(0, usage.path("cachedContentTokenCount").asLong(0));
+                                // Native Google usage includes cached tokens in the prompt,
+                                // but reports thinking separately from candidate output.
+                                metrics.recordTokenUsage(Math.max(0, inputTok - cacheTok), outputTok, cacheTok, 0);
                             }
 
                             // Extract text and tool calls from parts
@@ -870,17 +947,17 @@ public class PassthroughCommand implements Callable<Integer> {
 
         String absWorkDir = new File(workingDir).getAbsoluteFile().toPath().normalize().toString();
 
-        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + opencodeDb.toAbsolutePath())) {
-            try (java.sql.Statement pragmaStmt = conn.createStatement()) {
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + opencodeDb.toAbsolutePath())) {
+            try (Statement pragmaStmt = conn.createStatement()) {
                 pragmaStmt.execute("PRAGMA busy_timeout = 5000");
             }
 
             // Find project ID for current working directory
             String projectId = null;
-            try (java.sql.PreparedStatement stmt = conn.prepareStatement(
+            try (PreparedStatement stmt = conn.prepareStatement(
                     "SELECT id FROM project WHERE worktree = ?")) {
                 stmt.setString(1, absWorkDir);
-                try (java.sql.ResultSet rs = stmt.executeQuery()) {
+                try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) projectId = rs.getString("id");
                 }
             }
@@ -893,11 +970,11 @@ public class PassthroughCommand implements Callable<Integer> {
             // Find the most recent session modified after our passthrough started
             long startMs = sessionStart.toEpochMilli();
             String openCodeSessionId = null;
-            try (java.sql.PreparedStatement stmt = conn.prepareStatement(
+            try (PreparedStatement stmt = conn.prepareStatement(
                     "SELECT id FROM session WHERE project_id = ? AND time_updated >= ? ORDER BY time_updated DESC LIMIT 1")) {
                 stmt.setString(1, projectId);
                 stmt.setLong(2, startMs - 30000); // 30s tolerance
-                try (java.sql.ResultSet rs = stmt.executeQuery()) {
+                try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) openCodeSessionId = rs.getString("id");
                 }
             }
@@ -910,10 +987,10 @@ public class PassthroughCommand implements Callable<Integer> {
             history.logHarvestedSource(openCodeSessionId);
 
             // Read all messages for this session, ordered by creation time
-            try (java.sql.PreparedStatement stmt = conn.prepareStatement(
+            try (PreparedStatement stmt = conn.prepareStatement(
                     "SELECT role, data FROM message WHERE session_id = ? ORDER BY time_created ASC")) {
                 stmt.setString(1, openCodeSessionId);
-                try (java.sql.ResultSet rs = stmt.executeQuery()) {
+                try (ResultSet rs = stmt.executeQuery()) {
                     while (rs.next()) {
                         String role = rs.getString("role");
                         String data = rs.getString("data");
@@ -951,7 +1028,7 @@ public class PassthroughCommand implements Callable<Integer> {
                 long outputTokens = usage.path("output").asLong(0);
                 long cacheRead = usage.path("cacheRead").asLong(0);
                 long cacheWrite = usage.path("cacheWrite").asLong(0);
-                if (inputTokens > 0 || outputTokens > 0) {
+                if (inputTokens > 0 || outputTokens > 0 || cacheRead > 0 || cacheWrite > 0) {
                     metrics.recordTokenUsage(inputTokens, outputTokens, cacheRead, cacheWrite);
                 }
             }
@@ -1236,7 +1313,7 @@ public class PassthroughCommand implements Callable<Integer> {
             String description = prompt.length() > 80 ? prompt.substring(0, 77) + "..." : prompt;
 
             history.logSubagent("passthrough-subagent", description, durationMs, isError);
-            metrics.recordAgenticStep();
+
 
             // Record the subagent's own token usage if present
             JsonNode subUsage = result.path("usage");
@@ -1313,7 +1390,7 @@ public class PassthroughCommand implements Callable<Integer> {
                                     : description;
                             history.logSubagent(subagentType, subagentDesc, 0, false);
                             metrics.recordToolCall("Agent:" + subagentType, false, 0);
-                            metrics.recordAgenticStep();
+
                             // Index subagent tool call
                             ToolCallIndex.getInstance().record(
                                     metrics.getSessionId(), "Agent:" + subagentType,
@@ -1503,20 +1580,17 @@ public class PassthroughCommand implements Callable<Integer> {
         List<String> cmd = new ArrayList<>();
         cmd.add(binary);
 
-        String name = agent.toLowerCase();
+        // Interactive-TUI permission bypass — the single shared builder (WP2). For opencode this
+        // adds nothing (it auto-approves in the TUI; the flag is only valid on `opencode run`).
+        AgentFlagOverrides.addInteractivePermissionBypassFlags(
+                cmd, agent, skipPermissions,
+                workingDir == null ? null : Path.of(workingDir));
 
-        if (skipPermissions) {
-            if (name.contains("claude")) {
-                cmd.add("--dangerously-skip-permissions");
-            } else if (name.contains("codex")) {
-                cmd.add("--dangerously-bypass-approvals-and-sandbox");
-            } else if (name.contains("qwen")) {
-                cmd.add("--yolo");
-            } else if (name.contains("gemini")) {
-                cmd.add("--yolo");
-            }
-            // opencode: auto-approves in interactive TUI and in `run` mode
-        }
+        Path resolvedWorkingDir = workingDir == null ? null : Path.of(workingDir);
+        AgentLaunchDefaults.Selection selection = AgentLaunchDefaults.resolve(
+                agent, resolvedWorkingDir, model, thinking);
+        cmd.addAll(AgentLaunchDefaults.commandArguments(
+                agent, selection.model(), selection.thinking(), AgentLaunchDefaults.LaunchMode.INTERACTIVE));
 
         // Append system prompt args (Claude: --append-system-prompt-file, Qwen: --append-system-prompt)
         if (systemPromptManager != null) {

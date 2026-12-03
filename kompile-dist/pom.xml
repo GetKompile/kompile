@@ -37,6 +37,15 @@
         Activated by -Dkompile.dist=true at the reactor root.
     </description>
 
+    <properties>
+        <!-- May also be supplied directly as -Dkompile.sdx.assets.dir=... -->
+        <kompile.sdx.assets.dir>${env.KOMPILE_SDX_ASSETS_DIR}</kompile.sdx.assets.dir>
+        <kompile.distribution.variant>full</kompile.distribution.variant>
+        <kompile.cuda.version>12.9</kompile.cuda.version>
+        <kompile.sdk.classifier>${javacpp.platform}${javacpp.platform.extension}</kompile.sdk.classifier>
+        <kompile.distribution.classifier>${kompile.distribution.variant}-${kompile.distribution.platform.classifier}</kompile.distribution.classifier>
+    </properties>
+
     <!--
         Reactor-ordering dependencies. Declaring these forces Maven to build
         every upstream module that contributes an artifact to the distribution
@@ -87,6 +96,16 @@
             <type>pom</type>
             <optional>true</optional>
         </dependency>
+        <!-- JVM worker for JavaScript/Python SCRIPT steps. The app-main native image contains
+             only its lightweight client; GraalJS/Truffle remain inside this exec JAR. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-compute-graph-scripting</artifactId>
+            <version>${project.version}</version>
+            <classifier>exec</classifier>
+            <scope>provided</scope>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-app-lite</artifactId>
@@ -95,14 +114,26 @@
             <optional>true</optional>
         </dependency>
         <!--
-            Staging service. We pull the Spring Boot exec jar (classifier=exec)
-            so the maven-dependency-plugin can copy it to staging-deps/ for the
-            assembly. Declared with scope=provided so it does not propagate to
-            anything that consumes kompile-dist transitively.
+            The end-user persona apps: chat (:8081) and the crawl manager (:8082).
+            Product persona JVM fallbacks use the exec classifier so the
+            maven-dependency-plugin can stage the fat jars for the assembly.
+
+            These are not optional extras. kompile-app-main is the admin console now and
+            no longer mounts the chat or crawl APIs at all, so a dist that ships only
+            kompile-server has no chat and no crawl manager in it. See
+            docs/architecture/app-persona-boundary.md.
         -->
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-model-staging</artifactId>
+            <artifactId>kompile-app-chat</artifactId>
+            <version>${project.version}</version>
+            <classifier>exec</classifier>
+            <scope>provided</scope>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-crawl-manager</artifactId>
             <version>${project.version}</version>
             <classifier>exec</classifier>
             <scope>provided</scope>
@@ -173,18 +204,15 @@
                                 <argument>-c</argument>
                                 <argument>d="kompile-python"; if [ -f "$d/setup.py" ]; then ( cd "$d" &amp;&amp; python3 setup.py bdist_wheel ); else echo "kompile-python: no setup.py found, skipping optional Python wheel build"; fi</argument>
                             </arguments>
-                            <failOnError>false</failOnError>
                         </configuration>
                     </execution>
                 </executions>
             </plugin>
 
             <!--
-                Copy the kompile-model-staging Spring Boot exec jar from the
-                local Maven repository into ${project.build.directory}/staging-deps,
-                where the assembly descriptor expects it. Using classifier=exec
-                ensures we get the repackaged Spring Boot fat jar (with all
-                dependencies bundled), not the thin jar.
+                Copy the separately-launched JVM product services from the local Maven
+                repository. Local MCP model workers are native-only and are staged by
+                stage-portable-binaries.sh instead.
             -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -192,7 +220,7 @@
                 <version>3.6.1</version>
                 <executions>
                     <execution>
-                        <id>copy-staging-exec-jar</id>
+                        <id>copy-scripting-worker-exec-jar</id>
                         <phase>prepare-package</phase>
                         <goals>
                             <goal>copy</goal>
@@ -201,14 +229,130 @@
                             <artifactItems>
                                 <artifactItem>
                                     <groupId>ai.kompile</groupId>
-                                    <artifactId>kompile-model-staging</artifactId>
+                                    <artifactId>kompile-compute-graph-scripting</artifactId>
                                     <version>${project.version}</version>
                                     <classifier>exec</classifier>
                                     <type>jar</type>
                                     <overWrite>true</overWrite>
-                                    <outputDirectory>${project.build.directory}/staging-deps</outputDirectory>
+                                    <outputDirectory>${project.build.directory}/scripting-deps</outputDirectory>
                                 </artifactItem>
                             </artifactItems>
+                        </configuration>
+                    </execution>
+                    <!--
+                        Same staging step for the two end-user persona apps, into their own
+                        persona-deps/ directory. Kept as a separate execution rather than two
+                        more artifactItems above so the output directory name stays honest
+                        about what it holds.
+                    -->
+                    <execution>
+                        <id>copy-persona-exec-jars</id>
+                        <phase>prepare-package</phase>
+                        <goals>
+                            <goal>copy</goal>
+                        </goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>ai.kompile</groupId>
+                                    <artifactId>kompile-app-chat</artifactId>
+                                    <version>${project.version}</version>
+                                    <classifier>exec</classifier>
+                                    <type>jar</type>
+                                    <overWrite>true</overWrite>
+                                    <outputDirectory>${project.build.directory}/persona-deps</outputDirectory>
+                                </artifactItem>
+                                <artifactItem>
+                                    <groupId>ai.kompile</groupId>
+                                    <artifactId>kompile-app-crawl-manager</artifactId>
+                                    <version>${project.version}</version>
+                                    <classifier>exec</classifier>
+                                    <type>jar</type>
+                                    <overWrite>true</overWrite>
+                                    <outputDirectory>${project.build.directory}/persona-deps</outputDirectory>
+                                </artifactItem>
+                            </artifactItems>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!--
+                Stage side-loaded natives through the same platform/flavor-strict helper used by
+                build-dist.sh. The helper emits one canonical flat lib/ layout, rejects conflicting
+                basenames, and applies the requested optimized ND4J flavor only after the baseline
+                platform set. This prevents foreign classifiers and baseline/AVX2 ambiguity from
+                leaking into the Maven-only distribution route.
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>stage-complete-sdx-sdk</id>
+                        <phase>prepare-package</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <exec executable="bash" failonerror="true">
+                                    <arg value="${project.basedir}/src/main/build/stage-sdx-assets.sh"/>
+                                    <arg value="${kompile.sdx.assets.dir}"/>
+                                    <arg value="${project.build.directory}/sdx-sdk"/>
+                                    <arg value="${kompile.distribution.variant}"/>
+                                    <arg value="${javacpp.platform}"/>
+                                    <arg value="${nd4j.version}"/>
+                                    <arg value="${kompile.cuda.version}"/>
+                                    <arg value="${nd4j.backend}"/>
+                                    <arg value="${kompile.sdk.classifier}"/>
+                                </exec>
+                            </target>
+                        </configuration>
+                    </execution>
+                    <!--
+                        Copy native-image outputs into target/portable-bin and normalize only those
+                        staged copies. This makes the Maven assembly obey the same ELF interpreter
+                        and $ORIGIN/../lib RUNPATH contract as build-dist.sh without modifying any
+                        producing module's target directory.
+                    -->
+                    <execution>
+                        <id>stage-portable-binaries</id>
+                        <phase>prepare-package</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <exec executable="bash" failonerror="true">
+                                    <arg value="${project.basedir}/src/main/build/stage-portable-binaries.sh"/>
+                                    <arg value="${project.basedir}/.."/>
+                                    <arg value="${project.build.directory}/portable-bin"/>
+                                    <arg value="${project.basedir}/src/main/build/normalize-elf-portability.sh"/>
+                                </exec>
+                            </target>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>stage-native-libs</id>
+                        <phase>prepare-package</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <delete dir="${project.build.directory}/native-libs" quiet="true"/>
+                                <mkdir dir="${project.build.directory}/native-libs"/>
+                                <exec executable="bash" failonerror="true">
+                                    <arg value="${project.basedir}/src/main/build/stage-native-libs.sh"/>
+                                    <arg value="${project.basedir}/../kompile-app/kompile-app-parent/kompile-app-main/target/native-libs"/>
+                                    <arg value="${project.build.directory}/native-libs"/>
+                                    <arg value="${javacpp.platform}"/>
+                                    <arg value="${javacpp.platform.extension}"/>
+                                    <arg value="${nd4j.backend}"/>
+                                </exec>
+                            </target>
                         </configuration>
                     </execution>
                 </executions>
@@ -231,7 +375,6 @@
                                 <descriptor>src/main/assembly/dist.xml</descriptor>
                             </descriptors>
                             <finalName>kompile-dist-${project.version}</finalName>
-                            <appendAssemblyId>false</appendAssemblyId>
                         </configuration>
                     </execution>
                 </executions>

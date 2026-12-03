@@ -15,6 +15,7 @@
   * [Ingestion Pipeline](concepts/ingestion-pipeline.md)
   * [Knowledge Graphs](concepts/knowledge-graphs.md)
   * [Fact Sheets](concepts/fact-sheets.md)
+  * [Portable Knowledge Bases](concepts/portable-knowledge-bases.md)
   * [Skills and Prompt Templates](concepts/skills-and-templates.md)
   * [Agents](concepts/agents.md)
   * [Code Projects](concepts/code-projects.md)
@@ -59,6 +60,8 @@
 ## Architecture
 
 * [Architecture Overview](architecture/README.md)
+  * [Distributed Crawl Cluster](architecture/distributed-crawl-cluster.md)
+  * [Distributed Crawl — Resilience Hardening](architecture/distributed-crawl-hardening.md)
 
 ## Development
 

@@ -1,0 +1,233 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+
+package ai.kompile.cli.common.chat.sources;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class KompileTranscriptFormatTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void missingTranscriptHasNoTitleOverride() throws Exception {
+        assertEquals("(untitled)", KompileTranscriptFormat.readHeader(null).title());
+        org.junit.jupiter.api.Assertions.assertNull(KompileTranscriptFormat.readTitleOverride(null));
+    }
+
+    @Test
+    void roundTripsMultilineAndMultiParagraphTurns() throws Exception {
+        Path transcript = tempDir.resolve("session.txt");
+        try (PrintWriter writer = new PrintWriter(Files.newBufferedWriter(
+                transcript, StandardCharsets.UTF_8))) {
+            writer.println("──── Conversation: session ────");
+            writer.println("Started: 2026-08-11 10:00:00");
+            writer.println("Agent:   kompile");
+            writer.println("CWD:     " + tempDir);
+            writer.println();
+            writer.println("──────────────────────────────────");
+            writer.println();
+            KompileTranscriptFormat.writeTurn(writer, "user", "first line\n\nthird line");
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "first paragraph\n\nsecond paragraph");
+        }
+
+        List<ChatTurn> turns = KompileTranscriptFormat.readTurns(transcript);
+
+        assertEquals(2, turns.size());
+        assertEquals("first line\n\nthird line", turns.get(0).content());
+        assertEquals("first paragraph\n\nsecond paragraph", turns.get(1).content());
+        assertEquals(2, KompileTranscriptFormat.countTurns(transcript));
+        assertEquals(tempDir.toAbsolutePath().normalize(),
+                KompileTranscriptFormat.resolveWorkingDirectory(transcript).orElseThrow());
+    }
+
+    @Test
+    void parsesLegacyMultilineTurnsAndAssistantParagraphs() throws Exception {
+        Path transcript = tempDir.resolve("legacy.txt");
+        Files.writeString(transcript, """
+                ──── Conversation: legacy ────
+                Started: 2026-08-11 10:00:00
+                Agent:   kompile
+
+                ──────────────────────────────────
+
+                > first user line
+                second user line
+
+                first assistant paragraph
+
+                second assistant paragraph
+
+                > next question
+
+                final answer
+
+                """, StandardCharsets.UTF_8);
+
+        List<ChatTurn> turns = KompileTranscriptFormat.readTurns(transcript);
+
+        assertEquals(4, turns.size());
+        assertEquals("first user line\nsecond user line", turns.get(0).content());
+        assertEquals("first assistant paragraph\n\nsecond assistant paragraph", turns.get(1).content());
+        assertEquals("next question", turns.get(2).content());
+        assertEquals("final answer", turns.get(3).content());
+    }
+
+    @Test
+    void ignoresOperationalMetadataBetweenTurns() throws Exception {
+        Path transcript = tempDir.resolve("metadata.txt");
+        Files.writeString(transcript, """
+                ──── Conversation: metadata ────
+                Started: 2026-08-11 10:00:00
+                Agent:   claude
+                CWD:     /tmp/project
+
+                ──────────────────────────────────
+
+                > hello
+
+                [agent:claude]
+                < hi there
+
+                  [completed in 15ms]
+                [tool:read] ok (2ms)
+                [harvested:native-session]
+
+                """, StandardCharsets.UTF_8);
+
+        List<ChatTurn> turns = KompileTranscriptFormat.readTurns(transcript);
+
+        assertEquals(List.of(
+                new ChatTurn("user", "hello"),
+                new ChatTurn("assistant", "hi there")), turns);
+    }
+
+    @Test
+    void explicitTitleOverrideKeepsFullTitleWithoutRewritingLiveTranscript() throws Exception {
+        Path transcript = tempDir.resolve("renamed.txt");
+        String content = "> Original prompt\n[title] Older title\n";
+        Files.writeString(transcript, content);
+        String title = "Long title ".repeat(30) + "important ending";
+        assertEquals(title, KompileTranscriptFormat.writeTitleOverride(transcript, title));
+        assertEquals(title, KompileTranscriptFormat.readHeader(transcript).title());
+        assertEquals(content, Files.readString(transcript));
+        Files.writeString(transcript, "[title] Later automatic title\n", java.nio.file.StandardOpenOption.APPEND);
+        assertEquals(title, KompileTranscriptFormat.readHeader(transcript).title());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> KompileTranscriptFormat.writeTitleOverride(transcript, "  \n\t "));
+        Path pending = tempDir.resolve("before-first-turn.txt");
+        KompileTranscriptFormat.writeTitleOverride(pending, "Before first turn");
+        assertEquals("Before first turn", KompileTranscriptFormat.readHeader(pending).title());
+    }
+
+    @Test
+    void titlesUseThePromptAndLatestExplicitRenameNotTheTimestamp() throws Exception {
+        Path transcript = tempDir.resolve("titles.txt");
+        Files.writeString(transcript, "Started: 2026-10-06 10:00:00\n> <kompile_reminders>\n> rule\n> </kompile_reminders>\n> <command-name>/status</command-name>\n> Fix the sidebar\n\n< Done\n");
+        assertEquals("Fix the sidebar", KompileTranscriptFormat.readHeader(transcript).title());
+        Files.writeString(transcript, "[title] First title\n[title] Renamed sidebar\n", java.nio.file.StandardOpenOption.APPEND);
+        assertEquals("Renamed sidebar", KompileTranscriptFormat.readHeader(transcript).title());
+        assertEquals("Done", KompileTranscriptFormat.readTurns(transcript).get(1).content());
+        Files.writeString(transcript, "Started: 2026-10-06 10:00:00\n");
+        assertEquals("(untitled)", KompileTranscriptFormat.readHeader(transcript).title());
+    }
+
+    @Test
+    void extractsEnforcerUserPromptFromLegacyAndPrefixedTranscripts() throws Exception {
+        Path transcript = tempDir.resolve("enforcer.txt");
+        for (String prefix : List.of("", "> ")) {
+            Files.writeString(transcript, "> # Enforcer-Controlled Task\n" + prefix + "## Policy\n"
+                    + prefix + "policy text\n" + prefix + "## User Prompt\n" + prefix + "Investigate titles\n");
+            assertEquals("Investigate titles", KompileTranscriptFormat.readHeader(transcript).title());
+        }
+    }
+
+    @Test
+    void usesWorkingDirectoryRecordedWhenLegacyTranscriptIsResumed() throws Exception {
+        Path resumedProject = tempDir.resolve("resumed-project");
+        Path transcript = tempDir.resolve("resumed.txt");
+        Files.writeString(transcript, """
+                ──── Conversation: resumed ────
+                Started: 2026-08-11 10:00:00
+                Agent:   kompile
+
+                ──────────────────────────────────
+
+                > original question
+
+                CWD: this is assistant content, not metadata
+
+                [resumed 2026-08-11 11:00:00]
+                CWD:     %s
+
+                > follow-up
+
+                answer
+
+                """.formatted(resumedProject), StandardCharsets.UTF_8);
+
+        assertEquals(resumedProject.toAbsolutePath().normalize(),
+                KompileTranscriptFormat.resolveWorkingDirectory(transcript).orElseThrow());
+    }
+
+    @Test
+    void readHeaderAndHarvestedCollectsMarkersInOnePassWithoutDisturbingTheHeader() throws Exception {
+        Path transcript = tempDir.resolve("markers.txt");
+        Files.writeString(transcript, """
+                ──── Conversation: markers ────
+                Started: 2026-11-14 10:00:00
+                Agent:   kompile
+                CWD:     /tmp/project
+
+                ──────────────────────────────────
+
+                > fix the thing
+
+                [harvested:native-a]
+
+                answer
+
+                [harvested:native-b]
+                [harvested-not-a-marker]
+                """, StandardCharsets.UTF_8);
+
+        var merged = KompileTranscriptFormat.readHeaderAndHarvested(transcript);
+
+        assertEquals("fix the thing", merged.header().title());
+        assertEquals("kompile", merged.header().agent());
+        assertEquals("/tmp/project", merged.header().workingDirectory());
+        assertEquals(List.of("native-a", "native-b"), merged.harvested());
+        // readHeader stays consistent with the merged pass.
+        assertEquals(merged.header().title(), KompileTranscriptFormat.readHeader(transcript).title());
+    }
+
+    @Test
+    void readHeaderAndHarvestedOnMissingFileReturnsUntitledAndEmptyMarkers() throws Exception {
+        var merged = KompileTranscriptFormat.readHeaderAndHarvested(null);
+        assertEquals("(untitled)", merged.header().title());
+        assertEquals(List.of(), merged.harvested());
+    }
+}

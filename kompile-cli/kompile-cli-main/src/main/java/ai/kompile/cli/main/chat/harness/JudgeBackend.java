@@ -16,14 +16,16 @@
 
 package ai.kompile.cli.main.chat.harness;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 /**
  * Abstraction over how the judge LLM generates text.
  * <p>
  * Three execution modes:
  * <ul>
- *   <li><b>remote</b> — HTTP call to a remote provider (Anthropic, OpenAI, etc.) or local API server (ollama)</li>
+ *   <li><b>remote</b> — HTTP call to a remote provider (Anthropic, OpenAI, etc.) or an OpenAI-compatible endpoint</li>
  *   <li><b>local</b> — in-process inference via SameDiff TextGenerator / GenerationPipeline</li>
- *   <li><b>auto-server</b> — dynamically start a local server (ollama, kompile-app), then delegate to remote</li>
+ *   <li><b>auto-server</b> — delegate over HTTP to a running kompile-model-staging server</li>
  * </ul>
  * <p>
  * {@link JudgeLlmEvaluator} owns the prompt construction and response parsing;
@@ -40,6 +42,28 @@ public interface JudgeBackend {
      * @throws Exception on generation failure
      */
     String generate(String userPrompt, String systemPrompt) throws Exception;
+
+    /**
+     * Generate a machine verdict under a request-scoped JSON Schema when the transport supports
+     * structured output. Other backends retain the prompt contract and bounded repair fallback.
+     */
+    default String generateJson(
+            String userPrompt, String systemPrompt, JsonSchema outputSchema) throws Exception {
+        return generate(userPrompt, systemPrompt);
+    }
+
+    record JsonSchema(String name, JsonNode schema, boolean strict) {
+        public JsonSchema {
+            if (name == null || name.isBlank()) {
+                throw new IllegalArgumentException("JSON schema name must not be blank");
+            }
+            if (schema == null || !schema.isObject()) {
+                throw new IllegalArgumentException("JSON schema must be an object");
+            }
+            name = name.strip();
+            schema = schema.deepCopy();
+        }
+    }
 
     /**
      * Whether this backend is ready to serve requests.
@@ -59,6 +83,37 @@ public interface JudgeBackend {
      * Clean up resources (model memory, server processes, etc.).
      */
     default void close() {}
+
+    /**
+     * Stop a failed backend and make the next request create a fresh process/connection.
+     * Backends that do not own a restartable process may leave the default implementation.
+     */
+    default void restart() throws Exception {
+        close();
+    }
+
+    /**
+     * Modify the backend's active selection (for example a CLI agent name). Returns
+     * {@code true} when the value was accepted and applied.
+     */
+    default boolean modify(String selection) throws Exception {
+        return false;
+    }
+
+    /**
+     * Whether each request starts a provider CLI process (Claude Code, OpenCode), so the
+     * process start counts against the request's deadline.
+     */
+    default boolean startsProviderProcess() {
+        return false;
+    }
+
+    /**
+     * Human-readable failure detail, if the backend has become unavailable.
+     */
+    default String failureReason() {
+        return "";
+    }
 
     /**
      * Human-readable description of the backend for logging/diagnostics.

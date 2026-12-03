@@ -16,7 +16,11 @@
 
 package ai.kompile.core.crawl.graph;
 
+import ai.kompile.core.graphrag.model.schema.GraphSchema;
+import ai.kompile.core.graphrag.model.schema.SchemaHierarchyVocabulary;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import ai.kompile.core.graphrag.model.Graph;
+import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -25,7 +29,9 @@ import org.springframework.ai.document.Document;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,11 +47,12 @@ import java.util.concurrent.atomic.AtomicReference;
 @Data
 @Builder
 @NoArgsConstructor
-@AllArgsConstructor
+@AllArgsConstructor(access = AccessLevel.PRIVATE)
 public class UnifiedCrawlJob {
 
     public enum Status {
-        PENDING, RUNNING, PAUSED, COMPLETED, COMPLETED_PENDING_EMBEDDING, COMPLETED_PENDING_GRAPH, FAILED, CANCELLED
+        PENDING, RUNNING, ACTIVATING, PAUSED, COMPLETED, COMPLETED_PENDING_EMBEDDING, COMPLETED_PENDING_GRAPH,
+        FAILED, CANCELLING, CANCELLED
     }
 
     public enum PipelineStepStatus {
@@ -57,6 +64,79 @@ public class UnifiedCrawlJob {
 
     /** The original request */
     private UnifiedCrawlRequest request;
+
+    /**
+     * Exact corpus-wide schema frozen by the prepass for this job. Internal lifecycle state: callers
+     * receive schema summaries through graph/ontology APIs rather than every job-status payload.
+     */
+    @JsonIgnore
+    private GraphSchema frozenGraphSchema;
+
+    /** Full document-topic census and accepted hierarchy bindings for audit/resume. */
+    @JsonIgnore
+    private Map<String, Object> corpusTopicEvidence;
+
+    /** Durable/correlatable replacement-generation identity; contains no secret token. */
+    private volatile GraphGenerationSnapshot graphGeneration;
+
+    /** Published active-pointer result after successful replacement activation. */
+    private volatile GraphActivationSnapshot graphActivation;
+
+    /** Freeze once; retries and deferred subsets must never replace the corpus-wide schema. */
+    public synchronized void setFrozenGraphSchema(GraphSchema schema) {
+        if (frozenGraphSchema == null && schema != null) {
+            frozenGraphSchema = SchemaHierarchyVocabulary.withBaseline(schema);
+        }
+    }
+
+    /** Defensive snapshot so downstream stages cannot mutate the job's authoritative schema. */
+    public synchronized GraphSchema getFrozenGraphSchema() {
+        return frozenGraphSchema == null
+                ? null : SchemaHierarchyVocabulary.withBaseline(frozenGraphSchema);
+    }
+
+    /** Replace the in-progress census with its bound form once schema unification succeeds. */
+    public synchronized void setCorpusTopicEvidence(Map<String, Object> evidence) {
+        corpusTopicEvidence = copyEvidenceMap(evidence);
+    }
+
+    /** Defensive immutable copy so audit consumers cannot mutate job lifecycle state. */
+    public synchronized Map<String, Object> getCorpusTopicEvidence() {
+        return copyEvidenceMap(corpusTopicEvidence);
+    }
+
+    private static Map<String, Object> copyEvidenceMap(Map<String, Object> source) {
+        if (source == null || source.isEmpty()) return Map.of();
+        Map<String, Object> copy = new LinkedHashMap<>();
+        source.forEach((key, value) -> copy.put(key, copyEvidenceValue(value)));
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static Object copyEvidenceValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> copy = new LinkedHashMap<>();
+            map.forEach((key, nested) -> copy.put(String.valueOf(key), copyEvidenceValue(nested)));
+            return Collections.unmodifiableMap(copy);
+        }
+        if (value instanceof List<?> list) {
+            return List.copyOf(list.stream().map(UnifiedCrawlJob::copyEvidenceValue).toList());
+        }
+        return value;
+    }
+
+    /** Builder hooks preserve the same defensive-copy invariants as the lifecycle setters. */
+    public static class UnifiedCrawlJobBuilder {
+        public UnifiedCrawlJobBuilder frozenGraphSchema(GraphSchema schema) {
+            this.frozenGraphSchema = schema == null
+                    ? null : SchemaHierarchyVocabulary.withBaseline(schema);
+            return this;
+        }
+
+        public UnifiedCrawlJobBuilder corpusTopicEvidence(Map<String, Object> evidence) {
+            this.corpusTopicEvidence = copyEvidenceMap(evidence);
+            return this;
+        }
+    }
 
     /** Current job status */
     @Builder.Default
@@ -71,6 +151,15 @@ public class UnifiedCrawlJob {
 
     /** When the job completed/failed/was cancelled */
     private Instant completedAt;
+
+    /**
+     * Returns whether cancellation has been requested or fully acknowledged.
+     * {@link Status#CANCELLED} is reserved for the point at which the worker has quiesced.
+     */
+    public boolean isCancellationRequested() {
+        Status current = status.get();
+        return current == Status.CANCELLING || current == Status.CANCELLED;
+    }
 
     // ---- Progress counters ----
 
@@ -133,6 +222,20 @@ public class UnifiedCrawlJob {
     /** Number of graph extraction batches that ultimately failed to parse (all retries exhausted) */
     @Builder.Default
     private AtomicInteger graphExtractionParseFailures = new AtomicInteger(0);
+
+    /**
+     * Files skipped during LOADING because their SHA-256 content hash matched the
+     * stored hash from a previous crawl (incremental crawl mode).
+     */
+    @Builder.Default
+    private AtomicInteger filesSkippedUnchanged = new AtomicInteger(0);
+
+    /**
+     * Files that were re-processed (either new or changed) in incremental crawl mode.
+     * When incremental mode is disabled every loaded file counts as re-processed.
+     */
+    @Builder.Default
+    private AtomicInteger filesReprocessed = new AtomicInteger(0);
 
     /** Per-entity-type counts accumulated during extraction (e.g. REGIONAL_FORECAST: 50, CELL: 200) */
     @Builder.Default
@@ -359,6 +462,12 @@ public class UnifiedCrawlJob {
     @Builder.Default
     private List<RetryEvent> recentRetryEvents = new CopyOnWriteArrayList<>();
 
+    // ---- Adaptive tuning decisions ----
+
+    /** Recent adaptive tuning decisions (batch-size / parallelism) for UI visibility (bounded to last 30) */
+    @Builder.Default
+    private List<TuningDecision> recentTuningDecisions = new CopyOnWriteArrayList<>();
+
     // ---- Per-LLM-call observability ----
 
     /** Total individual LLM calls dispatched */
@@ -412,6 +521,29 @@ public class UnifiedCrawlJob {
     /** Structured per-step pipeline progress for UI and job history visibility */
     @Builder.Default
     private List<PipelineStepProgress> pipelineSteps = new CopyOnWriteArrayList<>();
+
+    // ---- Entity partition coverage ----
+
+    /** Subjects this run recorded a durable coverage claim for. */
+    @Builder.Default
+    private AtomicInteger partitionsCovered = new AtomicInteger(0);
+
+    /** Subjects the partition pass asked for and did not get a claim for. */
+    @Builder.Default
+    private AtomicInteger partitionsUncovered = new AtomicInteger(0);
+
+    /**
+     * The subjects behind {@link #partitionsUncovered}, named rather than counted.
+     *
+     * <p>An entity with no coverage claim is one an answer drawn from this graph will be
+     * confidently wrong about, and a count gives nobody anything to act on. Bounded to the first
+     * 50: past that the shape of the failure is clear and the list stops being diagnosis.</p>
+     */
+    @Builder.Default
+    private List<String> uncoveredPartitionSubjects = new CopyOnWriteArrayList<>();
+
+    /** How the partition pass finished, in its own words; null when it never ran. */
+    private String partitionCoverageDetail;
 
     /** Fine-grained per-document graph/loading progress keyed by stable source path or document id */
     @Builder.Default
@@ -612,6 +744,34 @@ public class UnifiedCrawlJob {
     }
 
     /**
+     * A tuning decision recording an adaptive batch-size / parallelism adjustment made by the
+     * dynamic sizers or the parallelism advisor during graph extraction. The bounded history is
+     * surfaced to the UI so users can see every adaptive decision the system actually made.
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class TuningDecision {
+        private Instant timestamp;
+        /** Which controller made the decision: GRAPH_EXTRACTION, GRAPH_EXTRACTION_CHARS, GRAPH_PARALLELISM */
+        private String stage;
+        /** Value before the change */
+        private int oldValue;
+        /** Value after the change */
+        private int newValue;
+        /** UP, DOWN, or HOLD */
+        private String direction;
+        /** Canonical reason token: stable_throughput, batch_failure, memory_critical,
+         *  memory_pressure, zero_yield, emergency, heap_critical, heap_recovered, at_max */
+        private String reason;
+        /** Free-text diagnostic, e.g. "heap 84% >= critical 82%" or "yield 0 ent / 28000 chars" */
+        private String detail;
+        /** Heap usage percent (0..100) at decision time */
+        private int memoryPercent;
+    }
+
+    /**
      * Per-LLM-call observability record.
      * Captures timing, token usage, backend routing, and outcome for every
      * individual LLM prompt dispatched during a crawl job.
@@ -621,11 +781,33 @@ public class UnifiedCrawlJob {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class LlmCallRecord {
+        /** Stable identity for this exact model invocation. */
+        private String llmCallId;
         private Instant timestamp;
         /** Backend that handled the call (e.g. "default", "claude-cli", "openai-api") */
         private String backendId;
-        /** Processing task type (e.g. "llm", "vlm", "embedding") */
+        /** Processing task type used for backend routing (e.g. "llm", "vlm", "embedding") */
         private String taskType;
+        /** Crawl phase that owns this call (e.g. GRAPH_EXTRACTION or ENTITY_PARTITIONS). */
+        private String phase;
+        /** Decomposed extraction pass (propositions, mentions, epistemic, relations, claims). */
+        private String passId;
+        /** Monotonic call number within the current chunk's decomposed extraction. */
+        private int passInvocation;
+        /** Stable extraction task identifier supplied by the unified-corpus planner. */
+        private String taskId;
+        /** Entity partition identifier, when this call belongs to the partition pass. */
+        private String partitionId;
+        /** Exact source chunk handed to the small model. */
+        private String chunkId;
+        /** Unified corpus snapshot from which the chunk was selected. */
+        private String corpusSnapshotId;
+        /** Incremental graph revision visible to identity/reconciliation passes. */
+        private String graphRevision;
+        /** Number of graph entities visible when the call was dispatched. */
+        private int graphEntities;
+        /** Number of graph relationships visible when the call was dispatched. */
+        private int graphRelationships;
         /** Wall-clock latency of the call in milliseconds */
         private long latencyMs;
         /** Approximate input tokens (prompt length / 4) */
@@ -652,6 +834,18 @@ public class UnifiedCrawlJob {
         private String promptText;
         /** Full response text from the LLM (excluded from progress snapshot to avoid bloat) */
         private String responseText;
+        /** Whether this used the model-owned structured chat/tool protocol. */
+        private boolean structured;
+        /** Complete serialized structured request, including messages, tools, formats, and choice. */
+        private String structuredRequestJson;
+        /** Complete serialized structured response, including raw text, calls, and parser errors. */
+        private String structuredResponseJson;
+        /** Exact out-of-process runtime identity, when applicable. */
+        private String subprocessRunId;
+        /** Durable log path for that process. */
+        private String subprocessLogPath;
+        /** Exact HTTP/stdio request identity within a pooled process. */
+        private String transportRequestId;
     }
 
     @Data
@@ -874,6 +1068,19 @@ public class UnifiedCrawlJob {
     }
 
     /**
+     * Record an adaptive tuning decision (batch grow/shrink, char-budget change, parallelism
+     * change). Maintains a bounded list of the last 30 decisions for UI visibility. Callers
+     * should only record genuine changes (skip HOLD / no-op) to keep the history meaningful.
+     */
+    public void recordTuningDecision(TuningDecision decision) {
+        if (decision == null) return;
+        recentTuningDecisions.add(decision);
+        while (recentTuningDecisions.size() > 30) {
+            recentTuningDecisions.remove(0);
+        }
+    }
+
+    /**
      * Record an individual LLM call. Updates aggregate counters and maintains
      * a bounded rolling list of the last 50 calls for UI visibility.
      */
@@ -1001,12 +1208,17 @@ public class UnifiedCrawlJob {
                 .reroutedItems(reroutedItems.get())
                 .droppedItems(droppedItems.get())
                 .recentRerouteEvents(recentRerouteEvents.isEmpty() ? null : new ArrayList<>(recentRerouteEvents))
+                // Incremental crawl telemetry
+                .filesSkippedUnchanged(filesSkippedUnchanged.get())
+                .filesReprocessed(filesReprocessed.get())
                 // Retry / fallback
                 .retriedBatches(retriedBatches.get())
                 .retriedItems(retriedItems.get())
                 .deadLetterCount(deadLetterCount.get())
                 .backendsCoolingDown(backendsCoolingDown.get())
                 .recentRetryEvents(recentRetryEvents.isEmpty() ? null : new ArrayList<>(recentRetryEvents))
+                // Adaptive tuning decisions
+                .recentTuningDecisions(recentTuningDecisions.isEmpty() ? null : new ArrayList<>(recentTuningDecisions))
                 // LLM call observability
                 .llmCallsTotal(llmCallsTotal.get())
                 .llmCallsSucceeded(llmCallsSucceeded.get())
@@ -1020,12 +1232,21 @@ public class UnifiedCrawlJob {
                 .errors(errors.isEmpty() ? null : new ArrayList<>(errors))
                 .recentEvents(recentEvents.isEmpty() ? null : new ArrayList<>(recentEvents))
                 .pipelineSteps(stepSnapshots.isEmpty() ? null : stepSnapshots)
+                // Partition coverage: a claim nobody can see is a claim nobody relies on, and the
+                // uncovered subjects are the half of it that changes what a reader should trust.
+                .partitionsCovered(partitionsCovered.get())
+                .partitionsUncovered(partitionsUncovered.get())
+                .uncoveredPartitionSubjects(uncoveredPartitionSubjects.isEmpty() ? null
+                        : new ArrayList<>(uncoveredPartitionSubjects))
+                .partitionCoverageDetail(partitionCoverageDetail)
                 .documentProgress(documentSnapshots.isEmpty() ? null : documentSnapshots)
                 .elapsedMs(elapsedMs())
                 .sourceProgress(sourceProgress)
                 .recentlyDiscoveredItems(recentlyDiscoveredItems.isEmpty() ? null : new ArrayList<>(recentlyDiscoveredItems))
                 .entityTypeCounts(entityTypeCounts.isEmpty() ? null : snapshotEntityTypeCounts())
                 .relationshipTypeCounts(relationshipTypeCounts.isEmpty() ? null : snapshotRelationshipTypeCounts())
+                .graphGeneration(graphGeneration)
+                .graphActivation(graphActivation)
                 .createdAt(createdAt)
                 .startedAt(startedAt)
                 .completedAt(completedAt)
@@ -1089,12 +1310,18 @@ public class UnifiedCrawlJob {
         private List<String> errors;
         private List<StageEvent> recentEvents;
         private List<PipelineStepSnapshot> pipelineSteps;
+        private int partitionsCovered;
+        private int partitionsUncovered;
+        private List<String> uncoveredPartitionSubjects;
+        private String partitionCoverageDetail;
         private List<DocumentProgress> documentProgress;
         private long elapsedMs;
         private List<SourceProgress> sourceProgress;
         private List<DiscoveredItem> recentlyDiscoveredItems;
         private Map<String, Long> entityTypeCounts;
         private Map<String, Long> relationshipTypeCounts;
+        private GraphGenerationSnapshot graphGeneration;
+        private GraphActivationSnapshot graphActivation;
         private Instant createdAt;
         private Instant startedAt;
         private Instant completedAt;
@@ -1120,12 +1347,17 @@ public class UnifiedCrawlJob {
         private long reroutedItems;
         private long droppedItems;
         private List<RerouteEvent> recentRerouteEvents;
+        // Incremental crawl telemetry
+        private int filesSkippedUnchanged;
+        private int filesReprocessed;
         // Retry / fallback
         private long retriedBatches;
         private long retriedItems;
         private int deadLetterCount;
         private int backendsCoolingDown;
         private List<RetryEvent> recentRetryEvents;
+        // Adaptive tuning decisions
+        private List<TuningDecision> recentTuningDecisions;
         // LLM call observability
         private long llmCallsTotal;
         private long llmCallsSucceeded;
@@ -1137,4 +1369,21 @@ public class UnifiedCrawlJob {
         private long llmCallPeakLatencyMs;
         private List<LlmCallRecord> recentLlmCalls;
     }
+
+    public record GraphGenerationSnapshot(
+            long factSheetId,
+            String logicalGraphId,
+            String physicalGraphId,
+            String generationId,
+            String expectedActivePhysicalGraphId,
+            long expectedRevision,
+            String state,
+            String error) { }
+
+    public record GraphActivationSnapshot(
+            String logicalGraphId,
+            String activePhysicalGraphId,
+            String previousPhysicalGraphId,
+            long revision,
+            Instant activatedAt) { }
 }

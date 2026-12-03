@@ -18,6 +18,7 @@ package ai.kompile.core.crawl.graph;
 
 import ai.kompile.core.crawler.pipeline.ContentRouteRule;
 import ai.kompile.core.crawler.pipeline.IngestPipelineDefinition;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -27,6 +28,7 @@ import lombok.NoArgsConstructor;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Request to start a unified crawl-to-graph job.
@@ -35,7 +37,7 @@ import java.util.Map;
 @Builder
 @NoArgsConstructor
 @AllArgsConstructor
-@JsonIgnoreProperties(ignoreUnknown = true)
+@JsonIgnoreProperties(value = "distributedGraphRuntimeContext", ignoreUnknown = true)
 public class UnifiedCrawlRequest {
 
     /** Human-readable name for this crawl job */
@@ -51,8 +53,12 @@ public class UnifiedCrawlRequest {
     @Builder.Default
     private List<UnifiedCrawlSource> sources = new ArrayList<>();
 
-    /** Graph extraction configuration (null or disabled = skip graph extraction) */
-    private GraphExtractionConfig graphExtraction;
+    /** Graph extraction configuration. Graph extraction is mandatory; null is normalized to defaults. */
+    @Builder.Default
+    private GraphExtractionConfig graphExtraction = GraphExtractionConfig.builder().build();
+
+    /** Shared production document chunking policy (null = project/chunker defaults). */
+    private CrawlChunkingConfig chunking;
 
     /** Vector indexing configuration (null or disabled = skip vector indexing) */
     private VectorIndexConfig vectorIndex;
@@ -65,6 +71,16 @@ public class UnifiedCrawlRequest {
 
     /** Pre-processing configuration (null = use defaults) */
     private Object preprocessing;
+
+    /**
+     * ENRICHMENT step configuration for the graph hydration pipeline
+     * (DERIVATION → PRUNE_COMPACT → HEALTH). When null, defaults are used
+     * (all stages enabled, confidencePruneThreshold=0.4, dryRun=false).
+     *
+     * <p>The matching {@code ai.kompile.crawl.graph.HydrationConfig} used internally
+     * by the orchestrator is constructed from this request field.</p>
+     */
+    private HydrationConfig hydration;
 
     /** Named ingest pipeline definitions (empty list = use defaults) */
     @Builder.Default
@@ -80,6 +96,13 @@ public class UnifiedCrawlRequest {
     /** Distribution configuration for multi-worker crawls (null = single-worker) */
     private DistributionConfig distribution;
 
+    /** Internal coordinator-issued shared-graph binding for one delegated partition. */
+    private DistributedGraphExecution distributedGraphExecution;
+
+    /** Runtime-only secret gateway context attached after delegated-job JSON deserialization. */
+    @JsonIgnore
+    private transient DistributedGraphRuntimeContext distributedGraphRuntimeContext;
+
     // ---- Selective retry fields ----
 
     /** When set, this job is a retry of a previous job. Only failed documents from that job are re-processed. */
@@ -92,9 +115,16 @@ public class UnifiedCrawlRequest {
     @Builder.Default
     private List<String> retryDocumentKeys = new ArrayList<>();
 
-    /** Maximum number of validation retries per document before marking as permanently failed */
+    /** Maximum validation-repair retries per model unit (schema batch, document, or chunk group). */
     @Builder.Default
     private int maxValidationRetries = 2;
+
+    /**
+     * When not {@code false}, the crawl derives + binds a structural ontology from the built graph
+     * during ENRICHMENT, so OWL is-a/has-a reasoning + entity classification operate automatically.
+     * Default (null) = enabled.
+     */
+    private Boolean deriveOntology;
 
     // ---- Modular step selection ----
 
@@ -113,6 +143,15 @@ public class UnifiedCrawlRequest {
      */
     @Builder.Default
     private List<String> archivedSteps = new ArrayList<>();
+
+    /**
+     * When TRUE and {@link #enabledSteps} is non-empty, the resolved step plan honors the selection
+     * strictly: only the enabled steps, their transitive hard dependencies, and foundational steps
+     * RUN — the mandatory graph spine (GRAPH_PREP/GRAPH_EXTRACTION/SURFACING/ENTITY_RESOLUTION/
+     * EDGE_COMPUTATION) is NOT force-added. Null/false = legacy behavior (spine always seeded).
+     * Lets a single-source run select e.g. only VECTOR_INDEXING or only GRAPH_EXTRACTION.
+     */
+    private Boolean strictSteps;
 
     /**
      * Strategy for partitioning sources across workers in distributed crawls.
@@ -139,7 +178,7 @@ public class UnifiedCrawlRequest {
     @AllArgsConstructor
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class DistributionConfig {
-        /** Number of workers to distribute across */
+        /** Number of workers to distribute across; {@code 0} = auto (size to the live cluster). */
         @Builder.Default
         private int workerCount = 1;
 
@@ -152,6 +191,41 @@ public class UnifiedCrawlRequest {
 
         /** Additional metadata to pass to each worker */
         private Map<String, Object> workerMetadata;
+    }
+
+    /**
+     * Configuration for the ENRICHMENT step graph hydration pipeline.
+     *
+     * <p>Mirrors {@code ai.kompile.crawl.graph.HydrationConfig} so the request
+     * can be serialized/deserialized independently of the crawl-graph module.
+     *
+     * <p>Stage IDs: {@code DERIVATION}, {@code PRUNE_COMPACT}, {@code HEALTH}.
+     * Empty {@code enabledStageIds} means run all stages (default behaviour).
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class HydrationConfig {
+        /**
+         * Stage IDs to execute. Empty/null = run all stages.
+         * Valid values: {@code DERIVATION}, {@code PRUNE_COMPACT}, {@code HEALTH}.
+         */
+        private Set<String> enabledStageIds;
+
+        /**
+         * Confidence threshold for pruning low-confidence inferred edges.
+         * Default: 0.4. Values outside [0.0, 1.0] fall back to 0.4.
+         */
+        @Builder.Default
+        private double confidencePruneThreshold = 0.4;
+
+        /**
+         * When true no writes are performed — stages execute in dry-run mode.
+         */
+        @Builder.Default
+        private boolean dryRun = false;
     }
 
     /**
@@ -202,5 +276,56 @@ public class UnifiedCrawlRequest {
 
         /** Timeout in seconds for an entire graph extraction batch */
         private Integer graphExtractionBatchTimeoutSeconds;
+
+        /** Concurrent in-flight REMOTE (CLI/API) extraction calls (1-32). Few fat calls beat many; each
+         *  remote call has a large fixed cost. Local models use {@link #graphExtractionParallelism}. */
+        private Integer graphExtractionRemoteParallelism;
+
+        /** Safety cap on chunks packed into one extraction batch (the model-derived char budget is the
+         *  primary control; this prevents item count binding before the char budget). */
+        private Integer graphExtractionMaxItemsPerBatch;
+
+        /**
+         * Per-request override: when {@code Boolean.FALSE}, disable incremental content-hash
+         * skipping for this crawl even if {@code crawlIncrementalByContentHash=true} globally.
+         * When {@code Boolean.TRUE}, enable it even if the global flag is off.
+         * {@code null} = use global setting (default).
+         */
+        private Boolean incrementalByContentHash;
+
+        /**
+         * When true, force a full re-crawl for this request — every file is (re-)processed
+         * and the hash store is updated, regardless of the global
+         * {@code crawlForceFullRecrawl} flag. {@code null} = use global setting (default).
+         */
+        private Boolean forceFullRecrawl;
+
+        /**
+         * [FIX-4] When {@code Boolean.TRUE}, clear the fact sheet's graph at the very start
+         * of this crawl (before LOADING) — the crawl starts from a clean slate.
+         * When {@code Boolean.FALSE} or {@code null}, merge/update (default, non-destructive).
+         *
+         * <p>This is a destructive per-request opt-in. Use only when you need a full graph
+         * replacement rather than incremental enrichment.</p>
+         */
+        private Boolean clearGraphBeforeRun;
+
+        /** Per-request override for post-enrichment knowledge-graph embedding training. */
+        private Boolean trainEmbeddingsAfterEnrichment;
+
+        /** Knowledge-graph embedding algorithm: TRANSE or ROTATE. */
+        private String embeddingAlgorithm;
+
+        /** Entity/relation embedding dimension. Null uses the algorithm default. */
+        private Integer embeddingDim;
+
+        /** Cold-start training epochs. Null uses the algorithm default. */
+        private Integer embeddingEpochs;
+
+        /** Training batch size. Null uses the crawl/global or algorithm default. */
+        private Integer embeddingBatchSize;
+
+        /** Epochs used when incrementally warm-starting a persisted model. */
+        private Integer embeddingWarmStartEpochs;
     }
 }

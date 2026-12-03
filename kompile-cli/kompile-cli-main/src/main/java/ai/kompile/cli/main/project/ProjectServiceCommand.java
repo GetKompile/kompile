@@ -17,6 +17,9 @@ package ai.kompile.cli.main.project;
 
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
+import ai.kompile.cli.common.routing.KompileService;
+import ai.kompile.cli.common.routing.KompileServiceEndpoints;
+import ai.kompile.cli.common.routing.ServiceEndpointsConfigManager;
 import ai.kompile.cli.main.GlobalBootstrap;
 import ai.kompile.cli.main.app.CrawlCommand;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
@@ -42,10 +45,17 @@ import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
+import ai.kompile.cli.common.logs.LogPaths;
+
+import java.io.BufferedReader;
+import java.io.Console;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.URL;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -55,14 +65,21 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static ai.kompile.cli.main.project.ProjectCommandUtils.firstNonBlank;
 import static ai.kompile.cli.main.project.ProjectCommandUtils.normalizeEnum;
+import static ai.kompile.cli.main.project.ProjectCommandUtils.requireExistingProjectRoot;
 import static ai.kompile.cli.main.project.ProjectCommandUtils.resolveProjectRoot;
 import static ai.kompile.cli.main.project.ProjectPrintUtils.printManifest;
 import static ai.kompile.cli.main.project.ProjectPrintUtils.printServePlan;
@@ -79,6 +96,7 @@ import static ai.kompile.cli.main.project.ProjectPrintUtils.printServePlan;
                 ProjectServiceCommand.Open.class,
                 ProjectServiceCommand.Start.class,
                 ProjectServiceCommand.Stop.class,
+                ProjectServiceCommand.Logs.class,
                 ProjectServiceCommand.Serve.class
         })
 public class ProjectServiceCommand implements Callable<Integer> {
@@ -109,7 +127,98 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 return 1;
             }
             printManifest(store.load(resolved), status);
+            printServiceStatus(resolved);
             return 0;
+        }
+
+        /**
+         * Print live service status: running instances (app + staging) from the
+         * instance registry, their ports/URLs/alive state, and subprocess log paths.
+         */
+        static void printServiceStatus(Path projectRoot) {
+            System.out.println("  Services:");
+            String projectDir = projectRoot.toFile().getAbsolutePath();
+            Path projectLogRoot = LogPaths.logsDirectory(projectRoot).toPath();
+            try {
+                List<InstanceInfo> instances = InstanceRegistry.findByProjectDir(projectDir);
+                if (instances.isEmpty()) {
+                    System.out.println("    No running instances registered for this project.");
+                    System.out.println("    Start with: kompile project start");
+                } else {
+                    for (InstanceInfo info : instances) {
+                        boolean alive = ProcessHandle.of(info.getPid())
+                                .map(ProcessHandle::isAlive).orElse(false);
+                        String health = alive ? "running" : "DEAD (stale registry)";
+                        System.out.println("    " + info.getName()
+                                + " [" + info.getType() + "]"
+                                + " port=" + info.getPort()
+                                + " pid=" + info.getPid()
+                                + " url=http://localhost:" + info.getPort()
+                                + " (" + health + ")");
+                    }
+                }
+            } catch (Exception e) {
+                System.out.println("    Could not read instance registry: " + e.getMessage());
+            }
+            // Subprocess log locations
+            System.out.println("  Subprocess logs:");
+            File subprocessLogsDir = LogPaths.subprocessesRoot(projectRoot);
+            boolean anySubprocessLog = false;
+            if (subprocessLogsDir.isDirectory()) {
+                try (Stream<Path> logs = Files.find(subprocessLogsDir.toPath(), 8,
+                        (p, attrs) -> attrs.isRegularFile()
+                                && p.getFileName().toString().endsWith(".log"))) {
+                    List<Path> sorted = logs
+                            .sorted(Comparator.comparingLong((Path p) -> {
+                                try {
+                                    return Files.getLastModifiedTime(p).toMillis();
+                                } catch (IOException e) {
+                                    return 0L;
+                                }
+                            }).reversed())
+                            .toList();
+
+                    for (Path log : sorted) {
+                        long sizeKb;
+                        try {
+                            sizeKb = Files.size(log) / 1024;
+                        } catch (IOException e) {
+                            sizeKb = 0L;
+                        }
+                        System.out.println("    " + log.toAbsolutePath()
+                                + " (" + sizeKb + " KB)");
+                        anySubprocessLog = true;
+                    }
+                } catch (IOException e) {
+                    System.out.println("    Could not read subprocess logs: " + e.getMessage());
+                }
+            }
+
+            if (!anySubprocessLog) {
+                System.out.println("    " + subprocessLogsDir.getAbsolutePath()
+                        + " (empty — subprocesses not yet started)");
+            }
+            // Project-local staging logs
+            File projectLogDir = new File(projectDir, "data/logs");
+            if (projectLogDir.isDirectory()) {
+                File[] stagingLogs = projectLogDir.listFiles(
+                        f -> f.isFile() && (f.getName().endsWith(".out.log") || f.getName().endsWith(".err.log")));
+                if (stagingLogs != null && stagingLogs.length > 0) {
+                    System.out.println("  Project service logs (staging/app):");
+                    Arrays.sort(stagingLogs, Comparator.comparingLong(File::lastModified).reversed());
+                    for (File log : stagingLogs) {
+                        System.out.println("    " + log.getAbsolutePath()
+                                + " (" + (log.length() / 1024) + " KB)");
+                    }
+                }
+            }
+            // MCP activity log
+            File mcpLog = projectLogRoot.resolve("mcp-activity.log").toFile();
+            if (mcpLog.isFile()) {
+                System.out.println("  MCP activity log: " + mcpLog.getAbsolutePath()
+                        + " (" + (mcpLog.length() / 1024) + " KB)");
+            }
+            System.out.println("  To tail logs: kompile project logs");
         }
     }
 
@@ -133,19 +242,37 @@ public class ProjectServiceCommand implements Callable<Integer> {
         private boolean noServe;
 
         @Option(names = {"--port", "-p"},
-                description = "Port for the main web application. Default: 8080",
-                defaultValue = "8080")
-        private int appPort;
+                description = "Port for the main web application. Default: Service Endpoints admin URL (initially 8080).")
+        private Integer appPort;
 
         @Option(names = {"--staging-port"},
-                description = "Port for the model staging server. Default: 8090",
-                defaultValue = "8090")
-        private int stagingPort;
+                description = "Port for model staging. Default: Service Endpoints staging URL (initially 8090).")
+        private Integer stagingPort;
 
         @Option(names = {"--no-staging"},
                 description = "Skip starting the model staging server.",
                 defaultValue = "false")
         private boolean noStaging;
+
+        // Persona apps. No defaultValue: null means "resolve from the routing ladder", so an
+        // install that moved chat in service-endpoints.json is honoured instead of overridden.
+        @Option(names = {"--chat-port"},
+                description = "Port for the chat app. Default: resolved from service endpoints (8081).")
+        private Integer chatPort;
+
+        @Option(names = {"--crawl-manager-port"},
+                description = "Port for the crawl manager. Default: resolved from service endpoints (8082).")
+        private Integer crawlManagerPort;
+
+        @Option(names = {"--no-chat"},
+                description = "Skip starting the chat app.",
+                defaultValue = "false")
+        private boolean noChat;
+
+        @Option(names = {"--no-crawl-manager"},
+                description = "Skip starting the crawl manager. Auto-ingest crawls will not run.",
+                defaultValue = "false")
+        private boolean noCrawlManager;
 
         @Option(names = {"--no-open"},
                 description = "Do not automatically open the browser.",
@@ -171,10 +298,10 @@ public class ProjectServiceCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             // 1. Open the project (write metadata)
             KompileProjectStore store = new KompileProjectStore();
-            Path resolved = resolveProjectRoot(store, root);
+            Path resolved = requireExistingProjectRoot(store, root);
+            KompileProjectManifest manifest = store.ensureStandardServiceLifecycle(resolved);
             KompileProjectOpenState state = store.openProject(resolved);
             KompileProjectStatus status = store.status(resolved);
-            KompileProjectManifest manifest = store.load(resolved);
             System.out.println("Opened Kompile project: " + state.getName());
             System.out.println("  ID: " + state.getProjectId());
             System.out.println("  Root: " + resolved);
@@ -188,6 +315,27 @@ public class ProjectServiceCommand implements Callable<Integer> {
             // 2. Ensure global bootstrap
             GlobalBootstrap.ensureHomeDirectory();
             GlobalBootstrap.ensureConfigs();
+            ServiceEndpointsConfigManager endpointConfigManager =
+                    ServiceEndpointsConfigManager.forProjectDirectory(resolved);
+            ServiceEndpointsConfigManager.ServiceEndpointsConfig configuredEndpoints =
+                    endpointConfigManager.current();
+            appPort = appPort != null ? appPort : configuredEndpoints.port(KompileService.ADMIN);
+            stagingPort = stagingPort != null ? stagingPort
+                    : configuredEndpoints.stagingPort();
+
+            // GC stale instance-registry entries before touching ports
+            try {
+                List<InstanceInfo> stale = InstanceRegistry.gcDeadInstances();
+                if (!stale.isEmpty()) {
+                    StringBuilder names = new StringBuilder();
+                    for (InstanceInfo s : stale) {
+                        if (names.length() > 0) names.append(", ");
+                        names.append(s.getName());
+                    }
+                    System.out.println("  Cleaned " + stale.size()
+                            + " stale instance registration(s): " + names);
+                }
+            } catch (Exception ignored) {}
 
             // 3. Find the kompile-app-main JAR from ~/.kompile/components/
             File appJar = findInstalledAppJar();
@@ -200,18 +348,16 @@ public class ProjectServiceCommand implements Callable<Integer> {
             ServiceManager serviceManager = new ServiceManager();
             File projectDir = resolved.toFile();
 
-            // 4. Check if already running on the target port
-            if (serviceManager.checkHealth(appPort)) {
+            // 4. Reconcile the whole project bundle even when the admin persona is already up.
+            // A prior partial start can leave :8080 healthy while chat or crawl is absent.
+            boolean appAlreadyRunning = serviceManager.checkHealth(appPort);
+            if (appAlreadyRunning) {
                 String url = "http://localhost:" + appPort;
                 System.out.println("\n  kompile-app-main is already running at " + url);
-                if (!noOpenBrowser) {
-                    openBrowserUrl(url);
-                }
-                return 0;
+            } else {
+                System.out.println("  App JAR: " + appJar.getAbsolutePath());
+                System.out.println("  App port: " + appPort);
             }
-
-            System.out.println("  App JAR: " + appJar.getAbsolutePath());
-            System.out.println("  App port: " + appPort);
 
             String projectName = manifest.getName() != null ? manifest.getName() : projectDir.getName();
             String webInstanceName = projectName + "-web";
@@ -231,7 +377,9 @@ public class ProjectServiceCommand implements Callable<Integer> {
                         List<String> stagingArgs = buildStagingArgs(projectDir, appPort);
                         stagingProcess = serviceManager.startProjectComponent(
                                 stagingInstanceName, "kompile-model-staging", stagingJar,
-                                stagingPort, projectDir, null, stagingArgs, logDir, false);
+                                stagingPort, projectDir,
+                                projectRuntimeJvmArgs(projectDir, "stagingHeap", null),
+                                stagingArgs, logDir, false);
                         // Brief wait for staging to initialize
                         boolean stagingHealthy = serviceManager.waitForHealth(stagingPort, 60);
                         if (stagingHealthy) {
@@ -248,6 +396,13 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 }
             }
 
+            if (!noStaging && !serviceManager.checkHealth(stagingPort)) {
+                System.err.println("  Project start failed: model staging is required but is not healthy on port "
+                        + stagingPort + ". Use --no-staging only when that dependency is intentionally external.");
+                stopOwnedComponent(stagingProcess, stagingInstanceName);
+                return 1;
+            }
+
             // 5b. Auto-register project models with staging
             boolean stagingAvailableForModels = !noStaging && serviceManager.checkHealth(stagingPort);
             if (stagingAvailableForModels && !manifest.getModels().isEmpty()) {
@@ -259,8 +414,58 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 autoIndexCodingProjects(manifest.getCodingProjects());
             }
 
-            // 6. Build app arguments — point at project's config and data
-            List<String> appArgs = buildProjectAppArgs(projectDir, appPort, stagingPort, stagingProcess != null || serviceManager.checkHealth(stagingPort));
+            // 6. Persist the topology before any consumer starts, then bring up app-main first.
+            //    It owns the demand-driven serving child that chat/crawl call through servingUrl.
+            Map<KompileService, Integer> personaPorts =
+                    personaPorts(chatPort, crawlManagerPort, noChat, noCrawlManager,
+                            endpointConfigManager);
+            persistEndpointTopology(endpointConfigManager, appPort, stagingPort,
+                    !noStaging, personaPorts);
+
+            // Build shared application arguments — point every persona at the same project config.
+            List<String> appArgs = buildProjectAppArgs(projectDir, appPort, stagingPort,
+                    stagingProcess != null || serviceManager.checkHealth(stagingPort));
+
+            Process appProcess = null;
+            if (!appAlreadyRunning) {
+                System.out.println("\nStarting kompile-app-main on port " + appPort + "...");
+                try {
+                    appProcess = serviceManager.startProjectComponent(
+                            webInstanceName, "kompile-app-main", appJar, appPort,
+                            projectDir, projectRuntimeJvmArgs(projectDir, "appHeap", jvmArgs),
+                            appArgs, null, true);
+                    System.out.println("  PID: " + appProcess.pid());
+                    if (!serviceManager.waitForHealth(appPort, 180)) {
+                        System.err.println("  Project start failed: kompile-app-main did not become healthy on port "
+                                + appPort);
+                        stopOwnedComponent(appProcess, webInstanceName);
+                        stopOwnedComponent(stagingProcess, stagingInstanceName);
+                        return 1;
+                    }
+                } catch (Exception e) {
+                    stopOwnedComponent(appProcess, webInstanceName);
+                    stopOwnedComponent(stagingProcess, stagingInstanceName);
+                    System.err.println("  Project start failed: could not launch kompile-app-main — "
+                            + e.getMessage());
+                    return 1;
+                }
+            }
+
+            // 6b. Start the end-user persona apps after their admin/serving coordinator is healthy.
+            List<PersonaSidecar> personas = startPersonaApps(
+                    serviceManager, projectName, projectDir, logDir, appArgs, personaPorts);
+            List<KompileService> unavailablePersonas = personaPorts.entrySet().stream()
+                    .filter(entry -> !serviceManager.checkHealth(entry.getValue()))
+                    .map(Map.Entry::getKey)
+                    .toList();
+            if (!unavailablePersonas.isEmpty()) {
+                System.err.println("  Project start failed: required persona services are unavailable: "
+                        + unavailablePersonas.stream().map(KompileService::componentId).toList());
+                stopPersonaApps(personas);
+                stopOwnedComponent(appProcess, webInstanceName);
+                stopOwnedComponent(stagingProcess, stagingInstanceName);
+                return 1;
+            }
 
             // 7. Write .mcp.json so CLI MCP tools and external agents point at this project's backend.
             //    - "kompile" entry: stdio CLI MCP server with --url pointing at this backend
@@ -268,18 +473,28 @@ public class ProjectServiceCommand implements Callable<Integer> {
             //    - "kompile-model-staging" entry: SSE to staging (if running)
             String backendUrl = "http://localhost:" + appPort;
             String sseUrl = backendUrl + "/mcp/sse";
-            Path mcpJsonFile = McpToolInjection.injectTools(resolved, "claude", null); // stdio entry
+            Path mcpJsonFile = McpToolInjection.injectProjectMcpJson(resolved); // stdio entry
             addStdioUrlArg(mcpJsonFile, "kompile", backendUrl);
             addSseEntryToMcpJson(mcpJsonFile, "kompile-app", sseUrl);
             if (!noStaging && serviceManager.checkHealth(stagingPort)) {
                 addSseEntryToMcpJson(mcpJsonFile, "kompile-model-staging",
                         "http://localhost:" + stagingPort + "/mcp/sse");
             }
+            // Each persona mounts /mcp/sse with its own tools — the chat tools live in
+            // kompile-app-chat and the crawl tools in the crawl manager, so an agent needs an
+            // entry per running persona to see the whole tool surface.
+            for (Map.Entry<KompileService, Integer> persona : personaPorts.entrySet()) {
+                if (serviceManager.checkHealth(persona.getValue())) {
+                    addSseEntryToMcpJson(mcpJsonFile, persona.getKey().componentId(),
+                            "http://localhost:" + persona.getValue() + "/mcp/sse");
+                }
+            }
             System.out.println("  MCP config: " + mcpJsonFile);
 
             // 8. Update open state with runtime service info
             state.getMetadata().put("appPort", String.valueOf(appPort));
             state.getMetadata().put("appUrl", backendUrl);
+            recordPersonaMetadata(state, serviceManager, personaPorts);
             state.getMetadata().put("sseUrl", sseUrl);
             state.getMetadata().put("mcpConfigPath", mcpJsonFile != null ? mcpJsonFile.toString() : "");
             if (!noStaging) {
@@ -295,50 +510,65 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 System.err.println("  Warning: could not update open state: " + e.getMessage());
             }
 
-            // 9. Register shutdown hook
-            final Process stagingRef = stagingProcess;
-            final Path mcpJsonCleanup = mcpJsonFile;
-            final KompileProjectStore storeRef = store;
-            final Path resolvedRef = resolved;
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                System.out.println("\nShutting down...");
-                // Restore or remove .mcp.json
-                try {
-                    McpToolInjection.removeTools(mcpJsonCleanup);
-                } catch (Exception e) {
-                    System.err.println("  Warning: could not clean up .mcp.json: " + e.getMessage());
-                }
-                // Clear runtime metadata from open state
-                clearRuntimeMetadata(storeRef, resolvedRef);
-                if (stagingRef != null && stagingRef.isAlive()) {
-                    stagingRef.destroy();
-                    try { stagingRef.waitFor(); } catch (InterruptedException ignored) {}
-                    System.out.println("  Staging server stopped.");
-                }
-                try {
-                    InstanceRegistry.unregister(webInstanceName);
-                    InstanceRegistry.unregister(stagingInstanceName);
-                } catch (Exception ignored) {}
-            }));
+            // 9. Register shutdown ownership only when this invocation owns the foreground admin.
+            // If admin was already running, newly reconciled sidecars must remain alive after this
+            // short command returns; `project stop` owns their registry-based cleanup.
+            if (!appAlreadyRunning) {
+                final Process stagingRef = stagingProcess;
+                final List<PersonaSidecar> personaRef = personas;
+                final Path mcpJsonCleanup = mcpJsonFile;
+                final KompileProjectStore storeRef = store;
+                final Path resolvedRef = resolved;
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                    System.out.println("\nShutting down...");
+                    // Restore or remove .mcp.json
+                    try {
+                        McpToolInjection.removeTools(mcpJsonCleanup);
+                    } catch (Exception e) {
+                        System.err.println("  Warning: could not clean up .mcp.json: " + e.getMessage());
+                    }
+                    // Clear runtime metadata from open state
+                    clearRuntimeMetadata(storeRef, resolvedRef);
+                    if (stagingRef != null && stagingRef.isAlive()) {
+                        stagingRef.destroy();
+                        try { stagingRef.waitFor(); } catch (InterruptedException ignored) {}
+                        System.out.println("  Staging server stopped.");
+                    }
+                    stopPersonaApps(personaRef);
+                    try {
+                        InstanceRegistry.unregister(webInstanceName);
+                        InstanceRegistry.unregister(stagingInstanceName);
+                    } catch (Exception ignored) {}
+                }));
+            }
 
             // 10. Open browser after app starts
             if (!noOpenBrowser) {
                 String url = "http://localhost:" + appPort;
-                Thread browserThread = new Thread(() -> {
-                    if (waitForAppReady(appPort, 120)) {
-                        System.out.println("  Opening browser: " + url);
-                        openBrowserUrl(url);
-                    }
-                });
-                browserThread.setDaemon(true);
-                browserThread.start();
+                if (appAlreadyRunning) {
+                    System.out.println("  Opening browser: " + url);
+                    openBrowserUrl(url);
+                } else {
+                    Thread browserThread = new Thread(() -> {
+                        if (waitForAppReady(appPort, 120)) {
+                            System.out.println("  Opening browser: " + url);
+                            openBrowserUrl(url);
+                        }
+                    });
+                    browserThread.setDaemon(true);
+                    browserThread.start();
+                }
             }
 
-            // 10b. Crawl prompt — after app-main is healthy, ask user about document ingestion
-            if (!noCrawl && !manifest.getCrawlProfiles().isEmpty()) {
-                final int crawlAppPort = appPort;
+            // 10b. Crawl prompt — once the crawl manager is healthy, ask about document ingestion.
+            //      The port here is the crawl manager's, not appPort: /api/unified-crawl is not
+            //      mounted on the admin console any more, so waiting on :8080 would wait on the
+            //      wrong process and then POST into a 404.
+            Integer crawlManagerRuntimePort = personaPorts.get(KompileService.CRAWL);
+            if (!noCrawl && crawlManagerRuntimePort != null && !manifest.getCrawlProfiles().isEmpty()) {
+                final int crawlAppPort = crawlManagerRuntimePort;
                 final KompileProjectManifest crawlManifest = manifest;
-                Thread crawlThread = new Thread(() -> {
+                Runnable crawlAction = () -> {
                     if (!waitForAppReady(crawlAppPort, 120)) return;
                     if (crawl) {
                         // --crawl flag: run immediately without prompting
@@ -346,7 +576,7 @@ public class ProjectServiceCommand implements Callable<Integer> {
                         return;
                     }
                     // Interactive prompt
-                    java.io.Console console = System.console();
+                    Console console = System.console();
                     if (console != null) {
                         System.out.println();
                         System.out.println("  Documents detected in this project.");
@@ -362,26 +592,38 @@ public class ProjectServiceCommand implements Callable<Integer> {
                         // Non-interactive: print manual command
                         System.out.println("\n  Documents detected. To index them: kompile project workflow-run --id auto-ingest");
                     }
-                });
-                crawlThread.setDaemon(true);
-                crawlThread.start();
+                };
+                if (appAlreadyRunning) {
+                    crawlAction.run();
+                } else {
+                    Thread crawlThread = new Thread(crawlAction);
+                    crawlThread.setDaemon(true);
+                    crawlThread.start();
+                }
+            } else if (!noCrawl && crawlManagerRuntimePort == null && !manifest.getCrawlProfiles().isEmpty()) {
+                System.out.println("  Crawl profiles present but the crawl manager was skipped"
+                        + " (--no-crawl-manager) — auto-ingest will not run.");
             }
 
-            // 11. Start main app (foreground, blocks until Ctrl+C)
-            System.out.println("\nStarting kompile-app-main on port " + appPort + "...");
+            if (appAlreadyRunning) {
+                System.out.println("  All requested project services have been reconciled.");
+                return 0;
+            }
+
+            // 11. Keep ownership in the foreground until app-main exits or Ctrl+C stops the bundle.
             System.out.println("  Press Ctrl+C to stop.\n");
-
-            Process appProcess = serviceManager.startProjectComponent(
-                    webInstanceName, "kompile-app-main", appJar, appPort,
-                    projectDir, jvmArgs, appArgs, null, true);
-
-            System.out.println("  PID: " + appProcess.pid());
-
+            if (appProcess == null) {
+                System.err.println("  Project start lost ownership of kompile-app-main.");
+                stopPersonaApps(personas);
+                stopOwnedComponent(stagingProcess, stagingInstanceName);
+                return 1;
+            }
             int exitCode = appProcess.waitFor();
 
             // 12. Clean up
             McpToolInjection.removeTools(mcpJsonFile);
             clearRuntimeMetadata(store, resolved);
+            stopPersonaApps(personas);
             InstanceRegistry.unregister(webInstanceName);
             if (stagingProcess != null) {
                 InstanceRegistry.unregister(stagingInstanceName);
@@ -391,6 +633,29 @@ public class ProjectServiceCommand implements Callable<Integer> {
             }
 
             return exitCode;
+        }
+
+        private static void stopOwnedComponent(Process process, String instanceName) {
+            if (process == null) {
+                return;
+            }
+            try {
+                InstanceRegistry.unregister(instanceName);
+            } catch (Exception ignored) {
+            }
+            if (!process.isAlive()) {
+                return;
+            }
+            process.destroy();
+            try {
+                if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                    process.waitFor(10, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                process.destroyForcibly();
+                Thread.currentThread().interrupt();
+            }
         }
 
         /**
@@ -410,7 +675,6 @@ public class ProjectServiceCommand implements Callable<Integer> {
             stagingArgs.add("--kompile.staging.settings-dir=" +
                     new File(projectDir, "data").getAbsolutePath());
             stagingArgs.add("--kompile.staging.project-dir=" + projectDir.getAbsolutePath());
-            stagingArgs.add("--kompile.staging.callback-url=http://localhost:" + appPort);
             return stagingArgs;
         }
 
@@ -443,12 +707,13 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 ObjectMapper om = JsonUtils.standardMapper();
                 ObjectNode settings =
                         (ObjectNode) om.readTree(getResp.body());
-                settings.put("callbackUrl", "http://localhost:" + appPort);
-                settings.put("autoReloadEnabled", true);
+                settings.put("callback_url", "http://localhost:" + appPort);
+                settings.put("auto_reload_enabled", true);
 
                 HttpRequest putReq = HttpRequest.newBuilder()
                         .uri(URI.create(settingsUrl))
                         .header("Content-Type", "application/json")
+                        .header("X-Kompile-Staging-Request", "1")
                         .PUT(HttpRequest.BodyPublishers.ofString(om.writeValueAsString(settings)))
                         .build();
                 HttpResponse<String> putResp = client.send(putReq, HttpResponse.BodyHandlers.ofString());
@@ -510,7 +775,6 @@ public class ProjectServiceCommand implements Callable<Integer> {
 
             // Staging server connection
             if (stagingAvailable) {
-                args.add("--kompile.staging.url=http://localhost:" + stagingPort);
                 args.add("--kompile.staging.port=" + stagingPort);
             }
 
@@ -583,6 +847,16 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 meta.remove("mcpConfigPath");
                 meta.remove("stagingPort");
                 meta.remove("stagingUrl");
+                // Persona sidecars: chatPort/chatUrl, crawlPort/crawlUrl. Written by
+                // recordPersonaMetadata from the same KompileService accessors, so the two stay
+                // in step if a persona is ever added.
+                for (KompileService service : KompileService.values()) {
+                    if (service == KompileService.ADMIN) {
+                        continue;
+                    }
+                    meta.remove(service.id() + "Port");
+                    meta.remove(service.configKey());
+                }
                 meta.remove("appJar");
                 state.setUpdatedAt(Instant.now());
                 JsonUtils.standardMapper()
@@ -599,6 +873,212 @@ public class ProjectServiceCommand implements Callable<Integer> {
          */
         static File findInstalledAppJar() {
             return new ComponentRegistry().findInstalledJar(ComponentRegistry.KOMPILE_APP_MAIN);
+        }
+
+        /**
+         * A persona app this command launched, retained so the shutdown path can stop and
+         * unregister it the way it already does for the staging sidecar.
+         */
+        record PersonaSidecar(KompileService service, String instanceName, int port, Process process) {
+        }
+
+        /**
+         * Resolved port for a persona app: an explicit flag wins, otherwise the routing ladder.
+         *
+         * <p>The supplied manager is rooted in the project directory, which is the same managed
+         * configuration every launched component receives through {@code kompile.data.dir}.</p>
+         */
+        static int personaPort(KompileService service, Integer override,
+                               ServiceEndpointsConfigManager endpointConfigManager) {
+            return override != null ? override : endpointConfigManager.current().port(service);
+        }
+
+        static int personaPort(KompileService service, Integer override) {
+            return personaPort(service, override, ServiceEndpointsConfigManager.shared());
+        }
+
+        /**
+         * Apply a launch port without discarding the explicitly configured endpoint host.
+         *
+         * <p>Project UIs use these managed URLs directly. Replacing {@code 127.0.0.1} with
+         * {@code localhost} (or vice versa) makes an otherwise local browser request cross-origin,
+         * so startup must mutate only the port. A malformed hand-edited URL retains the historical
+         * localhost fallback rather than preventing project startup.</p>
+         */
+        static String endpointWithPort(String baseUrl, int port) {
+            if (port < 1 || port > 65_535) {
+                throw new IllegalArgumentException("Endpoint port must be between 1 and 65535");
+            }
+            try {
+                URI uri = URI.create(baseUrl);
+                String scheme = uri.getScheme();
+                String host = uri.getHost();
+                if (("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                        && host != null && !host.isBlank()) {
+                    String authorityHost = host.indexOf(':') >= 0 ? "[" + host + "]" : host;
+                    String rawPath = uri.getRawPath();
+                    return scheme + "://" + authorityHost + ":" + port
+                            + (rawPath != null ? rawPath : "");
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Preserve startup resilience for a hand-edited malformed managed config.
+            }
+            return "http://localhost:" + port;
+        }
+
+        /** Persist the exact local topology this launch is about to own. */
+        static void persistEndpointTopology(ServiceEndpointsConfigManager manager,
+                                            int appPort,
+                                            int stagingPort,
+                                            boolean includeStaging,
+                                            Map<KompileService, Integer> personaPorts) throws IOException {
+            ServiceEndpointsConfigManager.ServiceEndpointsConfig configured = manager.current();
+            Map<String, Object> updates = new LinkedHashMap<>();
+            updates.put(KompileService.ADMIN.configKey(),
+                    endpointWithPort(configured.effectiveUrl(KompileService.ADMIN), appPort));
+            if (includeStaging) {
+                updates.put(ServiceEndpointsConfigManager.STAGING_URL_KEY,
+                        endpointWithPort(configured.effectiveStagingUrl(), stagingPort));
+            }
+            personaPorts.forEach((service, port) ->
+                    updates.put(service.configKey(),
+                            endpointWithPort(configured.effectiveUrl(service), port)));
+            manager.update(updates);
+        }
+
+        /**
+         * The persona apps to bring up next to the admin console, in start order.
+         *
+         * @param chatPort         explicit chat port, or null to resolve from the routing ladder
+         * @param crawlManagerPort explicit crawl-manager port, or null to resolve
+         * @param noChat           skip chat entirely
+         * @param noCrawlManager   skip the crawl manager entirely
+         */
+        static Map<KompileService, Integer> personaPorts(Integer chatPort, Integer crawlManagerPort,
+                                                         boolean noChat, boolean noCrawlManager) {
+            return personaPorts(chatPort, crawlManagerPort, noChat, noCrawlManager,
+                    ServiceEndpointsConfigManager.shared());
+        }
+
+        static Map<KompileService, Integer> personaPorts(Integer chatPort, Integer crawlManagerPort,
+                                                         boolean noChat, boolean noCrawlManager,
+                                                         ServiceEndpointsConfigManager endpointConfigManager) {
+            Map<KompileService, Integer> ports = new LinkedHashMap<>();
+            if (!noChat) {
+                ports.put(KompileService.CHAT,
+                        personaPort(KompileService.CHAT, chatPort, endpointConfigManager));
+            }
+            if (!noCrawlManager) {
+                ports.put(KompileService.CRAWL,
+                        personaPort(KompileService.CRAWL, crawlManagerPort, endpointConfigManager));
+            }
+            return ports;
+        }
+
+        /**
+         * Start the end-user persona apps beside the admin console.
+         *
+         * <p>kompile-app-main serves the admin surface only, so an opened project is not usable
+         * until these are up: the crawl trigger posts to the crawl manager and {@code kompile chat}
+         * talks to the chat app, neither of which :8080 answers any more. Each app is optional — a
+         * box with only the admin console installed still opens the project and simply reports
+         * which surfaces are missing rather than failing the open.</p>
+         *
+         * <p>They take the same project args as app-main ({@code kompile.data.dir} and friends), so
+         * all three read one project's config and data. Heap comes from separate
+         * {@code project-runtime.json} keys so three JVMs on one box can be sized independently.</p>
+         */
+        static List<PersonaSidecar> startPersonaApps(ServiceManager serviceManager, String projectName,
+                                                     File projectDir, File logDir, List<String> appArgs,
+                                                     Map<KompileService, Integer> ports) {
+            List<PersonaSidecar> started = new ArrayList<>();
+            ComponentRegistry registry = new ComponentRegistry();
+            for (Map.Entry<KompileService, Integer> entry : ports.entrySet()) {
+                KompileService service = entry.getKey();
+                int port = entry.getValue();
+                String componentId = service.componentId();
+                if (serviceManager.checkHealth(port)) {
+                    System.out.println("  " + componentId + ": already running on port " + port);
+                    continue;
+                }
+                File jar = registry.findInstalledJar(componentId);
+                if (jar == null) {
+                    System.out.println("  " + componentId + ": not installed — "
+                            + surfacesOf(service) + " unavailable"
+                            + " (install with: kompile install " + componentId + ")");
+                    continue;
+                }
+                String instanceName = projectName + "-" + service.id();
+                System.out.println("  Starting " + componentId + " on port " + port + "...");
+                try {
+                    Process process = serviceManager.startProjectComponent(
+                            instanceName, componentId, jar, port, projectDir,
+                            projectRuntimeJvmArgs(projectDir, service.id() + "Heap", null),
+                            appArgs, logDir, false);
+                    started.add(new PersonaSidecar(service, instanceName, port, process));
+                    if (serviceManager.waitForHealth(port, 180)) {
+                        System.out.println("  " + componentId + ": running on port " + port
+                                + " (PID: " + process.pid() + ")");
+                    } else {
+                        System.out.println("  " + componentId + ": started but health check timed out"
+                                + " (PID: " + process.pid() + ")");
+                    }
+                } catch (Exception e) {
+                    System.err.println("  " + componentId + ": failed to start — " + e.getMessage());
+                }
+            }
+            return started;
+        }
+
+        /** Human-readable surfaces a persona owns, for the "not installed" message. */
+        static String surfacesOf(KompileService service) {
+            return switch (service) {
+                case CHAT -> "chat, agents, and RAG";
+                case CRAWL -> "crawls, ingest, and indexing";
+                case ADMIN -> "the admin console";
+            };
+        }
+
+        /** Stop and unregister every persona sidecar this command started. */
+        static void stopPersonaApps(List<PersonaSidecar> sidecars) {
+            if (sidecars == null) {
+                return;
+            }
+            for (PersonaSidecar sidecar : sidecars) {
+                try {
+                    InstanceRegistry.unregister(sidecar.instanceName());
+                } catch (Exception ignored) {
+                }
+                Process process = sidecar.process();
+                if (process != null && process.isAlive()) {
+                    process.destroy();
+                    try {
+                        process.waitFor();
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    System.out.println("  " + sidecar.service().componentId() + " stopped.");
+                }
+            }
+        }
+
+        /**
+         * Record each <em>running</em> persona's port and URL in the project's open state.
+         *
+         * <p>Health-gated on purpose: a persona that is not installed leaves no entry, so anything
+         * reading the open state sees the surfaces this project actually has rather than a URL
+         * that will refuse every connection.</p>
+         */
+        static void recordPersonaMetadata(KompileProjectOpenState state, ServiceManager serviceManager,
+                                          Map<KompileService, Integer> ports) {
+            for (Map.Entry<KompileService, Integer> entry : ports.entrySet()) {
+                if (!serviceManager.checkHealth(entry.getValue())) {
+                    continue;
+                }
+                KompileService service = entry.getKey();
+                state.getMetadata().put(service.id() + "Port", String.valueOf(entry.getValue()));
+                state.getMetadata().put(service.configKey(), "http://localhost:" + entry.getValue());
+            }
         }
 
         /**
@@ -653,14 +1133,33 @@ public class ProjectServiceCommand implements Callable<Integer> {
             String stagingBase = "http://localhost:" + stagingPort + "/api/staging";
             System.out.println("  Auto-registering " + models.size() + " model(s) with staging...");
 
+            long freeBytes;
+            try {
+                freeBytes = Files.getFileStore(projectDir.toPath()).getUsableSpace();
+            } catch (Exception e) {
+                freeBytes = -1;
+            }
+            final long headroomMb = 1024;
+            long plannedMb = 0;
+
             for (KompileProjectModel model : models) {
-                String modelId = model.getModelId();
+                String modelId = firstNonBlank(model.getModelId(), model.getRegistryModelId(), model.getId());
                 if (modelId == null || modelId.isBlank()) continue;
+
+                long diskMb = requirementMb(model, "requirement.diskMb");
+                if (freeBytes > 0 && diskMb > 0
+                        && (plannedMb + diskMb + headroomMb) * 1024L * 1024L > freeBytes) {
+                    System.out.println("    " + modelId + ": skipped — needs ~" + diskMb
+                            + " MB disk but only " + (freeBytes / (1024L * 1024L))
+                            + " MB free (1 GB headroom reserved)");
+                    continue;
+                }
+                plannedMb += Math.max(diskMb, 0);
 
                 try {
                     // Check if already staged
-                    java.net.HttpURLConnection statusConn = (java.net.HttpURLConnection)
-                            new java.net.URL(stagingBase + "/status/" + modelId).openConnection();
+                    HttpURLConnection statusConn = (HttpURLConnection)
+                            new URL(stagingBase + "/status/" + modelId).openConnection();
                     statusConn.setConnectTimeout(3000);
                     statusConn.setReadTimeout(3000);
                     int statusCode = statusConn.getResponseCode();
@@ -680,8 +1179,8 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 // Try catalog staging first
                 boolean catalogStaged = false;
                 try {
-                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
-                            new java.net.URL(stagingBase + "/stage/catalog/" + modelId + "?autoPromote=true").openConnection();
+                    HttpURLConnection conn = (HttpURLConnection)
+                            new URL(stagingBase + "/stage/catalog/" + modelId + "?autoPromote=true").openConnection();
                     conn.setRequestMethod("POST");
                     conn.setConnectTimeout(5000);
                     conn.setReadTimeout(10000);
@@ -709,8 +1208,8 @@ public class ProjectServiceCommand implements Callable<Integer> {
                                     modelId,
                                     localModelFile.toAbsolutePath().toString().replace("\\", "\\\\"),
                                     framework);
-                            java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
-                                    new java.net.URL(stagingBase + "/convert").openConnection();
+                            HttpURLConnection conn = (HttpURLConnection)
+                                    new URL(stagingBase + "/convert").openConnection();
                             conn.setRequestMethod("POST");
                             conn.setRequestProperty("Content-Type", "application/json");
                             conn.setDoOutput(true);
@@ -734,6 +1233,16 @@ public class ProjectServiceCommand implements Callable<Integer> {
             }
         }
 
+        /** Numeric requirement from model metadata (e.g. requirement.diskMb); 0 when absent. */
+        private static long requirementMb(KompileProjectModel model, String key) {
+            try {
+                String v = model.getMetadata().get(key);
+                return v == null ? 0 : Long.parseLong(v.trim());
+            } catch (Exception e) {
+                return 0;
+            }
+        }
+
         /**
          * Wait for the app-main server to be ready. Tries /actuator/health first,
          * then falls back to a simple HTTP GET on the root path (some installs
@@ -743,8 +1252,8 @@ public class ProjectServiceCommand implements Callable<Integer> {
             long deadline = System.currentTimeMillis() + timeoutSeconds * 1000L;
             while (System.currentTimeMillis() < deadline) {
                 try {
-                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
-                            new java.net.URL("http://localhost:" + port + "/actuator/health").openConnection();
+                    HttpURLConnection conn = (HttpURLConnection)
+                            new URL("http://localhost:" + port + "/actuator/health").openConnection();
                     conn.setConnectTimeout(2000);
                     conn.setReadTimeout(2000);
                     int rc = conn.getResponseCode();
@@ -753,8 +1262,8 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 } catch (Exception ignored) {}
                 // Fallback: simple root GET — if server responds at all, it's up
                 try {
-                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
-                            new java.net.URL("http://localhost:" + port + "/").openConnection();
+                    HttpURLConnection conn = (HttpURLConnection)
+                            new URL("http://localhost:" + port + "/").openConnection();
                     conn.setConnectTimeout(2000);
                     conn.setReadTimeout(2000);
                     int rc = conn.getResponseCode();
@@ -819,7 +1328,7 @@ public class ProjectServiceCommand implements Callable<Integer> {
 
     @Command(name = "start", aliases = "launch", mixinStandardHelpOptions = true,
             description = "Start a Kompile project — find the installed app JAR, point it at this " +
-                    "project's config/data, start staging and the main app.%n%n" +
+                    "project's config/data, and start staging plus the admin, chat, and crawl-manager apps.%n%n" +
                     "This is the simple way to launch a project. For the full interactive experience%n" +
                     "(browser open, crawl prompts, MCP injection), use 'kompile project open'.%n%n" +
                     "Examples:%n" +
@@ -833,14 +1342,12 @@ public class ProjectServiceCommand implements Callable<Integer> {
         private File root;
 
         @Option(names = {"--port", "-p"},
-                description = "Port for the main web application. Default: 8080",
-                defaultValue = "8080")
-        private int appPort;
+                description = "Port for the main web application. Default: Service Endpoints admin URL (initially 8080).")
+        private Integer appPort;
 
         @Option(names = {"--staging-port"},
-                description = "Port for the model staging server. Default: 8090",
-                defaultValue = "8090")
-        private int stagingPort;
+                description = "Port for model staging. Default: Service Endpoints staging URL (initially 8090).")
+        private Integer stagingPort;
 
         @Option(names = {"--no-staging"},
                 description = "Skip starting the model staging server.",
@@ -852,6 +1359,25 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 defaultValue = "false")
         private boolean crawl;
 
+        // Persona apps — see Open for why these have no literal default.
+        @Option(names = {"--chat-port"},
+                description = "Port for the chat app. Default: resolved from service endpoints (8081).")
+        private Integer chatPort;
+
+        @Option(names = {"--crawl-manager-port"},
+                description = "Port for the crawl manager. Default: resolved from service endpoints (8082).")
+        private Integer crawlManagerPort;
+
+        @Option(names = {"--no-chat"},
+                description = "Skip starting the chat app.",
+                defaultValue = "false")
+        private boolean noChat;
+
+        @Option(names = {"--no-crawl-manager"},
+                description = "Skip starting the crawl manager. Crawl profiles will not run.",
+                defaultValue = "false")
+        private boolean noCrawlManager;
+
         @Option(names = {"--jvm-args"},
                 description = "Additional JVM arguments for the main application (comma-separated).",
                 split = ",")
@@ -861,8 +1387,8 @@ public class ProjectServiceCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             // 1. Resolve project and load manifest
             KompileProjectStore store = new KompileProjectStore();
-            Path resolved = resolveProjectRoot(store, root);
-            KompileProjectManifest manifest = store.load(resolved);
+            Path resolved = requireExistingProjectRoot(store, root);
+            KompileProjectManifest manifest = store.ensureStandardServiceLifecycle(resolved);
             File projectDir = resolved.toFile();
             String projectName = manifest.getName() != null ? manifest.getName() : projectDir.getName();
 
@@ -872,6 +1398,26 @@ public class ProjectServiceCommand implements Callable<Integer> {
             // 2. Ensure global bootstrap
             GlobalBootstrap.ensureHomeDirectory();
             GlobalBootstrap.ensureConfigs();
+            ServiceEndpointsConfigManager endpointConfigManager =
+                    ServiceEndpointsConfigManager.forProjectDirectory(resolved);
+            ServiceEndpointsConfigManager.ServiceEndpointsConfig configuredEndpoints =
+                    endpointConfigManager.current();
+            appPort = appPort != null ? appPort : configuredEndpoints.port(KompileService.ADMIN);
+            stagingPort = stagingPort != null ? stagingPort : configuredEndpoints.stagingPort();
+
+            // GC stale instance-registry entries before touching ports
+            try {
+                List<InstanceInfo> stale = InstanceRegistry.gcDeadInstances();
+                if (!stale.isEmpty()) {
+                    StringBuilder names = new StringBuilder();
+                    for (InstanceInfo s : stale) {
+                        if (names.length() > 0) names.append(", ");
+                        names.append(s.getName());
+                    }
+                    System.out.println("  Cleaned " + stale.size()
+                            + " stale instance registration(s): " + names);
+                }
+            } catch (Exception ignored) {}
 
             // 3. Find installed app (JAR or native executable)
             File appJar = Open.findInstalledAppJar();
@@ -888,10 +1434,10 @@ public class ProjectServiceCommand implements Callable<Integer> {
 
             ServiceManager serviceManager = new ServiceManager();
 
-            // 4. Check if already running
-            if (serviceManager.checkHealth(appPort)) {
+            // 4. Reconcile all requested services even when the admin persona is already running.
+            boolean appAlreadyRunning = serviceManager.checkHealth(appPort);
+            if (appAlreadyRunning) {
                 System.out.println("  Already running at http://localhost:" + appPort);
-                return 0;
             }
 
             System.out.println("  " + (appIsNative ? "Executable" : "JAR") + ": " + appJar.getName());
@@ -912,7 +1458,9 @@ public class ProjectServiceCommand implements Callable<Integer> {
                         List<String> stagingArgs = Open.buildStagingArgs(projectDir, appPort);
                         stagingProcess = serviceManager.startProjectComponent(
                                 projectName + "-staging", "kompile-model-staging", stagingJar,
-                                stagingPort, projectDir, null, stagingArgs, logDir, false);
+                                stagingPort, projectDir,
+                                projectRuntimeJvmArgs(projectDir, "stagingHeap", null),
+                                stagingArgs, logDir, false);
                         boolean stagingHealthy = serviceManager.waitForHealth(stagingPort, 60);
                         if (stagingHealthy) {
                             Open.configureStagingCallback(stagingPort, appPort);
@@ -937,37 +1485,66 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 Open.autoIndexCodingProjects(manifest.getCodingProjects());
             }
 
+            // 8b. Start the end-user persona apps beside the admin console.
+            Map<KompileService, Integer> personaPorts =
+                    Open.personaPorts(chatPort, crawlManagerPort, noChat, noCrawlManager,
+                            endpointConfigManager);
+            Open.persistEndpointTopology(endpointConfigManager, appPort, stagingPort,
+                    !noStaging, personaPorts);
+
             // 8. Build app arguments
             List<String> appArgs = Open.buildProjectAppArgs(projectDir, appPort, stagingPort,
                     stagingProcess != null || serviceManager.checkHealth(stagingPort));
+            List<Open.PersonaSidecar> personas = Open.startPersonaApps(
+                    serviceManager, projectName, projectDir, logDir, appArgs, personaPorts);
 
-            // 9. Shutdown hook
-            final Process stagingRef = stagingProcess;
+            // 9. Shutdown hook. When admin pre-existed, this invocation is a short reconciliation
+            // command and the registry-backed `project stop` command owns the new sidecars.
             String webInstanceName = projectName + "-web";
             String stagingInstanceName = projectName + "-staging";
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                System.out.println("\nShutting down...");
-                if (stagingRef != null && stagingRef.isAlive()) {
-                    stagingRef.destroy();
-                    try { stagingRef.waitFor(); } catch (InterruptedException ignored) {}
-                    System.out.println("  Staging stopped.");
-                }
-                try {
-                    InstanceRegistry.unregister(webInstanceName);
-                    InstanceRegistry.unregister(stagingInstanceName);
-                } catch (Exception ignored) {}
-            }));
+            if (!appAlreadyRunning) {
+                final Process stagingRef = stagingProcess;
+                final List<Open.PersonaSidecar> personaRef = personas;
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                    System.out.println("\nShutting down...");
+                    if (stagingRef != null && stagingRef.isAlive()) {
+                        stagingRef.destroy();
+                        try { stagingRef.waitFor(); } catch (InterruptedException ignored) {}
+                        System.out.println("  Staging stopped.");
+                    }
+                    Open.stopPersonaApps(personaRef);
+                    try {
+                        InstanceRegistry.unregister(webInstanceName);
+                        InstanceRegistry.unregister(stagingInstanceName);
+                    } catch (Exception ignored) {}
+                }));
+            }
 
-            // 10. Crawl trigger (after app starts, in background)
-            if (crawl && !manifest.getCrawlProfiles().isEmpty()) {
-                final int crawlPort = appPort;
+            // 10. Crawl trigger (after the crawl manager is up, in background). Crawls go to the
+            //     crawl manager — the admin console does not mount /api/unified-crawl.
+            Integer crawlManagerRuntimePort = personaPorts.get(KompileService.CRAWL);
+            if (crawl && crawlManagerRuntimePort != null && !manifest.getCrawlProfiles().isEmpty()) {
+                final int crawlPort = crawlManagerRuntimePort;
                 final KompileProjectManifest crawlManifest = manifest;
-                Thread crawlThread = new Thread(() -> {
+                Runnable crawlAction = () -> {
                     if (!Open.waitForAppReady(crawlPort, 120)) return;
                     Open.triggerAutoCrawl(crawlPort, crawlManifest);
-                });
-                crawlThread.setDaemon(true);
-                crawlThread.start();
+                };
+                if (appAlreadyRunning) {
+                    crawlAction.run();
+                } else {
+                    Thread crawlThread = new Thread(crawlAction);
+                    crawlThread.setDaemon(true);
+                    crawlThread.start();
+                }
+            } else if (crawl && crawlManagerRuntimePort == null && !manifest.getCrawlProfiles().isEmpty()) {
+                System.out.println("  --crawl requested but the crawl manager was skipped"
+                        + " (--no-crawl-manager) — no crawl will run.");
+            }
+
+            if (appAlreadyRunning) {
+                System.out.println("  All requested project services have been reconciled.");
+                return 0;
             }
 
             // 11. Start app (foreground — blocks until Ctrl+C)
@@ -977,11 +1554,13 @@ public class ProjectServiceCommand implements Callable<Integer> {
 
             Process appProcess = serviceManager.startProjectComponent(
                     webInstanceName, "kompile-app-main", appJar, appPort,
-                    projectDir, jvmArgs, appArgs, null, true);
+                    projectDir, projectRuntimeJvmArgs(projectDir, "appHeap", jvmArgs),
+                    appArgs, null, true);
 
             int exitCode = appProcess.waitFor();
 
             // 12. Cleanup
+            Open.stopPersonaApps(personas);
             InstanceRegistry.unregister(webInstanceName);
             if (stagingProcess != null) {
                 InstanceRegistry.unregister(stagingInstanceName);
@@ -995,7 +1574,7 @@ public class ProjectServiceCommand implements Callable<Integer> {
     }
 
     @Command(name = "stop", aliases = "shutdown", mixinStandardHelpOptions = true,
-            description = "Stop a running Kompile project — kills the app and staging processes.%n%n" +
+            description = "Stop a running Kompile project — stops staging and all app personas.%n%n" +
                     "Finds running instances by project directory (from the instance registry at%n" +
                     "~/.kompile/instances/) and gracefully shuts them down. Also cleans up MCP%n" +
                     "config and open-state metadata.%n%n" +
@@ -1165,11 +1744,32 @@ public class ProjectServiceCommand implements Callable<Integer> {
      *
      * @return process exit code (0 = success)
      */
+    /**
+     * Per-project JVM args derived at init time by the hardware provisioner
+     * (config/project-runtime.json). Explicit --jvm-args always win; when the
+     * file is absent or unreadable returns null so the ServiceManager
+     * machine-tier default applies.
+     */
+    static List<String> projectRuntimeJvmArgs(File projectDir, String heapKey, List<String> explicit) {
+        if (explicit != null && !explicit.isEmpty()) return explicit;
+        try {
+            File f = new File(projectDir, "config/project-runtime.json");
+            if (!f.isFile()) return null;
+            JsonNode node = new ObjectMapper().readTree(f);
+            JsonNode heap = node.get(heapKey);
+            if (heap != null && heap.isTextual() && !heap.asText().isBlank()) {
+                return List.of("-Xmx" + heap.asText().trim());
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     public static int runQuickstart(Path resolved, int appPort, int stagingPort, boolean noStaging,
                                     boolean doCrawl, boolean doPush, boolean keepRunning,
                                     String commitMessage, List<String> jvmArgs) {
         KompileProjectStore store = new KompileProjectStore();
-        KompileProjectManifest manifest = store.load(resolved);
+        KompileProjectManifest manifest = store.ensureStandardServiceLifecycle(resolved);
         File projectDir = resolved.toFile();
         String projectName = manifest.getName() != null ? manifest.getName() : projectDir.getName();
 
@@ -1196,6 +1796,15 @@ public class ProjectServiceCommand implements Callable<Integer> {
         String webInstanceName = projectName + "-web";
         String stagingInstanceName = projectName + "-staging";
 
+        // Quickstart takes no persona flags — `kompile project init --serve` drives it — so both
+        // personas come up on this project's managed ports. Declared out here because the finally
+        // block (and the early-return paths) have to stop them.
+        ServiceEndpointsConfigManager endpointConfigManager =
+                ServiceEndpointsConfigManager.forProjectDirectory(resolved);
+        Map<KompileService, Integer> personaPorts = Open.personaPorts(
+                null, null, false, false, endpointConfigManager);
+        List<Open.PersonaSidecar> personas = new ArrayList<>();
+
         Process stagingProcess = null;
         Process appProcess = null;
         boolean servicesStopped = false;
@@ -1212,7 +1821,9 @@ public class ProjectServiceCommand implements Callable<Integer> {
                     List<String> stagingArgs = Open.buildStagingArgs(projectDir, appPort);
                     stagingProcess = serviceManager.startProjectComponent(
                             stagingInstanceName, "kompile-model-staging", stagingJar,
-                            stagingPort, projectDir, null, stagingArgs, logDir, false);
+                            stagingPort, projectDir,
+                            projectRuntimeJvmArgs(projectDir, "stagingHeap", null),
+                            stagingArgs, logDir, false);
                     if (serviceManager.waitForHealth(stagingPort, 60)) {
                         Open.configureStagingCallback(stagingPort, appPort);
                         System.out.println("  Staging: ready (PID: " + stagingProcess.pid() + ")");
@@ -1232,29 +1843,42 @@ public class ProjectServiceCommand implements Callable<Integer> {
             }
 
             // 3. Main app (background — we keep control to crawl/push/stop)
+            Open.persistEndpointTopology(endpointConfigManager, appPort, stagingPort,
+                    !noStaging, personaPorts);
             List<String> appArgs = Open.buildProjectAppArgs(projectDir, appPort, stagingPort, stagingUp);
             System.out.println("  Starting kompile-app-main on port " + appPort + " (background)...");
             appProcess = serviceManager.startProjectComponent(
                     webInstanceName, "kompile-app-main", appJar, appPort,
-                    projectDir, jvmArgs, appArgs, logDir, false);
+                    projectDir, projectRuntimeJvmArgs(projectDir, "appHeap", jvmArgs),
+                    appArgs, logDir, false);
 
             if (!serviceManager.waitForHealth(appPort, 180)) {
                 System.err.println("  App did not become healthy within 180s. See "
                         + new File(logDir, webInstanceName + ".err.log"));
-                stopServices(appProcess, stagingProcess, webInstanceName, stagingInstanceName);
+                stopServices(appProcess, stagingProcess, webInstanceName, stagingInstanceName, personas);
                 servicesStopped = true;
                 return 1;
             }
             System.out.println("  App: ready at http://localhost:" + appPort + " (PID: " + appProcess.pid() + ")");
 
+            // 3b. Persona apps — chat (:8081) and the crawl manager (:8082). The crawl step below
+            //     needs the crawl manager specifically: /api/unified-crawl no longer exists on the
+            //     admin console, so a quickstart without it can serve but cannot ingest.
+            personas = Open.startPersonaApps(
+                    serviceManager, projectName, projectDir, logDir, appArgs, personaPorts);
+
             // 4. Crawl + wait for completion
             if (doCrawl) {
+                Integer crawlPort = personaPorts.get(KompileService.CRAWL);
                 if (manifest.getCrawlProfiles().isEmpty()) {
                     System.out.println("  No crawl profiles in the manifest; nothing to crawl.");
                     System.out.println("  Tip: re-run init with --detect-sources or --auto-crawl to create one.");
+                } else if (crawlPort == null || !serviceManager.checkHealth(crawlPort)) {
+                    System.err.println("  Crawl manager is not running — cannot crawl.");
+                    System.err.println("  Install it with: kompile install kompile-app-crawl-manager");
                 } else {
-                    Open.triggerAutoCrawl(appPort, manifest);
-                    waitForCrawlsToComplete(appPort, 60 * 60); // up to 1 hour
+                    Open.triggerAutoCrawl(crawlPort, manifest);
+                    waitForCrawlsToComplete(crawlPort, 60 * 60); // up to 1 hour
                 }
             }
 
@@ -1263,7 +1887,7 @@ public class ProjectServiceCommand implements Callable<Integer> {
                 // Stop services first (unless keep-running) so every index/file is flushed to disk
                 // before we capture the working tree.
                 if (!keepRunning) {
-                    stopServices(appProcess, stagingProcess, webInstanceName, stagingInstanceName);
+                    stopServices(appProcess, stagingProcess, webInstanceName, stagingInstanceName, personas);
                     servicesStopped = true;
                 }
                 String msg = (commitMessage == null || commitMessage.isBlank())
@@ -1288,10 +1912,14 @@ public class ProjectServiceCommand implements Callable<Integer> {
             return 1;
         } finally {
             if (!keepRunning && !servicesStopped) {
-                stopServices(appProcess, stagingProcess, webInstanceName, stagingInstanceName);
+                stopServices(appProcess, stagingProcess, webInstanceName, stagingInstanceName, personas);
             } else if (keepRunning) {
                 System.out.println("\n  Services left running:");
                 System.out.println("    App:     http://localhost:" + appPort);
+                for (Open.PersonaSidecar persona : personas) {
+                    System.out.println("    " + persona.service().componentId() + ": http://localhost:"
+                            + persona.port());
+                }
                 if (!noStaging) {
                     System.out.println("    Staging: http://localhost:" + stagingPort);
                 }
@@ -1308,8 +1936,10 @@ public class ProjectServiceCommand implements Callable<Integer> {
 
     /** Gracefully stop background services started by quickstart and clean up registry entries. */
     private static void stopServices(Process appProcess, Process stagingProcess,
-                                     String webInstanceName, String stagingInstanceName) {
+                                     String webInstanceName, String stagingInstanceName,
+                                     List<Open.PersonaSidecar> personas) {
         System.out.println("\n  Stopping services...");
+        Open.stopPersonaApps(personas);
         destroyProcess(appProcess);
         destroyProcess(stagingProcess);
         try { InstanceRegistry.unregister(webInstanceName); } catch (Exception ignored) {}
@@ -1393,6 +2023,394 @@ public class ProjectServiceCommand implements Callable<Integer> {
         }
     }
 
+    @Command(name = "logs", mixinStandardHelpOptions = true,
+            description = "Show, follow, or scan logs for the current project's services and subprocesses.%n%n" +
+                    "By default prints the last --tail lines from project subprocess logs and%n" +
+                    "project service logs under data/logs, each prefixed with a '==> <path> <=='%n" +
+                    "header matching the POSIX tail convention. Use --scan/--monitor for a%n" +
+                    "targeted failure scan of current logs; add --all to include historical%n" +
+                    "subprocess logs and MCP activity.%n%n" +
+                    "Examples:%n" +
+                    "  kompile project logs%n" +
+                    "  kompile project logs -n 50%n" +
+                    "  kompile project logs --follow%n" +
+                    "  kompile project logs --scan%n" +
+                    "  kompile project logs --subprocess embedding%n" +
+                    "  kompile project logs --all%n")
+    public static class Logs implements Callable<Integer> {
+
+        @Option(names = {"--root", "-r"}, description = "Project root. Defaults to current directory.", defaultValue = ".")
+        private File root;
+
+        @Option(names = {"--tail", "-n"}, description = "Number of lines to show per log file. Default: 200.", defaultValue = "200")
+        private int tail;
+
+        @Option(names = {"--follow", "-f"}, description = "Stream new lines as they are appended (like tail -f).", defaultValue = "false")
+        private boolean follow;
+
+        @Option(names = {"--scan", "--monitor"},
+                description = "Scan recent log lines for known failure signals and return non-zero when any are found.",
+                defaultValue = "false")
+        private boolean scan;
+
+        @Option(names = "--subprocess",
+                description = "Filter to a single subprocess log by name (e.g. 'embedding', 'graph-matrix', 'serving').")
+        // package-visible for testing
+        String subprocess;
+
+        @Option(names = "--all",
+                description = "Include historical subprocess logs and project MCP activity logs. Service logs are included by default.",
+                defaultValue = "false")
+        private boolean all;
+
+        // package-visible for testing — can be overridden to inject a temp dir
+        Path subprocessLogsBaseDir = null;
+
+        @Override
+        public Integer call() {
+            KompileProjectStore store = new KompileProjectStore();
+            Path projectRoot = resolveProjectRoot(store, root);
+
+            // Collect log files in display order
+            Map<String, Path> logFiles = discoverLogFiles(projectRoot);
+
+            if (logFiles.isEmpty()) {
+                System.out.println("No log files found for project at " + projectRoot);
+                printSearchPaths(projectRoot);
+                return 0;
+            }
+
+            if (scan) {
+                Map<String, Path> monitorLogs = all ? logFiles : selectMonitorLogFiles(logFiles);
+                return scanLogs(monitorLogs, tail);
+            }
+            if (follow) {
+                return followLogs(logFiles);
+            }
+            return tailLogs(logFiles, tail);
+        }
+
+        /**
+         * Discover all relevant log files for the project, returning an ordered map of
+         * display-name → path. Applies subprocess filter and --all flag.
+         */
+        Map<String, Path> discoverLogFiles(Path projectRoot) {
+            Map<String, Path> result = new LinkedHashMap<>();
+            // Resolve subprocess logs base (allows injection of temp dir in tests)
+            Path spBase = subprocessLogsBaseDir != null
+                    ? subprocessLogsBaseDir
+                    : LogPaths.subprocessesRoot(projectRoot).toPath();
+
+            // 1. Subprocess logs (flat or nested under type dirs)
+            if (subprocess != null && !subprocess.isBlank()) {
+                // Filtered: only the named subprocess
+                String name = subprocess.trim();
+                String target = name + ".log";
+                Path candidate = spBase.resolve(target);
+                List<Path> matches = new ArrayList<>();
+                if (Files.isRegularFile(candidate)) {
+                    matches.add(candidate);
+                } else if (Files.isDirectory(spBase)) {
+                    try (Stream<Path> stream = Files.find(spBase, 8,
+                            (path, attrs) -> attrs.isRegularFile() && path.getFileName().toString().equals(target))) {
+                        stream.forEach(matches::add);
+                    } catch (IOException ignored) {
+                    }
+                }
+
+                if (matches.isEmpty()) {
+                    System.out.println("No subprocess log found for '" + name + "' at " + spBase);
+                } else {
+                    matches.sort(Comparator.comparingLong((Path p) -> {
+                        try {
+                            return Files.getLastModifiedTime(p).toMillis();
+                        } catch (IOException e) {
+                            return 0L;
+                        }
+                    }).reversed());
+                    Path latest = matches.get(0);
+                    result.put(relativeDisplayPath(spBase, latest), latest);
+                }
+                return result;
+            }
+
+            if (spBase.toFile().isDirectory()) {
+                try (Stream<Path> stream = Files.walk(spBase, 8)) {
+                    Comparator<Path> byMtime = Comparator.comparingLong((Path p) -> {
+                        try { return Files.getLastModifiedTime(p).toMillis(); }
+                        catch (IOException e) { return 0L; }
+                    });
+                    stream.filter(Files::isRegularFile)
+                            .filter(p -> p.getFileName().toString().endsWith(".log"))
+                            .filter(Files::isRegularFile)
+                            .sorted(byMtime.reversed())
+                            .forEach(p -> result.put(relativeDisplayPath(spBase, p), p));
+                } catch (IOException ignored) {}
+            }
+
+            // 2. Project-local service logs: <projectDir>/data/logs/*.out.log and *.err.log
+            File projectLogDir = new File(projectRoot.toFile(), "data/logs");
+            if (projectLogDir.isDirectory()) {
+                File[] files = projectLogDir.listFiles(
+                        f -> f.isFile() && (f.getName().endsWith(".out.log") || f.getName().endsWith(".err.log")));
+                if (files != null) {
+                    Arrays.sort(files, Comparator.comparingLong(File::lastModified).reversed());
+                    for (File f : files) {
+                        result.put("data/logs/" + f.getName(), f.toPath());
+                    }
+                }
+            }
+
+            // 3. MCP activity log is useful but noisy, so keep it behind --all.
+            if (all) {
+                Path mcpLog = LogPaths.logsDirectory(projectRoot).toPath().resolve("mcp-activity.log");
+                if (Files.isRegularFile(mcpLog)) {
+                    result.put("mcp-activity.log", mcpLog);
+                }
+            }
+
+            return result;
+        }
+
+        /** Print the last {@code n} lines of each log file with a header. */
+        private static int tailLogs(Map<String, Path> logFiles, int n) {
+            for (Map.Entry<String, Path> entry : logFiles.entrySet()) {
+                Path path = entry.getValue();
+                System.out.println("\n==> " + path + " <==");
+                try {
+                    List<String> lines = tailFile(path, n);
+                    if (lines.isEmpty()) {
+                        System.out.println("(empty)");
+                    } else {
+                        lines.forEach(System.out::println);
+                    }
+                } catch (IOException e) {
+                    System.out.println("(could not read: " + e.getMessage() + ")");
+                }
+            }
+            return 0;
+        }
+
+        private static final List<LogSignalRule> DEFAULT_SCAN_RULES = List.of(
+                new LogSignalRule("conversion-failed", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)\\bConversion failed\\b|Another variable with the name .* already exists")),
+                new LogSignalRule("missing-downloader", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)No downloader available|Download failed: No downloader available")),
+                new LogSignalRule("model-load-failed", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)Failed to load model|Model load failed|Model initialization failed")),
+                new LogSignalRule("subprocess-exit", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)subprocess.*(failed|exited|terminated).*non[- ]?zero|exit code [1-9][0-9]*")),
+                new LogSignalRule("http-error", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)^(?!.*Optional .* was not available).*(\\bHTTP [45][0-9][0-9]\\b|status[=: ]+[45][0-9][0-9]\\b)")),
+                new LogSignalRule("connection-failure", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)Connection refused|Address already in use|Broken pipe")),
+                new LogSignalRule("oom", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)OutOfMemoryError|CUDA out of memory|\\bOOM\\b")),
+                new LogSignalRule("non-finite", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)non[- ]?finite|\\b(?:detected|contains|produced|found|invalid|output|embedding|vector|tensor|value)[^\\n]{0,80}\\bNaN\\b|\\bNaN\\b[^\\n]{0,80}\\b(?:detected|contains|produced|found|invalid|output|embedding|vector|tensor|value)\\b|\\bInfinity\\b")),
+                new LogSignalRule("staging-failed", LogSignalSeverity.ERROR,
+                        Pattern.compile("(?i)\\b(staging|stage|download|convert|model)\\b.*\\bfailed\\b|\\bfailed\\b.*\\b(staging|stage|download|convert|model)\\b|\\\"status\\\"\\s*:\\s*\\\"failed\\\"")),
+                new LogSignalRule("zero-yield", LogSignalSeverity.WARN,
+                        Pattern.compile("(?i)zero_yield|yield 0 ent|output-ceiling guard|invalid output|malformed json")),
+                new LogSignalRule("health-timeout", LogSignalSeverity.WARN,
+                        Pattern.compile("(?i)health check timed out|started but health check timed out")),
+                new LogSignalRule("diagnostic-failed", LogSignalSeverity.WARN,
+                        Pattern.compile("(?i)Diagnostic failed")),
+                new LogSignalRule("error-level", LogSignalSeverity.ERROR,
+                        Pattern.compile("\\b(ERROR|FATAL)\\b"))
+        );
+
+        enum LogSignalSeverity {
+            ERROR,
+            WARN
+        }
+
+        record LogSignalRule(String id, LogSignalSeverity severity, Pattern pattern) {}
+
+        record LogSignal(String id, LogSignalSeverity severity, String logName, int lineNumber, String line) {}
+
+        /**
+         * Default monitor mode keeps only the latest log per subprocess type while
+         * preserving project service logs. Use --all when historical subprocess logs are needed.
+         */
+        static Map<String, Path> selectMonitorLogFiles(Map<String, Path> logFiles) {
+            Map<String, Map.Entry<String, Path>> selectedBySource = new LinkedHashMap<>();
+            for (Map.Entry<String, Path> entry : logFiles.entrySet()) {
+                String source = monitorSourceKey(entry.getKey());
+                Map.Entry<String, Path> current = selectedBySource.get(source);
+                if (current == null || lastModified(entry.getValue()) > lastModified(current.getValue())) {
+                    selectedBySource.put(source, entry);
+                }
+            }
+            Map<String, Path> selected = new LinkedHashMap<>();
+            for (Map.Entry<String, Path> entry : selectedBySource.values()) {
+                selected.put(entry.getKey(), entry.getValue());
+            }
+            return selected;
+        }
+
+        private static String monitorSourceKey(String displayName) {
+            if (displayName == null || displayName.equals("mcp-activity.log")) {
+                return displayName;
+            }
+            if (displayName.startsWith("data/logs/")) {
+                String fileName = displayName.substring("data/logs/".length());
+                String lower = fileName.toLowerCase(Locale.ROOT);
+                String stream = lower.endsWith(".err.log") ? "err" : lower.endsWith(".out.log") ? "out" : "log";
+                if (lower.contains("staging")) {
+                    return "data/logs/staging." + stream;
+                }
+                if (lower.contains("serving")) {
+                    return "data/logs/serving." + stream;
+                }
+                if (lower.contains("app") || lower.contains("web") || lower.contains("main")) {
+                    return "data/logs/app." + stream;
+                }
+                return displayName;
+            }
+            int slash = displayName.indexOf('/');
+            return slash > 0 ? displayName.substring(0, slash) : displayName;
+        }
+
+        private static long lastModified(Path path) {
+            try {
+                return Files.getLastModifiedTime(path).toMillis();
+            } catch (IOException e) {
+                return 0L;
+            }
+        }
+
+        /** Scan recent log lines for targeted failure signals. */
+        static int scanLogs(Map<String, Path> logFiles, int n) {
+            List<LogSignal> findings = new ArrayList<>();
+            for (Map.Entry<String, Path> entry : logFiles.entrySet()) {
+                try {
+                    findings.addAll(scanLogFile(entry.getKey(), entry.getValue(), n));
+                } catch (IOException e) {
+                    findings.add(new LogSignal("log-read-failed", LogSignalSeverity.WARN,
+                            entry.getKey(), 0, "could not read log: " + e.getMessage()));
+                }
+            }
+
+            if (findings.isEmpty()) {
+                System.out.println("Log scan: no failure signals found across " + logFiles.size()
+                        + " log file(s) (last " + Math.max(0, n) + " lines each).");
+                return 0;
+            }
+
+            long errors = findings.stream().filter(f -> f.severity() == LogSignalSeverity.ERROR).count();
+            long warnings = findings.size() - errors;
+            System.out.println("Log scan found " + findings.size() + " signal(s) across "
+                    + logFiles.size() + " log file(s): " + errors + " error, " + warnings + " warning.");
+            for (LogSignal finding : findings) {
+                String location = finding.lineNumber() > 0
+                        ? finding.logName() + ":" + finding.lineNumber()
+                        : finding.logName();
+                System.out.println("  [" + finding.severity() + "] " + finding.id()
+                        + " " + location + " - " + finding.line());
+            }
+            return errors > 0 ? 2 : 1;
+        }
+
+        static List<LogSignal> scanLogFile(String displayName, Path path, int n) throws IOException {
+            List<LogSignal> findings = new ArrayList<>();
+            if (n <= 0) {
+                return findings;
+            }
+            List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+            int start = Math.max(0, lines.size() - n);
+            for (int i = start; i < lines.size(); i++) {
+                String line = lines.get(i);
+                for (LogSignalRule rule : DEFAULT_SCAN_RULES) {
+                    if (rule.pattern().matcher(line).find()) {
+                        findings.add(new LogSignal(rule.id(), rule.severity(), displayName, i + 1, trimLogLine(line)));
+                        break;
+                    }
+                }
+            }
+            return findings;
+        }
+
+        private static String trimLogLine(String line) {
+            String normalized = line == null ? "" : line.strip();
+            if (normalized.length() <= 500) {
+                return normalized;
+            }
+            return normalized.substring(0, 497) + "...";
+        }
+
+        /**
+         * Follow all discovered log files simultaneously by shelling out to {@code tail -f}.
+         * Falls back to a simple polling loop if {@code tail} is not available.
+         */
+        private static int followLogs(Map<String, Path> logFiles) {
+            List<String> cmd = new ArrayList<>();
+            cmd.add("tail");
+            cmd.add("-f");
+            for (Path p : logFiles.values()) {
+                cmd.add(p.toAbsolutePath().toString());
+            }
+            try {
+                Process proc = new ProcessBuilder(cmd)
+                        .redirectErrorStream(true)
+                        .start();
+                // Forward output to stdout until interrupted
+                Thread reader = new Thread(() -> {
+                    try (BufferedReader br =
+                                 new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            System.out.println(line);
+                        }
+                    } catch (IOException ignored) {}
+                });
+                reader.setDaemon(true);
+                reader.start();
+                // Block until Ctrl+C
+                Runtime.getRuntime().addShutdownHook(new Thread(proc::destroyForcibly));
+                proc.waitFor();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                // tail not available — fall back to printing last N lines and explaining
+                System.out.println("Could not start 'tail -f': " + e.getMessage());
+                System.out.println("Showing last 50 lines of each log instead.");
+                tailLogs(logFiles, 50);
+            }
+            return 0;
+        }
+
+        /** Read the last {@code n} lines of a file efficiently. */
+        static List<String> tailFile(Path file, int n) throws IOException {
+            if (n <= 0) {
+                return List.of();
+            }
+            List<String> all = Files.readAllLines(file, StandardCharsets.UTF_8);
+            if (all.size() <= n) return all;
+            return all.subList(all.size() - n, all.size());
+        }
+
+        /** Print paths that were searched, for the empty-result case. */
+        private static void printSearchPaths(Path projectRoot) {
+            System.out.println("Looked at:");
+            System.out.println("  " + LogPaths.logsDirectory(projectRoot).toPath().resolve("subprocesses").toAbsolutePath()
+                    + "/**/*.log");
+            System.out.println("  " + projectRoot.toFile().getAbsolutePath() + "/data/logs/*.out.log");
+            System.out.println("  " + projectRoot.toFile().getAbsolutePath() + "/data/logs/*.err.log");
+            System.out.println("  " + LogPaths.logsDirectory(projectRoot).toPath().resolve("mcp-activity.log").toAbsolutePath()
+                    + "  (use --all to include)");
+            System.out.println("Start services first: kompile project start");
+        }
+
+        private static String relativeDisplayPath(Path baseDir, Path target) {
+            try {
+                return baseDir.relativize(target).toString();
+            } catch (IllegalArgumentException e) {
+                return target.getFileName().toString();
+            }
+        }
+    }
+
     @Command(name = "serve", mixinStandardHelpOptions = true,
             description = "Start model staging, serving, and app services for this project based on the manifest.")
     public static class Serve implements Callable<Integer> {
@@ -1408,8 +2426,14 @@ public class ProjectServiceCommand implements Callable<Integer> {
         @Option(names = "--serving-only", description = "Only start the model-serving subprocess.")
         private boolean servingOnly;
 
-        @Option(names = "--app-only", description = "Only start the main app.")
+        @Option(names = "--app-only", description = "Only start the admin console (kompile-app-main).")
         private boolean appOnly;
+
+        @Option(names = "--chat-only", description = "Only start the chat app.")
+        private boolean chatOnly;
+
+        @Option(names = "--crawl-manager-only", description = "Only start the crawl manager.")
+        private boolean crawlManagerOnly;
 
         @Option(names = "--url", description = "Base URL of kompile-app for health checks.")
         private String appUrl;
@@ -1423,12 +2447,12 @@ public class ProjectServiceCommand implements Callable<Integer> {
         @Override
         public Integer call() throws Exception {
             KompileProjectStore store = new KompileProjectStore();
-            Path projectRoot = resolveProjectRoot(store, root);
+            Path projectRoot = requireExistingProjectRoot(store, root);
             KompileProjectManifest manifest = ProjectCrawlCommand.autoconfigureModels(store, projectRoot, store.load(projectRoot));
             store.syncProjectRegistries(projectRoot);
             printServePlan(manifest, projectRoot);
             return ProjectCrawlCommand.runServeSelection(store, manifest, projectRoot, workflowId,
-                    stagingOnly, servingOnly, appOnly, appUrl, port, dryRun);
+                    stagingOnly, servingOnly, appOnly, chatOnly, crawlManagerOnly, appUrl, port, dryRun);
         }
     }
 }

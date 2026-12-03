@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "provider": "zai",
+  "metadataSource": "DOCUMENTED_FALLBACK",
+  "source": {
+    "label": "Z.AI chat-completion API documentation",
+    "url": "https://docs.z.ai/api-reference/llm/chat-completion",
+    "verifiedAt": "2026-11-20",
+    "notice": "DOCUMENTED_FALLBACK — live provider capability metadata always takes precedence; this resource is used only when the selected model has no live thinking metadata and the CLI catalog carries none either. Modalities verified 2026-11-20 against the chat-completion OpenAPI: the GLM-5.3-flash family is the vision-capable line; glm-5.3 and older families are text."
+  },
+  "structuredOutput": {
+    "metadataSource": "DOCUMENTED_FALLBACK",
+    "source": {
+      "url": "https://docs.z.ai/api-reference/llm/chat-completion",
+      "verifiedAt": "2026-09-22",
+      "notice": "Z.AI documents response_format.type as text|json_object only; the schema belongs in the system message and is validated client-side. json_schema is not a documented enum value and is not sent."
+    },
+    "jsonSchema": true,
+    "jsonObjectOnly": true
+  },
+  "profiles": [
+    {
+      "modelPatterns": [
+        "glm-5\\.3-flash.*"
+      ],
+      "modalities": ["text", "image"],
+      "defaultValue": "max",
+      "mandatory": true,
+      "options": [
+        {"value": "low", "label": "Low"},
+        {"value": "high", "label": "High"},
+        {"value": "max", "label": "Max"}
+      ]
+    },
+    {
+      "modelPatterns": [
+        "glm-5\\.3"
+      ],
+      "modalities": ["text"],
+      "defaultValue": "max",
+      "mandatory": true,
+      "options": [
+        {"value": "low", "label": "Low"},
+        {"value": "high", "label": "High"},
+        {"value": "max", "label": "Max"}
+      ]
+    },
+    {
+      "modelPatterns": [
+        "glm-5\\.2"
+      ],
+      "modalities": ["text"],
+      "defaultValue": "",
+      "mandatory": false,
+      "options": [
+        {"value": "none", "label": "None (skip thinking)"},
+        {"value": "low", "label": "Low (mapped to high)"},
+        {"value": "medium", "label": "Medium (mapped to high)"},
+        {"value": "high", "label": "High"},
+        {"value": "max", "label": "Max"},
+        {"value": "xhigh", "label": "Xhigh (mapped to max)"}
+      ]
+    },
+    {
+      "modelPatterns": [
+        "glm-4\\.5(?!-x)",
+        "glm-4\\.6.*",
+        "glm-4\\.7.*",
+        "glm-5(-turbo)?",
+        "glm-5\\.1"
+      ],
+      "modalities": ["text"],
+      "defaultValue": "",
+      "mandatory": false,
+      "options": [
+        {"value": "enabled", "label": "Enabled"},
+        {"value": "disabled", "label": "Disabled"}
+      ]
+    }
+  ]
+}

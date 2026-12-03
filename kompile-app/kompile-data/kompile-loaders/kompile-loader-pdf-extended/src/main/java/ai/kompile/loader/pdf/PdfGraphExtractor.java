@@ -265,20 +265,29 @@ public class PdfGraphExtractor implements DocumentGraphExtractor {
         }
 
         // ── ORGANIZATION from producer ───────────────────────────────────
+        // The PDF "Producer" is almost always the generating software (iText, Adobe Acrobat, Skia,
+        // Ghostscript, ...). Materializing that as an ORGANIZATION floods the graph with
+        // software-named junk orgs, so gate it on the same looksLikeSoftware heuristic used for the
+        // creator: a software producer is retained only as a document property; a non-software
+        // producer (a real publisher / organization) becomes an ORGANIZATION with PRODUCED_BY.
         String producer = str(meta.get(META_PRODUCER));
         if (producer != null) {
-            String orgId = entityId("org:" + producer.toLowerCase());
-            ExtractedEntity orgEntity = new ExtractedEntity(
-                    orgId, producer, GraphConstants.ENTITY_ORGANIZATION,
-                    null, "PDF producing software/organization", 0.7,
-                    Map.of(GraphConstants.PROP_SOURCE_FIELD, "producer")
-            );
-            addEntity(entityIndex, orgEntity);
-            relations.add(new ExtractedRelation(
-                    docEntityId, orgId, GraphConstants.REL_PRODUCED_BY,
-                    displayTitle + " produced by " + producer,
-                    0.7, null
-            ));
+            if (looksLikeSoftware(producer)) {
+                docProps.put(META_PRODUCER, producer);
+            } else {
+                String orgId = entityId("org:" + producer.toLowerCase());
+                ExtractedEntity orgEntity = new ExtractedEntity(
+                        orgId, producer, GraphConstants.ENTITY_ORGANIZATION,
+                        null, "PDF producing organization", 0.7,
+                        Map.of(GraphConstants.PROP_SOURCE_FIELD, "producer")
+                );
+                addEntity(entityIndex, orgEntity);
+                relations.add(new ExtractedRelation(
+                        docEntityId, orgId, GraphConstants.REL_PRODUCED_BY,
+                        displayTitle + " produced by " + producer,
+                        0.7, null
+                ));
+            }
         }
 
         // ── TOPICs from keywords ─────────────────────────────────────────
@@ -1678,19 +1687,16 @@ public class PdfGraphExtractor implements DocumentGraphExtractor {
     @Override
     public ExtractionResult extractBatch(List<Document> docs) {
         Map<String, ExtractedEntity> mergedEntities = new LinkedHashMap<>();
-        List<ExtractedRelation> mergedRelations = new ArrayList<>();
+        Map<String, ExtractedRelation> mergedRelations = new LinkedHashMap<>();
 
         for (Document doc : docs) {
-            ExtractionResult result = extract(doc);
-            for (ExtractedEntity entity : result.entities()) {
-                addEntity(mergedEntities, entity);
-            }
-            mergedRelations.addAll(result.relations());
+            ai.kompile.core.graphrag.ExtractorUtils.mergeResult(
+                    mergedEntities, mergedRelations, extract(doc));
         }
 
         return ExtractionResult.of(
                 new ArrayList<>(mergedEntities.values()),
-                mergedRelations,
+                new ArrayList<>(mergedRelations.values()),
                 new ExtractionMetadata(null, null, SOURCE_PDF_EXTRACTOR, null, null, null)
         );
     }
@@ -1785,34 +1791,6 @@ public class PdfGraphExtractor implements DocumentGraphExtractor {
     }
 
     private void addEntity(Map<String, ExtractedEntity> index, ExtractedEntity entity) {
-        ExtractedEntity existing = index.get(entity.id());
-        if (existing == null) {
-            index.put(entity.id(), entity);
-        } else {
-            // Merge: union aliases, keep longer description, higher confidence, merge properties
-            Set<String> allAliases = new LinkedHashSet<>();
-            if (existing.aliases() != null) allAliases.addAll(existing.aliases());
-            if (entity.aliases() != null) allAliases.addAll(entity.aliases());
-
-            String desc = existing.description();
-            if (desc == null || (entity.description() != null && entity.description().length() > desc.length())) {
-                desc = entity.description();
-            }
-
-            Map<String, String> mergedProps = new LinkedHashMap<>();
-            if (existing.properties() != null) mergedProps.putAll(existing.properties());
-            if (entity.properties() != null) mergedProps.putAll(entity.properties());
-
-            double conf = Math.max(
-                    existing.confidence() != null ? existing.confidence() : 0.0,
-                    entity.confidence() != null ? entity.confidence() : 0.0
-            );
-
-            index.put(entity.id(), new ExtractedEntity(
-                    entity.id(), existing.name(), existing.type(),
-                    allAliases.isEmpty() ? null : new ArrayList<>(allAliases),
-                    desc, conf, mergedProps
-            ));
-        }
+        ai.kompile.core.graphrag.ExtractorUtils.addEntity(index, entity);
     }
 }

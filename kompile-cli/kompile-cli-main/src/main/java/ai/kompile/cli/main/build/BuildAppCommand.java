@@ -162,7 +162,7 @@ public class BuildAppCommand implements Callable<Integer> {
     @Option(names = {"--databaseUsername"}, description = "Database username", defaultValue = "postgres")
     private String databaseUsername;
 
-    @Option(names = {"--databasePassword"}, description = "Database password", defaultValue = "postgres")
+    @Option(names = {"--databasePassword"}, description = "Database password (none unless given)", defaultValue = "")
     private String databasePassword;
 
     @Option(names = {"--enableSchemaInit"}, description = "Auto-initialize SQL schema", defaultValue = "true", negatable = true)
@@ -372,8 +372,9 @@ public class BuildAppCommand implements Callable<Integer> {
         }
     }
 
-    private void ensureModelsAvailable(BuildConfiguration config, KompileModelManager modelManager,
+    private void ensureModelsAvailable(BuildConfiguration config, Object modelManagerObj,
                                         Map<String, Path> resolvedModelPaths) {
+        KompileModelManager modelManager = (KompileModelManager) modelManagerObj;
         // For LITE preset, ensure embedding model is available
         if (config.getModules().has("app-lite") && config.getModules().has("embedding-anserini")) {
             ModelDescriptor bgeDesc = ModelConstants.getAnseriniEncoderModelDescriptor("bge-base-en-v1.5");

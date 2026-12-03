@@ -50,6 +50,41 @@ class PassthroughStreamParserTest {
     class ClaudeParser {
 
         @Test
+        void toolResultsBecomeObservableOutputWithoutEnteringAssistantText() {
+            parser.parseClaudeLineMulti("""
+                    {"type":"assistant","message":{"content":[
+                      {"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"a.txt"}},
+                      {"type":"tool_use","id":"bash-2","name":"Bash","input":{"command":"false"}}]}}
+                    """);
+            var results = parser.parseClaudeLineMulti("""
+                    {"type":"user","message":{"content":[
+                      {"type":"text","text":"not assistant text"},
+                      {"type":"tool_result","tool_use_id":"bash-2","is_error":true,"content":"command failed"},
+                      {"type":"tool_result","tool_use_id":"read-1","content":[{"type":"text","text":"file contents"}]}]}}
+                    """);
+            assertEquals(2, results.size());
+            var failed = assertInstanceOf(ToolComplete.class, results.get(0));
+            assertEquals("Bash", failed.name());
+            assertEquals("command failed", failed.output());
+            assertTrue(failed.error());
+            var read = assertInstanceOf(ToolComplete.class, results.get(1));
+            assertEquals("Read", read.name());
+            assertEquals("file contents", read.output());
+            assertFalse(read.error());
+        }
+
+        @Test
+        void resumedToolResultStillShowsOutputWithoutOriginalCall() {
+            var results = parser.parseClaudeLineMulti("""
+                    {"type":"user","message":{"content":[
+                      {"type":"tool_result","tool_use_id":"prior-turn","content":"retained result"}]}}
+                    """);
+            var result = assertInstanceOf(ToolComplete.class, results.get(0));
+            assertEquals("retained result", result.output());
+            assertFalse(result.error());
+        }
+
+        @Test
         void nullLine_returnsEmpty() {
             List<PassthroughEvent> events = parser.parseClaudeLineMulti(null);
             assertTrue(events.isEmpty());
@@ -216,6 +251,49 @@ class PassthroughStreamParserTest {
             assertEquals(2, events.size());
             assertInstanceOf(TextChunk.class, events.get(0));
             assertInstanceOf(InteractiveQuestion.class, events.get(1));
+        }
+
+        @Test
+        void assistantThinkingBlock_producesThinkingChunk() {
+            String line = "{\"type\":\"assistant\",\"message\":{\"content\":[" +
+                    "{\"type\":\"thinking\",\"thinking\":\"Need to check the config first.\"}," +
+                    "{\"type\":\"text\",\"text\":\"Let me look.\"}]}}";
+            List<PassthroughEvent> events = parser.parseClaudeLineMulti(line);
+
+            assertEquals(2, events.size());
+            ThinkingChunk thinking = (ThinkingChunk) events.get(0);
+            assertEquals("Need to check the config first.", thinking.text());
+            TextChunk text = (TextChunk) events.get(1);
+            assertEquals("Let me look.", text.text());
+        }
+
+        @Test
+        void streamEventThinkingDelta_producesThinkingChunk() {
+            String line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\"," +
+                    "\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"partial thought\"}}}";
+            List<PassthroughEvent> events = parser.parseClaudeLineMulti(line);
+
+            assertEquals(1, events.size());
+            ThinkingChunk thinking = (ThinkingChunk) events.get(0);
+            assertEquals("partial thought", thinking.text());
+        }
+
+        @Test
+        void streamEventTextDelta_producesTextChunk() {
+            String line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\"," +
+                    "\"delta\":{\"type\":\"text_delta\",\"text\":\"streamed words\"}}}";
+            List<PassthroughEvent> events = parser.parseClaudeLineMulti(line);
+
+            assertEquals(1, events.size());
+            TextChunk text = (TextChunk) events.get(0);
+            assertEquals("streamed words", text.text());
+        }
+
+        @Test
+        void streamEventNonDeltaEvent_ignored() {
+            String line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}";
+            List<PassthroughEvent> events = parser.parseClaudeLineMulti(line);
+            assertTrue(events.isEmpty());
         }
     }
 
@@ -473,6 +551,21 @@ class PassthroughStreamParserTest {
         void knownNoise_yoloMode_suppressed() {
             assertNull(parser.parseGeminiLine("YOLO mode is enabled for this session"));
         }
+
+        @Test
+        void geminiThoughtEvent_producesThinkingChunk() {
+            String line = "{\"type\":\"thought\",\"thought\":\"Considering the tradeoffs here.\"}";
+            PassthroughEvent event = parser.parseGeminiLine(line);
+
+            assertInstanceOf(ThinkingChunk.class, event);
+            assertEquals("Considering the tradeoffs here.", ((ThinkingChunk) event).text());
+        }
+
+        @Test
+        void geminiThoughtEvent_emptyThought_returnsNull() {
+            PassthroughEvent event = parser.parseGeminiLine("{\"type\":\"thought\"}");
+            assertNull(event);
+        }
     }
 
     // ===================================================================
@@ -549,6 +642,24 @@ class PassthroughStreamParserTest {
         }
 
         @Test
+        void codexReasoningDelta_producesThinkingChunk() {
+            PassthroughEvent event = parser.parseCodexLine(
+                    "{\"type\":\"agent_reasoning_delta\",\"delta\":\"weighing options\"}");
+
+            assertInstanceOf(ThinkingChunk.class, event);
+            assertEquals("weighing options", ((ThinkingChunk) event).text());
+        }
+
+        @Test
+        void codexResponsesReasoningSummaryDelta_producesThinkingChunk() {
+            PassthroughEvent event = parser.parseCodexLine(
+                    "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"checking auth\"}");
+
+            assertInstanceOf(ThinkingChunk.class, event);
+            assertEquals("checking auth", ((ThinkingChunk) event).text());
+        }
+
+        @Test
         void execApprovalRequest() {
             String line = "{\"type\":\"exec_approval_request\",\"call_id\":\"c1\",\"turn_id\":\"t1\"," +
                     "\"command\":[\"rm\",\"-rf\",\"temp/\"],\"cwd\":\"/home/user\"," +
@@ -600,16 +711,26 @@ class PassthroughStreamParserTest {
         }
 
         @Test
-        void turnCompleted_withUsage() {
+        void turnCompleted_withUsage_normalizesInclusiveCachedInput() {
             String line = "{\"type\":\"turn.completed\",\"usage\":{" +
                     "\"input_tokens\":5000,\"output_tokens\":1200,\"cached_input_tokens\":3000}}";
             PassthroughEvent event = parser.parseCodexLine(line);
 
             assertInstanceOf(TurnComplete.class, event);
             TurnComplete tc = (TurnComplete) event;
-            assertEquals(5000, tc.inputTokens());
+            assertEquals(2000, tc.inputTokens());
             assertEquals(1200, tc.outputTokens());
             assertEquals(3000, tc.cacheReadTokens());
+        }
+
+        @Test
+        void turnCompleted_inconsistentCachedInput_clampsOrdinaryInputToZero() {
+            String line = "{\"type\":\"turn.completed\",\"usage\":{" +
+                    "\"input_tokens\":100,\"output_tokens\":5,\"cached_input_tokens\":120}}";
+            TurnComplete tc = (TurnComplete) parser.parseCodexLine(line);
+
+            assertEquals(0, tc.inputTokens());
+            assertEquals(120, tc.cacheReadTokens());
         }
 
         @Test
@@ -774,6 +895,16 @@ class PassthroughStreamParserTest {
         @Test
         void unknownType_skipped() {
             assertNull(parser.parsePiLine("{\"type\":\"ping\"}"));
+        }
+
+        @Test
+        void piThinkingDelta_producesThinkingChunk() {
+            String line = "{\"type\":\"message_update\",\"assistantMessageEvent\":{" +
+                    "\"type\":\"thinking_delta\",\"delta\":\"plan the steps\"}}";
+            PassthroughEvent event = parser.parsePiLine(line);
+
+            assertInstanceOf(ThinkingChunk.class, event);
+            assertEquals("plan the steps", ((ThinkingChunk) event).text());
         }
 
         @Test
@@ -972,6 +1103,87 @@ class PassthroughStreamParserTest {
         void promptDetected_isPassthroughEvent() {
             PromptDetected pd = new PromptDetected();
             assertInstanceOf(PassthroughEvent.class, pd);
+        }
+    }
+
+    @Nested
+    class VendorUsageAccounting {
+        @Test
+        void claudeResultKeepsDisjointCacheBucketsAndIgnoresMessageCopies() {
+            String usage = """
+                    {"input_tokens":50,"output_tokens":20,"cache_read_input_tokens":1000,
+                     "cache_creation_input_tokens":200}
+                    """;
+            assertTrue(parser.parseClaudeLineMulti("{\"type\":\"stream_event\",\"event\":{"
+                    + "\"type\":\"message_start\",\"message\":{\"usage\":" + usage + "}}}").isEmpty());
+            assertTrue(parser.parseClaudeLineMulti("{\"type\":\"assistant\",\"message\":{"
+                    + "\"content\":[],\"usage\":" + usage + "}}").isEmpty());
+            var events = parser.parseClaudeLineMulti("{\"type\":\"result\",\"total_cost_usd\":0.12,"
+                    + "\"usage\":" + usage + ",\"modelUsage\":{\"model\":{\"inputTokens\":50}}}");
+            assertEquals(1, events.size());
+            TurnComplete result = assertInstanceOf(TurnComplete.class, events.get(0));
+            assertEquals(new TurnComplete(0, 0.12, 0, 50, 20, 1000, 200), result);
+        }
+
+        @Test
+        void geminiReadsFlatStatsWithoutAddingPerModelCopies() {
+            TurnComplete result = assertInstanceOf(TurnComplete.class, parser.parseGeminiLine("""
+                    {"type":"result","stats":{"duration_ms":42,"input_tokens":1200,
+                     "output_tokens":75,"cached":1000,"input":200,"total_tokens":1275,
+                     "models":{"gemini":{"input_tokens":1200,"output_tokens":75,"cached":1000}}}}
+                    """));
+            assertEquals(new TurnComplete(42, 0, 0, 200, 75, 1000, 0), result);
+        }
+
+        @Test
+        void qwenAnthropicShapedUsageStillHasInclusiveInput() {
+            // Qwen computeUsageFromMetrics uses totalPromptTokens, unlike Anthropic.
+            TurnComplete result = assertInstanceOf(TurnComplete.class, parser.parseGeminiLine("""
+                    {"type":"result","subtype":"success","duration_ms":80,"num_turns":2,
+                     "usage":{"input_tokens":1200,"output_tokens":75,"cache_read_input_tokens":1000},
+                     "modelUsage":{"qwen":{"inputTokens":1200,"outputTokens":75}}}
+                    """));
+            assertEquals(new TurnComplete(80, 0, 2, 200, 75, 1000, 0), result);
+        }
+
+        @Test
+        void legacyGeminiUsageRemainsSupportedAndMissingUsageStaysZero() {
+            TurnComplete result = assertInstanceOf(TurnComplete.class, parser.parseGeminiLine("""
+                    {"type":"result","stats":{"usage":{"prompt_tokens":1200,"candidates_tokens":75,
+                     "prompt_tokens_details":{"cached_content_token_count":1000}}}}
+                    """));
+            assertEquals(new TurnComplete(0, 0, 0, 200, 75, 1000, 0), result);
+            assertEquals(new TurnComplete(0, 0, 0), parser.parseGeminiLine("{\"type\":\"result\"}"));
+        }
+
+        @Test
+        void piCountsAssistantMessageEndNotPartialOrTurnAndAgentCopies() {
+            String message = """
+                    {"role":"assistant","content":[{"type":"text","text":"done"}],
+                     "usage":{"input":20,"output":75,"cacheRead":1000,"cacheWrite":200,
+                     "reasoning":50,"totalTokens":1295}}
+                    """;
+            assertNull(parser.parsePiLine("{\"type\":\"message_update\",\"assistantMessageEvent\":{"
+                    + "\"type\":\"done\",\"message\":" + message + "}}"));
+            assertEquals(new TokenUsage(20, 75, 1000, 200),
+                    parser.parsePiLine("{\"type\":\"message_end\",\"message\":" + message + "}"));
+            assertNull(parser.parsePiLine("{\"type\":\"turn_end\",\"message\":" + message + "}"));
+            assertNull(parser.parsePiLine("{\"type\":\"agent_end\",\"messages\":[" + message + "]}"));
+            assertNull(parser.parsePiLine("""
+                    {"type":"message_end","message":{"role":"toolResult","usage":{"input":999}}}
+                    """));
+        }
+
+        @Test
+        void openCodeStepIsCountedOnceByIdNotByEqualTokenValues() {
+            String step = """
+                    {"type":"step_finish","sessionID":"s1","part":{"id":"p1",
+                     "tokens":{"input":20,"output":75,"reasoning":50,"cache":{"read":1000,"write":200}}}}
+                    """;
+            assertEquals(new TokenUsage(20, 75, 1000, 200), parser.parseOpenCodeLine(step));
+            assertTrue(parser.parseOpenCodeLineMulti(step).isEmpty());
+            assertEquals(List.of(new TokenUsage(20, 75, 1000, 200)),
+                    parser.parseOpenCodeLineMulti(step.replace("p1", "p2")));
         }
     }
 

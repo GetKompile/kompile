@@ -17,9 +17,14 @@
 package ai.kompile.staging.conversion;
 
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
+import org.nd4j.autodiff.samediff.serde.SDZSerializer;
+import org.eclipse.deeplearning4j.vlm.model.loading.OnnxModelCache;
 import org.nd4j.ggml.GGMLModelImport;
+import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.ggml.convert.ConversionOptions;
+import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
+import org.eclipse.deeplearning4j.safetensors.SafeTensorsPipelineLoader;
+import ai.kompile.staging.download.StagingCancellation;
 import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 import org.nd4j.samediff.frameworkimport.tensorflow.importer.TensorflowFrameworkImporter;
 import org.slf4j.Logger;
@@ -28,16 +33,22 @@ import org.springframework.stereotype.Service;
 
 import java.io.*;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
 
 /**
  * Service for converting models from various formats to SameDiff.
- * Supports ONNX and TensorFlow formats.
+ * Supports the format loaders shipped by the staging distribution: ONNX, TensorFlow,
+ * GGUF/GGML, and SafeTensors.
  */
 @Service
 public class ConversionService {
@@ -50,16 +61,81 @@ public class ConversionService {
      *
      * @param inputPath Path to the input model file
      * @param outputPath Path for the output .sd file
-     * @param format Original format: "onnx", "tensorflow"
+     * @param format Original format: "onnx", "tensorflow", "gguf", or "safetensors"
      * @return Result of the conversion
      */
     public ConversionResult convert(Path inputPath, Path outputPath, String format) {
+        return convert(inputPath, outputPath, format, StagingCancellation.NONE);
+    }
+
+    /**
+     * Convert with an explicit GGUF weight storage dtype policy. Ignored for
+     * non-GGUF inputs. Accepted values mirror {@code ConversionOptions.forInference(String)}:
+     * fp32, fp16, bf16, fp8, fp8_e5m2, int8, int4.
+     */
+    public ConversionResult convert(
+            Path inputPath,
+            Path outputPath,
+            String format,
+            String weightDtype) {
+        return convertInternal(
+                inputPath, outputPath, format, StagingCancellation.NONE, false,
+                weightDtype == null || weightDtype.isBlank() ? null : weightDtype.trim());
+    }
+
+    /**
+     * Convert to one canonical SDZ while honoring cooperative staging cancellation.
+     */
+    public ConversionResult convert(
+            Path inputPath,
+            Path outputPath,
+            String format,
+            StagingCancellation cancellation) {
+        return convertInternal(inputPath, outputPath, format, cancellation, false);
+    }
+
+    /**
+     * Convert one VLM ONNX component through the canonical SameDiff-VLM import and
+     * graph-optimization path used by production inference.
+     */
+    public ConversionResult convertVlmOnnx(
+            Path inputPath,
+            Path outputPath,
+            StagingCancellation cancellation) {
+        return convertInternal(inputPath, outputPath, "onnx", cancellation, true);
+    }
+
+    private ConversionResult convertInternal(
+            Path inputPath,
+            Path outputPath,
+            String format,
+            StagingCancellation cancellation,
+            boolean vlmOptimizedImport) {
+        return convertInternal(inputPath, outputPath, format, cancellation, vlmOptimizedImport, null);
+    }
+
+    /** Thread-local weight-dtype handoff for the current conversion; null = default (fp16). */
+    private final ThreadLocal<String> pendingWeightDtype = new ThreadLocal<>();
+
+    private ConversionResult convertInternal(
+            Path inputPath,
+            Path outputPath,
+            String format,
+            StagingCancellation cancellation,
+            boolean vlmOptimizedImport,
+            String weightDtype) {
         long startTime = System.currentTimeMillis();
         List<String> warnings = new ArrayList<>();
+        StagingCancellation signal =
+                cancellation == null ? StagingCancellation.NONE : cancellation;
+        Path pendingOutput = null;
 
         try {
+            this.pendingWeightDtype.set(weightDtype);
+            signal.checkpoint();
             // Validate input
-            if (!Files.exists(inputPath)) {
+            if (!Files.isRegularFile(inputPath, LinkOption.NOFOLLOW_LINKS)
+                    || Files.isSymbolicLink(inputPath)) {
                 return ConversionResult.failure("Input file does not exist: " + inputPath);
             }
 
@@ -67,10 +143,21 @@ public class ConversionService {
             log.info("Converting {} model: {} -> {}", resolvedFormat, inputPath, outputPath);
 
             // Create output directory if needed
-            Files.createDirectories(outputPath.getParent());
+            Path canonicalOutput = outputPath.toAbsolutePath().normalize();
+            if (!canonicalOutput.getFileName().toString()
+                    .toLowerCase(Locale.ROOT).endsWith(".sdz")) {
+                return ConversionResult.failure(
+                        "Canonical conversion output must end with .sdz: " + canonicalOutput);
+            }
+            Files.createDirectories(canonicalOutput.getParent());
 
-            // Import model based on format
-            SameDiff sameDiff = importModel(inputPath, resolvedFormat);
+            // VLM components must use the same graph optimizer and cache-fingerprint
+            // ownership as production inference. Generic ONNX conversion intentionally remains
+            // unchanged for non-VLM models.
+            SameDiff sameDiff = vlmOptimizedImport
+                    ? OnnxModelCache.importWithCache(inputPath.toString())
+                    : importModel(inputPath, resolvedFormat);
+            signal.checkpoint();
 
             if (sameDiff == null) {
                 return ConversionResult.failure("Failed to import model - null result");
@@ -86,25 +173,38 @@ public class ConversionService {
 
             log.info("Imported model with {} operations and {} variables", numOps, numVars);
 
-            // Save to SameDiff format. saveAutoShard writes
-            // "{baseName}.shard{i}-of-{N}.sdnb" files next to outputPath (stripping the
-            // extension), not outputPath itself — validate the shard-0 presence instead.
-            SameDiffSerializer.saveAutoShard(sameDiff, outputPath.toFile(), true, Collections.emptyMap());
+            // SDZSerializer is the canonical format owner. It creates the complete atomic
+            // SDNB shard set internally and packages those shards into one runtime .sdz.
+            pendingOutput = canonicalOutput.resolveSibling(
+                    "." + UUID.randomUUID() + ".pending-" + canonicalOutput.getFileName());
+            SDZSerializer.save(
+                    sameDiff,
+                    pendingOutput.toFile(),
+                    true,
+                    Collections.emptyMap());
+            signal.checkpoint();
 
-            Path shard0 = findShard0(outputPath);
-            if (shard0 == null) {
-                return ConversionResult.failure("Output shard files were not created next to " + outputPath);
+            SameDiff reloaded = SDZSerializer.load(pendingOutput.toFile(), true);
+            if (reloaded == null || reloaded.ops().length != numOps) {
+                return ConversionResult.failure(
+                        "Canonical SDZ validation did not preserve the imported graph");
+            }
+            signal.checkpoint();
+            publishAtomically(pendingOutput, canonicalOutput);
+            pendingOutput = null;
+            if (vlmOptimizedImport) {
+                removeTransientVlmImportCache(inputPath, canonicalOutput);
             }
 
-            // Calculate checksum on the shard-0 file (representative of the output bundle).
-            String checksum = calculateSha256(shard0);
+            ConversionArtifact artifact = ConversionArtifact.canonicalSdz(canonicalOutput);
+            String checksum = calculateSha256(artifact.canonicalPath());
 
             long duration = System.currentTimeMillis() - startTime;
             log.info("Conversion completed in {}ms", duration);
 
             return ConversionResult.builder()
                     .success(true)
-                    .outputModelPath(outputPath)
+                    .artifact(artifact)
                     .originalFormat(resolvedFormat)
                     .checksum(checksum)
                     .numOperations(numOps)
@@ -113,9 +213,24 @@ public class ConversionService {
                     .warnings(warnings.isEmpty() ? null : warnings.toArray(new String[0]))
                     .build();
 
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             log.error("Conversion failed for: {}", inputPath, e);
-            return ConversionResult.failure("Conversion failed: " + e.getMessage());
+            // Do NOT wrap in "Conversion failed: " here — StagingService already adds
+            // that context when it wraps this message into info.failed(...). Wrapping
+            // twice produces the confusing "Conversion failed: Conversion failed: …" message
+            // that was observed in production.
+            return ConversionResult.failure(e.getMessage());
+        } finally {
+            this.pendingWeightDtype.remove();
+            if (pendingOutput != null) {
+                try {
+                    Files.deleteIfExists(pendingOutput);
+                } catch (IOException cleanupFailure) {
+                    log.warn("Could not remove partial canonical SDZ {}", pendingOutput, cleanupFailure);
+                }
+            }
         }
     }
 
@@ -143,8 +258,13 @@ public class ConversionService {
             case "tensorflow":
             case "tf":
             case "pb":
+            case "keras":
+            case "h5":
             case "gguf":
             case "ggml":
+            case "safetensors":
+            case "safetensor":
+            case "safe_tensors":
                 return true;
             default:
                 return false;
@@ -163,9 +283,10 @@ public class ConversionService {
         String name = inputPath.getFileName().toString().toLowerCase();
         if (name.endsWith(".gguf")) return "gguf";
         if (name.endsWith(".ggml")) return "ggml";
+        if (name.endsWith(".safetensors")) return "safetensors";
         if (name.endsWith(".onnx")) return "onnx";
         if (name.endsWith(".pb")) return "tensorflow";
-        if (name.endsWith(".h5")) return "tensorflow";
+        if (name.endsWith(".h5") || name.endsWith(".keras")) return "tensorflow";
         // Fall back to whatever the caller supplied; importModel will throw if unknown.
         return format == null ? "" : format.toLowerCase();
     }
@@ -180,10 +301,16 @@ public class ConversionService {
             case "tensorflow":
             case "tf":
             case "pb":
+            case "keras":
+            case "h5":
                 return importTensorFlow(inputPath);
             case "gguf":
             case "ggml":
                 return importGgml(inputPath);
+            case "safetensors":
+            case "safetensor":
+            case "safe_tensors":
+                return importSafeTensors(inputPath);
             default:
                 throw new IllegalArgumentException("Unsupported format: " + format);
         }
@@ -198,8 +325,8 @@ public class ConversionService {
         return importer.runImport(
                 inputPath.toFile().getAbsolutePath(),
                 Collections.emptyMap(),
-                true,
-                true
+                false,
+                false
         );
     }
 
@@ -212,24 +339,51 @@ public class ConversionService {
         return importer.runImport(
                 inputPath.toFile().getAbsolutePath(),
                 Collections.emptyMap(),
-                true,
-                true
+                false,
+                false
         );
     }
 
     /**
-     * Import a GGML/GGUF model, fully loading all weights (dequantized to FP16
-     * by default) into a SameDiff graph. Backed by {@link GGMLModelImport} from
-     * nd4j-ggml.
+     * Import a GGML/GGUF model into a SameDiff graph. Weight storage dtype is the
+     * conversion-wide policy (fp16 dense by default; int4/int8 keep GGUF-packed
+     * weights for runtime-quantized matmul). Backed by {@link GGMLModelImport}.
      */
     private SameDiff importGgml(Path inputPath) throws Exception {
         log.debug("Importing GGML/GGUF model from: {}", inputPath);
-        ConversionOptions options = ConversionOptions.builder()
-                .quantizationMode(ConversionOptions.QuantizationMode.DEQUANTIZE_TO_FLOAT16)
-                .preserveTokenizerInfo(true)
-                .useMemoryMapping(true)
-                .build();
+        String weightDtype = this.pendingWeightDtype.get();
+        ConversionOptions options;
+        if (weightDtype == null) {
+            options = ConversionOptions.builder()
+                    .quantizationMode(ConversionOptions.QuantizationMode.DEQUANTIZE_TO_FLOAT16)
+                    .preserveTokenizerInfo(true)
+                    .useMemoryMapping(true)
+                    .build();
+        } else {
+            ND4JInferenceWeightDataType resolved =
+                    ND4JInferenceWeightDataType.fromString(weightDtype);
+            ConversionOptions base = ConversionOptions.forInference(resolved);
+            options = ConversionOptions.builder()
+                    .quantizationMode(base.getQuantizationMode())
+                    .targetDataType(base.getTargetDataType())
+                    .preserveTokenizerInfo(true)
+                    .useMemoryMapping(true)
+                    .build();
+        }
+        log.info("GGUF conversion weight dtype: {}",
+                weightDtype == null ? "fp16 (default)" : weightDtype);
         return GGMLModelImport.importModel(inputPath.toFile(), options);
+    }
+
+    /**
+     * Import a SafeTensors weight file through the upstream pipeline loader. The
+     * loader keeps format ownership in deeplearning4j and uses the configured
+     * ND4J inference data type; no provider or backend is selected here.
+     */
+    private SameDiff importSafeTensors(Path inputPath) throws Exception {
+        log.debug("Importing SafeTensors model from: {}", inputPath);
+        PipelineLoader.LoadConfig config = PipelineLoader.LoadConfig.defaults();
+        return new SafeTensorsPipelineLoader().loadModel(inputPath.toFile(), config);
     }
 
     /**
@@ -247,7 +401,10 @@ public class ConversionService {
                 return ValidationResult.failure("Model file does not exist: " + modelPath);
             }
 
-            SameDiff sd = SameDiff.load(modelPath.toFile(), true);
+            SameDiff sd = modelPath.getFileName().toString().toLowerCase(Locale.ROOT)
+                    .endsWith(".sdz")
+                    ? SDZSerializer.load(modelPath.toFile(), true)
+                    : SameDiff.load(modelPath.toFile(), true);
             int numOps = sd.ops().length;
             int numVars = sd.variables().size();
 
@@ -259,6 +416,21 @@ public class ConversionService {
         } catch (Exception e) {
             log.error("Validation failed for: {}", modelPath, e);
             return ValidationResult.failure("Validation failed: " + e.getMessage());
+        }
+    }
+
+    private Path findShard0(Path modelPath) throws IOException {
+        Path parent = modelPath.toAbsolutePath().normalize().getParent();
+        if (parent == null || !Files.isDirectory(parent)) {
+            return null;
+        }
+        String baseName = modelPath.getFileName().toString();
+        try (var entries = Files.list(parent)) {
+            return entries
+                    .filter(path -> path.getFileName().toString()
+                            .startsWith(baseName + ".shard0-of-"))
+                    .findFirst()
+                    .orElse(null);
         }
     }
 
@@ -279,28 +451,41 @@ public class ConversionService {
         return sb.toString();
     }
 
-    /**
-     * Locate the shard-0 file produced by SameDiffSerializer.saveAutoShard for the given
-     * base path. saveAutoShard strips the extension of baseFile and writes
-     * "{baseName}.shard{i}-of-{N}.sdnb" into the same directory.
-     */
-    private Path findShard0(Path basePath) throws IOException {
-        Path parent = basePath.toAbsolutePath().getParent();
-        if (parent == null || !Files.isDirectory(parent)) {
-            return null;
+    private void removeTransientVlmImportCache(Path inputPath, Path canonicalOutput) {
+        String inputName = inputPath.getFileName().toString();
+        int extension = inputName.toLowerCase(Locale.ROOT).lastIndexOf(".onnx");
+        String baseName = extension >= 0 ? inputName.substring(0, extension) : inputName;
+        Path baseSdz = inputPath.resolveSibling(baseName + ".sdz").toAbsolutePath().normalize();
+        Path optimizedSdz = inputPath.resolveSibling(baseName + ".opt.sdz").toAbsolutePath().normalize();
+        Path normalizedOutput = canonicalOutput.toAbsolutePath().normalize();
+
+        List<Path> transientArtifacts = new ArrayList<>();
+        if (!baseSdz.equals(normalizedOutput)) {
+            transientArtifacts.add(baseSdz);
         }
-        String fileName = basePath.getFileName().toString();
-        int dotIdx = fileName.lastIndexOf('.');
-        String baseName = dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
-        String prefix = baseName + ".shard0-of-";
-        try (java.util.stream.Stream<Path> entries = Files.list(parent)) {
-            return entries
-                    .filter(p -> {
-                        String n = p.getFileName().toString();
-                        return n.startsWith(prefix) && n.endsWith(".sdnb");
-                    })
-                    .findFirst()
-                    .orElse(null);
+        transientArtifacts.add(Path.of(baseSdz + ".meta"));
+        transientArtifacts.add(Path.of(baseSdz + ".lock"));
+        transientArtifacts.add(optimizedSdz);
+        transientArtifacts.add(Path.of(optimizedSdz + ".meta"));
+
+        for (Path artifact : transientArtifacts) {
+            try {
+                Files.deleteIfExists(artifact);
+            } catch (IOException cleanupFailure) {
+                log.warn("Could not remove transient VLM import cache {}", artifact, cleanupFailure);
+            }
+        }
+    }
+
+    private static void publishAtomically(Path pending, Path output) throws IOException {
+        try {
+            Files.move(
+                    pending,
+                    output,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+            Files.move(pending, output, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

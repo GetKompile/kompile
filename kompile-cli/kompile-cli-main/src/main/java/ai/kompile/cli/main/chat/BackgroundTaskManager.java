@@ -21,27 +21,31 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
- * Manages background tasks for the chat REPL.
- * Supports backgrounding LLM responses with Ctrl+B, tracking completion,
- * and providing notifications for recently completed backgrounded tasks.
+ * Manages detached foreground work for the chat REPL. Standard Chat enables
+ * Ctrl+B only while a blocking subagent invocation owns the parent turn; this
+ * manager then retains output, completion state, and next-prompt notifications.
  */
 public class BackgroundTaskManager {
 
-    /**
-     * Represents a background task (e.g., an LLM response running in background).
-     */
+    /** Represents a foreground parent turn after an eligible operation is detached. */
     public static class BackgroundTask {
         private final String id;
         private final String description;
         private final Instant startedAt;
-        private BackgroundTaskStatus status;
-        private Instant completedAt;
+        private volatile BackgroundTaskStatus status;
+        private volatile Instant completedAt;
         private String output;
-        private Throwable error;
+        private volatile Throwable error;
+        private volatile boolean backgrounded;
+        private volatile Runnable outputListener;
 
         public enum BackgroundTaskStatus {
             RUNNING,
@@ -80,17 +84,34 @@ public class BackgroundTaskManager {
 
         public void setStatus(BackgroundTaskStatus status) {
             this.status = status;
+            if (status == BackgroundTaskStatus.BACKGROUNDED) {
+                this.backgrounded = true;
+            } else if (status == BackgroundTaskStatus.RUNNING) {
+                // A transfer rejected because the worker already finished is
+                // still a foreground result, not a second completion wakeup.
+                this.backgrounded = false;
+            }
             if (status == BackgroundTaskStatus.COMPLETED || status == BackgroundTaskStatus.FAILED) {
                 this.completedAt = Instant.now();
             }
         }
 
-        public String getOutput() {
+        public boolean wasBackgrounded() {
+            return backgrounded;
+        }
+
+        public synchronized String getOutput() {
             return output;
         }
 
         public void appendOutput(String text) {
-            this.output += text;
+            if (text == null) return;
+            synchronized (this) {
+                this.output += text;
+            }
+            // Outside the monitor: the listener redraws under the UI's draw lock.
+            Runnable listener = outputListener;
+            if (listener != null) listener.run();
         }
 
         public Throwable getError() {
@@ -142,8 +163,9 @@ public class BackgroundTaskManager {
 
     private final Map<String, BackgroundTask> tasks;
     private final List<String> taskOrder;
-    private BackgroundTask currentTask;
+    private volatile BackgroundTask currentTask;
     private volatile boolean backgroundRequested = false;
+    private volatile BooleanSupplier backgroundableCheck = () -> true;
 
     // Queue chain tracking
     private int queueChainTotal = 0;
@@ -155,12 +177,32 @@ public class BackgroundTaskManager {
     // Optional listeners invoked on terminal status
     private final List<CompletionListener> completionListeners = new CopyOnWriteArrayList<>();
 
-    // General state-change listeners (fired on any task state transition)
+    // General state-change listeners (fired on any task state transition, and as output grows)
     private final List<Runnable> changeListeners = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean outputChangeQueued = new AtomicBoolean();
 
     public BackgroundTaskManager() {
         this.tasks = new ConcurrentHashMap<>();
         this.taskOrder = new CopyOnWriteArrayList<>();
+    }
+
+    /**
+     * Restrict Ctrl+B to work the owning UI can actually detach. Standalone
+     * managers retain the historical permissive behavior; Standard Chat binds
+     * this to the blocking subagent-tool phase rather than model thinking.
+     */
+    public void setBackgroundableCheck(BooleanSupplier backgroundableCheck) {
+        this.backgroundableCheck = backgroundableCheck != null
+                ? backgroundableCheck : () -> true;
+        fireChange();
+    }
+
+    private boolean isBackgroundEligible() {
+        try {
+            return backgroundableCheck.getAsBoolean();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     /**
@@ -175,6 +217,18 @@ public class BackgroundTaskManager {
 
     public void removeChangeListener(Runnable listener) {
         changeListeners.remove(listener);
+    }
+
+    /**
+     * A tracked task's output grew, so an opened view of it can follow live. A
+     * backgrounded turn appends per streamed line; one change per 50 ms is enough.
+     */
+    private void outputGrew() {
+        if (!outputChangeQueued.compareAndSet(false, true)) return;
+        CompletableFuture.delayedExecutor(50, TimeUnit.MILLISECONDS).execute(() -> {
+            outputChangeQueued.set(false);
+            fireChange();
+        });
     }
 
     private void fireChange() {
@@ -215,27 +269,67 @@ public class BackgroundTaskManager {
      */
     public BackgroundTask startTask(String description) {
         BackgroundTask task = new BackgroundTask(description);
-        tasks.put(task.getId(), task);
-        taskOrder.add(task.getId());
-        currentTask = task;
-        backgroundRequested = false;
+        task.outputListener = this::outputGrew;
+        synchronized (this) {
+            tasks.put(task.getId(), task);
+            taskOrder.add(task.getId());
+            currentTask = task;
+            backgroundRequested = false;
+        }
+        // UI listeners acquire the draw lock; rendering takes this manager's
+        // lock in the opposite order. Never notify while holding our monitor.
         fireChange();
         return task;
+    }
+
+    /** Transfer completion ownership to the detached worker, not the next turn. */
+    public void detachTask(BackgroundTask task) {
+        synchronized (this) {
+            if (currentTask != task) return;
+            currentTask = null;
+            backgroundRequested = false;
+        }
+        fireChange();
+    }
+
+    public void completeDetachedTask(BackgroundTask task, Throwable error) {
+        synchronized (this) {
+            if (task.getCompletedAt() != null) return;
+            if (error != null) task.setError(error);
+            else task.setStatus(BackgroundTask.BackgroundTaskStatus.COMPLETED);
+            pendingNotifications.add(task);
+        }
+        // Completion can dispatch a parent turn. Never acquire its dispatch lock
+        // while holding this manager's lock (Ctrl+B takes them in reverse order).
+        fireCompletion(task);
+        fireChange();
     }
 
     public BackgroundTask getCurrentTask() {
         return currentTask;
     }
 
+    /** True only while Ctrl+B can detach the current foreground operation. */
+    public synchronized boolean isCurrentTaskBackgroundable() {
+        return currentTask != null
+                && currentTask.getStatus() == BackgroundTask.BackgroundTaskStatus.RUNNING
+                && !backgroundRequested
+                && isBackgroundEligible();
+    }
+
     /**
      * Signals that the current task should be backgrounded.
      */
-    public void requestBackground() {
-        backgroundRequested = true;
-        if (currentTask != null) {
-            currentTask.setStatus(BackgroundTask.BackgroundTaskStatus.BACKGROUNDED);
-            fireChange();
+    public BackgroundTask requestBackground() {
+        BackgroundTask task;
+        synchronized (this) {
+            if (!isCurrentTaskBackgroundable()) return null;
+            task = currentTask;
+            backgroundRequested = true;
+            task.setStatus(BackgroundTask.BackgroundTaskStatus.BACKGROUNDED);
         }
+        fireChange();
+        return task;
     }
 
     public boolean isBackgroundRequested() {
@@ -251,17 +345,21 @@ public class BackgroundTaskManager {
      * adds to pending notifications.
      */
     public void completeCurrentTask() {
-        if (currentTask != null) {
-            boolean wasBackgrounded = currentTask.getStatus() == BackgroundTask.BackgroundTaskStatus.BACKGROUNDED;
-            currentTask.setStatus(BackgroundTask.BackgroundTaskStatus.COMPLETED);
-            if (wasBackgrounded) {
-                pendingNotifications.add(currentTask);
+        BackgroundTask finished;
+        synchronized (this) {
+            if (currentTask == null) return;
+            finished = currentTask;
+            if (finished.getStatus() != BackgroundTask.BackgroundTaskStatus.FAILED) {
+                finished.setStatus(BackgroundTask.BackgroundTaskStatus.COMPLETED);
             }
-            BackgroundTask finished = currentTask;
+            if (finished.wasBackgrounded()) {
+                pendingNotifications.add(finished);
+            }
             currentTask = null;
-            fireCompletion(finished);
-            fireChange();
+            backgroundRequested = false;
         }
+        fireCompletion(finished);
+        fireChange();
     }
 
     /**
@@ -271,17 +369,19 @@ public class BackgroundTaskManager {
      * prompt.
      */
     public void failCurrentTask(Throwable error) {
-        if (currentTask != null) {
-            boolean wasBackgrounded = currentTask.getStatus() == BackgroundTask.BackgroundTaskStatus.BACKGROUNDED;
-            currentTask.setError(error);
-            if (wasBackgrounded) {
-                pendingNotifications.add(currentTask);
+        BackgroundTask finished;
+        synchronized (this) {
+            if (currentTask == null) return;
+            finished = currentTask;
+            finished.setError(error);
+            if (finished.wasBackgrounded()) {
+                pendingNotifications.add(finished);
             }
-            BackgroundTask finished = currentTask;
             currentTask = null;
-            fireCompletion(finished);
-            fireChange();
+            backgroundRequested = false;
         }
+        fireCompletion(finished);
+        fireChange();
     }
 
     /**
@@ -369,7 +469,8 @@ public class BackgroundTaskManager {
 
     public boolean removeTask(String id) {
         BackgroundTask task = tasks.get(id);
-        if (task != null && task.getStatus() != BackgroundTask.BackgroundTaskStatus.RUNNING) {
+        if (task != null && (task.getStatus() == BackgroundTask.BackgroundTaskStatus.COMPLETED
+                || task.getStatus() == BackgroundTask.BackgroundTaskStatus.FAILED)) {
             tasks.remove(id);
             taskOrder.remove(id);
             return true;

@@ -16,9 +16,13 @@
 
 package ai.kompile.cli.main.chat.roles;
 
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -32,10 +36,32 @@ import static org.junit.jupiter.api.Assertions.*;
  * Tests for RoleConfig, RoleLoader, RoleManager, and BuiltInRoles.
  */
 @DisplayName("Role System")
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class RoleSystemTest {
+
+    /**
+     * RoleManager keeps custom roles in {@code <user.home>/.kompile/roles} whatever
+     * project directory it is given, so the class runs against a temporary home
+     * instead of writing test roles into the developer's real one.
+     */
+    @TempDir
+    static Path temporaryHome;
+
+    private static String originalUserHome;
 
     @TempDir
     Path tempDir;
+
+    @BeforeAll
+    static void useTemporaryHome() {
+        originalUserHome = System.getProperty("user.home");
+        System.setProperty("user.home", temporaryHome.toString());
+    }
+
+    @AfterAll
+    static void restoreUserHome() {
+        System.setProperty("user.home", originalUserHome);
+    }
 
     @Test
     @DisplayName("BuiltInRoles should have default roles")
@@ -65,7 +91,6 @@ class RoleSystemTest {
                 .category("testing")
                 .description("A test role")
                 .systemPrompt("You are a test role")
-                .maxSteps(25)
                 .canSpawnSubagents(false)
                 .modelHint("fast")
                 .isBuiltIn(false)
@@ -76,7 +101,6 @@ class RoleSystemTest {
         assertEquals("testing", role.getCategory());
         assertEquals("A test role", role.getDescription());
         assertEquals("You are a test role", role.getSystemPrompt());
-        assertEquals(25, role.getMaxSteps());
         assertFalse(role.isCanSpawnSubagents());
         assertEquals("fast", role.getModelHint());
         assertFalse(role.isBuiltIn());
@@ -116,7 +140,6 @@ class RoleSystemTest {
                 category: testing
                 description: A test role for parsing
                 model: fast
-                max_steps: 20
                 can_spawn: false
                 ---
                 You are a test role for parsing frontmatter and body.
@@ -134,7 +157,6 @@ class RoleSystemTest {
         assertEquals("testing", role.getCategory());
         assertEquals("A test role for parsing", role.getDescription());
         assertEquals("fast", role.getModelHint());
-        assertEquals(20, role.getMaxSteps());
         assertFalse(role.isCanSpawnSubagents());
         assertTrue(role.getSystemPrompt().contains("test role for parsing"));
     }
@@ -277,7 +299,6 @@ class RoleSystemTest {
                 .name("test-role")
                 .displayName("Test Role")
                 .systemPrompt("You are a test")
-                .maxSteps(30)
                 .build();
 
         var agentConfig = role.toAgentConfig();
@@ -286,7 +307,6 @@ class RoleSystemTest {
         assertEquals("test-role", agentConfig.getName());
         assertEquals("Test Role", agentConfig.getDisplayName());
         assertEquals("You are a test", agentConfig.getSystemPrompt());
-        assertEquals(30, agentConfig.getMaxSteps());
     }
 
     @Test

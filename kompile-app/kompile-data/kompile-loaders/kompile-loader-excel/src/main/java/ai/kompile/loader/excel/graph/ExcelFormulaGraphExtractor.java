@@ -16,6 +16,7 @@
 
 package ai.kompile.loader.excel.graph;
 
+import ai.kompile.loader.excel.ExcelCellDates;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.AreaReference;
 import org.apache.poi.ss.util.CellReference;
@@ -223,25 +224,45 @@ public class ExcelFormulaGraphExtractor {
                 .column(colLetter)
                 .row(rowNum);
 
+        CellStyle style = cell.getCellStyle();
+        if (style != null) {
+            builder.numberFormat(style.getDataFormatString());
+            builder.dataFormatIndex((int) style.getDataFormat());
+        }
+
         switch (cell.getCellType()) {
             case FORMULA:
+                FormulaEvaluation evaluation = evaluateFormula(cell);
                 builder.cellType("FORMULA");
                 builder.formula(cell.getCellFormula());
-                builder.displayValue(evaluateForDisplay(cell));
+                builder.displayValue(evaluation.displayValue());
+                builder.rawValue(evaluation.rawValue());
+                builder.evaluatedCellType(evaluation.cellType());
+                builder.evaluatedNumericValue(evaluation.numericValue());
+                builder.formulaError(evaluation.error());
                 break;
             case STRING:
                 builder.cellType("STRING");
                 builder.displayValue(cell.getStringCellValue());
+                builder.rawValue(cell.getStringCellValue());
                 break;
             case NUMERIC:
-                builder.cellType(DateUtil.isCellDateFormatted(cell) ? "DATE" : "NUMERIC");
-                builder.displayValue(DateUtil.isCellDateFormatted(cell)
-                        ? cell.getDateCellValue().toString()
-                        : formatNumeric(cell.getNumericCellValue()));
+                double numeric = cell.getNumericCellValue();
+                boolean numericIsDate = isDateFormatted(cell);
+                builder.cellType(numericIsDate ? "DATE" : "NUMERIC");
+                builder.displayValue(numericIsDate ? ExcelCellDates.format(cell) : formatNumeric(numeric));
+                builder.rawValue(numeric);
                 break;
             case BOOLEAN:
                 builder.cellType("BOOLEAN");
                 builder.displayValue(String.valueOf(cell.getBooleanCellValue()));
+                builder.rawValue(cell.getBooleanCellValue());
+                break;
+            case ERROR:
+                String error = formulaError(cell.getErrorCellValue());
+                builder.cellType("ERROR");
+                builder.displayValue(error);
+                builder.rawValue(error);
                 break;
             case BLANK:
                 // Skip blank cells unless they're referenced by a formula
@@ -278,23 +299,61 @@ public class ExcelFormulaGraphExtractor {
         return builder.build();
     }
 
-    private String evaluateForDisplay(Cell cell) {
-        if (evaluator == null) {
-            return "(unevaluated)";
-        }
+    private FormulaEvaluation evaluateFormula(Cell cell) {
         try {
-            CellValue val = evaluator.evaluate(cell);
-            if (val == null) return "(null)";
-            switch (val.getCellType()) {
-                case STRING: return val.getStringValue();
-                case NUMERIC: return formatNumeric(val.getNumberValue());
-                case BOOLEAN: return String.valueOf(val.getBooleanValue());
-                case ERROR: return "#ERROR";
-                default: return "";
+            if (evaluator != null) {
+                // evaluateFormulaCell (not evaluate) so the freshly computed result is written
+                // back onto the cell itself, not just returned as a detached CellValue.
+                // ExcelCellDates.format(cell) and cachedFormulaEvaluation(cell) below both read
+                // straight off the Cell (that's how ExcelCellDates resolves 1904 windowing and
+                // formula-cache transparently), so a cell that was never previously
+                // evaluated/saved would otherwise still report its stale pre-evaluation cache
+                // (typically 0.0) instead of the value just computed.
+                evaluator.evaluateFormulaCell(cell);
             }
+            return cachedFormulaEvaluation(cell);
         } catch (Exception e) {
-            return "(eval-error)";
+            String message = e.getMessage() == null
+                    ? e.getClass().getSimpleName() : e.getMessage();
+            return new FormulaEvaluation("ERROR", null, null,
+                    "(eval-error)", message);
         }
+    }
+
+    private FormulaEvaluation cachedFormulaEvaluation(Cell cell) {
+        return switch (cell.getCachedFormulaResultType()) {
+            case STRING -> new FormulaEvaluation(
+                    "STRING", cell.getStringCellValue(), null, cell.getStringCellValue(), null);
+            case NUMERIC -> new FormulaEvaluation(
+                    "NUMERIC", cell.getNumericCellValue(), cell.getNumericCellValue(),
+                    isDateFormatted(cell) ? ExcelCellDates.format(cell) : formatNumeric(cell.getNumericCellValue()),
+                    null);
+            case BOOLEAN -> new FormulaEvaluation(
+                    "BOOLEAN", cell.getBooleanCellValue(), null,
+                    String.valueOf(cell.getBooleanCellValue()), null);
+            case ERROR -> {
+                String error = formulaError(cell.getErrorCellValue());
+                yield new FormulaEvaluation("ERROR", error, null, error, error);
+            }
+            case BLANK -> new FormulaEvaluation("BLANK", null, null, "", null);
+            default -> new FormulaEvaluation("UNKNOWN", null, null, "(unevaluated)", null);
+        };
+    }
+
+    private String formulaError(byte errorCode) {
+        try {
+            return FormulaError.forInt(errorCode).getString();
+        } catch (IllegalArgumentException ignored) {
+            return "#ERROR(" + errorCode + ")";
+        }
+    }
+
+    private record FormulaEvaluation(
+            String cellType,
+            Object rawValue,
+            Double numericValue,
+            String displayValue,
+            String error) {
     }
 
     private String formatNumeric(double value) {
@@ -302,6 +361,19 @@ public class ExcelFormulaGraphExtractor {
             return String.valueOf((long) value);
         }
         return String.valueOf(value);
+    }
+
+    /**
+     * {@link DateUtil#isCellDateFormatted(Cell)} reads the cell's numeric value, which throws
+     * for a FORMULA cell whose cached/evaluated result type isn't numeric; treat that as
+     * "not a date" instead of propagating.
+     */
+    private boolean isDateFormatted(Cell cell) {
+        try {
+            return DateUtil.isCellDateFormatted(cell);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

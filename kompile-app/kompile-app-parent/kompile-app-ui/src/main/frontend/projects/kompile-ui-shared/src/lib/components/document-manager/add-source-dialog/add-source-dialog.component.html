@@ -1,0 +1,2092 @@
+<!--
+  ~   Copyright 2025 Kompile Inc.
+  ~
+  ~  Licensed under the Apache License, Version 2.0 (the "License");
+  ~  you may not use this file except in compliance with the License.
+  ~  You may obtain a copy of the License at
+  ~
+  ~  http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~  Unless required by applicable law or agreed to in writing, software
+  ~   distributed under the License is distributed on an "AS IS" BASIS,
+  ~  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~  See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
+
+<div mat-dialog-title class="dialog-header">
+  <span>Add New Document Source</span>
+  <button mat-icon-button (click)="onCancelDialog()" [disabled]="isSubmitting" class="close-button"
+    matTooltip="Close dialog">
+    <mat-icon>close</mat-icon>
+  </button>
+</div>
+
+<mat-progress-bar mode="indeterminate" *ngIf="isSubmitting" class="dialog-progress-bar"></mat-progress-bar>
+
+<mat-dialog-content [formGroup]="addSourceForm" class="add-source-dialog-content">
+  <mat-form-field appearance="outline" class="full-width-field">
+    <mat-label>Processing Loader (Optional)</mat-label>
+    <mat-select formControlName="loaderSelect" [disabled]="isSubmitting">
+      <mat-option value="">Default (System will auto-detect)</mat-option>
+      <mat-option *ngFor="let loader of availableLoaders" [value]="loader.name">
+        {{ loader.name }}
+      </mat-option>
+    </mat-select>
+  </mat-form-field>
+
+  <!-- Composite PDF Loader Option -->
+  <div *ngIf="hasSelectedPdfFiles() && !addSourceForm.get('loaderSelect')?.value" class="composite-loader-section" @expandCollapse>
+    <div class="composite-loader-card">
+      <div class="composite-loader-header">
+        <mat-slide-toggle
+          [(ngModel)]="useCompositePdfLoader"
+          [ngModelOptions]="{standalone: true}"
+          [disabled]="isSubmitting"
+          color="primary"
+          class="composite-toggle">
+          <div class="toggle-content">
+            <mat-icon>compare_arrows</mat-icon>
+            <span class="toggle-label">Auto-Select Best PDF Loader</span>
+          </div>
+        </mat-slide-toggle>
+      </div>
+      <div class="composite-loader-description">
+        <mat-icon class="info-icon">info_outline</mat-icon>
+        <span>
+          Test multiple PDF loaders and automatically use the one that extracts the most content.
+          Recommended for scanned PDFs or documents with complex layouts.
+          <strong>({{ getSelectedPdfCount() }} PDF{{ getSelectedPdfCount() > 1 ? 's' : '' }} selected)</strong>
+        </span>
+      </div>
+    </div>
+  </div>
+
+  <!-- PDF Processing Configuration Section -->
+  <div *ngIf="hasSelectedPdfFiles()" class="pdf-processing-section">
+    <div class="section-header" (click)="togglePdfProcessingSection()">
+      <div class="section-header-left">
+        <mat-icon>picture_as_pdf</mat-icon>
+        <span class="section-title">PDF Processing Configuration</span>
+        <mat-chip class="preset-chip" *ngIf="!showPdfProcessingOptions">
+          {{ pdfProcessingConfig.processingMode }}
+        </mat-chip>
+      </div>
+      <mat-icon class="expand-icon">{{ showPdfProcessingOptions ? 'expand_less' : 'expand_more' }}</mat-icon>
+    </div>
+
+    <div class="pdf-processing-content" *ngIf="showPdfProcessingOptions" [@expandCollapse]>
+      <!-- Processing Mode Selection -->
+      <div class="processing-mode-section">
+        <label class="mode-label">Processing Mode</label>
+        <p class="mode-description-text">Choose how PDF content should be extracted</p>
+        <div class="pdf-mode-cards">
+          <div *ngFor="let mode of pdfProcessingModes" class="pdf-mode-card"
+            [class.mode-selected]="pdfProcessingConfig.processingMode === mode.id"
+            (click)="selectPdfProcessingMode(mode.id)"
+            [class.disabled]="isSubmitting">
+            <mat-icon class="mode-icon">{{ mode.icon }}</mat-icon>
+            <div class="mode-info">
+              <span class="mode-name">{{ mode.name }}</span>
+              <span class="mode-description">{{ mode.description }}</span>
+            </div>
+            <mat-icon class="check-icon" *ngIf="pdfProcessingConfig.processingMode === mode.id">check_circle</mat-icon>
+          </div>
+        </div>
+      </div>
+
+      <!-- Table Extraction Configuration -->
+      <div class="table-extraction-section">
+        <div class="table-extraction-header">
+          <mat-slide-toggle
+            [(ngModel)]="pdfProcessingConfig.extractTables"
+            [ngModelOptions]="{standalone: true}"
+            [disabled]="isSubmitting"
+            (change)="toggleTableExtraction()"
+            color="primary">
+            <div class="toggle-content">
+              <mat-icon>table_chart</mat-icon>
+              <span class="toggle-label">Extract Tables</span>
+            </div>
+          </mat-slide-toggle>
+        </div>
+
+        <div class="table-options" *ngIf="pdfProcessingConfig.extractTables">
+          <label class="options-label">Table Extraction Method</label>
+          <div class="table-method-cards">
+            <div *ngFor="let method of tableExtractionMethods" class="table-method-card"
+              [class.method-selected]="pdfProcessingConfig.tableExtractionMethod === method.id"
+              (click)="selectTableExtractionMethod(method.id)"
+              [class.disabled]="isSubmitting">
+              <mat-icon class="method-icon">{{ method.icon }}</mat-icon>
+              <div class="method-info">
+                <span class="method-name">{{ method.name }}</span>
+                <span class="method-description">{{ method.description }}</span>
+              </div>
+              <mat-icon class="check-icon" *ngIf="pdfProcessingConfig.tableExtractionMethod === method.id">check_circle</mat-icon>
+            </div>
+          </div>
+
+          <!-- Table Storage Mode -->
+          <div class="table-storage-options">
+            <label class="options-label">Table Storage</label>
+            <mat-button-toggle-group
+              [(ngModel)]="pdfProcessingConfig.tableStorageMode"
+              [ngModelOptions]="{standalone: true}"
+              [disabled]="isSubmitting"
+              class="table-storage-toggle">
+              <mat-button-toggle value="INLINE" matTooltip="Tables embedded inline in document text">Inline</mat-button-toggle>
+              <mat-button-toggle value="SEPARATE" matTooltip="Each table as a separate document">Separate</mat-button-toggle>
+              <mat-button-toggle value="BOTH" matTooltip="Both inline and separate documents">Both</mat-button-toggle>
+            </mat-button-toggle-group>
+          </div>
+        </div>
+      </div>
+
+      <!-- VLM Configuration (shown when VLM or AUTO mode is selected) -->
+      <div class="vlm-config-section" *ngIf="shouldShowVlmOptions()">
+        <div class="vlm-header">
+          <mat-icon>smart_toy</mat-icon>
+          <span>Vision-Language Model (VLM) Settings</span>
+        </div>
+
+        <div class="vlm-options-grid">
+          <!-- VLM Model Selection -->
+          <mat-form-field appearance="outline" class="vlm-model-field">
+            <mat-label>VLM Model</mat-label>
+            <mat-select [(ngModel)]="pdfProcessingConfig.vlmModelId" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting || loadingVlmModels">
+              <mat-option *ngIf="loadingVlmModels" disabled>Loading models...</mat-option>
+              <mat-option *ngIf="!loadingVlmModels && availableVlmModels.length === 0" disabled>No VLM models staged</mat-option>
+              <mat-option *ngFor="let model of availableVlmModels" [value]="model.id">
+                {{ model.name }}
+              </mat-option>
+            </mat-select>
+            <mat-hint>Select a staged VLM model from the registry</mat-hint>
+          </mat-form-field>
+
+          <!-- VLM Output Format -->
+          <mat-form-field appearance="outline" class="vlm-format-field">
+            <mat-label>Output Format</mat-label>
+            <mat-select [(ngModel)]="pdfProcessingConfig.vlmOutputFormat" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting">
+              <mat-option value="MARKDOWN">Markdown (Recommended)</mat-option>
+              <mat-option value="DOCTAGS">DocTags (Structured)</mat-option>
+              <mat-option value="JSON">JSON</mat-option>
+              <mat-option value="TEXT">Plain Text</mat-option>
+            </mat-select>
+          </mat-form-field>
+
+          <!-- PDF Render DPI -->
+          <mat-form-field appearance="outline" class="vlm-dpi-field">
+            <mat-label>Render DPI</mat-label>
+            <input matInput type="number" [(ngModel)]="pdfProcessingConfig.pdfRenderDpi"
+              [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting" min="72" max="600">
+            <mat-hint>Higher DPI = better quality, slower processing</mat-hint>
+          </mat-form-field>
+
+          <!-- Max Tokens -->
+          <mat-form-field appearance="outline" class="vlm-tokens-field">
+            <mat-label>Max Tokens</mat-label>
+            <input matInput type="number" [(ngModel)]="pdfProcessingConfig.maxNewTokens"
+              [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting" min="256" max="16384">
+            <mat-hint>Maximum tokens per page extraction</mat-hint>
+          </mat-form-field>
+        </div>
+
+        <!-- VLM Info Box -->
+        <div class="vlm-info-box">
+          <mat-icon>info</mat-icon>
+          <div class="info-content">
+            <strong>VLM Processing:</strong> Vision-Language Models are ideal for:
+            <ul>
+              <li>Scanned documents and images</li>
+              <li>Complex layouts with mixed content</li>
+              <li>Documents where OCR fails to extract properly</li>
+            </ul>
+            Note: VLM processing is slower but provides higher quality extraction for difficult documents.
+          </div>
+        </div>
+      </div>
+
+      <!-- Auto Mode Settings -->
+      <div class="auto-mode-section" *ngIf="pdfProcessingConfig.processingMode === 'AUTO'">
+        <div class="auto-mode-option">
+          <mat-form-field appearance="outline" class="auto-threshold-field">
+            <mat-label>Min Characters Threshold</mat-label>
+            <input matInput type="number" [(ngModel)]="pdfProcessingConfig.autoModeMinCharacters"
+              [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting" min="10" max="1000">
+            <mat-hint>Fall back to VLM if text extraction yields fewer characters</mat-hint>
+          </mat-form-field>
+        </div>
+        <div class="auto-mode-info">
+          <mat-icon>auto_awesome</mat-icon>
+          <span>Auto mode tries text extraction first. If the result contains fewer than {{ pdfProcessingConfig.autoModeMinCharacters }} characters, it automatically switches to VLM processing.</span>
+        </div>
+      </div>
+
+      <!-- Additional Extraction Options -->
+      <div class="extraction-options-section">
+        <label class="options-label">Additional Extraction Options</label>
+        <div class="extraction-toggles">
+          <mat-slide-toggle [(ngModel)]="pdfProcessingConfig.extractMetadata" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting">
+            <mat-icon>info</mat-icon> Extract Metadata
+          </mat-slide-toggle>
+          <mat-slide-toggle [(ngModel)]="pdfProcessingConfig.extractByPage" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting">
+            <mat-icon>pages</mat-icon> Extract by Page
+          </mat-slide-toggle>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Source Type Selection Cards -->
+  <div class="source-type-selector">
+    <label class="source-type-label">Select Source Type</label>
+    <div class="source-type-grid">
+      <!-- Local Sources -->
+      <div class="source-type-card"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'file'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('file')">
+        <mat-icon class="source-icon">cloud_upload</mat-icon>
+        <span class="source-name">Upload File</span>
+        <span class="source-desc">PDF, DOC, TXT, etc.</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'file'">check_circle</mat-icon>
+      </div>
+
+      <div class="source-type-card"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'url'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('url')">
+        <mat-icon class="source-icon">link</mat-icon>
+        <span class="source-name">URL</span>
+        <span class="source-desc">Web page or file</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'url'">check_circle</mat-icon>
+      </div>
+
+      <div class="source-type-card"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'text'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('text')">
+        <mat-icon class="source-icon">content_paste</mat-icon>
+        <span class="source-name">Paste Text</span>
+        <span class="source-desc">Clipboard content</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'text'">check_circle</mat-icon>
+      </div>
+
+      <div class="source-type-card"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'path'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('path')">
+        <mat-icon class="source-icon">folder_open</mat-icon>
+        <span class="source-name">Server Path</span>
+        <span class="source-desc">Directory or index</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'path'">check_circle</mat-icon>
+      </div>
+
+      <!-- Media Sources -->
+      <div class="source-type-card youtube"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'youtube'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('youtube')">
+        <mat-icon class="source-icon">smart_display</mat-icon>
+        <span class="source-name">YouTube</span>
+        <span class="source-desc">Video transcripts</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'youtube'">check_circle</mat-icon>
+      </div>
+
+      <!-- Communication Sources -->
+      <div class="source-type-card discord"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'discord'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('discord')">
+        <mat-icon class="source-icon">forum</mat-icon>
+        <span class="source-name">Discord</span>
+        <span class="source-desc">Channel messages</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'discord'">check_circle</mat-icon>
+      </div>
+
+      <div class="source-type-card slack"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'slack'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('slack')">
+        <mat-icon class="source-icon">chat</mat-icon>
+        <span class="source-name">Slack</span>
+        <span class="source-desc">Channel messages</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'slack'">check_circle</mat-icon>
+      </div>
+
+      <div class="source-type-card slack"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'slack_history'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('slack_history')">
+        <mat-icon class="source-icon">history</mat-icon>
+        <span class="source-name">Slack History</span>
+        <span class="source-desc">Date range export</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'slack_history'">check_circle</mat-icon>
+      </div>
+
+      <!-- Enterprise Sources -->
+      <div class="source-type-card confluence"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'confluence'"
+           [class.disabled]="isSubmitting"
+           (click)="!isSubmitting && addSourceForm.get('sourceType')?.setValue('confluence')">
+        <mat-icon class="source-icon">article</mat-icon>
+        <span class="source-name">Confluence</span>
+        <span class="source-desc">Wiki pages</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'confluence'">check_circle</mat-icon>
+      </div>
+
+      <div class="source-type-card jira"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'jira'"
+           [class.disabled]="isSubmitting || sourceProviderUnavailable('jira')"
+           (click)="!isSubmitting && !sourceProviderUnavailable('jira') && addSourceForm.get('sourceType')?.setValue('jira')">
+        <mat-icon class="source-icon">bug_report</mat-icon>
+        <span class="source-name">Jira</span>
+        <span class="source-desc">Issues and comments</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'jira'">check_circle</mat-icon>
+      </div>
+
+      <div class="source-type-card reddit"
+           [class.selected]="addSourceForm.get('sourceType')?.value === 'reddit'"
+           [class.disabled]="isSubmitting || sourceProviderUnavailable('reddit')"
+           (click)="!isSubmitting && !sourceProviderUnavailable('reddit') && addSourceForm.get('sourceType')?.setValue('reddit')">
+        <mat-icon class="source-icon">forum</mat-icon>
+        <span class="source-name">Reddit</span>
+        <span class="source-desc">Posts and comments</span>
+        <mat-icon class="check-icon" *ngIf="addSourceForm.get('sourceType')?.value === 'reddit'">check_circle</mat-icon>
+      </div>
+    </div>
+  </div>
+
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'path'" class="form-section">
+    <h4>Enter Server Path Details</h4>
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Server Path</mat-label>
+      <input matInput formControlName="pathInput" placeholder="/path/to/server/directory/or/lucene/index" required
+        [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('pathInput')?.valid && addSourceForm.get('pathInput')?.value"
+        color="primary">folder</mat-icon>
+      <mat-error
+        *ngIf="addSourceForm.get('pathInput')?.hasError('required') && addSourceForm.get('pathInput')?.touched">
+        Path is required.
+      </mat-error>
+    </mat-form-field>
+    <div class="path-hint">
+      <mat-icon inline>info</mat-icon> Use this to ingest an existing Lucene index or a large directory on the server.
+    </div>
+  </div>
+
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'file'" class="form-section file-upload-section">
+    <h4>Select Files to Upload</h4>
+
+    <!-- Hidden file input -->
+    <input type="file" multiple (change)="onFileSelectedChange($event)" #fileUploadElement id="dialogInternalFileInput"
+      class="file-input-hidden" [disabled]="isSubmitting">
+
+    <!-- Drag and drop zone -->
+    <div class="drop-zone" [class.drop-zone-active]="isDragOver" [class.drop-zone-disabled]="isSubmitting"
+      [class.drop-zone-has-files]="selectedFiles.length > 0" (click)="triggerFileInput()"
+      (dragover)="onDragOver($event)" (dragleave)="onDragLeave($event)" (drop)="onDrop($event)">
+
+      <div class="drop-zone-content" *ngIf="selectedFiles.length === 0">
+        <div class="drop-zone-icon">
+          <mat-icon>cloud_upload</mat-icon>
+        </div>
+        <div class="drop-zone-text">
+          <span class="drop-zone-primary">Drag and drop files here</span>
+          <span class="drop-zone-secondary">or click to browse</span>
+        </div>
+        <button mat-stroked-button color="primary" type="button" class="drop-zone-button" [disabled]="isSubmitting">
+          <mat-icon>folder_open</mat-icon>
+          Choose Files
+        </button>
+        <div class="drop-zone-hint">
+          Supports PDF, DOC, DOCX, TXT, HTML, and more
+        </div>
+      </div>
+
+      <!-- Files selected view -->
+      <div class="drop-zone-files" *ngIf="selectedFiles.length > 0" (click)="$event.stopPropagation()">
+        <div class="selected-files-header">
+          <mat-icon color="primary">folder</mat-icon>
+          <span>{{ selectedFiles.length }} file(s) selected ({{ getTotalFileSize() }})</span>
+          <button mat-icon-button class="add-more-btn" (click)="triggerFileInput(); $event.stopPropagation()"
+            [disabled]="isSubmitting" matTooltip="Add more files">
+            <mat-icon>add</mat-icon>
+          </button>
+        </div>
+        <div class="selected-files-list">
+          <div *ngFor="let file of selectedFiles; let i = index" class="selected-file-item">
+            <mat-icon class="file-type-icon" [ngClass]="getFileIconClass(file.name)">{{ getFileIcon(file.name)
+              }}</mat-icon>
+            <div class="file-details">
+              <span class="file-name">{{ file.name }}</span>
+              <span class="file-size">{{ formatFileSize(file.size) }}</span>
+            </div>
+            <button mat-icon-button class="remove-file-btn" (click)="removeFile(i); $event.stopPropagation()"
+              [disabled]="isSubmitting" matTooltip="Remove file">
+              <mat-icon>close</mat-icon>
+            </button>
+          </div>
+        </div>
+        <div class="drop-zone-footer">
+          <span class="drop-hint">Drop more files or click + to add</span>
+        </div>
+      </div>
+    </div>
+
+    <mat-error *ngIf="fileErrorMessage && selectedFiles.length === 0" class="file-error-message">{{ fileErrorMessage
+      }}</mat-error>
+  </div>
+
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'url'" class="form-section">
+    <h4>Enter URL Details</h4>
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Document URL</mat-label>
+      <input matInput formControlName="urlInput" placeholder="https://example.com/document.pdf" required
+        [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('urlInput')?.valid && addSourceForm.get('urlInput')?.value"
+        color="primary">link</mat-icon>
+      <mat-error *ngIf="addSourceForm.get('urlInput')?.hasError('required') && addSourceForm.get('urlInput')?.touched">
+        URL is required.
+      </mat-error>
+      <mat-error *ngIf="addSourceForm.get('urlInput')?.hasError('pattern') && addSourceForm.get('urlInput')?.touched">
+        Please enter a valid URL (e.g., http://example.com).
+      </mat-error>
+    </mat-form-field>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Optional: Desired File Name (if downloaded)</mat-label>
+      <input matInput formControlName="fileNameInput" placeholder="e.g., my-document.html" [disabled]="isSubmitting">
+    </mat-form-field>
+
+    <mat-checkbox formControlName="convertToMarkdown" class="markdown-convert-checkbox" [disabled]="isSubmitting">
+      Convert to Markdown before indexing
+      <mat-icon matTooltip="Stores a Markdown copy in the source browser and indexes the Markdown version when possible" class="info-icon">
+        info_outline
+      </mat-icon>
+    </mat-checkbox>
+  </div>
+
+  <!-- Text/Clipboard Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'text'" class="form-section text-section">
+    <h4>
+      <mat-icon class="section-icon">content_paste</mat-icon>
+      Paste or Enter Text
+    </h4>
+    <p class="section-description">
+      Paste text content directly from your clipboard or type/paste text manually. This is ideal for quick text snippets, notes, or content copied from other applications.
+    </p>
+
+    <!-- Paste from Clipboard Button - Large and touch-friendly for mobile -->
+    <div class="paste-button-container">
+      <button mat-flat-button color="primary" type="button" class="paste-clipboard-btn"
+        (click)="pasteFromClipboard()" [disabled]="isSubmitting || isPasting">
+        <mat-icon>{{ isPasting ? 'hourglass_empty' : 'content_paste_go' }}</mat-icon>
+        <span>{{ isPasting ? 'Reading Clipboard...' : 'Paste from Clipboard' }}</span>
+      </button>
+      <span class="paste-hint">Tap to paste text from your clipboard</span>
+    </div>
+
+    <!-- Clipboard Error Message -->
+    <div class="clipboard-error" *ngIf="clipboardError">
+      <mat-icon>error_outline</mat-icon>
+      <span>{{ clipboardError }}</span>
+    </div>
+
+    <!-- Text Name Field (Optional) -->
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Source Name (Optional)</mat-label>
+      <input matInput formControlName="textSourceName" placeholder="e.g., Meeting Notes, Research Summary"
+        [disabled]="isSubmitting">
+      <mat-hint>Give this text a descriptive name for easier identification</mat-hint>
+    </mat-form-field>
+
+    <!-- Text Input Area -->
+    <mat-form-field appearance="outline" class="full-width-field text-input-field">
+      <mat-label>Text Content</mat-label>
+      <textarea matInput formControlName="textInput"
+        placeholder="Paste or type your text content here...&#10;&#10;You can also use the 'Paste from Clipboard' button above for easier pasting on mobile devices."
+        rows="10" [disabled]="isSubmitting" cdkTextareaAutosize cdkAutosizeMinRows="6" cdkAutosizeMaxRows="20"></textarea>
+      <mat-error *ngIf="addSourceForm.get('textInput')?.hasError('required') && addSourceForm.get('textInput')?.touched">
+        Text content is required.
+      </mat-error>
+    </mat-form-field>
+
+    <!-- Text Stats -->
+    <div class="text-stats" *ngIf="getTextCharacterCount() > 0">
+      <div class="stat-item">
+        <mat-icon>text_fields</mat-icon>
+        <span>{{ getTextCharacterCount().toLocaleString() }} characters</span>
+      </div>
+      <div class="stat-item">
+        <mat-icon>notes</mat-icon>
+        <span>{{ getTextWordCount().toLocaleString() }} words</span>
+      </div>
+      <button mat-icon-button class="clear-text-btn" (click)="clearTextInput()" [disabled]="isSubmitting"
+        matTooltip="Clear text">
+        <mat-icon>clear</mat-icon>
+      </button>
+    </div>
+
+    <!-- Mobile-friendly info box -->
+    <div class="text-info-box">
+      <mat-icon>info</mat-icon>
+      <div class="info-content">
+        <strong>Tips:</strong>
+        <ul>
+          <li>On mobile: Use the "Paste from Clipboard" button for easier pasting</li>
+          <li>On desktop: You can also use Ctrl+V (or Cmd+V) directly in the text area</li>
+          <li>Large texts will be automatically chunked for optimal indexing</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- YouTube Transcript Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'youtube'" class="form-section youtube-section">
+    <h4>
+      <mat-icon class="section-icon">smart_display</mat-icon>
+      YouTube Transcript
+    </h4>
+    <p class="section-description">
+      Extract and index transcripts/captions from YouTube videos. The transcript will be fetched automatically from
+      YouTube's caption system.
+    </p>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>YouTube Video URL</mat-label>
+      <input matInput formControlName="youtubeUrl"
+        placeholder="https://www.youtube.com/watch?v=VIDEO_ID or youtu.be/VIDEO_ID" required [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('youtubeUrl')?.valid && addSourceForm.get('youtubeUrl')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>Supports youtube.com/watch?v=, youtu.be/, and embed URLs</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('youtubeUrl')?.hasError('required') && addSourceForm.get('youtubeUrl')?.touched">
+        YouTube URL is required.
+      </mat-error>
+      <mat-error
+        *ngIf="addSourceForm.get('youtubeUrl')?.hasError('pattern') && addSourceForm.get('youtubeUrl')?.touched">
+        Please enter a valid YouTube URL.
+      </mat-error>
+    </mat-form-field>
+
+    <div class="youtube-options">
+      <mat-form-field appearance="outline" class="language-field">
+        <mat-label>Preferred Language</mat-label>
+        <mat-select formControlName="youtubeLanguage" [disabled]="isSubmitting">
+          <mat-option *ngFor="let lang of youtubeLanguages" [value]="lang.code">
+            {{ lang.name }} ({{ lang.code }})
+          </mat-option>
+        </mat-select>
+        <mat-hint>If available, transcript in this language will be fetched</mat-hint>
+      </mat-form-field>
+
+      <mat-checkbox formControlName="saveTranscriptFile" class="save-transcript-checkbox" [disabled]="isSubmitting">
+        Save transcript file
+        <mat-icon matTooltip="Save the transcript as a text file for processing and indexing" class="info-icon">
+          info_outline
+        </mat-icon>
+      </mat-checkbox>
+    </div>
+
+    <div class="youtube-info-box">
+      <mat-icon>info</mat-icon>
+      <div class="info-content">
+        <strong>Note:</strong> YouTube transcript extraction works best with videos that have:
+        <ul>
+          <li>Auto-generated captions (most videos)</li>
+          <li>Manually added subtitles</li>
+          <li>Community-contributed captions</li>
+        </ul>
+        Videos without any captions cannot have transcripts extracted.
+      </div>
+    </div>
+  </div>
+
+  <!-- Discord Messages Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'discord'" class="form-section discord-section">
+    <h4>
+      <mat-icon class="section-icon">forum</mat-icon>
+      Discord Messages
+    </h4>
+    <p class="section-description">
+      Import messages from a Discord server or channel. Requires a Discord bot token with message read permissions.
+    </p>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Server ID</mat-label>
+      <input matInput formControlName="discordServerId"
+        placeholder="Enter Discord server (guild) ID" required [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('discordServerId')?.valid && addSourceForm.get('discordServerId')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>Right-click server > Copy Server ID (enable Developer Mode in settings)</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('discordServerId')?.hasError('required') && addSourceForm.get('discordServerId')?.touched">
+        Server ID is required.
+      </mat-error>
+      <mat-error
+        *ngIf="addSourceForm.get('discordServerId')?.hasError('pattern') && addSourceForm.get('discordServerId')?.touched">
+        Please enter a valid Discord ID (17-19 digits).
+      </mat-error>
+    </mat-form-field>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Channel ID (Optional)</mat-label>
+      <input matInput formControlName="discordChannelId"
+        placeholder="Enter specific channel ID (optional)" [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('discordChannelId')?.valid && addSourceForm.get('discordChannelId')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>Leave empty to fetch from all accessible channels</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('discordChannelId')?.hasError('pattern') && addSourceForm.get('discordChannelId')?.touched">
+        Please enter a valid Discord ID (17-19 digits).
+      </mat-error>
+    </mat-form-field>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Bot Token</mat-label>
+      <input matInput formControlName="discordBotToken" type="password"
+        placeholder="Enter your Discord bot token" required [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('discordBotToken')?.valid && addSourceForm.get('discordBotToken')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>Bot must have MESSAGE_CONTENT and READ_MESSAGE_HISTORY intents</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('discordBotToken')?.hasError('required') && addSourceForm.get('discordBotToken')?.touched">
+        Bot token is required.
+      </mat-error>
+    </mat-form-field>
+
+    <div class="discord-options">
+      <mat-form-field appearance="outline" class="message-limit-field">
+        <mat-label>Message Limit</mat-label>
+        <mat-select formControlName="discordMessageLimit" [disabled]="isSubmitting">
+          <mat-option *ngFor="let limit of discordMessageLimitOptions" [value]="limit.value">
+            {{ limit.label }}
+          </mat-option>
+        </mat-select>
+        <mat-hint>Maximum number of messages to fetch per channel</mat-hint>
+      </mat-form-field>
+
+      <div class="discord-toggles">
+        <mat-checkbox formControlName="discordIncludeThreads" [disabled]="isSubmitting">
+          Include thread messages
+          <mat-icon matTooltip="Also fetch messages from thread conversations" class="info-icon">
+            info_outline
+          </mat-icon>
+        </mat-checkbox>
+
+        <mat-checkbox formControlName="saveDiscordMessages" [disabled]="isSubmitting">
+          Save messages file
+          <mat-icon matTooltip="Save the fetched messages as a file for processing" class="info-icon">
+            info_outline
+          </mat-icon>
+        </mat-checkbox>
+      </div>
+    </div>
+
+    <div class="discord-info-box">
+      <mat-icon>info</mat-icon>
+      <div class="info-content">
+        <strong>Setup Instructions:</strong>
+        <ol>
+          <li>Create a bot at <a href="https://discord.com/developers/applications" target="_blank">Discord Developer Portal</a></li>
+          <li>Enable MESSAGE_CONTENT and SERVER_MEMBERS intents</li>
+          <li>Invite the bot to your server with Read Message History permissions</li>
+          <li>Copy the bot token from the Bot settings page</li>
+        </ol>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slack Channel Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'slack'" class="form-section slack-section">
+    <h4>
+      <mat-icon class="section-icon">chat</mat-icon>
+      Slack Channel Messages
+    </h4>
+    <p class="section-description">
+      Import messages from a Slack channel. Requires a Slack Bot OAuth token with the channels:history scope.
+    </p>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Channel ID or Name</mat-label>
+      <input matInput formControlName="slackChannelId"
+        placeholder="Enter channel ID (e.g., C01234567) or #channel-name" required [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('slackChannelId')?.valid && addSourceForm.get('slackChannelId')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>Channel ID starts with C (public) or G (private)</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('slackChannelId')?.hasError('required') && addSourceForm.get('slackChannelId')?.touched">
+        Channel ID or name is required.
+      </mat-error>
+    </mat-form-field>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Bot OAuth Token (Optional)</mat-label>
+      <input matInput formControlName="slackToken" type="password"
+        placeholder="xoxb-your-token (uses connected Slack OAuth if empty)" [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('slackToken')?.value" color="primary">check_circle</mat-icon>
+      <mat-hint>Leave empty to use the encrypted Slack OAuth connection</mat-hint>
+    </mat-form-field>
+
+    <div class="slack-options">
+      <mat-form-field appearance="outline" class="message-limit-field">
+        <mat-label>Message Limit</mat-label>
+        <input matInput type="number" formControlName="slackMessageLimit"
+          [disabled]="isSubmitting" min="1" max="10000">
+        <mat-hint>Maximum messages to fetch (default: 100)</mat-hint>
+      </mat-form-field>
+
+      <div class="slack-toggles">
+        <mat-checkbox formControlName="slackIncludeThreads" [disabled]="isSubmitting">
+          Include thread replies
+          <mat-icon matTooltip="Also fetch messages from thread conversations" class="info-icon">
+            info_outline
+          </mat-icon>
+        </mat-checkbox>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slack History Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'slack_history'" class="form-section slack-section">
+    <h4>
+      <mat-icon class="section-icon">history</mat-icon>
+      Slack Message History
+    </h4>
+    <p class="section-description">
+      Import historical messages from Slack channels with date range filtering. Supports multiple channels.
+    </p>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Channel ID(s) or Name(s)</mat-label>
+      <input matInput formControlName="slackChannelId"
+        placeholder="Enter channel IDs or names (comma-separated for multiple)" required [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('slackChannelId')?.valid && addSourceForm.get('slackChannelId')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>e.g., #general, #engineering or C01234567, C07654321</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('slackChannelId')?.hasError('required') && addSourceForm.get('slackChannelId')?.touched">
+        At least one channel is required.
+      </mat-error>
+    </mat-form-field>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Bot OAuth Token (Optional)</mat-label>
+      <input matInput formControlName="slackToken" type="password"
+        placeholder="xoxb-your-token (uses connected Slack OAuth if empty)" [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('slackToken')?.value" color="primary">check_circle</mat-icon>
+      <mat-hint>Leave empty to use the encrypted Slack OAuth connection</mat-hint>
+    </mat-form-field>
+
+    <div class="slack-date-range">
+      <mat-form-field appearance="outline" class="date-field">
+        <mat-label>Days Back</mat-label>
+        <input matInput type="number" formControlName="slackDaysBack"
+          [disabled]="isSubmitting" min="1" max="365">
+        <mat-hint>Load messages from the last N days</mat-hint>
+      </mat-form-field>
+
+      <span class="date-separator">or specify dates:</span>
+
+      <mat-form-field appearance="outline" class="date-field">
+        <mat-label>Start Date</mat-label>
+        <input matInput formControlName="slackStartDate" type="date" [disabled]="isSubmitting">
+      </mat-form-field>
+
+      <mat-form-field appearance="outline" class="date-field">
+        <mat-label>End Date</mat-label>
+        <input matInput formControlName="slackEndDate" type="date" [disabled]="isSubmitting">
+      </mat-form-field>
+    </div>
+
+    <div class="slack-options">
+      <mat-form-field appearance="outline" class="message-limit-field">
+        <mat-label>Max Messages per Channel</mat-label>
+        <input matInput type="number" formControlName="slackMessageLimit"
+          [disabled]="isSubmitting" min="0" max="100000">
+        <mat-hint>0 = unlimited</mat-hint>
+      </mat-form-field>
+
+      <div class="slack-toggles">
+        <mat-checkbox formControlName="slackIncludeThreads" [disabled]="isSubmitting">
+          Include thread replies
+          <mat-icon matTooltip="Also fetch messages from thread conversations" class="info-icon">
+            info_outline
+          </mat-icon>
+        </mat-checkbox>
+
+        <mat-checkbox formControlName="slackLoadAllChannels" [disabled]="isSubmitting">
+          Load from all accessible channels
+          <mat-icon matTooltip="Ignore the channel list above and load from all channels the bot can access" class="info-icon">
+            info_outline
+          </mat-icon>
+        </mat-checkbox>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confluence Pages Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'confluence'" class="form-section confluence-section">
+    <h4>
+      <mat-icon class="section-icon">article</mat-icon>
+      Confluence Pages
+    </h4>
+    <p class="section-description">
+      Import pages from your Confluence workspace. Leave the email and API token empty to use the
+      Atlassian OAuth connection configured through <code>kompile auth source login atlassian</code>.
+    </p>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Confluence Base URL</mat-label>
+      <input matInput formControlName="confluenceBaseUrl"
+        placeholder="https://your-domain.atlassian.net/wiki" required [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('confluenceBaseUrl')?.valid && addSourceForm.get('confluenceBaseUrl')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>Your Confluence Cloud or Server URL (e.g., https://company.atlassian.net/wiki)</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('confluenceBaseUrl')?.hasError('required') && addSourceForm.get('confluenceBaseUrl')?.touched">
+        Confluence URL is required.
+      </mat-error>
+      <mat-error
+        *ngIf="addSourceForm.get('confluenceBaseUrl')?.hasError('pattern') && addSourceForm.get('confluenceBaseUrl')?.touched">
+        Please enter a valid URL starting with http:// or https://
+      </mat-error>
+    </mat-form-field>
+
+    <div class="confluence-auth-row">
+      <mat-form-field appearance="outline" class="email-field">
+        <mat-label>Email Address (API token auth)</mat-label>
+        <input matInput formControlName="confluenceEmail" type="email"
+          placeholder="Optional when OAuth is connected" [disabled]="isSubmitting">
+        <mat-icon matSuffix>email</mat-icon>
+        <mat-error
+          *ngIf="addSourceForm.get('confluenceEmail')?.hasError('email') && addSourceForm.get('confluenceEmail')?.touched">
+          Please enter a valid email address.
+        </mat-error>
+      </mat-form-field>
+
+      <mat-form-field appearance="outline" class="token-field">
+        <mat-label>API Token (optional)</mat-label>
+        <input matInput formControlName="confluenceApiToken" type="password"
+          placeholder="Optional when OAuth is connected" [disabled]="isSubmitting">
+        <mat-icon matSuffix>vpn_key</mat-icon>
+      </mat-form-field>
+    </div>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Space Key</mat-label>
+      <input matInput formControlName="confluenceSpaceKey"
+        placeholder="e.g., TEAM, DEV, DOCS" required [disabled]="isSubmitting">
+      <mat-icon matSuffix>folder_special</mat-icon>
+      <mat-hint>The key of the Confluence space to import (found in the space URL)</mat-hint>
+      <mat-error
+        *ngIf="addSourceForm.get('confluenceSpaceKey')?.hasError('required') && addSourceForm.get('confluenceSpaceKey')?.touched">
+        Space key is required.
+      </mat-error>
+    </mat-form-field>
+
+    <div class="confluence-options">
+      <mat-checkbox formControlName="confluenceIncludeChildren" [disabled]="isSubmitting">
+        Include child pages
+        <mat-icon matTooltip="Recursively import all child pages under the space" class="info-icon">
+          info_outline
+        </mat-icon>
+      </mat-checkbox>
+
+      <mat-checkbox formControlName="confluenceIncludeAttachments" [disabled]="isSubmitting">
+        Include attachments
+        <mat-icon matTooltip="Also import file attachments from pages (PDFs, images, etc.)" class="info-icon">
+          info_outline
+        </mat-icon>
+      </mat-checkbox>
+    </div>
+
+    <div class="confluence-info-box">
+      <mat-icon>info</mat-icon>
+      <div class="info-content">
+        <strong>Getting an API Token:</strong>
+        <ol>
+          <li>Go to <a href="https://id.atlassian.com/manage-profile/security/api-tokens" target="_blank">Atlassian API Tokens</a></li>
+          <li>Click "Create API token"</li>
+          <li>Give it a name and copy the generated token</li>
+        </ol>
+        <strong>Note:</strong> The token is tied to your Atlassian account and provides access to spaces you have permission to view.
+      </div>
+    </div>
+  </div>
+
+  <!-- Jira Issues Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'jira'" class="form-section confluence-section">
+    <h4>
+      <mat-icon class="section-icon">bug_report</mat-icon>
+      Jira Issues
+    </h4>
+    <p class="section-description">
+      Import Jira Cloud issues, descriptions, comments, and attachment links. Leave email and API token empty
+      to use the Atlassian OAuth connection managed by Kompile Auth.
+    </p>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Jira Base URL</mat-label>
+      <input matInput formControlName="jiraBaseUrl"
+        placeholder="https://your-domain.atlassian.net" required [disabled]="isSubmitting">
+      <mat-icon matSuffix *ngIf="addSourceForm.get('jiraBaseUrl')?.valid && addSourceForm.get('jiraBaseUrl')?.value"
+        color="primary">check_circle</mat-icon>
+      <mat-hint>The HTTPS root of the matching *.atlassian.net OAuth cloud resource</mat-hint>
+      <mat-error *ngIf="addSourceForm.get('jiraBaseUrl')?.hasError('required') && addSourceForm.get('jiraBaseUrl')?.touched">
+        Jira URL is required.
+      </mat-error>
+      <mat-error *ngIf="addSourceForm.get('jiraBaseUrl')?.hasError('pattern') && addSourceForm.get('jiraBaseUrl')?.touched">
+        Enter an HTTPS Jira Cloud root such as https://company.atlassian.net
+      </mat-error>
+    </mat-form-field>
+
+    <div class="confluence-auth-row">
+      <mat-form-field appearance="outline" class="email-field">
+        <mat-label>Email Address (API token auth)</mat-label>
+        <input matInput formControlName="jiraEmail" type="email"
+          placeholder="Optional when OAuth is connected" [disabled]="isSubmitting">
+        <mat-icon matSuffix>email</mat-icon>
+        <mat-error *ngIf="addSourceForm.get('jiraEmail')?.hasError('email') && addSourceForm.get('jiraEmail')?.touched">
+          Enter a valid email address.
+        </mat-error>
+      </mat-form-field>
+
+      <mat-form-field appearance="outline" class="token-field">
+        <mat-label>API Token (optional)</mat-label>
+        <input matInput formControlName="jiraApiToken" type="password"
+          placeholder="Optional when OAuth is connected" [disabled]="isSubmitting">
+        <mat-icon matSuffix>vpn_key</mat-icon>
+      </mat-form-field>
+    </div>
+
+    <div class="confluence-auth-row">
+      <mat-form-field appearance="outline" class="email-field">
+        <mat-label>Project Key (optional)</mat-label>
+        <input matInput formControlName="jiraProjectKey" placeholder="APP" [disabled]="isSubmitting">
+        <mat-icon matSuffix>folder_special</mat-icon>
+        <mat-hint>Used when no custom JQL is supplied</mat-hint>
+        <mat-error *ngIf="addSourceForm.get('jiraProjectKey')?.hasError('pattern') && addSourceForm.get('jiraProjectKey')?.touched">
+          Use a letter followed by letters, numbers, or underscores.
+        </mat-error>
+      </mat-form-field>
+
+      <mat-form-field appearance="outline" class="token-field">
+        <mat-label>Maximum Issues</mat-label>
+        <input matInput type="number" formControlName="jiraMaxIssues" min="1" max="10000" [disabled]="isSubmitting">
+        <mat-hint>1–10,000 issues</mat-hint>
+      </mat-form-field>
+    </div>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>JQL Query (optional)</mat-label>
+      <textarea matInput formControlName="jiraJql" rows="3"
+        placeholder="project = APP AND updated >= -30d ORDER BY updated DESC" [disabled]="isSubmitting"></textarea>
+      <mat-hint>Overrides the project-key filter. Leave both filters empty to import the most recently updated issues.</mat-hint>
+    </mat-form-field>
+
+    <div class="confluence-options">
+      <mat-checkbox formControlName="jiraIncludeComments" [disabled]="isSubmitting">Include comments</mat-checkbox>
+      <mat-checkbox formControlName="jiraIncludeAttachments" [disabled]="isSubmitting">Include attachment links</mat-checkbox>
+    </div>
+
+    <div class="confluence-info-box">
+      <mat-icon>verified_user</mat-icon>
+      <div class="info-content">
+        Connect once with <code>kompile auth source login atlassian</code>. For API-token authentication,
+        credentials are sent only to the crawl service and are removed before document metadata is persisted.
+      </div>
+    </div>
+  </div>
+
+  <!-- Reddit Posts Section -->
+  <div *ngIf="addSourceForm.get('sourceType')?.value === 'reddit'" class="form-section confluence-section">
+    <h4>
+      <mat-icon class="section-icon">forum</mat-icon>
+      Reddit Posts and Comments
+    </h4>
+    <p class="section-description">
+      Import posts from a subreddit and optionally include bounded comment threads. Reddit browser ingestion
+      uses the encrypted OAuth connection managed by Kompile Auth; raw access tokens are never entered here.
+    </p>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Subreddit</mat-label>
+      <input matInput formControlName="redditSubreddit" placeholder="programming or r/programming" required
+        [disabled]="isSubmitting">
+      <mat-icon matSuffix>tag</mat-icon>
+      <mat-error *ngIf="addSourceForm.get('redditSubreddit')?.hasError('required') && addSourceForm.get('redditSubreddit')?.touched">
+        Subreddit is required.
+      </mat-error>
+      <mat-error *ngIf="addSourceForm.get('redditSubreddit')?.hasError('pattern') && addSourceForm.get('redditSubreddit')?.touched">
+        Enter a subreddit name, r/name, or a reddit.com/r/name URL.
+      </mat-error>
+    </mat-form-field>
+
+    <div class="confluence-auth-row">
+      <mat-form-field appearance="outline" class="email-field">
+        <mat-label>Sort By</mat-label>
+        <mat-select formControlName="redditSortType" [disabled]="isSubmitting">
+          <mat-option value="hot">Hot</mat-option>
+          <mat-option value="new">New</mat-option>
+          <mat-option value="top">Top</mat-option>
+          <mat-option value="rising">Rising</mat-option>
+          <mat-option value="controversial">Controversial</mat-option>
+        </mat-select>
+      </mat-form-field>
+
+      <mat-form-field appearance="outline" class="token-field">
+        <mat-label>Time Period</mat-label>
+        <mat-select formControlName="redditTimePeriod" [disabled]="isSubmitting">
+          <mat-option value="hour">Past hour</mat-option>
+          <mat-option value="day">Past day</mat-option>
+          <mat-option value="week">Past week</mat-option>
+          <mat-option value="month">Past month</mat-option>
+          <mat-option value="year">Past year</mat-option>
+          <mat-option value="all">All time</mat-option>
+        </mat-select>
+      </mat-form-field>
+    </div>
+
+    <div class="confluence-auth-row">
+      <mat-form-field appearance="outline" class="email-field">
+        <mat-label>Maximum Posts</mat-label>
+        <input matInput type="number" formControlName="redditPostLimit" min="1" max="1000" [disabled]="isSubmitting">
+      </mat-form-field>
+
+      <mat-form-field appearance="outline" class="token-field">
+        <mat-label>Minimum Score</mat-label>
+        <input matInput type="number" formControlName="redditMinScore" min="0" [disabled]="isSubmitting">
+      </mat-form-field>
+    </div>
+
+    <mat-form-field appearance="outline" class="full-width-field">
+      <mat-label>Search within subreddit (optional)</mat-label>
+      <input matInput formControlName="redditSearchQuery" placeholder="vector databases" [disabled]="isSubmitting">
+    </mat-form-field>
+
+    <div class="confluence-auth-row" *ngIf="addSourceForm.get('redditIncludeComments')?.value">
+      <mat-form-field appearance="outline" class="email-field">
+        <mat-label>Comment Depth</mat-label>
+        <input matInput type="number" formControlName="redditCommentDepth" min="1" max="10" [disabled]="isSubmitting">
+      </mat-form-field>
+      <mat-form-field appearance="outline" class="token-field">
+        <mat-label>Comments per Post</mat-label>
+        <input matInput type="number" formControlName="redditCommentLimit" min="0" max="500" [disabled]="isSubmitting">
+        <mat-hint>0 disables comment loading</mat-hint>
+      </mat-form-field>
+    </div>
+
+    <div class="confluence-options">
+      <mat-checkbox formControlName="redditIncludeComments" [disabled]="isSubmitting">Include comments</mat-checkbox>
+      <mat-checkbox formControlName="redditIncludeNsfw" [disabled]="isSubmitting">Include NSFW posts</mat-checkbox>
+    </div>
+
+    <div class="confluence-info-box">
+      <mat-icon>verified_user</mat-icon>
+      <div class="info-content">
+        <ng-container *ngIf="sourceProviderRequiresAuth('reddit'); else redditConnected">
+          <strong>Reddit OAuth is not connected.</strong> Configure it with
+          <code>kompile auth source configure-oauth reddit</code> and
+          <code>kompile auth source login reddit</code>, or use the equivalent Connections screen.
+          Submission remains disabled until the connection is ready.
+        </ng-container>
+        <ng-template #redditConnected>
+          Reddit OAuth is connected. Kompile requests only the identity and read scopes needed for ingestion.
+        </ng-template>
+      </div>
+    </div>
+  </div>
+
+  <!-- Document Analysis & Recommendations -->
+  <div class="recommendations-section" *ngIf="documentAnalysis && getVisibleRecommendations().length > 0">
+    <div class="recommendations-header">
+      <mat-icon>lightbulb</mat-icon>
+      <span>Recommendations</span>
+      <button mat-icon-button class="collapse-btn" (click)="showRecommendations = !showRecommendations">
+        <mat-icon>{{ showRecommendations ? 'expand_less' : 'expand_more' }}</mat-icon>
+      </button>
+    </div>
+
+    <div class="recommendations-list" *ngIf="showRecommendations" [@expandCollapse]>
+      <div *ngFor="let rec of getVisibleRecommendations()" class="recommendation-card"
+        [class.rec-critical]="rec.severity === 'critical'" [class.rec-warning]="rec.severity === 'warning'"
+        [class.rec-suggestion]="rec.severity === 'suggestion'" [class.rec-info]="rec.severity === 'info'">
+        <mat-icon class="rec-icon">{{ rec.icon }}</mat-icon>
+        <div class="rec-content">
+          <div class="rec-title">{{ rec.title }}</div>
+          <div class="rec-description">{{ rec.description }}</div>
+        </div>
+        <div class="rec-actions">
+          <button *ngIf="rec.action" mat-stroked-button color="primary" class="rec-apply-btn"
+            (click)="applyRecommendation(rec)" [disabled]="isSubmitting">
+            {{ rec.action.label }}
+          </button>
+          <button mat-icon-button class="rec-dismiss-btn" (click)="dismissRecommendation(rec.id)" matTooltip="Dismiss">
+            <mat-icon>close</mat-icon>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Document Analysis Summary -->
+  <div class="analysis-summary" *ngIf="documentAnalysis">
+    <div class="analysis-row">
+      <div class="analysis-item">
+        <mat-icon>folder</mat-icon>
+        <span class="analysis-label">Files:</span>
+        <span class="analysis-value">{{ documentAnalysis.fileCount }}</span>
+      </div>
+      <div class="analysis-item">
+        <mat-icon>storage</mat-icon>
+        <span class="analysis-label">Total:</span>
+        <span class="analysis-value">{{ getTotalFileSize() }}</span>
+      </div>
+      <div class="analysis-item">
+        <mat-icon>layers</mat-icon>
+        <span class="analysis-label">Est. chunks:</span>
+        <span class="analysis-value">{{ documentAnalysis.estimatedChunks.toLocaleString() }}</span>
+      </div>
+      <div class="analysis-item">
+        <mat-icon>schedule</mat-icon>
+        <span class="analysis-label">Est. time:</span>
+        <span class="analysis-value">{{ documentAnalysis.estimatedProcessingTime }}</span>
+      </div>
+    </div>
+    <div class="memory-warning" *ngIf="documentAnalysis.memoryWarning">
+      <mat-icon>warning</mat-icon>
+      <span>Large file(s) detected. Consider enabling streaming mode for better stability.</span>
+    </div>
+  </div>
+
+  <!-- Batch Size Recommendations Section -->
+  <div class="batch-recommendations-section" *ngIf="documentAnalysis">
+    <div class="section-header" (click)="toggleBatchRecommendations()">
+      <div class="section-header-left">
+        <mat-icon>memory</mat-icon>
+        <span class="section-title">Batch Size Recommendations</span>
+        <span class="batch-type-badge model-badge">NDArray</span>
+      </div>
+      <mat-icon class="expand-icon">{{ showBatchRecommendations ? 'expand_less' : 'expand_more' }}</mat-icon>
+    </div>
+
+    <div class="batch-recommendations-content" *ngIf="showBatchRecommendations" [@expandCollapse]>
+      <div class="batch-info-banner">
+        <mat-icon>info_outline</mat-icon>
+        <div class="batch-info-text">
+          <strong>Embedding Batch Size</strong> controls how many text chunks are processed together
+          in a single forward pass through the neural network. Larger batches increase throughput but use more memory.
+        </div>
+      </div>
+
+      <div class="batch-recommendation-grid">
+        <!-- System Memory Info -->
+        <div class="batch-rec-card">
+          <div class="batch-rec-header">
+            <mat-icon>developer_board</mat-icon>
+            <span>System RAM</span>
+          </div>
+          <div class="batch-rec-value" [ngClass]="getMemoryTierClass()">
+            {{ (systemMemoryMB / 1024).toFixed(1) }} GB
+          </div>
+          <div class="batch-rec-label">{{ getMemoryTierLabel() }}</div>
+        </div>
+
+        <!-- GPU Memory Info (only shown when using CUDA) -->
+        <div class="batch-rec-card" *ngIf="isGpuBackend" [class.gpu-constrained]="isGpuConstrained">
+          <div class="batch-rec-header">
+            <mat-icon>memory</mat-icon>
+            <span>GPU VRAM</span>
+            <span class="batch-type-badge gpu-badge" *ngIf="isGpuConstrained">Limiting</span>
+          </div>
+          <div class="batch-rec-value" [ngClass]="getGpuMemoryTierClass()">
+            {{ (gpuFreeMemoryMB / 1024).toFixed(1) }} / {{ (gpuTotalMemoryMB / 1024).toFixed(1) }} GB
+          </div>
+          <div class="batch-rec-label">{{ getGpuMemoryTierLabel() }}</div>
+          <div class="gpu-device-name" *ngIf="currentGpuDevice?.name">
+            {{ currentGpuDevice?.name }}
+          </div>
+        </div>
+
+        <!-- CPU Mode indicator (when not using GPU) -->
+        <div class="batch-rec-card" *ngIf="!isGpuBackend">
+          <div class="batch-rec-header">
+            <mat-icon>memory</mat-icon>
+            <span>Compute</span>
+          </div>
+          <div class="batch-rec-value cpu-mode">
+            CPU
+          </div>
+          <div class="batch-rec-label">CPU Backend Active</div>
+        </div>
+
+        <!-- Workload Assessment -->
+        <div class="batch-rec-card">
+          <div class="batch-rec-header">
+            <mat-icon>assessment</mat-icon>
+            <span>Workload</span>
+          </div>
+          <div class="batch-rec-value">
+            {{ documentAnalysis.estimatedChunks.toLocaleString() }}
+          </div>
+          <div class="batch-rec-label">{{ getWorkloadDescription() }}</div>
+        </div>
+
+        <!-- Recommended Embedding Batch -->
+        <div class="batch-rec-card recommended">
+          <div class="batch-rec-header">
+            <mat-icon>auto_awesome</mat-icon>
+            <span>Recommended</span>
+          </div>
+          <div class="batch-rec-value highlight">
+            {{ embeddingBatchSize }}
+          </div>
+          <div class="batch-rec-label">Embedding Batch Size</div>
+          <div class="constraint-info" *ngIf="isGpuBackend">
+            {{ isGpuConstrained ? 'GPU-constrained' : 'RAM-based' }}
+          </div>
+        </div>
+
+        <!-- Index Batch (from large doc config) -->
+        <div class="batch-rec-card">
+          <div class="batch-rec-header">
+            <mat-icon>storage</mat-icon>
+            <span>Index Batch</span>
+            <span class="batch-type-badge storage-badge">Storage</span>
+          </div>
+          <div class="batch-rec-value">
+            {{ recommendedBatchSizes.indexBatch }}
+          </div>
+          <div class="batch-rec-label">Chunks per Lucene write</div>
+        </div>
+      </div>
+
+      <!-- GPU Constraint Info Banner (when GPU is limiting factor) -->
+      <div class="gpu-constraint-banner" *ngIf="isGpuBackend && isGpuConstrained">
+        <mat-icon>info</mat-icon>
+        <span>{{ gpuConstraintReason }}</span>
+      </div>
+
+      <!-- Batch Size Reference Table -->
+      <div class="batch-reference-table">
+        <div class="batch-ref-header">
+          <mat-icon>table_chart</mat-icon>
+          <span>Memory-Based Recommendations</span>
+        </div>
+        <div class="batch-ref-grid">
+          <div class="batch-ref-item" [class.active]="systemMemoryMB < 4096">
+            <span class="ref-memory">&lt;4GB</span>
+            <span class="ref-embed">Embed: 4</span>
+            <span class="ref-index">Index: 50</span>
+          </div>
+          <div class="batch-ref-item" [class.active]="systemMemoryMB >= 4096 && systemMemoryMB < 8192">
+            <span class="ref-memory">4-8GB</span>
+            <span class="ref-embed">Embed: 8</span>
+            <span class="ref-index">Index: 100</span>
+          </div>
+          <div class="batch-ref-item" [class.active]="systemMemoryMB >= 8192 && systemMemoryMB < 16384">
+            <span class="ref-memory">8-16GB</span>
+            <span class="ref-embed">Embed: 16</span>
+            <span class="ref-index">Index: 150</span>
+          </div>
+          <div class="batch-ref-item" [class.active]="systemMemoryMB >= 16384">
+            <span class="ref-memory">&gt;16GB</span>
+            <span class="ref-embed">Embed: 32</span>
+            <span class="ref-index">Index: 200</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- GPU VRAM Reference Table (only shown when using CUDA) -->
+      <div class="batch-reference-table gpu-reference" *ngIf="isGpuBackend">
+        <div class="batch-ref-header">
+          <mat-icon>memory</mat-icon>
+          <span>GPU VRAM-Based Recommendations</span>
+          <span class="batch-type-badge gpu-badge">CUDA</span>
+        </div>
+        <div class="gpu-ref-note">
+          <mat-icon>info_outline</mat-icon>
+          <span>GPU memory is typically more constrained. Batch sizes are reduced to leave room for model weights.</span>
+        </div>
+        <div class="batch-ref-grid">
+          <div class="batch-ref-item" [class.active]="isGpuBackend && gpuTotalMemoryMB > 0 && gpuTotalMemoryMB < 4096">
+            <span class="ref-memory">&lt;4GB VRAM</span>
+            <span class="ref-embed">Embed: 2</span>
+            <span class="ref-index">Index: 25</span>
+          </div>
+          <div class="batch-ref-item" [class.active]="isGpuBackend && gpuTotalMemoryMB >= 4096 && gpuTotalMemoryMB < 8192">
+            <span class="ref-memory">4-8GB VRAM</span>
+            <span class="ref-embed">Embed: 4</span>
+            <span class="ref-index">Index: 50</span>
+          </div>
+          <div class="batch-ref-item" [class.active]="isGpuBackend && gpuTotalMemoryMB >= 8192 && gpuTotalMemoryMB < 16384">
+            <span class="ref-memory">8-16GB VRAM</span>
+            <span class="ref-embed">Embed: 8</span>
+            <span class="ref-index">Index: 75</span>
+          </div>
+          <div class="batch-ref-item" [class.active]="isGpuBackend && gpuTotalMemoryMB >= 16384">
+            <span class="ref-memory">&gt;16GB VRAM</span>
+            <span class="ref-embed">Embed: 16</span>
+            <span class="ref-index">Index: 100</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="batch-note">
+        <mat-icon>lightbulb_outline</mat-icon>
+        <span>For fine-tuned control, use the <strong>Batch Size Configuration</strong> panel in Model Debug to run
+          benchmarks on your specific hardware.</span>
+      </div>
+
+      <!-- Adaptive Performance Mode Toggle -->
+      <div class="adaptive-mode-section">
+        <div class="adaptive-toggle-row">
+          <mat-slide-toggle [(ngModel)]="adaptiveMode" [ngModelOptions]="{standalone: true}" (change)="toggleAdaptiveMode()" [disabled]="isSubmitting"
+            color="accent">
+            <div class="adaptive-toggle-label">
+              <mat-icon>auto_fix_high</mat-icon>
+              <span>Adaptive Performance Mode</span>
+            </div>
+          </mat-slide-toggle>
+          <button mat-icon-button *ngIf="adaptiveMode" (click)="toggleAdaptiveOptions()"
+            matTooltip="Configure adaptive settings">
+            <mat-icon>{{ showAdaptiveOptions ? 'expand_less' : 'settings' }}</mat-icon>
+          </button>
+        </div>
+
+        <div class="adaptive-description" *ngIf="!adaptiveMode">
+          <mat-icon>info_outline</mat-icon>
+          <span>Automatically monitors memory usage and adjusts batch sizes during processing for optimal
+            performance.</span>
+        </div>
+
+        <div class="adaptive-active-banner" *ngIf="adaptiveMode && !showAdaptiveOptions">
+          <mat-icon>check_circle</mat-icon>
+          <span>Adaptive mode enabled. Batch sizes will be automatically adjusted based on system load.</span>
+        </div>
+
+        <!-- Adaptive Options Panel -->
+        <div class="adaptive-options-panel" *ngIf="adaptiveMode && showAdaptiveOptions" [@expandCollapse]>
+          <!-- Preset Selection -->
+          <div class="adaptive-presets">
+            <label class="preset-label">Performance Profile</label>
+            <div class="preset-buttons">
+              <button mat-stroked-button (click)="applyAdaptivePreset('conservative')"
+                [class.selected]="adaptiveConfig.targetMemoryPercent === 60"
+                matTooltip="{{ getAdaptivePresetDescription('conservative') }}">
+                <mat-icon>shield</mat-icon>
+                Conservative
+              </button>
+              <button mat-stroked-button (click)="applyAdaptivePreset('balanced')"
+                [class.selected]="adaptiveConfig.targetMemoryPercent === 75 || (adaptiveConfig.targetMemoryPercent > 60 && adaptiveConfig.targetMemoryPercent < 80)"
+                matTooltip="{{ getAdaptivePresetDescription('balanced') }}">
+                <mat-icon>balance</mat-icon>
+                Balanced
+              </button>
+              <button mat-stroked-button (click)="applyAdaptivePreset('aggressive')"
+                [class.selected]="adaptiveConfig.targetMemoryPercent >= 80"
+                matTooltip="{{ getAdaptivePresetDescription('aggressive') }}">
+                <mat-icon>speed</mat-icon>
+                Aggressive
+              </button>
+            </div>
+          </div>
+
+          <!-- Memory Thresholds -->
+          <div class="adaptive-thresholds">
+            <label class="threshold-label">Memory Thresholds</label>
+            <div class="threshold-row">
+              <div class="threshold-item">
+                <span class="threshold-name">Target</span>
+                <span class="threshold-value warning">{{ adaptiveConfig.targetMemoryPercent }}%</span>
+                <span class="threshold-desc">Reduce batch size</span>
+              </div>
+              <div class="threshold-item">
+                <span class="threshold-name">Critical</span>
+                <span class="threshold-value critical">{{ adaptiveConfig.criticalMemoryPercent }}%</span>
+                <span class="threshold-desc">Aggressive reduction</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Batch Size Limits -->
+          <div class="adaptive-limits">
+            <label class="limits-label">Batch Size Limits</label>
+            <div class="limits-grid">
+              <div class="limit-card embedding">
+                <div class="limit-header">
+                  <mat-icon>memory</mat-icon>
+                  <span>Embedding</span>
+                  <span class="batch-type-badge model-badge">NDArray</span>
+                </div>
+                <div class="limit-values">
+                  <span class="limit-range">{{ adaptiveConfig.minEmbeddingBatch }} - {{ adaptiveConfig.maxEmbeddingBatch
+                    }}</span>
+                </div>
+              </div>
+              <div class="limit-card index">
+                <div class="limit-header">
+                  <mat-icon>storage</mat-icon>
+                  <span>Index</span>
+                  <span class="batch-type-badge storage-badge">Storage</span>
+                </div>
+                <div class="limit-values">
+                  <span class="limit-range">{{ adaptiveConfig.minIndexBatch }} - {{ adaptiveConfig.maxIndexBatch
+                    }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Timing Settings -->
+          <div class="adaptive-timing">
+            <label class="timing-label">Timing</label>
+            <div class="timing-row">
+              <div class="timing-item">
+                <mat-icon>timer</mat-icon>
+                <span>Check every {{ adaptiveConfig.checkIntervalMs / 1000 }}s</span>
+              </div>
+              <div class="timing-item">
+                <mat-icon>hourglass_empty</mat-icon>
+                <span>Cooldown {{ adaptiveConfig.adjustmentCooldownMs / 1000 }}s</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tokenizer Configuration Section -->
+  <div class="tokenizer-section">
+    <div class="section-header" (click)="toggleTokenizerSection()">
+      <div class="section-header-left">
+        <mat-icon>text_fields</mat-icon>
+        <span class="section-title">Tokenization (Optional)</span>
+        <mat-chip class="preset-chip" *ngIf="!showTokenizerOptions">
+          {{ enablePreTokenization ? getSelectedTokenizerName() : 'Disabled' }}
+        </mat-chip>
+      </div>
+      <mat-icon class="expand-icon">{{ showTokenizerOptions ? 'expand_less' : 'expand_more' }}</mat-icon>
+    </div>
+
+    <div class="tokenizer-content" *ngIf="showTokenizerOptions" [@expandCollapse]>
+      <div class="tokenizer-description">
+        <mat-icon>info</mat-icon>
+        <span>Pre-tokenization enables token-aware chunk boundaries, improving embedding quality for models like
+          BERT.</span>
+      </div>
+
+      <mat-slide-toggle [(ngModel)]="enablePreTokenization" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting" class="tokenizer-toggle">
+        Enable Pre-Tokenization
+      </mat-slide-toggle>
+
+      <div class="tokenizer-options" *ngIf="enablePreTokenization">
+        <mat-form-field appearance="outline" class="tokenizer-select">
+          <mat-label>Tokenizer Model</mat-label>
+          <mat-select [(ngModel)]="selectedTokenizer" [ngModelOptions]="{standalone: true}" (selectionChange)="onTokenizerChange($event.value)"
+            [disabled]="isSubmitting">
+            <mat-option *ngFor="let tokenizer of availableTokenizers" [value]="tokenizer.id">
+              <span class="tokenizer-option-name">{{ tokenizer.name }}</span>
+              <span class="tokenizer-option-desc" *ngIf="tokenizer.description"> - {{ tokenizer.description }}</span>
+            </mat-option>
+          </mat-select>
+        </mat-form-field>
+
+        <mat-form-field appearance="outline" class="token-length-field">
+          <mat-label>Max Token Length</mat-label>
+          <input matInput type="number" [(ngModel)]="maxTokenLength" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting" min="64" max="2048">
+          <mat-hint>Maximum tokens per segment</mat-hint>
+        </mat-form-field>
+      </div>
+    </div>
+  </div>
+
+  <!-- Chunking Configuration Section -->
+  <div class="chunking-section">
+    <div class="section-header" (click)="toggleChunkingSection()">
+      <div class="section-header-left">
+        <mat-icon>tune</mat-icon>
+        <span class="section-title">Chunking Configuration</span>
+        <mat-chip class="preset-chip" *ngIf="!showChunkingOptions">{{ getActivePresetName() }}</mat-chip>
+      </div>
+      <mat-icon class="expand-icon">{{ showChunkingOptions ? 'expand_less' : 'expand_more' }}</mat-icon>
+    </div>
+
+    <div class="chunking-content" *ngIf="showChunkingOptions" [@expandCollapse]>
+      <!-- Presets -->
+      <div class="presets-section">
+        <label class="presets-label">Quick Presets</label>
+        <div class="presets-grid">
+          <button *ngFor="let preset of chunkingPresets" mat-stroked-button class="preset-button"
+            [class.preset-active]="selectedPreset === preset.id" (click)="applyPreset(preset.id)"
+            [disabled]="isSubmitting" [matTooltip]="preset.description">
+            {{ preset.name }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Strategy Selection -->
+      <div class="strategy-section">
+        <label class="strategy-label">Chunking Strategy</label>
+        <div class="strategy-cards">
+          <div *ngFor="let strategy of chunkerStrategies" class="strategy-card"
+            [class.strategy-selected]="chunkingConfig.strategy === strategy.id" (click)="selectStrategy(strategy.id)"
+            [class.disabled]="isSubmitting">
+            <mat-icon class="strategy-icon">{{ strategy.icon }}</mat-icon>
+            <div class="strategy-info">
+              <span class="strategy-name">{{ strategy.name }}</span>
+              <span class="strategy-best-for">{{ strategy.bestFor }}</span>
+            </div>
+            <mat-icon class="check-icon" *ngIf="chunkingConfig.strategy === strategy.id">check_circle</mat-icon>
+          </div>
+        </div>
+      </div>
+
+      <!-- Advanced Options -->
+      <div class="advanced-options">
+        <div class="options-header" (click)="toggleAdvancedOptions()">
+          <span>Advanced Options</span>
+          <mat-icon>{{ showAdvancedOptions ? 'expand_less' : 'expand_more' }}</mat-icon>
+        </div>
+
+        <div class="options-content" *ngIf="showAdvancedOptions">
+          <!-- Chunk Size with Slider -->
+          <div class="option-row">
+            <div class="option-label-row">
+              <label>Chunk Size</label>
+              <span class="option-value">{{ chunkingConfig.options.chunkSize }} chars</span>
+            </div>
+            <mat-slider min="100" max="4000" step="100" [disabled]="isSubmitting" class="option-slider">
+              <input matSliderThumb [(ngModel)]="chunkingConfig.options.chunkSize" [ngModelOptions]="{standalone: true}"
+                (ngModelChange)="onChunkingOptionChange()">
+            </mat-slider>
+            <div class="slider-labels">
+              <span>100</span>
+              <span>Smaller = More precise</span>
+              <span>4000</span>
+            </div>
+          </div>
+
+          <!-- Overlap with Slider -->
+          <div class="option-row">
+            <div class="option-label-row">
+              <label>Overlap</label>
+              <span class="option-value">{{ chunkingConfig.options.overlap }} chars</span>
+            </div>
+            <mat-slider min="0" max="1000" step="25" [disabled]="isSubmitting" class="option-slider">
+              <input matSliderThumb [(ngModel)]="chunkingConfig.options.overlap" [ngModelOptions]="{standalone: true}"
+                (ngModelChange)="onChunkingOptionChange()">
+            </mat-slider>
+            <div class="slider-labels">
+              <span>0</span>
+              <span>Context continuity</span>
+              <span>1000</span>
+            </div>
+          </div>
+
+          <!-- Toggles Row -->
+          <div class="toggles-row">
+            <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preserveParagraphs" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+              (ngModelChange)="onChunkingOptionChange()">
+              Preserve Paragraphs
+            </mat-slide-toggle>
+
+            <mat-slide-toggle *ngIf="chunkingConfig.strategy === 'custom_markdown'"
+              [(ngModel)]="chunkingConfig.options.splitOnHeadings" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+              (ngModelChange)="onChunkingOptionChange()">
+              Split on Headings
+            </mat-slide-toggle>
+          </div>
+
+          <!-- Boundary Preservation Options -->
+          <div class="boundary-options" *ngIf="chunkingConfig.strategy === 'boundary-aware' || showAdvancedOptions">
+            <label class="boundary-label">
+              <mat-icon>link</mat-icon>
+              Boundary Preservation
+              <span class="boundary-hint">(prevents splitting these patterns)</span>
+            </label>
+            <div class="boundary-toggles">
+              <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preserveUrls" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()" matTooltip="Keep URLs intact (http://, https://, mailto:, etc.)">
+                <mat-icon>link</mat-icon> URLs
+              </mat-slide-toggle>
+
+              <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preserveEmails" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()" matTooltip="Keep email addresses intact">
+                <mat-icon>email</mat-icon> Emails
+              </mat-slide-toggle>
+
+              <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preserveFilePaths" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()" matTooltip="Keep file paths intact (/path/to/file, C:\path\to\file)">
+                <mat-icon>folder</mat-icon> File Paths
+              </mat-slide-toggle>
+
+              <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preserveIpAddresses" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()" matTooltip="Keep IP addresses intact (IPv4 and IPv6)">
+                <mat-icon>dns</mat-icon> IP Addresses
+              </mat-slide-toggle>
+
+              <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preservePhoneNumbers" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()" matTooltip="Keep phone numbers intact">
+                <mat-icon>phone</mat-icon> Phone Numbers
+              </mat-slide-toggle>
+
+              <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preserveQuotedStrings" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()" matTooltip="Keep quoted strings intact">
+                <mat-icon>format_quote</mat-icon> Quoted Strings
+              </mat-slide-toggle>
+
+              <mat-slide-toggle [(ngModel)]="chunkingConfig.options.preserveCodeIdentifiers" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()" matTooltip="Keep code identifiers intact (camelCase, snake_case, etc.)">
+                <mat-icon>code</mat-icon> Code Identifiers
+              </mat-slide-toggle>
+            </div>
+            <div class="boundary-info">
+              <mat-icon>info_outline</mat-icon>
+              <span>These options help prevent breaking URLs, emails, and other semantic patterns when chunking text. Enable the ones relevant to your documents.</span>
+            </div>
+          </div>
+
+          <!-- Language Selection (for OpenNLP) -->
+          <mat-form-field appearance="outline" class="language-field"
+            *ngIf="chunkingConfig.strategy === 'opennlp_sentence'">
+            <mat-label>Language</mat-label>
+            <mat-select [(ngModel)]="chunkingConfig.options.language" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+              (ngModelChange)="onChunkingOptionChange()">
+              <mat-option value="en">English</mat-option>
+              <mat-option value="de">German</mat-option>
+              <mat-option value="es">Spanish</mat-option>
+              <mat-option value="fr">French</mat-option>
+              <mat-option value="it">Italian</mat-option>
+              <mat-option value="nl">Dutch</mat-option>
+              <mat-option value="pt">Portuguese</mat-option>
+            </mat-select>
+          </mat-form-field>
+
+          <!-- Chunk Size Limits -->
+          <div class="limits-row">
+            <mat-form-field appearance="outline" class="limit-field">
+              <mat-label>Min Chunk Size</mat-label>
+              <input matInput type="number" [(ngModel)]="chunkingConfig.options.minChunkSize" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()">
+            </mat-form-field>
+            <mat-form-field appearance="outline" class="limit-field">
+              <mat-label>Max Chunk Size</mat-label>
+              <input matInput type="number" [(ngModel)]="chunkingConfig.options.maxChunkSize" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                (ngModelChange)="onChunkingOptionChange()">
+            </mat-form-field>
+          </div>
+        </div>
+      </div>
+
+      <!-- Estimated Chunks Preview -->
+      <div class="chunk-preview" *ngIf="selectedFiles.length > 0">
+        <mat-icon>info</mat-icon>
+        <span>Estimated: ~{{ estimateChunks() }} chunks based on current settings</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Large Document Handling Section -->
+  <div class="large-doc-section" *ngIf="documentAnalysis?.hasLargeFiles || showLargeDocOptions">
+    <div class="section-header" (click)="toggleLargeDocOptions()">
+      <div class="section-header-left">
+        <mat-icon>memory</mat-icon>
+        <span class="section-title">Large Document Handling</span>
+        <mat-chip class="mode-chip" *ngIf="!showLargeDocOptions">
+          {{ largeDocConfig.mode | titlecase }}
+        </mat-chip>
+      </div>
+      <mat-icon class="expand-icon">{{ showLargeDocOptions ? 'expand_less' : 'expand_more' }}</mat-icon>
+    </div>
+
+    <div class="large-doc-content" *ngIf="showLargeDocOptions" [@expandCollapse]>
+      <!-- Processing Mode Selection -->
+      <div class="mode-section">
+        <label class="mode-label">Processing Mode</label>
+        <div class="mode-cards">
+          <div *ngFor="let mode of largeDocumentModes" class="mode-card"
+            [class.mode-selected]="largeDocConfig.mode === mode.id" (click)="selectLargeDocMode(mode.id)"
+            [class.disabled]="isSubmitting">
+            <mat-icon class="mode-icon">{{ mode.icon }}</mat-icon>
+            <div class="mode-info">
+              <span class="mode-name">{{ mode.name }}</span>
+              <span class="mode-description">{{ mode.description }}</span>
+            </div>
+            <div class="mode-badges">
+              <span class="badge" [ngClass]="getMemoryUsageClass(mode.memoryUsage)">
+                {{ mode.memoryUsage }} memory
+              </span>
+              <span class="badge" [ngClass]="getSpeedClass(mode.processingSpeed)">
+                {{ mode.processingSpeed }}
+              </span>
+            </div>
+            <mat-icon class="check-icon" *ngIf="largeDocConfig.mode === mode.id">check_circle</mat-icon>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mode-specific options -->
+      <div class="mode-options" *ngIf="largeDocConfig.mode !== 'standard'">
+        <!-- Batch Size (for batch and hierarchical modes) -->
+        <div class="option-row" *ngIf="largeDocConfig.mode === 'batch' || largeDocConfig.mode === 'hierarchical'">
+          <div class="option-label-row">
+            <label>
+              Index Batch Size
+              <span class="batch-type-badge storage-badge">Storage</span>
+            </label>
+            <span class="option-value">{{ largeDocConfig.batchSize }} chunks</span>
+          </div>
+          <mat-slider min="10" max="200" step="10" [disabled]="isSubmitting" class="option-slider">
+            <input matSliderThumb [(ngModel)]="largeDocConfig.batchSize" [ngModelOptions]="{standalone: true}">
+          </mat-slider>
+          <div class="slider-labels">
+            <span>10</span>
+            <span>Chunks per Lucene write operation</span>
+            <span>200</span>
+          </div>
+          <div class="batch-type-note">
+            <mat-icon>info_outline</mat-icon>
+            <span>This controls how many chunks are written to the index at once. For <strong>embedding batch
+                size</strong> (NDArray inference), see the Batch Size Configuration panel in Model Debug.</span>
+          </div>
+        </div>
+
+        <!-- Hierarchical options -->
+        <div class="toggles-row" *ngIf="largeDocConfig.mode === 'hierarchical'">
+          <mat-slide-toggle [(ngModel)]="largeDocConfig.createSummaries" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting">
+            Create Document Summaries
+          </mat-slide-toggle>
+        </div>
+      </div>
+
+      <!-- Optimization Options -->
+      <div class="optimization-section">
+        <label class="optimization-label">Optimization Options</label>
+        <div class="toggles-row">
+          <mat-slide-toggle [(ngModel)]="largeDocConfig.optimizeExtraction" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting">
+            Optimize Text Extraction
+          </mat-slide-toggle>
+          <mat-slide-toggle [(ngModel)]="largeDocConfig.skipEmbeddedMedia" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting">
+            Skip Embedded Media
+          </mat-slide-toggle>
+        </div>
+        <div class="optimization-hint">
+          <mat-icon>lightbulb</mat-icon>
+          <span>Skipping media can significantly reduce processing time for documents with many images.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subprocess Configuration Section -->
+  <div class="subprocess-section">
+    <div class="section-header" (click)="toggleSubprocessSection()">
+      <div class="section-header-left">
+        <mat-icon>settings_applications</mat-icon>
+        <span class="section-title">Processing Mode</span>
+        <mat-chip class="mode-chip" [ngClass]="{
+          'enabled-chip': selectedProcessingMode === 'subprocess',
+          'disabled-chip': selectedProcessingMode === 'inprocess',
+          'auto-chip': selectedProcessingMode === 'auto'
+        }" *ngIf="!showSubprocessOptions">
+          {{ selectedProcessingMode === 'auto' ? 'Auto' : (selectedProcessingMode === 'subprocess' ? 'Subprocess' :
+          'In-Process') }}
+        </mat-chip>
+      </div>
+      <mat-icon class="expand-icon">{{ showSubprocessOptions ? 'expand_less' : 'expand_more' }}</mat-icon>
+    </div>
+
+    <div class="subprocess-content" *ngIf="showSubprocessOptions" [@expandCollapse]>
+      <!-- Per-Request Processing Mode Selector -->
+      <div class="processing-mode-selector">
+        <label class="mode-selector-label">
+          <mat-icon>play_circle</mat-icon>
+          Processing Mode for This Upload
+        </label>
+        <div class="mode-options">
+          <button *ngFor="let mode of processingModeOptions" mat-stroked-button class="mode-option-btn"
+            [class.selected]="selectedProcessingMode === mode.value" (click)="onProcessingModeSelect(mode.value)"
+            [disabled]="isSubmitting" [matTooltip]="mode.description">
+            <mat-icon>{{ mode.icon }}</mat-icon>
+            <span class="mode-label">{{ mode.label }}</span>
+            <!-- Show current global setting indicator for Auto mode -->
+            <span *ngIf="mode.value === 'auto'" class="auto-indicator"
+              [class.subprocess-active]="subprocessConfig.enabled"
+              [class.inprocess-active]="!subprocessConfig.enabled">
+              → {{ subprocessConfig.enabled ? 'Subprocess' : 'In-Process' }}
+            </span>
+          </button>
+        </div>
+        <div class="mode-description">
+          <mat-icon>info</mat-icon>
+          <span>{{ getSelectedProcessingModeDescription() }}</span>
+        </div>
+      </div>
+
+      <!-- Subprocess Options - show when subprocess mode is active (explicit or via auto) -->
+      <div class="subprocess-options" *ngIf="isSubprocessModeActive()">
+        <!-- Heap Size Selection -->
+        <div class="subprocess-option-group">
+          <label class="subprocess-option-label">
+            <mat-icon>memory</mat-icon>
+            JVM Heap Size
+          </label>
+          <div class="heap-size-selector">
+            <button *ngFor="let size of heapSizeOptions" mat-stroked-button class="heap-size-btn"
+              [class.selected]="subprocessConfig.heapSize === size" [class.recommended]="isRecommendedHeapSize(size)"
+              (click)="subprocessConfig.heapSize = size" [disabled]="isSubmitting">
+              {{ size }}
+              <span class="recommended-label" *ngIf="isRecommendedHeapSize(size)">Recommended</span>
+            </button>
+          </div>
+          <div class="heap-size-hint">
+            <mat-icon>info_outline</mat-icon>
+            <span>Based on your system's {{ (systemMemoryMB / 1024).toFixed(1) }}GB RAM, {{
+              getRecommendedHeapSizeLabel() }} is recommended</span>
+          </div>
+        </div>
+
+        <!-- Timeout Configuration -->
+        <div class="subprocess-option-group">
+          <label class="subprocess-option-label">
+            <mat-icon>timer</mat-icon>
+            Job Timeout
+          </label>
+          <div class="timeout-row">
+            <mat-form-field appearance="outline" class="timeout-field">
+              <mat-label>Minutes</mat-label>
+              <input matInput type="number" [(ngModel)]="subprocessConfig.timeoutMinutes" [ngModelOptions]="{standalone: true}" [disabled]="isSubmitting"
+                min="1" max="1440">
+            </mat-form-field>
+            <span class="timeout-hint">Maximum time before job is terminated (1-1440 min)</span>
+          </div>
+        </div>
+
+        <!-- Advanced Settings -->
+        <div class="subprocess-advanced">
+          <div class="advanced-header">
+            <mat-icon>tune</mat-icon>
+            <span>Health Monitoring</span>
+          </div>
+          <div class="advanced-grid">
+            <div class="advanced-item">
+              <mat-form-field appearance="outline" class="compact-field">
+                <mat-label>Heartbeat Interval (sec)</mat-label>
+                <input matInput type="number" [(ngModel)]="subprocessConfig.heartbeatIntervalSeconds" [ngModelOptions]="{standalone: true}"
+                  [disabled]="isSubmitting" min="5" max="60">
+              </mat-form-field>
+              <span class="advanced-hint">How often process reports status</span>
+            </div>
+            <div class="advanced-item">
+              <mat-form-field appearance="outline" class="compact-field">
+                <mat-label>Stale Threshold (sec)</mat-label>
+                <input matInput type="number" [(ngModel)]="subprocessConfig.staleThresholdSeconds" [ngModelOptions]="{standalone: true}"
+                  [disabled]="isSubmitting" min="30" max="600">
+              </mat-form-field>
+              <span class="advanced-hint">Time without heartbeat before force-kill</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- In-Process Mode Warning (when in-process mode will be used) -->
+      <div class="in-process-warning" *ngIf="isInProcessModeActive()">
+        <mat-icon>warning</mat-icon>
+        <div class="warning-content">
+          <strong>In-Process Mode Active</strong>
+          <span>Document processing will run in the main application process. A crash or out-of-memory error during
+            processing may affect the entire application.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <mat-checkbox formControlName="rebuildIndex" class="full-width-field" style="margin-top: 16px;"
+    [disabled]="isSubmitting">
+    Rebuild index after adding this source
+  </mat-checkbox>
+
+  <div class="crawl-preview-panel" *ngIf="previewLoading || previewResult || previewError" @expandCollapse>
+    <div class="crawl-preview-header">
+      <div class="crawl-preview-title">
+        <mat-icon>{{ previewError ? 'error_outline' : 'travel_explore' }}</mat-icon>
+        <span>Crawl Preview</span>
+      </div>
+      <mat-chip *ngIf="previewResult?.dryRun" class="preview-dry-run-chip">Dry Run</mat-chip>
+    </div>
+
+    <mat-progress-bar *ngIf="previewLoading" mode="indeterminate" class="preview-progress"></mat-progress-bar>
+
+    <div class="preview-error" *ngIf="previewError && !previewLoading">
+      <mat-icon>warning</mat-icon>
+      <span>{{ previewError }}</span>
+    </div>
+
+    <ng-container *ngIf="previewResult && !previewLoading">
+      <div class="preview-stats">
+        <div class="preview-stat">
+          <span>Discovered</span>
+          <strong>{{ previewResult.discoveredCount }}</strong>
+        </div>
+        <div class="preview-stat">
+          <span>Documents</span>
+          <strong>{{ previewResult.documentCount }}</strong>
+        </div>
+        <div class="preview-stat">
+          <span>Chunks</span>
+          <strong>{{ previewResult.estimatedChunkCount }}</strong>
+        </div>
+        <div class="preview-stat" *ngIf="previewResult.skippedCount || previewResult.failedCount">
+          <span>Skipped / Failed</span>
+          <strong>{{ previewResult.skippedCount }} / {{ previewResult.failedCount }}</strong>
+        </div>
+      </div>
+
+      <div class="preview-meta-line" *ngIf="previewResult.crawlerName || previewResult.loaderName || previewResult.chunkerName">
+        <span *ngIf="previewResult.crawlerName"><mat-icon>travel_explore</mat-icon>{{ previewResult.crawlerName }}</span>
+        <span *ngIf="previewResult.loaderName"><mat-icon>input</mat-icon>{{ previewResult.loaderName }}</span>
+        <span *ngIf="previewResult.chunkerName"><mat-icon>content_cut</mat-icon>{{ previewResult.chunkerName }}</span>
+      </div>
+
+      <div class="preview-warning-list" *ngIf="previewResult.warnings?.length">
+        <div class="preview-warning" *ngFor="let warning of previewResult.warnings | slice:0:3">
+          <mat-icon>info</mat-icon>
+          <span>{{ warning }}</span>
+        </div>
+      </div>
+
+      <div class="preview-graph" *ngIf="previewResult.graphExtraction as graph">
+        <div class="preview-graph-header">
+          <div class="preview-graph-title">
+            <mat-icon>hub</mat-icon>
+            <span>Graph extraction</span>
+          </div>
+          <mat-chip class="preview-graph-chip" [class.preview-graph-chip-muted]="!graph.extractionRun">
+            {{ graph.status }}
+          </mat-chip>
+        </div>
+
+        <div class="preview-graph-stats">
+          <div class="preview-stat">
+            <span>Analyzed</span>
+            <strong>{{ graph.documentsAnalyzed }}</strong>
+          </div>
+          <div class="preview-stat">
+            <span>Entities</span>
+            <strong>{{ graph.entityCount }}</strong>
+          </div>
+          <div class="preview-stat">
+            <span>Relations</span>
+            <strong>{{ graph.relationCount }}</strong>
+          </div>
+          <div class="preview-stat" *ngIf="graph.modelName">
+            <span>Model</span>
+            <strong>{{ graph.modelName }}</strong>
+          </div>
+        </div>
+
+        <div class="preview-warning-list" *ngIf="graph.warnings?.length">
+          <div class="preview-warning" *ngFor="let warning of graph.warnings | slice:0:3">
+            <mat-icon>info</mat-icon>
+            <span>{{ warning }}</span>
+          </div>
+        </div>
+
+        <div class="preview-graph-columns" *ngIf="graph.entityCount || graph.relationCount; else noGraphCandidates">
+          <div class="preview-graph-list" *ngIf="graph.entities?.length">
+            <h4>Entities</h4>
+            <div class="preview-graph-row" *ngFor="let entity of graph.entities | slice:0:8">
+              <div class="preview-graph-row-main">
+                <span class="preview-graph-name" [matTooltip]="entity.name || entity.id || ''">
+                  {{ entity.name || entity.id || 'Unnamed entity' }}
+                </span>
+                <span class="preview-graph-description" *ngIf="entity.description">{{ entity.description }}</span>
+              </div>
+              <div class="preview-graph-tags">
+                <span *ngIf="entity.type">{{ entity.type }}</span>
+                <span *ngIf="entity.confidence !== undefined && entity.confidence !== null">{{ entity.confidence | percent:'1.0-0' }}</span>
+                <span *ngIf="entity.sourceTitle" [matTooltip]="entity.sourceTitle">{{ entity.sourceTitle }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="preview-graph-list" *ngIf="graph.relations?.length">
+            <h4>Relations</h4>
+            <div class="preview-graph-row" *ngFor="let relation of graph.relations | slice:0:8">
+              <div class="preview-graph-row-main">
+                <span class="preview-graph-name" [matTooltip]="(relation.sourceName || relation.source || '') + ' -> ' + (relation.targetName || relation.target || '')">
+                  {{ relation.sourceName || relation.source }} -> {{ relation.targetName || relation.target }}
+                </span>
+                <span class="preview-graph-description" *ngIf="relation.description">{{ relation.description }}</span>
+              </div>
+              <div class="preview-graph-tags">
+                <span *ngIf="relation.type">{{ relation.type }}</span>
+                <span *ngIf="relation.confidence !== undefined && relation.confidence !== null">{{ relation.confidence | percent:'1.0-0' }}</span>
+                <span *ngIf="relation.sourceTitle" [matTooltip]="relation.sourceTitle">{{ relation.sourceTitle }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <ng-template #noGraphCandidates>
+          <div class="preview-empty">
+            <mat-icon>schema</mat-icon>
+            <span>No graph candidates returned.</span>
+          </div>
+        </ng-template>
+      </div>
+
+      <div class="preview-items" *ngIf="previewResult.items?.length; else noPreviewItems">
+        <div class="preview-item" *ngFor="let item of previewResult.items | slice:0:8">
+          <div class="preview-item-main">
+            <div class="preview-item-title" [matTooltip]="item.title || item.pathOrUrl || ''">
+              {{ item.title || item.pathOrUrl || 'Untitled source' }}
+            </div>
+            <div class="preview-item-path" *ngIf="item.pathOrUrl" [matTooltip]="item.pathOrUrl">
+              {{ item.pathOrUrl }}
+            </div>
+          </div>
+          <div class="preview-item-metrics">
+            <span *ngIf="item.contentLength !== undefined && item.contentLength !== null">{{ formatFileSize(item.contentLength) }}</span>
+            <span>{{ item.documentCount }} docs</span>
+            <span>{{ item.estimatedChunkCount }} chunks</span>
+          </div>
+          <p class="preview-item-text" *ngIf="item.previewText">{{ item.previewText }}</p>
+          <div class="preview-item-metadata" *ngIf="item.metadata">
+            <span *ngFor="let meta of item.metadata | keyvalue | slice:0:4">{{ meta.key }}: {{ meta.value }}</span>
+          </div>
+        </div>
+      </div>
+
+      <ng-template #noPreviewItems>
+        <div class="preview-empty">
+          <mat-icon>playlist_add_check</mat-icon>
+          <span>No preview items returned.</span>
+        </div>
+      </ng-template>
+
+      <div class="preview-truncated" *ngIf="previewResult.truncated">
+        <mat-icon>more_horiz</mat-icon>
+        <span>Preview limited to the first {{ previewResult.items.length }} items.</span>
+      </div>
+    </ng-container>
+  </div>
+
+</mat-dialog-content>
+
+<mat-dialog-actions align="end">
+  <button mat-stroked-button (click)="onCancelDialog()" [disabled]="isSubmitting">Cancel</button>
+  <button mat-stroked-button color="primary" (click)="runCrawlPreview()"
+    [disabled]="isSubmitting || previewLoading || isSubmitButtonDisabled">
+    <mat-icon>{{ previewLoading ? 'sync' : 'travel_explore' }}</mat-icon> Preview Crawl
+  </button>
+  <button mat-flat-button color="primary" (click)="onSubmitDialog()"
+    [disabled]="isSubmitting || isSubmitButtonDisabled">
+    <mat-icon>add_circle_outline</mat-icon> Add Source
+  </button>
+</mat-dialog-actions>

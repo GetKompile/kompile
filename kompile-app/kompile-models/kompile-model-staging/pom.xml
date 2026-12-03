@@ -34,6 +34,14 @@
         Runs separately from the main RAG app to keep it lightweight and GraalVM-compatible.</description>
 
     <dependencies>
+        <!-- Hibernate loads ByteBuddy through ServiceLoader in the JVM exec jar. The parent
+             excludes it from the JPA starter for native-image hygiene, so staging must opt in. -->
+        <dependency>
+            <groupId>net.bytebuddy</groupId>
+            <artifactId>byte-buddy</artifactId>
+            <version>1.14.13</version>
+        </dependency>
+
         <!-- Core interfaces and shared types -->
         <dependency>
             <groupId>ai.kompile</groupId>
@@ -42,7 +50,32 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
+            <artifactId>kompile-project-store</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-graph-reasoning</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
             <artifactId>kompile-utils</artifactId>
+        </dependency>
+
+        <!-- Canonical SDZ identity, target compiler/cache, embedded target packaging. -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>nd4j-sdx-model</artifactId>
+            <version>${nd4j.version}</version>
+        </dependency>
+
+        <!-- GGML model import used by ConversionService (org.nd4j.ggml.*); was only ever
+             satisfied transitively, which broke when upstream jars stopped leaking it. -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>nd4j-ggml</artifactId>
+            <version>${nd4j.version}</version>
         </dependency>
 
         <!-- Spring Boot Web for REST API -->
@@ -67,19 +100,14 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-jpa</artifactId>
-            <exclusions>
-                <exclusion>
-                    <groupId>net.bytebuddy</groupId>
-                    <artifactId>byte-buddy</artifactId>
-                </exclusion>
-            </exclusions>
         </dependency>
 
         <!-- H2 embedded database for job history -->
         <dependency>
             <groupId>com.h2database</groupId>
             <artifactId>h2</artifactId>
-            <scope>runtime</scope>
+            <!-- Spring AOT emits H2ConsoleAutoConfiguration sources that javac must resolve. -->
+            <scope>compile</scope>
         </dependency>
 
         <!-- Picocli for CLI commands -->
@@ -114,17 +142,17 @@
             <version>${nd4j.version}</version>
         </dependency>
 
-        <!-- ND4J native backend -->
+        <!-- ND4J backend: resolved from ${nd4j.backend} (default: nd4j-native; override via -Dkompile.backend=cuda-12.9 etc.) -->
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
-            <artifactId>nd4j-native</artifactId>
+            <artifactId>${nd4j.backend}</artifactId>
             <version>${nd4j.version}</version>
         </dependency>
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
-            <artifactId>nd4j-native</artifactId>
+            <artifactId>${nd4j.native.backend}</artifactId>
             <version>${nd4j.version}</version>
-            <classifier>${javacpp.platform}</classifier>
+            <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
         </dependency>
 
         <!-- Apache Commons Compress for tar.gz -->
@@ -170,7 +198,17 @@
         </dependency>
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>samediff-audio</artifactId>
+            <version>${nd4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
             <artifactId>samediff-pipeline-core</artifactId>
+            <version>${nd4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>samediff-pipeline-safetensors</artifactId>
             <version>${nd4j.version}</version>
         </dependency>
 
@@ -197,7 +235,7 @@
             <groupId>org.eclipse.deeplearning4j</groupId>
             <artifactId>tokenizers-native</artifactId>
             <version>${nd4j.version}</version>
-            <classifier>${javacpp.platform}</classifier>
+            <classifier>${tokenizers.platform.classifier}</classifier>
         </dependency>
 
         <!-- CLI common: SubprocessLogWriter for centralized log aggregation -->
@@ -274,14 +312,14 @@
             </activation>
             <build>
                 <plugins>
-                    <!-- Clear Angular cache before build -->
+                    <!-- Keep every generated UI byte under target and remove legacy source output. -->
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-antrun-plugin</artifactId>
                         <version>3.1.0</version>
                         <executions>
                             <execution>
-                                <id>clean-angular-cache</id>
+                                <id>clean-generated-angular-output</id>
                                 <phase>initialize</phase>
                                 <goals>
                                     <goal>run</goal>
@@ -290,6 +328,9 @@
                                     <target>
                                         <delete dir="${project.basedir}/src/main/frontend/.angular/cache" quiet="true"/>
                                         <delete dir="${project.basedir}/src/main/frontend/dist" quiet="true"/>
+                                        <delete dir="${project.basedir}/src/main/resources/static/model-staging" quiet="true"/>
+                                        <delete dir="${project.build.directory}/generated-resources/static/model-staging" quiet="true"/>
+                                        <delete dir="${project.build.outputDirectory}/static/model-staging" quiet="true"/>
                                     </target>
                                 </configuration>
                             </execution>
@@ -311,7 +352,7 @@
                                 </configuration>
                             </execution>
                             <execution>
-                                <id>npm build</id>
+                                <id>angular-build-for-debug</id>
                                 <goals>
                                     <goal>npm</goal>
                                 </goals>
@@ -333,31 +374,37 @@
                                 <goals>
                                     <goal>copy-resources</goal>
                                 </goals>
-                                <phase>prepare-package</phase>
+                                <phase>process-resources</phase>
                                 <configuration>
                                     <outputDirectory>${project.build.outputDirectory}/static/model-staging</outputDirectory>
                                     <resources>
                                         <resource>
-                                            <directory>src/main/frontend/dist/model-staging-frontend/browser</directory>
+                                            <directory>${project.build.directory}/generated-resources/static/model-staging</directory>
                                             <filtering>false</filtering>
                                         </resource>
                                     </resources>
                                 </configuration>
                             </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.2.0</version>
+                        <executions>
                             <execution>
-                                <id>copy-angular-to-src-main-resources</id>
+                                <id>validate-executable-jar-ui-bundle</id>
+                                <phase>verify</phase>
                                 <goals>
-                                    <goal>copy-resources</goal>
+                                    <goal>java</goal>
                                 </goals>
-                                <phase>prepare-package</phase>
                                 <configuration>
-                                    <outputDirectory>${project.basedir}/src/main/resources/static/model-staging</outputDirectory>
-                                    <resources>
-                                        <resource>
-                                            <directory>src/main/frontend/dist/model-staging-frontend/browser</directory>
-                                            <filtering>false</filtering>
-                                        </resource>
-                                    </resources>
+                                    <mainClass>ai.kompile.staging.build.StagingUiJarValidator</mainClass>
+                                    <classpathScope>test</classpathScope>
+                                    <arguments>
+                                        <argument>${project.build.directory}/${project.build.finalName}-exec.jar</argument>
+                                        <argument>${project.basedir}/src/main/resources/static/model-staging</argument>
+                                    </arguments>
                                 </configuration>
                             </execution>
                         </executions>
@@ -366,9 +413,21 @@
             </build>
         </profile>
 
-        <!-- GraalVM native image profile for model staging service -->
+        <!-- GraalVM native image profile for model staging service.
+             Activates on -Dkompile.dist (same as app-main's native profile) so
+             build-dist.sh actually produces bin/kompile-model-staging — with
+             -Pnative-only activation the dist step silently shipped jar-only. -->
         <profile>
             <id>native</id>
+            <properties>
+                <kompile.windows.aot.skip>false</kompile.windows.aot.skip>
+                <start-class>ai.kompile.staging.ModelStagingApplication</start-class>
+            </properties>
+            <activation>
+                <property>
+                    <name>kompile.dist</name>
+                </property>
+            </activation>
             <build>
                 <plugins>
                     <plugin>
@@ -388,11 +447,11 @@
                         <configuration>
                             <mainClass>ai.kompile.staging.ModelStagingApplication</mainClass>
                             <imageName>kompile-model-staging</imageName>
-                            <quickBuild>true</quickBuild>
+                            <quickBuild>${native.quickBuild}</quickBuild>
                             <metadataRepository>
                                 <enabled>true</enabled>
                             </metadataRepository>
-                            <buildArgs>
+                            <buildArgs combine.children="append">
                                 <buildArg>-J-Xmx18g</buildArg>
                                 <buildArg>--verbose</buildArg>
                                 <buildArg>--no-fallback</buildArg>
@@ -442,8 +501,8 @@
                                 <!-- Resource includes -->
                                 <buildArg>-H:IncludeResources=application.*</buildArg>
                                 <buildArg>-H:IncludeResources=model-sources\.yml</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/spring/.*</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/spring\.components</buildArg>
@@ -453,14 +512,11 @@
                                 <buildArg>-H:IncludeResources=log4j2\.xml</buildArg>
                                 <buildArg>-H:IncludeResources=log4j2-spring\.xml</buildArg>
                                 <buildArg>-H:IncludeResources=.*Log4j2Plugins\.dat$</buildArg>
-                                <buildArg>-H:IncludeResources=org/eclipse/deeplearning4j/tokenizers/.*\.so</buildArg>
-                                <buildArg>-H:IncludeResources=org/eclipse/deeplearning4j/tokenizers/.*\.dll</buildArg>
-                                <buildArg>-H:IncludeResources=org/eclipse/deeplearning4j/tokenizers/.*\.dylib</buildArg>
-                                <buildArg>-H:IncludeResources=ai/kompile/bindings/.*\.so</buildArg>
-                                <buildArg>-H:IncludeResources=ai/kompile/bindings/.*\.dll</buildArg>
-                                <buildArg>-H:IncludeResources=ai/kompile/bindings/.*\.dylib</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
-                                <!-- Exclude native binaries from image to prevent analysis bloat -->
+                                <!-- Tokenizer/JNI binaries share the distribution's side-loaded lib/ tree. -->
+                                <!-- All platform/JNI payloads are side-loaded from dist/lib. Exclude
+                                     the entire platform directory before ResourcesFeature reads it. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:ExcludeResources=org/bytedeco/.*\.so$</buildArg>
                                 <buildArg>-H:ExcludeResources=org/bytedeco/.*\.so\..*</buildArg>
                                 <buildArg>-H:ExcludeResources=org/bytedeco/.*\.dll$</buildArg>
@@ -522,7 +578,7 @@
                         <configuration>
                             <mainClass>ai.kompile.staging.subprocess.TrainingSubprocessMain</mainClass>
                             <imageName>kompile-training</imageName>
-                            <buildArgs>
+                            <buildArgs combine.children="append">
                                 <buildArg>-J-Xmx18g</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -535,8 +591,10 @@
                                 <buildArg>--initialize-at-run-time=org.eclipse.deeplearning4j</buildArg>
                                 <buildArg>--initialize-at-run-time=org.nd4j</buildArg>
                                 <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/staging</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <buildArg>-H:IncludeResources=log4j2\.component\.properties</buildArg>
                             </buildArgs>
@@ -544,6 +602,37 @@
                     </plugin>
                 </plugins>
             </build>
+        </profile>
+
+        <!-- CUDA dual-backend: same rationale as kompile-app-main's cuda-dual-backend profile.
+             kompile-model-staging is the serving/LLM lane (StagingServingBridge, GGML
+             inference). When built with -Dkompile.cuda its ${nd4j.backend} is swapped to
+             nd4j-cuda-12.9, leaving nd4j-native absent from the exec jar. Any serving
+             subprocess forced to CPU (CUDA_VISIBLE_DEVICES=-1) would then crash at Nd4j
+             clinit — same failure mode as the CUDA-700 incident 2026-07-05.
+             Documented intent: docs/architecture/release-distribution-unification.md ~line 160
+             "jar tier keeps runtime multi-backend selection (BackendManager, both jars on
+             classpath)". -->
+        <profile>
+            <id>cuda-dual-backend</id>
+            <activation>
+                <property>
+                    <name>kompile.cuda</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-native</artifactId>
+                    <version>${nd4j.version}</version>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-native</artifactId>
+                    <version>${nd4j.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
         </profile>
     </profiles>
 
@@ -555,6 +644,10 @@
                 <configuration>
                     <mainClass>ai.kompile.staging.ModelStagingApplication</mainClass>
                     <classifier>exec</classifier>
+                    <!-- CPU native payloads can take this archive beyond 2 GiB. Boot 3.2.5's
+                         new ZIP loader overflows large offsets (spring-boot#42012); keep the
+                         supported classic loader until the Boot baseline includes that fix. -->
+                    <loaderImplementation>CLASSIC</loaderImplementation>
                     <excludes>
                         <exclude>
                             <groupId>org.projectlombok</groupId>

@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "mappings": [
+    {
+      "name": "claude-code-api-request",
+      "eventName": "claude_code.api_request",
+      "fields": {
+        "sessionId": "claude-code-{session.id}",
+        "source": "otel:claude-code",
+        "agent": "claude-code",
+        "provider": "anthropic",
+        "model": "{model}",
+        "input": "{input_tokens}",
+        "output": "{output_tokens}",
+        "cacheRead": "{cache_read_tokens}",
+        "cacheWrite": "{cache_creation_tokens}",
+        "requestId": "{request_id}",
+        "agentId": "{agent_id}",
+        "querySource": "{query_source}",
+        "durationMs": "{duration_ms}",
+        "vendorCostUsd": "{cost_usd}",
+        "accountVendor": "claude",
+        "accountOrganization": "{organization.id}",
+        "accountUser": "{user.account_uuid}"
+      },
+      "inputIncludesCache": false,
+      "claudeSessionProject": true
+    },
+    {
+      "name": "genai-semantic-conventions",
+      "requires": ["gen_ai.usage.input_tokens"],
+      "fields": {
+        "sessionId": "otel-{session.id|gen_ai.conversation.id|service.instance.id}",
+        "source": "otel:{service.name}",
+        "agent": "{service.name}",
+        "provider": "{gen_ai.provider.name|gen_ai.system}",
+        "model": "{gen_ai.response.model|gen_ai.request.model}",
+        "input": "{gen_ai.usage.input_tokens}",
+        "output": "{gen_ai.usage.output_tokens}",
+        "cacheRead": "{gen_ai.usage.cache_read.input_tokens}",
+        "cacheWrite": "{gen_ai.usage.cache_creation.input_tokens}",
+        "requestId": "{gen_ai.response.id}",
+        "agentId": "{gen_ai.agent.id}"
+      },
+      "inputIncludesCache": true,
+      "claudeSessionProject": false
+    }
+  ]
+}

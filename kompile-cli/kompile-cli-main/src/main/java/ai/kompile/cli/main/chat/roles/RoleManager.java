@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.roles;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
 import ai.kompile.core.agent.CliAgentRegistry;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -63,6 +64,11 @@ public class RoleManager {
         this.agentRolesFilePath = KompileHome.homeDirectory().toPath().resolve("roles").resolve(AGENT_ROLES_FILE);
         loadAllRoles();
         loadAgentRoles();
+    }
+
+    /** The project directory this manager resolves project-scoped roles against. */
+    public Path workingDirectory() {
+        return workingDirectory;
     }
 
     /**
@@ -144,6 +150,15 @@ public class RoleManager {
      */
     public RoleConfig createRole(String name, String displayName, String description,
                                   String category, String systemPrompt) throws IOException {
+        return createRole(name, displayName, description, category, systemPrompt, Map.of());
+    }
+
+    /**
+     * Create a role with provider-specific model and thinking defaults.
+     */
+    public RoleConfig createRole(String name, String displayName, String description,
+                                 String category, String systemPrompt,
+                                 Map<String, RoleAgentDefaults> agentDefaults) throws IOException {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException("Role name cannot be empty");
         }
@@ -157,6 +172,7 @@ public class RoleManager {
                 .description(description != null ? description : "Custom role: " + name)
                 .category(category != null ? category : "general")
                 .systemPrompt(systemPrompt != null ? systemPrompt : "")
+                .agentDefaults(normalizeAgentDefaults(agentDefaults))
                 .isBuiltIn(false)
                 .build();
 
@@ -177,6 +193,16 @@ public class RoleManager {
      */
     public RoleConfig updateRole(String name, String displayName, String description,
                                   String category, String systemPrompt) throws IOException {
+        return updateRole(name, displayName, description, category, systemPrompt, null);
+    }
+
+    /**
+     * Update a role, replacing its provider defaults when {@code agentDefaults}
+     * is non-null and preserving them when it is null.
+     */
+    public RoleConfig updateRole(String name, String displayName, String description,
+                                 String category, String systemPrompt,
+                                 Map<String, RoleAgentDefaults> agentDefaults) throws IOException {
         RoleConfig existing = roles.get(name);
         if (existing == null) {
             throw new IllegalArgumentException("Role not found: " + name);
@@ -194,9 +220,11 @@ public class RoleManager {
                 .systemPrompt(systemPrompt != null ? systemPrompt : existing.getSystemPrompt())
                 .enabledTools(existing.getEnabledTools())
                 .permissionOverrides(existing.getPermissionOverrides())
-                .maxSteps(existing.getMaxSteps())
                 .canSpawnSubagents(existing.isCanSpawnSubagents())
                 .modelHint(existing.getModelHint())
+                .agentDefaults(agentDefaults != null
+                        ? normalizeAgentDefaults(agentDefaults)
+                        : existing.getAgentDefaults())
                 .agentFallbackPriority(existing.getAgentFallbackPriority())
                 .sourceFile(existing.getSourceFile())
                 .isBuiltIn(false)
@@ -258,6 +286,35 @@ public class RoleManager {
         Path rolePath = userDir.resolve(role.getName() + ".md");
 
         RoleLoader.saveRole(role, rolePath);
+    }
+
+    static Map<String, RoleAgentDefaults> normalizeAgentDefaults(
+            Map<String, RoleAgentDefaults> agentDefaults) {
+        if (agentDefaults == null || agentDefaults.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<String, RoleAgentDefaults> normalized = new LinkedHashMap<>();
+        agentDefaults.forEach((agentName, defaults) -> {
+            String agent = AgentLaunchDefaults.normalizeSupportedAgent(agentName);
+            if (agent == null) {
+                throw new IllegalArgumentException(
+                        "Unsupported role agent default '" + agentName
+                                + "'. Supported agents: " + AgentLaunchDefaults.SUPPORTED_AGENTS);
+            }
+            if (defaults == null) {
+                throw new IllegalArgumentException(
+                        "Role agent defaults for '" + agent + "' cannot be null");
+            }
+            if (defaults.isEmpty()) {
+                return;
+            }
+            if (normalized.putIfAbsent(agent, defaults) != null) {
+                throw new IllegalArgumentException(
+                        "Duplicate role agent defaults for '" + agent + "'");
+            }
+        });
+        return Map.copyOf(normalized);
     }
 
     // ── Active role tracking ──────────────────────────────────────────────
@@ -374,7 +431,10 @@ public class RoleManager {
             return DEFAULT_FALLBACK_ORDER;
         }
         // Role-defined priority first, then any remaining default agents
-        List<String> order = new ArrayList<>(role.getAgentFallbackPriority());
+        List<String> order = role.getAgentFallbackPriority().stream()
+                .filter(DEFAULT_FALLBACK_ORDER::contains)
+                .distinct()
+                .collect(Collectors.toCollection(ArrayList::new));
         for (String agent : DEFAULT_FALLBACK_ORDER) {
             if (!order.contains(agent)) {
                 order.add(agent);

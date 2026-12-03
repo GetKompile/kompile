@@ -1,0 +1,1843 @@
+<!--
+  ~   Copyright 2025 Kompile Inc.
+  ~
+  ~  Licensed under the Apache License, Version 2.0 (the "License");
+  ~  you may not use this file except in compliance with the License.
+  ~  You may obtain a copy of the License at
+  ~
+  ~  http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~  Unless required by applicable law or agreed to in writing, software
+  ~   distributed under the License is distributed on an "AS IS" BASIS,
+  ~  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~  See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
+
+<div class="unified-chat-wrapper" [class.managed-embedding]="managedEmbedding" data-testid="chat-wrapper">
+
+  <!-- Chat History Sidebar (Left) -->
+  <aside *ngIf="!managedEmbedding && !workspaceChat" class="history-sidebar" [class.collapsed]="!showHistorySidebar" data-testid="history-sidebar">
+    <div class="history-sidebar-header">
+      <h3>Conversations</h3>
+      <button mat-flat-button color="primary" type="button" class="new-chat-btn" (click)="newChat()"
+        [disabled]="lifecycleBusy"
+        title="Start a new conversation, as /clear does in the terminal — the previous conversation is kept"
+        data-testid="new-chat-btn">
+        <mat-icon>add</mat-icon> New conversation
+      </button>
+    </div>
+
+    <div class="history-sidebar-content">
+
+      <!-- Search + Source Filter -->
+      <div class="history-search">
+        <input type="text" class="search-input" placeholder="Search chats..." [(ngModel)]="chatSearchQuery" [ngModelOptions]="{standalone: true}" data-testid="chat-search-input">
+        <span class="search-icon">🔍</span>
+      </div>
+
+      <!-- Source Filter Dropdown -->
+      <div class="source-filter-row">
+        <select class="source-filter-select" [(ngModel)]="sourceFilter" [ngModelOptions]="{standalone: true}"
+          (change)="onSourceFilterChange(sourceFilter)">
+          <option value="all">All Sources</option>
+          <option value="app">App Only</option>
+          <option value="kompile">Kompile CLI</option>
+          <option value="claude-code">Claude Code</option>
+          <option value="opencode">OpenCode</option>
+          <option value="codex">Codex</option>
+          <option value="qwen">Qwen</option>
+          <option value="gemini">Gemini</option>
+          <option value="pi">Pi</option>
+        </select>
+        <button mat-icon-button type="button" class="refresh-sync-btn" (click)="triggerChatSync()"
+          title="Sync chats from CLI sources" aria-label="Sync chats from CLI sources"
+          [disabled]="syncedSessionsLoading || chatSyncStatus?.running">
+          <mat-icon [class.spinning]="chatSyncStatus?.running">sync</mat-icon>
+        </button>
+      </div>
+
+      <!-- Sync Progress Banner -->
+      <ng-container *ngIf="chatSyncStatus as syncSt">
+        <div class="sync-progress-banner" *ngIf="syncSt.running">
+          <div class="sync-progress-info">
+            <span class="sync-progress-label">
+              Syncing {{ getSourceDisplayName(syncSt.currentSource || '') || '…' }} sessions
+              ({{ syncSt.sourceIndex }} of {{ syncSt.totalSources }})
+            </span>
+            <span class="sync-progress-detail" *ngIf="syncSt.sourcePending > 0">
+              {{ syncSt.sourceImported }}/{{ syncSt.sourcePending }} imported
+            </span>
+          </div>
+          <div class="sync-progress-bar">
+            <div class="sync-progress-fill"
+                 [style.width.%]="syncSt.totalSources > 0
+                   ? (syncSt.sourceIndex / syncSt.totalSources) * 100
+                   : 0"></div>
+          </div>
+        </div>
+      </ng-container>
+
+      <!-- Sync Complete Banner (auto-hides) -->
+      <ng-container *ngIf="chatSyncStatus as syncDone">
+        <div class="sync-complete-banner" *ngIf="showSyncComplete">
+          <span *ngIf="syncDone.totalImported > 0">
+            Imported {{ syncDone.totalImported }} chat{{ syncDone.totalImported !== 1 ? 's' : '' }}
+            <span *ngIf="syncDone.totalFailed > 0">({{ syncDone.totalFailed }} failed)</span>
+          </span>
+          <span *ngIf="syncDone.totalImported === 0 && !syncDone.running">
+            All chats up to date
+          </span>
+        </div>
+      </ng-container>
+
+      <!-- Chat List -->
+      <div class="chat-list">
+        <!-- Current Chat (if exists and has messages) -->
+        <div class="chat-item current" *ngIf="currentSession && (currentSession.messages?.length || 0) > 0 && sessionMatchesSourceFilter(currentSession)"
+          [class.editing]="editingSessionId === currentSession.id">
+
+          <div class="chat-item-content" *ngIf="editingSessionId !== currentSession.id"
+            (click)="currentSession.synced ? loadSyncedSession(currentSession) : loadSession(currentSession)">
+            <span class="chat-icon">💬</span>
+            <div class="chat-details">
+              <span class="chat-name">
+                {{ currentSession.name || 'Current Chat' }}
+                <span class="source-badge-inline" *ngIf="getEffectiveSource(currentSession)"
+                  [style.background-color]="getSourceColor(getEffectiveSource(currentSession)!)">
+                  {{ getSourceDisplayName(getEffectiveSource(currentSession)!) }}
+                </span>
+              </span>
+              <span class="chat-meta">{{ currentSession.messages.length || 0 }} messages</span>
+            </div>
+          </div>
+
+          <!-- Inline Edit Mode -->
+          <div class="chat-edit-mode" *ngIf="editingSessionId === currentSession.id">
+            <input type="text" class="chat-name-input" [(ngModel)]="editingSessionName" [ngModelOptions]="{standalone: true}"
+              (keydown.enter)="saveSessionName(currentSession)" (keydown.escape)="cancelEditSessionName()">
+            <button mat-icon-button type="button" class="edit-action-btn save" (click)="saveSessionName(currentSession)"
+              title="Save name" aria-label="Save name"><mat-icon>check</mat-icon></button>
+            <button mat-icon-button type="button" class="edit-action-btn cancel" (click)="cancelEditSessionName()"
+              title="Cancel rename" aria-label="Cancel rename"><mat-icon>close</mat-icon></button>
+          </div>
+
+          <div class="chat-item-actions" *ngIf="editingSessionId !== currentSession.id && !transcriptReadOnly">
+            <button mat-icon-button type="button" class="chat-action-btn" (click)="startEditSessionName(currentSession); $event.stopPropagation()"
+              title="Rename conversation" aria-label="Rename conversation"><mat-icon>edit</mat-icon></button>
+          </div>
+        </div>
+
+        <!-- Divider -->
+        <div class="chat-list-divider"
+          *ngIf="getLocalSessions().length > 0">
+          <span>Resume conversation · recent in this browser</span>
+        </div>
+
+        <!-- Local (app-created) sessions — flat list as before -->
+        <div class="chat-item" *ngFor="let session of getLocalSessions()"
+          [class.active]="session.id === currentSession?.id" [class.archived]="session.archived"
+          [class.editing]="editingSessionId === session.id">
+
+          <div class="chat-item-content" *ngIf="editingSessionId !== session.id"
+            (click)="loadSession(session)" [attr.aria-disabled]="lifecycleBusy" title="Resume conversation">
+            <span class="cli-source-dot" *ngIf="getEffectiveSource(session)"
+              [style.background-color]="getSourceColor(getEffectiveSource(session)!)"
+              [title]="getSourceDisplayName(getEffectiveSource(session)!)"></span>
+            <span class="chat-icon" *ngIf="!getEffectiveSource(session)">{{ session.archived ? '📦' : '💬' }}</span>
+            <div class="chat-details">
+              <span class="chat-name">
+                {{ session.name || 'Unnamed Chat' }}
+                <app-chat-activity-indicator [activity]="sessionActivity(session.id)"></app-chat-activity-indicator>
+                <span class="source-badge-inline" *ngIf="getEffectiveSource(session)"
+                  [style.background-color]="getSourceColor(getEffectiveSource(session)!)">
+                  {{ getSourceDisplayName(getEffectiveSource(session)!) }}
+                </span>
+              </span>
+              <span class="chat-meta">
+                {{ session.messageCount ?? session.messages.length }} msgs · {{ formatSessionDate(session.updatedAt) }}
+              </span>
+              <span class="chat-preview" *ngIf="getSessionPreview(session)">{{ getSessionPreview(session) }}</span>
+            </div>
+          </div>
+
+          <!-- Inline Edit Mode -->
+          <div class="chat-edit-mode" *ngIf="editingSessionId === session.id">
+            <input type="text" class="chat-name-input" [(ngModel)]="editingSessionName" [ngModelOptions]="{standalone: true}"
+              (keydown.enter)="saveSessionName(session)" (keydown.escape)="cancelEditSessionName()">
+            <button mat-icon-button type="button" class="edit-action-btn save" (click)="saveSessionName(session)"
+              title="Save name" aria-label="Save name"><mat-icon>check</mat-icon></button>
+            <button mat-icon-button type="button" class="edit-action-btn cancel" (click)="cancelEditSessionName()"
+              title="Cancel rename" aria-label="Cancel rename"><mat-icon>close</mat-icon></button>
+          </div>
+
+          <div class="chat-item-actions" *ngIf="editingSessionId !== session.id">
+            <button mat-icon-button type="button" class="chat-action-btn" (click)="startEditSessionName(session); $event.stopPropagation()"
+              title="Rename conversation" aria-label="Rename conversation"><mat-icon>edit</mat-icon></button>
+            <button mat-icon-button type="button" class="chat-action-btn" [matMenuTriggerFor]="folderMenu" (click)="$event.stopPropagation()"
+              title="Add to folder" aria-label="Add to folder"><mat-icon>create_new_folder</mat-icon></button>
+            <mat-menu #folderMenu="matMenu">
+              <button mat-menu-item disabled *ngIf="folders.length === 0">
+                <span>No folders available</span>
+              </button>
+              <button mat-menu-item *ngFor="let folder of folders" (click)="addSessionToFolder(session, folder)">
+                <span>📁 {{ folder.name }}</span>
+              </button>
+            </mat-menu>
+            <button mat-icon-button type="button" class="chat-action-btn" (click)="archiveSession(session); $event.stopPropagation()"
+              [title]="session.archived ? 'Unarchive conversation' : 'Archive conversation'"
+              [attr.aria-label]="session.archived ? 'Unarchive conversation' : 'Archive conversation'">
+              <mat-icon>{{ session.archived ? 'unarchive' : 'archive' }}</mat-icon>
+            </button>
+            <button mat-icon-button color="warn" type="button" class="chat-action-btn danger" (click)="deleteSession(session); $event.stopPropagation()"
+              title="Delete conversation" aria-label="Delete conversation" [disabled]="lifecycleBusy"><mat-icon>delete</mat-icon></button>
+          </div>
+        </div>
+
+        <div class="chat-list-divider"><span>Persisted transcripts · read-only</span></div>
+        <!-- Synced sessions grouped by source — collapsed by default -->
+        <ng-container *ngFor="let src of getSyncedSources()">
+          <ng-container *ngIf="sourceFilter === 'all' || sourceFilter === src">
+            <div class="synced-group-header" (click)="toggleSyncedGroup(src)">
+              <span class="synced-group-dot" [style.background-color]="getSourceColor(src)"></span>
+              <span class="synced-group-name">{{ getSourceDisplayName(src) }}</span>
+              <span class="synced-group-count">({{ getSyncedSourceTotal(src) }})</span>
+              <span class="synced-group-chevron">{{ isSyncedGroupExpanded(src) ? '▾' : '▸' }}</span>
+            </div>
+            <ng-container *ngIf="isSyncedGroupExpanded(src)">
+              <div class="chat-item synced" *ngFor="let session of getSyncedSessionsForSource(src)"
+                [class.active]="session.id === currentSession?.id">
+                <div class="chat-item-content" (click)="loadSyncedSession(session)">
+                  <div class="chat-details">
+                    <span class="chat-name">{{ session.name || 'Unnamed Chat' }}</span>
+                    <span class="chat-meta">
+                      {{ session.messageCount ?? 0 }} msgs · {{ formatSessionDate(session.updatedAt) }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <button mat-button type="button" class="show-more-btn" *ngIf="hasSyncedMore(src)" (click)="showMoreSynced(src)"
+                title="Show more conversations from this source">
+                Show more…
+              </button>
+            </ng-container>
+          </ng-container>
+        </ng-container>
+
+        <!-- Loading indicator for synced sessions -->
+        <div class="cli-loading" *ngIf="syncedSessionsLoading">
+          <span>Syncing conversations...</span>
+        </div>
+
+        <!-- Empty State -->
+        <div class="chat-list-empty"
+          *ngIf="getLocalSessions().length === 0 && getSyncedSources().length === 0 && (!currentSession || (currentSession.messages?.length || 0) === 0) && !syncedSessionsLoading">
+          <span class="empty-icon">💭</span>
+          <span class="empty-text">No chats yet</span>
+          <span class="empty-hint">Start a new conversation or wait for CLI sync</span>
+        </div>
+      </div>
+
+      <!-- Footer Actions -->
+      <div class="history-sidebar-footer">
+        <button mat-button type="button" class="footer-btn" (click)="toggleShowArchived()" [class.active]="showArchivedChats"
+          [title]="showArchivedChats ? 'Hide archived conversations' : 'Show archived conversations'">
+          <mat-icon>archive</mat-icon> {{ showArchivedChats ? 'Hide Archived' : 'Show Archived' }}
+        </button>
+        <button mat-button type="button" class="footer-btn" (click)="switchSidebarTab('cli')" title="Browse raw CLI transcripts">
+          CLI Browser
+        </button>
+        <button mat-button type="button" class="footer-btn" (click)="exportCurrentSession()" *ngIf="currentSession && messages.length > 0"
+          title="Export current session to CLI transcript">
+          Export to CLI
+        </button>
+      </div>
+
+      <!-- ═══ CLI BROWSER (secondary, for force-refresh) ═══ -->
+      <ng-container *ngIf="sidebarTab === 'cli'">
+      <div class="cli-browser-overlay">
+        <div class="cli-browser-header">
+          <span>CLI Transcript Browser</span>
+          <button mat-icon-button type="button" class="cli-browser-close" (click)="switchSidebarTab('app')"
+            title="Close the CLI transcript browser" aria-label="Close the CLI transcript browser"><mat-icon>close</mat-icon></button>
+        </div>
+
+        <!-- Source Filter -->
+        <div class="cli-source-filter">
+          <select class="cli-source-select" [(ngModel)]="cliSourceFilter" [ngModelOptions]="{standalone: true}"
+            (change)="onCliSourceFilterChange(cliSourceFilter)">
+            <option value="all">All Sources</option>
+            <option value="kompile">Kompile CLI</option>
+            <option value="claude-code">Claude Code</option>
+            <option value="opencode">OpenCode</option>
+            <option value="codex">Codex</option>
+            <option value="qwen">Qwen</option>
+          </select>
+        </div>
+
+        <!-- CLI Session List -->
+        <div class="chat-list" *ngIf="!cliPreview">
+          <div class="cli-loading" *ngIf="cliLoading">
+            <span>Loading conversations...</span>
+          </div>
+
+          <div class="chat-item cli-session" *ngFor="let session of cliSessions"
+            (click)="previewCliSession(session)">
+            <div class="chat-item-content">
+              <span class="cli-source-dot" [style.background-color]="getSourceColor(session.source)"
+                [title]="getSourceDisplayName(session.source)"></span>
+              <div class="chat-details">
+                <span class="chat-name">{{ session.title || '(no title)' }}</span>
+                <span class="chat-meta">
+                  {{ getSourceDisplayName(session.source) }} · {{ session.messageCount }} msgs · {{ formatCliDate(session.lastModified) }}
+                </span>
+              </div>
+            </div>
+            <div class="chat-item-actions">
+              <button mat-stroked-button type="button" class="import-btn"
+                (click)="importCliSession(session); $event.stopPropagation()"
+                [disabled]="cliImporting === session.sessionId"
+                title="Import into app">
+                {{ cliImporting === session.sessionId ? '...' : 'Import' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="chat-list-empty" *ngIf="!cliLoading && cliSessions.length === 0">
+            <span class="empty-icon">📂</span>
+            <span class="empty-text">No CLI conversations found</span>
+          </div>
+        </div>
+
+        <!-- CLI Preview Panel -->
+        <div class="cli-preview-panel" *ngIf="cliPreview">
+          <div class="cli-preview-header">
+            <button mat-button type="button" class="cli-preview-back" (click)="closeCliPreview()" title="Back to the CLI transcript list">
+              <mat-icon>arrow_back</mat-icon> Back
+            </button>
+            <span class="cli-preview-title">{{ cliPreview.title }}</span>
+            <span class="cli-source-badge small" [style.background-color]="getSourceColor(cliPreview.source)">
+              {{ getSourceDisplayName(cliPreview.source) }}
+            </span>
+          </div>
+          <div class="cli-preview-actions">
+            <button mat-flat-button color="primary" type="button" class="import-btn"
+              (click)="importCliSession({sessionId: cliPreview.sessionId, source: cliPreview.source, title: cliPreview.title, agent: cliPreview.agent, messageCount: cliPreview.turns.length, lastModified: 0})"
+              title="Import this transcript into the app's conversation history">
+              Import to App
+            </button>
+            <button mat-stroked-button type="button" class="load-btn" (click)="loadCliTranscriptIntoChat(cliPreview)"
+              title="Open this transcript as a new conversation in the chat">
+              Load in Chat
+            </button>
+          </div>
+          <div class="cli-preview-messages" *ngIf="!cliPreviewLoading">
+            <div class="cli-preview-turn" *ngFor="let turn of cliPreview.turns"
+              [class.user]="turn.role === 'user'" [class.assistant]="turn.role === 'assistant'">
+              <span class="cli-turn-role">{{ turn.role === 'user' ? 'You' : 'Assistant' }}</span>
+              <div class="cli-turn-content">{{ turn.content }}</div>
+            </div>
+          </div>
+          <div class="cli-loading" *ngIf="cliPreviewLoading">
+            <span>Loading transcript...</span>
+          </div>
+        </div>
+      </div>
+      </ng-container>
+
+    </div>
+
+    <!-- Collapse Toggle -->
+    <button mat-icon-button type="button" class="sidebar-collapse-btn" (click)="toggleHistorySidebar()"
+      [title]="showHistorySidebar ? 'Collapse conversation history' : 'Expand conversation history'">
+      <mat-icon>{{ showHistorySidebar ? 'chevron_left' : 'chevron_right' }}</mat-icon>
+    </button>
+  </aside>
+
+  <!-- Settings Sidebar (Right) -->
+  <aside *ngIf="!managedEmbedding" class="settings-sidebar" [class.visible]="showSettings" data-testid="settings-sidebar">
+    <div class="sidebar-header">
+      <h3>Chat Settings</h3>
+      <button mat-icon-button type="button" class="close-btn" (click)="toggleSettings()" title="Close settings"
+        aria-label="Close settings"><mat-icon>close</mat-icon></button>
+    </div>
+
+    <div class="settings-content">
+
+      <!-- Harness persona selection -->
+      <div class="settings-section">
+        <div class="section-header">
+          <h4>Harness Persona</h4>
+          <button mat-icon-button type="button" class="refresh-btn" (click)="refreshAgents()" [disabled]="agentsLoading"
+            title="Reload Kompile CLI harness capabilities" aria-label="Reload Kompile CLI harness capabilities">
+            <mat-icon [class.spinning]="agentsLoading">refresh</mat-icon>
+          </button>
+        </div>
+
+        <div class="agent-selector">
+          <select class="select-input" [value]="selectedAgent?.name || ''"
+            (change)="selectAgent(agents[$any($event.target).selectedIndex - 1])" [disabled]="agentsLoading">
+            <option value="" disabled>{{ agentsLoading ? 'Loading harness...' : 'Select a persona...' }}</option>
+            <option *ngFor="let agent of agents" [value]="agent.name" [disabled]="!agent.available">
+              {{ getAgentIcon(agent.name) }} {{ agent.displayName }}
+              {{ agent.available ? '✓' : '✗' }}
+              {{ agent.isDefault ? '(default)' : '' }}
+            </option>
+          </select>
+        </div>
+
+        <div class="agent-counts">
+          <span *ngIf="agentsLoading">Loading harness...</span>
+          <span *ngIf="!agentsLoading && !agentsError">{{ getAvailableAgentCount() }} of {{ agents.length }} personas ready</span>
+          <span *ngIf="!agentsLoading && agentsError" role="alert">{{ agentsError }}</span>
+        </div>
+
+        <!-- Selected Agent Details -->
+        <div class="agent-details" *ngIf="selectedAgent">
+          <div class="agent-card" [class.available]="selectedAgent.available">
+            <div class="agent-icon">{{ getAgentIcon(selectedAgent.name) }}</div>
+            <div class="agent-info">
+              <strong>{{ selectedAgent.displayName }}</strong>
+              <span class="agent-command" *ngIf="!isApiAgent(selectedAgent)">{{ selectedAgent.command }}</span>
+              <span class="agent-command" *ngIf="isApiAgent(selectedAgent)">{{ selectedAgent.endpointUrl }} / {{ selectedAgent.modelName }}</span>
+            </div>
+            <div class="availability-badge" [class.available]="selectedAgent.available">
+              {{ selectedAgent.available ? 'Ready' : 'Unavailable' }}
+            </div>
+          </div>
+
+        </div>
+        <p class="setting-hint">Personas and roles come from kompile-cli-main. Configure its provider and model with <code>kompile chat --setup</code>.</p>
+      </div>
+
+      <!-- Session Configuration (CLI role / fast mode and session controls) -->
+      <div class="settings-section">
+        <h4>Session Configuration</h4>
+        <p class="setting-hint">Configure this session's model, vendor, thinking, role and session controls. The CLI resolves and persists selections.</p>
+        <button mat-stroked-button type="button" class="text-btn" data-testid="command-config-open"
+          [disabled]="!selectedAgent || isStreaming || isLoading"
+          title="Configure the current session, as the CLI commands do in the terminal"
+          (click)="openCommandConfig()">
+          Open Session Configuration…
+        </button>
+      </div>
+
+      <!-- Active Models -->
+      <div class="settings-section" *ngIf="activeModelContext">
+        <div class="section-header-row">
+          <h4>Active Models</h4>
+          <button mat-icon-button type="button" class="refresh-context-btn" (click)="refreshModelContext()"
+            [disabled]="modelContextLoading" title="Refresh model context" aria-label="Refresh model context">
+            <mat-icon [class.spinning]="modelContextLoading">refresh</mat-icon>
+          </button>
+        </div>
+
+        <!-- Embedding Model Card -->
+        <div class="model-card" *ngIf="activeModelContext.embedding">
+          <div class="model-card-header">
+            <span class="model-type-badge embedding">Embedding</span>
+            <span class="model-status-dot" [class.ready]="activeModelContext.embedding.initialized"
+              [class.loading]="activeModelContext.embedding.status === 'loading'"
+              [class.error]="activeModelContext.embedding.status === 'error'"
+              [title]="activeModelContext.embedding.status"></span>
+          </div>
+          <div class="model-card-body">
+            <div class="model-card-name">{{ activeModelContext.embedding.modelId || 'Not configured' }}</div>
+            <div class="model-card-details" *ngIf="activeModelContext.embedding.modelId">
+              <span>{{ activeModelContext.embedding.dimensions }}d</span>
+              <span *ngIf="activeModelContext.embedding.encoderType"> · {{ activeModelContext.embedding.encoderType }}</span>
+            </div>
+          </div>
+          <div class="model-card-actions" *ngIf="activeModelContext.embedding.modelId">
+            <button mat-button type="button" class="text-btn small" *ngIf="activeModelContext.staging?.connected"
+              (click)="openStagingModelCard(activeModelContext.embedding.modelId)"
+              title="Open the embedding model's card in Model Staging">
+              Model Card
+              <mat-icon iconPositionEnd>open_in_new</mat-icon>
+            </button>
+            <button mat-button type="button" class="text-btn small" *ngIf="activeModelContext.availableEmbeddingModels.length > 1"
+              (click)="toggleModelSwitchDropdown()" [disabled]="embeddingSwitchLoading"
+              title="Switch the embedding model">
+              {{ embeddingSwitchLoading ? 'Switching...' : 'Switch' }}
+            </button>
+          </div>
+          <!-- Switch Dropdown -->
+          <div class="model-switch-dropdown" *ngIf="showModelSwitchDropdown">
+            <div class="model-switch-option"
+              *ngFor="let m of activeModelContext.availableEmbeddingModels"
+              [class.current]="m === activeModelContext.embedding.modelId"
+              (click)="switchEmbeddingModel(m)">
+              {{ m }}
+              <span class="current-badge" *ngIf="m === activeModelContext.embedding?.modelId">current</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Reranker Model Card -->
+        <div class="model-card" *ngIf="activeModelContext.reranker">
+          <div class="model-card-header">
+            <span class="model-type-badge reranker">Reranker</span>
+            <span class="model-status-dot" [class.ready]="activeModelContext.reranker.available"></span>
+          </div>
+          <div class="model-card-body">
+            <div class="model-card-name">{{ activeModelContext.reranker.modelId || 'Not configured' }}</div>
+            <div class="model-card-details" *ngIf="!activeModelContext.reranker.available && !activeModelContext.reranker.modelId">
+              <span>No reranker active</span>
+            </div>
+          </div>
+          <div class="model-card-actions" *ngIf="activeModelContext.reranker.modelId && activeModelContext.staging?.connected">
+            <button mat-button type="button" class="text-btn small" (click)="openStagingModelCard(activeModelContext.reranker.modelId)"
+              title="Open the reranker model's card in Model Staging">
+              Model Card
+              <mat-icon iconPositionEnd>open_in_new</mat-icon>
+            </button>
+          </div>
+        </div>
+
+        <!-- CLI harness persona card -->
+        <div class="model-card" *ngIf="selectedAgent">
+          <div class="model-card-header">
+            <span class="model-type-badge agent">CLI Harness</span>
+            <span class="model-status-dot ready"></span>
+          </div>
+          <div class="model-card-body">
+            <div class="model-card-name">{{ selectedAgent.displayName || selectedAgent.name }}</div>
+            <div class="model-card-details">
+              <span>{{ selectedAgent.name }}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Open Staging App link -->
+        <div class="staging-link" *ngIf="activeModelContext.staging?.connected">
+          <button mat-button type="button" class="text-btn small" (click)="openStagingApp()" title="Open the Model Staging app">
+            Open Model Staging
+            <mat-icon iconPositionEnd>open_in_new</mat-icon>
+          </button>
+        </div>
+      </div>
+
+      <!-- Harness turn configuration -->
+      <div class="settings-section" *ngIf="selectedAgent">
+        <h4>Harness Turn</h4>
+
+        <p class="setting-hint">Harness access is controlled by the server's network and authentication policy.</p>
+
+        <div class="setting-row">
+          <label>Response Timeout</label>
+          <select [(ngModel)]="timeoutSeconds" [ngModelOptions]="{standalone: true}" class="select-input">
+            <option *ngFor="let opt of timeoutOptions" [value]="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+        </div>
+        <p class="setting-hint">{{ timeoutSeconds === 0 ? 'Harness uses the default 5-minute safety limit' : 'Harness will stop after ' +
+          (timeoutSeconds / 60) + ' minute(s)' }}</p>
+      </div>
+
+      <!-- System Prompt -->
+      <div class="settings-section">
+        <h4>System Prompt</h4>
+
+        <div class="setting-row">
+          <label>Prompt Source</label>
+          <select class="select-input"
+                  [ngModel]="activeSystemPrompt?.id || (systemPromptMode === 'custom' ? '__custom__' : '__none__')"
+                  [ngModelOptions]="{standalone: true}"
+                  (ngModelChange)="onSystemPromptSelect($event)">
+            <option value="__none__">None</option>
+            <option *ngFor="let p of availableSystemPrompts" [value]="p.id">
+              {{ p.name }} (v{{ p.version }}){{ p.isActive ? ' - Active' : '' }}
+            </option>
+            <option value="__custom__">Custom...</option>
+          </select>
+        </div>
+
+        <!-- Active prompt info -->
+        <div *ngIf="activeSystemPrompt && systemPromptMode === 'active'" class="system-prompt-info">
+          <div class="prompt-info-row">
+            <span class="prompt-info-name">{{ activeSystemPrompt.name }}</span>
+            <span *ngIf="activeSystemPrompt.isActive" class="prompt-active-badge">Active</span>
+            <button *ngIf="!activeSystemPrompt.isActive" mat-button type="button" class="prompt-activate-link"
+              (click)="onActivateSystemPrompt()" title="Make this the active managed prompt">Set as active</button>
+          </div>
+          <p class="setting-hint" *ngIf="activeSystemPrompt.description" style="margin-top: 4px">{{ activeSystemPrompt.description }}</p>
+          <button mat-button type="button" class="text-btn small" (click)="showPromptContent = !showPromptContent"
+            title="Show or hide the prompt text">
+            {{ showPromptContent ? 'Hide content' : 'Show content' }}
+          </button>
+          <div *ngIf="showPromptContent" class="system-prompt-preview">
+            {{ activeSystemPrompt.content }}
+          </div>
+        </div>
+
+        <!-- Custom prompt textarea -->
+        <div *ngIf="systemPromptMode === 'custom'">
+          <textarea class="system-prompt-textarea"
+                    [(ngModel)]="systemPrompt"
+                    [ngModelOptions]="{standalone: true}"
+                    rows="4"
+                    placeholder="Enter a custom system prompt..."></textarea>
+        </div>
+
+        <p class="setting-hint">
+          {{ availableSystemPrompts.length === 0
+            ? 'No managed prompts. Create prompts in Tools > Prompts.'
+            : 'Select a managed prompt or write a custom one' }}
+        </p>
+      </div>
+
+      <!-- CLI harness document lookup -->
+      <div class="settings-section">
+        <h4>Document Lookup (RAG)</h4>
+
+        <div class="setting-row toggle-row">
+          <label>Enable Document Lookup</label>
+          <label class="toggle-switch">
+            <input type="checkbox" [(ngModel)]="ragEnabled" [ngModelOptions]="{standalone: true}">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <p class="setting-hint">The CLI harness chooses and runs the project knowledge tools. The browser only supplies the turn-level lookup intent and result limit.</p>
+
+        <div class="setting-row" *ngIf="ragEnabled">
+          <label>Maximum Results</label>
+          <input type="number" [(ngModel)]="ragMaxResults" [ngModelOptions]="{standalone: true}"
+            min="1" max="50" class="number-input">
+        </div>
+      </div>
+
+      <!-- Legacy in-browser retrieval tuning is intentionally not rendered. -->
+      <ng-container *ngIf="false">
+      <!-- RAG (Document Lookup) Settings -->
+      <div class="settings-section">
+        <h4>Document Lookup (RAG)</h4>
+
+        <div class="setting-row toggle-row">
+          <label>Enable Document Search</label>
+          <label class="toggle-switch">
+            <input type="checkbox" [(ngModel)]="ragEnabled" [ngModelOptions]="{standalone: true}">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <p class="setting-hint">Augment prompts with context from indexed documents</p>
+
+        <div *ngIf="ragEnabled">
+          <!-- Search Type -->
+          <div class="setting-row">
+            <label>Search Type</label>
+            <select [(ngModel)]="searchType" [ngModelOptions]="{standalone: true}" class="select-input">
+              <option value="hybrid">Hybrid (Semantic + Keyword)</option>
+              <option value="semantic">Semantic Only</option>
+              <option value="keyword">Keyword Only</option>
+            </select>
+          </div>
+
+          <div class="setting-row" *ngIf="searchType === 'hybrid' || searchType === 'semantic'">
+            <label>Semantic Results (K)</label>
+            <input type="number" [(ngModel)]="semanticK" [ngModelOptions]="{standalone: true}" min="1" max="50" class="number-input">
+          </div>
+
+          <div class="setting-row" *ngIf="searchType === 'hybrid' || searchType === 'keyword'">
+            <label>Keyword Results (K)</label>
+            <input type="number" [(ngModel)]="keywordK" [ngModelOptions]="{standalone: true}" min="1" max="50" class="number-input">
+          </div>
+
+          <div class="setting-row">
+            <label>Similarity Threshold</label>
+            <div class="slider-container">
+              <input type="range" [(ngModel)]="similarityThreshold" [ngModelOptions]="{standalone: true}" min="0" max="1" step="0.05" class="slider">
+              <span class="slider-value">{{ (similarityThreshold * 100).toFixed(0) }}%</span>
+            </div>
+          </div>
+
+          <div class="setting-summary">
+            Total results: <strong>{{ getTotalK() }}</strong> documents
+          </div>
+
+          <!-- Reranking -->
+          <div class="setting-row toggle-row">
+            <label>Enable Reranking</label>
+            <label class="toggle-switch">
+              <input type="checkbox" [(ngModel)]="rerankerEnabled" [ngModelOptions]="{standalone: true}">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div *ngIf="rerankerEnabled" class="reranker-settings">
+            <div class="setting-row">
+              <label>Reranker Type</label>
+              <select [(ngModel)]="rerankerType" [ngModelOptions]="{standalone: true}" class="select-input">
+                <option *ngFor="let type of rerankerTypes" [value]="type.id">
+                  {{ type.name }}
+                </option>
+              </select>
+            </div>
+
+            <!-- Reranker description -->
+            <p class="setting-hint reranker-desc" *ngIf="getRerankerDescription()">
+              {{ getRerankerDescription() }}
+            </p>
+
+            <!-- Common parameters (for most rerankers) -->
+            <div *ngIf="needsCommonParams()">
+              <div class="setting-row">
+                <label>Feedback Documents</label>
+                <input type="number" [(ngModel)]="rerankerFbDocs" [ngModelOptions]="{standalone: true}" min="1" max="50" class="number-input">
+              </div>
+
+              <div class="setting-row">
+                <label>Feedback Terms</label>
+                <input type="number" [(ngModel)]="rerankerFbTerms" [ngModelOptions]="{standalone: true}" min="1" max="100" class="number-input">
+              </div>
+            </div>
+
+            <!-- Advanced settings toggle -->
+            <div class="setting-row toggle-row" *ngIf="rerankerType !== 'none' && rerankerType !== 'score_ties'">
+              <label>Show Advanced Settings</label>
+              <label class="toggle-switch">
+                <input type="checkbox" [(ngModel)]="showAdvancedRerankerSettings" [ngModelOptions]="{standalone: true}">
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <!-- RM3 specific parameters -->
+            <div *ngIf="showAdvancedRerankerSettings && isRm3()" class="advanced-params">
+              <h5 class="params-title">RM3 Parameters</h5>
+              <div class="setting-row">
+                <label>Original Query Weight</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerOriginalQueryWeight" [ngModelOptions]="{standalone: true}" min="0" max="1" step="0.05" class="slider">
+                  <span class="slider-value">{{ rerankerOriginalQueryWeight.toFixed(2) }}</span>
+                </div>
+              </div>
+              <div class="setting-row toggle-row">
+                <label>Filter Non-Alpha Terms</label>
+                <label class="toggle-switch">
+                  <input type="checkbox" [(ngModel)]="rerankerFilterTerms" [ngModelOptions]="{standalone: true}">
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+              <div class="setting-row toggle-row">
+                <label>Output Expanded Query</label>
+                <label class="toggle-switch">
+                  <input type="checkbox" [(ngModel)]="rerankerOutputQuery" [ngModelOptions]="{standalone: true}">
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <!-- BM25-PRF specific parameters -->
+            <div *ngIf="showAdvancedRerankerSettings && isBm25Prf()" class="advanced-params">
+              <h5 class="params-title">BM25-PRF Parameters</h5>
+              <div class="setting-row">
+                <label>k1 Parameter</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerK1" [ngModelOptions]="{standalone: true}" min="0" max="2" step="0.1" class="slider">
+                  <span class="slider-value">{{ rerankerK1.toFixed(1) }}</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <label>b Parameter</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerB" [ngModelOptions]="{standalone: true}" min="0" max="1" step="0.05" class="slider">
+                  <span class="slider-value">{{ rerankerB.toFixed(2) }}</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <label>New Term Weight</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerNewTermWeight" [ngModelOptions]="{standalone: true}" min="0" max="1" step="0.05" class="slider">
+                  <span class="slider-value">{{ rerankerNewTermWeight.toFixed(2) }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Rocchio specific parameters -->
+            <div *ngIf="showAdvancedRerankerSettings && isRocchio()" class="advanced-params">
+              <h5 class="params-title">Rocchio Parameters</h5>
+              <div class="setting-row">
+                <label>Alpha (Original Weight)</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerAlpha" [ngModelOptions]="{standalone: true}" min="0" max="2" step="0.1" class="slider">
+                  <span class="slider-value">{{ rerankerAlpha.toFixed(1) }}</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <label>Beta (Positive Weight)</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerBeta" [ngModelOptions]="{standalone: true}" min="0" max="2" step="0.05" class="slider">
+                  <span class="slider-value">{{ rerankerBeta.toFixed(2) }}</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <label>Gamma (Negative Weight)</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerGamma" [ngModelOptions]="{standalone: true}" min="0" max="1" step="0.05" class="slider">
+                  <span class="slider-value">{{ rerankerGamma.toFixed(2) }}</span>
+                </div>
+              </div>
+              <div class="setting-row toggle-row">
+                <label>Use Negative Feedback</label>
+                <label class="toggle-switch">
+                  <input type="checkbox" [(ngModel)]="rerankerUseNegative" [ngModelOptions]="{standalone: true}">
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Axiom specific parameters -->
+            <div *ngIf="showAdvancedRerankerSettings && isAxiom()" class="advanced-params">
+              <h5 class="params-title">Axiom Parameters</h5>
+              <div class="setting-row">
+                <label>R (Terms from top passages)</label>
+                <input type="number" [(ngModel)]="rerankerR" [ngModelOptions]="{standalone: true}" min="1" max="100" class="number-input">
+              </div>
+              <div class="setting-row">
+                <label>N (Documents to consider)</label>
+                <input type="number" [(ngModel)]="rerankerN" [ngModelOptions]="{standalone: true}" min="1" max="100" class="number-input">
+              </div>
+              <div class="setting-row">
+                <label>Beta (Interpolation)</label>
+                <div class="slider-container">
+                  <input type="range" [(ngModel)]="rerankerAxiomBeta" [ngModelOptions]="{standalone: true}" min="0" max="1" step="0.05" class="slider">
+                  <span class="slider-value">{{ rerankerAxiomBeta.toFixed(2) }}</span>
+                </div>
+              </div>
+              <div class="setting-row toggle-row">
+                <label>Deterministic Mode</label>
+                <label class="toggle-switch">
+                  <input type="checkbox" [(ngModel)]="rerankerDeterministic" [ngModelOptions]="{standalone: true}">
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+              <div class="setting-row" *ngIf="rerankerDeterministic">
+                <label>Random Seed</label>
+                <input type="number" [(ngModel)]="rerankerSeed" [ngModelOptions]="{standalone: true}" min="0" class="number-input">
+              </div>
+            </div>
+
+            <!-- Cross-Encoder specific parameters -->
+            <div *ngIf="isCrossEncoder()" class="advanced-params">
+              <h5 class="params-title">Cross-Encoder Parameters</h5>
+              <div class="setting-row">
+                <label>Model</label>
+                <select [(ngModel)]="rerankerCrossEncoderModel" [ngModelOptions]="{standalone: true}" class="select-input">
+                  <option value="">Select model...</option>
+                  <option value="ms-marco-MiniLM-L-6-v2">ms-marco-MiniLM-L-6-v2</option>
+                  <option value="ms-marco-MiniLM-L-12-v2">ms-marco-MiniLM-L-12-v2</option>
+                  <option value="ms-marco-TinyBERT-L-2-v2">ms-marco-TinyBERT-L-2-v2</option>
+                  <option value="ms-marco-TinyBERT-L-6-v2">ms-marco-TinyBERT-L-6-v2</option>
+                </select>
+              </div>
+              <p class="setting-hint">Neural cross-encoder for high-quality reranking</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      </ng-container>
+
+      <!-- Graph RAG (Knowledge Graph) Settings -->
+      <div class="settings-section">
+        <h4>Knowledge Graph (Graph RAG)</h4>
+
+        <div class="setting-row toggle-row">
+          <label>Enable Graph RAG</label>
+          <label class="toggle-switch">
+            <input type="checkbox" [(ngModel)]="graphRagEnabled" [ngModelOptions]="{standalone: true}">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <p class="setting-hint">Augment prompts with entity and relationship context from the knowledge graph</p>
+
+        <div *ngIf="graphRagEnabled">
+          <div class="setting-row">
+            <label>Search Type</label>
+            <select [(ngModel)]="graphRagSearchType" [ngModelOptions]="{standalone: true}" class="select-input">
+              <option value="LOCAL">Local (ranked entity lookup)</option>
+              <option value="HYBRID">Hybrid (ranked lookup + one hop)</option>
+              <option value="GLOBAL">Global (two-hop structure)</option>
+            </select>
+          </div>
+          <p class="setting-hint" *ngIf="graphRagSearchType === 'LOCAL'">Rank matching entities and facts.</p>
+          <p class="setting-hint" *ngIf="graphRagSearchType === 'HYBRID'">Rank matches and expand their immediate relationships.</p>
+          <p class="setting-hint" *ngIf="graphRagSearchType === 'GLOBAL'">Expand structural context up to two hops.</p>
+
+          <div class="setting-row">
+            <label>Max Graph Results</label>
+            <input type="number" [(ngModel)]="graphRagMaxResults" [ngModelOptions]="{standalone: true}" min="1" max="50" class="number-input">
+          </div>
+        </div>
+      </div>
+
+      <!-- Display Settings -->
+      <div class="settings-section">
+        <h4>Display Options</h4>
+
+        <div class="setting-row toggle-row">
+          <label>Show Retrieved Documents</label>
+          <label class="toggle-switch">
+            <input type="checkbox" [(ngModel)]="showDocuments" [ngModelOptions]="{standalone: true}">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row toggle-row">
+          <label>Show Performance Metrics</label>
+          <label class="toggle-switch">
+            <input type="checkbox" [(ngModel)]="showMetrics" [ngModelOptions]="{standalone: true}">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+
+    </div>
+  </aside>
+
+  <!-- Folder Sidebar (Right, before settings) -->
+  <aside *ngIf="!managedEmbedding" class="folder-sidebar-container" [class.visible]="showFolderSidebar">
+    <app-folder-sidebar (folderSelected)="onFolderSelected($event)">
+    </app-folder-sidebar>
+  </aside>
+
+  <!-- Main Chat Container -->
+  <main class="chat-container" data-testid="chat-container">
+
+    <!-- Header -->
+    <header class="chat-header">
+      <div *ngIf="managedEmbedding" class="managed-host-heading" data-testid="managed-host-heading">
+        <strong>{{ hostContext?.title }}</strong>
+        <button mat-icon-button type="button" (click)="refreshWorkspaceTranscript()" [disabled]="lifecycleBusy"
+          aria-label="Refresh this chat" title="Refresh this chat"><mat-icon>refresh</mat-icon></button>
+      </div>
+      <div *ngIf="!managedEmbedding" class="header-left">
+        <button mat-icon-button type="button" class="icon-btn" (click)="toggleSettings()" title="Settings"
+          aria-label="Settings" data-testid="settings-toggle-btn">
+          <mat-icon>settings</mat-icon>
+        </button>
+
+        <!-- Harness persona selector -->
+        <div class="inline-agent-selector">
+          <label class="selector-label">Persona:</label>
+          <select class="agent-select" data-testid="agent-select" [value]="selectedAgent?.name || ''"
+            (change)="selectAgent(agents[$any($event.target).selectedIndex - 1])" [disabled]="isStreaming">
+            <option value="" disabled>Select persona...</option>
+            <option *ngFor="let agent of agents" [value]="agent.name" [disabled]="!agent.available">
+              {{ getAgentIcon(agent.name) }} {{ agent.displayName }}
+              {{ agent.available ? '' : '✗' }}
+            </option>
+          </select>
+          <span class="agent-status" *ngIf="selectedAgent">
+            <span class="status-dot" [class.available]="selectedAgent.available"></span>
+          </span>
+        </div>
+
+        <!-- RAG indicator -->
+        <span class="rag-badge" *ngIf="ragEnabled" title="Document lookup is enabled">
+          📚 RAG
+        </span>
+
+        <!-- Graph RAG indicator -->
+        <span class="rag-badge" *ngIf="graphRagEnabled" title="Knowledge graph lookup is enabled ({{ graphRagSearchType }})">
+          🔗 Graph
+        </span>
+
+        <!-- Folder indicator -->
+        <span class="folder-badge" *ngIf="selectedFolder" title="Folder context active: {{ selectedFolder.name }}">
+          📁 {{ selectedFolder.name }}
+          <button mat-icon-button type="button" class="folder-clear-btn" (click)="clearFolderSelection(); $event.stopPropagation()"
+            title="Clear folder" aria-label="Clear folder"><mat-icon>close</mat-icon></button>
+        </span>
+
+        <!-- Folder toggle button -->
+        <button mat-icon-button type="button" class="icon-btn folder-toggle-btn" (click)="toggleFolderSidebar()"
+          title="Toggle folder sidebar" aria-label="Toggle folder sidebar">
+          <mat-icon>folder_open</mat-icon>
+        </button>
+      </div>
+
+      <div class="header-right">
+        <!-- Session Token Usage -->
+        <span class="session-token-usage" *ngIf="getSessionTokenUsage().totalTokens > 0" title="Session token usage: {{ getSessionTokenUsage().totalInput }} input + {{ getSessionTokenUsage().totalOutput }} output">
+          <span class="token-usage-label">Tokens:</span>
+          <span class="token-usage-in" title="Input tokens">{{ formatTokenCount(getSessionTokenUsage().totalInput) }} in</span>
+          <span class="token-usage-sep">/</span>
+          <span class="token-usage-out" title="Output tokens">{{ formatTokenCount(getSessionTokenUsage().totalOutput) }} out</span>
+          <span class="token-usage-sep">/</span>
+          <span class="token-usage-total" title="Total tokens">{{ formatTokenCount(getSessionTokenUsage().totalTokens) }}</span>
+        </span>
+
+        <!-- Context window usage for the selected agent's model -->
+        <span class="context-usage" *ngIf="contextBudget && estimatedContextTokens > 0"
+          [class.context-usage-warn]="(contextUsagePercent || 0) >= 75"
+          title="Context usage: ~{{ formatTokenCount(estimatedContextTokens) }} of {{ formatTokenCount(contextBudget.inputBudgetTokens) }} input-budget tokens ({{ contextBudget.model }} — {{ formatTokenCount(contextBudget.contextWindow) }} window, source: {{ contextBudget.source }})">
+          Context: {{ formatTokenCount(estimatedContextTokens) }}/{{ formatTokenCount(contextBudget.inputBudgetTokens) }}
+          <ng-container *ngIf="contextUsagePercent !== null">({{ contextUsagePercent }}%)</ng-container>
+        </span>
+
+        <button mat-button type="button" class="text-btn" (click)="showVendorUsage()"
+          *ngIf="!managedEmbedding && selectedAgent" [disabled]="vendorUsageLoading || transcriptReadOnly"
+          data-testid="vendor-usage-btn"
+          title="Read the selected vendor account's credits, usage windows and reset times, as /usage does in the terminal — this is account data, not this chat's token totals">
+          {{ vendorUsageLoading ? 'Usage…' : 'Usage' }}
+        </button>
+        <button mat-button type="button" class="text-btn" (click)="newChat()" *ngIf="!managedEmbedding && !isStreaming"
+          title="Start a new conversation, as /clear does in the terminal">
+          <mat-icon>add</mat-icon>
+          New
+        </button>
+        <button mat-button type="button" class="text-btn" (click)="exportConversation()" *ngIf="!managedEmbedding && messages.length > 0 && !isStreaming"
+          title="Download the conversation as a text file">
+          Export
+        </button>
+        <button mat-button type="button" class="text-btn" (click)="compactContext()" *ngIf="!managedEmbedding && messages.length > 0 && !isStreaming"
+          [disabled]="isCompacting || transcriptReadOnly"
+          title="Summarize conversation to free context, as /compact does in the terminal — the model keeps a summary plus recent turns">
+          {{ isCompacting ? 'Compacting…' : 'Compact' }}
+        </button>
+        <button mat-button type="button" class="text-btn" (click)="clearConversation()" *ngIf="!managedEmbedding && messages.length > 0" [disabled]="lifecycleBusy"
+          title="Confirm, then start a new conversation as /clear does in the terminal; this one stays in recent conversations">
+          Start fresh
+        </button>
+        <ng-container *ngIf="transcriptReadOnly">
+          <span>Read-only transcript — not a resumable browser conversation</span>
+          <button mat-stroked-button type="button" class="text-btn" (click)="continueAsNewConversation()" [disabled]="lifecycleBusy"
+            title="Copy text context into a fresh identity; does not resume the original session">
+            Continue as new conversation
+          </button>
+        </ng-container>
+        <!-- Prominent Stop button during streaming -->
+        <button mat-stroked-button color="warn" type="button" class="stop-btn" (click)="cancelStreaming()" *ngIf="isStreaming"
+          title="Stop agent execution (Esc)" data-testid="header-stop-btn">
+          <mat-icon>stop</mat-icon>
+          Stop
+        </button>
+      </div>
+    </header>
+
+    <section class="active-chat-title" aria-label="Current chat">
+      <h2 data-testid="active-chat-title" [title]="activeChatTitle()">{{ activeChatTitleShown() }}</h2>
+      <app-chat-activity-indicator [activity]="activityIndicator"></app-chat-activity-indicator>
+      <button *ngIf="!managedEmbedding && !workspaceChat && currentSession && !transcriptReadOnly" mat-icon-button type="button"
+        (click)="startEditSessionName(currentSession)" aria-label="Rename current chat"><mat-icon>edit</mat-icon></button>
+      <form *ngIf="!managedEmbedding && !workspaceChat && currentSession && editingSessionId === currentSession.id"
+        (ngSubmit)="saveSessionName(currentSession)">
+        <textarea class="chat-name-input" aria-label="Chat title" name="chatTitle" [(ngModel)]="editingSessionName"></textarea>
+        <button mat-button type="submit" [disabled]="!editingSessionName.trim()">Save</button>
+        <button mat-button type="button" (click)="cancelEditSessionName()">Cancel</button>
+      </form>
+    </section>
+
+    <app-chat-model-selector *ngIf="!managedEmbedding"
+      [sessionId]="currentSession?.id" [workingDirectory]="workingDirectory"
+      [outcome]="modelSelectorOutcome"
+      [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
+      (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
+      (authRequested)="openCliAuth($event)">
+    </app-chat-model-selector>
+
+    <!-- Conversation Area -->
+    <div class="conversation-area" #conversationArea data-testid="conversation-area">
+
+      <!-- Vendor account usage: visible readout for the CLI /usage command -->
+      <div *ngIf="vendorUsage || vendorUsageLoading" class="live-command-output vendor-usage-panel"
+        [class.failed]="vendorUsage && !vendorUsage.ok" data-testid="vendor-usage-panel" role="status" aria-live="polite">
+        <div class="live-command-header">
+          <code>/usage — vendor account usage (not session tokens)</code>
+          <span class="vendor-usage-actions">
+            <button mat-icon-button type="button" (click)="showVendorUsage()" [disabled]="vendorUsageLoading || !selectedAgent"
+              title="Fetch current vendor usage again" aria-label="Refresh vendor usage"><mat-icon>refresh</mat-icon></button>
+            <button mat-icon-button type="button" (click)="vendorUsage = null; vendorUsageLoading = false"
+              title="Dismiss vendor usage" aria-label="Dismiss vendor usage"><mat-icon>close</mat-icon></button>
+          </span>
+        </div>
+        <pre>{{ vendorUsageLoading ? 'Reading vendor usage…' : vendorUsage?.text }}</pre>
+      </div>
+
+      <!-- Viewport indicator: more messages above -->
+      <div *ngIf="hasMoreAbove" class="viewport-indicator above" [class.loading]="isLoadingMore">
+        <span *ngIf="isLoadingMore" class="loading-spinner-small">⟳</span>
+        <span *ngIf="!isLoadingMore" class="indicator-icon">▲</span>
+        <span *ngIf="isLoadingMore">Loading older messages...</span>
+        <span *ngIf="!isLoadingMore">Scroll up for older messages</span>
+      </div>
+
+      <!-- Welcome message -->
+      <div *ngIf="messages.length === 0" class="welcome-message" data-testid="welcome-message">
+        <h3>💬 Chat</h3>
+
+        <p *ngIf="managedEmbedding">Type a message below to start chatting with {{ hostContext?.title }}.</p>
+        <p *ngIf="!managedEmbedding && selectedAgent">
+          The <strong>{{ selectedAgent.displayName }}</strong> persona is running through the Kompile CLI harness.
+          Type a message below to start chatting.
+        </p>
+        <p *ngIf="!selectedAgent && !agentsLoading && !agentsError && getAvailableAgentCount() > 0">
+          Select a harness persona from the settings to get started.
+        </p>
+
+        <!-- Current model: the header context chip only appears once there is
+             history, so an empty chat shows nothing about the provider/model.
+             Show it here too — plus a direct path to switch it — so a fresh
+             `kompile chat --web` opener can see and change the configuration. -->
+        <div class="welcome-model-card" *ngIf="!managedEmbedding && selectedAgent" data-testid="welcome-model-card">
+          <ng-container *ngIf="contextBudget as cb; else unknownModel">
+            <div class="welcome-model-row">
+              <span class="model-type-badge agent">Model</span>
+              <code class="welcome-model-name">{{ cb.model }}</code>
+            </div>
+            <div class="welcome-model-sub" *ngIf="cb.contextWindow">
+              {{ formatTokenCount(cb.contextWindow) }} context window · source: {{ cb.source }}
+            </div>
+          </ng-container>
+          <ng-template #unknownModel>
+            <div class="welcome-model-row">
+              <span class="model-type-badge agent">Model</span>
+              <code class="welcome-model-name">unknown</code>
+            </div>
+            <div class="welcome-model-sub">No context budget reported for this persona yet.</div>
+          </ng-template>
+          <button mat-stroked-button type="button" class="text-btn small" data-testid="welcome-model-picker"
+            (click)="openWelcomeModelPicker()"
+            [disabled]="isStreaming || isLoading" title="Switch or show model, as /model does in the terminal">
+            Change model…
+          </button>
+          <span class="welcome-model-hint">or type <code>/model</code> in the chat box</span>
+        </div>
+
+        <div *ngIf="!managedEmbedding" class="welcome-commands" data-testid="welcome-commands">
+          <span class="welcome-commands-label">Slash commands:</span>
+          <!-- disabledInteractive keeps each command's CLI description on hover before a persona is
+               selected; the button still receives clicks then, so the handler re-checks the state. -->
+          <button *ngFor="let item of slashCommands" mat-stroked-button type="button" class="welcome-command-chip"
+            disabledInteractive
+            (click)="selectedAgent && !isStreaming && !isLoading && selectSlashCommand(item.command)"
+            [disabled]="isStreaming || isLoading || !selectedAgent"
+            [title]="item.description">{{ item.command }}</button>
+        </div>
+
+        <div class="quick-tips">
+          <div class="tip">
+            <strong>Tip:</strong> Use Shift+Enter for multi-line messages
+          </div>
+          <div class="tip" *ngIf="ragEnabled">
+            <strong>RAG Enabled:</strong> Your prompts will be augmented with relevant document context
+          </div>
+          <div class="tip" *ngIf="graphRagEnabled">
+            <strong>Graph RAG Enabled:</strong> Knowledge graph entities and relationships will augment your prompts ({{ graphRagSearchType }})
+          </div>
+          <div class="tip" *ngIf="!managedEmbedding && !ragEnabled && !graphRagEnabled">
+            <strong>Tip:</strong> Enable RAG or Graph RAG in settings to include context in your prompts
+          </div>
+        </div>
+
+        <p *ngIf="agentsLoading" role="status" data-testid="agents-loading">Loading harness capabilities...</p>
+        <div class="no-agents-warning" *ngIf="!agentsLoading && (agentsError || getAvailableAgentCount() === 0)" data-testid="no-agents-warning">
+          <span class="warning-icon">⚠</span>
+          <div>
+            <strong>{{ agentsError ? 'Unable to load harness capabilities' : 'No harness personas available' }}</strong>
+            <p *ngIf="agentsError" role="alert">{{ agentsError }}</p>
+            <p *ngIf="!agentsError">The harness reported no available personas. Check the server's chat configuration and retry.</p>
+            <button mat-stroked-button type="button" (click)="refreshAgents()" data-testid="agents-retry"
+              title="Reload Kompile CLI harness capabilities">Retry</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Messages -->
+      <div *ngFor="let message of messages; let i = index; trackBy: trackByMessageId" class="message-wrapper" data-testid="message-wrapper"
+        [class.user-wrapper]="message.role === 'user'" [class.bot-wrapper]="message.role === 'assistant'"
+        [class.system-wrapper]="message.role === 'system'"
+        [class.compaction-wrapper]="message.kind === 'compaction'">
+
+        <!-- Compaction divider: in-flow banner marking the point where older messages
+             were summarized for the model. The transcript above it stays intact. -->
+        <div *ngIf="message.kind === 'compaction'" class="compaction-divider" data-testid="compaction-divider">
+          <div class="compaction-divider-line">
+            <span class="compaction-divider-rule"></span>
+            <span class="compaction-divider-label">
+              🗜️ Context compacted
+              <ng-container *ngIf="message.compaction">
+                · ~{{ formatTokenCount(message.compaction.tokensBefore) }} → ~{{ formatTokenCount(message.compaction.tokensAfter) }} tokens
+                <ng-container *ngIf="message.compaction.model"> · {{ message.compaction.model }}</ng-container>
+                <ng-container *ngIf="message.compaction.contextWindow"> ({{ formatTokenCount(message.compaction.contextWindow) }} window)</ng-container>
+              </ng-container>
+            </span>
+            <span class="compaction-divider-rule"></span>
+          </div>
+          <div class="compaction-divider-note">
+            Older messages were summarized for the model — the transcript above is unchanged.
+            <span *ngIf="message.compaction?.usedFallback">(deterministic digest — summarization model unavailable)</span>
+          </div>
+          <details *ngIf="message.compaction?.summary" class="compaction-summary">
+            <summary>View summary sent to the model</summary>
+            <pre>{{ message.compaction?.summary }}</pre>
+          </details>
+        </div>
+
+        <div *ngIf="message.kind !== 'compaction'" class="message-bubble" data-testid="message-bubble" [attr.data-role]="message.role" [class.user-message]="message.role === 'user'"
+          [class.bot-message]="message.role === 'assistant'"
+          [class.system-message]="message.role === 'system'" [class.error-message]="message.error"
+          [class.cost-report-message]="isCostReport(message)"
+          [class.streaming]="message.isStreaming">
+
+          <div class="message-header">
+            <strong>
+              <span *ngIf="message.role === 'user'">You</span>
+              <span *ngIf="message.role === 'assistant'">
+                {{ message.agent?.displayName || 'Assistant' }}
+                <span class="agent-icon-small" *ngIf="message.agent">{{ getAgentIcon(message.agent.name) }}</span>
+              </span>
+              <span *ngIf="message.role === 'system'">{{ message.kind === 'monitor' ? 'Monitor' : 'System' }}</span>
+            </strong>
+            <div class="message-header-actions">
+              <span *ngIf="message.isStreaming" class="streaming-indicator">typing...</span>
+              <!-- Message Actions (visible on hover, hidden during streaming) -->
+              <div class="message-actions" *ngIf="!message.isStreaming">
+                <!-- Copy button -->
+                <button mat-icon-button type="button" class="action-btn" (click)="copyMessage(message.content, i, message.dbId)"
+                  [title]="copiedIndex === i ? 'Copied!' : 'Copy message'" [class.copied]="copiedIndex === i">
+                  <mat-icon>{{ copiedIndex === i ? 'check' : 'content_copy' }}</mat-icon>
+                </button>
+
+                <!-- Fork button (creates new conversation from this point) -->
+                <button *ngIf="!managedEmbedding && !workspaceChat" mat-icon-button type="button" class="action-btn" (click)="forkFromMessage(i)"
+                  title="Fork conversation from here">
+                  <mat-icon>call_split</mat-icon>
+                </button>
+
+                <!-- Export button -->
+                <button mat-icon-button type="button" class="action-btn" (click)="exportMessage(message.content, message.dbId)"
+                  title="Download message">
+                  <mat-icon>download</mat-icon>
+                </button>
+
+                <!-- Regenerate button (assistant messages only) -->
+                <button mat-icon-button type="button" class="action-btn" *ngIf="message.role === 'assistant'" (click)="regenerateMessage(i)"
+                  title="Regenerate response" [disabled]="isStreaming || isLoading">
+                  <mat-icon>refresh</mat-icon>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="message-content markdown-body" data-testid="message-content" [class.large-message]="isLargeMessage(message)">
+            <!-- Assistant messages: render markdown with segment support -->
+            <ng-container *ngIf="message.role === 'assistant'">
+              <ng-container *ngFor="let segment of getMessageSegments(message); trackBy: trackBySegment; let si = index">
+                <!-- Text segments: rendered as markdown -->
+                <div *ngIf="segment.type === 'text'" class="md-rendered"
+                  [innerHTML]="segment.renderedContent"></div>
+
+                <!-- Thinking blocks -->
+                <details *ngIf="segment.type === 'thinking'" class="thinking-block" [attr.open]="segment.isStreaming ? '' : null">
+                  <summary>Thinking{{ segment.isStreaming ? '...' : '' }}</summary>
+                  <div class="thinking-content" [innerHTML]="segment.renderedContent"></div>
+                </details>
+
+                <!-- Tool use blocks: collapsed by default when content exceeds ~10 lines -->
+                <details *ngIf="segment.type === 'tool_use'" class="tool-use-block tool-use-collapsible"
+                  [attr.open]="(segment.toolInput && (segment.toolInput.split('\n').length <= 10)) ? '' : null">
+                  <summary class="tool-use-summary">
+                    <span class="tool-use-icon">&#9881;</span>
+                    <span class="tool-use-name">{{ segment.toolName }}</span>
+                    <span class="tool-use-preview" *ngIf="segment.toolInput">
+                      · {{ segment.toolInput.split('\n')[0] | slice:0:60 }}{{ segment.toolInput.split('\n')[0].length > 60 ? '…' : '' }}
+                    </span>
+                  </summary>
+                  <div class="tool-use-body">
+                    <pre *ngIf="segment.toolInput" class="tool-use-input">{{ segment.toolInput }}</pre>
+                    <pre *ngIf="segment.toolResult" class="tool-use-result">{{ segment.toolResult }}</pre>
+                    <button mat-icon-button type="button" class="tool-copy-btn"
+                      *ngIf="segment.toolInput || segment.toolResult"
+                      (click)="copyToClipboardPublic((segment.toolInput || '') + (segment.toolResult ? '\n' + segment.toolResult : ''), i)"
+                      title="Copy tool content">
+                      <mat-icon>content_copy</mat-icon>
+                    </button>
+                  </div>
+                </details>
+
+                <!-- Kompile harness tool calls: the CLI's row, then its bounded detail sections -->
+                <details *ngIf="segment.type === 'tool_call' && segment.toolCall as call" class="tool-call-card"
+                  [ngClass]="'tool-call-' + call.state" [attr.open]="call.sections.length ? '' : null"
+                  data-testid="tool-call-card">
+                  <summary class="tool-call-row">
+                    <span *ngIf="call.state === 'running'" class="tool-call-spinner" aria-hidden="true"></span>
+                    <span *ngIf="call.state !== 'running'" class="tool-call-marker" aria-hidden="true">▸</span>
+                    <span class="tool-call-name">{{ call.name }}</span>
+                    <span class="tool-call-dim" *ngIf="call.action">{{ call.action }}</span>
+                    <span class="tool-call-outcome" *ngIf="call.state === 'ok'">✓</span>
+                    <span class="tool-call-outcome" *ngIf="call.state === 'failed'">✗</span>
+                    <span class="tool-call-dim" *ngIf="call.state === 'running'">running...</span>
+                    <span class="tool-call-dim" *ngIf="call.state === 'stopped'">stopped</span>
+                    <span class="tool-call-error" *ngIf="call.error">{{ call.error }}</span>
+                    <span class="tool-call-dim" *ngIf="call.title">{{ call.title }}</span>
+                    <span class="tool-call-dim" *ngIf="call.metadata">{{ call.metadata }}</span>
+                    <span class="tool-call-dim tool-call-preview" *ngIf="call.preview">· {{ call.preview }}</span>
+                  </summary>
+                  <app-tool-call-chart *ngIf="call.chart" [chart]="call.chart"></app-tool-call-chart>
+                  <div class="tool-call-section" *ngFor="let section of call.sections">
+                    <div class="tool-call-dim">↳ {{ section.label }}:</div>
+                    <pre class="tool-call-body" [class.tool-call-diff]="section.diff"><code class="hljs" [innerHTML]="section.html"></code></pre>
+                    <div class="tool-call-dim" *ngIf="section.note">{{ section.note }}</div>
+                  </div>
+                </details>
+                <ng-container *ngIf="segment.type === 'tool_call' && segment.toolCall?.presentation as presentation">
+                  <div *ngIf="toolPresentationTemplate" class="tool-presentation-slot" data-testid="tool-presentation-slot">
+                    <ng-container *ngTemplateOutlet="toolPresentationTemplate; context: { $implicit: presentation, toolCall: segment.toolCall }"></ng-container>
+                  </div>
+                </ng-container>
+              </ng-container>
+
+              <!-- Source reference links (injected into rendered markdown) -->
+              <div *ngIf="hasLinkableSourceRefs(message) && getMessageSegments(message).length === 0"
+                class="md-rendered" [innerHTML]="getContentWithSourceLinks(message)"></div>
+
+              <!-- Stopped badge: shown outside the markdown content when user cancelled -->
+              <span class="stopped-badge" *ngIf="message.stopped" data-testid="stopped-badge">Stopped</span>
+
+              <!-- Retry button for errored messages -->
+              <div class="error-retry-bar" *ngIf="message.error && !isStreaming">
+                <span class="error-label">Response failed</span>
+                <button mat-stroked-button type="button" class="retry-btn" (click)="retryMessage(i)" [disabled]="isLoading"
+                  title="Send the preceding message again">
+                  <mat-icon>replay</mat-icon>
+                  Retry
+                </button>
+              </div>
+            </ng-container>
+
+            <!-- User messages: render markdown too -->
+            <div *ngIf="message.role === 'user'" class="md-rendered"
+              [innerHTML]="getRenderedMarkdown(message)"></div>
+            <div *ngIf="message.role === 'user' && message.attachments?.length"
+              class="message-attachments" data-testid="message-attachments">
+              <div *ngFor="let attachment of message.attachments" class="message-attachment">
+                <img *ngIf="attachment.isImage && attachment.previewUrl"
+                  [src]="attachment.previewUrl" [alt]="attachment.filename || attachment.name || 'Attached image'">
+                <span *ngIf="!attachment.isImage" class="attachment-file-icon">📄</span>
+                <span class="attachment-name">{{ attachment.filename || attachment.name || 'Attachment' }}</span>
+              </div>
+            </div>
+
+            <!-- System/other messages: plain text fallback; the CLI's /cost report gets its own layout -->
+            <ng-container *ngIf="message.role !== 'assistant' && message.role !== 'user'">
+              <app-cost-report *ngIf="isCostReport(message); else plainSystemText" [text]="message.content"></app-cost-report>
+              <ng-template #plainSystemText><pre>{{ message.content }}</pre></ng-template>
+            </ng-container>
+
+            <!-- CLI command outcomes render as plain status text; the interactive
+                 pickers live in the Session Configuration modal (settings sidebar). -->
+
+            <span class="streaming-cursor" *ngIf="message.isStreaming" data-testid="streaming-cursor">▌</span>
+          </div>
+
+          <!-- Performance Metrics -->
+          <div *ngIf="message.role === 'assistant' && showMetrics && (isMeasuredMetric(message.latencyMs) || message.tokenMetrics || message.ragMetrics) && !message.isStreaming"
+            class="metrics-bar" data-testid="metrics-bar">
+            <span class="metric" *ngIf="isMeasuredMetric(message.latencyMs)">
+              <span class="metric-label">Latency:</span>
+              <span class="metric-value">{{ formatDuration(message.latencyMs) }}</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.ragMetrics?.retrievalMs)">
+              <span class="metric-label">Retrieval:</span>
+              <span class="metric-value metric-rag">{{ formatDuration(message.ragMetrics!.retrievalMs) }}</span>
+            </span>
+            <span class="metric" *ngIf="message.ragMetrics?.documentsRetrieved">
+              <span class="metric-label">Docs:</span>
+              <span class="metric-value metric-rag">{{ message.ragMetrics!.documentsRetrieved }}</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.tokensPerSecond)">
+              <span class="metric-label">Speed:</span>
+              <span class="metric-value metric-highlight">{{ message.tokenMetrics!.tokensPerSecond!.toFixed(1) }} tok/s</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.inputTokens)">
+              <span class="metric-label">In:</span>
+              <span class="metric-value">{{ formatTokenCount(message.tokenMetrics!.inputTokens) }}</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.outputTokens)">
+              <span class="metric-label">Out:</span>
+              <span class="metric-value">{{ formatTokenCount(message.tokenMetrics!.outputTokens) }}</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.totalGenerationMs)">
+              <span class="metric-label">Gen:</span>
+              <span class="metric-value">{{ formatDuration(message.tokenMetrics!.totalGenerationMs) }}</span>
+            </span>
+            <span class="metric" *ngIf="message.tokenMetrics?.model">
+              <span class="metric-label">Model:</span>
+              <span class="metric-value metric-model">{{ message.tokenMetrics?.model }}</span>
+            </span>
+          </div>
+
+          <!-- Query Transformation Info -->
+          <div *ngIf="message.role === 'assistant' && message.queryInfo?.wasRewritten"
+            class="query-info-bar" data-testid="query-info-bar">
+            <span class="query-info-toggle" (click)="toggleQueryInfo(message)">
+              <span class="query-info-icon">&#x1F50D;</span>
+              <span class="query-info-label">Query rewritten</span>
+              <span class="query-info-intent" *ngIf="message.queryInfo?.intent">({{ message.queryInfo!.intent }})</span>
+              <span class="query-info-chevron">{{ message.queryInfo?.expanded ? '&#x25BC;' : '&#x25B6;' }}</span>
+            </span>
+            <div *ngIf="message.queryInfo?.expanded" class="query-info-detail">
+              <div class="query-info-row">
+                <span class="query-info-field">Original:</span>
+                <span class="query-info-value">{{ message.queryInfo!.originalQuery }}</span>
+              </div>
+              <div class="query-info-row">
+                <span class="query-info-field">Rewritten:</span>
+                <span class="query-info-value query-info-rewritten">{{ message.queryInfo!.rewrittenQuery }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Retrieved Documents (from RAG) - Source Attribution -->
+          <div *ngIf="message.role === 'assistant' && showDocuments && message.sources && message.sources.length > 0"
+            class="sources-section" data-testid="sources-section">
+            <div class="sources-header" (click)="toggleSources(message)">
+              <span class="sources-icon">📚</span>
+              <span class="sources-title">{{ message.sources.length }} source{{ message.sources.length > 1 ? 's' : '' }} referenced</span>
+
+              <!-- Inline source references preview -->
+              <div class="source-tags" *ngIf="!message._sourcesExpanded">
+                <span *ngFor="let source of message.sources.slice(0, 3); let k = index"
+                  class="source-tag"
+                  [title]="source.sourceName || 'Source ' + (k + 1)"
+                  (click)="scrollToSource(message, k); $event.stopPropagation()">
+                  [{{ k + 1 }}]
+                </span>
+                <span *ngIf="message.sources.length > 3" class="source-tag more">+{{ message.sources.length - 3 }}</span>
+              </div>
+
+              <span class="expand-icon">{{ message._sourcesExpanded ? '▼' : '▶' }}</span>
+            </div>
+
+            <div class="sources-list" *ngIf="message._sourcesExpanded">
+              <div *ngFor="let source of message.sources; let k = index"
+                class="source-item"
+                [class.highlighted]="source._highlighted"
+                [id]="'source-' + message.id + '-' + k">
+
+                <div class="source-header">
+                  <span class="source-index">[{{ k + 1 }}]</span>
+                  <span class="source-name clickable"
+                    (click)="navigateToSource(source)"
+                    [title]="'Open: ' + (source.sourceName || 'Source')">
+                    {{ source.sourceName || 'Source ' + (k + 1) }}
+                    <span class="link-icon">↗</span>
+                  </span>
+                  <span class="source-score" *ngIf="source.score">{{ (source.score * 100).toFixed(1) }}%</span>
+
+                  <!-- Source actions -->
+                  <div class="source-actions">
+                    <button mat-icon-button type="button" class="source-action-btn"
+                      (click)="copySourceContent(source, $event)"
+                      [title]="source._copied ? 'Copied!' : 'Copy source'"
+                      [class.copied]="source._copied">
+                      <mat-icon>{{ source._copied ? 'check' : 'content_copy' }}</mat-icon>
+                    </button>
+                    <button mat-icon-button type="button" class="source-action-btn"
+                      *ngIf="source.documentId || source.nodeId"
+                      (click)="viewSourceInGraph(source); $event.stopPropagation()"
+                      title="View in knowledge graph">
+                      <mat-icon>hub</mat-icon>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Source metadata -->
+                <div class="source-metadata" *ngIf="source.documentId || source.chunkIndex !== undefined || source.sourceType">
+                  <span class="metadata-badge" *ngIf="source.sourceType">{{ source.sourceType }}</span>
+                  <span class="metadata-badge" *ngIf="source.chunkIndex !== undefined">Chunk #{{ source.chunkIndex + 1 }}</span>
+                  <span class="metadata-badge file-id" *ngIf="source.documentId" title="Document ID">
+                    📄 {{ source.documentId.substring(0, 8) }}...
+                  </span>
+                </div>
+
+                <!-- Source content snippet -->
+                <div class="source-content">
+                  <span class="content-snippet">{{ source.content || source.preview }}</span>
+                </div>
+
+                <!-- Source path/URL if available -->
+                <div class="source-path" *ngIf="source.sourceUrl || source.filePath">
+                  <span class="path-label">Path:</span>
+                  <span class="path-value" [title]="source.sourceUrl || source.filePath">
+                    {{ (source.sourceUrl || source.filePath) | slice:0:60 }}{{ (source.sourceUrl || source.filePath)?.length > 60 ? '...' : '' }}
+                  </span>
+                </div>
+
+                <!-- Structured citation (basisType, crawlRunId, page, confidence, etc.) -->
+                <app-source-citation *ngIf="source.citation" [citation]="source.citation" [compact]="true"></app-source-citation>
+              </div>
+            </div>
+
+            <!-- Sources footer with actions -->
+            <div class="sources-footer" *ngIf="message._sourcesExpanded && message.sources.length > 0">
+              <button mat-button type="button" class="sources-footer-btn" (click)="toggleSources(message)"
+                title="Hide the sources for this answer">
+                Collapse sources
+              </button>
+            </div>
+          </div>
+
+          <!-- Reasoning Trails (from kb_verify_explain tool calls) -->
+          <div *ngIf="message.role === 'assistant' && message.reasoningTrails && message.reasoningTrails.length > 0"
+            class="reasoning-trails-panel" data-testid="reasoning-trails">
+            <app-reasoning-trail
+              *ngFor="let trail of message.reasoningTrails"
+              [trail]="trail"
+              [stale]="trail.stale || false"
+              [mode]="'compact'">
+            </app-reasoning-trail>
+          </div>
+
+          <!-- Retrieved Documents (RAG document store) -->
+          <div *ngIf="message.role === 'assistant' && showDocuments && message.documents?.length"
+            class="sources-section documents-section" data-testid="documents-section">
+            <div class="sources-header" (click)="toggleDocuments(message)">
+              <span class="sources-icon">📄</span>
+              <span class="sources-title">{{ message.documents!.length }} retrieved document{{ message.documents!.length !== 1 ? 's' : '' }}</span>
+              <span class="expand-icon">{{ message.documentsExpanded ? '▼' : '▶' }}</span>
+            </div>
+
+            <div class="sources-list" *ngIf="message.documentsExpanded">
+              <div *ngFor="let doc of message.documents; let j = index"
+                class="source-item"
+                [id]="'doc-' + message.id + '-' + j">
+
+                <div class="source-header">
+                  <span class="source-index">[{{ j + 1 }}]</span>
+                  <span class="source-name">{{ doc.citation?.sourceName || doc.sourceId || doc.id }}</span>
+                  <span class="source-score" *ngIf="doc.score">{{ (doc.score * 100).toFixed(1) }}%</span>
+                </div>
+
+                <!-- Document location metadata -->
+                <div class="source-metadata" *ngIf="doc.pageNumber !== undefined || doc.chunkIndex !== undefined || doc.sourceId">
+                  <span class="metadata-badge" *ngIf="doc.pageNumber !== undefined">Page {{ doc.pageNumber }}</span>
+                  <span class="metadata-badge" *ngIf="doc.chunkIndex !== undefined">Chunk #{{ doc.chunkIndex + 1 }}</span>
+                  <span class="metadata-badge file-id" *ngIf="doc.sourceId" title="Source ID">
+                    📄 {{ doc.sourceId.substring(0, 8) }}...
+                  </span>
+                </div>
+
+                <!-- Document content snippet -->
+                <div class="source-content" *ngIf="doc.content">
+                  <span class="content-snippet">{{ doc.content | slice:0:200 }}{{ doc.content.length > 200 ? '...' : '' }}</span>
+                </div>
+
+                <!-- Structured citation: prefer doc.citation, fall back to toCitation(doc) -->
+                <app-source-citation
+                  [citation]="doc.citation || toCitation(doc)"
+                  [compact]="true">
+                </app-source-citation>
+              </div>
+            </div>
+
+            <!-- Documents footer -->
+            <div class="sources-footer" *ngIf="message.documentsExpanded && message.documents!.length > 0">
+              <button mat-button type="button" class="sources-footer-btn" (click)="toggleDocuments(message)"
+                title="Hide the retrieved documents for this answer">
+                Collapse documents
+              </button>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- Loading indicator -->
+      <div *ngIf="isLoading && !isStreaming" class="loading-indicator" data-testid="loading-indicator">
+        <div class="loading-dots">
+          <span></span>
+          <span></span>
+          <span></span>
+        </div>
+        <span>Thinking...</span>
+      </div>
+
+    </div>
+
+    <!-- Input Area -->
+    <div class="input-area" data-testid="input-area" [class.drag-over]="isDragOver"
+      (dragover)="onDragOver($event)" (dragleave)="onDragLeave($event)"
+      (drop)="onDrop($event)" (paste)="onPaste($event)">
+      <div *ngIf="isStreaming && harnessConnectionMessage" class="reconnect-run" role="status" aria-live="polite"
+        data-testid="chat-connection-status">{{ harnessConnectionMessage }}</div>
+      <div *ngIf="!isStreaming && reconnectBookmark" class="reconnect-run" role="status" data-testid="reconnect-run">
+        <span>A previous run can be reattached without restarting its work.</span>
+        <button mat-stroked-button type="button" (click)="reconnectCurrentRun()" [disabled]="lifecycleBusy"
+          title="Reattach to the previous run without restarting its work">Reconnect run</button>
+        <button mat-stroked-button color="warn" type="button" (click)="stopSavedRun()" [disabled]="lifecycleBusy"
+          title="Stop the previous run and its work">Stop saved run</button>
+      </div>
+      <!-- The workflow team the session was started with, laid out as the terminal team summary -->
+      <details *ngIf="workflowTeam as team" class="workflow-team" data-testid="workflow-team">
+        <summary>Workflow: {{ team.name }}<span *ngIf="team.version !== undefined"> (v{{ team.version }})</span><span
+          *ngIf="workflowGatesAwaiting" class="workflow-gates-awaiting"> · {{ workflowGatesAwaiting }} {{ workflowGatesAwaiting === 1 ? 'gate' : 'gates' }} awaiting approval</span></summary>
+        <div *ngFor="let participant of team.participants; trackBy: trackHarnessEntry" class="workflow-participant">
+          <div>{{ participant.id }}<span *ngIf="participant.id === team.lead"> (lead)</span><span
+            *ngIf="participant.role"> — {{ participant.role }}</span></div>
+          <div *ngIf="participant.model" class="workflow-detail">model: {{ participant.model }}</div>
+          <div *ngIf="participant.capabilities?.length" class="workflow-detail">capabilities: {{ participant.capabilities?.join(', ') }}</div>
+          <div *ngIf="participant.delegatesTo as delegates" class="workflow-detail">delegates to: {{ delegates.length ? delegates.join(', ') : 'nobody' }}</div>
+        </div>
+        <div *ngIf="workflowRoutes.length" class="workflow-section">
+          <div>Routing:</div>
+          <div *ngFor="let route of workflowRoutes; trackBy: trackWorkflowRoute" class="workflow-detail">{{ route.purpose }} → {{ route.target }}</div>
+        </div>
+        <div *ngIf="workflowGates.length" class="workflow-section" data-testid="workflow-gates">
+          <div>Gates:</div>
+          <div *ngFor="let gate of workflowGates; trackBy: trackWorkflowGate" class="workflow-detail workflow-gate">
+            <span>{{ gate.label }}: {{ gate.name }}</span>
+            <span *ngIf="gate.approved" class="workflow-gate-approved">approved</span>
+            <button *ngIf="!gate.approved" mat-flat-button color="primary" type="button" (click)="approveWorkflowGate(gate.name)"
+              [disabled]="workflowApprovalPending || (isStreaming && !liveControlsReady)"
+              [title]="'Approve gate ' + gate.name + ', as /workflow approve does in the terminal'">Approve</button>
+          </div>
+        </div>
+        <div *ngIf="team.maxConcurrentWorkers !== undefined" class="workflow-section">Parallel workers: {{ team.maxConcurrentWorkers }}</div>
+        <div *ngIf="workflowApprovalMessage" class="workflow-section" role="status" aria-live="polite"
+          data-testid="workflow-approval-status">{{ workflowApprovalMessage }}</div>
+      </details>
+      <details *ngIf="harnessActivity" class="harness-activity" data-testid="harness-activity">
+        <summary>Harness activity — {{ harnessActivity.turnActive ? 'working' : 'waiting / finished' }}<span
+          *ngIf="processSummary" data-testid="process-summary"> · {{ processSummary }}</span></summary>
+        <button mat-stroked-button type="button" (click)="sendHarnessControl('background')"
+          [disabled]="!liveControlsReady || !harnessActivity.backgroundable || harnessControlPending"
+          title="Background the blocking subagent (Ctrl+B)" data-testid="background-task-btn">Background (Ctrl+B)</button>
+        <button mat-button type="button" (click)="sendHarnessControl('process_list')"
+          [disabled]="!liveControlsReady || harnessControlPending"
+          title="Show processes &amp; subagents, as /processes does in the terminal">Refresh</button>
+        <details *ngFor="let task of harnessActivity.tasks; trackBy: trackHarnessEntry">
+          <summary>{{ task.description }} — {{ task.state }}</summary>
+          <pre class="harness-output">{{ task.output }}</pre>
+        </details>
+        <details *ngFor="let child of harnessActivity.subagents; trackBy: trackHarnessEntry" data-testid="subagent-activity">
+          <summary (keydown)="handleSubagentKey($event, child.id, false)"
+            title="Delete stops only this child"><span class="process-state-icon" [attr.data-state]="child.running ? 'RUNNING' : child.state" aria-hidden="true">{{ child.running ? '●' : '○' }}</span>
+            [{{ child.id }}] {{ child.type }}: {{ child.description }} — {{ child.state }}
+            <span class="agent-summary"> · {{ harnessAgentIdentity(child) }} · {{ harnessAgentUsage(child) }}</span></summary>
+          <div class="harness-viewer">
+            <ng-container *ngTemplateOutlet="agentTelemetry; context: { $implicit: child }"></ng-container>
+            <pre class="harness-output">{{ child.output || 'No child output yet.' }}</pre>
+          </div>
+          <textarea [(ngModel)]="subagentInputs[child.id]" [ngModelOptions]="{standalone: true}"
+            (keydown)="handleSubagentKey($event, child.id, true)" rows="2" maxlength="32768"
+            [disabled]="!liveControlsReady || !child.canSend" [attr.aria-label]="'Follow-up to ' + child.id"
+            placeholder="Follow up with this child (Enter to send, Shift+Enter for a new line)"></textarea>
+          <button mat-stroked-button type="button" (click)="sendHarnessControl('subagent_input', child.id, subagentInputs[child.id])"
+            [disabled]="!liveControlsReady || !child.canSend || harnessControlPending || !subagentInputs[child.id]?.trim()"
+            title="Send the follow-up to this child only (Enter)">Send to child</button>
+          <button mat-stroked-button color="warn" type="button" (click)="sendHarnessControl('subagent_cancel', child.id)"
+            [disabled]="!liveControlsReady || !child.canCancel || harnessControlPending"
+            title="Stop only this child (Delete)">Stop child</button>
+        </details>
+        <!-- Processes laid out as the terminal's /processes panel: watchers, running, then recent -->
+        <section *ngFor="let group of processGroups; trackBy: trackProcessGroup" class="process-group"
+          [attr.data-testid]="'process-group-' + group.key">
+          <div class="process-group-title">{{ group.title }}</div>
+          <details *ngFor="let view of group.entries; trackBy: trackProcessView" class="process-row" data-testid="process-activity">
+            <summary (keydown)="handleProcessKey($event, view)" title="Delete stops this process"><span
+              class="process-state-icon" [attr.data-state]="view.process.state" aria-hidden="true">{{ view.icon }}</span>
+              [{{ view.id }}] {{ view.process.description }} — {{ view.process.state }}<span
+              *ngIf="view.process.kind && view.process.kind !== 'command'"> [{{ view.process.kind }}]</span><span
+              *ngIf="view.process.owner"> · owner: {{ view.process.owner }}</span><span
+              *ngIf="view.timing" class="process-timing"> ({{ view.timing }})</span><span
+              *ngIf="view.process.exitCode !== undefined && view.process.exitCode !== null && view.process.exitCode !== 0"
+              class="process-exit"> exit={{ view.process.exitCode }}</span><span
+              *ngIf="view.process.monitor" class="process-monitor-badge"> · wakes agent on exit</span><span
+              *ngIf="isHarnessAgent(view.process)" class="agent-summary"> · {{ harnessAgentIdentity(view.process) }} · {{ harnessAgentUsage(view.process) }}</span></summary>
+            <code>{{ view.process.command }}</code>
+            <dl *ngIf="view.details.length" class="process-details" data-testid="process-details">
+              <ng-container *ngFor="let row of view.details"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></ng-container>
+            </dl>
+            <div *ngIf="view.process.monitor as monitor" class="process-monitor" data-testid="process-monitor">
+              <span>Wakes the agent when it exits<span *ngIf="monitor.message">: {{ monitor.message }}</span><span
+                *ngIf="monitor.armedAt"> · armed {{ monitor.armedAt | date:'medium' }}</span></span>
+              <button mat-stroked-button type="button" (click)="sendHarnessControl('process_unmonitor', view.id)"
+                [disabled]="!liveControlsReady || harnessControlPending"
+                title="Stop this process waking the agent; it keeps running, as /process-monitors cancel does in the terminal">Cancel wake-up</button>
+            </div>
+            <button mat-button type="button" (click)="sendHarnessControl('process_output', view.id)"
+              [disabled]="!liveControlsReady || harnessControlPending"
+              title="Open the process log, as Enter on a process row of the terminal activity pane does">{{ processLogs[view.id] !== undefined ? 'Reload log' : 'Open log' }}</button>
+            <!-- disabledInteractive keeps the "Shared by …" title visible while disabled; the
+                 button still receives clicks then, so the handler re-checks the process state. -->
+            <button mat-stroked-button color="warn" type="button" disabledInteractive
+              (click)="view.process.state === 'RUNNING' && view.process.killable !== false && sendHarnessControl('process_kill', view.id)"
+              [disabled]="!liveControlsReady || harnessControlPending || view.process.state !== 'RUNNING' || view.process.killable === false"
+              [title]="view.process.killable === false ? 'Shared by ' + (view.process.owner || 'another session') + '; only its owner can stop it' : 'Stop this process, as /process-kill does in the terminal'">Stop process</button>
+            <div class="harness-viewer">
+              <ng-container *ngIf="isHarnessAgent(view.process)">
+                <ng-container *ngTemplateOutlet="agentTelemetry; context: { $implicit: view.process }"></ng-container>
+              </ng-container>
+              <div *ngIf="view.process.transcript?.length" class="harness-transcript markdown-body" data-testid="child-transcript">
+                <section *ngFor="let block of view.process.transcript; trackBy: trackTranscriptBlock" class="child-block"
+                  [class.child-error]="block.error" [attr.data-kind]="block.kind">
+                  <div *ngIf="block.summary || block.toolName" class="child-block-heading">
+                    {{ block.summary || block.toolName }}<span *ngIf="block.running"> · running…</span><span *ngIf="block.error"> · failed</span>
+                  </div>
+                  <ng-container *ngFor="let section of block.sections; trackBy: trackTranscriptSection">
+                    <details *ngIf="section.kind === 'thinking'; else childSection" class="thinking-block">
+                      <summary>Thinking<span *ngIf="block.running">…</span></summary>
+                      <div class="md-rendered" [innerHTML]="renderHarnessMarkdown(view.id + ':' + block.key + ':' + section.id, section.content)"></div>
+                    </details>
+                    <ng-template #childSection>
+                      <div *ngIf="section.title" class="child-section-title">{{ section.title }}</div>
+                      <div *ngIf="section.kind === 'assistant'; else plainChildSection" class="md-rendered"
+                        [innerHTML]="renderHarnessMarkdown(view.id + ':' + block.key + ':' + section.id, section.content)"></div>
+                      <ng-template #plainChildSection><pre class="harness-output" [attr.data-kind]="section.kind">{{ section.content }}</pre></ng-template>
+                    </ng-template>
+                  </ng-container>
+                </section>
+              </div>
+              <pre *ngIf="processLogs[view.id] !== undefined; else recentOutput" class="harness-output process-log"
+                data-testid="process-log">{{ processLogs[view.id] }}</pre>
+              <ng-template #recentOutput><pre *ngIf="!view.process.transcript?.length" class="harness-output">{{ view.process.output || 'No process output yet.' }}</pre></ng-template>
+            </div>
+          </details>
+        </section>
+        <ng-template #agentTelemetry let-entry>
+          <div class="agent-telemetry" data-testid="agent-telemetry">
+            <div class="agent-identity">{{ harnessAgentIdentity(entry) }}</div>
+            <div class="agent-usage">{{ harnessAgentUsage(entry) }}</div>
+            <details>
+              <summary>Agent details</summary>
+              <dl class="process-details">
+                <ng-container *ngFor="let row of harnessAgentDetails(entry)"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></ng-container>
+              </dl>
+            </details>
+          </div>
+        </ng-template>
+        <div *ngFor="let input of liveInputHistory">Queued follow-up: {{ input }}</div>
+      </details>
+      <!-- This session's judge flags, tool counts, last test milestone and crawl progress, as the
+           terminal's dashboard area shows them -->
+      <app-session-insights-drawer *ngIf="!managedEmbedding" [sessionId]="insightsSessionId" [workingDirectory]="workingDirectory"
+        [active]="viewActive"></app-session-insights-drawer>
+      <div *ngIf="harnessControlMessage" class="harness-control-message" role="status" aria-live="polite">{{ harnessControlMessage }}</div>
+      <!-- A /command the live harness answered, printed as the CLI REPL prints it -->
+      <div *ngIf="liveCommandOutput" class="live-command-output" [class.failed]="!liveCommandOutput.ok"
+        role="status" aria-live="polite" data-testid="live-command-output">
+        <div class="live-command-header">
+          <code>{{ liveCommandOutput.command }}</code>
+          <button mat-icon-button type="button" (click)="liveCommandOutput = null" title="Dismiss command output"
+            aria-label="Dismiss command output"><mat-icon>close</mat-icon></button>
+        </div>
+        <app-cost-report *ngIf="isCostCommand(liveCommandOutput.command) && liveCommandOutput.ok; else plainLiveOutput"
+          class="live-cost-report" [text]="liveCommandOutput.text"></app-cost-report>
+        <ng-template #plainLiveOutput><pre>{{ liveCommandOutput.text }}</pre></ng-template>
+      </div>
+      <!-- Streaming indicator with stop button -->
+      <div class="streaming-bar" *ngIf="isStreaming" data-testid="streaming-bar">
+        <div class="streaming-indicator-bar">
+          <span class="pulse-dot"></span>
+          <span>Agent is responding...</span>
+        </div>
+        <button mat-stroked-button color="warn" type="button" class="stop-btn-inline" (click)="cancelStreaming()"
+          title="Stop agent execution (Esc)">
+          <mat-icon>stop</mat-icon>
+          Stop
+        </button>
+      </div>
+
+      <div class="pending-attachments" *ngIf="pendingAttachments.length > 0"
+        data-testid="pending-attachments">
+        <div class="pending-attachment" *ngFor="let attachment of pendingAttachments; let i = index">
+          <img *ngIf="attachment.isImage && attachment.previewUrl"
+            [src]="attachment.previewUrl" [alt]="attachment.filename || attachment.name || 'Attached image'">
+          <span *ngIf="!attachment.isImage" class="attachment-file-icon">📄</span>
+          <span class="attachment-name">{{ attachment.filename || attachment.name || 'Attachment' }}</span>
+          <button mat-icon-button type="button" class="remove-attachment-btn" (click)="removeAttachment(i)"
+            [disabled]="isStreaming" title="Remove attachment" aria-label="Remove attachment"><mat-icon>close</mat-icon></button>
+        </div>
+      </div>
+
+      <div class="input-container">
+        <!-- Queued message strip: the MOST RECENT queued entry only (harness-queue
+             via live controls, or locally parked when controls are unavailable).
+             Older entries live in the Session Configuration → Queue section. -->
+        <div class="queued-chips" *ngIf="latestQueued" data-testid="queued-chips">
+          <span class="queued-chip">
+            <span class="queued-chip-text" [title]="latestQueued.text">{{ latestQueued.text }}</span>
+            <button mat-icon-button type="button" class="queued-chip-send" (click)="sendLatestQueuedNow()"
+              [disabled]="isStreaming || isLoading" title="Send this queued message now"
+              aria-label="Send this queued message now"><mat-icon>send</mat-icon></button>
+            <button mat-icon-button type="button" class="queued-chip-remove" (click)="removeLatestQueued()"
+              title="Remove queued message" aria-label="Remove queued message"><mat-icon>close</mat-icon></button>
+          </span>
+          <button *ngIf="!managedEmbedding" mat-button type="button" class="queued-chip-more" (click)="openCommandConfig()"
+            title="Show message queue, as /queue does in the terminal (Session Configuration)">Queue…</button>
+        </div>
+        <div *ngIf="slashSuggestions.length" id="slash-command-menu" class="slash-command-menu"
+          role="listbox" [attr.aria-label]="slashSubcommandParent ? 'Subcommands for ' + slashSubcommandParent : 'Common slash commands'"
+          data-testid="slash-command-menu">
+          <div *ngIf="slashSubcommandParent" class="slash-command-menu-header" data-testid="slash-subcommand-header">
+            <button type="button" class="slash-back-btn" tabindex="-1"
+              (mousedown)="$event.preventDefault()" (click)="onUserInputChange('/')">
+              ← All
+            </button>
+            <span>Subcommands for <strong>{{ slashSubcommandParent }}</strong></span>
+            <span class="slash-command-menu-hint">Backspace for all commands · Enter/Tab or click to insert</span>
+          </div>
+          <div *ngFor="let item of slashSuggestions; let i = index" class="slash-command-row">
+            <button type="button" role="option" class="slash-command-option"
+              [id]="'slash-command-' + i" [attr.aria-selected]="i === slashSelectedIndex"
+              [class.selected]="i === slashSelectedIndex" tabindex="-1"
+              (mousedown)="$event.preventDefault()" (click)="selectSlashCommand(item.command)">
+              <strong>{{ item.command }}</strong><span>{{ item.description }}</span>
+            </button>
+            <button *ngIf="!item.isSubcommand && item.subcommands?.length" type="button"
+              class="slash-subcommands-btn" tabindex="-1"
+              [title]="'Show ' + item.subcommands!.length + ' subcommands for ' + item.command + ' (or press Tab)'"
+              [attr.aria-label]="'Show subcommands for ' + item.command"
+              data-testid="slash-subcommands-btn"
+              (mousedown)="$event.preventDefault()" (click)="openSubcommands(item.command, $event)">
+              {{ item.subcommands!.length }} subcommands ▸
+            </button>
+          </div>
+        </div>
+        <input #fileInput type="file" class="attachment-input"
+          accept=".png,.jpg,.jpeg,.gif,.webp,.svg,.pdf,.txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.xml,.yaml,.yml,.log,.properties,.ini,.java,.kt,.py,.ts,.tsx,.js,.jsx,.html,.css,.scss,.sql,.sh,.c,.cc,.cpp,.cu,.cuh,.h,.hpp,.rs,.go,.toml,.gradle"
+          multiple (change)="onFileSelected($event)" data-testid="attachment-input">
+        <button mat-icon-button type="button" class="attach-btn" (click)="onAttachClick()"
+          [disabled]="isLoading || isStreaming || !selectedAgent"
+          title="Attach PNG, JPEG, GIF or WebP images, PDFs, or text files (8 files, 5 MiB each, 20 MiB total)"
+          aria-label="Attach files" data-testid="attach-btn"><mat-icon>attach_file</mat-icon></button>
+        <textarea [ngModel]="userInput" (ngModelChange)="onUserInputChange($event)" [ngModelOptions]="{standalone: true}"
+          placeholder="{{ managedEmbedding ? (isStreaming ? 'Queue a follow-up message' : 'Type your message...') : (!selectedAgent ? 'Select an agent to start chatting' : (isStreaming ? (liveControlsReady ? 'Queue a follow-up, or type / for live commands' : 'Queue a message — it sends when the run finishes') : 'Type your message...')) }}"
+          (keydown)="handleKeydown($event)" (blur)="dismissSlashMenu()"
+          role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-label="Chat message"
+          [attr.aria-expanded]="slashSuggestions.length > 0"
+          [attr.aria-controls]="slashSuggestions.length ? 'slash-command-menu' : null"
+          [attr.aria-activedescendant]="slashSuggestions.length ? 'slash-command-' + slashSelectedIndex : null" rows="2" [disabled]="transcriptReadOnly || isCompacting || isLoading || !selectedAgent"
+          data-testid="chat-input">
+        </textarea>
+        <button mat-mini-fab color="primary" type="button" class="send-btn" (click)="sendMessage()"
+          [disabled]="transcriptReadOnly || isCompacting || !userInput.trim() || isLoading || harnessControlPending || !selectedAgent" [title]="isStreaming ? 'Queue follow-up for the next turn boundary' : 'Send message'"
+          *ngIf="!isStreaming || liveControlsReady" data-testid="send-btn">
+          <mat-icon>send</mat-icon>
+        </button>
+        <button mat-mini-fab color="warn" type="button" class="stop-btn-send" (click)="cancelStreaming()"
+          title="Stop agent execution (Esc)" *ngIf="isStreaming" data-testid="stop-btn">
+          <mat-icon>stop</mat-icon>
+        </button>
+      </div>
+      <div class="input-hints">
+        <span class="hint" *ngIf="!isStreaming">Press Enter to send, Shift+Enter for new line</span>
+        <span class="hint" *ngIf="managedEmbedding && isStreaming">Enter queues a follow-up. Escape stops this run and its work.</span>
+        <span class="hint" *ngIf="!managedEmbedding && isStreaming">Ctrl+B backgrounds a blocking task. Enter queues a follow-up; /commands run live. Escape stops this run and its work.</span>
+        <span class="hint" *ngIf="currentSession && messages.length > 0">
+          {{ messages.length }} messages
+        </span>
+        <!-- Graph-RAG quick toggle -->
+        <label *ngIf="!managedEmbedding" class="hint graph-rag-toggle" title="Enable knowledge-graph context for this message">
+          <input type="checkbox" [(ngModel)]="graphRagEnabled" [ngModelOptions]="{standalone: true}">
+          🔗 Graph RAG
+        </label>
+      </div>
+    </div>
+
+  </main>
+
+</div>

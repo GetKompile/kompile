@@ -12,7 +12,9 @@ package ai.kompile.event.attribution.algorithm.bayesian.mebn;
 import ai.kompile.core.events.EmpiricalPriorSource;
 import ai.kompile.event.attribution.algorithm.CausalTraversal;
 import ai.kompile.event.attribution.algorithm.bayesian.EmpiricalPriorBlend;
-import ai.kompile.event.attribution.algorithm.bayesian.mebn.logic.Constraints;
+import ai.kompile.graph.reasoning.mebn.*;
+import ai.kompile.graph.reasoning.mebn.logic.*;
+import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.knowledgegraph.domain.EdgeType;
 import ai.kompile.knowledgegraph.domain.GraphEdge;
 import ai.kompile.knowledgegraph.domain.GraphNode;
@@ -63,6 +65,8 @@ public class KgMTheoryBuilder {
     private double minEdgeWeight = 0.05;
     private boolean includeRiskMFrag = true;
     private EmpiricalPriorSource empiricalPriors;
+    /** When non-null, BFS only retains nodes whose {@code factSheetId} matches this value. */
+    private Long filterFactSheetId = null;
 
     public KgMTheoryBuilder(KnowledgeGraphService graphService) {
         this.graphService = graphService;
@@ -94,6 +98,18 @@ public class KgMTheoryBuilder {
      */
     public KgMTheoryBuilder withEmpiricalPriors(EmpiricalPriorSource empiricalPriors) {
         this.empiricalPriors = empiricalPriors;
+        return this;
+    }
+
+    /**
+     * Scope the BFS traversal to nodes that belong to the given fact sheet.
+     * Nodes whose {@link GraphNode#getFactSheetId()} does not match are silently
+     * skipped during discovery.  Seed nodes are always accepted regardless (the
+     * caller is responsible for providing seeds from the correct fact sheet).
+     * Pass {@code null} to disable the filter (default — global/legacy behaviour).
+     */
+    public KgMTheoryBuilder filterByFactSheetId(Long factSheetId) {
+        this.filterFactSheetId = factSheetId;
         return this;
     }
 
@@ -197,7 +213,14 @@ public class KgMTheoryBuilder {
                 if (!discoveredNodes.containsKey(neighborId)) {
                     Optional<GraphNode> neighborOpt = graphService.getNode(neighborId);
                     if (neighborOpt.isEmpty()) continue;
-                    discoveredNodes.put(neighborId, neighborOpt.get());
+                    GraphNode neighborNode = neighborOpt.get();
+                    // Apply fact-sheet scoping: skip nodes from a different fact sheet
+                    if (filterFactSheetId != null
+                            && neighborNode.getFactSheetId() != null
+                            && !filterFactSheetId.equals(neighborNode.getFactSheetId())) {
+                        continue;
+                    }
+                    discoveredNodes.put(neighborId, neighborNode);
                 }
 
                 if (!visited.contains(neighborId) && discoveredNodes.size() < maxNodes) {
@@ -363,7 +386,7 @@ public class KgMTheoryBuilder {
                 double weight = edge.weight;
                 double confidence = edge.confidence != null ? edge.confidence : 0.5;
                 double provenanceMult = getProvenanceMultiplier(edge.provenance);
-                edgeStrength = weight * confidence * provenanceMult;
+                edgeStrength = GraphRelation.strength(weight, confidence) * provenanceMult;
                 // Blend with the empirical observed-connection prior (gated; structural if none).
                 edgeStrength = EmpiricalPriorBlend.forConnection(
                         edgeStrength, empiricalPriors, edge.sourceId, edge.edgeType.name(), edge.targetId);

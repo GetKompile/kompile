@@ -15,6 +15,8 @@
  */
 package ai.kompile.core.graphrag.format;
 
+import ai.kompile.core.crawl.graph.GraphExtractionValidationPolicy;
+import ai.kompile.core.crawl.graph.GraphExtractionValidationPolicy.FailureMode;
 import ai.kompile.core.graphrag.format.GraphExtractionSchema.ExtractionMetadata;
 import ai.kompile.core.graphrag.format.GraphExtractionSchema.ExtractionResult;
 import ai.kompile.core.graphrag.format.GraphExtractionSchema.ExtractedEntity;
@@ -23,6 +25,10 @@ import ai.kompile.core.graphrag.format.GraphExtractionValidator.ValidationResult
 import ai.kompile.core.graphrag.model.Entity;
 import ai.kompile.core.graphrag.model.Graph;
 import ai.kompile.core.graphrag.model.Relationship;
+import ai.kompile.core.graphrag.model.schema.GraphSchema;
+import ai.kompile.core.graphrag.model.schema.NodeType;
+import ai.kompile.core.graphrag.model.schema.PropertyType;
+import ai.kompile.core.graphrag.model.schema.RelationshipType;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -248,6 +254,65 @@ class GraphExtractionValidatorTest {
         }
 
         @Test
+        void incrementalDeltaMayReferenceEntitiesAlreadyInGraph() {
+            ExtractedRelation r = new ExtractedRelation(
+                    "existing-person", "existing-step", "APPROVED_BY",
+                    "The source records this approval", 0.9, Map.of());
+            ExtractionResult delta = ExtractionResult.of(List.of(), List.of(r), null);
+
+            ValidationResult vr = GraphExtractionValidator.validate(
+                    delta,
+                    GraphExtractionValidationPolicy.defaults(),
+                    null,
+                    Map.of("existing-person", "PERSON", "existing-step", "CLOSE_STEP"));
+
+            assertTrue(vr.valid(), () -> "Existing endpoints should close the delta: " + vr.errors());
+        }
+
+        @Test
+        void knownEndpointTypesParticipateInRelationSchemaValidation() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .relationPatterns(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"))
+                    .build();
+            ExtractionResult delta = ExtractionResult.of(
+                    List.of(),
+                    List.of(new ExtractedRelation(
+                            "existing-person", "existing-step", "APPROVED_BY",
+                            "The source records this approval", 0.9, Map.of())),
+                    null);
+
+            assertTrue(GraphExtractionValidator.validate(
+                    delta, policy, null,
+                    Map.of("existing-person", "PERSON", "existing-step", "CLOSE_STEP")).valid());
+
+            ValidationResult wrongTypes = GraphExtractionValidator.validate(
+                    delta, policy, null,
+                    Map.of("existing-person", "PERSON", "existing-step", "SPREADSHEET"));
+            assertFalse(wrongTypes.valid());
+            assertTrue(wrongTypes.errors().stream()
+                    .anyMatch(error -> error.contains("[RELATION_SCHEMA_PATTERN]")));
+        }
+
+        @Test
+        void existingIdMayBeEnrichedButDuplicatesInsideDeltaRemainInvalid() {
+            ExtractedEntity enrichment = entity("existing", "Existing entity", "PERSON");
+            assertTrue(GraphExtractionValidator.validate(
+                    ExtractionResult.of(List.of(enrichment), List.of(), null),
+                    GraphExtractionValidationPolicy.defaults(),
+                    null,
+                    Map.of("existing", "PERSON")).valid());
+
+            ValidationResult duplicate = GraphExtractionValidator.validate(
+                    ExtractionResult.of(List.of(enrichment, enrichment), List.of(), null),
+                    GraphExtractionValidationPolicy.defaults(),
+                    null,
+                    Map.of("existing", "PERSON"));
+            assertFalse(duplicate.valid());
+            assertTrue(duplicate.errors().stream()
+                    .anyMatch(error -> error.contains("Duplicate entity id")));
+        }
+
+        @Test
         void relationConfidenceOutOfRange() {
             ExtractedEntity e1 = entity("e1", "A", "T");
             ExtractedEntity e2 = entity("e2", "B", "T");
@@ -294,7 +359,7 @@ class GraphExtractionValidatorTest {
     @Nested
     class ToGraphConversion {
         @Test
-        void aliasesStoredInEntityMetadata() {
+        void aliasesStoredInEntityFieldAndMetadata() {
             ExtractedEntity e = new ExtractedEntity(
                     "e1", "Corp", "ORGANIZATION", List.of("Acme", "ACME Inc"),
                     "A corporation", 0.9, Map.of("industry", "tech"));
@@ -303,6 +368,7 @@ class GraphExtractionValidatorTest {
             Graph graph = GraphExtractionValidator.toGraph(result);
 
             Entity entity = graph.getEntities().get(0);
+            assertEquals(List.of("Acme", "ACME Inc"), entity.getAliases());
             assertNotNull(entity.getMetadata().get("aliases"));
             @SuppressWarnings("unchecked")
             List<String> aliases = (List<String>) entity.getMetadata().get("aliases");
@@ -330,7 +396,7 @@ class GraphExtractionValidatorTest {
             ExtractedEntity e2 = entity("e2", "B", "T");
             ExtractedRelation r = new ExtractedRelation(
                     "e1", "e2", "REL", "desc", 0.8,
-                    Map.of("since", "2024", "context", "work"));
+                    Map.of("since", "2024", "context", "work"), "2026-04-30T09:00:00Z");
             ExtractionResult result = ExtractionResult.of(List.of(e1, e2), List.of(r), null);
 
             Graph graph = GraphExtractionValidator.toGraph(result);
@@ -338,6 +404,8 @@ class GraphExtractionValidatorTest {
             Relationship rel = graph.getRelationships().get(0);
             assertEquals("2024", rel.getMetadata().get("since"));
             assertEquals("work", rel.getMetadata().get("context"));
+            assertEquals("2026-04-30T09:00:00Z", rel.getOccurredAt());
+            assertEquals("2026-04-30T09:00:00Z", rel.getMetadata().get("occurredAt"));
         }
 
         @Test
@@ -352,6 +420,30 @@ class GraphExtractionValidatorTest {
             Relationship rel = graph.getRelationships().get(0);
             assertEquals(0.75, rel.getConfidence());
             assertEquals(0.75, rel.getWeight());
+        }
+
+        @Test
+        void knownSourcePassageIsAttachedToEveryExtractedFact() {
+            ExtractedEntity e1 = entity("e1", "M. Chen", "PERSON");
+            ExtractedEntity e2 = entity("e2", "VP Planning", "ROLE");
+            ExtractedRelation relation = new ExtractedRelation(
+                    "e1", "e2", "HAS_ROLE", null, 0.8, Map.of());
+            ExtractionResult result = ExtractionResult.of(
+                    List.of(e1, e2), List.of(relation),
+                    ExtractionMetadata.forChunk("chunk-1", "doc-1", "model"));
+
+            Graph graph = GraphExtractionValidator.toGraph(result, "M. Chen is VP, Planning.");
+
+            for (Entity entity : graph.getEntities()) {
+                assertEquals("chunk-1", entity.getMetadata().get("sourceChunkId"));
+                assertEquals("doc-1", entity.getMetadata().get("sourceDocumentId"));
+                assertEquals("M. Chen is VP, Planning.", entity.getMetadata().get("evidenceQuote"));
+                assertInstanceOf(List.class, entity.getMetadata().get("supportingEvidence"));
+            }
+            Relationship extracted = graph.getRelationships().get(0);
+            assertEquals("chunk-1", extracted.getMetadata().get("sourceChunkId"));
+            assertEquals("M. Chen is VP, Planning.", extracted.getMetadata().get("evidenceQuote"));
+            assertInstanceOf(List.class, extracted.getMetadata().get("supportingEvidence"));
         }
     }
 
@@ -468,6 +560,413 @@ class GraphExtractionValidatorTest {
             assertEquals("value1", ee.properties().get("key1"));
             assertFalse(ee.properties().containsKey("key2"));
         }
+
+        @Test
+        void fieldAliasesAndStructuredProvenanceSurviveGraphExtractionRoundTrip() {
+            Entity entity = new Entity();
+            entity.setId("person-mei");
+            entity.setTitle("Mei Chen");
+            entity.setType("PERSON");
+            entity.setAliases(new ArrayList<>(List.of("M. Chen", "mei@example.com")));
+            entity.setMetadata(new LinkedHashMap<>(Map.of(
+                    "sourceChunkId", "chunk-1",
+                    "supportingEvidence", List.of(Map.of(
+                            "sourceChunkId", "chunk-1", "evidenceQuote", "Mei approved C-03")))));
+
+            Relationship relation = new Relationship();
+            relation.setSource("person-mei");
+            relation.setTarget("control-c03");
+            relation.setType("APPROVED_BY");
+            relation.setOccurredAt("2026-06-03T09:30:00Z");
+            relation.setMetadata(new LinkedHashMap<>(Map.of(
+                    "sourceChunkIds", List.of("chunk-1", "chunk-2"),
+                    "supportingEvidence", List.of(
+                            Map.of("sourceChunkId", "chunk-1", "evidenceQuote", "Mei approved C-03"),
+                            Map.of("sourceChunkId", "chunk-2", "evidenceQuote", "Approval: Mei")),
+                    "supportingCount", 2)));
+
+            Graph graph = new Graph();
+            graph.setEntities(new ArrayList<>(List.of(entity)));
+            graph.setRelationships(new ArrayList<>(List.of(relation)));
+
+            Graph roundTrip = GraphExtractionValidator.toGraph(
+                    GraphExtractionValidator.fromGraph(graph, "model"));
+
+            assertEquals(entity.getAliases(), roundTrip.getEntities().get(0).getAliases());
+            assertInstanceOf(List.class,
+                    roundTrip.getEntities().get(0).getMetadata().get("supportingEvidence"));
+            assertEquals(List.of("chunk-1", "chunk-2"),
+                    roundTrip.getRelationships().get(0).getMetadata().get("sourceChunkIds"));
+            assertInstanceOf(List.class,
+                    roundTrip.getRelationships().get(0).getMetadata().get("supportingEvidence"));
+            assertEquals(2, roundTrip.getRelationships().get(0).getMetadata().get("supportingCount"));
+            assertEquals("2026-06-03T09:30:00Z",
+                    roundTrip.getRelationships().get(0).getOccurredAt());
+        }
+    }
+
+    // ── Non-degenerate confidence defaults ──────────────────────────
+
+    @Test
+    void absentEntityConfidenceIsNotHardCertain() {
+        // Absent LLM confidence must NOT produce 1.0 (hard-certain). It must produce
+        // DEFAULT_ENTITY_CONFIDENCE so PSL treats it as a soft atom (< 0.99 threshold).
+        ExtractedEntity e = new ExtractedEntity("e1", "Name", "TYPE", null, "desc", null, null);
+        double confidence = e.confidence();
+        assertTrue(confidence < 1.0, "Absent entity confidence must be < 1.0, was: " + confidence);
+        assertEquals(GraphExtractionSchema.DEFAULT_ENTITY_CONFIDENCE, confidence, 1e-9);
+    }
+
+    @Test
+    void absentRelationConfidenceIsNotHardCertain() {
+        // Absent LLM confidence must NOT produce 1.0 (hard-certain). It must produce
+        // DEFAULT_RELATION_CONFIDENCE so PSL treats it as a soft atom (< 0.99 threshold).
+        ExtractedRelation r = new ExtractedRelation("e1", "e2", "REL", "desc", null, null);
+        double confidence = r.confidence();
+        assertTrue(confidence < 1.0, "Absent relation confidence must be < 1.0, was: " + confidence);
+        assertEquals(GraphExtractionSchema.DEFAULT_RELATION_CONFIDENCE, confidence, 1e-9);
+    }
+
+    @Test
+    void llmSuppliedEntityConfidenceIsPreserved() {
+        // A real LLM-supplied value must never be clobbered by the fallback.
+        ExtractedEntity e = new ExtractedEntity("e1", "Name", "TYPE", null, "desc", 0.85, null);
+        assertEquals(0.85, e.confidence(), 1e-9);
+    }
+
+    @Test
+    void llmSuppliedRelationConfidenceIsPreserved() {
+        ExtractedRelation r = new ExtractedRelation("e1", "e2", "REL", "desc", 0.63, null);
+        assertEquals(0.63, r.confidence(), 1e-9);
+    }
+
+    @Nested
+    class SemanticPolicyValidation {
+
+        @Test
+        void defaultsEnforceSchemaButDoNotRejectOptionalDescriptions() {
+            List<String> defaults = GraphExtractionValidationPolicy.defaultValidatorIds();
+            assertTrue(defaults.contains(GraphExtractionValidationPolicy.ENTITY_TYPE_SCHEMA));
+            assertTrue(defaults.contains(GraphExtractionValidationPolicy.RELATION_TYPE_SCHEMA));
+            assertTrue(defaults.contains(GraphExtractionValidationPolicy.PROPERTY_SCHEMA));
+            assertFalse(defaults.contains(GraphExtractionValidationPolicy.REQUIRED_DESCRIPTIONS));
+
+            ExtractedEntity withoutDescription = new ExtractedEntity(
+                    "e1", "M. Chen", "PERSON", List.of(), null, 0.9, Map.of());
+            assertTrue(GraphExtractionValidator.validate(
+                    ExtractionResult.of(List.of(withoutDescription), List.of(), null),
+                    GraphExtractionValidationPolicy.defaults(), null).valid());
+        }
+
+        @Test
+        void standardizedSchemaRejectsUnknownEntityAndRelationTypes() {
+            GraphSchema schema = new GraphSchema(
+                    List.of(
+                            new NodeType("PERSON", "A person", null),
+                            new NodeType("ROLE", "A role", null)),
+                    List.of(new RelationshipType(
+                            "HAS_ROLE", "Person has role", null, List.of("serves_as"))),
+                    List.of("(PERSON)-[:HAS_ROLE]->(ROLE)"));
+            ExtractionResult result = ExtractionResult.of(
+                    List.of(
+                            entity("person", "M. Chen", "PERSON"),
+                            entity("role", "VP, Planning", "JOB_TITLE")),
+                    List.of(new ExtractedRelation(
+                            "person", "role", "OCCUPIES", "Role fact", 0.9, Map.of())),
+                    null);
+
+            ValidationResult validation = GraphExtractionValidator.validate(
+                    result, GraphExtractionValidationPolicy.defaults(), schema);
+
+            assertFalse(validation.valid());
+            assertTrue(validation.errors().stream()
+                    .anyMatch(error -> error.contains("[ENTITY_TYPE_SCHEMA]")
+                            && error.contains("JOB_TITLE")));
+            assertTrue(validation.errors().stream()
+                    .anyMatch(error -> error.contains("[RELATION_TYPE_SCHEMA]")
+                            && error.contains("OCCUPIES")));
+        }
+
+        @Test
+        void relationAliasesAreHintsButPersistedRelationsMustUseCanonicalType() {
+            GraphSchema schema = new GraphSchema(
+                    List.of(
+                            new NodeType("PERSON", "A person", null),
+                            new NodeType("ROLE", "A role", null)),
+                    List.of(new RelationshipType(
+                            "HAS_ROLE", "Person has role", null, List.of("serves_as"))),
+                    List.of("(PERSON)-[:HAS_ROLE]->(ROLE)"));
+            ExtractionResult result = ExtractionResult.of(
+                    List.of(
+                            entity("person", "M. Chen", "PERSON"),
+                            entity("role", "VP, Planning", "ROLE")),
+                    List.of(new ExtractedRelation(
+                            "person", "role", "SERVES_AS", "Role fact", 0.9, Map.of())),
+                    null);
+
+            ValidationResult validation = GraphExtractionValidator.validate(
+                    result, GraphExtractionValidationPolicy.defaults(), schema);
+
+            assertFalse(validation.valid());
+            assertTrue(validation.errors().stream().anyMatch(error ->
+                    error.contains("[RELATION_TYPE_SCHEMA]")
+                            && error.contains("use canonical type HAS_ROLE")));
+        }
+
+        @Test
+        void standardizedSchemaValidatesEntityAndRelationProperties() {
+            GraphSchema schema = new GraphSchema(
+                    List.of(
+                            new NodeType("PERSON", "A person", List.of(
+                                    new PropertyType("email", "String"),
+                                    new PropertyType("level", "Integer"))),
+                            new NodeType("ROLE", "A role", List.of())),
+                    List.of(new RelationshipType(
+                            "HAS_ROLE", "Person has role",
+                            List.of(new PropertyType("primary", "Boolean")))),
+                    List.of("(PERSON)-[:HAS_ROLE]->(ROLE)"));
+            ExtractedEntity person = new ExtractedEntity(
+                    "person", "M. Chen", "PERSON", List.of(), "A person", 0.9,
+                    Map.of("email", "m.chen@example.com", "level", "senior", "nickname", "M"));
+            ExtractedRelation relation = new ExtractedRelation(
+                    "person", "role", "HAS_ROLE", "Role fact", 0.9,
+                    Map.of("primary", "sometimes"));
+
+            ValidationResult validation = GraphExtractionValidator.validate(
+                    ExtractionResult.of(List.of(person, entity("role", "VP, Planning", "ROLE")),
+                            List.of(relation), null),
+                    GraphExtractionValidationPolicy.defaults(), schema);
+
+            assertFalse(validation.valid());
+            assertTrue(validation.errors().stream().anyMatch(error ->
+                    error.contains("[PROPERTY_SCHEMA]") && error.contains("nickname")));
+            assertTrue(validation.errors().stream().anyMatch(error ->
+                    error.contains("property 'level' must be Integer")));
+            assertTrue(validation.errors().stream().anyMatch(error ->
+                    error.contains("property 'primary' must be Boolean")));
+        }
+
+        @Test
+        void emptySchemaVocabularyLeavesDiscoveryOpenAndWarnModeDoesNotDropFacts() {
+            GraphSchema openSchema = new GraphSchema(List.of(), List.of(), List.of());
+            ExtractionResult result = ExtractionResult.of(
+                    List.of(entity("e1", "Emerging concept", "NEW_CONCEPT")), List.of(), null);
+            assertTrue(GraphExtractionValidator.validate(
+                    result, GraphExtractionValidationPolicy.defaults(), openSchema).valid());
+
+            GraphExtractionValidationPolicy warn = GraphExtractionValidationPolicy.builder()
+                    .failureMode(FailureMode.WARN)
+                    .build();
+            GraphSchema closedSchema = new GraphSchema(
+                    List.of(new NodeType("PERSON", "A person", null)), List.of(), List.of());
+            ValidationResult warned = GraphExtractionValidator.validate(result, warn, closedSchema);
+            assertTrue(warned.valid());
+            assertTrue(warned.errors().isEmpty());
+            assertTrue(warned.warnings().stream()
+                    .anyMatch(error -> error.contains("[ENTITY_TYPE_SCHEMA]")));
+        }
+
+        @Test
+        void retryModeRejectsSameEntityNameWithConflictingTypes() {
+            ExtractionResult result = ExtractionResult.of(
+                    List.of(
+                            entity("e1", "North Region", "REGION"),
+                            entity("e2", " north region ", "BUSINESS_UNIT")),
+                    List.of(),
+                    null);
+
+            ValidationResult validation = GraphExtractionValidator.validate(
+                    result, GraphExtractionValidationPolicy.defaults(), null);
+
+            assertFalse(validation.valid());
+            assertTrue(validation.errors().stream()
+                    .anyMatch(error -> error.contains("[ENTITY_NAME_TYPE_CONSISTENCY]")));
+        }
+
+        @Test
+        void warnModeAcceptsSemanticViolationsAndReturnsWarnings() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .failureMode(FailureMode.WARN)
+                    .build();
+            ExtractionResult result = ExtractionResult.of(
+                    List.of(
+                            entity("e1", "Forecast", "REGIONAL_FORECAST"),
+                            entity("e2", "Forecast", "SPREADSHEET")),
+                    List.of(),
+                    null);
+
+            ValidationResult validation = GraphExtractionValidator.validate(result, policy, null);
+
+            assertTrue(validation.valid());
+            assertTrue(validation.errors().isEmpty());
+            assertTrue(validation.warnings().stream()
+                    .anyMatch(warning -> warning.contains("[ENTITY_NAME_TYPE_CONSISTENCY]")));
+        }
+
+        @Test
+        void disabledModeSkipsSemanticRulesButNeverStructuralRules() {
+            ExtractedEntity lowerCaseType = new ExtractedEntity(
+                    "e1", "Forecast", "regional_forecast", List.of(), null, 0.9, Map.of());
+            ExtractionResult semanticOnly = ExtractionResult.of(
+                    List.of(lowerCaseType), List.of(), null);
+
+            assertTrue(GraphExtractionValidator.validate(
+                    semanticOnly, GraphExtractionValidationPolicy.disabled(), null).valid());
+
+            ExtractedRelation unknownEndpoint = new ExtractedRelation(
+                    "missing", "e1", "REL", "bad endpoint", 0.8, Map.of());
+            ExtractionResult structurallyInvalid = ExtractionResult.of(
+                    List.of(lowerCaseType), List.of(unknownEndpoint), null);
+            assertFalse(GraphExtractionValidator.validate(
+                    structurallyInvalid, GraphExtractionValidationPolicy.disabled(), null).valid());
+        }
+
+        @Test
+        void validatesRelationEndpointTypesAgainstConfiguredSignatures() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .relationPatterns(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"))
+                    .build();
+            ExtractedRelation approval = new ExtractedRelation(
+                    "person", "target", "APPROVED_BY", "Approval evidence", 0.95, Map.of());
+
+            ExtractionResult wrongTarget = ExtractionResult.of(
+                    List.of(
+                            entity("person", "Finance Lead", "PERSON"),
+                            entity("target", "North Forecast", "REGIONAL_FORECAST")),
+                    List.of(approval),
+                    null);
+            ValidationResult rejected = GraphExtractionValidator.validate(wrongTarget, policy, null);
+            assertFalse(rejected.valid());
+            assertTrue(rejected.errors().stream()
+                    .anyMatch(error -> error.contains("[RELATION_SCHEMA_PATTERN]")));
+
+            ExtractionResult rightTarget = ExtractionResult.of(
+                    List.of(
+                            entity("person", "Finance Lead", "PERSON"),
+                            entity("target", "Review close checklist", "CLOSE_STEP")),
+                    List.of(approval),
+                    null);
+            assertTrue(GraphExtractionValidator.validate(rightTarget, policy, null).valid());
+        }
+
+        @Test
+        void relationEndpointSignaturesAcceptDeclaredEntitySubtypes() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .relationPatterns(List.of("(PERSON)-[:APPROVED_BY]->(DOCUMENT)"))
+                    .build();
+            GraphSchema schema = new GraphSchema(
+                    List.of(
+                            new NodeType("PERSON", "A person", null),
+                            new NodeType("EMPLOYEE", "An employee", null, "PERSON"),
+                            new NodeType("DOCUMENT", "A document", null),
+                            new NodeType("CONTRACT", "A contract", null, "DOCUMENT")),
+                    List.of(new RelationshipType(
+                            "APPROVED_BY", "Approval", null, List.of(), "PARTICIPATION")),
+                    List.of("(PERSON)-[:APPROVED_BY]->(DOCUMENT)"));
+            ExtractionResult subtypeEndpoints = ExtractionResult.of(
+                    List.of(
+                            entity("employee", "Finance Lead", "EMPLOYEE"),
+                            entity("contract", "Supply Agreement", "CONTRACT")),
+                    List.of(new ExtractedRelation(
+                            "employee", "contract", "APPROVED_BY",
+                            "The employee approved the contract", 0.95, Map.of())),
+                    null);
+
+            assertTrue(GraphExtractionValidator.validate(
+                    subtypeEndpoints, policy, schema).valid());
+        }
+
+        @Test
+        void rejectsSelfLoopsAndInvalidOrMissingRequiredTimestamps() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .requiredOccurredAtRelationTypes(List.of("SUBMITTED_BY"))
+                    .build();
+            List<ExtractedEntity> entities = List.of(
+                    entity("forecast", "North Forecast", "REGIONAL_FORECAST"),
+                    entity("person", "Finance Lead", "PERSON"));
+
+            ExtractedRelation selfLoop = new ExtractedRelation(
+                    "person", "person", "APPROVED_BY", "Self approval", 0.8, Map.of(), null);
+            ValidationResult selfLoopResult = GraphExtractionValidator.validate(
+                    ExtractionResult.of(entities, List.of(selfLoop), null), policy, null);
+            assertFalse(selfLoopResult.valid());
+            assertTrue(selfLoopResult.errors().stream()
+                    .anyMatch(error -> error.contains("[RELATION_SELF_LOOP]")));
+
+            ExtractedRelation missingTimestamp = new ExtractedRelation(
+                    "forecast", "person", "SUBMITTED_BY", "Submission", 0.9, Map.of(), null);
+            ValidationResult missingResult = GraphExtractionValidator.validate(
+                    ExtractionResult.of(entities, List.of(missingTimestamp), null), policy, null);
+            assertTrue(missingResult.errors().stream()
+                    .anyMatch(error -> error.contains("[REQUIRED_RELATION_OCCURRED_AT]")));
+
+            ExtractedRelation malformedTimestamp = new ExtractedRelation(
+                    "forecast", "person", "SUBMITTED_BY", "Submission", 0.9, Map.of(), "last Tuesday");
+            ValidationResult malformedResult = GraphExtractionValidator.validate(
+                    ExtractionResult.of(entities, List.of(malformedTimestamp), null), policy, null);
+            assertTrue(malformedResult.errors().stream()
+                    .anyMatch(error -> error.contains("[OCCURRED_AT_FORMAT]")));
+
+            ExtractedRelation validTimestamp = new ExtractedRelation(
+                    "forecast", "person", "SUBMITTED_BY", "Submission", 0.9, Map.of(), "2026-07-19T09:15:00Z");
+            assertTrue(GraphExtractionValidator.validate(
+                    ExtractionResult.of(entities, List.of(validTimestamp), null), policy, null).valid());
+
+            ExtractedRelation sourceOnlyGaveYear = new ExtractedRelation(
+                    "forecast", "person", "SUBMITTED_BY", "Submission", 0.9, Map.of(), "2019");
+            ExtractedRelation sourceOnlyGaveMonth = new ExtractedRelation(
+                    "forecast", "person", "SUBMITTED_BY", "Submission", 0.9, Map.of(), "2019-05");
+            assertTrue(GraphExtractionValidator.validate(
+                    ExtractionResult.of(entities,
+                            List.of(sourceOnlyGaveYear, sourceOnlyGaveMonth), null),
+                    policy, null).valid(),
+                    "reduced source precision must be retained rather than inventing January 1");
+
+            ExtractedRelation impossibleMonth = new ExtractedRelation(
+                    "forecast", "person", "SUBMITTED_BY", "Submission", 0.9, Map.of(), "2019-13");
+            assertFalse(GraphExtractionValidator.validate(
+                    ExtractionResult.of(entities, List.of(impossibleMonth), null),
+                    policy, null).valid());
+
+            assertTrue(GraphExtractionValidator.isValidOccurredAt("2019"));
+            assertTrue(GraphExtractionValidator.isValidOccurredAt("2019-05"));
+            assertTrue(GraphExtractionValidator.isValidOccurredAt("2026-07-19T09:15:00Z"));
+            assertFalse(GraphExtractionValidator.isValidOccurredAt("now"));
+            assertFalse(GraphExtractionValidator.isValidOccurredAt("last Tuesday"));
+        }
+
+        @Test
+        void unknownValidatorIdsFailClosedInDefaultRetryMode() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .enabledValidators(List.of("misspelled-validator"))
+                    .build();
+
+            ValidationResult validation = GraphExtractionValidator.validate(
+                    ExtractionResult.of(List.of(entity("e1", "Forecast", "FORECAST")), List.of(), null),
+                    policy,
+                    null);
+
+            assertFalse(validation.valid());
+            assertTrue(validation.errors().stream()
+                    .anyMatch(error -> error.contains("[VALIDATION_CONFIG]")));
+        }
+
+        @Test
+        void promptRulesAreGeneratedFromTheSamePolicyWithoutExampleFacts() {
+            GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                    .relationPatterns(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"))
+                    .requiredOccurredAtRelationTypes(List.of("APPROVED_BY"))
+                    .build();
+            GraphSchema schema = new GraphSchema(null, null, policy.getRelationPatterns());
+
+            String prompt = GraphExtractionValidator.getExtractionPromptInstructions(policy, schema);
+
+            assertTrue(prompt.contains("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"));
+            assertTrue(prompt.contains("occurredAt is REQUIRED"));
+            assertTrue(prompt.contains("same normalized entity name"));
+            assertFalse(prompt.contains("Acme Corp"));
+            assertFalse(prompt.contains("John"));
+        }
     }
 
     // ── Prompt instructions ─────────────────────────────────────────
@@ -480,6 +979,32 @@ class GraphExtractionValidatorTest {
         assertTrue(instructions.contains("entities"));
         assertTrue(instructions.contains("relations"));
         assertTrue(instructions.contains("JSON"));
+    }
+
+    @Test
+    void extractionPromptRequiresConfidenceExplicitly() {
+        // Both single-chunk and multi-chunk prompts must explicitly require confidence so the
+        // calibrated fallback is rarely hit in practice.
+        String single = GraphExtractionValidator.getExtractionPromptInstructions();
+        assertTrue(single.contains("confidence") && single.contains("MUST"),
+                "Single-chunk prompt must explicitly require confidence");
+
+        String multi = GraphExtractionValidator.getMultiChunkExtractionPromptInstructions();
+        assertTrue(multi.contains("confidence") && multi.contains("MUST"),
+                "Multi-chunk prompt must explicitly require confidence");
+    }
+
+    @Test
+    void extractionPromptsDoNotContainSemanticExampleFacts() {
+        for (String instructions : List.of(
+                GraphExtractionValidator.getExtractionPromptInstructions(),
+                GraphExtractionValidator.getMultiChunkExtractionPromptInstructions())) {
+            assertTrue(instructions.contains("{\"entities\":[],\"relations\":[]}"));
+            assertTrue(instructions.contains("never invent facts"));
+            assertFalse(instructions.contains("Acme Corp"));
+            assertFalse(instructions.contains("CEO employment relationship"));
+            assertFalse(instructions.contains("\"founded\": \"2010\""));
+        }
     }
 
     // ── Helpers ─────────────────────────────────────────────────────

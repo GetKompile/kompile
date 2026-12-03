@@ -9,9 +9,10 @@
  */
 package ai.kompile.event.attribution.controller;
 
-import ai.kompile.event.attribution.domain.BayesianInferenceResult;
-import ai.kompile.event.attribution.domain.MpeResult;
-import ai.kompile.event.attribution.domain.SensitivityResult;
+import ai.kompile.graph.reasoning.domain.BayesianInferenceResult;
+import ai.kompile.graph.reasoning.domain.MTheoryStructure;
+import ai.kompile.graph.reasoning.domain.MpeResult;
+import ai.kompile.graph.reasoning.domain.SensitivityResult;
 import ai.kompile.event.attribution.service.BayesianNetworkService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
@@ -98,11 +99,12 @@ public class BayesianNetworkController {
      */
     @GetMapping("/network/stats")
     public ResponseEntity<Map<String, Object>> networkStats(
-            @RequestParam String nodeId,
+            @RequestParam(required = false) String nodeId,
             @RequestParam(defaultValue = "3") int maxDepth,
             @RequestParam(defaultValue = "100") int maxNodes) {
+        List<String> seeds = (nodeId == null || nodeId.isBlank()) ? List.of() : List.of(nodeId);
         Map<String, Object> stats = bayesianService.getNetworkStatistics(
-                List.of(nodeId), maxDepth, maxNodes);
+                seeds, maxDepth, maxNodes);
         return ResponseEntity.ok(stats);
     }
 
@@ -112,7 +114,9 @@ public class BayesianNetworkController {
 
     /**
      * Build an MTheory from a KG subgraph and run MEBN inference.
-     * Returns entity-specific posteriors like P(isRisky(node_42) | evidence).
+     * Returns entity-specific posteriors like P(isRisky(node_42) | evidence), where evidence maps
+     * grounded variable names (the posterior keys) to observed states; a name the network lacks or
+     * a state outside the variable's states is a 400. {@code factSheetId} scopes it as on the GET.
      */
     @PostMapping("/mebn/query")
     public ResponseEntity<BayesianInferenceResult> queryMebn(
@@ -122,20 +126,25 @@ public class BayesianNetworkController {
         Map<String, Integer> evidence = request.evidence() != null ? request.evidence() : Map.of();
 
         BayesianInferenceResult result = bayesianService.queryMebnFromKg(
-                request.seedNodeIds(), evidence, maxDepth, maxNodes);
+                request.seedNodeIds(), evidence, maxDepth, maxNodes, null, request.factSheetId());
         return ResponseEntity.ok(result);
     }
 
     /**
-     * Quick MEBN query from a single target node.
+     * Quick MEBN query from a single target node, optionally scoped to a fact sheet.
+     *
+     * <p>When {@code factSheetId} is provided, nodes discovered during BFS are filtered
+     * to those belonging to that fact sheet, preventing cross-sheet contamination.
+     * Omit {@code factSheetId} (or pass 0) to use the global/default graph.</p>
      */
     @GetMapping("/mebn/query")
     public ResponseEntity<BayesianInferenceResult> queryMebnFromNode(
             @RequestParam String nodeId,
             @RequestParam(defaultValue = "3") int maxDepth,
-            @RequestParam(defaultValue = "100") int maxNodes) {
+            @RequestParam(defaultValue = "100") int maxNodes,
+            @RequestParam(required = false) Long factSheetId) {
         BayesianInferenceResult result = bayesianService.queryMebnFromKg(
-                List.of(nodeId), Map.of(), maxDepth, maxNodes);
+                List.of(nodeId), Map.of(), maxDepth, maxNodes, null, factSheetId);
         return ResponseEntity.ok(result);
     }
 
@@ -144,11 +153,12 @@ public class BayesianNetworkController {
      */
     @GetMapping("/mebn/stats")
     public ResponseEntity<Map<String, Object>> mebnStats(
-            @RequestParam String nodeId,
+            @RequestParam(required = false) String nodeId,
             @RequestParam(defaultValue = "3") int maxDepth,
             @RequestParam(defaultValue = "100") int maxNodes) {
+        List<String> seeds = (nodeId == null || nodeId.isBlank()) ? List.of() : List.of(nodeId);
         Map<String, Object> stats = bayesianService.getMebnStatistics(
-                List.of(nodeId), maxDepth, maxNodes);
+                seeds, maxDepth, maxNodes);
         return ResponseEntity.ok(stats);
     }
 
@@ -159,12 +169,29 @@ public class BayesianNetworkController {
      */
     @GetMapping("/mebn/structure")
     public ResponseEntity<BayesianInferenceResult> mebnStructure(
-            @RequestParam String nodeId,
+            @RequestParam(required = false) String nodeId,
+            @RequestParam(defaultValue = "3") int maxDepth,
+            @RequestParam(defaultValue = "100") int maxNodes,
+            @RequestParam(required = false) Long factSheetId) {
+        List<String> seeds = (nodeId == null || nodeId.isBlank()) ? List.of() : List.of(nodeId);
+        BayesianInferenceResult result = bayesianService.queryMebnFromKg(
+                seeds, Map.of(), maxDepth, maxNodes, null, factSheetId);
+        return ResponseEntity.ok(result);
+    }
+
+    /**
+     * Get the MEBN theory STRUCTURE — fragments, their typed resident/input variables
+     * (name, entity-type signature, states, role), context constraints, and parent→child
+     * edges with learned strengths. Surfaces the rich fragment relationships for the UI,
+     * with no inference run.
+     */
+    @GetMapping("/mebn/theory")
+    public ResponseEntity<MTheoryStructure> mebnTheory(
+            @RequestParam(required = false) String nodeId,
             @RequestParam(defaultValue = "3") int maxDepth,
             @RequestParam(defaultValue = "100") int maxNodes) {
-        BayesianInferenceResult result = bayesianService.queryMebnFromKg(
-                List.of(nodeId), Map.of(), maxDepth, maxNodes);
-        return ResponseEntity.ok(result);
+        List<String> seeds = (nodeId == null || nodeId.isBlank()) ? List.of() : List.of(nodeId);
+        return ResponseEntity.ok(bayesianService.describeMebnTheory(seeds, maxDepth, maxNodes));
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -220,7 +247,8 @@ public class BayesianNetworkController {
 
     /**
      * Query MEBN posteriors filtered by entity type.
-     * E.g. "give me all isRisky posteriors for entities of type ENTITY"
+     * E.g. "give me all isRisky posteriors for entities of type ENTITY". Evidence and
+     * {@code factSheetId} work as on {@code POST /mebn/query}; the filter applies after inference.
      */
     @PostMapping("/mebn/query/byType")
     public ResponseEntity<BayesianInferenceResult> queryMebnByType(
@@ -230,7 +258,7 @@ public class BayesianNetworkController {
         Map<String, Integer> evidence = request.evidence() != null ? request.evidence() : Map.of();
 
         BayesianInferenceResult fullResult = bayesianService.queryMebnFromKg(
-                request.seedNodeIds(), evidence, maxDepth, maxNodes);
+                request.seedNodeIds(), evidence, maxDepth, maxNodes, null, request.factSheetId());
 
         // Filter posteriors to only variables whose KG node matches the entity type
         if (request.entityType() != null && !request.entityType().isBlank()) {
@@ -285,7 +313,8 @@ public class BayesianNetworkController {
             List<String> seedNodeIds,
             Map<String, Integer> evidence,
             Integer maxDepth,
-            Integer maxNodes
+            Integer maxNodes,
+            Long factSheetId
     ) {}
 
     record SensitivityRequest(
@@ -309,6 +338,7 @@ public class BayesianNetworkController {
             String entityType,
             Map<String, Integer> evidence,
             Integer maxDepth,
-            Integer maxNodes
+            Integer maxNodes,
+            Long factSheetId
     ) {}
 }

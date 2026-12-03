@@ -20,6 +20,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
+import ai.kompile.cli.main.chat.incidents.IncidentStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -29,8 +30,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -56,7 +57,23 @@ public class ChatMemory {
     private static final int MAX_TRANSCRIPT_SNIPPETS = 5;
     private static final int MAX_SNIPPET_LINES = 8;
     private static final int MAX_RAG_RESULTS = 3;
+    /**
+     * The whole envelope. Incidents (1800) and the selected MEMORY.md indexes
+     * ({@link MemoryTool#loadMemoryForContext}, 4000) fit inside it, so its cut only
+     * ever trims retrieval.
+     */
     private static final int MAX_MEMORY_CONTEXT_CHARS = 6000;
+    private static final int MAX_INCIDENT_CONTEXT_CHARS = 1800;
+    /** Below this, retrieval would deliver only a fragment of its top snippet. */
+    private static final int MIN_RETRIEVAL_ROOM = 500;
+    // Scoring is a full pass over every cached turn per keyword, so a pasted
+    // log with hundreds of distinct words stalled the turn for tens of seconds.
+    // The longest words are the most distinctive; the rest add cost, not recall.
+    static final int MAX_QUERY_KEYWORDS = 24;
+    /** Hard bounds on in-heap transcript cache so parallel chat JVMs do not retain hundreds of MiB. */
+    static final int MAX_CACHED_TRANSCRIPT_SESSIONS = 64;
+    static final int MAX_CACHED_TRANSCRIPT_CHARS = 4_000_000;
+    static final int MAX_CACHED_TURN_CHARS = 16_384;
 
     private final McpSseClient mcpClient; // may be null in local mode
     private final ObjectMapper objectMapper;
@@ -69,27 +86,44 @@ public class ChatMemory {
     private boolean transcriptSearchEnabled;
     private boolean ragSearchEnabled;
 
-    // Cached persistent memory content (loaded once at startup)
+    // Cached persistent memory content, reloaded when a MEMORY.md index changes on disk
     private String persistentMemoryContent;
+    private String persistentMemoryStamp;
 
-    // Cached transcript index: maps session IDs to their parsed turns
-    private Map<String, List<ChatHistory.Turn>> transcriptCache;
+    // Cached transcript index: maps session IDs to their parsed turns. A refresh
+    // swaps in a new map, so readers never see a half-built one.
+    private volatile Map<String, List<ChatHistory.Turn>> transcriptCache;
+    // Size and mtime each cached transcript was parsed at; unchanged files are reused.
+    private Map<String, FileStamp> transcriptStamps = Map.of();
     private long lastCacheRefresh;
     private static final long CACHE_TTL_MS = 60_000; // 1 minute
 
     public ChatMemory(McpSseClient mcpClient, String currentSessionId, boolean enabled) {
+        this(mcpClient, currentSessionId, enabled,
+                Paths.get(System.getProperty("user.dir")));
+    }
+
+    /**
+     * Create memory scoped to the same project directory as the owning chat session.
+     * Headless chat cannot rely on {@code user.dir} because its working directory is
+     * commonly supplied with a CLI option.
+     */
+    public ChatMemory(McpSseClient mcpClient, String currentSessionId, boolean enabled,
+                      Path workDir) {
         this.mcpClient = mcpClient;
         this.objectMapper = mcpClient != null ? mcpClient.getObjectMapper() : JsonUtils.standardMapper();
         this.currentSessionId = currentSessionId;
         this.conversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
-        this.workDir = Paths.get(System.getProperty("user.dir"));
+        this.workDir = (workDir == null
+                ? Paths.get(System.getProperty("user.dir")) : workDir)
+                .toAbsolutePath().normalize();
         this.enabled = enabled;
         this.persistentMemoryEnabled = true;
         this.transcriptSearchEnabled = true;
         this.ragSearchEnabled = mcpClient != null; // only if server connected
 
         // Load persistent memory at construction
-        this.persistentMemoryContent = MemoryTool.loadMemoryForContext(workDir);
+        reloadPersistentMemory();
     }
 
     public boolean isEnabled() {
@@ -112,7 +146,29 @@ public class ChatMemory {
      * Reloads the persistent MEMORY.md files from disk.
      */
     public void reloadPersistentMemory() {
+        this.persistentMemoryStamp = persistentMemoryStamp();
         this.persistentMemoryContent = MemoryTool.loadMemoryForContext(workDir);
+    }
+
+    /** A memory saved mid-session must reach the next turn, not the next session. */
+    private void reloadPersistentMemoryIfChanged() {
+        if (!Objects.equals(persistentMemoryStamp, persistentMemoryStamp())) {
+            reloadPersistentMemory();
+        }
+    }
+
+    private String persistentMemoryStamp() {
+        StringBuilder stamp = new StringBuilder();
+        for (Path index : MemoryTool.memoryIndexFiles(workDir)) {
+            try {
+                BasicFileAttributes attributes = Files.readAttributes(index, BasicFileAttributes.class);
+                stamp.append(attributes.size()).append('@').append(attributes.lastModifiedTime().toMillis());
+            } catch (IOException missing) {
+                stamp.append('-');
+            }
+            stamp.append('|');
+        }
+        return stamp.toString();
     }
 
     public boolean isTranscriptSearchEnabled() {
@@ -143,11 +199,8 @@ public class ChatMemory {
     }
 
     /**
-     * Builds a memory context block for the given user query by searching
-     * previous transcripts and RAG. Returns null if no relevant context found.
-     * <p>
-     * Note: Persistent MEMORY.md is injected separately at session start via
-     * {@link #getPersistentMemoryContent()}, not per-message.
+     * Builds the memory context block used for a turn: stable persistent memory,
+     * relevant previous transcripts, and (when connected) RAG results.
      */
     public String buildMemoryContext(String query) {
         if (!enabled) {
@@ -156,8 +209,32 @@ public class ChatMemory {
 
         StringBuilder context = new StringBuilder();
 
-        // 1. Search previous conversation transcripts
-        if (transcriptSearchEnabled) {
+        // Reserve a bounded leading block so long MEMORY.md content cannot hide relevant incidents.
+        // Uses the existing memory controls; never launches a model or executes linked checks.
+        if (persistentMemoryEnabled) {
+            context.append(new IncidentStore(workDir).context(query, null, MAX_INCIDENT_CONTEXT_CHARS));
+        }
+
+        // 1. Stable project/global memory, already selected to its own budget so the
+        // envelope cut below never reaches it: a cut here hid every memory past the
+        // first few index lines.
+        if (persistentMemoryEnabled) {
+            reloadPersistentMemoryIfChanged();
+        }
+        if (persistentMemoryEnabled && persistentMemoryContent != null
+                && !persistentMemoryContent.isBlank()) {
+            context.append("[Persistent memory]\n");
+            context.append(persistentMemoryContent);
+            context.append("\n");
+        }
+        String taskMemory = persistentMemoryEnabled ? MemoryTool.taskMemoryContext(workDir, query) : "";
+        context.append(taskMemory);
+        int contextLimit = MAX_MEMORY_CONTEXT_CHARS + taskMemory.length();
+        int retrievalLimit = contextLimit - MIN_RETRIEVAL_ROOM;
+
+        // 2. Search previous conversation transcripts. Skipped once the leading
+        // sections fill the budget: the result would be truncated away unseen.
+        if (transcriptSearchEnabled && context.length() < retrievalLimit) {
             String transcriptContext = searchTranscripts(query);
             if (transcriptContext != null && !transcriptContext.isBlank()) {
                 context.append("[Previous conversations]\n");
@@ -166,8 +243,8 @@ public class ChatMemory {
             }
         }
 
-        // 2. Search RAG index for relevant documents
-        if (ragSearchEnabled && mcpClient != null) {
+        // 3. Search RAG index for relevant documents
+        if (ragSearchEnabled && mcpClient != null && context.length() < retrievalLimit) {
             String ragContext = searchRag(query);
             if (ragContext != null && !ragContext.isBlank()) {
                 context.append("[Retrieved documents]\n");
@@ -182,8 +259,8 @@ public class ChatMemory {
 
         // Truncate if too long
         String result = context.toString();
-        if (result.length() > MAX_MEMORY_CONTEXT_CHARS) {
-            result = result.substring(0, MAX_MEMORY_CONTEXT_CHARS) + "\n... (truncated)";
+        if (result.length() > contextLimit) {
+            result = result.substring(0, contextLimit) + "\n... (truncated)";
         }
 
         return result;
@@ -195,19 +272,20 @@ public class ChatMemory {
      */
     public String searchTranscripts(String query) {
         refreshCacheIfNeeded();
-        if (transcriptCache == null || transcriptCache.isEmpty()) {
+        Map<String, List<ChatHistory.Turn>> cache = transcriptCache;
+        if (cache == null || cache.isEmpty()) {
             return null;
         }
 
         // Extract keywords from query (words >= 3 chars, lowercased)
-        Set<String> keywords = extractKeywords(query);
+        List<String> keywords = boundedKeywords(extractKeywords(query));
         if (keywords.isEmpty()) {
             return null;
         }
 
         // Score each turn across all transcripts
         List<ScoredSnippet> scored = new ArrayList<>();
-        for (Map.Entry<String, List<ChatHistory.Turn>> entry : transcriptCache.entrySet()) {
+        for (Map.Entry<String, List<ChatHistory.Turn>> entry : cache.entrySet()) {
             String sid = entry.getKey();
             if (sid.equals(currentSessionId)) {
                 continue; // skip current conversation
@@ -400,10 +478,11 @@ public class ChatMemory {
 
         // Count available transcripts
         refreshCacheIfNeeded();
-        int totalTranscripts = transcriptCache != null ? transcriptCache.size() : 0;
+        Map<String, List<ChatHistory.Turn>> cache = transcriptCache;
+        int totalTranscripts = cache != null ? cache.size() : 0;
         int totalTurns = 0;
-        if (transcriptCache != null) {
-            for (List<ChatHistory.Turn> turns : transcriptCache.values()) {
+        if (cache != null) {
+            for (List<ChatHistory.Turn> turns : cache.values()) {
                 totalTurns += turns.size();
             }
         }
@@ -430,37 +509,154 @@ public class ChatMemory {
     // Internal helpers
     // ========================================================================
 
-    private void refreshCacheIfNeeded() {
+    private synchronized void refreshCacheIfNeeded() {
+        refreshCacheIfNeeded(MAX_CACHED_TRANSCRIPT_SESSIONS, MAX_CACHED_TRANSCRIPT_CHARS, MAX_CACHED_TURN_CHARS);
+    }
+
+    synchronized void refreshCacheIfNeeded(int maxSessions, int maxTotalChars, int maxTurnChars) {
         long now = System.currentTimeMillis();
         if (transcriptCache != null && (now - lastCacheRefresh) < CACHE_TTL_MS) {
             return;
         }
-
-        transcriptCache = new LinkedHashMap<>();
         lastCacheRefresh = now;
 
-        if (!Files.exists(conversationsDir)) {
-            return;
-        }
-
-        try (Stream<Path> files = Files.list(conversationsDir)) {
-            files.filter(p -> p.toString().endsWith(".txt"))
-                    .filter(p -> !p.getFileName().toString().equals("index.properties"))
-                    .forEach(p -> {
-                        String sid = p.getFileName().toString().replace(".txt", "");
-                        try {
-                            ChatHistory history = new ChatHistory(sid);
-                            List<ChatHistory.Turn> turns = history.readTurns();
-                            if (!turns.isEmpty()) {
-                                transcriptCache.put(sid, turns);
+        // Re-parse only transcripts whose size or mtime moved, keeping only the
+        // most recently updated sessions within a strict heap character budget.
+        Map<String, List<ChatHistory.Turn>> previous = transcriptCache == null ? Map.of() : transcriptCache;
+        Map<String, FileStamp> previousStamps = transcriptStamps;
+        Map<String, List<ChatHistory.Turn>> refreshed = new LinkedHashMap<>();
+        Map<String, FileStamp> stamps = new HashMap<>();
+        if (Files.exists(conversationsDir)) {
+            List<TranscriptFileCandidate> candidates = new ArrayList<>();
+            try (Stream<Path> files = Files.list(conversationsDir)) {
+                files.filter(p -> p.toString().endsWith(".txt"))
+                        .filter(p -> !p.getFileName().toString().equals("index.properties"))
+                        .forEach(p -> {
+                            String sid = p.getFileName().toString().replace(".txt", "");
+                            if (sid.equals(currentSessionId)) {
+                                return;
                             }
-                        } catch (Exception e) {
-                            // Skip unreadable transcripts
+                            try {
+                                BasicFileAttributes attributes = Files.readAttributes(p, BasicFileAttributes.class);
+                                FileStamp stamp = new FileStamp(attributes.size(),
+                                        attributes.lastModifiedTime().toMillis());
+                                candidates.add(new TranscriptFileCandidate(sid, stamp));
+                            } catch (Exception ignored) {
+                                // Skip unreadable transcripts
+                            }
+                        });
+            } catch (IOException e) {
+                // Best effort
+            }
+
+            candidates.sort(Comparator.comparingLong((TranscriptFileCandidate c) -> c.stamp().modifiedMillis())
+                    .reversed()
+                    .thenComparing(TranscriptFileCandidate::sessionId));
+
+            int cachedChars = 0;
+            for (TranscriptFileCandidate candidate : candidates) {
+                if (refreshed.size() >= maxSessions || cachedChars >= maxTotalChars) {
+                    break;
+                }
+                String sid = candidate.sessionId();
+                FileStamp stamp = candidate.stamp();
+                try {
+                    List<ChatHistory.Turn> turns;
+                    if (stamp.equals(previousStamps.get(sid)) && previous.containsKey(sid)) {
+                        turns = previous.get(sid);
+                    } else {
+                        turns = boundTurns(new ChatHistory(sid).readTurns(), maxTurnChars);
+                    }
+                    if (turns.isEmpty()) {
+                        continue;
+                    }
+                    int sessionChars = totalTurnChars(turns);
+                    if (!refreshed.isEmpty() && cachedChars + sessionChars > maxTotalChars) {
+                        continue;
+                    }
+                    if (cachedChars + sessionChars > maxTotalChars) {
+                        turns = trimTurnsToBudget(turns, maxTotalChars - cachedChars);
+                        if (turns.isEmpty()) {
+                            continue;
                         }
-                    });
-        } catch (IOException e) {
-            // Best effort
+                        sessionChars = totalTurnChars(turns);
+                    }
+                    stamps.put(sid, stamp);
+                    refreshed.put(sid, turns);
+                    cachedChars += sessionChars;
+                } catch (Exception ignored) {
+                    // Skip unreadable transcripts
+                }
+            }
         }
+        transcriptStamps = stamps;
+        transcriptCache = refreshed;
+    }
+
+    int cachedSessionCount() {
+        Map<String, List<ChatHistory.Turn>> cache = transcriptCache;
+        return cache == null ? 0 : cache.size();
+    }
+
+    int cachedCharCount() {
+        Map<String, List<ChatHistory.Turn>> cache = transcriptCache;
+        if (cache == null) return 0;
+        int total = 0;
+        for (List<ChatHistory.Turn> turns : cache.values()) {
+            total += totalTurnChars(turns);
+        }
+        return total;
+    }
+
+    private static List<ChatHistory.Turn> boundTurns(List<ChatHistory.Turn> rawTurns, int maxTurnChars) {
+        if (rawTurns == null || rawTurns.isEmpty()) {
+            return List.of();
+        }
+        List<ChatHistory.Turn> bounded = new ArrayList<>(rawTurns.size());
+        for (ChatHistory.Turn turn : rawTurns) {
+            String content = turn.content();
+            if (content != null && content.length() > maxTurnChars) {
+                bounded.add(new ChatHistory.Turn(turn.role(), content.substring(0, maxTurnChars)));
+            } else {
+                bounded.add(turn);
+            }
+        }
+        return bounded;
+    }
+
+    private static List<ChatHistory.Turn> trimTurnsToBudget(List<ChatHistory.Turn> turns, int remainingChars) {
+        if (remainingChars <= 0 || turns.isEmpty()) {
+            return List.of();
+        }
+        // Keep the most recent turns that fit inside the remaining budget.
+        ArrayDeque<ChatHistory.Turn> kept = new ArrayDeque<>();
+        int used = 0;
+        for (int i = turns.size() - 1; i >= 0; i--) {
+            ChatHistory.Turn turn = turns.get(i);
+            String content = turn.content();
+            int len = content == null ? 0 : content.length();
+            if (used + len <= remainingChars) {
+                kept.addFirst(turn);
+                used += len;
+            } else if (kept.isEmpty() && content != null) {
+                kept.addFirst(new ChatHistory.Turn(turn.role(), content.substring(0, remainingChars)));
+                break;
+            } else {
+                break;
+            }
+        }
+        return new ArrayList<>(kept);
+    }
+
+    private static int totalTurnChars(List<ChatHistory.Turn> turns) {
+        int total = 0;
+        for (ChatHistory.Turn turn : turns) {
+            String content = turn.content();
+            if (content != null) {
+                total += content.length();
+            }
+        }
+        return total;
     }
 
     /**
@@ -484,22 +680,82 @@ public class ChatMemory {
                 .collect(Collectors.toSet());
     }
 
+    /** The {@link #MAX_QUERY_KEYWORDS} longest keywords, longest first. */
+    static List<String> boundedKeywords(Set<String> keywords) {
+        return keywords.stream()
+                .sorted(Comparator.comparingInt(String::length).reversed()
+                        .thenComparing(Comparator.naturalOrder()))
+                .limit(MAX_QUERY_KEYWORDS)
+                .toList();
+    }
+
     /**
-     * Scores a turn based on keyword matches.
+     * Scores a turn based on keyword matches without allocating a lowercased copy
+     * of the entire turn payload.
      */
-    private int scoreTurn(ChatHistory.Turn turn, Set<String> keywords) {
-        String text = turn.content().toLowerCase();
+    private int scoreTurn(ChatHistory.Turn turn, List<String> keywords) {
+        String raw = turn.content();
+        if (raw == null || raw.isEmpty()) {
+            return 0;
+        }
+        String text = ReminderManager.stripReminderBlock(raw);
+        if (text.isEmpty()) {
+            return 0;
+        }
         int score = 0;
         for (String keyword : keywords) {
-            if (text.contains(keyword)) {
+            int first = indexOfIgnoreCase(text, keyword, 0);
+            if (first >= 0) {
                 score++;
                 // Bonus for exact word match (not just substring)
-                if (Pattern.compile("\\b" + Pattern.quote(keyword) + "\\b").matcher(text).find()) {
+                if (containsWord(text, keyword, first)) {
                     score++;
                 }
             }
         }
         return score;
+    }
+
+    /**
+     * Whole-word occurrence of {@code word} at or after {@code from}, with the
+     * same word characters as regex {@code \b}. A {@code \b}-anchored regex
+     * cannot use the literal search, so on a long turn that held the word only
+     * as a substring it stepped through every character.
+     */
+    static boolean containsWord(String text, String word, int from) {
+        for (int at = from; at >= 0; at = indexOfIgnoreCase(text, word, at + 1)) {
+            int end = at + word.length();
+            if ((at == 0 || !isWordChar(text.charAt(at - 1)))
+                    && (end == text.length() || !isWordChar(text.charAt(end)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static int indexOfIgnoreCase(String text, String needle, int fromIndex) {
+        int needleLen = needle.length();
+        int maxStart = text.length() - needleLen;
+        if (needleLen == 0) {
+            return Math.min(Math.max(0, fromIndex), text.length());
+        }
+        if (fromIndex > maxStart) {
+            return -1;
+        }
+        char firstLower = Character.toLowerCase(needle.charAt(0));
+        char firstUpper = Character.toUpperCase(needle.charAt(0));
+        for (int i = Math.max(0, fromIndex); i <= maxStart; i++) {
+            char c = text.charAt(i);
+            if ((c == firstLower || c == firstUpper)
+                    && text.regionMatches(true, i, needle, 0, needleLen)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isWordChar(char c) {
+        return c == '_' || Character.isLetterOrDigit(c);
     }
 
     private static String truncateLines(String text, int maxLines) {
@@ -524,4 +780,8 @@ public class ChatMemory {
     }
 
     private record ScoredSnippet(int score, String text) {}
+
+    private record FileStamp(long size, long modifiedMillis) {}
+
+    private record TranscriptFileCandidate(String sessionId, FileStamp stamp) {}
 }

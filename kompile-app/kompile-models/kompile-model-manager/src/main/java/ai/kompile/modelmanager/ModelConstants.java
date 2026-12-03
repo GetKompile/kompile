@@ -17,9 +17,12 @@
 package ai.kompile.modelmanager;
 
 import java.io.File;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -27,6 +30,9 @@ import java.util.Set;
  * Constants and descriptors for commonly used models.
  */
 public class ModelConstants {
+
+    private static final List<String> ENGLISH_LANGUAGES = List.of("en");
+    private static final List<String> MULTILINGUAL_LANGUAGES = List.of("*");
 
     /**
      * Returns architecture metadata for a model (num_layers, num_heads, model_size_bytes, etc.).
@@ -40,6 +46,39 @@ public class ModelConstants {
     public static final String OPENNLP_MODEL_BASE_URL = "https://dlcdn.apache.org/opennlp/models/ud-models-1.2/";
     public static final String DEFAULT_KOMPILE_MODEL_CACHE_SUBDIR = ".kompile/models";
     public static final String ENV_KOMPILE_MODEL_CACHE_DIR = "KOMPILE_MODEL_CACHE_DIR";
+
+    /**
+     * Resolves the base model-cache directory with per-project awareness. This is the single
+     * source of truth for "where do model artifacts live"; all model managers/downloaders should
+     * route through it rather than hard-coding {@code ~/.kompile/models}.
+     *
+     * <p>Priority:
+     * <ol>
+     *   <li>{@code KOMPILE_MODEL_CACHE_DIR} environment variable — explicit override, always wins.</li>
+     *   <li>{@code -Dkompile.data.dir=<projectDir>} system property (an active project) →
+     *       {@code <projectDir>/data/models}, so a project's models live with the project and are
+     *       versioned/cleared alongside its other {@code data/} artifacts rather than leaking into
+     *       the global home. The global home ({@code ~/.kompile}) is explicitly excluded so it keeps
+     *       its flat {@code ~/.kompile/models} layout.</li>
+     *   <li>{@code ~/.kompile/models} — global fallback when no project context is present
+     *       (e.g. a bare CLI invocation).</li>
+     * </ol>
+     */
+    public static Path resolveBaseModelCacheDir() {
+        String env = System.getenv(ENV_KOMPILE_MODEL_CACHE_DIR);
+        if (env != null && !env.trim().isEmpty()) {
+            return Paths.get(env.trim());
+        }
+        String dataDir = System.getProperty("kompile.data.dir");
+        if (dataDir != null && !dataDir.isBlank()) {
+            Path dataRoot = Paths.get(dataDir).toAbsolutePath().normalize();
+            Path globalHome = Paths.get(System.getProperty("user.home"), ".kompile").toAbsolutePath().normalize();
+            if (!dataRoot.equals(globalHome)) {
+                return dataRoot.resolve("data").resolve("models");
+            }
+        }
+        return Paths.get(System.getProperty("user.home"), DEFAULT_KOMPILE_MODEL_CACHE_SUBDIR);
+    }
     private static final Map<String, String> LANGUAGE_TO_OPENNLP_SENTENCE_MODEL_REMOTE_FILENAME_MAP;
     private static final Map<String, String> LANGUAGE_TO_OPENNLP_SENTENCE_MODEL_LOCAL_FILENAME_MAP;
 
@@ -214,6 +253,7 @@ public class ModelConstants {
                         "framework", "samediff",
                         "model_type", "dense",
                         "embedding_dim", 768,
+                        "supported_languages", ENGLISH_LANGUAGES,
                         "tokenizer_do_lower_case", true,
                         "tokenizer_add_special_tokens", true,
                         "tokenizer_max_sequence_length", 512,
@@ -242,6 +282,7 @@ public class ModelConstants {
                         "framework", "samediff",
                         "model_type", "dense",
                         "embedding_dim", 1024,
+                        "supported_languages", MULTILINGUAL_LANGUAGES,
                         "tokenizer_do_lower_case", false, // XLM-RoBERTa typically doesn't lowercase
                         "tokenizer_add_special_tokens", true,
                         "tokenizer_max_sequence_length", 8192, // Arctic supports 8k context
@@ -270,6 +311,7 @@ public class ModelConstants {
                         "framework", "samediff",
                         "model_type", "dense",
                         "embedding_dim", 768,
+                        "supported_languages", ENGLISH_LANGUAGES,
                         "tokenizer_do_lower_case", true, // DPR typically uses BERT-style tokenization
                         "tokenizer_add_special_tokens", true,
                         "tokenizer_max_sequence_length", 512,
@@ -298,6 +340,7 @@ public class ModelConstants {
                         "framework", "samediff",
                         "model_type", "sparse",
                         "embedding_dim", 30522, // BERT vocabulary size
+                        "supported_languages", ENGLISH_LANGUAGES,
                         "tokenizer_do_lower_case", true, // SPLADE typically uses BERT-style tokenization
                         "tokenizer_add_special_tokens", true,
                         "tokenizer_max_sequence_length", 512, // Standard BERT max length
@@ -326,6 +369,7 @@ public class ModelConstants {
                         "framework", "samediff",
                         "model_type", "sparse",
                         "embedding_dim", 30522, // BERT vocabulary size
+                        "supported_languages", ENGLISH_LANGUAGES,
                         "tokenizer_do_lower_case", true, // SPLADE typically uses BERT-style tokenization
                         "tokenizer_add_special_tokens", true,
                         "tokenizer_max_sequence_length", 512, // Standard BERT max length
@@ -509,6 +553,7 @@ public class ModelConstants {
                         Map.entry("num_layers", 6),
                         Map.entry("max_sequence_length", 512),
                         Map.entry("embedding_dim", 384),
+                        Map.entry("supported_languages", ENGLISH_LANGUAGES),
                         Map.entry("tokenizer_do_lower_case", true),
                         Map.entry("tokenizer_add_special_tokens", true),
                         Map.entry("tokenizer_max_sequence_length", 512),
@@ -544,6 +589,7 @@ public class ModelConstants {
                         Map.entry("num_layers", 12),
                         Map.entry("max_sequence_length", 512),
                         Map.entry("embedding_dim", 384),
+                        Map.entry("supported_languages", ENGLISH_LANGUAGES),
                         Map.entry("tokenizer_do_lower_case", true),
                         Map.entry("tokenizer_add_special_tokens", true),
                         Map.entry("tokenizer_max_sequence_length", 512),
@@ -579,6 +625,7 @@ public class ModelConstants {
                         Map.entry("num_layers", 4),
                         Map.entry("max_sequence_length", 512),
                         Map.entry("embedding_dim", 312),
+                        Map.entry("supported_languages", ENGLISH_LANGUAGES),
                         Map.entry("tokenizer_do_lower_case", true),
                         Map.entry("tokenizer_add_special_tokens", true),
                         Map.entry("tokenizer_max_sequence_length", 512),
@@ -614,6 +661,7 @@ public class ModelConstants {
                         Map.entry("num_layers", 12),
                         Map.entry("max_sequence_length", 512),
                         Map.entry("embedding_dim", 384),
+                        Map.entry("supported_languages", MULTILINGUAL_LANGUAGES),
                         Map.entry("tokenizer_do_lower_case", false),
                         Map.entry("tokenizer_add_special_tokens", true),
                         Map.entry("tokenizer_max_sequence_length", 512),
@@ -651,6 +699,7 @@ public class ModelConstants {
                         Map.entry("num_layers", 6),
                         Map.entry("max_sequence_length", 512),
                         Map.entry("embedding_dim", 768),
+                        Map.entry("supported_languages", ENGLISH_LANGUAGES),
                         Map.entry("tokenizer_do_lower_case", false),
                         Map.entry("tokenizer_add_special_tokens", true),
                         Map.entry("tokenizer_max_sequence_length", 512),
@@ -702,7 +751,17 @@ public class ModelConstants {
             Object dim = descriptor.getMetadata().get("embedding_dim");
             return dim instanceof Integer ? (Integer) dim : null;
         }
-        return null;
+        return ManagedModelArtifactCatalog.find(modelId)
+                .map(definition -> definition.metadata().get("embedding_dim"))
+                .filter(value -> value != null && !value.isBlank())
+                .map(value -> {
+                    try {
+                        return Integer.valueOf(value);
+                    } catch (NumberFormatException invalid) {
+                        return null;
+                    }
+                })
+                .orElse(null);
     }
 
     /**

@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -117,31 +118,9 @@ public class ApplicationPropertiesWriter {
         File appPropsFile = new File(resourcesDir, "application.properties");
 
         try (FileWriter writer = new FileWriter(appPropsFile)) {
-            writeApplicationPropertiesHeaderCustom(writer, pomProperties);
-
-            if (includeVectorstorePgvector || includeEmbeddingPostgresml || includePgmlIndexer) {
-                writeDatabaseConfiguration(writer);
-                writeSchemaManagementConfiguration(writer);
-            }
-            writeAutoConfigurationExclusions(writer);
-            writeProviderEnablementFlags(writer);
-
-            writeStructuralCustom(writer, pomProperties);
-
-            writer.write("\n# --- Runtime Model Cache Configuration ---\n");
-            writer.write("# Your application will attempt to load models from a central cache.\n");
-            writer.write("# Set the " + ModelConstants.ENV_KOMPILE_MODEL_CACHE_DIR
-                    + " environment variable to specify the cache location.\n");
-            String defaultCachePath = Paths
-                    .get(System.getProperty("user.home"), ModelConstants.DEFAULT_KOMPILE_MODEL_CACHE_SUBDIR)
-                    .toAbsolutePath().toString().replace("\\", "\\\\");
-            writer.write("# If not set, it defaults to: " + defaultCachePath + "\n");
-            writer.write("# RagPomGenerator used this cache path during generation: "
-                    + modelManager.getBaseCachePath().toAbsolutePath().toString().replace("\\", "\\\\") + "\n");
-            writer.write("kompile.model.cache.path=${" + ModelConstants.ENV_KOMPILE_MODEL_CACHE_DIR + ":"
-                    + modelManager.getBaseCachePath().toAbsolutePath().toString().replace("\\", "\\\\") + "}\n\n");
-
-            writeConfigurationTemplate(writer);
+            writer.write("# Intentionally empty.\n");
+            writer.write("# Framework bootstrap is supplied by app-main's KompileBootstrapEnvironmentPostProcessor;\n");
+            writer.write("# all kompile config is managed JSON under config/*.json.\n");
         }
         System.out.println("Generated application.properties: " + appPropsFile.getAbsolutePath());
     }
@@ -150,7 +129,7 @@ public class ApplicationPropertiesWriter {
             throws IOException {
         writer.write("# Generated application.properties\n");
         writer.write("# Project: " + pomProperties.getProperty("instanceArtifactId", this.instanceArtifactId) + "\n");
-        writer.write("# Generated on: " + new java.util.Date() + "\n");
+        writer.write("# Generated on: " + new Date() + "\n");
         writer.write("# Configured providers: " + getProviderSummary() + "\n\n");
 
         writer.write("# Logging for model loading and general app behavior\n");
@@ -501,7 +480,7 @@ public class ApplicationPropertiesWriter {
     private void writeApplicationPropertiesHeader(FileWriter writer) throws IOException {
         writer.write("# Generated application.properties\n");
         writer.write("# Project: " + instanceArtifactId + "\n");
-        writer.write("# Generated on: " + new java.util.Date() + "\n");
+        writer.write("# Generated on: " + new Date() + "\n");
         writer.write("# Configured providers: " + getProviderSummary() + "\n");
         writer.write("\n");
 

@@ -20,6 +20,15 @@ import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.agent.AgentFlagOverrides;
 import ai.kompile.cli.main.chat.agent.AgenticChatLoop;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+
+import ai.kompile.cli.main.chat.config.AttachmentInput;
+import ai.kompile.cli.main.chat.config.ConnectivityEvent;
+import ai.kompile.cli.main.chat.config.FailureKind;
+import ai.kompile.cli.main.chat.config.ProviderActivityListener;
+import ai.kompile.cli.main.chat.config.ReplayedToolCallInput;
+import ai.kompile.cli.main.chat.config.TokenCountResult;
+import ai.kompile.cli.main.chat.config.ToolCallOutput;
+import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.harness.*;
 import ai.kompile.cli.main.chat.permission.PermissionService;
@@ -27,6 +36,7 @@ import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.ToolRegistry;
 import ai.kompile.cli.main.chat.tools.ToolRegistryFactory;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -90,7 +100,8 @@ public class EvalRunner {
         ObjectMapper mapper = JsonUtils.standardMapper();
         HarnessConfig config = HarnessConfig.load(mapper);
         config.setJudgeEnabled(true);
-        this.judge = new JudgeLlmEvaluator(mapper, config);
+        this.judge = new JudgeLlmEvaluator(
+                JudgeBackendFactory.create(config, mapper, workingDirectory), mapper);
         if (!judge.isAvailable()) {
             System.err.println("  Warning: Judge LLM not available (" + judge.describeBackend()
                     + "). Configure with: kompile perf config --judge-provider <provider> --judge-api-key <key>");
@@ -355,17 +366,23 @@ public class EvalRunner {
             PermissionService permissionService = new PermissionService();
             permissionService.setAutoApproveAll(true); // eval runs are non-interactive
             AgentRegistry agentRegistry = new AgentRegistry();
+            String sessionId = "eval-" + UUID.randomUUID().toString().substring(0, 8);
             BackgroundProcessManager processManager = new BackgroundProcessManager(
-                    "eval-" + UUID.randomUUID().toString().substring(0, 8));
+                    sessionId, workDir);
+            CoordinationStateManager coordinationManager = new CoordinationStateManager(
+                    workDir, sessionId, mapper);
             ToolRegistry toolRegistry = ToolRegistryFactory.create(
                     mapper, "", agentRegistry, permissionService,
-                    renderer, processManager, chatConfig, null);
+                    renderer, processManager, chatConfig, null, null,
+                    workDir, coordinationManager);
 
             AgenticChatLoop loop = new AgenticChatLoop(
                     null, mapper, toolRegistry, permissionService,
                     agentRegistry, workDir, directClient, processManager);
-
-            String sessionId = "eval-" + UUID.randomUUID().toString().substring(0, 8);
+            loop.configureConversationSession(sessionId);
+            loop.setCoordinationManager(coordinationManager);
+            // Eval cases score the task, not a user conversation: no memory-call mandate.
+            loop.setMemoryMandateAllowed(false);
 
             // Execute with timeout
             ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -374,13 +391,16 @@ public class EvalRunner {
 
             try {
                 String response = future.get(timeoutMs, TimeUnit.MILLISECONDS);
-                executor.shutdownNow();
                 return new AgentExecResult(
                         response != null ? response : "", 0, false);
             } catch (TimeoutException e) {
                 future.cancel(true);
-                executor.shutdownNow();
                 return new AgentExecResult("", -1, true);
+            } finally {
+                executor.shutdownNow();
+                directClient.close();
+                processManager.close();
+                coordinationManager.shutdown();
             }
         } catch (Exception e) {
             return new AgentExecResult(

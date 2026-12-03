@@ -72,11 +72,13 @@ public class CodebaseIndexer {
     private CodeRelationRepository relationRepository;
     private IndexedDirectoryRepository directoryRepository;
     private FileFingerprintRepository fingerprintRepository;
+    private CodeProjectRepository projectRepository;
     private KnowledgeGraphService knowledgeGraphService;
     private SimpMessagingTemplate messagingTemplate;
     private ObjectMapper objectMapper;
 
     private final Map<String, IndexingStatus> activeJobs = new ConcurrentHashMap<>();
+    private final Map<String, Object> projectionLocks = new ConcurrentHashMap<>();
 
     public record IndexingStatus(
             String projectId,
@@ -119,6 +121,7 @@ public class CodebaseIndexer {
                            CodeRelationRepository relationRepository,
                            IndexedDirectoryRepository directoryRepository,
                            FileFingerprintRepository fingerprintRepository,
+                           CodeProjectRepository projectRepository,
                            @Autowired(required = false) KnowledgeGraphService knowledgeGraphService,
                            @Autowired(required = false) SimpMessagingTemplate messagingTemplate,
                            ObjectMapper objectMapper) {
@@ -127,6 +130,7 @@ public class CodebaseIndexer {
         this.relationRepository = relationRepository;
         this.directoryRepository = directoryRepository;
         this.fingerprintRepository = fingerprintRepository;
+        this.projectRepository = projectRepository;
         this.knowledgeGraphService = knowledgeGraphService;
         this.messagingTemplate = messagingTemplate;
         this.objectMapper = objectMapper;
@@ -211,8 +215,31 @@ public class CodebaseIndexer {
                 .filter(e -> e.getFilePath() != null &&
                         path.resolve(e.getFilePath()).normalize().startsWith(path))
                 .collect(Collectors.toList());
+        pruneGraphNodesForEntities(entities);
         entityRepository.deleteAll(entities);
         directoryRepository.deleteByProjectIdAndAbsolutePath(projectId, path.toString());
+    }
+
+    @Transactional
+    public void pruneProjectGraph(String projectId) {
+        Long factSheetId = projectRepository.findByProjectId(projectId)
+                .map(CodeProject::getFactSheetId)
+                .orElse(null);
+        pruneProjectGraph(projectId, factSheetId);
+    }
+
+    /**
+     * Prune a project's structural projection from an explicit fact-sheet scope.
+     * Used when moving an already-indexed project between fact sheets.
+     */
+    @Transactional
+    public void pruneProjectGraph(String projectId, Long factSheetId) {
+        pruneGraphNodesForEntities(entityRepository.findByProjectId(projectId), factSheetId);
+        if (knowledgeGraphService != null) {
+            knowledgeGraphService.getNodeByExternalId(projectId, NodeLevel.SOURCE, factSheetId)
+                    .ifPresent(node -> knowledgeGraphService.pruneNodes(
+                            List.of(node.getNodeId()), false, null, false, factSheetId));
+        }
     }
 
     /**
@@ -239,6 +266,14 @@ public class CodebaseIndexer {
      */
     @Transactional
     public IndexingStatus indexDirectory(String projectId, String absolutePath, boolean forceReindex) {
+        Object lock = projectionLocks.computeIfAbsent(projectId, ignored -> new Object());
+        synchronized (lock) {
+            return indexDirectoryLocked(projectId, absolutePath, forceReindex);
+        }
+    }
+
+    private IndexingStatus indexDirectoryLocked(String projectId, String absolutePath,
+                                                boolean forceReindex) {
         Path rootPath = Paths.get(absolutePath).toAbsolutePath();
 
         // Ensure directory is tracked
@@ -266,10 +301,39 @@ public class CodebaseIndexer {
     }
 
     /**
+     * Strict, synchronous structural projection used as a managed-crawl correctness barrier.
+     * Manual/UI indexing continues to use the existing best-effort async entry points.
+     */
+    @Transactional
+    public IndexingStatus projectDirectoryToFactSheet(String projectId, String absolutePath,
+                                                      Long factSheetId, boolean forceReindex) {
+        if (factSheetId == null || factSheetId < 0) {
+            throw new IllegalArgumentException("factSheetId must be zero or greater");
+        }
+        Object lock = projectionLocks.computeIfAbsent(projectId, ignored -> new Object());
+        synchronized (lock) {
+            CodeProject project = projectRepository.findByProjectId(projectId)
+                    .orElseThrow(() -> new IllegalArgumentException("Unknown code project: " + projectId));
+            project.setFactSheetId(factSheetId);
+            projectRepository.saveAndFlush(project);
+            IndexingStatus status = indexDirectory(projectId, absolutePath, forceReindex);
+            if (knowledgeGraphService != null) knowledgeGraphService.flushPendingNodes();
+            if (status == null || !status.completed().get() || status.errorMessage() != null
+                    || status.errors().get() > 0) {
+                throw new IllegalStateException("Structural code projection failed for " + projectId
+                        + (status != null ? ": errors=" + status.errors().get()
+                        + (status.errorMessage() != null ? ", " + status.errorMessage() : "") : ""));
+            }
+            return status;
+        }
+    }
+
+    /**
      * Async index: returns immediately with a CompletableFuture.
      * Progress is reported via WebSocket at /topic/code-index/{projectId}.
      */
     @Async("taskExecutor")
+    @Transactional
     public CompletableFuture<IndexingStatus> indexDirectoryAsync(String projectId, String absolutePath, boolean forceReindex) {
         IndexingStatus status = indexDirectory(projectId, absolutePath, forceReindex);
         return CompletableFuture.completedFuture(status);
@@ -326,9 +390,13 @@ public class CodebaseIndexer {
                 new AtomicBoolean(false), null, incremental
         );
         activeJobs.put(projectId, status);
+        Long factSheetId = projectRepository.findByProjectId(projectId)
+                .map(CodeProject::getFactSheetId)
+                .orElse(null);
 
         if (forceReindex) {
             // Full wipe for force-reindex
+            pruneProjectGraph(projectId, factSheetId);
             entityRepository.deleteByProjectId(projectId);
             relationRepository.deleteByProjectId(projectId);
             fingerprintRepository.deleteByProjectId(projectId);
@@ -343,6 +411,12 @@ public class CodebaseIndexer {
 
         // fqnToNodeId persists across ALL files so cross-file edges can be resolved.
         Map<String, String> fqnToNodeId = new HashMap<>();
+        if (incremental) {
+            entityRepository.findByProjectId(projectId).stream()
+                    .filter(entity -> entity.getGraphNodeId() != null)
+                    .forEach(entity -> fqnToNodeId.put(
+                            entity.getFullyQualifiedName(), entity.getGraphNodeId()));
+        }
         // Deferred relation triples whose target was not yet in fqnToNodeId at first pass.
         List<CodeEntityExtractor.RelationTriple> deferredRelations = new ArrayList<>();
         // All relations accumulated across files, for bulk persistence.
@@ -350,18 +424,26 @@ public class CodebaseIndexer {
 
         String sourceNodeId = null;
         if (knowledgeGraphService != null) {
-            GraphNode sourceNode = knowledgeGraphService.createOrUpdateSourceNode(
-                    projectId,
-                    "codebase: " + rootPath.getFileName(),
-                    "DIRECTORY",
-                    rootPath.toString(),
-                    Map.of("projectId", projectId)
-            );
+            Map<String, Object> sourceMetadata = new LinkedHashMap<>();
+            sourceMetadata.put("projectId", projectId);
+            sourceMetadata.put("codeProjectId", projectId);
+            sourceMetadata.put("pathOrUrl", rootPath.toString());
+            sourceMetadata.put("sourceType", "DIRECTORY");
+            sourceMetadata.put("projectManaged", true);
+            GraphNode sourceNode = factSheetId != null
+                    ? knowledgeGraphService.createNode(
+                            NodeLevel.SOURCE, projectId, "codebase: " + rootPath.getFileName(),
+                            rootPath.toString(), sourceMetadata, factSheetId)
+                    : knowledgeGraphService.createOrUpdateSourceNode(
+                            projectId, "codebase: " + rootPath.getFileName(), "DIRECTORY",
+                            rootPath.toString(), sourceMetadata);
             sourceNodeId = sourceNode.getNodeId();
         }
 
-        // Accumulate ALL saved entities for the hierarchy-fixup second pass.
+        // Accumulate saved entities and changed targets for incremental edge reconciliation.
         List<CodeEntity> allSavedEntities = new ArrayList<>();
+        Set<String> reprocessedFilePaths = new HashSet<>();
+        Set<String> replacedTargetFqns = new HashSet<>();
 
         try {
             Set<String> excludePatterns = parsePatterns(dir.getExcludePatterns());
@@ -381,6 +463,14 @@ public class CodebaseIndexer {
                         .collect(Collectors.toSet());
                 if (!deletedFiles.isEmpty()) {
                     log.info("Removing {} deleted files from index", deletedFiles.size());
+                    List<CodeEntity> deletedEntities =
+                            entityRepository.findByProjectIdAndFilePathIn(projectId, deletedFiles);
+                    deletedEntities.stream()
+                            .map(CodeEntity::getFullyQualifiedName)
+                            .filter(Objects::nonNull)
+                            .forEach(replacedTargetFqns::add);
+                    pruneGraphNodesForEntities(deletedEntities, factSheetId);
+                    deletedEntities.forEach(entity -> fqnToNodeId.remove(entity.getFullyQualifiedName()));
                     entityRepository.deleteByProjectIdAndFilePathIn(projectId, deletedFiles);
                     relationRepository.deleteByProjectIdAndFilePathIn(projectId, deletedFiles);
                     fingerprintRepository.deleteByProjectIdAndFilePathIn(projectId, deletedFiles);
@@ -394,14 +484,14 @@ public class CodebaseIndexer {
                 try {
                     Path relativePath = rootPath.relativize(file);
                     String relativePathStr = relativePath.toString();
+                    int fileErrorsBefore = status.errors().get();
 
                     // Compute fingerprint and check if file changed
+                    String hash = computeFileHash(file);
+                    long size = Files.size(file);
+                    Instant mtime = Files.getLastModifiedTime(file).toInstant();
+                    FileFingerprint existing = existingFingerprints.get(relativePathStr);
                     if (incremental) {
-                        String hash = computeFileHash(file);
-                        long size = Files.size(file);
-                        Instant mtime = Files.getLastModifiedTime(file).toInstant();
-
-                        FileFingerprint existing = existingFingerprints.get(relativePathStr);
                         if (existing != null && existing.getContentHash().equals(hash)) {
                             // File unchanged — skip
                             status.filesSkipped().incrementAndGet();
@@ -409,25 +499,21 @@ public class CodebaseIndexer {
                             continue;
                         }
 
-                        // File is new or changed — remove old data for this file
+                        // File is new or changed — remove old data for this file.
+                        reprocessedFilePaths.add(relativePathStr);
                         if (existing != null) {
+                            List<CodeEntity> replacedEntities =
+                                    entityRepository.findByProjectIdAndFilePath(projectId, relativePathStr);
+                            replacedEntities.stream()
+                                    .map(CodeEntity::getFullyQualifiedName)
+                                    .filter(Objects::nonNull)
+                                    .forEach(replacedTargetFqns::add);
+                            pruneGraphNodesForEntities(replacedEntities, factSheetId);
+                            replacedEntities.forEach(entity -> fqnToNodeId.remove(entity.getFullyQualifiedName()));
                             entityRepository.deleteByProjectIdAndFilePath(projectId, relativePathStr);
                             relationRepository.deleteByProjectIdAndFilePath(projectId, relativePathStr);
                         }
 
-                        // Queue new fingerprint
-                        FileFingerprint fp = FileFingerprint.builder()
-                                .projectId(projectId)
-                                .filePath(relativePathStr)
-                                .contentHash(hash)
-                                .fileSize(size)
-                                .lastModified(mtime)
-                                .indexedAt(Instant.now())
-                                .build();
-                        if (existing != null) {
-                            fp.setId(existing.getId());
-                        }
-                        fingerprintsToSave.add(fp);
                     }
 
                     CodeEntityExtractor.ExtractionResult result = extractor.extract(file, projectId);
@@ -442,6 +528,12 @@ public class CodebaseIndexer {
                     List<CodeEntity> saved = entityRepository.saveAll(result.entities());
                     status.entitiesFound().addAndGet(saved.size());
                     allSavedEntities.addAll(saved);
+                    if (incremental) {
+                        saved.stream()
+                                .map(CodeEntity::getFullyQualifiedName)
+                                .filter(Objects::nonNull)
+                                .forEach(replacedTargetFqns::add);
+                    }
 
                     // Persist all relation triples to the code_relations table
                     for (CodeEntityExtractor.RelationTriple rel : result.relations()) {
@@ -460,10 +552,12 @@ public class CodebaseIndexer {
 
                     if (knowledgeGraphService != null) {
                         for (CodeEntity entity : saved) {
-                            String nodeId = storeAsGraphNode(entity);
+                            String nodeId = storeAsGraphNode(entity, factSheetId);
                             if (nodeId != null) {
-                                entity.setGraphNodeId(UUID.fromString(nodeId));
+                                entity.setGraphNodeId(nodeId);
                                 fqnToNodeId.put(entity.getFullyQualifiedName(), nodeId);
+                            } else {
+                                status.errors().incrementAndGet();
                             }
                         }
 
@@ -472,12 +566,28 @@ public class CodebaseIndexer {
                             String srcId = fqnToNodeId.get(rel.sourceFqn());
                             String tgtId = fqnToNodeId.get(rel.targetFqn());
                             if (srcId != null && tgtId != null) {
-                                createGraphEdge(srcId, tgtId, rel.relationType());
-                                status.relationsCreated().incrementAndGet();
+                                if (createGraphEdge(srcId, tgtId, rel.relationType(), factSheetId)) {
+                                    status.relationsCreated().incrementAndGet();
+                                } else {
+                                    status.errors().incrementAndGet();
+                                }
                             } else {
                                 deferredRelations.add(rel);
                             }
                         }
+                    }
+
+                    if (status.errors().get() == fileErrorsBefore) {
+                        FileFingerprint fp = FileFingerprint.builder()
+                                .projectId(projectId)
+                                .filePath(relativePathStr)
+                                .contentHash(hash)
+                                .fileSize(size)
+                                .lastModified(mtime)
+                                .indexedAt(Instant.now())
+                                .build();
+                        if (existing != null) fp.setId(existing.getId());
+                        fingerprintsToSave.add(fp);
                     }
 
                     status.filesProcessed().incrementAndGet();
@@ -488,25 +598,36 @@ public class CodebaseIndexer {
                 }
             }
 
-            // Bulk-save fingerprints
-            if (!fingerprintsToSave.isEmpty()) {
-                fingerprintRepository.saveAll(fingerprintsToSave);
-            }
-
             // Bulk-save all relation records
             if (!allRelations.isEmpty()) {
                 relationRepository.saveAll(allRelations);
                 log.info("Persisted {} relation records", allRelations.size());
             }
 
-            // Second pass — resolve deferred cross-file relations.
+            // Second pass — resolve deferred and incoming cross-file relations.
             if (knowledgeGraphService != null) {
-                int deferred = createDeferredEdges(deferredRelations, fqnToNodeId);
+                int deferred = createDeferredEdges(deferredRelations, fqnToNodeId, factSheetId);
                 status.relationsCreated().addAndGet(deferred);
+                if (incremental) {
+                    int incoming = reconnectIncomingRelations(
+                            projectId, replacedTargetFqns, reprocessedFilePaths, fqnToNodeId,
+                            factSheetId);
+                    status.relationsCreated().addAndGet(incoming);
+                }
 
-                // Hierarchy fixup — parent→child HIERARCHICAL edges + source→FILE edges.
-                int hierarchy = connectHierarchy(allSavedEntities, fqnToNodeId, sourceNodeId);
+                // Recheck all hierarchy edges incrementally because a changed parent node can
+                // own unchanged children. edgeExists keeps this linear reconciliation idempotent.
+                List<CodeEntity> hierarchyEntities = incremental
+                        ? entityRepository.findByProjectId(projectId)
+                        : allSavedEntities;
+                int hierarchy = connectHierarchy(
+                        hierarchyEntities, fqnToNodeId, sourceNodeId, factSheetId);
                 status.relationsCreated().addAndGet(hierarchy);
+            }
+
+            // Fingerprints commit only after every required structural graph phase succeeds.
+            if (!fingerprintsToSave.isEmpty() && status.errors().get() == 0) {
+                fingerprintRepository.saveAll(fingerprintsToSave);
             }
 
         } catch (IOException e) {
@@ -733,9 +854,9 @@ public class CodebaseIndexer {
     /**
      * Create (or upsert) a knowledge graph node for the given code entity.
      *
-     * @return the node's String UUID (nodeId), or {@code null} on failure.
+     * @return the graph store's node ID, or {@code null} on failure.
      */
-    private String storeAsGraphNode(CodeEntity entity) {
+    private String storeAsGraphNode(CodeEntity entity, Long factSheetId) {
         try {
             Map<String, Object> meta = new LinkedHashMap<>();
             if (entity.getLanguage() != null)   meta.put("language", entity.getLanguage());
@@ -744,13 +865,18 @@ public class CodebaseIndexer {
             if (entity.getSignature() != null)  meta.put("signature", entity.getSignature());
             if (entity.getVisibility() != null) meta.put("visibility", entity.getVisibility());
             meta.put("entityType", entity.getEntityType().name());
+            meta.put("projectId", entity.getProjectId());
+            meta.put("fullyQualifiedName", entity.getFullyQualifiedName());
+            if (entity.getFilePath() != null) meta.put("filePath", entity.getFilePath());
+            meta.put("projectManaged", true);
 
             GraphNode node = knowledgeGraphService.createNode(
                     mapNodeLevel(entity.getEntityType()),
-                    entity.getFullyQualifiedName(),
+                    "code:" + entity.getProjectId() + ":" + entity.getFullyQualifiedName(),
                     entity.getEntityType().name().toLowerCase() + ": " + entity.getName(),
                     buildDescription(entity),
-                    meta
+                    meta,
+                    factSheetId
             );
             return node.getNodeId();
         } catch (Exception e) {
@@ -759,10 +885,33 @@ public class CodebaseIndexer {
         }
     }
 
+    private void pruneGraphNodesForEntities(Collection<CodeEntity> entities) {
+        Long factSheetId = entities == null ? null : entities.stream().findFirst()
+                .flatMap(entity -> projectRepository.findByProjectId(entity.getProjectId()))
+                .map(CodeProject::getFactSheetId)
+                .orElse(null);
+        pruneGraphNodesForEntities(entities, factSheetId);
+    }
+
+    private void pruneGraphNodesForEntities(Collection<CodeEntity> entities, Long factSheetId) {
+        if (knowledgeGraphService == null || entities == null || entities.isEmpty()) {
+            return;
+        }
+        List<String> nodeIds = entities.stream()
+                .map(CodeEntity::getGraphNodeId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        if (!nodeIds.isEmpty()) {
+            knowledgeGraphService.pruneNodes(nodeIds, false, null, false, factSheetId);
+        }
+    }
+
     /**
      * Create a directed edge between two graph nodes identified by their String node IDs.
      */
-    private void createGraphEdge(String sourceId, String targetId, CodeRelationType relType) {
+    private boolean createGraphEdge(String sourceId, String targetId, CodeRelationType relType,
+                                    Long factSheetId) {
         EdgeType edgeType = switch (relType) {
             case CONTAINS -> EdgeType.HIERARCHICAL;
             case EXTENDS, IMPLEMENTS, OVERRIDES -> EdgeType.USER_DEFINED;
@@ -771,15 +920,11 @@ public class CodebaseIndexer {
         };
 
         try {
-            knowledgeGraphService.createEdge(
-                    sourceId,
-                    targetId,
-                    edgeType,
-                    1.0,
-                    relType.name().toLowerCase()
-            );
+            return createScopedEdge(sourceId, targetId, edgeType,
+                    relType.name(), relType.name().toLowerCase(), factSheetId);
         } catch (Exception e) {
             log.warn("Failed to create graph edge {}->{}: {}", sourceId, targetId, e.getMessage());
+            return false;
         }
     }
 
@@ -790,13 +935,17 @@ public class CodebaseIndexer {
      * @return number of edges successfully created.
      */
     private int createDeferredEdges(List<CodeEntityExtractor.RelationTriple> deferred,
-                                    Map<String, String> fqnToNodeId) {
+                                    Map<String, String> fqnToNodeId,
+                                    Long factSheetId) {
         int created = 0;
         for (CodeEntityExtractor.RelationTriple rel : deferred) {
             String srcId = fqnToNodeId.get(rel.sourceFqn());
             String tgtId = fqnToNodeId.get(rel.targetFqn());
             if (srcId != null && tgtId != null) {
-                createGraphEdge(srcId, tgtId, rel.relationType());
+                if (!createGraphEdge(srcId, tgtId, rel.relationType(), factSheetId)) {
+                    throw new IllegalStateException("Failed deferred edge "
+                            + rel.sourceFqn() + " -> " + rel.targetFqn());
+                }
                 created++;
             } else {
                 log.debug("Skipping deferred relation {}->{} ({}): node(s) not in graph",
@@ -805,6 +954,41 @@ public class CodebaseIndexer {
         }
         if (created > 0) {
             log.info("Created {} deferred cross-file edges", created);
+        }
+        return created;
+    }
+
+    /**
+     * Restore edges from unchanged source files whose target nodes were replaced.
+     * Pruning a changed target removes all incident graph edges, so these backlinks
+     * must be replayed even though their owning source files were content-identical.
+     */
+    int reconnectIncomingRelations(String projectId,
+                                   Set<String> replacedTargetFqns,
+                                   Set<String> reprocessedFilePaths,
+                                   Map<String, String> fqnToNodeId,
+                                   Long factSheetId) {
+        if (replacedTargetFqns == null || replacedTargetFqns.isEmpty()) {
+            return 0;
+        }
+        int created = 0;
+        for (CodeRelation relation :
+                relationRepository.findByProjectIdAndTargetFqnIn(projectId, replacedTargetFqns)) {
+            if (reprocessedFilePaths != null && reprocessedFilePaths.contains(relation.getFilePath())) {
+                continue;
+            }
+            String sourceId = fqnToNodeId.get(relation.getSourceFqn());
+            String targetId = fqnToNodeId.get(relation.getTargetFqn());
+            if (sourceId != null && targetId != null) {
+                if (!createGraphEdge(sourceId, targetId, relation.getRelationType(), factSheetId)) {
+                    throw new IllegalStateException("Failed incoming edge "
+                            + relation.getSourceFqn() + " -> " + relation.getTargetFqn());
+                }
+                created++;
+            }
+        }
+        if (created > 0) {
+            log.info("Reconnected {} incoming edges to incrementally replaced code nodes", created);
         }
         return created;
     }
@@ -822,7 +1006,8 @@ public class CodebaseIndexer {
      */
     private int connectHierarchy(List<CodeEntity> entities,
                                  Map<String, String> fqnToNodeId,
-                                 String sourceNodeId) {
+                                 String sourceNodeId,
+                                 Long factSheetId) {
         int created = 0;
         for (CodeEntity entity : entities) {
             String childId = fqnToNodeId.get(entity.getFullyQualifiedName());
@@ -831,13 +1016,12 @@ public class CodebaseIndexer {
             // FILE → source node hierarchy
             if (entity.getEntityType() == CodeEntityType.FILE && sourceNodeId != null) {
                 try {
-                    if (!knowledgeGraphService.edgeExists(sourceNodeId, childId)) {
-                        knowledgeGraphService.createEdge(sourceNodeId, childId,
-                                EdgeType.HIERARCHICAL, 1.0, "source contains file");
-                        created++;
-                    }
+                    if (createScopedEdge(sourceNodeId, childId, EdgeType.HIERARCHICAL,
+                            "CONTAINS_FILE", "source contains file", factSheetId)) created++;
+                    else throw new IllegalStateException("edge not visible after write");
                 } catch (Exception e) {
-                    log.warn("Failed to create source->file edge for {}: {}", entity.getFullyQualifiedName(), e.getMessage());
+                    throw new IllegalStateException("Failed source->file edge for "
+                            + entity.getFullyQualifiedName(), e);
                 }
             }
 
@@ -846,14 +1030,12 @@ public class CodebaseIndexer {
                 String parentId = fqnToNodeId.get(entity.getParentFqn());
                 if (parentId != null) {
                     try {
-                        if (!knowledgeGraphService.edgeExists(parentId, childId)) {
-                            knowledgeGraphService.createEdge(parentId, childId,
-                                    EdgeType.HIERARCHICAL, 1.0, "contains");
-                            created++;
-                        }
+                        if (createScopedEdge(parentId, childId, EdgeType.HIERARCHICAL,
+                                "CONTAINS", "contains", factSheetId)) created++;
+                        else throw new IllegalStateException("edge not visible after write");
                     } catch (Exception e) {
-                        log.warn("Failed to create parent->child hierarchy edge {} -> {}: {}",
-                                entity.getParentFqn(), entity.getFullyQualifiedName(), e.getMessage());
+                        throw new IllegalStateException("Failed parent->child hierarchy edge "
+                                + entity.getParentFqn() + " -> " + entity.getFullyQualifiedName(), e);
                     }
                 }
             }
@@ -862,6 +1044,15 @@ public class CodebaseIndexer {
             log.info("Created {} hierarchy fixup edges", created);
         }
         return created;
+    }
+
+    private boolean createScopedEdge(String sourceId, String targetId, EdgeType edgeType,
+                                     String label, String description, Long factSheetId) {
+        int created = knowledgeGraphService.createEdgesBatch(List.of(
+                new KnowledgeGraphService.EdgeSpec(sourceId, targetId, edgeType, 1.0,
+                        description, label, null, null, factSheetId)));
+        return created > 0 || knowledgeGraphService.edgeExists(
+                sourceId, targetId, edgeType, label, factSheetId);
     }
 
     private String buildDescription(CodeEntity entity) {

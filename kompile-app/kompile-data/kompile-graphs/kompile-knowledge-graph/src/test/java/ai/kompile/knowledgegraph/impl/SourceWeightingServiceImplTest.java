@@ -18,7 +18,6 @@ package ai.kompile.knowledgegraph.impl;
 
 import ai.kompile.knowledgegraph.domain.GraphNode;
 import ai.kompile.knowledgegraph.domain.SourceWeight;
-import ai.kompile.knowledgegraph.repository.GraphNodeRepository;
 import ai.kompile.knowledgegraph.repository.SourceWeightRepository;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,7 +25,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.test.util.ReflectionTestUtils;
+import ai.kompile.core.embeddings.EmbeddingModel;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.List;
 import java.util.Map;
@@ -45,17 +45,17 @@ import static org.mockito.Mockito.*;
 class SourceWeightingServiceImplTest {
 
     @Mock private SourceWeightRepository weightRepository;
-    @Mock private GraphNodeRepository nodeRepository;
     @Mock private KnowledgeGraphService knowledgeGraphService;
+    @Mock private EmbeddingModel embeddingModel;
 
     private SourceWeightingServiceImpl service;
 
     @BeforeEach
     void setUp() {
         service = new SourceWeightingServiceImpl(weightRepository, knowledgeGraphService);
-        ReflectionTestUtils.setField(service, "defaultWeight", 1.0);
-        ReflectionTestUtils.setField(service, "maxWeight", 3.0);
-        ReflectionTestUtils.setField(service, "topicRelevanceFactor", 0.3);
+        service.defaultWeight = 1.0;
+        service.maxWeight = 3.0;
+        service.topicRelevanceFactor = 0.3;
     }
 
     private GraphNode stubNode(String nodeId, String title) {
@@ -78,7 +78,7 @@ class SourceWeightingServiceImplTest {
     @Test
     void setSourceWeight_newWeight_creates() {
         GraphNode node = stubNode("n-1", "Source");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, null, "user1"))
                 .thenReturn(Optional.empty());
         when(weightRepository.save(any(SourceWeight.class))).thenAnswer(i -> i.getArgument(0));
@@ -95,7 +95,7 @@ class SourceWeightingServiceImplTest {
         GraphNode node = stubNode("n-1", "Source");
         SourceWeight existing = SourceWeight.builder()
                 .sourceNode(node).baseWeight(1.0).enabled(true).build();
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, null, "user1"))
                 .thenReturn(Optional.of(existing));
         when(weightRepository.save(any(SourceWeight.class))).thenAnswer(i -> i.getArgument(0));
@@ -107,7 +107,7 @@ class SourceWeightingServiceImplTest {
 
     @Test
     void setSourceWeight_nodeNotFound_throws() {
-        when(nodeRepository.findByNodeId("missing")).thenReturn(Optional.empty());
+        when(knowledgeGraphService.getNode("missing")).thenReturn(Optional.empty());
 
         assertThrows(IllegalArgumentException.class,
                 () -> service.setSourceWeight("missing", 1.0, null, "user1"));
@@ -152,7 +152,7 @@ class SourceWeightingServiceImplTest {
     void removeWeight_found_deletes() {
         GraphNode node = stubNode("n-1", "Source");
         SourceWeight sw = stubWeight(1.0, 1.0);
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, null, "user1"))
                 .thenReturn(Optional.of(sw));
 
@@ -163,7 +163,7 @@ class SourceWeightingServiceImplTest {
     @Test
     void removeWeight_notFound_noOp() {
         GraphNode node = stubNode("n-1", "Source");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, null, "user1"))
                 .thenReturn(Optional.empty());
 
@@ -173,7 +173,7 @@ class SourceWeightingServiceImplTest {
 
     @Test
     void removeWeight_nodeNotFound_throws() {
-        when(nodeRepository.findByNodeId("missing")).thenReturn(Optional.empty());
+        when(knowledgeGraphService.getNode("missing")).thenReturn(Optional.empty());
 
         assertThrows(IllegalArgumentException.class,
                 () -> service.removeWeight("missing", null, "user1"));
@@ -186,7 +186,7 @@ class SourceWeightingServiceImplTest {
         GraphNode node = stubNode("n-1", "Source");
         SourceWeight sw = SourceWeight.builder()
                 .sourceNode(node).baseWeight(1.0).enabled(true).build();
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, null, "user1"))
                 .thenReturn(Optional.of(sw));
         when(weightRepository.save(any())).thenAnswer(i -> i.getArgument(0));
@@ -198,7 +198,7 @@ class SourceWeightingServiceImplTest {
     @Test
     void setWeightEnabled_weightNotFound_throws() {
         GraphNode node = stubNode("n-1", "Source");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, null, "user1"))
                 .thenReturn(Optional.empty());
 
@@ -250,6 +250,86 @@ class SourceWeightingServiceImplTest {
         assertEquals(2.0, weights.get("n-2")); // user-defined
     }
 
+    // ─── previewWeightedSearch ──────────────────────────────────────
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void previewWeightedSearch_withoutEmbeddingModel_ranksByWeightOnly() {
+        // No embedding model injected (field stays null) → relevance must be absent and the
+        // ranking falls back to configured weight. Input order is low-then-high to prove sorting.
+        GraphNode low = stubNode("n-2", "Low weight source");
+        GraphNode high = stubNode("n-1", "High weight source");
+        high.setSourceType("PDF");
+        when(knowledgeGraphService.getAllSources()).thenReturn(List.of(low, high));
+        when(weightRepository.findEnabledWeightsForSource("n-1"))
+                .thenReturn(List.of(SourceWeight.builder()
+                        .baseWeight(2.5).effectiveWeight(2.5).topic(null).enabled(true).build()));
+        when(weightRepository.findEnabledWeightsForSource("n-2")).thenReturn(List.of());
+
+        Map<String, Object> result = service.previewWeightedSearch("anything", 10);
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) result.get("sourceWeights");
+        assertEquals(2, items.size());
+        // Heavier source ranks first; with no embeddings, score == weight and relevance is null.
+        assertEquals("n-1", items.get(0).get("sourceId"));
+        assertEquals("PDF", items.get(0).get("sourceType"));
+        assertEquals(2.5, (Double) items.get(0).get("weight"), 1e-9);
+        assertEquals(2.5, (Double) items.get(0).get("score"), 1e-9);
+        assertNull(items.get(0).get("relevance"), "relevance must be null when embeddings unavailable");
+        assertEquals("n-2", items.get(1).get("sourceId"));
+        assertTrue(((String) result.get("note")).toLowerCase().contains("weight only"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void previewWeightedSearch_withEmbeddingModel_ranksBySemanticRelevance() {
+        // Equal weights so ordering is driven purely by query↔source cosine similarity.
+        GraphNode aligned = stubNode("n-1", "aligned");
+        GraphNode orthogonal = stubNode("n-2", "orthogonal");
+        when(knowledgeGraphService.getAllSources()).thenReturn(List.of(aligned, orthogonal));
+        when(weightRepository.findEnabledWeightsForSource(anyString())).thenReturn(List.of());
+
+        service.embeddingModel = embeddingModel;
+        when(embeddingModel.isInitialized()).thenReturn(true);
+        // Query lies on the first axis; source rows: n-1 aligned (cos=1), n-2 orthogonal (cos=0).
+        when(embeddingModel.embed(anyString())).thenReturn(Nd4j.create(new float[][]{{1f, 0f}}));
+        when(embeddingModel.embed(anyList()))
+                .thenReturn(Nd4j.create(new float[][]{{1f, 0f}, {0f, 1f}}));
+
+        Map<String, Object> result = service.previewWeightedSearch("find the aligned one", 10);
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) result.get("sourceWeights");
+        assertEquals(2, items.size());
+        assertEquals("n-1", items.get(0).get("sourceId"));
+        assertEquals(1.0, (Double) items.get(0).get("relevance"), 1e-4);
+        assertEquals(1.0, (Double) items.get(0).get("score"), 1e-4); // weight 1.0 × relevance 1.0
+        assertEquals("n-2", items.get(1).get("sourceId"));
+        assertEquals(0.0, (Double) items.get(1).get("relevance"), 1e-4);
+        assertEquals(0.0, (Double) items.get(1).get("score"), 1e-4);
+        assertTrue(((String) result.get("note")).toLowerCase().contains("relevance"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void previewWeightedSearch_embeddingFailure_fallsBackToWeightOnly() {
+        // A failure inside the embedding path must not break the preview — it degrades to weights.
+        GraphNode node = stubNode("n-1", "Source");
+        when(knowledgeGraphService.getAllSources()).thenReturn(List.of(node));
+        when(weightRepository.findEnabledWeightsForSource("n-1")).thenReturn(List.of());
+
+        service.embeddingModel = embeddingModel;
+        when(embeddingModel.isInitialized()).thenReturn(true);
+        when(embeddingModel.embed(anyList())).thenThrow(new RuntimeException("embedding subprocess down"));
+
+        Map<String, Object> result = service.previewWeightedSearch("q", 10);
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) result.get("sourceWeights");
+        assertEquals(1, items.size());
+        assertNull(items.get(0).get("relevance"));
+        assertEquals(1.0, (Double) items.get(0).get("score"), 1e-9);
+        assertTrue(((String) result.get("note")).toLowerCase().contains("weight only"));
+    }
+
     // ─── getDefaultWeight ───────────────────────────────────────────
 
     @Test
@@ -263,7 +343,7 @@ class SourceWeightingServiceImplTest {
     void computeTopicRelevance_topicInTitle_returnsHigh() {
         GraphNode node = stubNode("n-1", "Machine Learning Guide");
         node.setDescription("A comprehensive guide");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
 
         Double relevance = service.computeTopicRelevance("n-1", "Machine Learning");
         assertEquals(0.8, relevance);
@@ -273,7 +353,7 @@ class SourceWeightingServiceImplTest {
     void computeTopicRelevance_topicNotInContent_returnsDefault() {
         GraphNode node = stubNode("n-1", "Finance Report");
         node.setDescription("Quarterly earnings");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
 
         Double relevance = service.computeTopicRelevance("n-1", "Kubernetes");
         assertEquals(0.5, relevance);
@@ -281,7 +361,7 @@ class SourceWeightingServiceImplTest {
 
     @Test
     void computeTopicRelevance_nodeNotFound_returnsDefault() {
-        when(nodeRepository.findByNodeId("missing")).thenReturn(Optional.empty());
+        when(knowledgeGraphService.getNode("missing")).thenReturn(Optional.empty());
 
         Double relevance = service.computeTopicRelevance("missing", "topic");
         assertEquals(0.5, relevance);
@@ -290,7 +370,7 @@ class SourceWeightingServiceImplTest {
     @Test
     void computeTopicRelevance_nullTopic_returnsDefault() {
         GraphNode node = stubNode("n-1", "Title");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
 
         Double relevance = service.computeTopicRelevance("n-1", null);
         assertEquals(0.5, relevance);
@@ -335,7 +415,7 @@ class SourceWeightingServiceImplTest {
     @Test
     void assignTopic_createsNewWeight() {
         GraphNode node = stubNode("n-1", "Source");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, "ML", null))
                 .thenReturn(Optional.empty());
 
@@ -346,7 +426,7 @@ class SourceWeightingServiceImplTest {
     @Test
     void assignTopic_existingWeight_noOp() {
         GraphNode node = stubNode("n-1", "Source");
-        when(nodeRepository.findByNodeId("n-1")).thenReturn(Optional.of(node));
+        when(knowledgeGraphService.getNode("n-1")).thenReturn(Optional.of(node));
         when(weightRepository.findBySourceNodeAndTopicAndUserId(node, "ML", null))
                 .thenReturn(Optional.of(stubWeight(1.0, 1.0)));
 

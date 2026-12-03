@@ -17,12 +17,19 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.chat.skill.ManagedBlockOwnership;
+import ai.kompile.cli.main.chat.skill.ManagedFileLock;
+import ai.kompile.cli.main.chat.skill.SkillPathPolicy;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Manages system prompt injection into external CLI agents.
@@ -43,26 +50,42 @@ import java.util.*;
  *   <li><b>Claude</b>: {@code --append-system-prompt-file <path>}</li>
  *   <li><b>Qwen</b>: {@code --append-system-prompt "text"}</li>
  *   <li><b>Gemini</b>: {@code GEMINI_SYSTEM_MD=<path>} env var (writes temp file)</li>
- *   <li><b>Codex</b>: Prepends to project {@code AGENTS.md} (backup/restore)</li>
- *   <li><b>OpenCode</b>: Prepends to project {@code AGENTS.md} (backup/restore)</li>
+ *   <li><b>Codex</b>: Appends a managed block to project {@code AGENTS.md} (removed on cleanup)</li>
+ *   <li><b>OpenCode</b>: Appends a managed block to project {@code AGENTS.md} (removed on cleanup)</li>
  * </ul>
  */
 public class SystemPromptManager {
 
-    private static final Path KOMPILE_HOME = KompileHome.homeDirectory().toPath();
-    private static final Path DEFAULT_PROMPT_FILE = KOMPILE_HOME.resolve("system-prompt.md");
-    private static final Path PER_AGENT_DIR = KOMPILE_HOME.resolve("system-prompts");
+    /**
+     * A temp prompt file, {@code system-prompt-<pid>-<n>.md} (or the older
+     * {@code system-prompt-<pid>.md}), named for the process that wrote it.
+     */
+    private static final Pattern TEMP_PROMPT_FILE =
+            Pattern.compile("system-prompt-([0-9]{1,18})(?:-[0-9A-Za-z]+)?\\.md");
+    public static final String MANAGED_PROMPT_BEGIN = "<!-- BEGIN KOMPILE MANAGED SYSTEM PROMPT -->";
+    public static final String MANAGED_PROMPT_END = "<!-- END KOMPILE MANAGED SYSTEM PROMPT -->";
+    /** Tags a managed block's BEGIN line with the PID of the process that must remove it. */
+    static final String MANAGED_PROMPT_OWNER = ManagedBlockOwnership.OWNER_TOKEN;
 
     private final String centralPrompt;
     private final Map<String, String> perAgentPrompts;
 
     // Cleanup state: backed-up files to restore on cleanup
     private final List<BackupEntry> backups = new ArrayList<>();
-    private Path tempPromptFile;
+    /** Temp prompt files this manager wrote, one per distinct prompt. */
+    private final Map<String, Path> tempPromptFiles = new HashMap<>();
 
     private SystemPromptManager(String centralPrompt, Map<String, String> perAgentPrompts) {
         this.centralPrompt = centralPrompt;
         this.perAgentPrompts = perAgentPrompts;
+    }
+
+    /**
+     * {@code ~/.kompile}, resolved on each call so a {@code user.home} changed after
+     * class load is honoured.
+     */
+    private static Path kompileHome() {
+        return KompileHome.homeDirectory().toPath();
     }
 
     /**
@@ -101,9 +124,10 @@ public class SystemPromptManager {
         }
 
         // 4. Default file at ~/.kompile/system-prompt.md
-        if (central == null && Files.isReadable(DEFAULT_PROMPT_FILE)) {
+        Path defaultPromptFile = kompileHome().resolve("system-prompt.md");
+        if (central == null && Files.isReadable(defaultPromptFile)) {
             try {
-                String content = Files.readString(DEFAULT_PROMPT_FILE).strip();
+                String content = Files.readString(defaultPromptFile).strip();
                 if (!content.isEmpty()) {
                     central = content;
                 }
@@ -120,6 +144,21 @@ public class SystemPromptManager {
         }
 
         return new SystemPromptManager(central, perAgent);
+    }
+
+    /**
+     * {@code base} with {@code section} appended to its central prompt: how
+     * harness-owned context (an active workflow team) reaches the CLI agent
+     * alongside the user's configured prompt. Returns {@code base} unchanged
+     * when the section is blank.
+     */
+    public static SystemPromptManager withSection(SystemPromptManager base, String section) {
+        if (section == null || section.isBlank()) return base;
+        if (base == null) return new SystemPromptManager(section.strip(), Map.of());
+        String central = base.centralPrompt == null || base.centralPrompt.isEmpty()
+                ? section.strip()
+                : base.centralPrompt + "\n\n" + section.strip();
+        return new SystemPromptManager(central, base.perAgentPrompts);
     }
 
     /**
@@ -191,7 +230,9 @@ public class SystemPromptManager {
     /**
      * Inject the system prompt into a file-based instruction mechanism for agents
      * that don't support CLI flags (Codex, OpenCode).
-     * Prepends the system prompt to the project's AGENTS.md file, backing up the original.
+     * Appends a managed block owned by this process to the project's AGENTS.md;
+     * {@link #cleanup()} removes it. Blocks left behind by processes that exited
+     * without cleaning up are reclaimed first.
      *
      * @param agentName  the agent name
      * @param workingDir the project working directory
@@ -208,81 +249,167 @@ public class SystemPromptManager {
 
         Path agentsMd = workingDir.resolve("AGENTS.md");
         try {
-            // Backup existing AGENTS.md if present
-            if (Files.exists(agentsMd)) {
-                Path backup = workingDir.resolve("AGENTS.md.kompile-backup");
-                Files.copy(agentsMd, backup, StandardCopyOption.REPLACE_EXISTING);
-                backups.add(new BackupEntry(agentsMd, backup));
-
-                // Prepend our prompt to existing content
-                String existing = Files.readString(agentsMd);
-                String combined = "# Kompile System Instructions\n\n" + prompt
-                        + "\n\n---\n\n" + existing;
-                Files.writeString(agentsMd, combined);
-            } else {
-                // Create new AGENTS.md with our prompt
-                Files.writeString(agentsMd, "# Kompile System Instructions\n\n" + prompt + "\n");
-                backups.add(new BackupEntry(agentsMd, null)); // null backup = delete on cleanup
+            return ManagedFileLock.withLock(agentsMd, () -> {
+            if (SkillPathPolicy.hasSymlinkComponent(workingDir)
+                    || Files.isSymbolicLink(agentsMd)) {
+                throw new IOException("Instruction path contains a symbolic link");
             }
+            Files.createDirectories(workingDir);
+            boolean existed = Files.isRegularFile(agentsMd, LinkOption.NOFOLLOW_LINKS);
+            if (Files.exists(agentsMd, LinkOption.NOFOLLOW_LINKS) && !existed) {
+                throw new IOException("AGENTS.md is not a regular file: " + agentsMd);
+            }
+            String onDisk = existed ? readNoFollow(agentsMd) : "";
+            String rawExisting = reclaimOrphanedBlocks(onDisk);
+            boolean originalExisted = existed && !stripManagedPrompt(rawExisting).isBlank();
+            // A file holding nothing but orphaned blocks was created by a dead session;
+            // cleanup deletes it instead of leaving an empty AGENTS.md behind.
+            boolean restoreExisting = existed && (!rawExisting.isBlank() || onDisk.isBlank());
+
+            String managed = MANAGED_PROMPT_BEGIN + " " + UUID.randomUUID()
+                    + " " + MANAGED_PROMPT_OWNER + ProcessHandle.current().pid() + "\n"
+                    + "# Kompile System Instructions\n\n" + prompt.strip() + "\n"
+                    + MANAGED_PROMPT_END;
+            String installedContent = rawExisting.isBlank()
+                    ? managed + "\n"
+                    : rawExisting.stripTrailing() + "\n\n" + managed + "\n";
+            backups.add(new BackupEntry(agentsMd, restoreExisting, originalExisted, rawExisting,
+                    managed, installedContent));
+            writeNoFollow(agentsMd, installedContent, existed);
             return agentsMd;
+            });
         } catch (IOException e) {
             System.err.println("Warning: Could not inject system prompt into AGENTS.md: " + e.getMessage());
             return null;
         }
     }
 
+    static String stripManagedPrompt(String content) {
+        return ManagedBlockOwnership.stripManagedBlocks(
+                content, MANAGED_PROMPT_BEGIN, MANAGED_PROMPT_END);
+    }
+
+    /**
+     * Drop managed blocks whose owning process has exited, or that predate owner
+     * tracking, so a session that died before {@link #cleanup()} doesn't leave its
+     * block in AGENTS.md for good. Blocks owned by live processes are kept.
+     */
+    static String reclaimOrphanedBlocks(String content) {
+        return ManagedBlockOwnership.reclaimOrphanedBlocks(
+                content, MANAGED_PROMPT_BEGIN, MANAGED_PROMPT_END);
+    }
+
     /**
      * Clean up all injected files: restore backups and remove temp files.
      */
     public void cleanup() {
-        // Restore backed-up files
+        // Remove only the block owned by this manager. Preserve any project edits
+        // made while the subprocess was running and do not disturb a newer owner.
         for (BackupEntry entry : backups) {
             try {
-                if (entry.backup != null) {
-                    Files.move(entry.backup, entry.original, StandardCopyOption.REPLACE_EXISTING);
-                } else {
-                    Files.deleteIfExists(entry.original);
-                }
+                cleanupManagedEntry(entry);
             } catch (IOException e) {
                 System.err.println("Warning: Could not restore " + entry.original + ": " + e.getMessage());
             }
         }
         backups.clear();
 
-        // Remove temp prompt file
-        if (tempPromptFile != null) {
-            try {
-                Files.deleteIfExists(tempPromptFile);
-            } catch (IOException e) {
-                // Ignore
+        // Remove temp prompt files
+        synchronized (this) {
+            for (Path file : tempPromptFiles.values()) {
+                try {
+                    Files.deleteIfExists(file);
+                } catch (IOException e) {
+                    // Ignore
+                }
             }
-            tempPromptFile = null;
+            tempPromptFiles.clear();
+        }
+    }
+
+    private static void cleanupManagedEntry(BackupEntry entry) throws IOException {
+        ManagedFileLock.withLock(entry.original, () -> {
+            if (!Files.isRegularFile(entry.original, LinkOption.NOFOLLOW_LINKS)) return null;
+            String current = readNoFollow(entry.original);
+            if (!current.contains(entry.managedBlock)) return null;
+
+            if (current.equals(entry.installedContent)) {
+                if (entry.fileExisted) {
+                    writeNoFollow(entry.original, entry.originalContent, true);
+                } else {
+                    Files.deleteIfExists(entry.original);
+                }
+                return null;
+            }
+
+            String remaining = current.replace(entry.managedBlock, "").stripLeading();
+            if (remaining.isBlank() && !entry.originalExisted) {
+                Files.deleteIfExists(entry.original);
+            } else {
+                writeNoFollow(entry.original, remaining, true);
+            }
+            return null;
+        });
+    }
+
+    private static String readNoFollow(Path file) throws IOException {
+        try (var input = Files.newInputStream(file, StandardOpenOption.READ,
+                LinkOption.NOFOLLOW_LINKS)) {
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static void writeNoFollow(Path file, String content, boolean existed)
+            throws IOException {
+        if (existed) {
+            Files.writeString(file, content, StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+        } else {
+            Files.writeString(file, content, StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
         }
     }
 
     /**
-     * Write the prompt to a temporary file (reused across calls for the same session).
+     * Write the prompt to a temporary file (reused across calls for the same prompt).
+     * Each manager writes a file of its own per distinct prompt and never rewrites it,
+     * so Claude and Gemini runs launched together from one process each read their
+     * own agent's prompt.
      */
-    private Path ensureTempPromptFile(String prompt) {
-        if (tempPromptFile != null && Files.exists(tempPromptFile)) {
-            // Check if content matches; if not, rewrite
-            try {
-                String existing = Files.readString(tempPromptFile);
-                if (existing.equals(prompt)) return tempPromptFile;
-            } catch (IOException e) {
-                // Rewrite
-            }
-        }
+    private synchronized Path ensureTempPromptFile(String prompt) {
+        Path existing = tempPromptFiles.get(prompt);
+        if (existing != null && Files.exists(existing)) return existing;
 
         try {
-            Path tmpDir = KOMPILE_HOME.resolve("tmp");
+            Path tmpDir = kompileHome().resolve("tmp");
             Files.createDirectories(tmpDir);
-            tempPromptFile = tmpDir.resolve("system-prompt-" + ProcessHandle.current().pid() + ".md");
-            Files.writeString(tempPromptFile, prompt);
-            return tempPromptFile;
+            reclaimOrphanedPromptFiles(tmpDir);
+            Path file = Files.createTempFile(tmpDir, "system-prompt-" + ProcessHandle.current().pid() + "-", ".md");
+            Files.writeString(file, prompt);
+            tempPromptFiles.put(prompt, file);
+            return file;
         } catch (IOException e) {
             System.err.println("Warning: Could not write temp system prompt file: " + e.getMessage());
             return null;
+        }
+    }
+
+    /**
+     * Delete the temp prompt files of processes that have exited. A process that ends
+     * without {@link #cleanup()} (killed, or one that never cleans up) leaves its
+     * {@code system-prompt-<pid>-*.md} files behind; files of running processes are kept.
+     */
+    private static void reclaimOrphanedPromptFiles(Path tmpDir) {
+        try (var files = Files.newDirectoryStream(tmpDir, "system-prompt-*.md")) {
+            for (Path file : files) {
+                Matcher owner = TEMP_PROMPT_FILE.matcher(file.getFileName().toString());
+                if (owner.matches() && !ProcessHandle.of(Long.parseLong(owner.group(1)))
+                        .map(ProcessHandle::isAlive).orElse(false)) {
+                    Files.deleteIfExists(file);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // Best effort: a leftover prompt file is harmless, a failed launch is not.
         }
     }
 
@@ -291,9 +418,10 @@ public class SystemPromptManager {
      */
     private static Map<String, String> loadPerAgentPrompts() {
         Map<String, String> result = new HashMap<>();
-        if (!Files.isDirectory(PER_AGENT_DIR)) return result;
+        Path perAgentDir = kompileHome().resolve("system-prompts");
+        if (!Files.isDirectory(perAgentDir)) return result;
 
-        try (var stream = Files.list(PER_AGENT_DIR)) {
+        try (var stream = Files.list(perAgentDir)) {
             stream.filter(p -> p.toString().endsWith(".md"))
                     .forEach(p -> {
                         try {
@@ -325,5 +453,7 @@ public class SystemPromptManager {
         return lower;
     }
 
-    private record BackupEntry(Path original, Path backup) {}
+    private record BackupEntry(Path original, boolean fileExisted, boolean originalExisted,
+                               String originalContent, String managedBlock,
+                               String installedContent) {}
 }

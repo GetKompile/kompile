@@ -17,6 +17,8 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
+import ai.kompile.cli.main.coordination.EditLockEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -28,21 +30,25 @@ import java.util.Map;
 
 /**
  * Perform exact string replacement edits in a file.
- * Comparable to OpenCode's EditTool with multiple fallback matching strategies.
+ * Matching and failure diagnostics are shared with {@code edit_batch} via
+ * {@link EditEngine}.
  */
 public class EditTool implements CliTool {
 
     /**
      * Optional coordination manager for multi-agent edit tracking. May be null.
+     * When present, an edit under an agent identity is guarded before the write (lease
+     * renewed, lock re-verified; refused with CONFLICT on a file another live owner holds);
+     * an edit without identity to a file locked by ANOTHER session carries a conflict
+     * warning in the result (advisory — the edit still applies).
      */
-    @SuppressWarnings("unused")
-    private final Object coordinationManager;
+    private final CoordinationStateManager coordinationManager;
 
     public EditTool() {
         this.coordinationManager = null;
     }
 
-    public EditTool(Object coordinationManager) {
+    public EditTool(CoordinationStateManager coordinationManager) {
         this.coordinationManager = coordinationManager;
     }
 
@@ -54,7 +60,15 @@ public class EditTool implements CliTool {
         return "Perform exact string replacement in a file. Provide the old_string to find " +
                 "and new_string to replace it with. The old_string must be unique in the file " +
                 "(provide more context if needed). Set replace_all to true to replace all " +
-                "occurrences. Always read the file first before editing.";
+                "occurrences. Always read the file first before editing. Managed memory paths " +
+                "are rejected; use the memory tool instead.";
+    }
+
+    @Override
+    public String compactHint() {
+        return "Exact string replace — READ the file first. old_string must match byte-for-byte "
+                + "and be UNIQUE (add surrounding context, or set replace_all). Don't paste read's "
+                + "line-number prefix. Managed memory → memory tool.";
     }
 
     @Override
@@ -80,6 +94,8 @@ public class EditTool implements CliTool {
         replaceAll.put("type", "boolean");
         replaceAll.put("description", "Replace all occurrences (default: false)");
 
+        EditCoordinatorTool.addEditAgentNameProperty(props);
+
         schema.putArray("required").add("file_path").add("old_string").add("new_string");
         return schema;
     }
@@ -93,6 +109,8 @@ public class EditTool implements CliTool {
         String oldString = params.path("old_string").asText("");
         String newString = params.path("new_string").asText("");
         boolean replaceAll = params.path("replace_all").asBoolean(false);
+        // Agent identity (native subagent, or the optional agent_name); null = session semantics.
+        String agent = EditCoordinatorTool.lockOwner(params, context);
 
         if (filePath.isEmpty()) {
             return ToolResult.error("file_path is required");
@@ -104,109 +122,109 @@ public class EditTool implements CliTool {
             return ToolResult.error("old_string and new_string must be different");
         }
 
-        Path path = context.resolvePath(filePath);
+        Path path = context.resolveMutationPath(filePath);
 
         if (!Files.exists(path)) {
             return ToolResult.error("File not found: " + path);
         }
 
         context.checkPermission(permissionKey(), "Edit file: " + path);
+        if (!context.hasFreshFileRead(path)) {
+            return ToolResult.error(context.staleReadMessage(path, "edit"));
+        }
 
         try {
             String content = Files.readString(path);
 
-            // Try exact match first
-            int count = countOccurrences(content, oldString);
-
-            if (count == 0) {
-                // Fallback: try trimmed matching (handle whitespace differences)
-                String trimmedResult = tryTrimmedMatch(content, oldString, newString, replaceAll);
-                if (trimmedResult != null) {
-                    Files.writeString(path, trimmedResult);
-                    String relativePath;
-                    try {
-                        relativePath = context.getWorkingDirectory().toAbsolutePath().relativize(path.toAbsolutePath()).toString();
-                    } catch (IllegalArgumentException ex) {
-                        relativePath = path.toString();
-                    }
-                    return ToolResult.success(relativePath,
-                            "Applied edit (trimmed match)",
-                            Map.of("path", relativePath, "matchType", "trimmed"));
-                }
-                return ToolResult.error("old_string not found in file. Read the file first to see exact content.");
+            EditEngine.Applied applied;
+            try {
+                applied = EditEngine.apply(content, oldString, newString, replaceAll);
+            } catch (EditEngine.NoMatchException e) {
+                return ToolResult.error(e.getMessage());
             }
 
-            if (!replaceAll && count > 1) {
-                return ToolResult.error("old_string found " + count + " times. " +
-                        "Provide more surrounding context to make it unique, or set replace_all=true.");
+            String deletion = subagentDeletionError(context, path, content, applied.newContent());
+            if (deletion != null) {
+                return ToolResult.error(deletion);
             }
 
-            String newContent;
-            if (replaceAll) {
-                newContent = content.replace(oldString, newString);
-            } else {
-                int idx = content.indexOf(oldString);
-                newContent = content.substring(0, idx) + newString + content.substring(idx + oldString.length());
+            // Under an agent identity: renew the lease and re-verify the lock in one
+            // coordinator critical section, then write — or refuse without writing.
+            String refused = EditCoordinatorTool.guardEditError(coordinationManager, agent, path);
+            if (refused != null) {
+                return ToolResult.error(refused);
             }
 
-            Files.writeString(path, newContent);
+            Files.writeString(path, applied.newContent());
+            context.recordFileRead(path);
+            ai.kompile.cli.main.codeindex.BackgroundIndexService.getInstance()
+                    .noteFileWritten(path);
 
-            String relativePath = context.getWorkingDirectory().relativize(path).toString();
-            return ToolResult.success(relativePath,
-                    "Applied edit" + (replaceAll ? " (" + count + " replacements)" : ""),
-                    Map.of("path", relativePath, "replacements", replaceAll ? count : 1));
+            String relativePath;
+            try {
+                relativePath = context.getWorkingDirectory().toAbsolutePath()
+                        .relativize(path.toAbsolutePath()).toString();
+            } catch (IllegalArgumentException ex) {
+                relativePath = path.toString();
+            }
+            String message = "Applied edit";
+            if (!"exact".equals(applied.matchType())) {
+                message += " (" + applied.matchType() + " match)";
+            }
+            if (applied.replacements() > 1) {
+                message += " (" + applied.replacements() + " replacements)";
+            }
+            String conflictWarning = conflictWarning(path, agent);
+            if (conflictWarning != null) {
+                message += "\n" + conflictWarning;
+            }
+            return ToolResult.success(relativePath, message,
+                    Map.of("path", relativePath,
+                            "matchType", applied.matchType(),
+                            "replacements", applied.replacements()));
 
         } catch (IOException e) {
             return ToolResult.error("Error editing file: " + e.getMessage());
         }
     }
 
-    private int countOccurrences(String content, String search) {
-        int count = 0;
-        int idx = 0;
-        while ((idx = content.indexOf(search, idx)) != -1) {
-            count++;
-            idx += search.length();
-        }
-        return count;
+    /**
+     * Subagents (any context marked as a supervised child: in-process runners, MCP stdio
+     * at {@code KOMPILE_SUBAGENT_DEPTH >= 1}, daemon connections with a subagent depth)
+     * may not use an edit to empty a file — blanking every line is a deletion in all but
+     * name, and file removal stays with the parent agent. Returns the refusal, or null.
+     */
+    static String subagentDeletionError(ToolContext context, Path path,
+                                        String before, String after) {
+        if (context == null || !context.isSupervisedChild()) return null;
+        if (before.isBlank() || !after.isBlank()) return null;
+        return "Refused: this edit would leave " + path + " empty, which is equivalent to "
+                + "deleting it. Subagents may not delete files or empty them through edits; "
+                + "report the deletion to the parent agent instead.";
+    }
+
+    /** Refusal for a subagent removing {@code path} outright (patch deletions), or null. */
+    static String subagentRemovalError(ToolContext context, Path path) {
+        if (context == null || !context.isSupervisedChild()) return null;
+        return "Refused: subagents may not delete files (" + path + "); "
+                + "report the deletion to the parent agent instead.";
     }
 
     /**
-     * Fallback matching: normalize whitespace on each line and try matching.
+     * Advisory multi-agent warning for a caller WITHOUT agent identity when another session
+     * holds an edit lock on this file (session semantics). Advisory mode only: in ENFORCE
+     * the pre-write guard already refused a live conflicting lock and auto-locks a free
+     * target, so a warning after a successful write would be noise; a call with an agent
+     * identity was guarded before the write in every mode and never needs the warning.
      */
-    private String tryTrimmedMatch(String content, String oldString, String newString, boolean replaceAll) {
-        String[] contentLines = content.split("\n", -1);
-        String[] searchLines = oldString.split("\n", -1);
-        String[] replaceLines = newString.split("\n", -1);
-
-        if (searchLines.length == 0) return null;
-
-        // Try to find the search block by trimmed line matching
-        for (int i = 0; i <= contentLines.length - searchLines.length; i++) {
-            boolean match = true;
-            for (int j = 0; j < searchLines.length; j++) {
-                if (!contentLines[i + j].trim().equals(searchLines[j].trim())) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                // Found a trimmed match - replace preserving original indentation of first line
-                StringBuilder sb = new StringBuilder();
-                for (int k = 0; k < i; k++) {
-                    sb.append(contentLines[k]).append("\n");
-                }
-                sb.append(newString);
-                if (i + searchLines.length < contentLines.length) {
-                    sb.append("\n");
-                    for (int k = i + searchLines.length; k < contentLines.length; k++) {
-                        sb.append(contentLines[k]);
-                        if (k < contentLines.length - 1) sb.append("\n");
-                    }
-                }
-                return sb.toString();
-            }
-        }
-        return null;
+    private String conflictWarning(Path path, String agent) {
+        if (coordinationManager == null || agent != null) return null;
+        if (!EditCoordinatorTool.advisoryWarningsApply(coordinationManager)) return null;
+        EditLockEntry conflict = coordinationManager.findConflictingLock(
+                path.toAbsolutePath().toString(), agent);
+        if (conflict == null) return null;
+        return "WARNING: this file is locked by " + conflict.getAgentName()
+                + " (session " + conflict.getSessionId() + ") via edit_coordinator — "
+                + "coordinate before making further edits.";
     }
 }

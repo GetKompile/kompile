@@ -16,6 +16,7 @@
 
 package ai.kompile.staging.catalog;
 
+import ai.kompile.modelmanager.registry.AudioSynthesisConfig;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -38,8 +39,12 @@ public class CatalogModel {
     private String repo;
     private String format;
     private Map<String, String> files;
+    @JsonProperty("asset_urls")
+    private Map<String, String> assetUrls;
     private CatalogModelMetadata metadata;
     private String modelType;
+    @JsonProperty("audio_synthesis")
+    private AudioSynthesisConfig audioSynthesis;
     private boolean installed;
     /**
      * Whether this model has a SameDiff (.fb/.sdz) file on disk and can be
@@ -85,6 +90,17 @@ public class CatalogModel {
         private List<String> visionEncoderOutputNames;
         @JsonProperty("vision_encoder_primary_output_name")
         private String visionEncoderPrimaryOutputName;
+        // Resource requirements (0 = unknown/not set)
+        /** Host RAM in MB needed to run inference. */
+        @JsonProperty("ram_mb")
+        private Integer ramMb;
+        /** GPU VRAM in MB needed; 0 means CPU-capable (no GPU required). */
+        @JsonProperty("vram_mb")
+        private Integer vramMb;
+        /** On-disk footprint in MB (download + extracted). */
+        @JsonProperty("disk_mb")
+        private Integer diskMb;
+
         // Optimization tracking
         private Boolean optimized;
         @JsonProperty("optimized_at")

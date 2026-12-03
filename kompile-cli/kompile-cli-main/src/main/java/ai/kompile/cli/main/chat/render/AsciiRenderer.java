@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.render;
 
+import ai.kompile.utils.AnsiConstants;
+
 import java.util.*;
 import java.util.function.IntSupplier;
 import java.util.regex.Matcher;
@@ -75,13 +77,16 @@ public class AsciiRenderer {
     private static final Pattern STRIKETHROUGH_PATTERN = Pattern.compile("~~(.+?)~~");
     private static final Pattern LINK_PATTERN = Pattern.compile("\\[([^]]+)]\\(([^)]+)\\)");
     private static final Pattern UNORDERED_LIST_PATTERN = Pattern.compile("^(\\s*)[-*+]\\s+(.+)$");
-    private static final Pattern ORDERED_LIST_PATTERN = Pattern.compile("^(\\s*)\\d+\\.\\s+(.+)$");
+    private static final Pattern ORDERED_LIST_PATTERN = Pattern.compile("^(\\s*)(\\d+)\\.\\s+(.+)$");
     private static final Pattern BLOCKQUOTE_PATTERN = Pattern.compile("^>\\s?(.*)$");
+    // GFM table separator row: | --- | :---: | ---: |  (dashes, optional alignment colons)
+    private static final Pattern TABLE_SEP_PATTERN =
+            Pattern.compile("^\\s*\\|?\\s*:?-{1,}:?\\s*(\\|\\s*:?-{1,}:?\\s*)*\\|?\\s*$");
     private static final Pattern HR_PATTERN = Pattern.compile("^([-*_])\\1{2,}\\s*$");
 
     // Tool block and thinking patterns (agent-specific markers)
     private static final Pattern TOOL_BLOCK_PATTERN = Pattern.compile(
-            "\\[tool:(\\w+)]\\n?(.*?)\\[/tool]", Pattern.DOTALL);
+            "\\[tool:([\\w ]+)]\\n?(.*?)\\[/tool]", Pattern.DOTALL);
     private static final Pattern TOOL_RESULT_PATTERN = Pattern.compile(
             "\\[tool-result]\\n?(.*?)\\[/tool-result]", Pattern.DOTALL);
     private static final Pattern THINKING_PATTERN = Pattern.compile(
@@ -102,6 +107,7 @@ public class AsciiRenderer {
     private final TerminalRenderer term;
     private final BorderChars defaultBorder;
     private final int terminalWidth;
+    private final SyntaxHighlighter highlighter;
 
     public AsciiRenderer(TerminalRenderer terminalRenderer) {
         this(terminalRenderer, 100);
@@ -111,6 +117,7 @@ public class AsciiRenderer {
         this.term = terminalRenderer;
         this.defaultBorder = term.isAnsiEnabled() ? ROUNDED : ASCII;
         this.terminalWidth = Math.max(40, terminalWidth);
+        this.highlighter = new SyntaxHighlighter(term);
     }
 
     /**
@@ -262,7 +269,8 @@ public class AsciiRenderer {
         // Header row
         sb.append(border.vertical);
         for (int i = 0; i < cols; i++) {
-            sb.append(" ").append(term.bold(padRight(headers.get(i), widths[i]))).append(" ");
+            String hdr = truncateCell(headers.get(i), widths[i]);
+            sb.append(" ").append(term.bold(padRight(hdr, widths[i]))).append(" ");
             sb.append(border.vertical);
         }
         sb.append("\n");
@@ -280,6 +288,7 @@ public class AsciiRenderer {
             sb.append(border.vertical);
             for (int i = 0; i < cols; i++) {
                 String cell = i < row.size() ? row.get(i) : "";
+                cell = truncateCell(cell, widths[i]);
                 sb.append(" ").append(padRight(cell, widths[i])).append(" ");
                 sb.append(border.vertical);
             }
@@ -406,13 +415,33 @@ public class AsciiRenderer {
                 continue;
             }
 
+            // GFM table: a header row of pipe-separated cells immediately followed by a
+            // dash separator row. Recognised as a unit and rendered via the box table.
+            if (line.indexOf('|') >= 0 && i + 1 < lines.length
+                    && TABLE_SEP_PATTERN.matcher(lines[i + 1]).matches()) {
+                List<String> headers = parseTableCells(line);
+                if (!headers.isEmpty()) {
+                    List<List<String>> bodyRows = new ArrayList<>();
+                    int j = i + 2;
+                    while (j < lines.length && lines[j].indexOf('|') >= 0
+                            && !lines[j].isBlank()
+                            && !TABLE_SEP_PATTERN.matcher(lines[j]).matches()) {
+                        bodyRows.add(parseTableCells(lines[j]));
+                        j++;
+                    }
+                    sb.append(table(headers, bodyRows)).append("\n");
+                    i = j - 1; // resume after the consumed table block
+                    continue;
+                }
+            }
+
             // Unordered list
             Matcher ulMatcher = UNORDERED_LIST_PATTERN.matcher(line);
             if (ulMatcher.matches()) {
                 String indent = ulMatcher.group(1);
                 String text = ulMatcher.group(2);
                 int depth = indent.length() / 2;
-                sb.append(renderListItem(text, depth, false)).append("\n");
+                sb.append(renderListItem(text, depth)).append("\n");
                 continue;
             }
 
@@ -420,9 +449,10 @@ public class AsciiRenderer {
             Matcher olMatcher = ORDERED_LIST_PATTERN.matcher(line);
             if (olMatcher.matches()) {
                 String indent = olMatcher.group(1);
-                String text = olMatcher.group(2);
+                String number = olMatcher.group(2);
+                String text = olMatcher.group(3);
                 int depth = indent.length() / 2;
-                sb.append(renderListItem(text, depth, true)).append("\n");
+                sb.append(renderOrderedListItem(text, number, depth)).append("\n");
                 continue;
             }
 
@@ -452,6 +482,8 @@ public class AsciiRenderer {
     private String preprocessAgentBlocks(String text) {
         // [tool:Name]\n{...}\n[/tool] → rendered panel with tool name header
         text = replacePatterned(text, TOOL_BLOCK_PATTERN, m -> {
+            // The title is already prettified by the emitter (TerminalRenderer.prettifyToolName);
+            // no per-renderer name mapping lives here.
             String toolName = m.group(1);
             String body = m.group(2).trim();
             return panel(term.bold(toolName), body, SINGLE, "dim");
@@ -495,17 +527,31 @@ public class AsciiRenderer {
         return bar + " " + term.dim(renderInlineFormatting(text));
     }
 
-    private String renderListItem(String text, int depth, boolean ordered) {
+    private String renderListItem(String text, int depth) {
         String indent = "  ".repeat(depth);
-        String bullet;
-        if (ordered) {
-            bullet = term.dim("  " + indent) + term.cyan("•") + " ";
-        } else {
-            String[] bullets = {"●", "○", "▪", "▫"};
-            String sym = bullets[Math.min(depth, bullets.length - 1)];
-            bullet = term.dim("  " + indent) + term.cyan(sym) + " ";
-        }
+        String[] bullets = {"●", "○", "▪", "▫"};
+        String sym = bullets[Math.min(depth, bullets.length - 1)];
+        String bullet = term.dim("  " + indent) + term.cyan(sym) + " ";
         return bullet + renderInlineFormatting(text);
+    }
+
+    /** Ordered-list item that preserves the author's number instead of collapsing to a bullet. */
+    private String renderOrderedListItem(String text, String number, int depth) {
+        String indent = "  ".repeat(depth);
+        String marker = term.dim("  " + indent) + term.cyan(number + ".") + " ";
+        return marker + renderInlineFormatting(text);
+    }
+
+    /** Split a GFM table row into inline-formatted cells, dropping the outer border pipes. */
+    private List<String> parseTableCells(String line) {
+        String t = line.strip();
+        if (t.startsWith("|")) t = t.substring(1);
+        if (t.endsWith("|")) t = t.substring(0, t.length() - 1);
+        List<String> cells = new ArrayList<>();
+        for (String cell : t.split("\\|", -1)) {
+            cells.add(renderInlineFormatting(cell.strip()));
+        }
+        return cells;
     }
 
     /**
@@ -515,7 +561,7 @@ public class AsciiRenderer {
     public String renderInlineFormatting(String text) {
         // Order matters - process bold before italic to avoid conflict
         text = replacePatterned(text, BOLD_PATTERN, m -> term.bold(m.group(1)));
-        text = replacePatterned(text, ITALIC_PATTERN, m -> term.dim(m.group(1)));  // italic → dim
+        text = replacePatterned(text, ITALIC_PATTERN, m -> term.italic(m.group(1)));
         text = replacePatterned(text, INLINE_CODE_PATTERN, m ->
                 term.yellow("`" + m.group(1) + "`"));
         text = replacePatterned(text, STRIKETHROUGH_PATTERN, m -> {
@@ -560,14 +606,23 @@ public class AsciiRenderer {
                 .append(term.dim("╮"))
                 .append("\n");
 
-        // Code lines with gutter
+        // Code lines with gutter. Widths are computed from raw text; syntax
+        // highlighting is applied afterwards so ANSI escapes never skew the
+        // padding or get sliced mid-sequence by truncation.
+        boolean canHighlight = language != null && !language.isEmpty()
+                && SyntaxHighlighter.familyOf(language) != SyntaxHighlighter.Family.NONE;
         for (int i = 0; i < lines.length; i++) {
             String lineNum = String.format("%" + gutterWidth + "d", i + 1);
             String codeLine = lines[i];
             if (codeLine.length() > contentWidth) {
-                codeLine = codeLine.substring(0, contentWidth - 1) + "…";
+                codeLine = codeLine.substring(0, contentWidth - 1) + "\u2026";
             }
+            // Pad from the RAW length: the highlighter preserves every input
+            // character and only wraps spans in escape sequences.
             int pad = contentWidth - codeLine.length();
+            if (canHighlight) {
+                codeLine = highlighter.highlight(codeLine, language);
+            }
 
             sb.append(term.dim("│"))
                     .append(term.dim(lineNum))
@@ -678,6 +733,13 @@ public class AsciiRenderer {
         int endLine = startLine + lines.length - 1;
         int gutterWidth = String.valueOf(endLine).length();
 
+        // Per-language coloring from the filename; explicit highlightLines
+        // still win so callers' emphasis is preserved. The highlighter
+        // resolves both dotted names and special ones (Dockerfile, Makefile).
+        boolean canHighlight = filename != null
+                && SyntaxHighlighter.familyForFilename(filename) != SyntaxHighlighter.Family.NONE;
+        String lang = filename;
+
         StringBuilder sb = new StringBuilder();
 
         // File header
@@ -691,13 +753,19 @@ public class AsciiRenderer {
             String gutter = String.format("%" + gutterWidth + "d", lineNum);
             boolean highlight = highlightLines != null && highlightLines.contains(lineNum);
 
+            String body;
             if (highlight) {
-                sb.append(term.yellow(gutter)).append(term.dim(" │ "))
-                        .append(term.yellow(lines[i])).append("\n");
+                body = term.yellow(lines[i]);
+            } else if (canHighlight) {
+                body = highlighter.highlight(lines[i], lang);
             } else {
-                sb.append(term.dim(gutter)).append(term.dim(" │ "))
-                        .append(lines[i]).append("\n");
+                body = lines[i];
             }
+
+            sb.append(highlight ? term.yellow(gutter) : term.dim(gutter))
+                    .append(term.dim(" │ "))
+                    .append(body)
+                    .append("\n");
         }
 
         return sb.toString().stripTrailing();
@@ -992,7 +1060,7 @@ public class AsciiRenderer {
     public String welcomePanelWithModes(String sessionId, String agent, boolean ragEnabled, boolean localMode) {
         StringBuilder body = new StringBuilder();
         body.append(term.dim("Session: ")).append(sessionId).append("\n");
-        body.append(term.dim("Agent:   ")).append(term.cyan(agent)).append("\n");
+        body.append(term.dim(localMode ? "Provider: " : "Agent:   ")).append(term.cyan(agent)).append("\n");
         if (!localMode) {
             body.append(term.dim("RAG:     ")).append(ragEnabled ? term.green("enabled") : term.dim("disabled")).append("\n");
         } else {
@@ -1125,10 +1193,11 @@ public class AsciiRenderer {
 
     /**
      * Strip ANSI escape sequences for measuring visible string length.
+     * Handles all CSI sequences (ESC [ params final-byte) — including SGR, cursor
+     * moves, erase-line, etc. — and OSC sequences (ESC ] ... BEL-or-ST).
      */
     public static String stripAnsi(String text) {
-        if (text == null) return "";
-        return text.replaceAll("\033\\[[0-9;]*m", "");
+        return AnsiConstants.stripAnsi(text);
     }
 
     /**
@@ -1138,6 +1207,20 @@ public class AsciiRenderer {
         int visLen = stripAnsi(text).length();
         if (visLen >= width) return text;
         return text + repeat(' ', width - visLen);
+    }
+
+    /**
+     * Truncate a cell's visible text to {@code width} characters, appending {@code …} when cut.
+     * ANSI-aware: visible length is measured via stripAnsi; when truncation is needed the ANSI
+     * sequences are stripped first (simple and safe — avoids cutting mid-escape-sequence).
+     */
+    private static String truncateCell(String cell, int width) {
+        if (width <= 0) return "";
+        int visLen = stripAnsi(cell).length();
+        if (visLen <= width) return cell;
+        if (width == 1) return "…";
+        // Strip ANSI before slicing so we never cut mid-sequence
+        return stripAnsi(cell).substring(0, width - 1) + "…";
     }
 
     /**
@@ -1156,28 +1239,26 @@ public class AsciiRenderer {
                 continue;
             }
 
-            // Don't wrap lines that contain ANSI (complex to measure)
-            if (paragraph.contains("\033[")) {
-                result.add(paragraph);
+            // For ANSI lines measure visible width via stripAnsi; strip before wrapping when too wide
+            String effective = (paragraph.contains("\033[") || paragraph.contains("\033]"))
+                    ? stripAnsi(paragraph) : paragraph;
+
+            if (effective.length() <= maxWidth) {
+                result.add(paragraph); // fits: preserve original (retains ANSI coloring)
                 continue;
             }
 
-            if (paragraph.length() <= maxWidth) {
-                result.add(paragraph);
-                continue;
-            }
-
-            // Word wrap
+            // Word wrap the effective (possibly ANSI-stripped) text
             StringBuilder line = new StringBuilder();
-            for (String word : paragraph.split("\\s+")) {
+            for (String word : effective.split("\\s+")) {
                 if (line.length() == 0) {
-                    line.append(word);
+                    startLine(result, line, word, maxWidth);
                 } else if (line.length() + 1 + word.length() <= maxWidth) {
                     line.append(" ").append(word);
                 } else {
                     result.add(line.toString());
                     line.setLength(0);
-                    line.append(word);
+                    startLine(result, line, word, maxWidth);
                 }
             }
             if (line.length() > 0) {
@@ -1186,6 +1267,27 @@ public class AsciiRenderer {
         }
 
         return result;
+    }
+
+    /**
+     * Start a new wrapped line with {@code word}. A single unbreakable token (a file path,
+     * URL, or long identifier with no internal whitespace) longer than {@code maxWidth} would
+     * otherwise be appended whole, leaving {@code line} wider than the panel's content budget —
+     * {@code panel()} cannot pad a too-wide line back down, so its row (and right border) ends
+     * up wider than the terminal instead. Hard-break the token into maxWidth-sized chunks and
+     * emit all but the last directly, leaving only the short remainder in {@code line} so normal
+     * word-wrapping continues from there.
+     */
+    private static void startLine(List<String> result, StringBuilder line, String word, int maxWidth) {
+        if (maxWidth <= 0) {
+            line.append(word);
+            return;
+        }
+        while (word.length() > maxWidth) {
+            result.add(word.substring(0, maxWidth));
+            word = word.substring(maxWidth);
+        }
+        line.append(word);
     }
 
     private static String repeat(char c, int count) {

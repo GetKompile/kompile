@@ -197,8 +197,8 @@ public class PipelineCommandGenerator implements Callable<Void> {
         return null;
     }
 
-    private void appendPipelineStepModules(StringBuilder command, Pipeline pipeline) throws IOException {
-        Set<String> modules = ModuleAppender.getModulesFromPipeline(pipeline);
+    private void appendPipelineStepModules(StringBuilder command, Object pipelineObj) throws IOException {
+        Set<String> modules = ModuleAppender.getModulesFromPipeline((Pipeline) pipelineObj);
         for (String module : modules) {
             command.append("--").append(module).append("=true ");
         }

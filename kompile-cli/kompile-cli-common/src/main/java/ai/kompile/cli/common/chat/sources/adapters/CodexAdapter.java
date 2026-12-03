@@ -27,16 +27,30 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.BufferedWriter;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -47,6 +61,7 @@ public class CodexAdapter implements ChatSourceAdapter {
 
     private static final Pattern ROLLOUT_NAME = Pattern.compile(
             "^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}(?:-\\d{2}){2}-(.+)\\.jsonl(?:\\.zst)?$");
+    private static final Pattern STATE_DATABASE_NAME = Pattern.compile("^state_([0-9]+)\\.sqlite$");
 
     @Override
     public String id() {
@@ -58,8 +73,18 @@ public class CodexAdapter implements ChatSourceAdapter {
         return "OpenAI Codex";
     }
 
+    public static Path configuredCodexHome() {
+        String configured = System.getProperty("kompile.codex.home");
+        if (configured == null || configured.isBlank()) {
+            configured = System.getenv("CODEX_HOME");
+        }
+        return configured == null || configured.isBlank()
+                ? ChatAdapterSupport.userHome().resolve(".codex")
+                : Path.of(configured).toAbsolutePath().normalize();
+    }
+
     protected Path codexHome() {
-        return ChatAdapterSupport.userHome().resolve(".codex");
+        return configuredCodexHome();
     }
 
     protected Path sessionsDir() {
@@ -70,94 +95,243 @@ public class CodexAdapter implements ChatSourceAdapter {
         return codexHome().resolve("history.jsonl");
     }
 
+    protected Optional<Path> stateDatabase() {
+        String configured = System.getenv("CODEX_SQLITE_HOME");
+        if (configured != null && !configured.isBlank()) {
+            Optional<Path> database = findStateDatabase(Path.of(configured));
+            if (database.isPresent()) {
+                return database;
+            }
+        }
+        return findStateDatabase(codexHome());
+    }
+
+    private static Optional<Path> findStateDatabase(Path root) {
+        if (Files.isRegularFile(root)
+                && STATE_DATABASE_NAME.matcher(root.getFileName().toString()).matches()) {
+            return Optional.of(root);
+        }
+        if (!Files.isDirectory(root)) {
+            return Optional.empty();
+        }
+        try (Stream<Path> files = Files.list(root)) {
+            return files.filter(Files::isRegularFile)
+                    .filter(path -> STATE_DATABASE_NAME.matcher(path.getFileName().toString()).matches())
+                    .max(Comparator.comparingInt(CodexAdapter::stateDatabaseVersion));
+        } catch (IOException ignore) {
+            return Optional.empty();
+        }
+    }
+
+    private static int stateDatabaseVersion(Path path) {
+        Matcher matcher = STATE_DATABASE_NAME.matcher(path.getFileName().toString());
+        if (!matcher.matches()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(matcher.group(1));
+        } catch (NumberFormatException ignore) {
+            return -1;
+        }
+    }
+
     @Override
     public SourceInfo discover() {
-        int count = 0;
-        boolean hasSomething = false;
-        Path sessions = sessionsDir();
-        if (Files.isDirectory(sessions)) {
-            hasSomething = true;
-            try (Stream<Path> stream = Files.walk(sessions)) {
-                count += (int) stream.filter(Files::isRegularFile)
-                        .filter(p -> {
-                            String n = p.getFileName().toString();
-                            return n.endsWith(".jsonl") || n.endsWith(".jsonl.zst");
-                        }).count();
-            } catch (IOException ignore) {
-            }
-        }
-        Path history = historyFile();
-        if (Files.exists(history)) {
-            hasSomething = true;
-            try (BufferedReader reader = Files.newBufferedReader(history, StandardCharsets.UTF_8)) {
-                Map<String, Boolean> ids = new LinkedHashMap<>();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (line.isBlank()) continue;
-                    try {
-                        JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
-                        String sid = node.path("session_id").asText(null);
-                        if (sid != null) ids.put(sid, Boolean.TRUE);
-                    } catch (Exception ignore) {
-                    }
-                }
-                count += ids.size();
-            } catch (IOException ignore) {
-            }
-        }
-        if (!hasSomething) {
+        boolean available = Files.isDirectory(sessionsDir())
+                || Files.isRegularFile(historyFile())
+                || stateDatabase().isPresent();
+        if (!available) {
             return SourceInfo.unavailable(id(), displayName(), codexHome().toString(), "not found");
         }
-        return SourceInfo.available(id(), displayName(), codexHome().toString(), count);
+        try {
+            return SourceInfo.available(id(), displayName(), codexHome().toString(), list().size());
+        } catch (IOException e) {
+            return SourceInfo.unavailable(
+                    id(), displayName(), codexHome().toString(), "sessions unreadable: " + e.getMessage());
+        }
     }
 
     @Override
     public List<ChatSessionSummary> list() throws IOException {
-        Map<String, ChatSessionSummary> out = new LinkedHashMap<>();
-        Path sessions = sessionsDir();
-        if (Files.isDirectory(sessions)) {
-            try (Stream<Path> stream = Files.walk(sessions)) {
-                stream.filter(Files::isRegularFile)
-                        .filter(p -> {
-                            String n = p.getFileName().toString();
-                            return n.endsWith(".jsonl") || n.endsWith(".jsonl.zst");
-                        })
-                        .forEach(path -> {
-                            String id = extractIdFromRollout(path.getFileName().toString());
-                            if (id == null) id = path.getFileName().toString();
-                            int turns = 0;
-                            try {
-                                turns = parseRollout(path).size();
-                            } catch (IOException ignore) {
-                            }
-                            out.putIfAbsent(id, new ChatSessionSummary(
-                                    id, id(), "(codex rollout)", id(),
-                                    turns, ChatAdapterSupport.lastModified(path)));
-                        });
+        return listInternal(null);
+    }
+
+    @Override
+    public List<ChatSessionSummary> list(Path workingDirectory) throws IOException {
+        return listInternal(workingDirectory == null
+                ? null
+                : workingDirectory.toAbsolutePath().normalize());
+    }
+
+    private List<ChatSessionSummary> listInternal(Path workingDirectory) throws IOException {
+        // The indexed state DB is the same projection the app-server reads, and
+        // real stores hold thousands of threads (this machine: 1.1 GB). Spawning
+        // `codex app-server` cold for every resume listing costs seconds of
+        // paginated subprocess round-trips, so read the indexed threads first
+        // and keep the app-server spawn as the fallback for Codex installs
+        // without (or with an unreadable) state DB.
+        Optional<List<ChatSessionSummary>> indexed = listIndexedThreads(workingDirectory);
+        if (indexed.isPresent()) {
+            return indexed.get();
+        }
+
+        Optional<List<ChatSessionSummary>> nativeThreads = listAppServerThreads(workingDirectory);
+        if (nativeThreads.isPresent()) {
+            return nativeThreads.get();
+        }
+
+        // history.jsonl has no working-directory field. For project-scoped resume loading,
+        // rollout metadata already contains the native picker title and cwd, so avoid parsing
+        // the entire (often tens-of-megabytes) history file.
+        Map<String, HistorySummary> history = workingDirectory == null
+                && Files.isRegularFile(historyFile())
+                ? readHistorySummaries(historyFile())
+                : Collections.emptyMap();
+        Map<String, ChatSessionSummary> summaries = new LinkedHashMap<>();
+        Set<String> rolloutSessionIds = new HashSet<>();
+
+        for (Path path : rolloutFilesNewestFirst()) {
+            RolloutMeta meta;
+            try {
+                meta = readRolloutMeta(path);
+            } catch (IOException ignore) {
+                continue;
+            }
+            String sessionId = meta.sessionId();
+            if (sessionId == null || sessionId.isBlank()) {
+                continue;
+            }
+            rolloutSessionIds.add(sessionId);
+            if (!meta.interactive()
+                    || (workingDirectory != null
+                    && !workingDirectoryMatches(meta.workingDirectory(), workingDirectory))) {
+                continue;
+            }
+            HistorySummary historySummary = history.get(sessionId);
+            String title = firstNonBlank(
+                    historySummary == null ? null : historySummary.title(),
+                    meta.title(),
+                    "(untitled)");
+            summaries.putIfAbsent(sessionId, new ChatSessionSummary(
+                    sessionId,
+                    id(),
+                    title,
+                    id(),
+                    meta.turnCount(),
+                    ChatAdapterSupport.lastModified(path),
+                    meta.workingDirectory()));
+        }
+
+        // Older Codex installations may only have history.jsonl. Preserve those sessions for
+        // global listings. They cannot be attributed safely to a project-scoped listing.
+        if (workingDirectory == null && Files.isRegularFile(historyFile())) {
+            long modified = ChatAdapterSupport.lastModified(historyFile());
+            for (Map.Entry<String, HistorySummary> entry : history.entrySet()) {
+                if (rolloutSessionIds.contains(entry.getKey())) {
+                    continue;
+                }
+                String title = firstNonBlank(entry.getValue().title(), "(untitled)");
+                summaries.putIfAbsent(entry.getKey(), new ChatSessionSummary(
+                        entry.getKey(),
+                        id(),
+                        title,
+                        id(),
+                        entry.getValue().turnCount(),
+                        modified));
             }
         }
-        Path history = historyFile();
-        if (Files.exists(history)) {
-            for (Map.Entry<String, List<ChatTurn>> e : readHistoryGrouped(history).entrySet()) {
-                out.putIfAbsent(e.getKey(), new ChatSessionSummary(
-                        e.getKey(), id(), "(codex history)", id(),
-                        e.getValue().size(), ChatAdapterSupport.lastModified(history)));
-            }
+
+        List<ChatSessionSummary> result = new ArrayList<>(summaries.values());
+        result.sort(Comparator.comparingLong(ChatSessionSummary::lastModifiedMillis).reversed());
+        return result;
+    }
+
+    private Optional<List<ChatSessionSummary>> listIndexedThreads(Path workingDirectory) {
+        if (!ChatAdapterSupport.sqliteAvailable()) {
+            return Optional.empty();
         }
-        List<ChatSessionSummary> list = new ArrayList<>(out.values());
-        list.sort((a, b) -> Long.compare(b.lastModifiedMillis(), a.lastModifiedMillis()));
-        return list;
+        Optional<Path> database = stateDatabase();
+        if (database.isEmpty()) {
+            return Optional.empty();
+        }
+
+        String sql = "SELECT t.id, t.title, t.first_user_message, t.preview, t.cwd, "
+                + "t.source, t.thread_source, "
+                + "COALESCE(NULLIF(t.updated_at_ms, 0), t.updated_at * 1000, "
+                + "NULLIF(t.created_at_ms, 0), t.created_at * 1000, 0) AS modified "
+                + "FROM threads t "
+                + "WHERE COALESCE(t.archived, 0) = 0 "
+                + "AND (? IS NULL OR t.cwd = ?) "
+                + "ORDER BY modified DESC, t.id DESC";
+        try (Connection connection = openStateDatabase(database.get());
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            if (workingDirectory == null) {
+                statement.setNull(1, Types.VARCHAR);
+                statement.setNull(2, Types.VARCHAR);
+            } else {
+                String directory = workingDirectory.toString();
+                statement.setString(1, directory);
+                statement.setString(2, directory);
+            }
+
+            List<ChatSessionSummary> summaries = new ArrayList<>();
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    if (!isInteractive(
+                            rows.getString("source"),
+                            null,
+                            rows.getString("thread_source"))) {
+                        continue;
+                    }
+                    String sessionId = rows.getString("id");
+                    if (sessionId == null || sessionId.isBlank()) {
+                        continue;
+                    }
+                    String title = nativePickerTitle(
+                            rows.getString("title"),
+                            rows.getString("first_user_message"),
+                            rows.getString("preview"));
+                    summaries.add(new ChatSessionSummary(
+                            sessionId,
+                            id(),
+                            title,
+                            id(),
+                            -1,
+                            rows.getLong("modified"),
+                            rows.getString("cwd")));
+                }
+            }
+            return Optional.of(summaries);
+        } catch (SQLException | RuntimeException ignore) {
+            // Older Codex versions may not have the indexed thread schema. Fall back to rollouts.
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public List<ChatSessionSummary> list(int limit) throws IOException {
+        if (limit == 0) {
+            return Collections.emptyList();
+        }
+        List<ChatSessionSummary> sessions = list();
+        if (limit < 0 || sessions.size() <= limit) {
+            return sessions;
+        }
+        return new ArrayList<>(sessions.subList(0, limit));
     }
 
     @Override
     public List<ChatTurn> readTurns(String sessionId) throws IOException {
+        Optional<List<ChatTurn>> nativeTurns = readAppServerTurns(sessionId);
+        if (nativeTurns.isPresent()) {
+            return nativeTurns.get();
+        }
         Optional<Path> rollout = findRollout(sessionId);
         if (rollout.isPresent()) {
             return parseRollout(rollout.get());
         }
-        Path history = historyFile();
-        if (Files.exists(history)) {
-            return readHistoryGrouped(history).getOrDefault(sessionId, Collections.emptyList());
+        if (Files.isRegularFile(historyFile())) {
+            return readHistoryGrouped(historyFile()).getOrDefault(sessionId, Collections.emptyList());
         }
         return Collections.emptyList();
     }
@@ -165,44 +339,95 @@ public class CodexAdapter implements ChatSourceAdapter {
     @Override
     public Optional<Path> resolveWorkingDirectory(String sessionId) throws IOException {
         Optional<Path> rollout = findRollout(sessionId);
-        if (rollout.isEmpty()) return Optional.empty();
-        try (BufferedReader reader = rolloutReader(rollout.get())) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) continue;
-                try {
-                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
-                    String type = node.path("type").asText("");
-                    if ("session_meta".equals(type)) {
-                        JsonNode cwd = node.path("payload").path("cwd");
-                        if (cwd.isTextual()) return Optional.of(Path.of(cwd.asText()));
-                    }
-                } catch (Exception ignore) {
-                }
+        if (rollout.isEmpty()) {
+            return Optional.empty();
+        }
+        String directory = readRolloutMeta(rollout.get()).workingDirectory();
+        return directory == null || directory.isBlank()
+                ? Optional.empty()
+                : Optional.of(Path.of(directory));
+    }
+
+    @Override
+    public String resolveTitle(String sessionId) throws IOException {
+        for (ChatSessionSummary summary : list()) {
+            if (sessionId.equals(summary.sessionId())) {
+                return summary.title();
             }
         }
-        return Optional.empty();
+        return sessionId;
     }
 
     protected Optional<Path> findRollout(String sessionId) throws IOException {
+        Optional<Path> indexed = findIndexedRollout(sessionId);
+        if (indexed.isPresent()) {
+            return indexed;
+        }
+
         Path sessions = sessionsDir();
-        if (!Files.isDirectory(sessions)) return Optional.empty();
-        try (Stream<Path> stream = Files.walk(sessions)) {
-            return stream.filter(Files::isRegularFile)
-                    .filter(p -> {
-                        String name = p.getFileName().toString();
-                        if (name.equals(sessionId) || name.equals(sessionId + ".jsonl")
-                                || name.equals(sessionId + ".jsonl.zst")) return true;
-                        String extracted = extractIdFromRollout(name);
-                        return sessionId.equals(extracted);
-                    })
-                    .findFirst();
+        if (!Files.isDirectory(sessions)) {
+            return Optional.empty();
+        }
+
+        Path best = null;
+        long bestModified = Long.MIN_VALUE;
+        for (Path path : rolloutFilesNewestFirst()) {
+            String fileName = path.getFileName().toString();
+            boolean matches = fileName.equals(sessionId)
+                    || fileName.equals(sessionId + ".jsonl")
+                    || fileName.equals(sessionId + ".jsonl.zst")
+                    || sessionId.equals(extractIdFromRollout(fileName));
+            if (!matches) {
+                try {
+                    matches = sessionId.equals(readRolloutMeta(path).sessionId());
+                } catch (IOException ignore) {
+                }
+            }
+            if (matches) {
+                long modified = ChatAdapterSupport.lastModified(path);
+                if (best == null || modified > bestModified) {
+                    best = path;
+                    bestModified = modified;
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    private Optional<Path> findIndexedRollout(String sessionId) {
+        if (sessionId == null || sessionId.isBlank() || !ChatAdapterSupport.sqliteAvailable()) {
+            return Optional.empty();
+        }
+        Optional<Path> database = stateDatabase();
+        if (database.isEmpty()) {
+            return Optional.empty();
+        }
+        try (Connection connection = openStateDatabase(database.get());
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT rollout_path FROM threads WHERE id = ? LIMIT 1")) {
+            statement.setString(1, sessionId);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    return Optional.empty();
+                }
+                String stored = rows.getString(1);
+                if (stored == null || stored.isBlank()) {
+                    return Optional.empty();
+                }
+                Path path = Path.of(stored);
+                if (!path.isAbsolute()) {
+                    path = codexHome().resolve(path).normalize();
+                }
+                return Files.isRegularFile(path) ? Optional.of(path) : Optional.empty();
+            }
+        } catch (SQLException | RuntimeException ignore) {
+            return Optional.empty();
         }
     }
 
     protected static String extractIdFromRollout(String fileName) {
-        Matcher m = ROLLOUT_NAME.matcher(fileName);
-        return m.matches() ? m.group(1) : null;
+        Matcher matcher = ROLLOUT_NAME.matcher(fileName);
+        return matcher.matches() ? matcher.group(1) : null;
     }
 
     protected static List<ChatTurn> parseRollout(Path file) throws IOException {
@@ -210,15 +435,19 @@ public class CodexAdapter implements ChatSourceAdapter {
         try (BufferedReader reader = rolloutReader(file)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) continue;
+                if (line.isBlank()) {
+                    continue;
+                }
                 try {
                     JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
-                    String type = node.path("type").asText("");
-                    if (!"response_item".equalsIgnoreCase(type)) continue;
+                    if (!"response_item".equalsIgnoreCase(node.path("type").asText(""))) {
+                        continue;
+                    }
                     JsonNode payload = node.path("payload");
                     String role = ChatAdapterSupport.extractRole(payload);
                     String content = ChatAdapterSupport.extractContent(payload);
-                    if (role != null && content != null && !content.isBlank()) {
+                    if (("user".equalsIgnoreCase(role) || "assistant".equalsIgnoreCase(role))
+                            && content != null && !content.isBlank()) {
                         out.add(new ChatTurn(role, content));
                     }
                 } catch (Exception ignore) {
@@ -228,19 +457,223 @@ public class CodexAdapter implements ChatSourceAdapter {
         return out;
     }
 
+    private List<Path> rolloutFilesNewestFirst() throws IOException {
+        Path sessions = sessionsDir();
+        if (!Files.isDirectory(sessions)) {
+            return Collections.emptyList();
+        }
+        try (Stream<Path> stream = Files.walk(sessions)) {
+            return stream.filter(Files::isRegularFile)
+                    .filter(CodexAdapter::isRolloutFile)
+                    .map(path -> new RolloutFile(
+                            path, ChatAdapterSupport.lastModified(path)))
+                    .sorted(Comparator.comparingLong(
+                            RolloutFile::modifiedMillis).reversed())
+                    .map(RolloutFile::path)
+                    .toList();
+        }
+    }
+
+    private static boolean isRolloutFile(Path path) {
+        String name = path.getFileName().toString();
+        return name.endsWith(".jsonl") || name.endsWith(".jsonl.zst");
+    }
+
+    private static RolloutMeta readRolloutMeta(Path file) throws IOException {
+        String sessionId = extractIdFromRollout(file.getFileName().toString());
+        String source = null;
+        String originator = null;
+        String threadSource = null;
+        String workingDirectory = null;
+        String title = null;
+        int turnCount = -1;
+
+        // The session_meta and initial prompt are at the beginning of Codex rollouts. Do not
+        // scan multi-megabyte transcripts just to populate a resume picker row.
+        try (BufferedReader reader = rolloutReader(file)) {
+            String line;
+            int linesRead = 0;
+            while ((line = reader.readLine()) != null && linesRead++ < 200) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                    String type = node.path("type").asText("");
+                    if ("session_meta".equalsIgnoreCase(type)) {
+                        JsonNode payload = node.path("payload");
+                        sessionId = firstNonBlank(
+                                payload.path("id").asText(null),
+                                payload.path("session_id").asText(null),
+                                sessionId);
+                        source = nodeFingerprint(payload.get("source"));
+                        originator = nodeFingerprint(payload.get("originator"));
+                        threadSource = nodeFingerprint(payload.get("thread_source"));
+                        workingDirectory = payload.path("cwd").asText(null);
+                        if (!isInteractive(source, originator, threadSource)) {
+                            return new RolloutMeta(
+                                    sessionId, null, workingDirectory, turnCount, false);
+                        }
+                        continue;
+                    }
+                    if (!"response_item".equalsIgnoreCase(type)) {
+                        continue;
+                    }
+
+                    JsonNode payload = node.path("payload");
+                    String role = ChatAdapterSupport.extractRole(payload);
+                    String content = ChatAdapterSupport.extractContent(payload);
+                    if (role == null || content == null || content.isBlank()) {
+                        continue;
+                    }
+                    if (title == null && "user".equalsIgnoreCase(role)) {
+                        title = meaningfulTitle(content);
+                        if (title != null && sessionId != null && !sessionId.isBlank()) {
+                            break;
+                        }
+                    }
+                } catch (Exception ignore) {
+                }
+            }
+        }
+
+        return new RolloutMeta(
+                sessionId,
+                title,
+                workingDirectory,
+                turnCount,
+                isInteractive(source, originator, threadSource));
+    }
+
+    private static boolean isInteractive(
+            String source,
+            String originator,
+            String threadSource) {
+        String fingerprint = String.join(" ",
+                firstNonBlank(source),
+                firstNonBlank(originator),
+                firstNonBlank(threadSource)).toLowerCase(Locale.ROOT);
+        if (fingerprint.contains("sub_agent")
+                || fingerprint.contains("subagent")
+                || fingerprint.contains("sub-agent")) {
+            return false;
+        }
+
+        String sourceKind = normalizeSourceKind(source);
+        if (!sourceKind.isEmpty()) {
+            return "cli".equals(sourceKind)
+                    || "vscode".equals(sourceKind)
+                    || "vs_code".equals(sourceKind);
+        }
+
+        // Rollouts from older Codex releases may not record SessionSource. Keep those legacy
+        // interactive sessions, but still reject known non-picker entry points.
+        return !fingerprint.contains("codex_exec")
+                && !fingerprint.matches(".*(?:^|[^a-z])exec(?:[^a-z]|$).*")
+                && !fingerprint.contains("mcp")
+                && !fingerprint.contains("app_server")
+                && !fingerprint.contains("appserver")
+                && !fingerprint.contains("app-server");
+    }
+
+    private static String normalizeSourceKind(String source) {
+        String value = source == null ? "" : source.trim().toLowerCase(Locale.ROOT);
+        if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+            value = value.substring(1, value.length() - 1).trim();
+        }
+        return value;
+    }
+
+    private static String nodeFingerprint(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return "";
+        }
+        return node.isTextual() ? node.asText("") : node.toString();
+    }
+
+    private static String nativePickerTitle(
+            String storedTitle,
+            String firstUserMessage,
+            String preview) {
+        String title = trimmed(storedTitle);
+        String firstUser = trimmed(firstUserMessage);
+        String pickerPreview = trimmed(preview);
+        if (pickerPreview.isEmpty()) {
+            pickerPreview = firstUser;
+        }
+
+        // Codex exposes a thread name only when the stored title differs from both the first
+        // user message and the preview. The picker otherwise displays the preview verbatim.
+        if (!title.isEmpty()
+                && !title.equals(firstUser)
+                && !title.equals(pickerPreview)) {
+            return compactPickerText(title);
+        }
+        return pickerPreview.isEmpty()
+                ? "(no message yet)"
+                : compactPickerText(pickerPreview);
+    }
+
+    private static String trimmed(String value) {
+        return value == null ? "" : value.trim();
+    }
+
+    private static String compactPickerText(String value) {
+        return value.replaceAll("\\s+", " ").trim();
+    }
+
+    private static String meaningfulTitle(String content) {
+        String candidate = content == null ? "" : content.trim();
+        candidate = stripLeadingBlock(candidate, "<environment_context>", "</environment_context>");
+        candidate = stripLeadingBlock(candidate, "<permissions instructions>", "</permissions instructions>");
+        if (candidate.isBlank()
+                || candidate.startsWith("# AGENTS.md instructions")
+                || candidate.startsWith("<INSTRUCTIONS>")
+                || candidate.startsWith("<collaboration_mode>")) {
+            return null;
+        }
+
+        return candidate.replaceAll("\\s+", " ").trim();
+    }
+
+    private static String stripLeadingBlock(String value, String opening, String closing) {
+        String candidate = value;
+        while (candidate.startsWith(opening)) {
+            int end = candidate.indexOf(closing);
+            if (end < 0) {
+                return "";
+            }
+            candidate = candidate.substring(end + closing.length()).trim();
+        }
+        return candidate;
+    }
+
     private static BufferedReader rolloutReader(Path file) throws IOException {
         String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
-        InputStream in = Files.newInputStream(file);
+        InputStream input = Files.newInputStream(file);
         if (name.endsWith(".zst")) {
-            in = openZstdStream(in);
+            input = openZstdStream(input);
         }
-        return new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+        return new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+    }
+
+    private static Connection openStateDatabase(Path database) throws SQLException {
+        Connection connection = DriverManager.getConnection(
+                "jdbc:sqlite:file:" + database.toAbsolutePath() + "?mode=ro");
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("PRAGMA busy_timeout = 1000");
+            statement.execute("PRAGMA query_only = ON");
+        } catch (SQLException e) {
+            connection.close();
+            throw e;
+        }
+        return connection;
     }
 
     private static InputStream openZstdStream(InputStream raw) throws IOException {
         try {
-            Class<?> cls = Class.forName("com.github.luben.zstd.ZstdInputStream");
-            return (InputStream) cls.getConstructor(InputStream.class).newInstance(raw);
+            Class<?> type = Class.forName("com.github.luben.zstd.ZstdInputStream");
+            return (InputStream) type.getConstructor(InputStream.class).newInstance(raw);
         } catch (Throwable t) {
             try {
                 raw.close();
@@ -250,22 +683,384 @@ public class CodexAdapter implements ChatSourceAdapter {
         }
     }
 
-    private static Map<String, List<ChatTurn>> readHistoryGrouped(Path file) throws IOException {
-        Map<String, List<ChatTurn>> out = new LinkedHashMap<>();
+    private static Map<String, HistorySummary> readHistorySummaries(Path file) throws IOException {
+        Map<String, HistorySummary> out = new LinkedHashMap<>();
         try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) continue;
+                if (line.isBlank()) {
+                    continue;
+                }
                 try {
                     JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
-                    String sid = node.path("session_id").asText(null);
+                    String sessionId = node.path("session_id").asText(null);
                     String text = node.path("text").asText(null);
-                    if (sid == null || text == null) continue;
-                    out.computeIfAbsent(sid, k -> new ArrayList<>()).add(new ChatTurn("user", text));
+                    if (sessionId == null || text == null) {
+                        continue;
+                    }
+                    HistorySummary current = out.get(sessionId);
+                    String title = current == null ? null : current.title();
+                    if (title == null || title.isBlank()) {
+                        title = meaningfulTitle(text);
+                    }
+                    out.put(sessionId, new HistorySummary(
+                            title,
+                            current == null ? 1 : current.turnCount() + 1));
                 } catch (Exception ignore) {
                 }
             }
         }
         return out;
+    }
+
+    private static Map<String, List<ChatTurn>> readHistoryGrouped(Path file) throws IOException {
+        Map<String, List<ChatTurn>> out = new LinkedHashMap<>();
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                    String sessionId = node.path("session_id").asText(null);
+                    String text = node.path("text").asText(null);
+                    if (sessionId == null || text == null) {
+                        continue;
+                    }
+                    out.computeIfAbsent(sessionId, ignored -> new ArrayList<>())
+                            .add(new ChatTurn("user", text));
+                } catch (Exception ignore) {
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean workingDirectoryMatches(
+            String sessionDirectory,
+            Path workingDirectory) {
+        if (sessionDirectory == null || sessionDirectory.isBlank()) {
+            return false;
+        }
+        String session = sessionDirectory.replace('\\', '/');
+        String requested = workingDirectory.toAbsolutePath().normalize().toString()
+                .replace('\\', '/');
+        return requested.equals(session);
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String value : values) {
+            if (value != null && !value.isBlank()) {
+                return value;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Checks only Codex's authoritative native projections. Rollout/history fallback files
+     * are intentionally not enough for a native resume because a corrupt state database can
+     * leave those files readable while {@code codex resume <id>} still fails.
+     */
+    public boolean isNativeThreadPresent(String sessionId, Path workingDirectory) {
+        // Native resume targets are global by UUID. Do not apply picker CWD filtering, and do
+        // not let app-server repair stale rollouts into the state DB while probing presence.
+        Optional<List<ChatSessionSummary>> appServer = listAuthoritativeAppServerThreads();
+        if (appServer.isPresent()) {
+            return appServer.get().stream()
+                    .anyMatch(summary -> sessionId.equals(summary.sessionId()));
+        }
+        Optional<List<ChatSessionSummary>> indexed = listIndexedThreads(null);
+        if (indexed.isPresent()) {
+            return indexed.get().stream()
+                    .anyMatch(summary -> sessionId.equals(summary.sessionId()));
+        }
+
+        // Older Codex versions may have no SQLite projection at all. In that case a
+        // rollout/history record is the only native identity available. If a state database
+        // exists but neither authoritative projection can read it, treat the store as corrupt
+        // instead of pretending a readable rollout is resumable.
+        if (stateDatabase().isEmpty()) {
+            try {
+                if (findRollout(sessionId).isPresent()) {
+                    return true;
+                }
+            } catch (IOException ignored) {
+            }
+            if (Files.isRegularFile(historyFile())) {
+                try {
+                    return readHistoryGrouped(historyFile()).containsKey(sessionId);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Recreates a missing native Codex thread through the supported app-server lifecycle.
+     * This intentionally avoids writing Codex's private SQLite schema directly. Codex assigns
+     * the new native id; callers must persist that replacement id in their own metadata.
+     */
+    public Optional<String> recreateThread(List<ChatTurn> turns, Path workingDirectory) {
+        if (turns == null || turns.isEmpty()) {
+            return Optional.empty();
+        }
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (ChatTurn turn : turns) {
+            if (turn == null || turn.content() == null || turn.content().isBlank()) {
+                continue;
+            }
+            Map<String, Object> content = new LinkedHashMap<>();
+            content.put("type", turn.isAssistant() ? "output_text" : "input_text");
+            content.put("text", turn.content());
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("type", "message");
+            item.put("role", turn.isAssistant() ? "assistant" : "user");
+            item.put("content", List.of(content));
+            items.add(item);
+        }
+        if (items.isEmpty()) {
+            return Optional.empty();
+        }
+
+        try (CodexAppServerSession session = CodexAppServerSession.open()) {
+            Map<String, Object> startParams = new LinkedHashMap<>();
+            if (workingDirectory != null) {
+                startParams.put("cwd", workingDirectory.toAbsolutePath().normalize().toString());
+            }
+            JsonNode started = session.request("thread/start", startParams);
+            String threadId = started.path("thread").path("id").asText(null);
+            if (threadId == null || threadId.isBlank()) {
+                threadId = started.path("id").asText(null);
+            }
+            if (!isUuid(threadId)) {
+                return Optional.empty();
+            }
+
+            Map<String, Object> injectParams = new LinkedHashMap<>();
+            injectParams.put("threadId", threadId);
+            injectParams.put("items", items);
+            session.request("thread/inject_items", injectParams);
+
+            Map<String, Object> readParams = new LinkedHashMap<>();
+            readParams.put("threadId", threadId);
+            readParams.put("includeTurns", true);
+            JsonNode verified = session.request("thread/read", readParams);
+            String verifiedId = verified.path("thread").path("id").asText(null);
+            return threadId.equals(verifiedId) ? Optional.of(threadId) : Optional.empty();
+        } catch (Exception ignored) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Uses Codex's own app-server projection so UUIDs, titles, filtering, ordering, and rollout
+     * repair are identical to the native resume picker. Direct SQLite/JSONL parsing remains a
+     * compatibility fallback for Codex releases that do not expose app-server.
+     */
+    protected Optional<List<ChatSessionSummary>> listAppServerThreads(Path workingDirectory) {
+        return listAppServerThreads(workingDirectory, false);
+    }
+
+    /** State-DB-only global listing for native resume verification; never repairs rollouts. */
+    protected Optional<List<ChatSessionSummary>> listAuthoritativeAppServerThreads() {
+        return listAppServerThreads(null, true);
+    }
+
+    private Optional<List<ChatSessionSummary>> listAppServerThreads(
+            Path workingDirectory, boolean stateDbOnly) {
+        try (CodexAppServerSession session = CodexAppServerSession.open()) {
+            List<ChatSessionSummary> summaries = new ArrayList<>();
+            String cursor = null;
+            do {
+                JsonNode result = session.request(
+                        "thread/list", threadListParams(cursor, workingDirectory, stateDbOnly));
+                for (JsonNode thread : result.path("data")) {
+                    String id = thread.path("id").asText(null);
+                    if (!isUuid(id)) {
+                        continue;
+                    }
+                    String title = firstNonBlank(
+                            thread.path("name").asText(null),
+                            thread.path("preview").asText(null),
+                            "(no message yet)");
+                    long modified = thread.path("updatedAt").asLong(
+                            thread.path("createdAt").asLong(0L)) * 1000L;
+                    summaries.add(new ChatSessionSummary(
+                            id, id(), compactPickerText(title), id(), -1, modified,
+                            thread.path("cwd").asText(null)));
+                }
+                cursor = result.path("nextCursor").isTextual()
+                        ? result.path("nextCursor").asText()
+                        : null;
+            } while (cursor != null && !cursor.isBlank());
+            return Optional.of(summaries);
+        } catch (Exception ignore) {
+            return Optional.empty();
+        }
+    }
+
+    protected Optional<List<ChatTurn>> readAppServerTurns(String sessionId) {
+        if (!isUuid(sessionId)) {
+            return Optional.empty();
+        }
+        try (CodexAppServerSession session = CodexAppServerSession.open()) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("threadId", sessionId);
+            params.put("includeTurns", true);
+            return appServerTurns(session.request("thread/read", params).path("thread"));
+        } catch (Exception ignore) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * The turns in a {@code thread/read} answer, or empty when it holds none: newer Codex pages history out of
+     * that answer ({@code "historyMode":"paginated"}, {@code "turns":[]}), and the rollout still has it.
+     */
+    static Optional<List<ChatTurn>> appServerTurns(JsonNode thread) {
+        List<ChatTurn> turns = new ArrayList<>();
+        for (JsonNode turn : thread.path("turns")) {
+            for (JsonNode item : turn.path("items")) {
+                String type = item.path("type").asText("");
+                if ("userMessage".equals(type)) {
+                    StringBuilder text = new StringBuilder();
+                    for (JsonNode input : item.path("content")) {
+                        if ("text".equals(input.path("type").asText())
+                                && !input.path("text").asText("").isBlank()) {
+                            if (!text.isEmpty()) text.append(' ');
+                            text.append(input.path("text").asText());
+                        }
+                    }
+                    if (!text.isEmpty()) turns.add(new ChatTurn("user", text.toString()));
+                } else if ("agentMessage".equals(type)) {
+                    String text = item.path("text").asText("");
+                    if (!text.isBlank()) turns.add(new ChatTurn("assistant", text));
+                }
+            }
+        }
+        return turns.isEmpty() ? Optional.empty() : Optional.of(turns);
+    }
+
+    static Map<String, Object> threadListParams(
+            String cursor, Path workingDirectory, boolean stateDbOnly) {
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("cursor", cursor);
+        params.put("limit", 100);
+        params.put("sortKey", "updated_at");
+        params.put("sourceKinds", List.of("cli", "vscode"));
+        params.put("archived", false);
+        params.put("useStateDbOnly", stateDbOnly);
+        if (workingDirectory != null) {
+            params.put("cwd", List.of(workingDirectory.toString()));
+        }
+        return params;
+    }
+
+    private static boolean isUuid(String value) {
+        if (value == null || value.isBlank()) return false;
+        try {
+            UUID.fromString(value);
+            return true;
+        } catch (IllegalArgumentException ignore) {
+            return false;
+        }
+    }
+
+    private static final class CodexAppServerSession implements AutoCloseable {
+        private final Process process;
+        private final BufferedWriter writer;
+        private final BufferedReader reader;
+        private long requestId;
+
+        private CodexAppServerSession(Process process) throws IOException {
+            this.process = process;
+            this.writer = new BufferedWriter(new OutputStreamWriter(
+                    process.getOutputStream(), StandardCharsets.UTF_8));
+            this.reader = new BufferedReader(new InputStreamReader(
+                    process.getInputStream(), StandardCharsets.UTF_8));
+        }
+
+        static CodexAppServerSession open() throws IOException {
+            String executable = System.getProperty("kompile.codex.executable");
+            if (executable == null || executable.isBlank()) {
+                executable = System.getenv("CODEX_EXECUTABLE");
+            }
+            if (executable == null || executable.isBlank()) executable = "codex";
+            Process process = new ProcessBuilder(executable, "app-server", "--stdio")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            CodexAppServerSession session = new CodexAppServerSession(process);
+            Map<String, Object> clientInfo = Map.of(
+                    "name", "kompile_cli",
+                    "title", "Kompile CLI",
+                    "version", "0.1.0");
+            session.request("initialize", Map.of("clientInfo", clientInfo));
+            session.notify("initialized", Map.of());
+            return session;
+        }
+
+        JsonNode request(String method, Map<String, Object> params) throws IOException {
+            long id = ++requestId;
+            Map<String, Object> message = new LinkedHashMap<>();
+            message.put("method", method);
+            message.put("id", id);
+            message.put("params", params);
+            send(message);
+            String line;
+            while ((line = reader.readLine()) != null) {
+                JsonNode response = ChatAdapterSupport.MAPPER.readTree(line);
+                if (!response.path("id").canConvertToLong()
+                        || response.path("id").asLong() != id) {
+                    continue;
+                }
+                if (response.hasNonNull("error")) {
+                    throw new IOException("Codex app-server error: " + response.path("error"));
+                }
+                return response.path("result");
+            }
+            throw new IOException("Codex app-server closed before responding to " + method);
+        }
+
+        void notify(String method, Map<String, Object> params) throws IOException {
+            Map<String, Object> message = new LinkedHashMap<>();
+            message.put("method", method);
+            message.put("params", params);
+            send(message);
+        }
+
+        private void send(Map<String, Object> message) throws IOException {
+            writer.write(ChatAdapterSupport.MAPPER.writeValueAsString(message));
+            writer.newLine();
+            writer.flush();
+        }
+
+        @Override
+        public void close() {
+            try { writer.close(); } catch (IOException ignore) {}
+            process.destroy();
+            try {
+                if (!process.waitFor(250, TimeUnit.MILLISECONDS)) process.destroyForcibly();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                process.destroyForcibly();
+            }
+        }
+    }
+
+    private record HistorySummary(String title, int turnCount) {
+    }
+
+    private record RolloutFile(Path path, long modifiedMillis) {
+    }
+
+    private record RolloutMeta(
+            String sessionId,
+            String title,
+            String workingDirectory,
+            int turnCount,
+            boolean interactive) {
     }
 }
