@@ -919,6 +919,7 @@ jobs:
           exit 1
 
       - name: Verify manual release tag targets this branch commit
+        id: verify_tag
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
@@ -933,6 +934,11 @@ jobs:
             echo "ERROR: ${RELEASE_TAG} already targets ${EXISTING_SHA}, not selected commit ${GITHUB_SHA}." >&2
             echo "Choose a new version; release publication never moves an existing tag." >&2
             exit 1
+          fi
+          if [ -n "${EXISTING_SHA}" ]; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download all build artifacts
@@ -988,15 +994,31 @@ jobs:
           sha256sum -c "${CHECKSUMS[@]}"
           ls -lh
 
-      - name: Publish release
+      # When the tag already exists on GITHUB_SHA (tag push or pre-pushed branch tag),
+      # omit target_commitish so GitHub does not reject GITHUB_TOKEN with 403 when a
+      # feature branch's .github/workflows/* differs from the default branch.
+      - name: Publish release (existing verified tag)
+        if: github.event_name == 'push' || steps.verify_tag.outputs.tag_exists == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
           tag_name: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
-          target_commitish: ${{ github.sha }}
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' && steps.verify_tag.outputs.tag_exists != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          tag_name: ${{ format('v{0}', inputs.version) }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ inputs.prerelease }}
 
   mirror-r2:
     name: Mirror release to R2
