@@ -20,7 +20,7 @@ on:
         type: string
         default: dist-matrix
       dist_spins:
-        description: Comma-separated distribution spins (cli-harness-any, cli-harness-native, local-runtime-cpu, local-runtime-cuda-12.9, cli-only, full, hosted)
+        description: Comma-separated distribution spins (cli-harness-any, cli-harness-native, local-runtime-cpu, local-runtime-cuda-12.9, local-runtime-vulkan, local-runtime-mps, cli-only, full, hosted)
         type: string
         default: cli-harness-any,cli-harness-native
       platforms:
@@ -31,6 +31,14 @@ on:
         description: Comma-separated spin.yaml source dirs (in-repo path or https://repo.git[@ref][#subdir])
         type: string
         default: ''
+      kspin_runtime_artifact:
+        description: Optional dist artifact name from build-dist-spin (when mode=both) to embed as --runtime-dir for embedded v2 spins
+        type: string
+        default: ''
+      build_installers:
+        description: Also generate self-extracting .sh and .ps1 end-user installers alongside .kspin
+        type: boolean
+        default: true
     secrets:
       DL4J_MAVEN_USERNAME:
         required: false
@@ -57,7 +65,7 @@ on:
           - both
         default: dist-matrix
       dist_spins:
-        description: Comma-separated distribution spins (cli-harness-any, cli-harness-native, local-runtime-cpu, local-runtime-cuda-12.9, cli-only, full, hosted)
+        description: Comma-separated distribution spins (cli-harness-any, cli-harness-native, local-runtime-cpu, local-runtime-cuda-12.9, local-runtime-vulkan, local-runtime-mps, cli-only, full, hosted)
         required: false
         type: string
         default: cli-harness-any,cli-harness-native
@@ -71,6 +79,16 @@ on:
         required: false
         type: string
         default: ''
+      kspin_runtime_artifact:
+        description: Optional dist artifact name from build-dist-spin (when mode=both) to embed as --runtime-dir
+        required: false
+        type: string
+        default: ''
+      build_installers:
+        description: Also generate self-extracting .sh and .ps1 end-user installers alongside .kspin
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -96,7 +114,7 @@ jobs:
       - name: Require a GitHub-hosted runner
         if: runner.environment != 'github-hosted'
         run: |
-          echo "::error::Spin build jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
           exit 1
 
       - name: Resolve spin build matrix
@@ -144,6 +162,8 @@ jobs:
             'cli-harness-native': { variant: 'cli-harness', execution: 'native', backendProfile: '', portable: false },
             'local-runtime-cpu': { variant: 'local-runtime', execution: 'java', backendProfile: 'cpu', portable: false },
             'local-runtime-cuda-12.9': { variant: 'local-runtime', execution: 'java', backendProfile: 'cuda-12.9', portable: false },
+            'local-runtime-vulkan': { variant: 'local-runtime', execution: 'java', backendProfile: 'vulkan', portable: false },
+            'local-runtime-mps': { variant: 'local-runtime', execution: 'java', backendProfile: 'cpu-mps', portable: false },
             'cli-only': { variant: 'cli-only', execution: 'java', backendProfile: '', portable: false },
             'full': { variant: 'full', execution: 'java', backendProfile: '', portable: false },
             'hosted': { variant: 'hosted', execution: 'java', backendProfile: '', portable: false },
@@ -169,7 +189,10 @@ jobs:
                 continue;
               }
               for (const platform of rawPlatforms) {
-                if (spec.backendProfile.startsWith('cuda-') && !platform.endsWith('-x86_64')) {
+                if ((spec.backendProfile.startsWith('cuda-') || spec.backendProfile === 'vulkan') && !platform.endsWith('-x86_64')) {
+                  continue;
+                }
+                if (spec.backendProfile === 'cpu-mps' && platform !== 'macosx-arm64') {
                   continue;
                 }
                 distInclude.push({
@@ -216,7 +239,7 @@ jobs:
       - name: Require a GitHub-hosted runner
         if: runner.environment != 'github-hosted'
         run: |
-          echo "::error::Spin build jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
           exit 1
 
       - name: Enable Windows long paths
@@ -344,8 +367,8 @@ jobs:
 
   build-kspin:
     name: Curated .kspin (${{ matrix.id }})
-    needs: plan
-    if: needs.plan.outputs.has_kspin == 'true'
+    needs: [plan, build-dist-spin]
+    if: always() && needs.plan.outputs.has_kspin == 'true' && (needs.build-dist-spin.result == 'success' || needs.build-dist-spin.result == 'skipped')
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     strategy:
@@ -355,12 +378,19 @@ jobs:
       - name: Require a GitHub-hosted runner
         if: runner.environment != 'github-hosted'
         run: |
-          echo "::error::Spin build jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
           exit 1
 
       - name: Checkout
         id: checkout
         uses: actions/checkout@v4
+
+      - name: Download optional embedded Kompile runtime artifact
+        if: inputs.kspin_runtime_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.kspin_runtime_artifact }}
+          path: ${{ runner.temp }}/embedded-runtime-artifact
 
       - name: Set up Temurin JDK 21
         uses: actions/setup-java@v4
@@ -368,15 +398,24 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+          server-id: ${{ env.DL4J_MAVEN_REPOSITORY_ID }}
+          server-username: DL4J_MAVEN_USERNAME
+          server-password: DL4J_MAVEN_PASSWORD
 
       - name: Drop snapshots and Kompile artifacts from the restored Maven cache
         uses: ./.github/actions/prune-maven-cache
 
       - name: Build slim CLI and agent CLI for spin packaging
         shell: bash
+        env:
+          DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}
+          DL4J_MAVEN_PASSWORD: ${{ secrets.DL4J_MAVEN_PASSWORD }}
         run: |
           set -euo pipefail
           mvn -B -ntp -DskipTests -DskipManPages=true \
+            -Dnd4j.version="${ND4J_VERSION}" \
+            -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
             -pl :kompile-cli-harness,:kompile-agent-cli -am \
             clean install
 
@@ -389,11 +428,30 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
           SPIN_SIGNING_KEY: ${{ secrets.SPIN_SIGNING_KEY }}
           SPIN_PUBLIC_KEY: ${{ secrets.SPIN_PUBLIC_KEY }}
+          RUNTIME_ARTIFACT_NAME: ${{ inputs.kspin_runtime_artifact }}
+          BUILD_INSTALLERS: ${{ inputs.build_installers }}
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/kspin-${SPIN_ID}"
           OUT_DIR="${RUNNER_TEMP}/kspin-out-${SPIN_ID}"
           mkdir -p "${WORK_DIR}" "${OUT_DIR}"
+
+          RUNTIME_ARGS=()
+          if [ -n "${RUNTIME_ARTIFACT_NAME}" ] && [ -d "${RUNNER_TEMP}/embedded-runtime-artifact" ]; then
+            RT_EXTRACT="${WORK_DIR}/runtime-extract"
+            mkdir -p "${RT_EXTRACT}"
+            ARCHIVE_TAR="$(find "${RUNNER_TEMP}/embedded-runtime-artifact" -maxdepth 2 -name '*.tar.gz' | head -n 1 || true)"
+            ARCHIVE_ZIP="$(find "${RUNNER_TEMP}/embedded-runtime-artifact" -maxdepth 2 -name '*.zip' | head -n 1 || true)"
+            if [ -n "${ARCHIVE_TAR}" ]; then
+              tar -xzf "${ARCHIVE_TAR}" -C "${RT_EXTRACT}"
+            elif [ -n "${ARCHIVE_ZIP}" ]; then
+              unzip -q "${ARCHIVE_ZIP}" -d "${RT_EXTRACT}"
+            fi
+            RT_ROOT="$(find "${RT_EXTRACT}" -mindepth 1 -maxdepth 2 -type d \( -name 'bin' -o -name 'lib' \) -printf '%h\n' | head -n 1 || true)"
+            if [ -n "${RT_ROOT}" ]; then
+              RUNTIME_ARGS=(--runtime-dir "${RT_ROOT}")
+            fi
+          fi
 
           if [[ "${SPIN_SOURCE}" == https://* ]]; then
             REPO_PART="${SPIN_SOURCE%%#*}"
@@ -419,11 +477,12 @@ jobs:
           fi
           test -f "${AGENT_JAR}"
 
-          "${JAVA_HOME}/bin/java" -jar "${AGENT_JAR}" spin validate "${SRC_DIR}"
+          "${JAVA_HOME}/bin/java" -jar "${AGENT_JAR}" spin validate "${SRC_DIR}" "${RUNTIME_ARGS[@]}"
 
           OUT_FILE="${OUT_DIR}/${SPIN_ID}-${VERSION}.kspin"
-          BUILD_ARGS=(spin build "${SRC_DIR}" -o "${OUT_FILE}")
+          BUILD_ARGS=(spin build "${SRC_DIR}" -o "${OUT_FILE}" "${RUNTIME_ARGS[@]}")
           VALIDATE_ARGS=(spin validate "${OUT_FILE}")
+          INSTALLER_TRUST_ARGS=()
           if [ -n "${SPIN_SIGNING_KEY}" ]; then
             printf '%s\n' "${SPIN_SIGNING_KEY}" > "${WORK_DIR}/publisher.pem"
             chmod 600 "${WORK_DIR}/publisher.pem"
@@ -432,22 +491,32 @@ jobs:
           if [ -n "${SPIN_PUBLIC_KEY}" ]; then
             printf '%s\n' "${SPIN_PUBLIC_KEY}" > "${WORK_DIR}/publisher-pub.pem"
             VALIDATE_ARGS+=(--trusted-key "${WORK_DIR}/publisher-pub.pem")
+            if [ -n "${SPIN_SIGNING_KEY}" ]; then
+              INSTALLER_TRUST_ARGS=(--trusted-key "${WORK_DIR}/publisher-pub.pem" --signature "${OUT_FILE}.sig")
+            fi
           fi
 
           "${JAVA_HOME}/bin/java" -jar "${AGENT_JAR}" "${BUILD_ARGS[@]}"
           "${JAVA_HOME}/bin/java" -jar "${AGENT_JAR}" "${VALIDATE_ARGS[@]}"
-          (cd "${OUT_DIR}" && sha256sum "$(basename "${OUT_FILE}")" > "$(basename "${OUT_FILE}").sha256")
 
+          if [ "${BUILD_INSTALLERS}" = "true" ]; then
+            "${JAVA_HOME}/bin/java" -jar "${AGENT_JAR}" spin bundle-installer "${OUT_FILE}" \
+              --format sh -o "${OUT_DIR}/${SPIN_ID}-${VERSION}-installer.sh" "${INSTALLER_TRUST_ARGS[@]}"
+            "${JAVA_HOME}/bin/java" -jar "${AGENT_JAR}" spin bundle-installer "${OUT_FILE}" \
+              --format ps1 -o "${OUT_DIR}/${SPIN_ID}-${VERSION}-installer.ps1" "${INSTALLER_TRUST_ARGS[@]}"
+          fi
+
+          (cd "${OUT_DIR}" && sha256sum * > SHA256SUMS.txt && sha256sum "$(basename "${OUT_FILE}")" > "$(basename "${OUT_FILE}").sha256")
+
+          echo "out_dir=${OUT_DIR}" >> "${GITHUB_OUTPUT}"
           echo "bundle=${OUT_FILE}" >> "${GITHUB_OUTPUT}"
           echo "checksum=${OUT_FILE}.sha256" >> "${GITHUB_OUTPUT}"
 
-      - name: Upload .kspin bundle
+      - name: Upload .kspin bundle and installers
         uses: actions/upload-artifact@v4
         with:
           name: kspin-${{ matrix.id }}
-          path: |
-            ${{ steps.kspin.outputs.bundle }}
-            ${{ steps.kspin.outputs.checksum }}
+          path: ${{ steps.kspin.outputs.out_dir }}/*
           if-no-files-found: error
           retention-days: 14
 

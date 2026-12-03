@@ -95,6 +95,7 @@ on:
         options:
           - cli
           - cli-harness
+          - local-runtime
           - full
           - both
         default: cli
@@ -182,6 +183,10 @@ jobs:
             VERSION="${INPUT_VERSION}"
             if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ]; then
               NATIVE_VARIANT="cli-harness"
+            fi
+            if [ "${INPUT_DISTRIBUTION}" = "local-runtime" ] && [ "${INPUT_EXECUTION}" != "java" ]; then
+              echo "ERROR: distribution=local-runtime is a JVM companion overlay; dispatch it with execution=java." >&2
+              exit 2
             fi
             JAVA_VARIANTS="${INPUT_JAVA_VARIANTS//[[:space:]]/}"
             if [ -n "${JAVA_VARIANTS}" ]; then
@@ -411,6 +416,9 @@ jobs:
         run: |
           if [ "${VARIANT}" = "cli-harness" ]; then
             mvn -B -ntp -DskipTests \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
               -pl :kompile-cli-harness,:kompile-app-chat-harness,:kompile-cli-remote -am \
               clean install
           else
@@ -423,7 +431,7 @@ jobs:
           fi
 
       - name: Test Windows direct-provider model discovery
-        if: steps.platform.outputs.selected == 'true' && matrix.os_id == 'windows'
+        if: steps.platform.outputs.selected == 'true' && matrix.os_id == 'windows' && needs.plan.outputs.native_variant != 'cli-harness'
         shell: bash
         run: |
           mvn -B -ntp -pl :kompile-cli-main \

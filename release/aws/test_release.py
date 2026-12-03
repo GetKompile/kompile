@@ -2300,8 +2300,8 @@ class GithubWorkflowParityTest(unittest.TestCase):
         calling is checked too. Comment lines are removed from the text.
         """
         workflows = REPOSITORY / ".github" / "workflows"
-        pending = ["release.yml", "publish-release.yml", "publish-external-aws-release.yml",
-                   "release-contracts.yml"]
+        pending = ["release.yml", "build-spins.yml", "publish-release.yml",
+                   "publish-external-aws-release.yml", "release-contracts.yml"]
         reached = {}
         while pending:
             name = pending.pop()
@@ -2348,11 +2348,30 @@ class GithubWorkflowParityTest(unittest.TestCase):
                     f"{name}:{job} must start with the GitHub-hosted runner guard",
                 )
 
+    def test_release_workflow_job_needs_reference_defined_jobs(self):
+        for name, (_, jobs) in self.release_workflows().items():
+            for job, body in jobs.items():
+                match = re.search(r"^    needs:[ \t]*(.+)$", body, re.M)
+                if not match:
+                    continue
+                raw = match.group(1).strip()
+                if raw.startswith("[") and raw.endswith("]"):
+                    referenced = [item.strip() for item in raw[1:-1].split(",") if item.strip()]
+                else:
+                    referenced = [raw]
+                for target in referenced:
+                    self.assertIn(
+                        target,
+                        jobs,
+                        f"{name}:{job} needs undefined job {target!r} (defined: {sorted(jobs)})",
+                    )
+
     def test_release_windows_checkouts_enable_long_paths(self):
         # Tracked paths pass Windows MAX_PATH, so a Windows checkout without
         # core.longpaths fails before the build starts.
         windows_jobs = {
             ("release.yml", "build"),
+            ("build-spins.yml", "build-dist-spin"),
             ("build-java-distributions.yml", "build"),
             ("build-java-distributions.yml", "variant"),
             ("build-native-windows-x86_64.yml", "build-nd4j-native"),
@@ -3315,11 +3334,27 @@ esac
                     completed.stdout,
                 )
 
+        # local-runtime dispatches cleanly as a JVM companion overlay, and rejects native.
+        completed, outputs, count = plan(
+            INPUT_EXECUTION="java", INPUT_DISTRIBUTION="local-runtime",
+            INPUT_PLATFORMS="linux-x86_64,macosx-arm64", INPUT_PUBLISH="false",
+        )
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual(
+            {"version": "1.2.3", "native_variant": "cli-only", "java_distribution": "local-runtime",
+             "java_platforms": "linux-x86_64,macosx-arm64", "java_variants": ""},
+            outputs,
+        )
+
         for inputs, message in (
             ({"INPUT_JAVA_VARIANTS": "all", "INPUT_PUBLISH": "true"},
              "ERROR: java_variants builds distributions into R2 only; dispatch it with publish=false."),
             ({"INPUT_JAVA_VARIANTS": "linux-x86_64-avx2;id"},
              "ERROR: invalid java_variants: linux-x86_64-avx2;id"),
+            ({"INPUT_EXECUTION": "native", "INPUT_DISTRIBUTION": "local-runtime"},
+             "ERROR: distribution=local-runtime is a JVM companion overlay; dispatch it with execution=java."),
+            ({"INPUT_EXECUTION": "both", "INPUT_DISTRIBUTION": "local-runtime"},
+             "ERROR: distribution=local-runtime is a JVM companion overlay; dispatch it with execution=java."),
         ):
             with self.subTest(**inputs):
                 completed, outputs, count = plan(**inputs)
@@ -4236,7 +4271,12 @@ class CliHarnessDistributionTest(unittest.TestCase):
         self.assertIn("kompile-app-chat-harness", rel_wf)
         self.assertIn("cli-harness-native", spins_wf)
         self.assertIn("cli-harness-any", spins_wf)
+        self.assertIn("local-runtime-vulkan", spins_wf)
+        self.assertIn("local-runtime-mps", spins_wf)
+        self.assertIn("needs: [plan, build-dist-spin]", spins_wf)
         self.assertIn("runner.environment != 'github-hosted'", spins_wf)
+        self.assertIn("local-runtime", rel_wf)
+        self.assertIn("needs.plan.outputs.native_variant != 'cli-harness'", rel_wf)
         self.assertIn("cli-harness", install_sh)
         self.assertIn("local-runtime", install_sh)
 
