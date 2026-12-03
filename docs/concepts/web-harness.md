@@ -174,6 +174,7 @@ The Web Harness shares its slash-command catalog and parsers directly with termi
 - [The CLI Harness (TUI, Navigation & Configuration)](./cli-harness.md) — Terminal UI layout, menu navigation, `/ui` presets, and `kompile configure`
 - [Why Kompile Is Opinionated](./opinionated-harness.md) — The shared harness model behind both CLI and Web
 - [Import & Resume](./import-and-resume.md) — Importing external CLI/IDE histories and cross-agent resume
+- [Peers & Sources](./peers-and-sources.md) — Multi-machine TLS peers, blob stores, GitHub Releases, and the `/#/sources` tab
 - [Subagents & Orchestration](./subagents.md) — Durable subagents, admission caps, and failover
 - [Cost & Quota Estimation](./cost-estimation.md) — `/cost`, `/usage`, and session metrics
 - [App Persona Boundary](../architecture/app-persona-boundary.md) — How `:8080`, `:8081`, and `:8082` stay isolated
