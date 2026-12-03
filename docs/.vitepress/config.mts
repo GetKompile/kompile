@@ -113,6 +113,7 @@ export default defineConfig({
           { text: 'Why Kompile Is Opinionated', link: '/concepts/opinionated-harness' },
           { text: 'CLI Harness (TUI & Config)', link: '/concepts/cli-harness' },
           { text: 'Web Harness', link: '/concepts/web-harness' },
+          { text: 'Embeddable Mobile Harness (C ABI)', link: '/concepts/mobile-embeddable-harness' },
           { text: 'Import & Resume', link: '/concepts/import-and-resume' },
           { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
           { text: 'Persistent Memory', link: '/concepts/memory' },
