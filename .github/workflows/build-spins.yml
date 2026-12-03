@@ -412,7 +412,7 @@ jobs:
           DL4J_MAVEN_PASSWORD: ${{ secrets.DL4J_MAVEN_PASSWORD }}
         run: |
           set -euo pipefail
-          mvn -B -ntp -DskipTests -Dmaven.test.skip=true -Dkompile.skip.nd4j.backend=true -DskipManPages=true \
+          mvn -B -ntp -DskipTests -Dkompile.skip.nd4j.backend=true -DskipManPages=true \
             -Dnd4j.version="${ND4J_VERSION}" \
             -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
             -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
