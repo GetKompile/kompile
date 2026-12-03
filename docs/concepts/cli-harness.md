@@ -228,6 +228,8 @@ kompile chat --prompt "Summarize uncommitted changes" --output-format stream-jso
 
 ## Related guides
 
+- [How the Chat REPL Works](./chat-repl.md) — Internal REPL architecture: input routing, async turn ownership, message queueing, and `.pending-events.json`
+- [Edit Coordinator & Message Bus](./edit-coordinator-message-bus.md) — File-based multi-agent locking, durable mailboxes, wakes, and `CoordinationMessageMandate`
 - [CLI vs. Web Harness](../getting-started/cli-vs-web.md) — Side-by-side getting-started guide for picking terminal vs. browser
 - [The Web Harness](./web-harness.md) — Companion architecture deep dive for `kompile chat --web`
 - [Slash Commands (`/`)](../cli/slash-commands.md) — Complete reference of every `/` command
