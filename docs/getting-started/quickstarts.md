@@ -1,6 +1,6 @@
 # Quickstarts by Audience
 
-Pick the guide that matches the coding agent or inference provider you already use. Every path starts from the same zero-flag Kompile CLI install and gives you Kompile's managed tools, persistent memory, policy enforcer, judge, subagent orchestration, and cost/quota tracking.
+Pick the guide that matches the coding agent or inference provider you already use. Every path starts from the same zero-flag Kompile CLI install and gives you Kompile's managed tools, persistent memory, policy enforcer, judge, subagent orchestration, and cost/quota tracking — usable in either the terminal (`kompile chat`) or the browser ([CLI vs. Web Harness](./cli-vs-web.md)).
 
 ## Install Kompile first (all audiences)
 
