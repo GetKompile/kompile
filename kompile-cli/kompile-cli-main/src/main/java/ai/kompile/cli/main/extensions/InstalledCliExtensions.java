@@ -63,6 +63,10 @@ public final class InstalledCliExtensions {
         return new ProcessExtensionStore(Info.homeDirectory().toPath().resolve("extensions"), new ObjectMapper());
     }
 
+    public static ExtensionJarStore jarStore() {
+        return new ExtensionJarStore(Info.homeDirectory().toPath().resolve("extensions"));
+    }
+
     public static CliExtensionCatalog discover() {
         List<CliExtension> compiled = CliExtensionDiscovery.providers();
         if (!isLocalRuntimePresent()) {

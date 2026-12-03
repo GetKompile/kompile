@@ -16,10 +16,14 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import picocli.CommandLine;
 
 import java.io.PrintWriter;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.CodeSource;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.function.Supplier;
@@ -41,19 +45,27 @@ public final class ExtensionCommand implements Callable<Integer> {
 
     private final Supplier<CliExtensionCatalog> catalogSupplier;
     private final Supplier<ProcessExtensionStore> storeSupplier;
+    private final Supplier<ExtensionJarStore> jarStoreSupplier;
 
     public ExtensionCommand() {
-        this(InstalledCliExtensions::discover, InstalledCliExtensions::store);
+        this(InstalledCliExtensions::discover, InstalledCliExtensions::store, InstalledCliExtensions::jarStore);
     }
 
     public ExtensionCommand(Supplier<CliExtensionCatalog> catalogSupplier) {
-        this(catalogSupplier, InstalledCliExtensions::store);
+        this(catalogSupplier, InstalledCliExtensions::store, InstalledCliExtensions::jarStore);
     }
 
     public ExtensionCommand(Supplier<CliExtensionCatalog> catalogSupplier,
                             Supplier<ProcessExtensionStore> storeSupplier) {
-        this.catalogSupplier = java.util.Objects.requireNonNull(catalogSupplier, "catalogSupplier");
-        this.storeSupplier = java.util.Objects.requireNonNull(storeSupplier, "storeSupplier");
+        this(catalogSupplier, storeSupplier, InstalledCliExtensions::jarStore);
+    }
+
+    public ExtensionCommand(Supplier<CliExtensionCatalog> catalogSupplier,
+                            Supplier<ProcessExtensionStore> storeSupplier,
+                            Supplier<ExtensionJarStore> jarStoreSupplier) {
+        this.catalogSupplier = Objects.requireNonNull(catalogSupplier, "catalogSupplier");
+        this.storeSupplier = Objects.requireNonNull(storeSupplier, "storeSupplier");
+        this.jarStoreSupplier = Objects.requireNonNull(jarStoreSupplier, "jarStoreSupplier");
     }
 
     @Override
@@ -92,19 +104,19 @@ public final class ExtensionCommand implements Callable<Integer> {
     }
 
     @CommandLine.Command(name = "install", mixinStandardHelpOptions = true,
-            description = "Trust and install a process-extension directory, .zip archive, https:// URL, or packaged extension from --from-source. No code runs during installation.")
+            description = "Trust and install a process-extension directory/.zip, a drop-in SPI .jar (JVM mode), https:// URL, or packaged extension from --from-source. No code runs during installation.")
     static final class Install implements Callable<Integer> {
         @CommandLine.ParentCommand private ExtensionCommand parent;
         @CommandLine.Parameters(index = "0", arity = "0..1", paramLabel = "SOURCE",
-                description = "Local directory, .zip archive, https:// / file:// URL, or artifact id/name when --from-source is set.")
+                description = "Local directory, .zip archive, SPI .jar file, https:// / file:// URL, or artifact id/name when --from-source is set.")
         private String source;
         @CommandLine.Option(names = "--from-source", paramLabel = "NAME",
                 description = "Configured Kompile source name (blob-store/S3, github-releases, or local-dir) to download & verify the extension from.")
         private String fromSource;
-        @CommandLine.Option(names = "--replace", description = "Select a new immutable version of an already installed id.")
+        @CommandLine.Option(names = "--replace", description = "Replace an existing extension JAR or select a new immutable version of an already installed process extension.")
         private boolean replace;
         @CommandLine.Option(names = "--sha256", paramLabel = "HEX",
-                description = "Expected SHA-256 hex digest when installing from a .zip file or URL.")
+                description = "Expected SHA-256 hex digest when installing from a .zip/.jar file or URL.")
         private String sha256;
 
         @Override public Integer call() throws Exception {
@@ -124,7 +136,21 @@ public final class ExtensionCommand implements Callable<Integer> {
             }
             if (source == null || source.isBlank()) {
                 throw new IllegalArgumentException(
-                        "Provide a local directory, .zip archive, https:// URL, or --from-source <source-name> [extension-id].");
+                        "Provide a local directory, .zip archive, SPI .jar file, https:// URL, or --from-source <source-name> [extension-id].");
+            }
+            if (ExtensionJarStore.isJarSource(source)) {
+                ExtensionJarStore jarStore = parent.jarStoreSupplier.get();
+                ExtensionJarStore.InstalledJar installed = jarStore.install(source, sha256, replace);
+                PrintWriter out = parent.spec.commandLine().getOut();
+                out.println("Installed extension JAR " + installed.fileName()
+                        + " (providers: " + String.join(", ", installed.providers()) + ")"
+                        + " into " + jarStore.jarsDirectory()
+                        + "; available in new JVM sessions.");
+                if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) {
+                    out.println("Note: drop-in SPI JARs auto-load on the JVM launcher (cli-harness-any / kompile.sh / kompile.cmd). "
+                            + "GraalVM native binaries require a process extension package (extension.json with kind: \"jar\").");
+                }
+                return 0;
             }
             try (ProcessExtensionSourceResolver.ResolvedPackage resolved =
                          ProcessExtensionSourceResolver.resolve(source, sha256)) {
@@ -164,16 +190,51 @@ public final class ExtensionCommand implements Callable<Integer> {
     }
 
     @CommandLine.Command(name = "remove", mixinStandardHelpOptions = true,
-            description = "Deactivate a process extension; immutable payloads are retained for running sessions.")
+            description = "Deactivate a process extension or remove a drop-in extension JAR from ~/.kompile/extensions/jars/.")
     static final class Remove implements Callable<Integer> {
         @CommandLine.ParentCommand private ExtensionCommand parent;
         @CommandLine.Parameters(index = "0", paramLabel = "ID") private String id;
         @Override public Integer call() throws Exception {
-            boolean removed = parent.storeSupplier.get().remove(id);
-            parent.spec.commandLine().getOut().println(removed ? "Deactivated process extension " + id
-                    : "Process extension is not installed: " + id);
-            return removed ? 0 : 2;
+            boolean removedProcess = false;
+            try {
+                removedProcess = parent.storeSupplier.get().remove(id);
+            } catch (IllegalArgumentException ignored) {
+                // Identifiers with dots/uppercase (e.g., JAR filenames, descriptor IDs, provider FQCNs) target JAR extensions.
+            }
+            if (removedProcess) {
+                parent.spec.commandLine().getOut().println("Deactivated process extension " + id);
+                return 0;
+            }
+            Path codeSourceJar = resolveLoadedExtensionJar(parent.catalogSupplier, id);
+            Optional<String> removedJar = parent.jarStoreSupplier.get().remove(id, codeSourceJar);
+            if (removedJar.isPresent()) {
+                parent.spec.commandLine().getOut().println(
+                        "Removed extension JAR " + removedJar.get() + "; takes effect in new JVM sessions.");
+                return 0;
+            }
+            parent.spec.commandLine().getOut().println("Extension is not installed: " + id);
+            return 2;
         }
+    }
+
+    private static Path resolveLoadedExtensionJar(Supplier<CliExtensionCatalog> catalogSupplier, String id) {
+        if (id == null || id.isBlank()) {
+            return null;
+        }
+        try {
+            CliExtensionCatalog catalog = catalogSupplier.get();
+            for (CliExtension ext : catalog.extensions()) {
+                if (id.equals(catalog.descriptorOf(ext).id())) {
+                    CodeSource cs = ext.getClass().getProtectionDomain().getCodeSource();
+                    if (cs != null && cs.getLocation() != null && "file".equalsIgnoreCase(cs.getLocation().getProtocol())) {
+                        return Path.of(cs.getLocation().toURI());
+                    }
+                }
+            }
+        } catch (URISyntaxException | RuntimeException ignored) {
+            // Fall back to filename / provider matching inside ExtensionJarStore.
+        }
+        return null;
     }
 
     @CommandLine.Command(name = "inspect", mixinStandardHelpOptions = true,

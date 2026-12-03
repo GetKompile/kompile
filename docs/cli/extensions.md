@@ -11,7 +11,7 @@ Kompile provides several extension points depending on whether you want to ship 
 | Mechanism | Best for | Language / Format | Scope & Precedence | How it's managed |
 | --- | --- | --- | --- | --- |
 | **Process Extension Packages** | Distributable CLI subcommands + MCP tools (any language, works in native CLI without a plugin JVM) | `extension.json` + executable or runnable JAR | User (`~/.kompile/extensions/packages/`) | `kompile extension` / `/extension` |
-| **Java Plugin SPI** (`kompile-cli-plugin-api`, `kompile-cli-tool-api`) | Trusted in-process Java commands & tools — drop-in `.jar` on JVM (`cli-harness-any`) or compiled into custom native images | Physical `.jar` + `ServiceLoader` | User (`~/.kompile/extensions/jars/`), Dist (`<dist>/lib/extensions/`), or build classpath | Drop `.jar` into folder (`KOMPILE_NO_EXTENSION_JARS=1` to bypass) + `kompile extension` |
+| **Java Plugin SPI** (`kompile-cli-plugin-api`, `kompile-cli-tool-api`) | Trusted in-process Java commands & tools — drop-in `.jar` on JVM (`cli-harness-any`) or compiled into custom native images | Physical `.jar` + `ServiceLoader` | User (`~/.kompile/extensions/jars/`), Dist (`<dist>/lib/extensions/`), or build classpath | `kompile extension install <file.jar>` / `remove <jar>` (`KOMPILE_NO_EXTENSION_JARS=1` to bypass) |
 | **Custom MCP Servers** | Existing third-party or remote MCP servers (stdio, HTTP, SSE) | Any MCP server | User (`~/.kompile/config/mcp-servers.json`) < Project (`.mcp.json`) | `kompile mcp add\|list\|disable\|remove` |
 | **Declarative Custom Tools** | Lightweight bash or HTTP tools without writing an MCP server | JSON files | User (`~/.kompile/tools/`) < Project (`.kompile/tools/`) | Drop `.json` files + `activate_tools(["custom"])` |
 | **Skills & Roles** | Reusable workflows, prompt templates, and agent personas | Markdown + YAML frontmatter / JSON | Bundled < Provider dirs < User (`~/.kompile/`) < Project (`.kompile/`) | `/skills`, `/roles`, `skill_manager`, `role_manager` |
@@ -98,7 +98,7 @@ Place `extension.json` (max 1 MiB) at the root of the directory or `.zip` archiv
 
 ## 2. Java Plugin SPI (`kompile-cli-plugin-api` & `kompile-cli-tool-api`)
 
-For trusted in-process Java extensions — either **dropped in as physical `.jar` files** on JVM installs (`~/.kompile/extensions/jars/*.jar` or `<dist>/lib/extensions/*.jar`, auto-loaded by `kompile.sh` / `kompile.cmd`, bypassable with `KOMPILE_NO_EXTENSION_JARS=1`) or **compiled into custom builds / GraalVM native images** — Kompile provides two lightweight SPI modules with no dependency on `kompile-cli-main`, graph engines, or JNI:
+For trusted in-process Java extensions — either **installed as physical `.jar` files** (`kompile extension install <file.jar>` / `remove <jar>` into `~/.kompile/extensions/jars/`, or bundled in `<dist>/lib/extensions/*.jar`, auto-loaded by `kompile.sh` / `kompile.cmd`, bypassable with `KOMPILE_NO_EXTENSION_JARS=1`) or **compiled into custom builds / GraalVM native images** — Kompile provides two lightweight SPI modules with no dependency on `kompile-cli-main`, graph engines, or JNI:
 
 - **`kompile-cli-plugin-api`** (JDK + Picocli only):
   - `CliExtension` — `ServiceLoader` entry point supplying a `CliExtensionDescriptor` and optional Picocli subcommands.
