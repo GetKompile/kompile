@@ -142,6 +142,7 @@ Every session is persisted in `~/.kompile/conversations/` as a portable source o
 
 ## Where to go next
 
+- [Standard Daily Workflow](./daily-workflow.md) — How to initialize a project, observe quota & costs, create skills via `skill_manager`, stage edits with `draft`, and rein in subagents
 - [CLI vs. Web Harness](./cli-vs-web.md) — Choose between terminal and browser (or use both)
 - [Quickstarts by Audience](./quickstarts.md) — Vendor-specific setup for Codex, Claude, Antigravity (`agy`), GitHub Copilot, OpenCode, OpenRouter, Fireworks, Together, and Local Models
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md) — Deep dive into the harness philosophy
