@@ -1,6 +1,6 @@
 # Model Management
 
-Kompile provides commands for downloading, converting, and managing ML models.
+Kompile provides commands for downloading, converting, and managing ML models. For first-party local LLM serving (`kompile local-models`), the **`local-runtime`** companion extension, lease-pooled GPU protection, and `kompile-peer` sharing, see **[Local Models & `local-runtime`](../local-models/README.md)**.
 
 ## Model commands
 

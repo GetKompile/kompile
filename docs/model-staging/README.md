@@ -1,6 +1,6 @@
 # Model Staging
 
-A model lifecycle service that handles the path from raw HuggingFace weights to production-ready deployment. Runs as a REST API on port 8090 with its own Angular UI, or as a CLI tool.
+A model lifecycle service that handles the path from raw HuggingFace weights to production-ready deployment. Runs as a REST API on port 8090 with its own Angular UI, or as a CLI tool. For lightweight CLI-first local model serving and the **`local-runtime`** companion overlay, see **[Local Models & `local-runtime`](../local-models/README.md)**.
 
 ## The staging pipeline
 
