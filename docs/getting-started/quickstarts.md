@@ -20,13 +20,15 @@ See [Installation & Updates](./installation.md) for the `stable` channel, full p
 
 ## Coding Agents & Subscriptions
 
-Already live in Codex, Claude Code, or Antigravity? Run them inside Kompile's managed harness or wire Kompile's MCP tool server into your existing setup.
+Already live in Codex, Claude Code, Antigravity, GitHub Copilot, or OpenCode? Run them inside Kompile's managed harness or wire Kompile's MCP tool server into your existing setup. *(Note: Gemini CLI is retired — Antigravity (`agy`) is the Gemini CLI route in Kompile.)*
 
 | Audience | Recommended Entry Point | Credential / Auth | What Kompile Adds |
 |---|---|---|---|
 | **[Codex](./codex.md)** | `kompile chat --provider openai --auth oauth` or `--mode passthrough --agent codex` | ChatGPT subscription OAuth (`kompile auth login openai --oauth`) or OpenAI API key | Responses API + `prompt_cache_key`, live `codex app-server` model discovery, non-destructive `-c` MCP injection, enforcer/judge/subagents |
 | **[Claude](./claude.md)** | `kompile chat --provider anthropic --auth native` or `--auth api-key` | `claude setup-token` (`kompile auth login anthropic --oauth`) or `ANTHROPIC_API_KEY` | Pre-configured `PreToolUse` / `Stop` hooks, `.mcp.json` injection, Anthropic prompt-cache retention (`long`/`short`/`none`), named account switching |
-| **[Antigravity (`agy`)](./antigravity.md)** | `kompile chat --provider gemini --auth native` or `--mode passthrough --agent agy` | Antigravity's Google login (`kompile auth login agy` via `agy acp --login`) | Long-lived `agy acp` transport, native tool guard redirecting file/shell/search to `mcp_kompile_*`, shared `~/.gemini/config/mcp_config.json`, compaction reload |
+| **[Antigravity (`agy`)](./antigravity.md)** | `kompile chat --provider gemini --auth native` or `--mode passthrough --agent agy` | Antigravity's Google login (`kompile auth login agy` via `agy acp --login`) | Replaces retired Gemini CLI; long-lived `agy acp` transport, native tool guard redirecting file/shell/search to `mcp_kompile_*`, shared `~/.gemini/config/mcp_config.json`, compaction reload |
+| **[GitHub Copilot](./github-copilot.md)** | `kompile chat --provider github-copilot --model <model>` | Device-code OAuth (`kompile auth login github-copilot`, supports `--enterprise-domain`) | Multi-family Copilot routing (GPT/Codex Responses, Claude Messages, Gemini, Grok) under one subscription + live catalog discovery |
+| **[OpenCode](./opencode.md)** | `kompile chat --provider opencode` or `--mode passthrough --agent opencode` | Native `opencode auth` (`kompile auth login opencode`) or Kompile-managed OpenCode API key | `opencode/` Console vs `opencode-go/` subscription meters in `/usage`, `OPENCODE_CONFIG_CONTENT` Kompile-only worker tool surface |
 
 ## Inference Routers & Open-Weight APIs
 
@@ -37,6 +39,24 @@ Bring an API key from a router or fast open-weight host and run Kompile's native
 | **[OpenRouter](./openrouter.md)** | `kompile chat --provider openrouter --model <org/model>` | `kompile auth login openrouter` or `OPENROUTER_API_KEY` | Live `/v1/models` catalog, routed prompt caching + session affinity header, live `/usage` key telemetry, single-key multi-model workflows & judges |
 | **[Fireworks AI](./fireworks.md)** | `kompile chat --provider fireworks --model <model>` | **Managed store only**: `kompile auth login fireworks` (`--stdin` / `--from-env`) | Live `/inference/v1/models` catalog, fast open-weight coding loops, low-latency parallel `multi_task` / `quorum_task` workers & background judges |
 | **[Together AI](./together.md)** | `kompile chat --provider together --model <model>` | **Managed store only**: `kompile auth login together` (`--stdin` / `--from-env`) | Live `/v1/models` catalog, cost-effective open-weight reasoning/coding models, mixed-fleet workflow teams with frontier leads |
+
+---
+
+## `resolve_model` & Subagent Tiering Cheat Sheet
+
+Every Kompile agent uses **`resolve_model`** (`action=providers|families|models`) before launching subagents (`task`, `multi_task`, `quorum_task`). `resolve_model` never runs a model turn or guesses credentials, keeps your vendor of choice whenever it hosts the requested model family (`ModelRouting`), and **automatically omits any model banned by `/subagent-config`**.
+
+> [!WARNING]
+> **Golden rule for subagents:** Never make top-tier models like **Opus** (`*opus*`) or **Fable** (`*fable*`) — or **Astra** / **Neon** — a subagent unless you are sure of the cost. Reserve frontier models for your main lead thread and pin fast, economical worker models in `~/.kompile/config/subagent-config.json` (remembering that subagents never silently borrow the parent chat's Kompile-managed credential).
+
+| Vendor / Harness | Recommended Main Agent | Recommended Subagent Worker | Recommended `/subagent-config ban` |
+|---|---|---|---|
+| **OpenAI / Codex** | **`gpt-6-astra`** / **`gpt-6.2-sol`** / **`gpt-5.6-sol`** | **`gpt-5.6-luna`** (always use Luna for workers) | `*astra*`, `*opus*`, `*fable*` |
+| **Claude / Anthropic** | **Opus**, **Fable**, or **Sonnet** | **Sonnet** or **Haiku** | `*opus*`, `*fable*`, `*mythos*` |
+| **Antigravity (`agy`) / Gemini** | **`gemini-4-neon`** (or Argon / Carbon) | **`gemini-4-hydrogen`** (or Flash; via Gemini API key or business login) | `*neon*`, `*opus*`, `*fable*`, `*astra*` |
+| **GitHub Copilot** | **`gpt-5.6-sol`** or **Sonnet** | **`gpt-5.6-luna`** or **Haiku** / **Flash** | `*opus*`, `*fable*`, `*astra*`, `*neon*` |
+| **OpenCode** | Preferred lead model | `opencode-go/<model>` (subscription) or fast `opencode/<model>` | `*opus*`, `*fable*`, `*astra*`, `*neon*` |
+| **OpenRouter / Fireworks / Together** | Frontier lead (or fast coding model) | Dedicated low-cost open-weight workers (`deepseek`, `Qwen`, etc.) | `*opus*`, `*fable*`, `*astra*`, `*neon*` |
 
 ---
 

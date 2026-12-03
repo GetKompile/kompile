@@ -92,6 +92,46 @@ When you also run a Kompile server (`kompile project open .`), pass `--url http:
 
 ---
 
+## How `resolve_model` works with OpenAI / Codex
+
+Before delegating to a subagent (`task`, `multi_task`, or `quorum_task`), Kompile agents call **`resolve_model`** — a read-only discovery tool that never runs a model turn, never logs in, and never falls back to another account:
+
+- **`resolve_model action=providers`**: Shows `openai` with both `api-key` and `oauth` (ChatGPT / Codex Responses) authentication routes.
+- **`resolve_model action=families`**: Shows that `gpt-*`, `o1-*`, `o3-*`, `o4-*`, `chatgpt-*`, and `codex-*` belong to first-party owner `openai` (with `github-copilot` and `openrouter` as secondary hosts).
+- **`resolve_model action=models provider=openai authentication_method=oauth [query=<substring>]`**: Queries `codex app-server` live, **automatically omits any model banned by `/subagent-config`**, and returns ready-to-copy `taskArguments`.
+
+When a delegation names a `gpt-*` / `codex-*` model without an explicit `provider`, `ModelRouting` keeps your active OpenAI route (whether `oauth` or `api-key`), or routes deterministically to first-party `openai` if another provider is active and `openai` is configured. Note that `gpt-6-astra` and the `gpt-6-sol` family automatically use the OpenAI Responses protocol for function calling.
+
+---
+
+## Recommended subagent configuration (`/subagent-config`)
+
+> [!IMPORTANT]
+> **For OpenAI, always use Luna (`gpt-5.6-luna`) for subagent workers, with Astra (`gpt-6-astra` / `gpt-6.2-astra`) or Sol (`gpt-6.2-sol` / `gpt-6.1-sol` / `gpt-5.6-sol`) as the main agent.**
+> Never make top-tier frontier models like **Astra**, **Opus**, or **Fable** a subagent unless you are sure of the cost — `gpt-6-astra` ($8–$10/M input, $40–$50/M output) multiplies rapidly across parallel workers.
+
+| Role | Recommended Model | Why |
+|---|---|---|
+| **Main agent (lead)** | **`gpt-6-astra` / `gpt-6.2-astra`** or **`gpt-6.2-sol` / `gpt-5.6-sol`** | Deep planning, architectural reasoning, and synthesis on the primary thread |
+| **Subagent workers** | **`gpt-5.6-luna`** | Fast, economical execution for exploration, diffs, tests, and parallel fan-out |
+| **Banned from subagents** | `*astra*`, `*opus*`, `*fable*`, `*neon*` | Prevents accidental frontier spend in `multi_task` / `quorum_task` |
+
+Subagents **never silently borrow the parent chat's Kompile-managed credential** — pin the credential name from `kompile auth list openai-codex` (or `openai`) in `/subagent-config route`:
+
+```text
+/subagent-config ban *astra*
+/subagent-config ban *opus*
+/subagent-config ban *fable*
+/subagent-config route openai/gpt-5.6-luna auth=oauth credential=default
+/subagent-config per-session 4
+/subagent-config budget 500000
+/subagent-config preload-tools read,grep,glob,edit,write,bash
+```
+
+Everything is saved in `~/.kompile/config/subagent-config.json`. Once banned, `resolve_model` omits those models and `SubagentAdmission` refuses any dispatch requesting them.
+
+---
+
 ## What Kompile adds for Codex workflows
 
 - **Prompt cache affinity**: Automatically sets OpenAI `prompt_cache_key` (`ProviderPromptCacheCapabilities`) so multi-turn sessions maximize prefix cache hits.
