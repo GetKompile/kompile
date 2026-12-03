@@ -119,6 +119,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Coding Tools Overview', link: '/coding/' },
+          { text: 'Languages & Required Tools', link: '/coding/languages' },
           { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' },
           { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
           { text: 'File Context, Notes & Activity', link: '/coding/file-context' }
