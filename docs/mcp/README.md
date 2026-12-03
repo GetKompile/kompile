@@ -1,6 +1,9 @@
 # MCP Integration
 
-Kompile exposes its full tool set to any MCP-compatible agent (Claude Code, Codex, Gemini Code Assist, Qwen, OpenCode) via the Model Context Protocol. Two transport modes are supported.
+Kompile exposes its full tool set to any MCP-compatible agent (Claude Code, Codex, Antigravity `agy`, Qwen, OpenCode) via the Model Context Protocol.
+
+> [!TIP]
+> **Looking for how Kompile's MCP server works internally** — stdio vs. shared Unix-socket daemon (`kompile serve`) vs. SSE/Streamable HTTP, `--profile` & `--schema-level` compaction, progressive `activate_tools`, Enforcer/gateway middleware, `ToolResultReferenceCache` (`ref:ID`), and per-vendor `McpToolInjection`? See **[How the Kompile MCP Server Works](./server-architecture.md)**.
 
 ## Transport modes
 
