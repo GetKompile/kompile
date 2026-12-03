@@ -1,0 +1,209 @@
+name: Build Mobile Harness Android AOT SDK
+
+# Builds the embeddable Android arm64-v8a C library (libkompile_harness_android.so +
+# include/kompile_harness.h) from kompile-cli-mobile-aot using stock Oracle GraalVM 21.0.10
+# Native Image and Android NDK r28b (zero Gluon).
+#
+# Artifact naming:
+#   kompile-cli-mobile-aot-<version>-android-arm64.zip
+#   kompile-cli-mobile-aot-<version>-android-arm64.zip.sha256
+#
+# Called by release.yml so the canonical release job attaches the SDK archive and checksum
+# to the GitHub Release (and mirror-r2 mirrors it to R2). Also dispatchable standalone for
+# build verification.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version (without leading v), e.g. 0.1.0'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to stamp into the SDK archive (without leading v)'
+        required: true
+        default: '0.1.0-dev'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GRAALVM_ANDROID_JAVA_VERSION: '21.0.10'
+  ANDROID_NDK_REVISION: '28.1.13356709'
+  ANDROID_API_LEVEL: '28'
+
+jobs:
+  build-android-arm64:
+    name: build mobile-harness-aot (android-arm64)
+    runs-on: ${{ vars.KOMPILE_AOT_ANDROID_RUNNER || vars.KOMPILE_AOT_LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Oracle GraalVM ${{ env.GRAALVM_ANDROID_JAVA_VERSION }}
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: ${{ env.GRAALVM_ANDROID_JAVA_VERSION }}
+          distribution: 'graalvm'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          native-image-job-reports: 'true'
+          cache: 'maven'
+
+      - name: Drop snapshots and Kompile artifacts from the restored Maven cache
+        uses: ./.github/actions/prune-maven-cache
+
+      - name: Install native cross-build host packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf \
+            build-essential \
+            clang \
+            file \
+            lld \
+            make \
+            qemu-user-static \
+            unzip \
+            zip
+          command -v qemu-aarch64-static
+          command -v clang
+
+      - name: Ensure Android NDK ${{ env.ANDROID_NDK_REVISION }}
+        id: ndk
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${SDK_ROOT}/ndk/${ANDROID_NDK_REVISION}"
+          if [ ! -f "${NDK_DIR}/source.properties" ]; then
+            SDKMANAGER=""
+            for candidate in \
+              "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+              "${SDK_ROOT}/tools/bin/sdkmanager" \
+              "$(command -v sdkmanager || true)"; do
+              if [ -n "${candidate}" ] && [ -x "${candidate}" ]; then
+                SDKMANAGER="${candidate}"
+                break
+              fi
+            done
+            if [ -z "${SDKMANAGER}" ]; then
+              echo "ERROR: sdkmanager not found under ${SDK_ROOT}" >&2
+              exit 1
+            fi
+            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "ndk;${ANDROID_NDK_REVISION}"
+          fi
+          test -f "${NDK_DIR}/source.properties"
+          echo "ndk_dir=${NDK_DIR}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "Using Android NDK at ${NDK_DIR}"
+
+      - name: Cache Android bionic LabsJDK + SVM support archives
+        uses: actions/cache@v4
+        with:
+          path: kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/target/android-ndk-aot/clibraries/bionic
+          key: android-bionic-support-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}-${{ hashFiles('kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/build-android-ndk.sh', 'kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/src/main/android/**') }}
+
+      - name: Validate and stamp reactor version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: Invalid release version: ${INPUT_VERSION}" >&2
+            exit 2
+          fi
+          mvn -B -ntp org.codehaus.mojo:versions-maven-plugin:2.18.0:set \
+            -DnewVersion="${INPUT_VERSION}" \
+            -DprocessAllModules=true \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=project.version \
+            -DnewVersion="${INPUT_VERSION}" \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=anserini.version \
+            -DnewVersion="${INPUT_VERSION}" \
+            -DgenerateBackupPoms=false
+          echo "version=${INPUT_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install mobile harness pure-Java reactor dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp install \
+            -pl kompile-cli/kompile-cli-mobile-aot \
+            -am \
+            -DskipTests \
+            -Dkompile.skip.native=true
+
+      - name: Build and verify Android arm64 AOT harness SDK
+        shell: bash
+        env:
+          GRAALVM_HOME: ${{ env.JAVA_HOME }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk_dir }}
+          ANDROID_NDK: ${{ steps.ndk.outputs.ndk_dir }}
+          MAVEN_BIN: mvn
+          MOBILE_HARNESS_NATIVE_IMAGE_MAX_HEAP: '11g'
+          MOBILE_HARNESS_CAP_MAX_HEAP: '9g'
+        run: |
+          set -euo pipefail
+          java -version
+          native-image --version
+          mvn -B -ntp package \
+            -pl kompile-cli/kompile-cli-mobile-aot \
+            -DskipTests \
+            -Dkompile.mobile.harness.aot=true \
+            -Dmobile.harness.android.ndk="${ANDROID_NDK_ROOT}" \
+            -Dmobile.harness.graalvm.home="${GRAALVM_HOME}" \
+            -Dmobile.harness.android.api="${ANDROID_API_LEVEL}"
+
+      - name: Stage release archive and SHA-256 checksum
+        id: stage
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE_NAME="kompile-cli-mobile-aot-${VERSION}-android-arm64.zip"
+          SOURCE_ZIP="kompile-cli/kompile-cli-mobile-aot/target/${ARCHIVE_NAME}"
+          test -f "${SOURCE_ZIP}"
+          STAGE_DIR="mobile-harness-release"
+          mkdir -p "${STAGE_DIR}"
+          cp "${SOURCE_ZIP}" "${STAGE_DIR}/${ARCHIVE_NAME}"
+          (
+            cd "${STAGE_DIR}"
+            sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+            sha256sum -c "${ARCHIVE_NAME}.sha256"
+            unzip -l "${ARCHIVE_NAME}"
+          )
+          echo "archive=${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Android arm64 harness SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kompile-cli-mobile-aot-${{ steps.ver.outputs.version }}-android-arm64
+          path: |
+            mobile-harness-release/${{ steps.stage.outputs.archive }}
+            mobile-harness-release/${{ steps.stage.outputs.archive }}.sha256
+          if-no-files-found: error
+
+      - name: Drop snapshots and Kompile artifacts before saving Maven cache
+        if: always() && steps.checkout.outcome == 'success'
+        uses: ./.github/actions/prune-maven-cache
