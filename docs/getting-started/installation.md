@@ -2,29 +2,52 @@
 
 ## Install script (recommended)
 
+### macOS & Linux
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
 ```
 
-This detects your OS/arch, downloads the matching archive from
-[GitHub Releases](https://github.com/GetKompile/kompile/releases), verifies its checksum,
-extracts it to `~/.kompile`, and prints how to add `bin/` to your `PATH`. Override defaults with:
+### Windows (PowerShell)
 
-```bash
-# specific version / variant / install dir
-curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
-  --version 0.1.0 --variant cli-only --dir ~/.kompile
+```powershell
+irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex
 ```
 
-**Variants:** `full` (the CLI, the server and service JARs, and a bundled Java runtime; published
-for linux-x86\_64, linux-arm64, macosx-arm64 and windows-x86\_64), `cli-only` (the
-cross-platform `kompile` CLI plus the chat handoff JAR that backs
-`kompile web` — server personas and the local backend are fetched on demand via
-`kompile install kompile-app`), `hosted` (CLI **plus** the bundled app-main server),
-`cpu-intel`, `cpu-arm`, `cuda`, `amd-zluda`. Without `--variant` the script installs `full` and
-falls back to `cli-only` when no `full` archive exists for the platform. The ZLUDA variant defaults to ROCm 7.2.4;
-after the candidate artifacts are published, select ROCm 10 explicitly with
+The installer detects your OS/architecture (including Rosetta 2 on Apple Silicon), downloads the
+matching distribution from [GitHub Releases](https://github.com/GetKompile/kompile/releases),
+verifies its SHA-256 checksum, extracts it to `~/.kompile` (`%USERPROFILE%\.kompile` on Windows),
+and adds `bin/` to your shell `PATH` idempotently.
+
+Override defaults with flags:
+
+```bash
+# pin a version, pick the portable JVM archive, or skip shell PATH edits
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
+  --version 0.1.0-rc.1 --jvm --no-modify-path
+
+# install a full/GPU distribution instead of the slim harness
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
+  --variant full --dir ~/.kompile
+```
+
+```powershell
+# Windows: pin a version, pick the portable JVM archive, or skip PATH edits
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1))) `
+  -Version 0.1.0-rc.1 -Jvm -NoModifyPath
+```
+
+**Variants:** Without `--variant`, the installer automatically selects `cli-harness` (fast native
+binary with zero Java required, falling back to the portable `cli-harness-any` JVM archive on
+architectures without a native binary), and falls back to `full` then `cli-only` on older releases.
+Other variants include `local-runtime` (overlays local ML/embeddings/graph reasoning onto a
+`cli-harness` install via `kompile install local-runtime`), `full` (CLI + server/service JARs +
+bundled Java runtime), `cli-only` (CLI + chat handoff JAR), `hosted`, `cpu-intel`, `cpu-arm`,
+`cuda`, and `amd-zluda`. The ZLUDA variant defaults to ROCm 7.2.4; select ROCm 10 explicitly with
 `--variant amd-zluda --backend-profile zluda-rocm-10.0.0`.
+
+Common flags (`install.sh`): `--version <v>`, `--variant <name>`, `--native`, `--jvm`, `--dir <path>`,
+`--no-modify-path` (`KOMPILE_MODIFY_PATH=0`), `--doctor` (run `kompile doctor` after install).
 
 ## Update an installed distribution
 

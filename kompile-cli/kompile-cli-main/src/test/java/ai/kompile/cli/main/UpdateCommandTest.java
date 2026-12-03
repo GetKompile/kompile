@@ -617,6 +617,7 @@ class UpdateCommandTest {
                 "--url", tempDir.toUri().toString());
         builder.redirectErrorStream(true);
         builder.environment().put("PATH", fakeBin + ":" + System.getenv("PATH"));
+        builder.environment().put("KOMPILE_MODIFY_PATH", "0");
         builder.environment().put("FAKE_RELEASES_JSON", """
                 [
                   {"tag_name": "opennlp"},
@@ -869,6 +870,64 @@ class UpdateCommandTest {
         // local-runtime overlay files survive the update intact.
         assertEquals("rt-jar", Files.readString(install.resolve("lib/kompile-local-runtime.jar")));
         assertEquals("cpu-jar", Files.readString(install.resolve("lib/backends/cpu/nd4j-cpu.jar")));
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void zeroFlagInstallerAutoSelectsCliHarnessAndConfiguresPathIdempotently(@TempDir Path tempDir)
+            throws Exception {
+        Path mirror = Files.createDirectories(tempDir.resolve("mirror"));
+        Path fakeHome = Files.createDirectories(tempDir.resolve("home"));
+        Path bashrc = Files.writeString(fakeHome.resolve(".bashrc"), "# existing\n");
+        Path install = fakeHome.resolve(".kompile");
+        Path installer = findRepositoryFile("install.sh");
+
+        Path harnessAny = createHarnessArchive(tempDir.resolve("h-any"), mirror, "1.0.0", "cli-any");
+        writeChecksum(harnessAny, sha256(harnessAny));
+
+        // Zero --variant flag: auto-selects cli-harness (falling back to cli-harness-any)
+        // and idempotently adds bin/ to PATH in the shell profile.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            ProcessBuilder pb = new ProcessBuilder(
+                    "bash", installer.toString(),
+                    "--version", "1.0.0",
+                    "--url", mirror.toUri().toString(),
+                    "--dir", install.toString()).redirectErrorStream(true);
+            pb.environment().put("HOME", fakeHome.toString());
+            pb.environment().put("SHELL", "/bin/bash");
+            pb.environment().remove("KOMPILE_MODIFY_PATH");
+            Process proc = pb.start();
+            assertTrue(proc.waitFor(30, TimeUnit.SECONDS), "install timed out");
+            String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, proc.exitValue(), out);
+        }
+
+        assertEquals("1.0.0\n", Files.readString(install.resolve(".version")));
+        assertEquals("cli-harness\n", Files.readString(install.resolve(".variant")));
+        String rcContent = Files.readString(bashrc);
+        String expectedPath = install.resolve("bin").toString();
+        assertTrue(rcContent.contains(expectedPath), rcContent);
+        // Second run must not duplicate the PATH export.
+        assertEquals(rcContent.indexOf(expectedPath), rcContent.lastIndexOf(expectedPath), rcContent);
+
+        // --no-modify-path must leave a fresh profile untouched.
+        Path cleanHome = Files.createDirectories(tempDir.resolve("clean-home"));
+        Path cleanRc = Files.writeString(cleanHome.resolve(".bashrc"), "# untouched\n");
+        ProcessBuilder noMod = new ProcessBuilder(
+                "bash", installer.toString(),
+                "--version", "1.0.0",
+                "--jvm",
+                "--no-modify-path",
+                "--url", mirror.toUri().toString(),
+                "--dir", cleanHome.resolve(".kompile").toString()).redirectErrorStream(true);
+        noMod.environment().put("HOME", cleanHome.toString());
+        noMod.environment().put("SHELL", "/bin/bash");
+        noMod.environment().remove("KOMPILE_MODIFY_PATH");
+        Process noModProc = noMod.start();
+        assertTrue(noModProc.waitFor(30, TimeUnit.SECONDS), "no-modify-path install timed out");
+        assertEquals(0, noModProc.exitValue(),
+                new String(noModProc.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+        assertEquals("# untouched\n", Files.readString(cleanRc));
     }
 
     private static Path createHarnessArchive(Path stage, Path mirror, String version, String jarBody)

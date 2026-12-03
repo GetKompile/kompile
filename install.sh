@@ -8,7 +8,8 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --version 1.0.0
+#   curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --version 0.1.0-rc.1
+#   curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --jvm --no-modify-path
 #   bash install.sh --dev
 #
 #   --dev installs straight from the local checkout: the newest shaded/exec JAR
@@ -20,6 +21,11 @@
 #   KOMPILE_INSTALL_DIR   Install directory (default: ~/.kompile)
 #   KOMPILE_BASE_URL      Base URL for downloads (default: GitHub Releases)
 #   KOMPILE_VERSION       Version to install (default: latest)
+#   KOMPILE_VARIANT       Distribution variant (default: auto -> cli-harness, full, cli-only)
+#   KOMPILE_HARNESS_TIER  Harness tier: native or jvm (default: native with portable jvm fallback)
+#   KOMPILE_MODIFY_PATH   Set to 0 to skip editing shell PATH config (default: 1)
+#   KOMPILE_ALLOW_SUDO    Set to 1 to allow installing under sudo into root's home
+#   KOMPILE_RUN_DOCTOR    Set to 1 to run 'kompile doctor' after install
 #   KOMPILE_DEV           Set to 1 to enable --dev developer mode
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -29,15 +35,17 @@ set -euo pipefail
 INSTALL_DIR="${KOMPILE_INSTALL_DIR:-${HOME}/.kompile}"
 BASE_URL="${KOMPILE_BASE_URL:-}"
 VERSION="${KOMPILE_VERSION:-}"
-# Default: try the `full` variant first (CLI + server jars + bundled runtime),
-# fall back to `cli-only` if the full variant is not published for this platform.
+# Default: auto tries `cli-harness` first (fast native binary or portable JVM),
+# then falls back to `full` and `cli-only` for older releases.
 # Override with --variant or KOMPILE_VARIANT.
-VARIANT="${KOMPILE_VARIANT:-}"       # empty = auto (try full then cli-only)
+VARIANT="${KOMPILE_VARIANT:-}"       # empty = auto (cli-harness -> full -> cli-only)
+HARNESS_TIER="${KOMPILE_HARNESS_TIER:-}"  # empty = auto (native -> portable any), or: native | jvm
 BACKEND_PROFILE="${KOMPILE_BACKEND_PROFILE:-}"
 DISTRIBUTION_CLASSIFIER=""
 GITHUB_REPO="GetKompile/kompile"
 VERBOSE=false
-MODIFY_PATH="${KOMPILE_MODIFY_PATH:-0}"
+MODIFY_PATH="${KOMPILE_MODIFY_PATH:-1}"
+RUN_DOCTOR="${KOMPILE_RUN_DOCTOR:-0}"
 DEV_MODE="${KOMPILE_DEV:-0}"
 UPDATE_MODE=false
 FORCE=false
@@ -112,30 +120,37 @@ while [ $# -gt 0 ]; do
         --checksum-url) CHECKSUM_URL="$2"; shift 2 ;;
         --force)        FORCE=true; shift ;;
         --verbose)      VERBOSE=true; shift ;;
+        --native)       HARNESS_TIER="native"; shift ;;
+        --jvm|--portable) HARNESS_TIER="jvm"; shift ;;
         --modify-path)  MODIFY_PATH=1; shift ;;
+        --no-modify-path) MODIFY_PATH=0; shift ;;
+        --doctor)       RUN_DOCTOR=1; shift ;;
         --help|-h)
             echo "Usage: install.sh [OPTIONS]"
             echo ""
             echo "Options:"
             echo "  --version, -v VERSION   Version to install (default: latest)"
             echo "  --variant VARIANT       Distribution variant (default: auto)"
-            echo "                          Auto tries 'full' first, falls back to 'cli-only'."
-            echo "                          Options: full, local, cli-only, cli-harness, local-runtime, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+            echo "                          Auto installs 'cli-harness' first, falling back to 'full' then 'cli-only'."
+            echo "                          Options: cli-harness, full, local, cli-only, local-runtime, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
             echo "                          'cli-harness' is the slim backend-agnostic CLI + chat webapp (no ND4J/GPU payload)."
             echo "                          'local-runtime' overlays local ML/embeddings/graph support onto a slim cli-harness install."
             echo "                          'local' contains the CLI and native folder-local MCP/model workers."
             echo "                          The 'full' variant includes server jars and a bundled Java runtime."
-            echo "                          'kompile project init' works fully with full or local distributions."
+            echo "  --native                Prefer the native binary lane for cli-harness (default when available)"
+            echo "  --jvm, --portable       Prefer the portable JVM archive (cli-harness-any) for cli-harness"
             echo "  --backend-profile P     Select a backend-qualified archive lane."
             echo "                          Examples: cpu, cpu-avx2, cuda-12.9, zluda-rocm-7.2.4, zluda-rocm-10.0.0"
             echo "  --dir, -d DIR           Install directory (default: ~/.kompile)"
             echo "  --url, -u URL           Base URL for distribution archives"
-            echo "  --modify-path           Append the PATH export line to your shell profile idempotently"
-            echo "                          (same effect as setting KOMPILE_MODIFY_PATH=1)"
+            echo "  --no-modify-path        Do not edit your shell profile to add bin/ to PATH"
+            echo "                          (same effect as setting KOMPILE_MODIFY_PATH=0)"
+            echo "  --modify-path           Add bin/ to your shell profile (enabled by default on fresh installs)"
+            echo "  --doctor                Run 'kompile doctor' diagnostics after installation"
             echo "  --dev, --developer      Developer install: copy the newest shaded/exec JARs directly"
             echo "                          from the repo checkout (fallback: ~/.m2) into <dir>/lib —"
             echo "                          no download, no archive, no manifest cleanup."
-            echo "  --force                  Replace modified managed files during update/reinstall"
+            echo "  --force                 Replace modified managed files during update/reinstall"
             echo "  --verbose               Show detailed output"
             echo "  --help, -h              Show this help"
             exit 0
@@ -149,6 +164,18 @@ done
 
 if [ "${UPDATE_MODE}" = true ] && [ "${DEV_MODE}" = "1" ]; then
     echo "--update and --dev cannot be used together" >&2
+    exit 1
+fi
+
+# Refuse to run fresh installs under sudo from a regular user's shell (matches Claude Code):
+# installing under sudo puts ~/.kompile under /root instead of the user's home directory.
+if [ "${UPDATE_MODE}" != true ] && [ "${DEV_MODE}" != "1" ] \
+        && [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] \
+        && [ "${SUDO_USER}" != "root" ] && [ -z "${KOMPILE_ALLOW_SUDO:-}" ]; then
+    echo "Error: do not run this installer with sudo." >&2
+    echo "" >&2
+    echo "Kompile installs into your home directory (${HOME}/.kompile) and does not need root." >&2
+    echo "Re-run without sudo, or set KOMPILE_ALLOW_SUDO=1 to install for root intentionally." >&2
     exit 1
 fi
 validate_token() {
@@ -194,6 +221,13 @@ detect_platform() {
             exit 1
             ;;
     esac
+
+    # Detect Rosetta 2 on Apple Silicon so an x86_64 shell still gets native macosx-arm64.
+    if [ "${os}" = "macosx" ] && [ "${arch}" = "x86_64" ]; then
+        if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+            arch="arm64"
+        fi
+    fi
 
     echo "${os}-${arch}"
 }
@@ -427,7 +461,11 @@ select_download_url() {
     local variant="$1" extension lane candidate
     local lanes=("${RELEASE_PLATFORM}")
     if [ "${variant}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
-        lanes=("any" "${RELEASE_PLATFORM}")
+        case "${HARNESS_TIER}" in
+            native) lanes=("${RELEASE_PLATFORM}") ;;
+            jvm)    lanes=("any") ;;
+            *)      lanes=("${RELEASE_PLATFORM}" "any") ;;
+        esac
     fi
     if [ "${UPDATE_MODE}" = true ]; then
         local extensions=(zip)
@@ -449,18 +487,25 @@ select_download_url() {
 }
 
 if [ -z "${VARIANT}" ]; then
-    # Auto: try full variant first, fall back to cli-only.
-    if select_download_url full >/dev/null; then
+    # Auto: install cli-harness by default (fast native binary or portable JVM);
+    # fall back to full or cli-only on older releases without cli-harness.
+    if select_download_url cli-harness >/dev/null; then
+        VARIANT="cli-harness"
+    elif select_download_url full >/dev/null; then
         VARIANT="full"
     else
-        echo "  (full distribution not published for ${PLATFORM} — installing cli-only;"
+        echo "  (cli-harness/full distribution not published for ${PLATFORM} — installing cli-only;"
         echo "   chat runs from the bundled handoff JAR; server personas unavailable)"
         VARIANT="cli-only"
     fi
 fi
 if [ -z "${DISTRIBUTION_CLASSIFIER}" ]; then
     if [ "${VARIANT}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
-        DISTRIBUTION_CLASSIFIER="${VARIANT}-any"
+        if [ "${HARNESS_TIER}" = "jvm" ]; then
+            DISTRIBUTION_CLASSIFIER="${VARIANT}-any"
+        else
+            DISTRIBUTION_CLASSIFIER="${VARIANT}-${RELEASE_PLATFORM}"
+        fi
     else
         DISTRIBUTION_CLASSIFIER="${VARIANT}-${RELEASE_PLATFORM}"
     fi
@@ -1161,58 +1206,83 @@ echo ""
 BIN_DIR="${INSTALL_DIR}/bin"
 
 SHELL_NAME="$(basename "${SHELL:-/bin/bash}")"
+XDG_CFG="${XDG_CONFIG_HOME:-${HOME}/.config}"
 case "${SHELL_NAME}" in
-    zsh)   PROFILE_FILE="${HOME}/.zshrc" ;;
-    fish)  PROFILE_FILE="${HOME}/.config/fish/config.fish" ;;
-    *)     PROFILE_FILE="${HOME}/.bashrc" ;;
+    zsh)
+        PROFILE_FILE="${ZDOTDIR:-${HOME}}/.zshrc"
+        PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
+        ;;
+    fish)
+        PROFILE_FILE="${XDG_CFG}/fish/config.fish"
+        PATH_LINE="fish_add_path \"${BIN_DIR}\""
+        ;;
+    bash)
+        if [ -f "${HOME}/.bashrc" ]; then
+            PROFILE_FILE="${HOME}/.bashrc"
+        elif [ -f "${HOME}/.bash_profile" ]; then
+            PROFILE_FILE="${HOME}/.bash_profile"
+        elif [ -f "${HOME}/.profile" ]; then
+            PROFILE_FILE="${HOME}/.profile"
+        else
+            PROFILE_FILE="${HOME}/.bashrc"
+        fi
+        PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
+        ;;
+    sh|ash)
+        PROFILE_FILE="${HOME}/.profile"
+        PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
+        ;;
+    *)
+        PROFILE_FILE="${HOME}/.bashrc"
+        PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
+        ;;
 esac
 
+if [ -n "${GITHUB_ACTIONS:-}" ] && [ "${GITHUB_ACTIONS}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
+    printf '%s\n' "${BIN_DIR}" >> "${GITHUB_PATH}"
+    info "Added ${BIN_DIR} to \$GITHUB_PATH"
+fi
+
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
-    echo "Add kompile to your PATH by adding this to your shell profile:"
-    echo ""
-
-    if [ "${SHELL_NAME}" = "fish" ]; then
-        PATH_LINE="set -gx PATH ${BIN_DIR} \$PATH"
-        echo "  echo '${PATH_LINE}' >> ${PROFILE_FILE}"
-    else
-        PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
-        echo "  echo '${PATH_LINE}' >> ${PROFILE_FILE}"
-    fi
-    echo ""
-    echo "Then reload your shell:"
-    echo "  source ${PROFILE_FILE}"
-    echo ""
-
-    # --modify-path / KOMPILE_MODIFY_PATH=1: append idempotently.
     if [ "${MODIFY_PATH}" = "1" ]; then
-        if [ "${SHELL_NAME}" = "fish" ]; then
-            if ! grep -qF "${BIN_DIR}" "${PROFILE_FILE}" 2>/dev/null; then
-                echo "  # Added by kompile installer" >> "${PROFILE_FILE}"
-                echo "set -gx PATH ${BIN_DIR} \$PATH" >> "${PROFILE_FILE}"
-                echo "  PATH export appended to ${PROFILE_FILE}"
-            else
-                echo "  PATH already present in ${PROFILE_FILE} — not duplicated"
-            fi
+        mkdir -p "$(dirname "${PROFILE_FILE}")" 2>/dev/null || true
+        if ! grep -qF "${BIN_DIR}" "${PROFILE_FILE}" 2>/dev/null; then
+            {
+                echo ""
+                echo "# Added by kompile installer"
+                echo "${PATH_LINE}"
+            } >> "${PROFILE_FILE}"
+            info "Added ${BIN_DIR} to PATH in ${PROFILE_FILE}"
         else
-            if ! grep -qF "${BIN_DIR}" "${PROFILE_FILE}" 2>/dev/null; then
-                echo "" >> "${PROFILE_FILE}"
-                echo "# Added by kompile installer" >> "${PROFILE_FILE}"
-                echo "export PATH=\"${BIN_DIR}:\$PATH\"" >> "${PROFILE_FILE}"
-                echo "  PATH export appended to ${PROFILE_FILE}"
-            else
-                echo "  PATH already present in ${PROFILE_FILE} — not duplicated"
-            fi
+            info "PATH already present in ${PROFILE_FILE} — not duplicated"
         fi
+        echo ""
+        echo "To use kompile in this shell right now, run:"
+        if [ "${SHELL_NAME}" = "fish" ]; then
+            echo "  ${PATH_LINE}"
+        else
+            echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+        fi
+        echo "Or open a new terminal."
+        echo ""
+    else
+        echo "Add kompile to your PATH by adding this to ${PROFILE_FILE}:"
+        echo ""
+        echo "  echo '${PATH_LINE}' >> ${PROFILE_FILE}"
+        echo ""
+        echo "Then reload your shell:"
+        echo "  source ${PROFILE_FILE}"
+        echo ""
     fi
 fi
 
 echo "Get started:"
-echo "  kompile project init                  # scaffold a Kompile project in the current directory"
-echo "  kompile project init --crawl --push   # scaffold + serve + index docs + push to git (one shot)"
 echo "  kompile chat                          # start an AI chat"
 if [ "${VARIANT}" != "local" ] && [ "${VARIANT}" != "cli-only" ]; then
     echo "  kompile web                           # launch the web UI"
 fi
+echo "  kompile update --check                # check for updates"
+echo "  kompile doctor                        # run environment diagnostics"
 echo "  kompile --help                        # see all commands"
 echo ""
 if [ "${VARIANT}" = "cli-only" ]; then
@@ -1228,8 +1298,7 @@ if [ "${VARIANT}" = "cli-only" ]; then
 elif [ "${VARIANT}" = "cli-harness" ]; then
     echo "Note: installed the slim backend-agnostic cli-harness variant (CLI + chat webapp,"
     echo "no local ML/GPU runtime). To add local models, dense embeddings, and graph reasoning"
-    echo "on demand, run: install.sh --variant local-runtime --backend-profile cpu|cuda-12.9"
-    echo "or: kompile sync <peer> --artifacts local-runtime"
+    echo "on demand, run: kompile install local-runtime"
     echo ""
 elif [ "${VARIANT}" = "local-runtime" ]; then
     echo "Note: installed the local-runtime companion (lib/kompile-local-runtime.jar)."
@@ -1241,14 +1310,10 @@ elif [ "${VARIANT}" = "local" ]; then
     echo ""
 fi
 
-# ── Post-install diagnostics ──────────────────────────────────────────────────
-# Run 'kompile doctor' so users see an immediate health summary.  Failures do
-# NOT abort the installer — the exit is always clean even if probes warn.
+# ── Post-install diagnostics (opt-in via --doctor / KOMPILE_RUN_DOCTOR=1) ─────
 KOMPILE_BIN="${INSTALL_DIR}/bin/kompile"
-if [ -x "${KOMPILE_BIN}" ]; then
+if [ "${RUN_DOCTOR}" = "1" ] && [ -x "${KOMPILE_BIN}" ]; then
     echo ""
     echo "── Running post-install diagnostics ──────────────────────────────────"
-    # Forward the install dir so doctor's component lookups check THIS install,
-    # not the ~/.kompile default (matters for --dir / custom KOMPILE_INSTALL_DIR).
     KOMPILE_INSTALL_DIR="${INSTALL_DIR}" "${KOMPILE_BIN}" doctor --no-color || true
 fi
