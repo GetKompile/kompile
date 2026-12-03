@@ -28,6 +28,7 @@ The Enforcer deterministically blocks shell workarounds when a dedicated Kompile
 | Verify edits before building | `lsp action=check file_paths=[...]` (**fail-closed**; `NOT_CHECKED` proves nothing) | Assuming syntax/types compile |
 | Compile & run tests | `build` tool (validated lanes, provenance, triggers automatic `TestMilestoneCapture`) | Raw `mvn`/`gradle`/`npm`/`cargo`/`pytest` in `bash` |
 | Run long-lived or queued commands | `process action=launch` with `monitor=true` (reactive wake-up) | Shell `sleep` loops, `timeout`, private `flock` locks |
+| Coordinate parallel edits, locks & peer mail | `edit_coordinator` (file locks, named FIFO locks, RAM/GPU lanes, durable message bus) | Uncoordinated concurrent edits, ad-hoc lock files, polling peers |
 | Run reusable scripts | `script_manager` + `script` (supports `cache_results=true`) | One-off `python3 -c` / `node -e` shell interpreters |
 | Web lookup & fetch | `websearch`, `webfetch` | `curl`, `wget`, `httpie` |
 | Persistent memory & history | `memory`, `semantic_memory`, `transcript_search`, `diff_index`, `file_note` | Scratch notes in repo or vendor brain dirs |
@@ -42,11 +43,14 @@ The Enforcer deterministically blocks shell workarounds when a dedicated Kompile
 5. **Verify fail-closed.** Run `lsp action=check` across all modified files, then run targeted tests via `build`. Let automatic test milestone capture record verified runs (`source=harness`).
 6. **Report & persist.** Post a concise `progress` report (`action=post`) summarizing findings, changes, and verification evidence before your final reply. Save durable lessons to `memory` only when they will genuinely help future sessions.
 
-## 4. Delegating & Coordinating Subagents
+## 4. Delegating, Coordinating & the Message Bus
 
 - **Discover routes first.** Always call `resolve_model` (`action=providers|families|models`) before launching `task`, `multi_task`, or `quorum_task`. It never burns tokens, respects `/subagent-config ban`, and never guesses credentials.
 - **Protect frontier quota.** Keep expensive frontier models (`*opus*`, `*fable*`, `*astra*`, `*neon*`) on the lead thread and route worker subagents to fast, economical models configured in `subagent-config.json`.
-- **Coordinate parallel writes.** Before editing shared files across concurrent agents, lock them via `edit_coordinator` (`register_edits`) and release locks (`release_edits`) when finished.
+- **Use the `edit_coordinator` message bus & locks.** Every chat, MCP tool host, and hosted subagent in the repo shares a durable, file-based coordination bus under `.kompile/coordination/` (plus machine-wide RAM/GPU lanes under `~/.kompile/`):
+  - **File & resource locks:** Lock shared files before editing (`register_edits` / `release_edits`, or `monitor_edit` to wake when a lock frees), take FIFO named locks (`acquire_lock` / `release_lock`) for shared build lanes or devices, and check/reserve machine-wide RAM/GPU capacity (`preflight_activity` / `wait_for_activity`).
+  - **Peer messaging & broadcasts:** Discover sibling sessions (`query_agents`, `awareness`), send targeted durable mail (`send_message`, optional `expect_reply=true` and `reply_to`), or broadcast to peers / topic subscribers (`broadcast_message`, `subscribe_topics`).
+  - **Obey `CoordinationMessageMandate`:** While actionable unread mail or acknowledged `expect_reply=true` obligations sit in your mailbox, the Enforcer blocks all other tool calls until you drain (`read_messages` + `ack_message`/`ack_all`) and reply (`send_message target_session_id=<from> reply_to=<id> message=<answer>`). Informational notices (`activity.*`, `broadcast.info`) never block work.
 - **Respect durable child lifecycles.** Every subagent must post a `progress` report before exit. Continue stopped children with `subagent_resume` (preserves durable ID and cumulative token/cost ledger; never attempt to reset budgets — only the user can run `/subagent-config refresh <id>`).
 - **Audit before integrating.** Verify subagent claims, diffs, and test results independently before accepting or reporting them as done.
 
