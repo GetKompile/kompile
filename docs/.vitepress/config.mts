@@ -66,6 +66,7 @@ export default defineConfig({
       { text: 'Slash Commands', link: '/cli/slash-commands' },
       { text: 'Workflows', link: '/cli/workflows' },
       { text: 'MCP Tools', link: '/mcp/tools' },
+      { text: 'Extensions', link: '/cli/extensions' },
       { text: 'Configuration', link: '/configuration/' },
       {
         text: 'Releases',
@@ -90,6 +91,7 @@ export default defineConfig({
           { text: 'CLI Overview', link: '/cli/' },
           { text: 'Slash Commands (/)', link: '/cli/slash-commands' },
           { text: 'Interactive Workflows', link: '/cli/workflows' },
+          { text: 'Extensions & Plugins', link: '/cli/extensions' },
           { text: 'Chat & Harness', link: '/cli/chat' },
           { text: 'Policy Enforcer', link: '/cli/enforcer' },
           { text: 'Policy Audits (/policy-enforce)', link: '/cli/policy-enforce' },
@@ -154,6 +156,7 @@ export default defineConfig({
         items: [
           { text: 'Architecture Overview', link: '/architecture/' },
           { text: 'App Persona Boundary', link: '/architecture/app-persona-boundary' },
+          { text: 'CLI Extension Composition', link: '/architecture/cli-extensions' },
           { text: 'Release Distributions', link: '/architecture/release-distribution-unification' },
           { text: 'Distributed Crawl Cluster', link: '/architecture/distributed-crawl-cluster' },
           { text: 'Distributed Crawl Hardening', link: '/architecture/distributed-crawl-hardening' },
