@@ -220,26 +220,23 @@ Create `src/main/resources/META-INF/services/ai.kompile.cli.plugin.api.CliExtens
 com.example.kompile.ext.ReleaseNotesExtension
 ```
 
-### Step 4: Build the Physical JAR and Drop It In
+### Step 4: Build & Install the Physical JAR
 
 ```bash
 mvn package
 
-# Drop into your user extensions folder (auto-loaded by bin/kompile & bin/kompile.cmd)
-mkdir -p ~/.kompile/extensions/jars
-cp target/release-notes-extension-1.0.0.jar ~/.kompile/extensions/jars/
+# Validate META-INF/services + .class entries statically and install into ~/.kompile/extensions/jars/
+kompile extension install target/release-notes-extension-1.0.0.jar
+
+# Optional: verify SHA-256 or overwrite an existing JAR with --replace (also works from https:// URLs)
+kompile extension install target/release-notes-extension-1.0.0.jar --sha256 <64-hex-chars> --replace
 ```
 
-On Windows PowerShell:
+`kompile extension install <file.jar>` validates the JAR structure, checks that every provider listed in `META-INF/services/ai.kompile.cli.plugin.api.CliExtension` has a matching `.class` entry inside the JAR (without executing any bytecode), and atomically copies it into `~/.kompile/extensions/jars/`.
 
-```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.kompile\extensions\jars" | Out-Null
-Copy-Item target\release-notes-extension-1.0.0.jar "$env:USERPROFILE\.kompile\extensions\jars\"
-```
+You can also drop JARs manually into `~/.kompile/extensions/jars/` (per-user) or `<dist>/lib/extensions/` (bundled inside a JVM distribution, loaded in lexicographical order alongside `lib/kompile-local-runtime.jar`).
 
-You can also bundle team-wide JARs directly inside a JVM distribution under `<dist>/lib/extensions/*.jar` (loaded in lexicographical order alongside `lib/kompile-local-runtime.jar`).
-
-### Step 5: Verify & Run
+### Step 5: Verify, Run & Remove
 
 ```bash
 # Confirm Kompile discovered and validated your JAR via CliExtensionCatalog
@@ -251,13 +248,19 @@ kompile release-notes
 
 # Call the new in-process tool from chat or MCP stdio
 kompile chat -p "Call release_notes_draft for version v1.2.0."
+
+# Remove cleanly by JAR filename, filename stem, descriptor ID, or provider class name
+kompile extension remove release-notes-extension-1.0.0.jar
+# (or: kompile extension remove release-notes-extension-1.0.0)
 ```
 
 #### Recovery Escape Hatch
 
-If a broken drop-in JAR causes a JVM startup error (such as a `NoClassDefFoundError` or bad `ServiceLoader` entry), set `KOMPILE_NO_EXTENSION_JARS=1` to bypass all drop-in JARs cleanly:
+If a broken drop-in JAR causes a JVM startup error (such as a `NoClassDefFoundError` or bad `ServiceLoader` entry), `kompile extension remove <jar-name>` automatically bypasses drop-in JARs during launch so you can remove it cleanly — or set `KOMPILE_NO_EXTENSION_JARS=1` for any command:
 
 ```bash
+kompile extension remove release-notes-extension-1.0.0.jar
+# or bypass drop-in JARs for any command:
 KOMPILE_NO_EXTENSION_JARS=1 kompile extension
 ```
 
