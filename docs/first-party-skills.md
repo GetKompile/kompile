@@ -22,7 +22,8 @@ Only repository-owned packages are shipped. Adding a skill to a vendor directory
 or `~/.kompile/skills` on a developer machine does not publish it. To distribute
 one, add a portable package to the repository's `skills/` tree, including all its
 referenced files. Do not embed credentials or machine-specific absolute paths.
-Currently that tree contains `kompile-orchestrator`; built-in commands such as
+Currently that tree contains `kompile-orchestrator` and `kompile-harness` (how an
+agent should act inside and configure the Kompile harness); built-in commands such as
 `/review` and `/test` are separately embedded in the CLI.
 
 ## Maintaining user and project skills
