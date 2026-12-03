@@ -2115,7 +2115,7 @@ class GithubWorkflowParityTest(unittest.TestCase):
             "linux-x86_64": "ubuntu-22.04",
             "linux-arm64": "ubuntu-24.04-arm",
             "windows-x86_64": "windows-2022",
-            "macosx-arm64": "macos-14",
+            "macosx-arm64": "macos-15",
         }
         for platform, runner in expected_runners.items():
             self.assertIn(f"'{platform}': '{runner}'", source)
@@ -3637,7 +3637,7 @@ class JavaMatrixTest(unittest.TestCase):
         },
         {
             "classifier": "macosx-arm64-mps", "platform": "macosx-arm64",
-            "runner": "macos-14", "variant": "full",
+            "runner": "macos-15", "variant": "full",
             "backendProfile": "cpu-mps", "cudaVersion": "",
             "sdkClassifier": "macosx-arm64-mps",
             "distributionClassifier": "full-macosx-arm64-mps",
@@ -3838,7 +3838,7 @@ class JavaMatrixTest(unittest.TestCase):
             json.loads(value),
         )
         self.assertIn(
-            "full-macosx-arm64-mps: macos-14, backend profile cpu-mps, nd4j-native:macosx-arm64-mps",
+            "full-macosx-arm64-mps: macos-15, backend profile cpu-mps, nd4j-native:macosx-arm64-mps",
             stdout,
         )
         with self.planner():

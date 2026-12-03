@@ -27,6 +27,8 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.Sampler;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Objects;
 
@@ -57,6 +59,7 @@ public class TokenSamplingStepRunner implements PipelineStepRunner {
     private int eosTokenId = 2;
     private SamplingConfig samplingConfig;
     private Sampler sampler;
+    private Method sampleWithHistoryMethod;
     private boolean initialized = false;
 
     @Override
@@ -101,7 +104,71 @@ public class TokenSamplingStepRunner implements PipelineStepRunner {
 
         // Create sampler from config; falls back to greedy when temperature is 0
         this.sampler = Sampler.fromConfig(samplingConfig);
+        this.sampleWithHistoryMethod = resolveSampleWithHistoryMethod(this.sampler.getClass());
         this.initialized = true;
+    }
+
+    private static Method resolveSampleWithHistoryMethod(Class<?> samplerClass) {
+        try {
+            return samplerClass.getMethod("sample", INDArray.class, SamplingConfig.class, INDArray.class);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    private long sampleNextToken(INDArray lastLogits, List<Long> previousTokensList) throws Exception {
+        if (sampleWithHistoryMethod != null) {
+            INDArray history = null;
+            if (previousTokensList != null && !previousTokensList.isEmpty()) {
+                long[] previousTokens = new long[previousTokensList.size()];
+                for (int i = 0; i < previousTokensList.size(); i++) {
+                    previousTokens[i] = previousTokensList.get(i);
+                }
+                history = Nd4j.createFromArray(previousTokens);
+            }
+            try {
+                Object result = sampleWithHistoryMethod.invoke(sampler, lastLogits, samplingConfig, history);
+                return ((Number) result).longValue();
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof Exception ex) {
+                    throw ex;
+                }
+                if (cause instanceof Error err) {
+                    throw err;
+                }
+                throw e;
+            } finally {
+                if (history != null) {
+                    history.close();
+                }
+            }
+        }
+
+        // Compatibility fallback for published DL4J snapshots exposing only sample(INDArray).
+        if (samplingConfig.getRepetitionPenalty() != 1.0 && previousTokensList != null && !previousTokensList.isEmpty()) {
+            int[] previousTokens = new int[previousTokensList.size()];
+            for (int i = 0; i < previousTokensList.size(); i++) {
+                previousTokens[i] = previousTokensList.get(i).intValue();
+            }
+            try {
+                Class<?> utils = Class.forName("org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils");
+                Method penalty = utils.getMethod("applyRepetitionPenalty", INDArray.class, int[].class, double.class);
+                penalty.invoke(null, lastLogits, previousTokens, samplingConfig.getRepetitionPenalty());
+            } catch (ClassNotFoundException | NoSuchMethodException ignored) {
+                // Sampler implementation does not expose legacy SamplerUtils helper.
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof Exception ex) {
+                    throw ex;
+                }
+                if (cause instanceof Error err) {
+                    throw err;
+                }
+                throw e;
+            }
+        }
+        return sampler.sample(lastLogits);
     }
 
     @Override
@@ -122,28 +189,20 @@ public class TokenSamplingStepRunner implements PipelineStepRunner {
                 org.nd4j.linalg.indexing.NDArrayIndex.point(seqLen - 1),
                 org.nd4j.linalg.indexing.NDArrayIndex.all());
 
-        // Previous tokens feed the sampler's device-side penalty step. The penalty
-        // returns a new array (the logits are never modified in place), so it must
-        // run inside the sampler rather than as a discarded pre-pass.
-        INDArray history = null;
-        if (input.has(VLMConstants.KEY_GENERATED_TOKENS)) {
-            List<Long> previousTokensList = input.getList(VLMConstants.KEY_GENERATED_TOKENS,
-                    ai.kompile.pipelines.framework.api.data.ValueType.INT64);
-            if (previousTokensList != null && !previousTokensList.isEmpty()) {
-                long[] previousTokens = new long[previousTokensList.size()];
-                for (int i = 0; i < previousTokensList.size(); i++) {
-                    previousTokens[i] = previousTokensList.get(i);
-                }
-                history = Nd4j.createFromArray(previousTokens);
-            }
-        }
+        // Previous tokens feed the sampler's device-side penalty step when the
+        // 3-arg Sampler.sample(INDArray, SamplingConfig, INDArray) overload is present,
+        // falling back to legacy SamplerUtils + sample(INDArray) on older DL4J snapshots.
+        List<Long> previousTokensList = input.has(VLMConstants.KEY_GENERATED_TOKENS)
+                ? input.getList(VLMConstants.KEY_GENERATED_TOKENS,
+                        ai.kompile.pipelines.framework.api.data.ValueType.INT64)
+                : null;
 
-        long nextTokenId = sampler.sample(lastLogits, samplingConfig, history);
-
-        if (history != null) {
-            history.close();
+        long nextTokenId;
+        try {
+            nextTokenId = sampleNextToken(lastLogits, previousTokensList);
+        } finally {
+            lastLogits.close();
         }
-        lastLogits.close();
 
         boolean isEos = (nextTokenId == eosTokenId);
 

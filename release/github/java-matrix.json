@@ -5,7 +5,7 @@
     "linux-x86_64": "ubuntu-22.04",
     "linux-arm64": "ubuntu-24.04-arm",
     "windows-x86_64": "windows-2022",
-    "macosx-arm64": "macos-14"
+    "macosx-arm64": "macos-15"
   },
   "blockedReasons": {
     "android": "Android classifiers ship as APK/AAR builds, not as a desktop JVM distribution.",

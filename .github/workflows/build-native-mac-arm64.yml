@@ -17,7 +17,7 @@ on:
         default: 'all'
       runsOn:
         type: string
-        default: 'macos-14'
+        default: 'macos-15'
       releaseVersion:
         type: string
         default: ''
@@ -45,7 +45,7 @@ on:
       runsOn:
         description: 'Runner to use'
         required: false
-        default: 'macos-14'
+        default: 'macos-15'
       releaseVersion:
         description: 'Version label for workflow artifacts; canonical GitHub Release publishing is handled centrally'
         required: false
@@ -62,7 +62,7 @@ on:
 jobs:
   build-nd4j-native:
     name: "nd4j ${{ matrix.helper || 'base' }}"
-    runs-on: ${{ inputs.runsOn || 'macos-14' }}
+    runs-on: ${{ inputs.runsOn || 'macos-15' }}
     if: ${{ inputs.skipNd4jBuild != 'true' }}
     timeout-minutes: 180
     permissions:
@@ -227,7 +227,7 @@ jobs:
 
   build-kompile-native:
     name: Build kompile native images (macosx-arm64)
-    runs-on: ${{ inputs.runsOn || 'macos-14' }}
+    runs-on: ${{ inputs.runsOn || 'macos-15' }}
     needs: [build-nd4j-native]
     if: always() && (needs.build-nd4j-native.result == 'success' || inputs.skipNd4jBuild == 'true')
     timeout-minutes: 120

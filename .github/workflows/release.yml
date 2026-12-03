@@ -281,7 +281,7 @@ jobs:
           - runner: ${{ vars.KOMPILE_AOT_LINUX_X64_RUNNER || vars.KOMPILE_LINUX_X64_RUNNER || 'ubuntu-latest' }}
             os_id: linux
             arch: x86_64
-          - runner: ${{ vars.KOMPILE_AOT_MACOS_ARM64_RUNNER || vars.KOMPILE_MACOS_ARM64_RUNNER || 'macos-14' }}   # Apple Silicon
+          - runner: ${{ vars.KOMPILE_AOT_MACOS_ARM64_RUNNER || vars.KOMPILE_MACOS_ARM64_RUNNER || 'macos-15' }}   # Apple Silicon
             os_id: macosx
             arch: arm64
           - runner: ${{ vars.KOMPILE_AOT_WINDOWS_X64_RUNNER || vars.KOMPILE_WINDOWS_X64_RUNNER || 'windows-latest' }}
