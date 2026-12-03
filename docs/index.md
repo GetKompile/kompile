@@ -51,6 +51,14 @@ features:
 
 <div class="vp-doc" style="max-width: 820px; margin: 0 auto 48px;">
 
+## What the Kompile harness assumes
+
+Kompile is built around three practical assumptions about running AI agents on real codebases — and every tool, policy, and configuration layer reflects them:
+
+- **Agents can run 24/7 — but always with live monitoring.** Long autonomous loops, background builds, and parallel subagents are first-class (`process` wake-up monitors, `/auto-compact`, `/model failover`, `kompile resume-all`, and bounded SSE reconnect in the [Web Harness](/concepts/web-harness)). Continuous execution is paired with continuous visibility: `/usage`, `/cost`, `/subagent-breakdown`, `/test-milestones`, mandatory subagent `progress` reports, and full [Auditing & Provenance](/concepts/auditing).
+- **Assume agents will violate rules — enforce strictly, don't rely on prompts.** Prompts are guidance, not a boundary. Kompile expects an agent to eventually skip reading a file, fall back to ad-hoc shell scripts, race another worker, or overclaim a fix — so **[The Enforcer](/concepts/enforcer)** blocks violations mechanically before execution (read-before-edit, dedicated file/search/build tools, [Draft Workflow](/coding/draft-workflow) over ad-hoc overlays, `edit_coordinator` locks, resource-policy lanes), **`lsp action=check`** fails closed on touched files, **`/subagent-config`** enforces hard concurrency/model/spend caps, and **[The Judge](/concepts/judge)** audits outcomes against observed evidence.
+- **Built for any size model — from small local weights to frontier leads.** Smaller and open-weight models break down fastest when forced to wade through raw shell dumps or guess project structure. Kompile's bounded coding tools ([Local Code Index](/coding/code-index), [File Context](/coding/file-context), [LSP](/coding/lsp)), target-aware compaction, reusable [Skills](/concepts/skill-manager) & cached scripts, and `/workflow` role routing let small local models (`kompile-local`), fast open-weight APIs, and frontier reasoning models all run reliably under the exact same harness.
+
 ## Three ways to run Kompile
 
 | Surface | What it gives you | Start with |
