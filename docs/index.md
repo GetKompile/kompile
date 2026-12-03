@@ -33,8 +33,8 @@ features:
     details: Inject RAG search, graph reasoning, semantic code index, and persistent memory into Claude Code, Codex, Antigravity (agy), GitHub Copilot, OpenCode, or Kompile's own agentic chat.
     link: /mcp/
     linkText: Connect your agents
-  - title: Local Models & Hardware Acceleration
-    details: Overlay the local-runtime extension to run embeddings, OCR, and LLMs locally via Eclipse DL4J / ND4J on CUDA, ROCm/ZLUDA, Vulkan, Apple Silicon, or CPU — or share GPU models over kompile-peer.
+  - title: Optional Local Models & GPU Acceleration
+    details: Not needed for cloud or API coding — optionally overlay local-runtime to run embeddings, OCR, and LLMs on your own hardware (CPU, Apple Silicon, NVIDIA CUDA, AMD ROCm/ZLUDA, or Vulkan) or share GPU models over kompile-peer.
     link: /local-models/
     linkText: Explore local models
   - title: Modular Persona Architecture
@@ -71,9 +71,26 @@ Kompile is deliberately opinionated — it is built for tight, safeguarded agent
 
 | Surface | What it gives you | Start with |
 | --- | --- | --- |
-| **Slim CLI Harness (`cli-harness`)** | Native `kompile` binary, interactive AI chat, MCP stdio tools, agent passthrough, and self-updates — no Java or GPU drivers required. | `install.sh` / `install.ps1` (default) |
-| **Local ML Runtime (`local-runtime`)** | Overlays local embeddings, dense search, and graph reasoning onto an existing `cli-harness` install on demand. | `kompile install local-runtime` |
-| **Full Platform (`full` / GPU variants)** | Adds `kompile-server`, `kompile-chat`, `kompile-crawl-manager`, `kompile-model-staging`, and bundled Java runtime. | `install.sh --variant full` |
+| **Slim CLI Harness (`cli-harness`)** | Native `kompile` binary, interactive AI chat, MCP stdio tools, agent passthrough, and self-updates — **no Java, GPU drivers, or chip classifiers required**. | `install.sh` / `install.ps1` (default) |
+| **Local ML Runtime (`local-runtime`)** | Optional overlay that adds local embeddings, dense search, and graph reasoning on your own CPU/GPU. | `kompile install local-runtime` |
+| **Full Platform (`full` / GPU variants)** | Optional multi-process server stack (`kompile-server`, `kompile-chat`, `kompile-crawl-manager`, `kompile-model-staging`) with a bundled Java runtime. | `install.sh --variant full` |
+
+### Do I need to care about hardware classifiers (`cuda`, `zluda`, `avx2`, `mps`, …)?
+
+**If you just want to download the coding harness and write code: no.** The default `cli-harness` download only matches your OS and CPU architecture (`linux-x86_64`, `macosx-arm64`, `windows-x86_64`, or portable `any` JVM fallback) and works immediately with cloud APIs, subscriptions (Claude, Codex, Copilot, OpenRouter, etc.), passthrough CLIs, and external local endpoints (Ollama, vLLM, LM Studio).
+
+Hardware classifiers only apply when you opt into **`local-runtime`** or **`full`** distributions to run Eclipse DL4J / ND4J models directly on your machine's hardware:
+
+| Classifier family | What it is | When you need it |
+| --- | --- | --- |
+| **None (`cli-harness`)** | OS + arch only (`linux-x86_64`, `macosx-arm64`, `windows-x86_64`) | **Default for coding.** Cloud/API models, subscriptions, passthrough CLIs, MCP tools, LSP, and code index. |
+| **CPU (`base`, `avx2`, `avx512`, `onednn`, `armcompute`, `compile`)** | CPU SIMD (`AVX2`/`AVX-512`), Intel oneDNN / ARM Compute kernels, and graph compilation | Running local embeddings or models on machines without a dedicated GPU. |
+| **NVIDIA GPU (`cuda-12.9`, `-cudnn`, `-compile`)** | Native NVIDIA CUDA 12.9 compute backend | Local GPU inference, OCR, and embeddings on NVIDIA cards. |
+| **AMD GPU (`zluda-rocm-*`)** | [ZLUDA](https://github.com/vosen/ZLUDA) translation layer over AMD ROCm (`rocm-7.2.4` / `rocm-10.0.0`) | Running Kompile's CUDA compute backend on AMD Radeon / Instinct GPUs. |
+| **Apple Silicon & Vulkan (`mps`, `vulkan`)** | Apple Metal Performance Shaders (`macosx-arm64-mps`) or cross-vendor Vulkan compute | Local GPU acceleration on Apple Silicon Macs or Vulkan-capable GPUs (Linux, Windows, Android). |
+| **Mobile & Specialized (`android-arm64`, `hexagon`, `tpu`)** | Android ARM64, Qualcomm Hexagon NPU, and Google TPU backends | Mobile APKs / embeddable libraries or dedicated accelerator hosts. |
+
+You rarely need to pick a classifier by hand — `kompile install local-runtime` detects your platform automatically, and you can see the full matrix in **[Local Models & `local-runtime`](/local-models/)** and **[Installation & Updates](/getting-started/installation)**.
 
 ## Next steps
 
