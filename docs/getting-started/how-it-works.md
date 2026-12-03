@@ -64,6 +64,7 @@ Once configured, Kompile prepares the workspace before the first model call:
 - **Tool & MCP wiring**: Mounts Kompile's built-in coding, search, LSP, memory, build, process, delegation, and graph/source tools — plus any custom servers declared in `.mcp.json` or `kompile mcp`.
 - **Project context & rules**: Loads `AGENTS.md`, `.kompile/rules/`, project skills/roles, and local code index state (`code-index` / LSP server readiness).
 - **Persistent memory & incident recall**: Prepares automatic `<memory_context>` injection (standing rules, relevant past project/global memories, and warn-only historical incidents) plus any configured `<kompile_reminders>`.
+- **Edit Coordinator & Message Bus**: Connects to `<repo>/.kompile/coordination/` via `AgentBroadcastManager`, advertises the session's wake bridge, and drains any pending peer mail or `.pending-events.json` wakes left from an earlier run.
 - **UI startup**: Opens the full-screen `KompileTui` (`TopBar`, managed transcript, optional `ChatSidebar`, input pane, fixed queue/activity pane, `StatusBar`) — or connects your browser pane over SSE + `--web-controls -`.
 
 ---
@@ -75,7 +76,7 @@ When you submit a task — *"Fix the OAuth token refresh race and add regression
 ```mermaid
 flowchart LR
     A["1. Recall & Orient\nmemory • code_search • lsp\ngrep_batch • read_batch"] --> B["2. Plan & Track\ntodowrite checklist\nEvaluate parallel fan-out"]
-    B --> C["3. Delegate (Optional)\nresolve_model -> task /\nmulti_task / quorum_task\nedit_coordinator locks"]
+    B --> C["3. Delegate & Coordinate\nresolve_model -> task / multi_task\nedit_coordinator locks & message bus\nsend_message • wakes • RAM/GPU lanes"]
     C --> D["4. Edit Safely\nEnforcer: read-before-edit\nedit / edit_batch / edit_patch\ndiff_index tracking"]
     D --> E["5. Verify & Build\nlsp action=check (fail-closed)\nbuild tool • process monitor\nModelFailoverController"]
     E --> F["6. Judge & Wrap Up\nJudge audit • progress report\nmemory save • final reply"]
@@ -90,14 +91,21 @@ flowchart LR
 - For multi-step work, the agent creates a live checklist with **`todowrite`** — immediately visible in your terminal Activity Pane (`/todos`) or Web Harness `/processes` tab.
 - It evaluates whether research, independent modules, test writing, or review should be fanned out in parallel to subagents.
 
-### 3. Delegate & coordinate (when work splits cleanly)
-- Before launching any subagent (`task`, `multi_task`, or `quorum_task`), the agent calls **`resolve_model`** — zero-cost discovery that honors your `/subagent-config ban` rules (keeping expensive frontier models off worker threads) and never guesses credentials.
-- If multiple workers touch files concurrently, they coordinate locks through **`edit_coordinator`** (`register_edits` / `release_edits`).
-- Every subagent hits the **exit gate**: it must post a structured **`progress`** report before its exit is accepted, so findings are never lost when a child finishes or compacts.
+### 3. Delegate & coordinate (via the Edit Coordinator & Message Bus)
+- **Discover routes first**: Before launching any subagent (`task`, `multi_task`, or `quorum_task`), the agent calls **`resolve_model`** — zero-cost discovery that honors your `/subagent-config ban` rules (keeping expensive frontier models off worker threads) and never guesses credentials.
+- **Coordinate on the shared message bus (`edit_coordinator`)**: Every chat session, MCP tool host, and hosted subagent in the same repository shares a durable, file-based coordination bus under `.kompile/coordination/` (plus a user-wide RAM/GPU admission lane under `~/.kompile/`). Agents use it to:
+  - **Lock files & shared lanes**: Acquire single or batch file locks (`register_edits` / `release_edits`), subscribe to lock releases (`monitor_edit`), take FIFO named locks (`acquire_lock` for build lanes or shared devices), and reserve machine-wide RAM/GPU lanes (`preflight_activity` / `wait_for_activity`).
+  - **Talk to sibling agents & sessions**: Discover active peers (`query_agents`, `awareness`), send targeted durable mail (`send_message`, with optional `expect_reply=true` and `reply_to` threading), or fan out broadcasts (`broadcast_message`, optionally scoped by `subscribe_topics`).
+  - **Handle mandatory mail (`CoordinationMessageMandate`)**: While actionable unread mail — or an acknowledged `expect_reply=true` message that still owes a reply — sits in an agent's mailbox, the Enforcer deterministically blocks non-mailbox tool calls until the agent drains (`read_messages` + `ack_message`/`ack_all`) and answers (`send_message reply_to=<id>`). Informational notices (`activity.*`, `broadcast.info`) never interrupt or start idle turns.
+  - **Wake reactively on events**: Released edit locks, granted named locks, freed RAM/GPU lanes, and finished monitored processes arrive as `wake.*` messages straight into the REPL (and persist in `.pending-events.json` across restarts).
+- **Mandatory subagent exit gate**: Every subagent must post a structured **`progress`** report before its exit is accepted, so findings are never lost when a child finishes or compacts.
 - **How you steer while it works**:
   - Press **`Ctrl+B`** (or click **Background** in Web) to detach a blocking subagent into the background while you keep chatting.
   - Type a follow-up message and press **`Enter`** while a turn is active to queue it in the Queue Pane for the next turn boundary (or press **`Up`** on a blank prompt to edit your queued draft).
   - Press **`Down`** into the Activity Pane and **`Enter`** on a running subagent or process to view its live output — or message that subagent directly.
+
+> [!TIP]
+> See **[Edit Coordinator & Message Bus](../concepts/edit-coordinator-message-bus.md)** and **[How the Chat REPL Works](../concepts/chat-repl.md)** for the full on-disk layout, retry/reply guarantees, and input/wake routing pipeline.
 
 ### 4. Edit safely (Enforcer-guarded)
 - Every file modification (`edit`, `edit_batch`, `edit_patch`, `write`) passes through the **Enforcer**, which strictly requires **read-before-edit** and blocks forbidden operations (such as destructive `git reset` or writing secrets into config).
@@ -146,5 +154,6 @@ Every session is persisted in `~/.kompile/conversations/` as a portable source o
 - [CLI vs. Web Harness](./cli-vs-web.md) — Choose between terminal and browser (or use both)
 - [Quickstarts by Audience](./quickstarts.md) — Vendor-specific setup for Codex, Claude, Antigravity (`agy`), GitHub Copilot, OpenCode, OpenRouter, Fireworks, Together, and Local Models
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md) — Deep dive into the harness philosophy
-- [The CLI Harness](../concepts/cli-harness.md) & [The Web Harness](../concepts/web-harness.md) — UI outline, keybindings, live controls, and configuration
+- [The CLI Harness](../concepts/cli-harness.md), [How the Chat REPL Works](../concepts/chat-repl.md), & [The Web Harness](../concepts/web-harness.md) — UI outline, keybindings, turn/wake routing, and configuration
+- [Edit Coordinator & Message Bus](../concepts/edit-coordinator-message-bus.md) — Multi-agent file locks, named FIFO locks, RAM/GPU admission lanes, durable mailboxes, and `CoordinationMessageMandate`
 - [The Enforcer](../concepts/enforcer.md), [The Judge](../concepts/judge.md), and [Subagents](../concepts/subagents.md) — How guardrails, verification, and delegation work
