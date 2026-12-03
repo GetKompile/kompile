@@ -112,6 +112,7 @@ export default defineConfig({
           { text: 'CLI Harness (TUI & Config)', link: '/concepts/cli-harness' },
           { text: 'Web Harness', link: '/concepts/web-harness' },
           { text: 'Import & Resume', link: '/concepts/import-and-resume' },
+          { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
           { text: 'Persistent Memory', link: '/concepts/memory' },
           { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
           { text: 'The Enforcer', link: '/concepts/enforcer' },
