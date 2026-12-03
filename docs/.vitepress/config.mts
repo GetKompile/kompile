@@ -173,6 +173,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'MCP Integration', link: '/mcp/' },
+          { text: 'How the MCP Server Works', link: '/mcp/server-architecture' },
           { text: 'MCP Tool Reference', link: '/mcp/tools' },
           { text: 'Custom MCP Servers', link: '/mcp/custom-servers' },
           { text: 'Configuration Reference', link: '/configuration/' }
