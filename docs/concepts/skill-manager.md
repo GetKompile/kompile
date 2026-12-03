@@ -25,7 +25,7 @@ Kompile resolves skills from **lowest to highest precedence**:
 
 ### Two file layouts: `flat` vs. `package`
 
-Both layouts use Markdown with YAML frontmatter and support `{{args}}` substitution:
+Both layouts use Markdown with YAML frontmatter and support <code v-pre>{{args}}</code> substitution:
 
 - **`layout="flat"` (default)**: Single file `<skills-dir>/<name>.md` — ideal for concise prompt templates and checklists.
 - **`layout="package"`**: Directory `<skills-dir>/<name>/SKILL.md` — ideal when a skill ships supporting `references/`, examples, or helper scripts alongside its entry point.
@@ -43,14 +43,14 @@ Both layouts use Markdown with YAML frontmatter and support `{{args}}` substitut
 | `create_skill` | `name`, `prompt_template`, optional `description`, `display_name`, `category`, `tools`, `model_hint`, `project_scope`, `layout` (`flat`\|`package`) | Creates a new custom skill in `~/.kompile/skills/` (default) or `.kompile/skills/` (`project_scope=true`) |
 | `update_skill` | `name`, fields to update, optional `project_scope` | Updates an existing skill's entry point (defaults to project scope first, then user; preserves layout) |
 | `delete_skill` | `name`, optional `project_scope` | Deletes a skill from exactly one scope (rejects bundled/vendor targets and symlinks) |
-| `expand_template` | `name`, optional `args` | Expands a skill's `{{args}}` placeholder and returns the rendered prompt |
+| `expand_template` | `name`, optional `args` | Expands a skill's <code v-pre>{{args}}</code> placeholder and returns the rendered prompt |
 | `generate_markdown` | optional `compact` (`true`\|`false`) | Generates a Markdown catalog of all registered skills |
 | `scan_provider_skills` | optional `source` (`claude-code`\|`codex`\|`gemini`\|`qwen`\|`opencode`), `query` | Reads project-local skill/command files from other coding CLIs for cross-CLI reuse |
 
 ### Skill schema fields
 
 - **`name`**: Starts with a letter; letters, digits, hyphens, and underscores only (must match directory name in `package` layout).
-- **`prompt_template`**: The Markdown instructions; use `{{args}}` wherever user arguments from `/<name> <args>` should be injected.
+- **`prompt_template`**: The Markdown instructions; use <code v-pre>{{args}}</code> wherever user arguments from `/<name> <args>` should be injected.
 - **`tools`**: Comma-separated allowed tool list (e.g., `"read, grep, glob, lsp, build"`) or `"*"` for all tools.
 - **`category`**: Organizational tag (e.g., `git`, `code`, `debug`, `devops`, `custom`).
 - **`model_hint`**: Optional suggested model when running the skill.
