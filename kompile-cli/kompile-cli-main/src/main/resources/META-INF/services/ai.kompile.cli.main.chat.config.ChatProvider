@@ -12,3 +12,4 @@ ai.kompile.cli.main.chat.config.GroqChatProvider
 ai.kompile.cli.main.chat.config.QwenChatProvider
 ai.kompile.cli.main.chat.config.FireworksChatProvider
 ai.kompile.cli.main.chat.config.TogetherChatProvider
+ai.kompile.cli.main.chat.config.AcpChatProvider
