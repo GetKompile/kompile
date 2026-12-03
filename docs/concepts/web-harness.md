@@ -171,6 +171,7 @@ The Web Harness shares its slash-command catalog and parsers directly with termi
 
 ## Related guides
 
+- [The CLI Harness (TUI, Navigation & Configuration)](./cli-harness.md) — Terminal UI layout, menu navigation, `/ui` presets, and `kompile configure`
 - [Why Kompile Is Opinionated](./opinionated-harness.md) — The shared harness model behind both CLI and Web
 - [Import & Resume](./import-and-resume.md) — Importing external CLI/IDE histories and cross-agent resume
 - [Subagents & Orchestration](./subagents.md) — Durable subagents, admission caps, and failover
