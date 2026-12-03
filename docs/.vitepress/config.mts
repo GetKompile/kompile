@@ -83,6 +83,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Quick Start', link: '/getting-started/' },
+          { text: 'CLI vs. Web Harness', link: '/getting-started/cli-vs-web' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Projects', link: '/getting-started/projects' }
         ]

@@ -61,6 +61,7 @@ features:
 
 ## Next steps
 
+- Deciding between terminal and browser? Start with **[CLI vs. Web Harness](/getting-started/cli-vs-web)** to compare `kompile chat` and `kompile chat --web` side by side.
 - Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[GitHub Copilot](/getting-started/github-copilot)**, **[OpenCode](/getting-started/opencode)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
 - Read the **[Harness Deep Dive](/concepts/opinionated-harness)** to understand Kompile's opinionated design: **[Web Harness](/concepts/web-harness)**, **[Import & Resume](/concepts/import-and-resume)**, **[Persistent Memory](/concepts/memory)**, **[Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning)**, **[The Enforcer](/concepts/enforcer)**, **[The Judge](/concepts/judge)**, **[Subagents](/concepts/subagents)**, **[Auditing](/concepts/auditing)**, and **[Cost & Quota Estimation](/concepts/cost-estimation)**.
