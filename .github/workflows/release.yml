@@ -180,7 +180,8 @@ jobs:
           BUILD_DESKTOP_NATIVE="false"
           BUILD_MOBILE_ANDROID="false"
           mobile_aot_present() {
-            gh api "repos/${GITHUB_REPOSITORY}/contents/kompile-cli/kompile-cli-mobile-aot/pom.xml?ref=${GITHUB_SHA}" >/dev/null 2>&1
+            [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_SHA:-}" ] && \
+              gh api "repos/${GITHUB_REPOSITORY}/contents/kompile-cli/kompile-cli-mobile-aot/pom.xml?ref=${GITHUB_SHA}" >/dev/null 2>&1
           }
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
