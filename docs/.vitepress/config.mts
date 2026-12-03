@@ -120,6 +120,7 @@ export default defineConfig({
           { text: 'The Enforcer', link: '/concepts/enforcer' },
           { text: 'The Judge', link: '/concepts/judge' },
           { text: 'Subagents', link: '/concepts/subagents' },
+          { text: 'Agent Skill (SKILL.md)', link: '/concepts/agent-skill' },
           { text: 'Skills & Skill Manager', link: '/concepts/skill-manager' },
           { text: 'Auditing & Provenance', link: '/concepts/auditing' },
           { text: 'Cost & Quota Estimation', link: '/concepts/cost-estimation' }
