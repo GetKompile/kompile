@@ -148,7 +148,7 @@ With skills, roles, and cost-capped subagents in place, you can run structured m
 
 - **Multi-model teams (`/workflow`)**: Pair a frontier lead (e.g., Opus / Astra / Sol / Neon) with economical parallel `multi_task` workers (Luna, Sonnet, Haiku, Hydrogen, Fireworks, Together) and an independent cross-family reviewer via `quorum_task` or [The Judge](../concepts/judge.md).
 - **Live steering**: Press `Ctrl+B` to background long subagents, press `Enter` while busy to queue follow-up thoughts, and inspect every worker's mandatory summary via `/progress-reports-subagents`.
-- **Track test health over time**: Run `/test-milestones` to watch pass/fail history across sessions and catch regressions immediately.
+- **Track test health over time**: Run `/test-milestones` to watch pass/fail history across sessions and catch regressions immediately — see **[Automatic Test Milestone Recording](../coding/test-milestones.md)**.
 
 ---
 
