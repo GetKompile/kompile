@@ -134,7 +134,8 @@ export default defineConfig({
           { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' },
           { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
           { text: 'File Context, Notes & Activity', link: '/coding/file-context' },
-          { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' }
+          { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' },
+          { text: 'Test Milestones', link: '/coding/test-milestones' }
         ]
       },
       {
