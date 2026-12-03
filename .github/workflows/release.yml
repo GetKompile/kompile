@@ -193,7 +193,7 @@ jobs:
             if mobile_aot_present; then
               BUILD_MOBILE_ANDROID="true"
             else
-              echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA}; skipping mobile-harness-aot."
+              echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA:-unknown}; skipping mobile-harness-aot."
             fi
           else
             VERSION="${INPUT_VERSION}"
@@ -209,7 +209,7 @@ jobs:
                   if mobile_aot_present; then
                     BUILD_MOBILE_ANDROID="true"
                   else
-                    echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA}; skipping mobile-harness-aot."
+                    echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA:-unknown}; skipping mobile-harness-aot."
                   fi
                 fi
               fi
