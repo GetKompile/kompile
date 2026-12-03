@@ -20,7 +20,7 @@ See [Installation & Updates](./installation.md) for the `stable` channel, full p
 
 ## Coding Agents & Subscriptions
 
-Already live in Codex, Claude Code, Antigravity, GitHub Copilot, or OpenCode? Run them inside Kompile's managed harness or wire Kompile's MCP tool server into your existing setup. *(Note: Gemini CLI is retired — Antigravity (`agy`) is the Gemini CLI route in Kompile.)*
+Already live in Codex, Claude Code, Antigravity, GitHub Copilot, or OpenCode? Run them inside Kompile's managed harness or wire Kompile's MCP tool server into your existing setup — or install any supported client CLI directly inside chat with `/install` (see **[Installable Client Harnesses](../concepts/installable-harnesses.md)**). *(Note: Gemini CLI is retired — Antigravity (`agy`) is the Gemini CLI route in Kompile.)*
 
 | Audience | Recommended Entry Point | Credential / Auth | What Kompile Adds |
 |---|---|---|---|
