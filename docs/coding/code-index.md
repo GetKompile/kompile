@@ -129,5 +129,6 @@ See [Code Projects](../concepts/code-projects.md) for the full `kompile code-ind
 ## Next steps
 
 - **[Coding Tools Overview](./README.md)**
+- **[Languages & Required Tools](./languages.md)** — parser tiers (structural vs FTS5/rationale) and LSP server install commands
 - **[File Context, Notes & Multi-Agent Activity](./file-context.md)**
 - **[LSP: Language-Server Intelligence & Edit Gate](./lsp.md)**

@@ -106,7 +106,7 @@ Pass `overlay=<dir>` (and optional `overlay_root=<dir>`, defaulting to the proje
 
 ### Supported languages & custom overrides
 
-Kompile ships built-in definitions for **45+ languages** — the first installed binary in each fallback chain wins (run `lsp action=servers server_action=list` to see what is installed on your machine and install hints for the rest):
+Kompile ships built-in definitions for **45+ languages** — the first installed binary in each fallback chain wins (run `lsp action=servers server_action=list` to see what is installed on your machine, or see **[Languages & Required Tools](./languages.md)** for exact install commands, root markers, and per-language build prerequisites):
 
 - **JVM**: Java (`jdtls`), Kotlin (`kotlin-lsp` | `kotlin-language-server`), Scala (`metals`), Groovy, Clojure
 - **Systems / Native**: C/C++/CUDA/ObjC (`clangd` | `ccls`), Rust (`rust-analyzer`), Go (`gopls`), Zig (`zls`), Swift (`sourcekit-lsp`), Fortran (`fortls`), C# (`csharp-ls` | `OmniSharp`), F# (`fsautocomplete`)

@@ -51,6 +51,7 @@ Every layer feeds the next:
 
 ## Dive into each tool
 
+- **[Languages & Required Tools](./languages.md)** — what works out of the box vs which language servers need to be installed, root markers, build files (`compile_commands.json`, `pom.xml`, `pyproject.toml`, `tsconfig.json`), and install commands for all 45+ languages.
 - **[LSP: Language-Server Intelligence & Edit Gate](./lsp.md)** — all 10 actions, `check` verdicts, C/C++/CUDA compile databases, `overlay` checking, and custom server config.
 - **[Local Code Index & Code Graph](./code-index.md)** — SQLite FTS5 + incremental fingerprinting, background watchers, KGraph projection, all MCP actions, and `kompile code-index` CLI.
 - **[File Context, Notes & Multi-Agent Activity](./file-context.md)** — how `FileContextService` assembles bounded context, durable `file_note` storage, `read(include_context=true)`, and `file_activity`.
