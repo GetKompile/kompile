@@ -108,6 +108,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Why Kompile Is Opinionated', link: '/concepts/opinionated-harness' },
+          { text: 'Web Harness', link: '/concepts/web-harness' },
           { text: 'Import & Resume', link: '/concepts/import-and-resume' },
           { text: 'Persistent Memory', link: '/concepts/memory' },
           { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },

@@ -1,6 +1,9 @@
 # Chat
 
-Kompile supports first-party local model chat, external/direct model chat, an installed chat subprocess, server-connected RAG, and agent passthrough.
+Kompile supports first-party local model chat, external/direct model chat, an installed chat subprocess, server-connected RAG, and agent passthrough — in the terminal or in a browser workspace via `kompile chat --web`.
+
+> [!TIP]
+> Prefer a multi-project browser UI with live SSE streaming, process/subagent controls, and an embedded PTY terminal driven directly by the CLI? See **[The Web Harness](../concepts/web-harness.md)**.
 
 ## Garbage collection (`/gc`, `gc` tool)
 
