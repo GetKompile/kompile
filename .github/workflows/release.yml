@@ -511,7 +511,7 @@ jobs:
         # in physical memory instead of swap-thrashing with the default 12g/18g desktop limits.
         env:
           VARIANT: ${{ needs.plan.outputs.native_variant }}
-          NATIVE_XMX_ARGS: ${{ matrix.os_id == 'macos' && '-Dkompile.native.xmx=5g -Dkompile.cli.native.xmx=5g' || '' }}
+          NATIVE_XMX_ARGS: ${{ matrix.os_id == 'macosx' && '-Dkompile.native.xmx=5g -Dkompile.cli.native.xmx=5g' || '' }}
         run: |
           if [ "${VARIANT}" = "cli-harness" ]; then
             mvn -B -ntp -f kompile-cli/kompile-cli-harness/pom.xml \
