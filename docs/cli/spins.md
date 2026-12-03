@@ -1,5 +1,9 @@
 # Kompile Spins
 
+::: tip Hands-On Walkthrough
+Want a step-by-step guide covering `kompile spin`, bundled MCP tool servers, declarative JSON custom tools, process extension packages, signing, and self-extracting installers? Start with **[Building a Kompile Spin](../getting-started/spin-walkthrough.md)**.
+:::
+
 A **spin** is an installable Kompile persona with its own system prompt, role/tool
 policy, MCP sidecars, optional local models, and persistent project workspace.
 It reuses the normal Kompile chat/runtime rather than rebuilding a native image for
@@ -193,3 +197,94 @@ Credentials are never copied from the base distribution into a spin. User auth a
 provider configuration remain external unless the spin selects a bundled local model.
 Checksums detect corruption or payload changes; public spin archives should use the
 detached publisher-signature flow above.
+
+## Project-backed spins (schemaVersion 2) and components
+
+For complete products that bundle Kompile runtime components, curated models/pipelines,
+custom software, web panels, targets, or a custom product entrypoint, use a v2
+project-backed spin (`kompile.project.json` is the canonical composition authority):
+
+```bash
+# Scaffold a v2 project-backed spin (native, mixed, or jar delivery)
+kompile spin init my-product --project --delivery jar --runtime-dir /opt/build/kompile-dist
+
+# Register Kompile runtime components (all components present in --runtime-dir)
+kompile spin component add my-product --type kompile-runtime --runtime-dir /opt/build/kompile-dist --all
+
+# Add domain software, bundled MCP servers, skills, models, pipelines, targets, or web panels
+kompile spin component add my-product --type software --id engine --source ./engine.jar --version 1.0.0
+kompile spin component add my-product --type mcp --id tools --source ./my-mcp-server --bundled --required
+kompile spin component add my-product --type skill --id triage --source ./triage.md
+kompile spin component add my-product --type model --id chat --source ./model.sdz --tokenizer ./tokenizer.json --default
+kompile spin component add my-product --type target --id linux-x64-cuda --os linux --arch x86_64 --backend nd4j-cuda-12.9 --source ./cuda-jars/
+kompile spin component add my-product --type web-panel --id panels --source ./web-dist/ --version 1.0.0
+
+# Add vertical harness primitives (multi-agent roles, hooks, workflows, enforcer policies, knowledge packs)
+kompile spin component add my-product --type role --id reviewer --source ./reviewer-role.json
+kompile spin component add my-product --type hook --id pre-commit --source ./pre-commit.sh
+kompile spin component add my-product --type workflow --id audit --source ./audit-workflow.py
+kompile spin component add my-product --type enforcer --source ./enforcer-config.json
+kompile spin component add my-product --type permissions --source ./permissions.json
+kompile spin component add my-product --type knowledge-pack --id docs --source ./curated-docs/
+
+# Inspect, validate, and build (generates deterministic spin-lock.json, spin-sbom.cdx.json, and manifest.sha256)
+kompile spin component list my-product
+kompile spin validate my-product --runtime-dir /opt/build/kompile-dist
+kompile spin build my-product --runtime-dir /opt/build/kompile-dist -o my-product-0.1.0.kspin
+
+# Generate zero-prerequisite end-user self-extracting installers (.sh and .ps1)
+kompile spin bundle-installer my-product-0.1.0.kspin --format sh -o my-product-0.1.0-installer.sh \
+  --trusted-key ../publisher-public.pem --signature my-product-0.1.0.kspin.sig
+kompile spin bundle-installer my-product-0.1.0.kspin --format ps1 -o my-product-0.1.0-installer.ps1 \
+  --trusted-key ../publisher-public.pem --signature my-product-0.1.0.kspin.sig
+```
+
+## Installed spin lifecycle and operations
+
+Every installed spin supports atomic release management, qualification receipts, pinned
+asset provisioning, and redacted support diagnostics without mutating immutable releases:
+
+```bash
+# List installed spins (or releases under a specific spin home)
+kompile spin list
+kompile spin list --home ~/.my-product
+
+# Upgrade from a local archive or verified HTTPS/file URL (remote URLs require --sha256 or --trusted-key)
+kompile spin upgrade https://releases.example.com/my-product-0.2.0.kspin \
+  --home ~/.my-product --trusted-key publisher-public.pem
+
+# Atomically roll back to the previous (or named) verified release
+kompile spin rollback --home ~/.my-product
+kompile spin rollback --home ~/.my-product --release 0.1.0-abcdef123456
+
+# Run qualification checks and emit <home>/receipts/<release>.qualification.json
+kompile spin qualify --home ~/.my-product
+
+# Download and SHA-256-verify pinned large/optional assets into <home>/installation-assets/<release>/
+kompile spin provision --home ~/.my-product
+
+# Export a redacted support bundle (.zip) scrubbing tokens, API keys, passwords, and private keys
+kompile spin support-bundle --home ~/.my-product -o my-product-support.zip
+
+# Cleanly uninstall (preserves user workspace unless --purge-workspace is explicitly passed)
+kompile spin uninstall --home ~/.my-product
+```
+
+## Declarative vertical web chat (`ProductChatPolicy`)
+
+Vertical products that ship `--web --single-chat` can configure their domain proxy routes
+and product-chat UI surface declaratively in their product profile policy JSON (no Java or
+Angular edits required):
+
+- `nativeActionPolicy`: validated policy id (`kompile.content.v1`, `<vertical>.content.v1`, etc.)
+- `domainProxy`: optional `{ runtimeHeader, connectionSchema, routes: [{ path, methods, queryParams }] }`
+  routing `/api/agents/chat/product/domain/**` to a loopback domain service specified in `runtimeHeader`.
+- `ui`: optional `{ subtitle, panelProtocol, panelTitle, sessionLabel, approvalsLabel, scopeFields: [{ key, label, type }] }`.
+- Nested SPA assets under the product's `web` directory are served recursively via `/api/agents/chat/product/assets/**`
+  with strict non-symlink containment checks.
+
+Inside `kompile chat`, use `/spin` (or the `spin` tool) to inspect the active spin
+workspace or manage spin components and lifecycle (`status`, `init`, `component list|add|remove`,
+`validate`, `build`, `bundle_installer`, `list`, `upgrade`, `rollback`, `qualify`,
+`provision`, `support_bundle`, `doctor`).
+
