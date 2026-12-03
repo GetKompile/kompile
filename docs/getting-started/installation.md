@@ -165,14 +165,14 @@ Works inside both Standard and Passthrough `kompile chat` sessions:
 /install claude --force   # rerun the vendor installer to upgrade or repair an existing install
 ```
 
-| Harness | Command | Vendor installer (`cli-agents.json`) | Sign-in command |
-| --- | --- | --- | --- |
-| **Claude Code** | `claude` | Official `claude.ai/install.{sh,ps1}` | `claude auth login` |
-| **Codex** | `codex` | Official `chatgpt.com/codex/install.{sh,ps1}` | `codex login` |
-| **Gemini** | `gemini` | `npm install -g @google/gemini-cli` | `gemini` |
-| **OpenCode** | `opencode` | Official `opencode.ai/install` (Unix) / `npm install -g opencode-ai` (Windows) | `opencode auth login` |
-| **Antigravity** | `agy` | Official `antigravity.google/cli/install.{sh,ps1}` | `kompile auth login agy` |
-| **Pi** | `pi` | `npm install -g @earendil-works/pi-coding-agent` | `pi` |
+| Harness | Command | macOS / Linux install (`cli-agents.json`) | Windows PowerShell install | Sign-in command |
+| --- | --- | --- | --- | --- |
+| **Claude Code** | `claude` | `curl -fsSL https://claude.ai/install.sh \| bash` | `irm https://claude.ai/install.ps1 \| iex` | `claude auth login` |
+| **Codex** | `codex` | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `irm https://chatgpt.com/codex/install.ps1 \| iex` | `codex login` |
+| **Antigravity** | `agy` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `irm https://antigravity.google/cli/install.ps1 \| iex` | `kompile auth login agy` |
+| **OpenCode** | `opencode` | `curl -fsSL https://opencode.ai/install \| bash` | `npm install -g opencode-ai` | `opencode auth login` |
+| **Pi** | `pi` | `npm install -g @earendil-works/pi-coding-agent` | `npm install -g @earendil-works/pi-coding-agent` | `pi` |
+| **Gemini** | `gemini` | `npm install -g @google/gemini-cli` | `npm install -g @google/gemini-cli` | `gemini` |
 
 See **[Installable Client Harnesses](/concepts/installable-harnesses)** for a full overview of how Kompile drives each installed CLI as a client (first-class native/passthrough routes, MCP & tool-guard integration, and generic ACP v1 presets).
 
