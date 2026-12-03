@@ -22,9 +22,9 @@ and adds `bin/` to your shell `PATH` idempotently.
 Override defaults with flags:
 
 ```bash
-# pin a version, pick the portable JVM archive, or skip shell PATH edits
+# pin a version, opt into the native binary, or skip shell PATH edits
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
-  --version 0.1.0-rc.1 --jvm --no-modify-path
+  --version 0.1.0-rc.1 --native --no-modify-path
 
 # install a full/GPU distribution instead of the slim harness
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
@@ -32,9 +32,9 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 ```
 
 ```powershell
-# Windows: pin a version, pick the portable JVM archive, or skip PATH edits
+# Windows: pin a version, opt into the native binary, or skip PATH edits
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1))) `
-  -Version 0.1.0-rc.1 -Jvm -NoModifyPath
+  -Version 0.1.0-rc.1 -Native -NoModifyPath
 ```
 
 **Variants:** Without `--variant`, the installer automatically selects `cli-harness` (defaulting to
@@ -99,6 +99,89 @@ release archive. Other loading mechanisms retain their own lifecycle:
 
 A CLI without managed `.dist-info.json` fails closed and prints this guidance rather than guessing
 which distribution lane to install.
+
+## Managing Kompile harness tiers & versions
+
+### Portable JBang (default) vs. Native binary
+
+The default `cli-harness` install downloads `cli-harness-any` (portable shaded JARs + `jbang-catalog.json`). On launch, `bin/kompile` / `bin/kompile.cmd` reuses any system or cached Java 21 runtime — or auto-bootstraps Java 21 via JBang into `~/.kompile/runtime/jbang` on first run (set `KOMPILE_NO_AUTO_JAVA=1` to disable automatic Java download).
+
+```bash
+# Default: portable JBang zero-JDK archive (cli-harness-any)
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
+
+# Opt into the GraalVM native binary (faster cold start, lower RSS)
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --native
+
+# Switch back to portable JBang explicitly
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --jvm --force
+
+# Run directly from GitHub Releases via JBang without installing
+jbang kompile@getkompile/kompile --help
+```
+
+You can also set `KOMPILE_HARNESS_TIER=jvm` or `KOMPILE_HARNESS_TIER=native` in your environment.
+
+### Pinning, rolling back, or running versions side by side
+
+```bash
+# Pin or switch to a specific release version
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
+  --version 0.1.0-rc.1 --force
+
+# Keep an isolated test version alongside your primary ~/.kompile install
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
+  --version 0.1.0-rc.1 --dir ~/.kompile-rc --no-modify-path
+~/.kompile-rc/bin/kompile --version
+
+# Install directly from a local source checkout (copies latest shaded/exec JARs to lib/)
+bash install.sh --dev
+```
+
+To add optional platform overlays onto an existing `cli-harness` install without reinstalling the CLI:
+
+```bash
+kompile install local-runtime     # local embeddings, dense search & graph reasoning
+kompile install kompile-app       # full admin/chat/crawl web apps
+kompile install model-staging     # standalone model-staging server
+```
+
+## Installing & managing external CLI harnesses (`/install`)
+
+Kompile can orchestrate and inject MCP tools into external coding CLIs (**Claude Code**, **Codex**, **Gemini**, **OpenCode**, **Antigravity**, and **Pi**). Rather than repackaging those CLIs, Kompile runs each vendor's official installer from `cli-agents.json`, streams installer output directly in chat, verifies the resulting binary, and prints the vendor's sign-in command.
+
+### In-chat `/install` command
+
+Works inside both Standard and Passthrough `kompile chat` sessions:
+
+```text
+/install                  # list every harness with installed/missing status and open a picker
+/install claude           # install Claude Code via its official installer
+/install codex            # install OpenAI Codex CLI
+/install opencode         # install OpenCode
+/install agy              # install Antigravity CLI
+/install gemini           # install Gemini CLI
+/install pi               # install Pi coding agent
+/install claude --force   # rerun the vendor installer to upgrade or repair an existing install
+```
+
+| Harness | Command | Vendor installer (`cli-agents.json`) | Sign-in command |
+| --- | --- | --- | --- |
+| **Claude Code** | `claude` | Official `claude.ai/install.{sh,ps1}` | `claude auth login` |
+| **Codex** | `codex` | Official `chatgpt.com/codex/install.{sh,ps1}` | `codex login` |
+| **Gemini** | `gemini` | `npm install -g @google/gemini-cli` | `gemini` |
+| **OpenCode** | `opencode` | Official `opencode.ai/install` (Unix) / `npm install -g opencode-ai` (Windows) | `opencode auth login` |
+| **Antigravity** | `agy` | Official `antigravity.google/cli/install.{sh,ps1}` | `kompile auth login agy` |
+| **Pi** | `pi` | `npm install -g @earendil-works/pi-coding-agent` | `pi` |
+
+### On-demand auto-install vs. manual mode
+
+By default, selecting or delegating to an uninstalled harness that declares a vendor installer downloads it automatically in-harness on first use. For air-gapped machines or strictly manual control, disable on-demand downloads and run `/install <agent>` only when you want to install or upgrade a CLI:
+
+```bash
+export KOMPILE_DISABLE_AUTO_INSTALL=1
+# or pass JVM property: -Dkompile.harness.autoInstall=false
+```
 
 ## Manual download
 
