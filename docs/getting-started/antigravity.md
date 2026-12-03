@@ -1,5 +1,9 @@
 # Quickstart for Antigravity (`agy`) Users
 
+> [!NOTE]
+> **Gemini CLI is retired — Antigravity (`agy`) is the Gemini CLI route in Kompile.**
+> Any workflow that previously targeted Gemini CLI now runs through `agy` (`--provider gemini --auth native` or `--mode passthrough --agent agy`).
+
 Kompile has first-class support for the **Google Antigravity CLI (`agy`)** over its Agent Client Protocol (`agy acp`). You get Antigravity's models and personal Google AI login inside Kompile's harness — with Kompile's tools, persistent memory, policy enforcer, subagent containment, and quota tracking wired in automatically.
 
 ## Prerequisites
@@ -82,6 +86,50 @@ If you run standalone `agy` outside Kompile and want Kompile's MCP tools availab
     }
   }
 }
+```
+
+---
+
+## 4. How `resolve_model` works with Antigravity (`agy`) & Gemini
+
+Before dispatching a subagent (`task`, `multi_task`, or `quorum_task`), Kompile agents call **`resolve_model`** — a read-only discovery tool that never invokes a model, never triggers a login, and never silently switches accounts:
+
+- **`resolve_model action=providers`**: Lists `gemini` (whose native CLI route is `agy`, plus `api-key` for the Gemini API) alongside any other registered providers.
+- **`resolve_model action=families`**: Maps `gemini-*` and `gemma-*` to first-party owner `gemini` (with `openrouter` and `github-copilot` as secondary hosts).
+- **`resolve_model action=models provider=gemini [query=hydrogen]`**: Lists the live catalog for your chosen auth route, **omits any model banned by `/subagent-config`**, and returns ready-to-copy `taskArguments`.
+
+When a delegation names a `gemini-*` model without an explicit `provider`, `ModelRouting` keeps your active `gemini` route (or routes deterministically to `gemini` if it is configured).
+
+---
+
+## 5. Recommended subagent configuration (`/subagent-config`)
+
+> [!IMPORTANT]
+> **For Antigravity (`agy`), mainly use a worker model like Hydrogen (`gemini-4-hydrogen`) rather than Neon (`gemini-4-neon`).**
+> Neon (`$3/M` input, `$15/M` output) is double the cost of Hydrogen (`$1.5/M` input, `$7.5/M` output) — keep Neon for the main agent and ban top-tier models (`*neon*`, `*opus*`, `*fable*`, `*astra*`) from subagents unless you are sure of the cost.
+
+> [!WARNING]
+> **Google personal-login restriction on unattended subagents (`SubagentChatConfig`):**
+> Google allows personal Google logins only for a person working directly. Kompile enforces this policy automatically (`AgyAccountPolicy`) — an unattended delegated subagent on `agy` or Gemini Code Assist **cannot** run on a personal Google login. Route subagents to a **Gemini API key** (`provider=gemini auth=api-key`), Agent Platform, a business sign-in with `GOOGLE_CLOUD_PROJECT`, or another provider (such as OpenAI Luna).
+
+| Role | Recommended Model | Why |
+|---|---|---|
+| **Main agent (lead)** | **`gemini-4-neon`** (or `gemini-4-argon` / `gemini-4-carbon`) | Top reasoning quality for interactive planning and synthesis on your `agy` session |
+| **Subagent workers** | **`gemini-4-hydrogen`** (or `gemini-3.8-flash` for lightweight sweeps) | Half the token price of Neon with strong coding and tool-use accuracy |
+| **Banned from subagents** | `*neon*`, `*opus*`, `*fable*`, `*astra*` | Prevents unintended premium spend across parallel workers |
+
+Configure these defaults once in `~/.kompile/config/subagent-config.json` (subagents never borrow the parent chat's managed credential, so name the Gemini API credential from `kompile auth list gemini`):
+
+```text
+/subagent-config ban *neon*
+/subagent-config ban *opus*
+/subagent-config ban *fable*
+/subagent-config ban *astra*
+/subagent-config route gemini/gemini-4-hydrogen auth=api-key credential=default
+/subagent-config role-route explorer gemini/gemini-3.8-flash auth=api-key credential=default
+/subagent-config per-session 4
+/subagent-config cost-budget 2.00
+/subagent-config preload-tools read,grep,glob,edit,write,bash
 ```
 
 ---

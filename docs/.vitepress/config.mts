@@ -94,6 +94,8 @@ export default defineConfig({
           { text: 'Codex Users', link: '/getting-started/codex' },
           { text: 'Claude Users', link: '/getting-started/claude' },
           { text: 'Antigravity (agy) Users', link: '/getting-started/antigravity' },
+          { text: 'GitHub Copilot', link: '/getting-started/github-copilot' },
+          { text: 'OpenCode', link: '/getting-started/opencode' },
           { text: 'OpenRouter', link: '/getting-started/openrouter' },
           { text: 'Fireworks AI', link: '/getting-started/fireworks' },
           { text: 'Together AI', link: '/getting-started/together' }

@@ -65,13 +65,47 @@ Kompile configures OpenRouter-specific transport features automatically:
 
 ---
 
-## 4. Power pattern: Multi-model teams & cheap judges on one key
+## 4. How `resolve_model` works with OpenRouter
+
+Before spawning a subagent, Kompile agents call **`resolve_model`** — a read-only lookup that never runs a model turn and never guesses credentials:
+
+- **`resolve_model action=providers`**: Lists `openrouter` and its active login/env state.
+- **`resolve_model action=families`**: Shows every model family `ModelRouting` knows OpenRouter can host (`claude-*`, `gpt-*`, `o1-*`/`o3-*`/`o4-*`, `gemini-*`, `gemma-*`, `grok-*`, `glm-*`, `qwen*`, `kimi-*`, `deepseek-*`, `llama-*`, `mistral-*`, `moonshot-*`).
+- **`resolve_model action=models provider=openrouter [query=sonnet]`**: Fetches OpenRouter's live `/v1/models` catalog, **omits any model banned by `/subagent-config`**, and returns copy-ready `taskArguments` with `provider=openrouter` and the exact slash-qualified `model` ID.
+
+### How your vendor of choice is resolved
+
+- **When OpenRouter is your active chat provider**, `ModelRouting` keeps every OpenRouter-hosted family on `openrouter` automatically.
+- **When another provider is active** (for example `anthropic` or `openai`), requesting a bare family ID routes to that family's first-party owner if configured, or refuses with `AmbiguousModelRouteException` if multiple non-owner hosts (like `openrouter` and `github-copilot`) are configured. Pass `provider=openrouter` explicitly (or copy `taskArguments` from `resolve_model`) to force OpenRouter.
+
+---
+
+## 5. Recommended subagent configuration (`/subagent-config`)
+
+> [!WARNING]
+> **Never make top-tier models like Opus (`*opus*`) or Fable (`*fable*`) — or Astra (`*astra*`) / Neon (`*neon*`) — a subagent unless you are sure of the cost.**
+> OpenRouter makes every frontier model one model-ID away, so explicit `/subagent-config` bans and a dollar cap (`cost-budget`) are essential before launching parallel `multi_task` or `quorum_task` fan-outs.
+
+Subagents **never silently borrow the parent chat's Kompile-managed credential** — pin your OpenRouter credential name (`kompile auth list openrouter`) in `/subagent-config route`:
+
+```text
+/subagent-config ban *opus*
+/subagent-config ban *fable*
+/subagent-config ban *astra*
+/subagent-config ban *neon*
+/subagent-config route openrouter/deepseek/deepseek-v3.1 credential=default
+/subagent-config role-route reviewer openrouter/anthropic/claude-sonnet-4-5 credential=default
+/subagent-config per-session 4
+/subagent-config cost-budget 2.00
+/subagent-config preload-tools read,grep,glob,edit,write,bash
+```
+
+### Power pattern: Multi-model teams & independent judges on one key
 
 Because OpenRouter exposes every major model family behind a single credential, it pairs naturally with Kompile's multi-model harness:
 
-1. **Frontier lead + economical subagents**: Run a strong reasoning model for your main chat and delegate bulk read/search/review tasks via `multi_task` or `quorum_task` to faster, lower-cost OpenRouter models.
-2. **Independent cross-family judge**: Pair a primary coding model (e.g., `anthropic/claude-sonnet-4-5`) with a different family as [The Judge](../concepts/judge.md) (e.g., `openai/...` or `deepseek/...`) so reviews aren't graded by the same model that wrote the code.
-3. **Fallback model routing**: Kompile's `ModelRouting` recognizes `claude-*`, `gpt-*`, `o1-*`/`o3-*`/`o4-*`, `gemini-*`, `deepseek-*`, `qwen*`, `llama-*`, `mistral-*`, `grok-*`, and `kimi-*` families as OpenRouter-routable.
+1. **Frontier lead + economical subagents**: Run a frontier model for your main chat (e.g., `anthropic/claude-sonnet-4-5` or `openai/gpt-6.2-sol`) and route bulk read/search/test workers through `openrouter` to fast, low-cost models.
+2. **Independent cross-family judge**: Pair your primary coding model with a different family as [The Judge](../concepts/judge.md) so reviews aren't graded by the same model that wrote the code.
 
 Configure multi-model teams interactively via `/workflow` — see [Interactive Workflows](../cli/workflows.md).
 
