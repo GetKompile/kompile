@@ -1,0 +1,112 @@
+# Quickstart for Codex Users
+
+If you use OpenAI Codex or a ChatGPT subscription, Kompile gives you three ways to work — from running OpenAI's Codex Responses API directly inside Kompile's own agentic loop, to wrapping the `codex` CLI in Kompile's managed harness, to plugging Kompile's MCP tools into a standalone `codex` session.
+
+## Choose your path
+
+| Path | Best when you want… | Command |
+|---|---|---|
+| **1. Standard Chat on ChatGPT OAuth (recommended)** | Full Kompile harness (Enforcer, Judge, Subagents, `/cost`, `/usage`, LSP, code index) using your ChatGPT subscription | `kompile chat --provider openai --auth oauth` |
+| **2. Managed or Direct Codex Passthrough** | The `codex` CLI binary itself, augmented with Kompile MCP tools, skills, and optional real-time enforcer/judge | `kompile chat --mode passthrough --agent codex` |
+| **3. Standalone Codex + Kompile MCP** | Plain `codex` outside Kompile, calling Kompile's memory, code search, and graph tools over stdio | Configure `kompile mcp-stdio` in `~/.codex/config.toml` |
+
+---
+
+## Path 1: Standard Chat with ChatGPT / Codex OAuth (recommended)
+
+Kompile talks directly to the OpenAI Codex Responses API using your ChatGPT subscription login (`openai` provider with `--auth oauth`; the older `openai-codex` name still works as an alias).
+
+### 1. Sign in once
+
+```bash
+# Interactive browser/device OAuth login (stored under Kompile's managed credential store)
+kompile auth login openai --oauth
+
+# Optional: save a second named account (e.g. work vs personal)
+kompile auth login openai --oauth --name work --no-switch
+kompile auth list
+```
+
+Prefer an OpenAI API key instead of ChatGPT OAuth? Run `kompile auth login openai` (or export `OPENAI_API_KEY`) and omit `--auth oauth`.
+
+### 2. Start chatting
+
+```bash
+cd /path/to/your/repo
+
+# Interactive first-time setup picker (discovers models live via codex app-server)
+kompile chat --setup
+
+# Or launch directly with an explicit model and reasoning effort
+kompile chat --provider openai --auth oauth --model gpt-5.2-codex --effort high
+```
+
+Pin a specific named credential to one terminal without changing your global default:
+
+```bash
+kompile chat --provider openai --auth oauth --credential work --auth-scope session
+```
+
+### 3. Headless / CI one-shot turns
+
+```bash
+kompile chat --provider openai --auth oauth --model gpt-5.2-codex \
+  --prompt "Audit src/auth for race conditions" \
+  --output-format stream-json
+```
+
+---
+
+## Path 2: Managed or Direct Passthrough (`codex` CLI)
+
+Want the `codex` CLI itself to drive the turn loop while still receiving Kompile's tools, skills, instructions, and transcripts?
+
+```bash
+# Managed passthrough: Kompile owns the TUI, injects MCP tools + skills + AGENTS.md,
+# and can attach real-time enforcer rules
+kompile chat --mode passthrough --agent codex --model gpt-5.2-codex --effort medium
+
+# With inline real-time judge/enforcer rules
+kompile chat --mode passthrough --agent codex \
+  --rules "Run unit tests after every edit; never use git reset"
+
+# Direct passthrough: codex owns the terminal natively, Kompile injects MCP + parses metrics on exit
+kompile passthrough --agent codex
+```
+
+**How Kompile keeps `~/.codex/config.toml` clean:** For managed Codex launches, Kompile passes per-launch `-c` command-line overrides (`McpToolInjection.codexCommandLineOverrides`) rather than rewriting your global `~/.codex/config.toml`. Separate Codex sessions in different repos never clobber each other's config.
+
+---
+
+## Path 3: Standalone Codex + Kompile MCP
+
+If you launch `codex` directly outside Kompile, register `kompile mcp-stdio` in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.kompile]
+command = "kompile"
+args = ["mcp-stdio"]
+```
+
+When you also run a Kompile server (`kompile project open .`), pass `--url http://localhost:8080` (or rely on project auto-discovery) so Codex can query your indexed documents and knowledge graph alongside local code tools.
+
+---
+
+## What Kompile adds for Codex workflows
+
+- **Prompt cache affinity**: Automatically sets OpenAI `prompt_cache_key` (`ProviderPromptCacheCapabilities`) so multi-turn sessions maximize prefix cache hits.
+- **Live model discovery**: Queries `codex app-server` for the current Codex catalog and caches the last-known-good list in `~/.kompile/cache/model-catalogs.json`.
+- **Quota & cost visibility**: Run `/usage` and `/cost` inside chat (or `kompile usage cost`) to inspect token spend, cache hit ratio, and subscription usage.
+- **Subagent fan-out & cross-checking**: Delegate parallel exploration or independent reviews via `task`, `multi_task`, and `quorum_task` — even mixing Codex with Claude or OpenRouter models.
+- **Guardrails**: Enforce read-before-edit, dedicated tool usage, build lanes, and LLM-as-a-judge verification via [The Enforcer](../concepts/enforcer.md) and [The Judge](../concepts/judge.md).
+
+## Common gotchas
+
+- **Don't mix `--provider` with `--mode passthrough`**: Native passthrough uses `--agent codex` and Codex's own `--model`; `--provider openai --auth oauth` is for Kompile's Standard Chat mode.
+- **Different login stores**: `kompile auth login openai --oauth` stores Kompile's own OAuth credential for Standard Chat. Direct `codex` CLI passthrough uses whatever login the `codex` binary itself holds.
+
+## Next steps
+
+- [Quickstarts by Audience](./quickstarts.md)
+- [Harness Deep Dive: Why Kompile Is Opinionated](../concepts/opinionated-harness.md)
+- [Slash Commands (`/`)](../cli/slash-commands.md) and [MCP Integration](../mcp/README.md)

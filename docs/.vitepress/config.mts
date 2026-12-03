@@ -63,6 +63,7 @@ export default defineConfig({
 
     nav: [
       { text: 'Install', link: '/getting-started/installation' },
+      { text: 'Quickstarts', link: '/getting-started/quickstarts' },
       { text: 'Deep Dive', link: '/concepts/opinionated-harness' },
       { text: 'Slash Commands', link: '/cli/slash-commands' },
       { text: 'Workflows', link: '/cli/workflows' },
@@ -83,6 +84,19 @@ export default defineConfig({
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Projects', link: '/getting-started/projects' }
+        ]
+      },
+      {
+        text: 'Quickstarts by Audience',
+        collapsed: false,
+        items: [
+          { text: 'Choose Your Setup', link: '/getting-started/quickstarts' },
+          { text: 'Codex Users', link: '/getting-started/codex' },
+          { text: 'Claude Users', link: '/getting-started/claude' },
+          { text: 'Antigravity (agy) Users', link: '/getting-started/antigravity' },
+          { text: 'OpenRouter', link: '/getting-started/openrouter' },
+          { text: 'Fireworks AI', link: '/getting-started/fireworks' },
+          { text: 'Together AI', link: '/getting-started/together' }
         ]
       },
       {

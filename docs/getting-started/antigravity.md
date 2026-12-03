@@ -1,0 +1,105 @@
+# Quickstart for Antigravity (`agy`) Users
+
+Kompile has first-class support for the **Google Antigravity CLI (`agy`)** over its Agent Client Protocol (`agy acp`). You get Antigravity's models and personal Google AI login inside Kompile's harness — with Kompile's tools, persistent memory, policy enforcer, subagent containment, and quota tracking wired in automatically.
+
+## Prerequisites
+
+- Kompile CLI installed ([Installation & Updates](./installation.md))
+- The `agy` CLI installed and on your `PATH` (check with `agy --version`)
+
+---
+
+## 1. Sign in with your Google account
+
+Antigravity does not have a standalone `agy login` subcommand; its real login runs via `agy acp --login`. Kompile wraps that flow cleanly:
+
+```bash
+# Drives `agy acp --login`, surfaces the Google consent URL, and relays your auth code
+kompile auth login agy
+
+# Check active account and previously seen Google accounts (zero-cost probe via `agy models`)
+kompile auth list agy
+```
+
+**Credential ownership:** Kompile stores **no** Antigravity token. Your OAuth token stays inside `agy`'s own OS keyring under `~/.gemini`. Kompile only inspects `agy`'s login log to display which Google account email is active. To switch accounts, run `kompile auth login agy` again; to sign out, use `agy`'s own `/logout`.
+
+---
+
+## 2. Start chatting through Kompile
+
+Kompile maps Antigravity to the `gemini` vendor's native route (`VendorAgentRoutes`: `agy`/`antigravity` → `gemini` + `native`):
+
+```bash
+cd /path/to/your/repo
+
+# Recommended: Standard Chat driving one long-lived `agy acp` process
+kompile chat --provider gemini --auth native
+
+# Or run via managed passthrough
+kompile chat --mode passthrough --agent agy
+
+# Or launch the interactive setup wizard and pick Gemini → Antigravity
+kompile chat --setup
+```
+
+Want to use a **Gemini API key** or **Google Code Assist** directly in Kompile's own agentic loop *without* spawning `agy`?
+
+```bash
+kompile auth login gemini            # Stores GEMINI_API_KEY (or export GEMINI_API_KEY)
+kompile chat --provider gemini --auth api-key --model gemini-2.5-pro
+```
+
+---
+
+## 3. How Kompile integrates with `agy` under the hood
+
+Understanding these three mechanics explains why an `agy` session inside Kompile behaves differently from bare `agy`:
+
+### Long-lived ACP session + compaction reload
+Kompile keeps a single `agy acp` subprocess alive per client (`AgyCliClient` / `AgyAcpSession`). Each user turn is a `session/prompt`, `session/update` events stream directly into Kompile's TUI, and restarts resume with `session/resume`. When `agy` compacts its context, Kompile automatically re-delivers the memory files and skills the conversation loaded (`NativeCompactionReload`).
+
+### Native tool guard (`AgyNativeToolGuard`)
+Kompile passes an extra Kompile-owned workspace (`~/.kompile/guards/agy-native-tools`) via `--add-dir`. That directory contains:
+- **`.agents/hooks.json`** with three `PreToolUse` guards:
+  - `kompile-native-tool-guard`: denies `agy`'s built-in file, shell, search, and web tools (`read_file`, `view_file`, `write_file`, `edit_file`, `run_command`, `list_dir`, `find_by_name`, `grep_search`, `search_web`, `read_url_content`, etc.) and redirects the model to `mcp_kompile_<tool>` (`read`, `write`, `edit`, `bash`, `process`, `list`, `glob`, `grep`, `websearch`, `webfetch`).
+  - `kompile-brain-guard`: blocks direct reads/writes to `~/.gemini/antigravity-cli/brain` and redirects to Kompile's persistent `memory` tool.
+  - `kompile-memory-mandate-guard`: enforces session memory recall when the memory mandate is enabled.
+- **`AGENTS.md`**: informs the model up front to call `mcp_kompile_*` directly on its first turn, avoiding wasted denied calls.
+
+Tools Kompile does not duplicate (browser, interactive questions, MCP plumbing) remain available on `agy`.
+
+### Shared MCP config (`~/.gemini/config/mcp_config.json`)
+Over ACP, `agy` reads user-wide `~/.gemini/config/mcp_config.json` (it does not load per-project `.agents/mcp_config.json`). Kompile manages the `kompile` stdio server entry there automatically and passes each session's transcript, working directory, and workflow identity through `agy`'s launch environment.
+
+If you run standalone `agy` outside Kompile and want Kompile's MCP tools available, verify `~/.gemini/config/mcp_config.json` includes:
+
+```json
+{
+  "mcpServers": {
+    "kompile": {
+      "command": "kompile",
+      "args": ["mcp-stdio"]
+    }
+  }
+}
+```
+
+---
+
+## What Kompile adds for Antigravity workflows
+
+- **Unified Enforcer & Judge**: Every file edit, search, and shell command passes through Kompile's MCP layer, so build lanes, read-before-edit, diff indexing, and judge rules apply identically to `agy` sessions.
+- **Cross-agent persistent memory**: Memories saved via `mcp_kompile_memory` are immediately visible to Claude, Codex, and direct-API sessions in the same repo.
+- **Quota & usage reporting**: `/usage` queries Antigravity's quota state alongside Kompile's local tool/token ledger (`VendorUsageService`).
+- **Contained subagents**: When Kompile spawns an `agy` worker (`~/.kompile/guards/agy-worker`), it declares `tools: []` so the worker uses only Kompile's shared MCP surface and respects `KOMPILE_SUBAGENT_DEPTH`.
+
+## Common gotchas
+
+- **Don't rely on Antigravity's `brain` directory inside Kompile**: `kompile-brain-guard` intentionally blocks `~/.gemini/antigravity-cli/brain` so persistent state stays portable in Kompile's `memory` store.
+- **Lazy vs eager MCP tools**: Redirect targets (`read`, `write`, `edit`, `bash`, `process`, `list`, `glob`, `grep`, `websearch`, `webfetch`, `memory`) are loaded eagerly as `mcp_kompile_<tool>`; the rest of Kompile's catalog is available on demand via `call_mcp_tool` with `ServerName: "kompile"`.
+
+## Next steps
+
+- [Quickstarts by Audience](./quickstarts.md)
+- [Subagents & Orchestration](../concepts/subagents.md)
+- [Auditing & Provenance](../concepts/auditing.md)
