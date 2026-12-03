@@ -103,7 +103,7 @@ You rarely need to pick a classifier by hand — `kompile install local-runtime`
 - Run models on your own hardware with **[Local Models & `local-runtime`](/local-models/)**, see **[How the Local Runtime Works](/local-models/runtime-architecture)** (platform spins, DSP, compilers), and explore **[Embeddings, Serving & Pipelines](/local-models/workloads)**.
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
 - Explore **[Slash Commands (`/`)](/cli/slash-commands)** and **[Interactive Workflows](/cli/workflows)** for workflow teams, subagent delegation, loops, judge audits, and resource policies.
-- Extend Kompile with **[Extensions & Plugins](/cli/extensions)** (process packages, Java SPI, custom MCP servers, declarative JSON tools, skills, roles, hooks, and spins).
+- Extend Kompile with **[Building & Managing Extensions](/getting-started/extension-walkthrough)** (default built-in extensions, custom process packages, and Java Plugin SPI) or browse the **[Extensions & Plugins Reference](/cli/extensions)** (custom MCP servers, declarative JSON tools, skills, roles, hooks, and spins).
 - Understand **[How the MCP Server Works](/mcp/server-architecture)** (`mcp-stdio`, shared daemon, SSE/Streamable HTTP, profiles, schema compaction, and Enforcer middleware), and browse the **[MCP Tool Reference](/mcp/tools)** and **[Configuration Reference](/configuration/)** to wire Kompile into Claude Code, Codex, Antigravity (`agy`), OpenCode, or your own agents.
 
 </div>
