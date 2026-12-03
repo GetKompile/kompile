@@ -109,6 +109,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Why Kompile Is Opinionated', link: '/concepts/opinionated-harness' },
+          { text: 'CLI Harness (TUI & Config)', link: '/concepts/cli-harness' },
           { text: 'Web Harness', link: '/concepts/web-harness' },
           { text: 'Import & Resume', link: '/concepts/import-and-resume' },
           { text: 'Persistent Memory', link: '/concepts/memory' },

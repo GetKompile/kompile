@@ -122,7 +122,7 @@ Because the Web Harness drives the real `kompile` CLI child process under the ho
 
 ## Next steps
 
-- **Architecture deep dive**: Read **[The Web Harness](../concepts/web-harness.md)** to see how `KompileCliHarnessClient`, `--web-controls -`, `HarnessReplayBuffer`, `pty4j` terminals, and CLI↔Web slash-command parity work under the hood.
+- **Architecture deep dives**: Read **[The CLI Harness (TUI, Navigation & Configuration)](../concepts/cli-harness.md)** for the terminal UI outline, menu navigation, `/ui` display presets, and `kompile configure` — or **[The Web Harness](../concepts/web-harness.md)** for `KompileCliHarnessClient`, `--web-controls -`, `HarnessReplayBuffer`, `pty4j` terminals, and CLI↔Web parity.
 - **Pick your provider**: Jump to **[Quickstarts by Audience](./quickstarts.md)** for Codex, Claude, Antigravity (`agy`), GitHub Copilot, OpenCode, OpenRouter, Fireworks AI, Together AI, or Local Models.
 - **Move sessions across tools**: See **[Import & Resume](../concepts/import-and-resume.md)** for all 11 external CLI/IDE adapters and cross-agent handoff.
 - **Understand the harness**: Read **[Why Kompile Is Opinionated](../concepts/opinionated-harness.md)**.
