@@ -1,5 +1,8 @@
 # CLI-to-CLI peers
 
+> [!TIP]
+> Looking for the conceptual overview of how **TLS peers**, **blob stores**, **GitHub Releases**, **local dirs**, and **external harnesses** fit together across CLI, MCP, and the Web Harness `/#/sources` tab? See **[Peers & Sources: Multi-Machine Federation & Shared Harness State](./concepts/peers-and-sources.md)**.
+
 `kompile peer` and the `peer` MCP/chat tool share one implementation. No web app is required. Bare `kompile peer` opens a wizard. Native chat, stdio MCP, and daemon/socket MCP register the tool; progressive clients activate `integrations` to discover it.
 
 ## Guided onboarding wizard & agent auto-configuration
