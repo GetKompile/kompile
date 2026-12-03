@@ -39,6 +39,7 @@ Bring an API key from a router or fast open-weight host and run Kompile's native
 | **[OpenRouter](./openrouter.md)** | `kompile chat --provider openrouter --model <org/model>` | `kompile auth login openrouter` or `OPENROUTER_API_KEY` | Live `/v1/models` catalog, routed prompt caching + session affinity header, live `/usage` key telemetry, single-key multi-model workflows & judges |
 | **[Fireworks AI](./fireworks.md)** | `kompile chat --provider fireworks --model <model>` | **Managed store only**: `kompile auth login fireworks` (`--stdin` / `--from-env`) | Live `/inference/v1/models` catalog, fast open-weight coding loops, low-latency parallel `multi_task` / `quorum_task` workers & background judges |
 | **[Together AI](./together.md)** | `kompile chat --provider together --model <model>` | **Managed store only**: `kompile auth login together` (`--stdin` / `--from-env`) | Live `/v1/models` catalog, cost-effective open-weight reasoning/coding models, mixed-fleet workflow teams with frontier leads |
+| **[Local Models (`local-runtime`)](../local-models/README.md)** | `kompile install local-runtime` → `kompile chat --provider kompile-local` | None (`auth=none`, optional `HF_TOKEN` for gated HuggingFace repos) | First-party ND4J/DL4J CPU/GPU inference, HuggingFace GGUF downloads, lease-pooled VRAM safety, dense RAG/graph reasoning, and `kompile-peer` GPU sharing |
 
 ---
 
