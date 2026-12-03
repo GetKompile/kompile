@@ -77,6 +77,7 @@ public class ChatHistory {
     private static final String TITLE_PREFIX = "[title] ";
 
     private final String sessionId;
+    private final Path kompileHome;
     private final Path transcriptFile;
     private final Path conversationsDir;
     private PrintWriter writer;
@@ -92,8 +93,14 @@ public class ChatHistory {
     private ClaudeTranscriptLink claudeTranscriptLink;
 
     public ChatHistory(String sessionId) {
+        this(sessionId, KompileHome.homeDirectory().toPath());
+    }
+
+    public ChatHistory(String sessionId, Path kompileHome) {
         this.sessionId = sessionId;
-        this.conversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
+        this.kompileHome = (kompileHome != null ? kompileHome : KompileHome.homeDirectory().toPath())
+                .toAbsolutePath().normalize();
+        this.conversationsDir = this.kompileHome.resolve("conversations");
         this.transcriptFile = conversationsDir.resolve(sessionId + ".txt");
     }
 

@@ -32,11 +32,11 @@ public final class ChatCommandCatalog {
             "loop-broadcast", "message-broadcast", "jobs", "jobs-remove",
             "jobs-clear", "activity", "processes", "process-kill", "process-output", "process-logs", "process-log", "process-status",
             "process-monitors", "process-config", "statusbar", "auto-dequeue", "stats", "usage", "cost", "passthrough", "resume", "resume-all", "mode", "menu",
-            "skills", "roles", "role", "model", "thinking", "fast", "ultracode", "mcp", "enforce", "enforcer", "judge", "judge-global",
+            "skills", "roles", "role", "model", "thinking", "fast", "ultracode", "mcp", "acp", "enforce", "enforcer", "judge", "judge-global",
             "direction", "deflection", "forward", "image", "file", "attach", "attachments");
     // /workflow runs the interactive team wizard; web gate approvals use their own workflowApprove input.
     private static final Set<String> TERMINAL = Set.of("quit", "exit", "setup", "install", "menu", "copy", "statusbar",
-            "resource-monitor", "redraw", "btw", "ui", "workflow",
+            "resource-monitor", "redraw", "btw", "ui", "workflow", "acp",
             // They restart, relaunch, hand over or browse the terminal itself, or fill its pending-attachment
             // list; the web reply names the web counterpart (new chat, agent menu, chat list, attach button).
             "restart", "reset", "reset-all", "passthrough", "resume", "resume-all", "forward",

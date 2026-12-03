@@ -28,13 +28,18 @@ public final class AgyAcpEvents {
             return new PassthroughStreamParser.ToolComplete(tool.name(), tool.output(), tool.failed() ? 1 : 0,
                     tool.failed());
         }
-        AcpEvent.TurnUsage usage = (AcpEvent.TurnUsage) event;
-        return new PassthroughStreamParser.TurnComplete(usage.durationMs(), 0.0, 1, usage.inputTokens(),
-                usage.outputTokens(), usage.cacheReadTokens(), usage.cacheWriteTokens());
+        if (event instanceof AcpEvent.TurnUsage usage) {
+            return new PassthroughStreamParser.TurnComplete(usage.durationMs(), 0.0, 1, usage.inputTokens(),
+                    usage.outputTokens(), usage.cacheReadTokens(), usage.cacheWriteTokens());
+        }
+        return null;
     }
 
     /** {@code target} fed with each ACP event's passthrough form; null stays null. */
     public static Consumer<AcpEvent> forwardingTo(Consumer<PassthroughStreamParser.PassthroughEvent> target) {
-        return target == null ? null : event -> target.accept(toPassthrough(event));
+        return target == null ? null : event -> {
+            PassthroughStreamParser.PassthroughEvent mapped = toPassthrough(event);
+            if (mapped != null) target.accept(mapped);
+        };
     }
 }

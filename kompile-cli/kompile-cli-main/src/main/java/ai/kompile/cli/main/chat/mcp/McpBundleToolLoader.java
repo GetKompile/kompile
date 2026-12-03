@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.chat.mcp;
 
+import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.main.chat.ToolCallIndex;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
@@ -119,6 +120,51 @@ public final class McpBundleToolLoader implements AutoCloseable {
 
     public static McpBundleToolLoader load(Path workspace, ToolRegistry registry) {
         return load(workspace, registry, TranscriptLogScope.currentTranscriptId());
+    }
+
+    /**
+     * Load an explicit list of MCP server configs (for example from an ACP
+     * {@code session/new} request's {@code mcpServers} array) into {@code registry}.
+     */
+    public static McpBundleToolLoader loadExplicit(
+            List<AcpProtocol.McpServerConfig> servers,
+            Path workspace,
+            ToolRegistry registry,
+            String transcriptId) {
+        McpBundleToolLoader loader = new McpBundleToolLoader(registry.getObjectMapper(), transcriptId);
+        loader.registry = registry;
+        loader.workspace = workspace == null ? Path.of(".").toAbsolutePath().normalize()
+                : workspace.toAbsolutePath().normalize();
+        if (servers == null || servers.isEmpty()) {
+            return loader;
+        }
+        for (AcpProtocol.McpServerConfig server : servers) {
+            if (server == null || server.name() == null || server.name().isBlank()) continue;
+            if (McpConfigStore.RESERVED_SERVER_NAMES.contains(server.name())) continue;
+            ObjectNode cfg = loader.mapper.createObjectNode();
+            cfg.put("enabled", true);
+            if (server.isRemote()) {
+                cfg.put("type", "sse".equalsIgnoreCase(server.transportType()) ? "sse" : "http");
+                cfg.put("url", server.url());
+                if (!server.headers().isEmpty()) {
+                    ObjectNode hdrs = cfg.putObject("headers");
+                    server.headers().forEach(hdrs::put);
+                }
+            } else {
+                cfg.put("command", server.command());
+                var argsNode = cfg.putArray("args");
+                server.args().forEach(argsNode::add);
+                if (!server.env().isEmpty()) {
+                    ObjectNode envNode = cfg.putObject("env");
+                    server.env().forEach(envNode::put);
+                }
+            }
+            loader.connectServer(server.name(), cfg, loader.workspace, registry);
+        }
+        if (!loader.clients.isEmpty()) {
+            loader.registerDiscoveryTools(registry);
+        }
+        return loader;
     }
 
     public static McpBundleToolLoader load(

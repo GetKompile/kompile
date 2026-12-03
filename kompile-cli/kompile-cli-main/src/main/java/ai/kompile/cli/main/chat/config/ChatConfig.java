@@ -406,6 +406,29 @@ public class ChatConfig {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private String managedBySpin;
 
+    /** Generic Agent Client Protocol (ACP) v1 agent launch configuration (provider = "acp"). */
+    @JsonProperty
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String acpCommand;
+
+    @JsonProperty
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private List<String> acpArgs = new ArrayList<>();
+
+    @JsonProperty
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private Map<String, String> acpEnv = new LinkedHashMap<>();
+
+    @JsonProperty
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String acpPreset;
+
+    @JsonProperty
+    private boolean acpExposeClientFs = true;
+
+    @JsonProperty
+    private boolean acpExposeClientTerminal = true;
+
     /**
      * Legacy programmatic one-run judge-policy override. The setup wizard no longer asks
      * an activation question; interactive control lives under {@code /judge}.
@@ -498,6 +521,12 @@ public class ChatConfig {
         copy.passthroughManaged = passthroughManaged;
         copy.subagentIdleAlertSeconds = subagentIdleAlertSeconds;
         copy.managedBySpin = managedBySpin;
+        copy.acpCommand = acpCommand;
+        copy.acpArgs = acpArgs == null ? new ArrayList<>() : new ArrayList<>(acpArgs);
+        copy.acpEnv = acpEnv == null ? new LinkedHashMap<>() : new LinkedHashMap<>(acpEnv);
+        copy.acpPreset = acpPreset;
+        copy.acpExposeClientFs = acpExposeClientFs;
+        copy.acpExposeClientTerminal = acpExposeClientTerminal;
         copy.enforcementEnabled = enforcementEnabled;
         copy.loadedFrom = loadedFrom;
         return copy;
@@ -1211,6 +1240,10 @@ public class ChatConfig {
         // request, the route verifies the CLI's sign-in outside this check, and
         // the turn fails with the fix when `agy` itself rejects the model.
         if (isAgyCliNative()) return true;
+        if (isAcpNative()) {
+            return (acpCommand != null && !acpCommand.isBlank())
+                    || (acpPreset != null && AcpAgentPresets.find(acpPreset) != null);
+        }
         if (model == null || model.isBlank()) return false;
         // First-party Kompile serving (local or mTLS peer) and native OpenCode do not require an API key.
         if ("kompile-local".equals(provider) || "kompile-peer".equals(provider) || isOpenCodeNative()) {
@@ -1364,6 +1397,36 @@ public class ChatConfig {
         return "gemini".equalsIgnoreCase(provider);
     }
 
+    /** Whether this provider drives a generic Agent Client Protocol (ACP) v1 agent over stdio. */
+    @JsonIgnore
+    public boolean isAcpNative() {
+        return AcpChatProvider.ID.equalsIgnoreCase(provider);
+    }
+
+    public String getAcpCommand() { return acpCommand; }
+    public void setAcpCommand(String acpCommand) { this.acpCommand = acpCommand; }
+
+    public List<String> getAcpArgs() { return acpArgs; }
+    public void setAcpArgs(List<String> acpArgs) {
+        this.acpArgs = acpArgs == null ? new ArrayList<>() : new ArrayList<>(acpArgs);
+    }
+
+    public Map<String, String> getAcpEnv() { return acpEnv; }
+    public void setAcpEnv(Map<String, String> acpEnv) {
+        this.acpEnv = acpEnv == null ? new LinkedHashMap<>() : new LinkedHashMap<>(acpEnv);
+    }
+
+    public String getAcpPreset() { return acpPreset; }
+    public void setAcpPreset(String acpPreset) { this.acpPreset = acpPreset; }
+
+    public boolean isAcpExposeClientFs() { return acpExposeClientFs; }
+    public void setAcpExposeClientFs(boolean acpExposeClientFs) { this.acpExposeClientFs = acpExposeClientFs; }
+
+    public boolean isAcpExposeClientTerminal() { return acpExposeClientTerminal; }
+    public void setAcpExposeClientTerminal(boolean acpExposeClientTerminal) {
+        this.acpExposeClientTerminal = acpExposeClientTerminal;
+    }
+
     /** Whether this provider uses Pi's native messages protocol. */
     @JsonIgnore
     public boolean isPiMessagesFormat() {
@@ -1375,7 +1438,7 @@ public class ChatConfig {
      */
     @JsonIgnore
     public boolean isOpenAiCompatible() {
-        return !isOpenCodeNative() && !isClaudeCliNative() && !isAgyCliNative()
+        return !isOpenCodeNative() && !isClaudeCliNative() && !isAgyCliNative() && !isAcpNative()
                 && !isAnthropicFormat() && !isOpenAiCodexFormat() && !isPiMessagesFormat()
                 && !isCodeAssistFormat();
     }

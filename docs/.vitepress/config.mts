@@ -114,6 +114,7 @@ export default defineConfig({
           { text: 'CLI Harness (TUI & Config)', link: '/concepts/cli-harness' },
           { text: 'How the Chat REPL Works', link: '/concepts/chat-repl' },
           { text: 'Web Harness', link: '/concepts/web-harness' },
+          { text: 'ACP v1 (Server & Client)', link: '/concepts/acp' },
           { text: 'Embeddable Mobile Harness (C ABI)', link: '/concepts/mobile-embeddable-harness' },
           { text: 'Import & Resume', link: '/concepts/import-and-resume' },
           { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
