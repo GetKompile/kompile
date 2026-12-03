@@ -63,10 +63,10 @@ export default defineConfig({
 
     nav: [
       { text: 'Install', link: '/getting-started/installation' },
-      { text: 'Getting Started', link: '/getting-started/' },
-      { text: 'Concepts', link: '/concepts/' },
-      { text: 'CLI', link: '/cli/' },
-      { text: 'Server & MCP', link: '/server/' },
+      { text: 'Slash Commands', link: '/cli/slash-commands' },
+      { text: 'Workflows', link: '/cli/workflows' },
+      { text: 'MCP Tools', link: '/mcp/tools' },
+      { text: 'Configuration', link: '/configuration/' },
       {
         text: 'Releases',
         link: 'https://github.com/GetKompile/kompile/releases'
@@ -84,8 +84,46 @@ export default defineConfig({
         ]
       },
       {
-        text: 'Core Concepts',
+        text: 'CLI, Slash Commands & Workflows',
         collapsed: false,
+        items: [
+          { text: 'CLI Overview', link: '/cli/' },
+          { text: 'Slash Commands (/)', link: '/cli/slash-commands' },
+          { text: 'Interactive Workflows', link: '/cli/workflows' },
+          { text: 'Chat & Harness', link: '/cli/chat' },
+          { text: 'Policy Enforcer', link: '/cli/enforcer' },
+          { text: 'Policy Audits (/policy-enforce)', link: '/cli/policy-enforce' },
+          { text: 'Hooks (/hooks)', link: '/cli/hooks' },
+          { text: 'Resource Policies (/resources)', link: '/resource-policies' },
+          { text: 'Authentication', link: '/cli/auth' },
+          { text: 'Spins', link: '/cli/spins' },
+          { text: 'Peer Sync', link: '/cli-peer-sync' },
+          { text: 'Document Ingestion', link: '/cli/ingestion' },
+          { text: 'Model Management', link: '/cli/models' },
+          { text: 'App Commands', link: '/cli/app-commands' },
+          { text: 'Build Applications', link: '/cli/build-app' },
+          { text: 'Graph Commands', link: '/cli/graph-commands' },
+          { text: 'Knowledge Commands', link: '/cli/knowledge' },
+          { text: 'Pipelines', link: '/cli/pipelines' },
+          { text: 'Sessions', link: '/cli/sessions' },
+          { text: 'Component Management', link: '/cli/manage' },
+          { text: 'SDK Commands', link: '/cli/sdk' },
+          { text: 'Cloud Commands', link: '/cli/cloud' }
+        ]
+      },
+      {
+        text: 'MCP Tools & Configuration',
+        collapsed: false,
+        items: [
+          { text: 'MCP Integration', link: '/mcp/' },
+          { text: 'MCP Tool Reference', link: '/mcp/tools' },
+          { text: 'Custom MCP Servers', link: '/mcp/custom-servers' },
+          { text: 'Configuration Reference', link: '/configuration/' }
+        ]
+      },
+      {
+        text: 'Core Concepts',
+        collapsed: true,
         items: [
           { text: 'Overview', link: '/concepts/' },
           { text: 'Crawl Jobs', link: '/concepts/crawl-jobs' },
@@ -101,42 +139,13 @@ export default defineConfig({
         ]
       },
       {
-        text: 'CLI Reference',
-        collapsed: false,
-        items: [
-          { text: 'CLI Overview', link: '/cli/' },
-          { text: 'Chat & Harness', link: '/cli/chat' },
-          { text: 'Document Ingestion', link: '/cli/ingestion' },
-          { text: 'Model Management', link: '/cli/models' },
-          { text: 'App Commands', link: '/cli/app-commands' },
-          { text: 'Build Applications', link: '/cli/build-app' },
-          { text: 'Graph Commands', link: '/cli/graph-commands' },
-          { text: 'Knowledge Commands', link: '/cli/knowledge' },
-          { text: 'Pipelines', link: '/cli/pipelines' },
-          { text: 'Sessions', link: '/cli/sessions' },
-          { text: 'Authentication', link: '/cli/auth' },
-          { text: 'Policy Enforcer', link: '/cli/enforcer' },
-          { text: 'Policy Enforcement Rules', link: '/cli/policy-enforce' },
-          { text: 'Hooks', link: '/cli/hooks' },
-          { text: 'Spins', link: '/cli/spins' },
-          { text: 'Peer Sync', link: '/cli-peer-sync' },
-          { text: 'Resource Policies', link: '/resource-policies' },
-          { text: 'Component Management', link: '/cli/manage' },
-          { text: 'SDK Commands', link: '/cli/sdk' },
-          { text: 'Cloud Commands', link: '/cli/cloud' }
-        ]
-      },
-      {
-        text: 'Server, Models & MCP',
+        text: 'Server & Model Staging',
         collapsed: true,
         items: [
           { text: 'Kompile Server', link: '/server/' },
           { text: 'Web UI', link: '/server/web-ui' },
           { text: 'REST API', link: '/server/rest-api' },
-          { text: 'Model Staging', link: '/model-staging/' },
-          { text: 'MCP Integration', link: '/mcp/' },
-          { text: 'Custom MCP Servers', link: '/mcp/custom-servers' },
-          { text: 'Configuration', link: '/configuration/' }
+          { text: 'Model Staging', link: '/model-staging/' }
         ]
       },
       {

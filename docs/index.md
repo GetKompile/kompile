@@ -63,6 +63,7 @@ features:
 
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
-- Browse the **[CLI Reference](/cli/)** and **[MCP Integration](/mcp/)** guides to connect Kompile to your existing agent workflow.
+- Explore **[Slash Commands (`/`)](/cli/slash-commands)** and **[Interactive Workflows](/cli/workflows)** for workflow teams, subagent delegation, loops, judge audits, and resource policies.
+- Browse the **[MCP Tool Reference](/mcp/tools)** and **[Configuration Reference](/configuration/)** to wire Kompile into Claude Code, Codex, Gemini CLI, OpenCode, or your own agents.
 
 </div>
