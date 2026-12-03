@@ -3,6 +3,8 @@
 This guide walks you through four real scenarios, from simplest to most
 involved. Pick the one that matches what you want to do.
 
+> **Want to see the end-to-end journey first?** Read **[How a Kompile Session Works](./how-it-works.md)** (`kompile chat` → `SetupWizard` → how the agent researches, plans, delegates, edits, and verifies).
+>
 > **Deciding between the terminal and the browser?** Start with **[CLI vs. Web Harness](./cli-vs-web.md)** to compare `kompile chat` and `kompile chat --web` side by side.
 >
 > **Looking for a setup tailored to your agent or API provider?** Jump straight to **[Quickstarts by Audience](./quickstarts.md)** for **[Codex](./codex.md)**, **[Claude](./claude.md)**, **[Antigravity (`agy`)](./antigravity.md)**, **[GitHub Copilot](./github-copilot.md)**, **[OpenCode](./opencode.md)**, **[OpenRouter](./openrouter.md)**, **[Fireworks AI](./fireworks.md)**, and **[Together AI](./together.md)**.
