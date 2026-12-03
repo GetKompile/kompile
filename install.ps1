@@ -1,0 +1,381 @@
+<#
+.SYNOPSIS
+    Kompile Installer for Windows.
+
+.DESCRIPTION
+    Downloads, verifies (SHA-256), and installs Kompile into %USERPROFILE%\.kompile
+    and adds %USERPROFILE%\.kompile\bin to your user PATH.
+
+.EXAMPLE
+    irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex
+
+.EXAMPLE
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1))) -Version 0.1.0-rc.1
+
+.EXAMPLE
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1))) -Jvm -NoModifyPath
+#>
+[CmdletBinding()]
+param(
+    [string]$Version = $env:KOMPILE_VERSION,
+    [string]$Variant = $env:KOMPILE_VARIANT,
+    [string]$BackendProfile = $env:KOMPILE_BACKEND_PROFILE,
+    [string]$Dir = $(if ($env:KOMPILE_INSTALL_DIR) { $env:KOMPILE_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".kompile" }),
+    [string]$Url = $env:KOMPILE_BASE_URL,
+    [switch]$Native,
+    [switch]$Jvm,
+    [switch]$NoModifyPath,
+    [switch]$Doctor
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+$GitHubRepo = "GetKompile/kompile"
+$StateOwnedRoots = @("config", "data", "models", "components", "fact-sheets", "archives", "anserini")
+
+function Write-Step([string]$Message) {
+    Write-Host ""
+    Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+function Write-Info([string]$Message) {
+    Write-Host "  $Message"
+}
+
+function Assert-SafeToken([string]$Name, [string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value) -or ($Value -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$')) {
+        throw "Invalid ${Name}: $Value"
+    }
+}
+
+function Get-GitHubHeaders {
+    $headers = @{
+        "User-Agent" = "kompile-installer"
+        "Accept"     = "application/vnd.github+json"
+    }
+    $token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { "" }
+    if (-not [string]::IsNullOrWhiteSpace($token)) {
+        $headers["Authorization"] = "Bearer $($token.Trim())"
+    }
+    return $headers
+}
+
+function Test-UrlExists([string]$CandidateUrl) {
+    if ($CandidateUrl.StartsWith("file://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $localPath = ([Uri]$CandidateUrl).LocalPath
+        return (Test-Path -LiteralPath $localPath -PathType Leaf)
+    }
+    try {
+        $null = Invoke-WebRequest -Uri $CandidateUrl -Method Head -Headers @{ "User-Agent" = "kompile-installer" } -UseBasicParsing -ErrorAction Stop
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Resolve-LatestVersion {
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $v = $Version.Trim() -replace '^v', ''
+        Assert-SafeToken "version" $v
+        return $v
+    }
+    $apiUrl = "https://api.github.com/repos/$GitHubRepo/releases?per_page=100"
+    $releases = Invoke-RestMethod -Uri $apiUrl -Headers (Get-GitHubHeaders) -ErrorAction Stop
+    foreach ($release in $releases) {
+        if ($release.draft) { continue }
+        $tag = [string]$release.tag_name
+        if ($tag -match '^v([0-9][A-Za-z0-9._-]*)$') {
+            return $Matches[1]
+        }
+    }
+    throw "Could not determine latest Kompile version from GitHub Releases. Pass -Version explicitly."
+}
+
+function Resolve-ReleasePlatform([string]$BasePlatform, [string]$Profile) {
+    if ([string]::IsNullOrWhiteSpace($Profile) -or $Profile -eq "cpu") {
+        return $BasePlatform
+    }
+    if ($Profile.StartsWith("cpu-")) {
+        return "$BasePlatform-$($Profile.Substring(4))"
+    }
+    if ($Profile.StartsWith("cuda-")) {
+        return "$BasePlatform-$Profile"
+    }
+    if ($Profile -eq "zluda") {
+        return "$BasePlatform-cuda-12.9-zluda"
+    }
+    if ($Profile.StartsWith("zluda-rocm-")) {
+        return "$BasePlatform-cuda-12.9-$Profile"
+    }
+    return "$BasePlatform-$Profile"
+}
+
+function Get-ArchiveUrl([string]$Ver, [string]$Var, [string]$Lane) {
+    $name = "kompile-dist-$Ver-$Var-$Lane.zip"
+    if (-not [string]::IsNullOrWhiteSpace($Url)) {
+        return "$($Url.TrimEnd('/'))/$name"
+    }
+    return "https://github.com/$GitHubRepo/releases/download/v$Ver/$name"
+}
+
+function Select-Download([string]$Ver, [string]$Var, [string]$RelPlatform, [string]$Tier) {
+    $lanes = @($RelPlatform)
+    if ($Var -eq "cli-harness" -and [string]::IsNullOrWhiteSpace($BackendProfile)) {
+        switch ($Tier) {
+            "native" { $lanes = @($RelPlatform) }
+            "jvm"    { $lanes = @("any") }
+            default  { $lanes = @($RelPlatform, "any") }
+        }
+    }
+    foreach ($lane in $lanes) {
+        $candidate = Get-ArchiveUrl $Ver $Var $lane
+        if (Test-UrlExists $candidate) {
+            return [PSCustomObject]@{
+                Variant    = $Var
+                Lane       = $lane
+                ArchiveUrl = $candidate
+                ArchiveName = "kompile-dist-$Ver-$Var-$lane.zip"
+            }
+        }
+    }
+    return $null
+}
+
+function Test-IsStateOwned([string]$RelPath) {
+    $norm = $RelPath.Replace('\', '/').TrimStart('/')
+    $first = ($norm -split '/')[0]
+    return ($StateOwnedRoots -contains $first)
+}
+
+function Assert-SafeZip([string]$ZipPath) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $topDir = $null
+        foreach ($entry in $zip.Entries) {
+            $name = $entry.FullName.Replace('\', '/').TrimEnd('/')
+            if ([string]::IsNullOrEmpty($name)) { continue }
+            if ($name.StartsWith("/") -or $name -match '^[A-Za-z]:' -or $name -match '(^|/)\.\.(/|$)') {
+                throw "Unsafe archive entry rejected: $name"
+            }
+            $first = ($name -split '/')[0]
+            if ($null -eq $topDir) {
+                $topDir = $first
+            }
+            elseif ($topDir -ne $first) {
+                throw "Archive contains multiple top-level directories: $topDir, $first"
+            }
+        }
+        if ($null -eq $topDir) {
+            throw "Archive is empty."
+        }
+        return $topDir
+    }
+    finally {
+        $zip.Dispose()
+    }
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+if (-not [Environment]::Is64BitProcess) {
+    throw "Kompile requires 64-bit Windows."
+}
+
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x86_64" }
+$platform = "windows-$arch"
+
+if (-not [string]::IsNullOrWhiteSpace($Variant)) { Assert-SafeToken "variant" $Variant }
+if (-not [string]::IsNullOrWhiteSpace($BackendProfile)) { Assert-SafeToken "backend profile" $BackendProfile }
+
+$harnessTier = $env:KOMPILE_HARNESS_TIER
+if ($Native) { $harnessTier = "native" }
+elseif ($Jvm) { $harnessTier = "jvm" }
+
+$resolvedVersion = Resolve-LatestVersion
+$releasePlatform = Resolve-ReleasePlatform $platform $BackendProfile
+
+$selection = $null
+if (-not [string]::IsNullOrWhiteSpace($Variant)) {
+    $selection = Select-Download $resolvedVersion $Variant $releasePlatform $harnessTier
+    if ($null -eq $selection) {
+        throw "No $Variant-$releasePlatform distribution archive was found for version $resolvedVersion."
+    }
+}
+else {
+    foreach ($candidateVariant in @("cli-harness", "full", "cli-only")) {
+        $selection = Select-Download $resolvedVersion $candidateVariant $releasePlatform $harnessTier
+        if ($null -ne $selection) { break }
+    }
+    if ($null -eq $selection) {
+        throw "No compatible Kompile distribution archive was found for $platform in version $resolvedVersion."
+    }
+}
+
+$resolvedVariant = $selection.Variant
+$archiveUrl = $selection.ArchiveUrl
+$checksumUrl = "$archiveUrl.sha256"
+$archiveName = $selection.ArchiveName
+$installDir = [System.IO.Path]::GetFullPath($Dir)
+
+Write-Host ""
+Write-Host "Kompile Installer"
+Write-Host "=================="
+Write-Host ""
+Write-Info "Version:   $resolvedVersion"
+Write-Info "Variant:   $resolvedVariant"
+Write-Info "Platform:  $platform"
+Write-Info "Install:   $installDir"
+Write-Info "Archive:   $archiveName"
+Write-Info "URL:       $archiveUrl"
+
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("kompile-install-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+
+try {
+    $tempArchive = Join-Path $tempDir $archiveName
+    $tempChecksum = Join-Path $tempDir "$archiveName.sha256"
+
+    Write-Step "Downloading $archiveName"
+    if ($archiveUrl.StartsWith("file://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath ([Uri]$archiveUrl).LocalPath -Destination $tempArchive -Force
+    }
+    else {
+        Invoke-WebRequest -Uri $archiveUrl -OutFile $tempArchive -Headers @{ "User-Agent" = "kompile-installer" } -UseBasicParsing -ErrorAction Stop
+    }
+
+    $hasChecksum = $false
+    try {
+        if ($checksumUrl.StartsWith("file://", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $csPath = ([Uri]$checksumUrl).LocalPath
+            if (Test-Path -LiteralPath $csPath -PathType Leaf) {
+                Copy-Item -LiteralPath $csPath -Destination $tempChecksum -Force
+                $hasChecksum = $true
+            }
+        }
+        else {
+            Invoke-WebRequest -Uri $checksumUrl -OutFile $tempChecksum -Headers @{ "User-Agent" = "kompile-installer" } -UseBasicParsing -ErrorAction Stop
+            $hasChecksum = $true
+        }
+    }
+    catch {
+        $hasChecksum = $false
+    }
+
+    if ($hasChecksum) {
+        Write-Step "Verifying SHA-256 checksum"
+        $firstLine = (Get-Content -LiteralPath $tempChecksum -TotalCount 1).Trim()
+        $expected = ($firstLine -split '\s+')[0].ToLowerInvariant()
+        if ($expected -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid checksum sidecar: $checksumUrl"
+        }
+        $actual = (Get-FileHash -LiteralPath $tempArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            throw "Checksum mismatch! Expected $expected, got $actual."
+        }
+        Write-Info "Checksum OK"
+    }
+
+    Write-Step "Validating and extracting archive"
+    $topDir = Assert-SafeZip $tempArchive
+    $extractRoot = Join-Path $tempDir "extract"
+    Expand-Archive -LiteralPath $tempArchive -DestinationPath $extractRoot -Force
+    $payloadRoot = Join-Path $extractRoot $topDir
+
+    New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+
+    # Clean previously managed non-state files when reinstalling over an existing managed install.
+    $oldManifest = Join-Path $installDir "manifest.sha256"
+    if ($resolvedVariant -ne "local-runtime" -and (Test-Path -LiteralPath $oldManifest -PathType Leaf)) {
+        foreach ($line in (Get-Content -LiteralPath $oldManifest)) {
+            $idx = $line.IndexOf("  ")
+            if ($idx -lt 0) { continue }
+            $rel = $line.Substring($idx + 2)
+            if ([string]::IsNullOrWhiteSpace($rel) -or $rel.Contains("..") -or (Test-IsStateOwned $rel)) { continue }
+            $target = Join-Path $installDir $rel
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # Copy payload files into installDir, preserving pre-existing state-owned files.
+    Get-ChildItem -LiteralPath $payloadRoot -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($payloadRoot.Length).TrimStart('\', '/')
+        $dest = Join-Path $installDir $rel
+        if ((Test-IsStateOwned $rel) -and (Test-Path -LiteralPath $dest)) {
+            return
+        }
+        $parent = Split-Path -Parent $dest
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+    }
+
+    # Standard kompile home subdirectories
+    foreach ($sub in @(
+        "config", "data\input_documents\uploads", "data\shared_files", "data\prompt-templates",
+        "data\models\.staging", "data\logs", "data\tool-definitions", "data\folders",
+        "data\mcp-servers", "data\mcp-bridges", "data\pids", "anserini\indexes", "components"
+    )) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $installDir $sub) | Out-Null
+    }
+
+    if ($resolvedVariant -ne "local-runtime") {
+        Set-Content -LiteralPath (Join-Path $installDir ".version") -Value $resolvedVersion -NoNewline -Encoding UTF8
+    }
+
+    $binDir = Join-Path $installDir "bin"
+    $shouldModifyPath = (-not $NoModifyPath) -and ($env:KOMPILE_MODIFY_PATH -ne "0")
+    if ($shouldModifyPath) {
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $entries = if ([string]::IsNullOrEmpty($userPath)) { @() } else { $userPath -split ';' | Where-Object { $_ -ne "" } }
+        $alreadyPresent = $entries | Where-Object { $_.TrimEnd('\') -ieq $binDir.TrimEnd('\') }
+        if (-not $alreadyPresent) {
+            $newUserPath = if ([string]::IsNullOrEmpty($userPath)) { $binDir } else { "$binDir;$userPath" }
+            [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+            Write-Info "Added $binDir to user PATH"
+        }
+        if (($env:Path -split ';') -notcontains $binDir) {
+            $env:Path = "$binDir;$env:Path"
+        }
+        if ($env:GITHUB_ACTIONS -eq "true" -and -not [string]::IsNullOrWhiteSpace($env:GITHUB_PATH)) {
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $binDir
+        }
+    }
+
+    Write-Step "Installation complete!"
+    Write-Host ""
+    Write-Info "Installed to: $installDir"
+    Write-Info "Binaries:     $binDir"
+    Write-Host ""
+    Write-Host "Get started:"
+    Write-Host "  kompile chat                  # start an AI chat"
+    Write-Host "  kompile web                   # launch the web UI"
+    Write-Host "  kompile update --check        # check for updates"
+    Write-Host "  kompile doctor                # run environment diagnostics"
+    Write-Host "  kompile --help                # see all commands"
+    Write-Host ""
+    Write-Host "Open a new terminal if 'kompile' is not immediately recognized."
+    Write-Host ""
+
+    if ($Doctor) {
+        $kompileExe = Join-Path $binDir "kompile.exe"
+        $kompileCmd = Join-Path $binDir "kompile.cmd"
+        if (Test-Path -LiteralPath $kompileExe) {
+            & $kompileExe doctor --no-color
+        }
+        elseif (Test-Path -LiteralPath $kompileCmd) {
+            & $kompileCmd doctor --no-color
+        }
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $tempDir) {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
