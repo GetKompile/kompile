@@ -187,6 +187,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Local Models & local-runtime', link: '/local-models/' },
+          { text: 'How the Local Runtime Works', link: '/local-models/runtime-architecture' },
           { text: 'Model Staging', link: '/model-staging/' },
           { text: 'Kompile Server', link: '/server/' },
           { text: 'Web UI', link: '/server/web-ui' },
