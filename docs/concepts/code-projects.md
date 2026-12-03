@@ -98,6 +98,13 @@ kompile code-index graph code-paths --from=A --to=B
 
 Code Projects screen in the web UI. Register repositories, trigger indexing, browse the code graph, and use code search to inform agent sessions.
 
+## Deep dives
+
+- **[Coding Tools Overview](../coding/README.md)** — how the code index, file context, and LSP work together
+- **[Local Code Index & Code Graph](../coding/code-index.md)** — SQLite WAL + FTS5 internals, background watchers, KGraph projection, and all `local_code_index` MCP actions
+- **[File Context, Notes & Activity](../coding/file-context.md)** — bounded file dossiers (`file_context`), durable `file_note` annotations, and `file_activity`
+- **[LSP & Edit Verification Gate](../coding/lsp.md)** — compiler-exact navigation, safe `rename`, and fail-closed `lsp action=check`
+
 ## MCP tools
 
 Code search is exposed as MCP tools (`code_search`, `code_graph`, `local_code_index`) so agents can query your codebase during chat sessions.
