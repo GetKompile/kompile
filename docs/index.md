@@ -62,6 +62,7 @@ features:
 ## Next steps
 
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
+- Read the **[Harness Deep Dive](/concepts/opinionated-harness)** to understand Kompile's opinionated design: **[The Enforcer](/concepts/enforcer)**, **[The Judge](/concepts/judge)**, **[Subagents](/concepts/subagents)**, **[Auditing](/concepts/auditing)**, and **[Cost & Quota Estimation](/concepts/cost-estimation)**.
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
 - Explore **[Slash Commands (`/`)](/cli/slash-commands)** and **[Interactive Workflows](/cli/workflows)** for workflow teams, subagent delegation, loops, judge audits, and resource policies.
 - Extend Kompile with **[Extensions & Plugins](/cli/extensions)** (process packages, Java SPI, custom MCP servers, declarative JSON tools, skills, roles, hooks, and spins).
