@@ -113,7 +113,7 @@ flowchart LR
 
 ### 5. Verify, build & handle failures gracefully
 - **Static verification**: The agent runs **`lsp action=check`** across every touched file — a fail-closed gate that requires real language-server diagnostics (`PASS` with zero `FAIL`/`NOT_CHECKED`).
-- **Builds & tests**: Compiles and runs tests through the **`build`** tool (validating commands and recording build provenance) or launches long-running tasks via **`process action=launch`** with **`monitor=true`** (reactive completion wake-up — the Enforcer bans shell `sleep` polling loops).
+- **Builds, tests & reactive monitors**: Compiles and runs tests through the **`build`** tool (validating commands and recording build provenance) or launches long-running commands via **`process action=launch`** (which automatically arms a completion monitor with host-side `timeout_minutes` and optional `monitor_message` — the Enforcer bans shell `sleep`, wait loops, and `timeout <duration> <cmd>`). For cross-session processes, blocked file locks, or busy RAM/GPU lanes, agents attach **`process_notify`**, **`edit_coordinator action=monitor_edit`** (advisory wake), or **`wait_for_activity`** instead of polling, and inspect/cancel monitors via `/process-monitors` or Web `/processes` (**Cancel wake-up**). See **[Monitors & Reactive Wake-Ups](../concepts/monitors.md)**.
 - **Automatic request-boundary failover**: If your primary provider hits a rate limit, quota wall, or transient outage *before* response output begins, **`ModelFailoverController`** automatically replays that turn on the next rung of your `/model failover` ladder — without losing your conversation state.
 
 ### 6. Judge, compact & wrap up
@@ -156,4 +156,5 @@ Every session is persisted in `~/.kompile/conversations/` as a portable source o
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md) — Deep dive into the harness philosophy
 - [The CLI Harness](../concepts/cli-harness.md), [How the Chat REPL Works](../concepts/chat-repl.md), & [The Web Harness](../concepts/web-harness.md) — UI outline, keybindings, turn/wake routing, and configuration
 - [Edit Coordinator & Message Bus](../concepts/edit-coordinator-message-bus.md) — Multi-agent file locks, named FIFO locks, RAM/GPU admission lanes, durable mailboxes, and `CoordinationMessageMandate`
+- [Monitors & Reactive Wake-Ups](../concepts/monitors.md) — Automatic process completion monitors, `process_notify` subscriptions, advisory `monitor_edit` lock watchers, resource waiters, and the `sleep`/`timeout` ban
 - [The Enforcer](../concepts/enforcer.md), [The Judge](../concepts/judge.md), and [Subagents](../concepts/subagents.md) — How guardrails, verification, and delegation work

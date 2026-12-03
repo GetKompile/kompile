@@ -147,7 +147,7 @@ Configure backup rungs so a quota limit or transient outage switches smoothly at
 With skills, roles, and cost-capped subagents in place, you can run structured multi-agent sessions confidently:
 
 - **Multi-model teams (`/workflow`)**: Pair a frontier lead (e.g., Opus / Astra / Sol / Neon) with economical parallel `multi_task` workers (Luna, Sonnet, Haiku, Hydrogen, Fireworks, Together) and an independent cross-family reviewer via `quorum_task` or [The Judge](../concepts/judge.md).
-- **Live steering**: Press `Ctrl+B` to background long subagents, press `Enter` while busy to queue follow-up thoughts, and inspect every worker's mandatory summary via `/progress-reports-subagents`.
+- **Live steering & reactive monitors**: Press `Ctrl+B` to background long subagents, press `Enter` while busy to queue follow-up thoughts, and inspect every worker's mandatory summary via `/progress-reports-subagents`. For long builds, CI watches, or blocked file locks, let agents rely on Kompile's event-driven **[Monitors & Reactive Wake-Ups](../concepts/monitors.md)** (`process` completion monitors, `process_notify`, `edit_coordinator monitor_edit` paired with `draft`, and `wait_for_activity`) rather than polling — inspect or cancel wake-ups anytime with `/process-monitors`, `/resource-monitor`, or the Web Harness `/processes` (**Cancel wake-up**) view.
 - **Track test health over time**: Run `/test-milestones` to watch pass/fail history across sessions and catch regressions immediately — see **[Automatic Test Milestone Recording](../coding/test-milestones.md)**.
 
 ---
@@ -167,6 +167,7 @@ With skills, roles, and cost-capped subagents in place, you can run structured m
 - [Agent Skill (`SKILL.md`)](../concepts/agent-skill.md) — Public `SKILL.md` (`https://getkompile.github.io/kompile/SKILL.md`) teaching agents how to act in and configure Kompile when you ask
 - [Skills & Skill Manager](../concepts/skill-manager.md) — Creating, updating, packaging, and sharing reusable `/skills`
 - [Draft Workflow (`draft` & `draft_batch`)](../coding/draft-workflow.md) — Version-controlled JGit drafts, 3-way rebase, and atomic audited applies
+- [Monitors & Reactive Wake-Ups](../concepts/monitors.md) — Process completion monitors, `process_notify`, edit-lock watchers, resource waiters, and `/process-monitors`
 - [Subagents & Orchestration](../concepts/subagents.md) & [Cost & Quota Estimation](../concepts/cost-estimation.md)
 - [The Enforcer](../concepts/enforcer.md) & [The Judge](../concepts/judge.md)
 - [Peers & Sources](../concepts/peers-and-sources.md) — Syncing skills, roles, and memories across machines
