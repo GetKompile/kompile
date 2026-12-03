@@ -63,6 +63,7 @@ export default defineConfig({
 
     nav: [
       { text: 'Install', link: '/getting-started/installation' },
+      { text: 'Deep Dive', link: '/concepts/opinionated-harness' },
       { text: 'Slash Commands', link: '/cli/slash-commands' },
       { text: 'Workflows', link: '/cli/workflows' },
       { text: 'MCP Tools', link: '/mcp/tools' },
@@ -82,6 +83,18 @@ export default defineConfig({
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Projects', link: '/getting-started/projects' }
+        ]
+      },
+      {
+        text: 'Harness Deep Dive',
+        collapsed: false,
+        items: [
+          { text: 'Why Kompile Is Opinionated', link: '/concepts/opinionated-harness' },
+          { text: 'The Enforcer', link: '/concepts/enforcer' },
+          { text: 'The Judge', link: '/concepts/judge' },
+          { text: 'Subagents', link: '/concepts/subagents' },
+          { text: 'Auditing & Provenance', link: '/concepts/auditing' },
+          { text: 'Cost & Quota Estimation', link: '/concepts/cost-estimation' }
         ]
       },
       {
