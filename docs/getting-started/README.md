@@ -3,7 +3,7 @@
 This guide walks you through four real scenarios, from simplest to most
 involved. Pick the one that matches what you want to do.
 
-> **Want to see the end-to-end journey first?** Read **[How a Kompile Session Works](./how-it-works.md)** (`kompile chat` → `SetupWizard` → how the agent researches, plans, delegates, edits, and verifies).
+> **Want to see the end-to-end journey first?** Read **[How a Kompile Session Works](./how-it-works.md)** (`kompile chat` → `SetupWizard` → turn loop) and **[Standard Daily Workflow](./daily-workflow.md)** (project init, quota & cost observation, creating skills via `skill_manager`, staging with `draft`, and controlling subagents).
 >
 > **Deciding between the terminal and the browser?** Start with **[CLI vs. Web Harness](./cli-vs-web.md)** to compare `kompile chat` and `kompile chat --web` side by side.
 >

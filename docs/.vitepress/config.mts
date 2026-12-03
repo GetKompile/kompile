@@ -84,6 +84,7 @@ export default defineConfig({
         items: [
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'How a Session Works', link: '/getting-started/how-it-works' },
+          { text: 'Standard Daily Workflow', link: '/getting-started/daily-workflow' },
           { text: 'CLI vs. Web Harness', link: '/getting-started/cli-vs-web' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Projects', link: '/getting-started/projects' }
@@ -119,6 +120,7 @@ export default defineConfig({
           { text: 'The Enforcer', link: '/concepts/enforcer' },
           { text: 'The Judge', link: '/concepts/judge' },
           { text: 'Subagents', link: '/concepts/subagents' },
+          { text: 'Skills & Skill Manager', link: '/concepts/skill-manager' },
           { text: 'Auditing & Provenance', link: '/concepts/auditing' },
           { text: 'Cost & Quota Estimation', link: '/concepts/cost-estimation' }
         ]
@@ -131,7 +133,8 @@ export default defineConfig({
           { text: 'Languages & Required Tools', link: '/coding/languages' },
           { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' },
           { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
-          { text: 'File Context, Notes & Activity', link: '/coding/file-context' }
+          { text: 'File Context, Notes & Activity', link: '/coding/file-context' },
+          { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' }
         ]
       },
       {
