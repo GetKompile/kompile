@@ -4,6 +4,9 @@
 integrations. LLM credentials remain local to the CLI. Integration credentials are sent only to
 the owning server persona, encrypted there, and never returned by read APIs. The obsolete `kompile agent channel` command has been removed.
 
+> [!TIP]
+> **Signing in on a remote SSH host or through the Web Harness browser UI?** Follow the step-by-step **[Starting an Agent & Remote Sign-In Walkthroughs](../getting-started/agent-walkthroughs.md)** for `--manual` paste-back OAuth, device-code flows, native `agy` sign-in, and the Web **Provider Accounts & Sign-In** dialog.
+
 ## LLM providers
 
 ```bash
