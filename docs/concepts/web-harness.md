@@ -178,4 +178,5 @@ The Web Harness shares its slash-command catalog and parsers directly with termi
 - [Subagents & Orchestration](./subagents.md) — Durable subagents, admission caps, and failover
 - [Cost & Quota Estimation](./cost-estimation.md) — `/cost`, `/usage`, and session metrics
 - [App Persona Boundary](../architecture/app-persona-boundary.md) — How `:8080`, `:8081`, and `:8082` stay isolated
+- [Security & Permission Model](./security-and-permissions.md) — Minimal defaults, `/permissions`, fail-closed web overrides, and network exposure guidance
 - [CLI Chat & Harness Reference](../cli/chat.md) — Terminal flags, modes, and passthrough options

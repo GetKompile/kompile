@@ -140,4 +140,5 @@ Kompile also acts in reverse as an **MCP client & aggregator** (`McpStdioClient`
 - [MCP Tool Reference](./tools.md) — Complete catalog of MCP tools by category
 - [Custom MCP Servers](./custom-servers.md) — Connecting third-party stdio and HTTP MCP servers into Kompile
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md) — The Enforcer, Judge, and Evidence planes running inside every MCP call
+- [Security & Permission Model](../concepts/security-and-permissions.md) — Minimal permission defaults, `PermissionService`, `ToolPermissionService`, and secret hygiene
 - [Agent Skill (`SKILL.md`)](../concepts/agent-skill.md) — Teaching agents how to navigate Kompile's MCP tools
