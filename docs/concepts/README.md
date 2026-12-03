@@ -3,6 +3,17 @@
 This page explains how Kompile's pieces connect. The individual pages in
 this section go deep on each topic — this page gives you the map.
 
+## Opinionated Agent Harness Deep Dive
+
+If you are using the `kompile` CLI harness (standalone chat, MCP stdio, or managed passthrough), start with these six concept deep dives explaining what Kompile enforces and why:
+
+- **[Why Kompile Is Opinionated](opinionated-harness.md)** — deterministic enforcers vs. fail-open LLM supervision, containment, and honest accounting
+- **[The Enforcer](enforcer.md)** — `ShellMandatePolicy`, Build/Script/Lane/Draft enforcers, `/tmp` redirect, `MemoryResponseMandate`, and opt-in `DeflectionMonitor`
+- **[The Judge](judge.md)** — `EnforcerJudge` (compliance + anti-overreach rules), `DirectionJudge` (cross-turn drift streaks), and `EnforcerDiffArchive` auto-rollback
+- **[Subagents](subagents.md)** — fail-closed vendor containment, two-layer admission, 4-state budget machine, and mandatory `progress` report exit gates
+- **[Auditing & Provenance](auditing.md)** — `/policy-enforce` compaction-proof transcript audits, `JudgementLog`, `tool_call_catalog`, `diff_index`, and `build_provenance`
+- **[Cost Estimation & Quota Attribution](cost-estimation.md)** — `PER_TOKEN` / `PLAN` / `UNKNOWN` billing buckets, `ModelPriceCatalog`, cache-write TTLs, and NNLS quota window fitting
+
 ## The core loop
 
 Everything in Kompile revolves around one loop:

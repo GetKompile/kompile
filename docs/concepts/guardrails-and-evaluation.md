@@ -1,5 +1,9 @@
 # Guardrails and Evaluation
 
+::: tip Looking for the CLI agent harness?
+This page covers **server-side RAG guardrails**, evaluation suites, and experiments. For the CLI coding-agent harness's deterministic policies, compliance/direction judges, and periodic transcript audits, see **[Why Kompile Is Opinionated](opinionated-harness.md)**, **[The Enforcer](enforcer.md)**, **[The Judge](judge.md)**, and **[Auditing & Provenance](auditing.md)**.
+:::
+
 ## Guardrails
 
 Guardrails are input and output filters that protect against unsafe or low-quality interactions.
