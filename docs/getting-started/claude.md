@@ -165,6 +165,27 @@ Kompile launches Claude Code subagents with `--tools ToolSearch --strict-mcp-con
 - **Subagents & quorum review**: Spawn parallel Claude or mixed-provider subagents (`task`, `multi_task`, `quorum_task`) with isolated logs and mandatory progress reports.
 - **Live cost & quota visibility**: `/cost` and `/usage` inside chat, plus `kompile usage cost` across all past sessions.
 
+## Importing & resuming Claude sessions
+
+Kompile's `claude-code` adapter reads Claude Code transcripts directly from `~/.claude/projects/<project>/*.jsonl` (plus `sessions-index.json` and `history.jsonl`, honoring `CLAUDE_CONFIG_DIR`):
+
+```bash
+# Import existing Claude Code sessions into Kompile's portable store
+kompile session import --source=claude-code
+kompile agent chat-import sync --source=claude-code
+
+# Browse and resume a Claude session — or hand it off to another agent
+kompile resume --filter-source claude-code
+kompile resume -t <session-uuid> --agent claude        # Resume natively in Claude Code
+kompile resume -t <session-uuid> --agent codex         # Hand off to Codex (or agy / kompile)
+kompile chat --continue                                # Resume last Kompile Standard Chat session
+kompile resume-all --agent claude                      # Restore recent Claude terminal windows
+```
+
+If a Claude session is still intact on disk, `NativeResumeCoordinator` resumes it without modifying its files; if it was pruned or originated in another tool (e.g., Codex or Cursor), Kompile reconstructs a clean Claude session sized to the target model's context window via `CrossAgentResumeCompactor`.
+
+See [Import & Resume](../concepts/import-and-resume.md) for all 11 adapters, MCP `conversation_import`, and `subagent_resume`.
+
 ## Common gotchas
 
 - **Setup tokens are not API keys**: A token from `kompile auth login anthropic --oauth` (`claude setup-token`) is injected into `claude` as `CLAUDE_CODE_OAUTH_TOKEN` — it cannot be used as `ANTHROPIC_API_KEY` for `--auth api-key`.
@@ -173,5 +194,6 @@ Kompile launches Claude Code subagents with `--tools ToolSearch --strict-mcp-con
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [The Enforcer](../concepts/enforcer.md) and [The Judge](../concepts/judge.md)
 - [MCP Tool Reference](../mcp/tools.md)

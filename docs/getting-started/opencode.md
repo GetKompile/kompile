@@ -104,6 +104,26 @@ Or pair an OpenCode lead with a dedicated cross-vendor worker (e.g., OpenAI Luna
 
 ---
 
+## Importing & resuming OpenCode sessions
+
+Kompile's `opencode` adapter reads OpenCode conversations directly from its SQLite database (`~/.local/share/opencode/opencode.db` on Linux — honoring `XDG_DATA_HOME` — `~/Library/Application Support/opencode/opencode.db` on macOS, `%LOCALAPPDATA%\opencode\opencode.db` on Windows, or `~/.opencode/opencode.db`):
+
+```bash
+# Import existing OpenCode sessions into Kompile's portable store
+kompile session import --source=opencode
+kompile agent chat-import sync --source=opencode
+
+# Browse and resume natively in OpenCode (--session <id>) or hand off to another agent
+kompile resume --filter-source opencode
+kompile resume -t <session-uuid> --agent opencode      # Resumes in OpenCode
+kompile resume -t <session-uuid> --agent kompile       # Continue in Kompile Standard Chat
+kompile resume-all --agent opencode                    # Restore recent OpenCode windows
+```
+
+When handing a long conversation **into** OpenCode from another vendor (e.g., Claude, Codex, or Antigravity), `CrossAgentResumeCompactor` queries OpenCode's live model metadata (`OpenCodeModelMetadataResolver`) so the exported handoff is sized accurately to your target OpenCode model's context window.
+
+See [Import & Resume](../concepts/import-and-resume.md) for full CLI, `/resume`, and MCP details.
+
 ## Common gotchas
 
 - **Billing error on `opencode/<model>` with OpenCode Go**: Switch to an `opencode-go/<model>` model via `/model` (e.g., `opencode-go/glm-5.2`) or fund Console credits at `https://console.opencode.ai`.
@@ -112,5 +132,6 @@ Or pair an OpenCode lead with a dedicated cross-vendor worker (e.g., OpenAI Luna
 ## Next steps
 
 - [Quickstarts by Audience](./quickstarts.md)
+- [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Subagents & Orchestration](../concepts/subagents.md) and [Cost & Quota Estimation](../concepts/cost-estimation.md)
 - [The Enforcer](../concepts/enforcer.md) and [MCP Integration](../mcp/README.md)
