@@ -987,6 +987,8 @@ else
 
     PRESERVED_DIST_INFO=""
     PRESERVED_MANIFEST=""
+    PRESERVED_VERSION=""
+    PRESERVED_VARIANT=""
     if [ "${VARIANT}" = "local-runtime" ]; then
         step "Overlaying local-runtime companion into ${INSTALL_DIR} (preserving base CLI install)"
         if [ -f "${INSTALL_DIR}/.dist-info.json" ]; then
@@ -996,6 +998,14 @@ else
         if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
             PRESERVED_MANIFEST="${TEMP_DIR}/base-manifest.sha256"
             cp -p "${INSTALL_DIR}/manifest.sha256" "${PRESERVED_MANIFEST}"
+        fi
+        if [ -f "${INSTALL_DIR}/.version" ]; then
+            PRESERVED_VERSION="${TEMP_DIR}/base-version"
+            cp -p "${INSTALL_DIR}/.version" "${PRESERVED_VERSION}"
+        fi
+        if [ -f "${INSTALL_DIR}/.variant" ]; then
+            PRESERVED_VARIANT="${TEMP_DIR}/base-variant"
+            cp -p "${INSTALL_DIR}/.variant" "${PRESERVED_VARIANT}"
         fi
     elif [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
         step "Cleaning previous distribution payload"
@@ -1029,6 +1039,12 @@ else
             cp -p "${INSTALL_DIR}/.dist-info.json" "${INSTALL_DIR}/.local-runtime-dist-info.json"
         fi
         cp -p "${PRESERVED_DIST_INFO}" "${INSTALL_DIR}/.dist-info.json"
+        if [ -n "${PRESERVED_VERSION}" ]; then
+            cp -p "${PRESERVED_VERSION}" "${INSTALL_DIR}/.version"
+        fi
+        if [ -n "${PRESERVED_VARIANT}" ]; then
+            cp -p "${PRESERVED_VARIANT}" "${INSTALL_DIR}/.variant"
+        fi
         if command -v python3 >/dev/null 2>&1 && [ -f "${INSTALL_DIR}/.local-runtime-dist-info.json" ]; then
             python3 - "${INSTALL_DIR}/.dist-info.json" "${INSTALL_DIR}/.local-runtime-dist-info.json" <<'PY' 2>/dev/null || true
 import json, sys
@@ -1046,11 +1062,28 @@ base_p.write_text(json.dumps(base, indent=2) + "\n", encoding="utf-8")
 PY
         fi
     fi
-    if [ -n "${PRESERVED_MANIFEST}" ] && [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
-        MERGED_MANIFEST="${TEMP_DIR}/merged-manifest.sha256"
-        awk 'NF >= 2 { p = substr($0, index($0, "  ") + 2); seen[p] = $0 } END { for (p in seen) print seen[p] }' \
-            "${PRESERVED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256" | LC_ALL=C sort > "${MERGED_MANIFEST}"
-        mv -- "${MERGED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256"
+    if [ -n "${PRESERVED_MANIFEST}" ]; then
+        # Keep the local-runtime overlay manifest separate from the base distribution
+        # manifest so 'kompile update' verifies base integrity and never deletes
+        # overlaid local-runtime JARs/backends when updating cli-harness.
+        if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
+            cp -p "${INSTALL_DIR}/manifest.sha256" "${INSTALL_DIR}/.local-runtime-manifest.sha256"
+        fi
+        cp -p "${PRESERVED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256"
+        if [ -f "${INSTALL_DIR}/.dist-info.json" ] && DIST_INFO_SHA=$(sha256_file "${INSTALL_DIR}/.dist-info.json"); then
+            UPDATED_MANIFEST="${TEMP_DIR}/updated-base-manifest.sha256"
+            awk -v digest="${DIST_INFO_SHA}" '
+                {
+                    p = substr($0, index($0, "  ") + 2)
+                    if (p == ".dist-info.json") {
+                        print digest "  .dist-info.json"
+                    } else {
+                        print $0
+                    }
+                }
+            ' "${INSTALL_DIR}/manifest.sha256" > "${UPDATED_MANIFEST}"
+            mv -- "${UPDATED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256"
+        fi
     fi
     if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
         FILTERED_MANIFEST="${TEMP_DIR}/installed-manifest.sha256"
@@ -1091,8 +1124,10 @@ for dir in config data/input_documents/uploads data/shared_files data/prompt-tem
     mkdir -p "${INSTALL_DIR}/${dir}"
 done
 
-# Write version marker
-echo "${VERSION}" > "${INSTALL_DIR}/.version"
+# Write version marker (do not clobber base distribution .version during a local-runtime overlay)
+if [ -z "${PRESERVED_DIST_INFO:-}" ]; then
+    echo "${VERSION}" > "${INSTALL_DIR}/.version"
+fi
 
 # ── PATH setup ───────────────────────────────────────────────────────────────
 

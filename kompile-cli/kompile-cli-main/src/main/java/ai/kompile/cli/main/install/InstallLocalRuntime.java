@@ -453,11 +453,41 @@ public class InstallLocalRuntime implements Callable<Integer> {
                         } finally {
                             Files.deleteIfExists(distTmp);
                         }
+                        refreshManifestChecksum(targetRoot, ".dist-info.json", distInfoPath);
                     }
                 }
             }
         } catch (IOException ignored) {
             // Metadata recording is best-effort; staged runtime JARs remain valid.
+        }
+    }
+
+    private static void refreshManifestChecksum(Path targetRoot, String relativePath, Path file) throws IOException {
+        Path manifest = targetRoot.resolve("manifest.sha256");
+        if (!Files.isRegularFile(manifest)) {
+            return;
+        }
+        String digest = ArchiveBlobStore.sha256File(file);
+        List<String> lines = Files.readAllLines(manifest);
+        boolean changed = false;
+        List<String> updated = new ArrayList<>(lines.size());
+        for (String line : lines) {
+            int sep = line.indexOf("  ");
+            if (sep > 0 && relativePath.equals(line.substring(sep + 2))) {
+                updated.add(digest + "  " + relativePath);
+                changed = true;
+            } else {
+                updated.add(line);
+            }
+        }
+        if (changed) {
+            Path tmp = Files.createTempFile(targetRoot, ".manifest-refresh-", ".tmp");
+            try {
+                Files.write(tmp, updated);
+                atomicMove(tmp, manifest);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
         }
     }
 

@@ -16,6 +16,7 @@
 package ai.kompile.cli.main;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.install.InstallLocalRuntime;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -630,6 +631,285 @@ class UpdateCommandTest {
         assertTrue(output.contains("Version:   2.0.0"), output);
         assertTrue(output.contains("kompile-dist-2.0.0-full-linux-x86_64.zip"), output);
         assertEquals("2.0.0\n", Files.readString(install.resolve(".version")));
+    }
+
+    @Test
+    void customFileBaseProducesCanonicalTripleSlashFileUris(@TempDir Path tempDir) throws Exception {
+        UpdateCommand.InstalledDistribution installed = new UpdateCommand.InstalledDistribution(
+                tempDir, "1.0.0", "cli-harness", "any", "none", "cli-harness-any");
+        String name = "kompile-dist-2.0.0-cli-harness-any.zip";
+        Files.writeString(tempDir.resolve(name), "archive");
+        Files.writeString(tempDir.resolve(name + ".sha256"), "checksum");
+        UpdateCommand.DefaultReleaseResolver resolver = new UpdateCommand.DefaultReleaseResolver(
+                uri -> {
+                    throw new AssertionError("custom file resolution must not call GitHub");
+                }, JsonUtils.standardMapper());
+
+        UpdateCommand.ReleaseArtifact artifact = resolver.resolve(
+                installed, "2.0.0", tempDir.toUri().toString(), false);
+
+        assertTrue(artifact.archiveUri().toString().startsWith("file:///"),
+                "expected canonical file:/// URI, got: " + artifact.archiveUri());
+        assertTrue(artifact.checksumUri().toString().startsWith("file:///"),
+                "expected canonical file:/// URI, got: " + artifact.checksumUri());
+        assertEquals("file:///tmp/example.zip",
+                UpdateCommand.formatInstallerUri(URI.create("file:/tmp/example.zip")));
+    }
+
+    @Test
+    void githubResolverHintsPrereleaseWhenOnlyPrereleaseMatches(@TempDir Path tempDir) throws Exception {
+        UpdateCommand.InstalledDistribution installed = new UpdateCommand.InstalledDistribution(
+                tempDir, "0.1.0-alpha.1", "cli-harness", "any", "none", "cli-harness-any");
+        String response = """
+                [{"tag_name":"v0.1.0-rc.2","draft":false,"prerelease":true,"assets":[
+                  {"name":"kompile-dist-0.1.0-rc.2-cli-harness-any.zip",
+                   "browser_download_url":"https://example.test/harness.zip"},
+                  {"name":"kompile-dist-0.1.0-rc.2-cli-harness-any.zip.sha256",
+                   "browser_download_url":"https://example.test/harness.zip.sha256"}
+                ]}]
+                """;
+        UpdateCommand.DefaultReleaseResolver resolver = new UpdateCommand.DefaultReleaseResolver(
+                uri -> response, JsonUtils.standardMapper());
+
+        IOException err = assertThrows(IOException.class,
+                () -> resolver.resolve(installed, null, null, false));
+        assertTrue(err.getMessage().contains("0.1.0-rc.2"), err.getMessage());
+        assertTrue(err.getMessage().contains("--prerelease"), err.getMessage());
+        assertEquals("0.1.0-rc.2", resolver.resolve(installed, null, null, true).version());
+    }
+
+    @Test
+    void githubAuthTokenAttachedOnlyForGithubApi() {
+        assertEquals("tok-a", UpdateCommand.JdkTransport.githubToken(
+                Map.of("GITHUB_TOKEN", "tok-a", "GH_TOKEN", "tok-b")));
+        assertEquals("tok-b", UpdateCommand.JdkTransport.githubToken(
+                Map.of("GH_TOKEN", "tok-b")));
+        assertTrue(UpdateCommand.JdkTransport.shouldAttachGithubAuth(
+                URI.create("https://api.github.com/repos/GetKompile/kompile/releases"), "tok"));
+        assertFalse(UpdateCommand.JdkTransport.shouldAttachGithubAuth(
+                URI.create("https://mirror.example.com/releases"), "tok"));
+        assertFalse(UpdateCommand.JdkTransport.shouldAttachGithubAuth(
+                URI.create("http://api.github.com/repos/GetKompile/kompile/releases"), "tok"));
+        assertFalse(UpdateCommand.JdkTransport.shouldAttachGithubAuth(
+                URI.create("https://api.github.com/repos/GetKompile/kompile/releases"), ""));
+    }
+
+    @Test
+    void cliHarnessUpdateIgnoresOverlaidLocalRuntimeBackendProfile(@TempDir Path tempDir) throws Exception {
+        writeMetadata(tempDir, "1.0.0", "cli-harness", "any", "cuda-12.9", "cli-harness-any");
+
+        UpdateCommand.InstalledDistribution installed = UpdateCommand.readInstalledDistribution(
+                tempDir, "linux-x86_64", JsonUtils.standardMapper());
+
+        assertEquals("cli-harness", installed.variant());
+        assertEquals("any", installed.platform());
+        assertEquals("none", installed.backendProfile());
+        assertEquals("cli-harness-any", installed.distributionClassifier());
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void endToEndCliHarnessUpdateViaFileMirrorPreservesLocalRuntimeOverlay(@TempDir Path tempDir)
+            throws Exception {
+        Path install = tempDir.resolve("harness-install");
+        Files.createDirectories(install.resolve("bin"));
+        Files.createDirectories(install.resolve("lib"));
+        Files.writeString(install.resolve("bin/kompile"), "#!/usr/bin/env bash\necho v1\n");
+        Files.writeString(install.resolve("lib/kompile-cli.jar"), "old-cli-jar");
+        Files.writeString(install.resolve(".version"), "1.0.0\n");
+        Files.writeString(install.resolve(".variant"), "cli-harness\n");
+        writeMetadata(install, "1.0.0", "cli-harness", "any", "none", "cli-harness-any");
+        writeManifest(install, install.resolve("manifest.sha256"), List.of(
+                "bin/kompile", "lib/kompile-cli.jar", ".version", ".variant", ".dist-info.json"));
+
+        // Simulate a local-runtime companion installed onto cli-harness (which updates .dist-info.json
+        // and refreshes manifest.sha256).
+        Files.writeString(install.resolve("lib/kompile-local-runtime.jar"), "local-runtime-jar");
+        Files.createDirectories(install.resolve("lib/backends/cuda-12.9"));
+        Files.writeString(install.resolve("lib/backends/cuda-12.9/nd4j-cuda-12.9.jar"), "cuda-jar");
+        InstallLocalRuntime.recordLocalRuntimeMetadata(install, "cuda-12.9", "local-runtime.zip", 2);
+
+        // Build a v2.0.0 cli-harness-any release archive in a local file:// mirror.
+        Path mirror = Files.createDirectories(tempDir.resolve("mirror"));
+        Path stage = tempDir.resolve("v2-stage");
+        Files.createDirectories(stage.resolve("bin"));
+        Files.createDirectories(stage.resolve("lib"));
+        Files.writeString(stage.resolve("bin/kompile"), "#!/usr/bin/env bash\necho v2\n");
+        Files.writeString(stage.resolve("lib/kompile-cli.jar"), "new-cli-jar");
+        Files.writeString(stage.resolve(".version"), "2.0.0\n");
+        Files.writeString(stage.resolve(".variant"), "cli-harness\n");
+        writeMetadata(stage, "2.0.0", "cli-harness", "any", "none", "cli-harness-any");
+        writeManifest(stage, stage.resolve("manifest.sha256"), List.of(
+                "bin/kompile", "lib/kompile-cli.jar", ".version", ".variant", ".dist-info.json"));
+
+        Path archive = mirror.resolve("kompile-dist-2.0.0-cli-harness-any.zip");
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+            zip.putNextEntry(new ZipEntry("kompile-dist-2.0.0-cli-harness-any/"));
+            zip.closeEntry();
+            try (var paths = Files.walk(stage)) {
+                for (Path path : paths.sorted().toList()) {
+                    if (path.equals(stage) || Files.isDirectory(path)) continue;
+                    String relative = stage.relativize(path).toString().replace('\\', '/');
+                    zip.putNextEntry(new ZipEntry("kompile-dist-2.0.0-cli-harness-any/" + relative));
+                    Files.copy(path, zip);
+                    zip.closeEntry();
+                }
+            }
+        }
+        writeChecksum(archive, sha256(archive));
+
+        // Run UpdateCommand with real DefaultReleaseResolver AND real install.sh --update (no --force!).
+        StringWriter stdout = new StringWriter();
+        StringWriter stderr = new StringWriter();
+        StringWriter installerOut = new StringWriter();
+        UpdateCommand command = new UpdateCommand(
+                () -> install,
+                () -> "linux-x86_64",
+                () -> true,
+                System.getenv(),
+                new UpdateCommand.DefaultReleaseResolver(
+                        uri -> {
+                            throw new AssertionError("file mirror must not call GitHub");
+                        },
+                        JsonUtils.standardMapper()),
+                () -> {
+                    Path copy = tempDir.resolve("materialized-install.sh");
+                    Files.copy(findRepositoryFile("install.sh"), copy,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    return copy;
+                },
+                (cmd, env) -> {
+                    ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+                    pb.environment().clear();
+                    pb.environment().putAll(env);
+                    Process proc = pb.start();
+                    assertTrue(proc.waitFor(30, TimeUnit.SECONDS), "installer update timed out");
+                    installerOut.write(new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+                    return proc.exitValue();
+                },
+                JsonUtils.standardMapper(),
+                new PrintWriter(stdout, true),
+                new PrintWriter(stderr, true));
+
+        int exitCode = new CommandLine(command).execute(
+                "--url", mirror.toUri().toString(), "--version", "2.0.0");
+
+        assertEquals(0, exitCode, "stdout=" + stdout + "\nstderr=" + stderr + "\ninstaller=" + installerOut);
+        assertEquals("2.0.0\n", Files.readString(install.resolve(".version")));
+        assertEquals("new-cli-jar", Files.readString(install.resolve("lib/kompile-cli.jar")));
+        assertTrue(Files.isExecutable(install.resolve("bin/kompile")));
+        // Overlaid local-runtime companion must remain intact across cli-harness updates.
+        assertEquals("local-runtime-jar", Files.readString(install.resolve("lib/kompile-local-runtime.jar")));
+        assertEquals("cuda-jar", Files.readString(install.resolve("lib/backends/cuda-12.9/nd4j-cuda-12.9.jar")));
+        assertTrue(Files.isRegularFile(install.resolve(InstallLocalRuntime.LOCAL_RUNTIME_INFO_FILE)));
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void localRuntimeShellOverlayPreservesBaseManifestAndSurvivesUpdate(@TempDir Path tempDir)
+            throws Exception {
+        Path mirror = Files.createDirectories(tempDir.resolve("mirror"));
+        Path install = tempDir.resolve("install");
+        Path installer = findRepositoryFile("install.sh");
+
+        // 1. Create cli-harness-any v1.0.0, local-runtime v1.0.0, and cli-harness-any v2.0.0 archives.
+        Path harnessV1 = createHarnessArchive(tempDir.resolve("h1"), mirror, "1.0.0", "cli-v1");
+        Path harnessV2 = createHarnessArchive(tempDir.resolve("h2"), mirror, "2.0.0", "cli-v2");
+        Path rtStage = tempDir.resolve("rt");
+        Files.createDirectories(rtStage.resolve("lib/backends/cpu"));
+        Files.writeString(rtStage.resolve("lib/kompile-local-runtime.jar"), "rt-jar");
+        Files.writeString(rtStage.resolve("lib/backends/cpu/nd4j-cpu.jar"), "cpu-jar");
+        Files.writeString(rtStage.resolve(".version"), "1.0.0\n");
+        Files.writeString(rtStage.resolve(".variant"), "local-runtime\n");
+        writeMetadata(rtStage, "1.0.0", "local-runtime", "linux-x86_64", "cpu", "local-runtime-linux-x86_64");
+        writeManifest(rtStage, rtStage.resolve("manifest.sha256"), List.of(
+                "lib/kompile-local-runtime.jar", "lib/backends/cpu/nd4j-cpu.jar",
+                ".version", ".variant", ".dist-info.json"));
+        Path rtArchive = zipStage(rtStage, mirror, "kompile-dist-1.0.0-local-runtime-linux-x86_64");
+        writeChecksum(harnessV1, sha256(harnessV1));
+        writeChecksum(harnessV2, sha256(harnessV2));
+        writeChecksum(rtArchive, sha256(rtArchive));
+
+        // 2. Fresh-install cli-harness v1.0.0.
+        ProcessResult installRes = runScript(
+                "bash", installer.toString(),
+                "--variant", "cli-harness",
+                "--version", "1.0.0",
+                "--url", mirror.toUri().toString(),
+                "--dir", install.toString());
+        assertEquals(0, installRes.exitCode(), installRes.output());
+
+        // 3. Overlay local-runtime via install.sh --variant local-runtime.
+        ProcessResult overlayRes = runScript(
+                "bash", installer.toString(),
+                "--variant", "local-runtime",
+                "--backend-profile", "cpu",
+                "--version", "1.0.0",
+                "--url", mirror.toUri().toString(),
+                "--dir", install.toString());
+        assertEquals(0, overlayRes.exitCode(), overlayRes.output());
+        assertEquals("1.0.0\n", Files.readString(install.resolve(".version")));
+        assertEquals("cli-harness\n", Files.readString(install.resolve(".variant")));
+        assertTrue(Files.isRegularFile(install.resolve(".local-runtime-manifest.sha256")));
+        assertTrue(Files.isRegularFile(install.resolve(".local-runtime-dist-info.json")));
+
+        // 4. Update cli-harness from 1.0.0 to 2.0.0 WITHOUT --force.
+        ProcessResult updateRes = runScript(
+                "bash", installer.toString(),
+                "--update",
+                "--variant", "cli-harness",
+                "--distribution-classifier", "cli-harness-any",
+                "--version", "2.0.0",
+                "--dir", install.toString(),
+                "--archive-url", harnessV2.toUri().toString(),
+                "--checksum-url", harnessV2.resolveSibling(harnessV2.getFileName() + ".sha256").toUri().toString());
+        assertEquals(0, updateRes.exitCode(), updateRes.output());
+        assertEquals("2.0.0\n", Files.readString(install.resolve(".version")));
+        assertEquals("cli-v2", Files.readString(install.resolve("lib/kompile-cli.jar")));
+        // local-runtime overlay files survive the update intact.
+        assertEquals("rt-jar", Files.readString(install.resolve("lib/kompile-local-runtime.jar")));
+        assertEquals("cpu-jar", Files.readString(install.resolve("lib/backends/cpu/nd4j-cpu.jar")));
+    }
+
+    private static Path createHarnessArchive(Path stage, Path mirror, String version, String jarBody)
+            throws Exception {
+        Files.createDirectories(stage.resolve("bin"));
+        Files.createDirectories(stage.resolve("lib"));
+        Files.writeString(stage.resolve("bin/kompile"), "#!/usr/bin/env bash\necho " + version + "\n");
+        Files.writeString(stage.resolve("lib/kompile-cli.jar"), jarBody);
+        Files.writeString(stage.resolve(".version"), version + "\n");
+        Files.writeString(stage.resolve(".variant"), "cli-harness\n");
+        writeMetadata(stage, version, "cli-harness", "any", "none", "cli-harness-any");
+        writeManifest(stage, stage.resolve("manifest.sha256"), List.of(
+                "bin/kompile", "lib/kompile-cli.jar", ".version", ".variant", ".dist-info.json"));
+        return zipStage(stage, mirror, "kompile-dist-" + version + "-cli-harness-any");
+    }
+
+    private static Path zipStage(Path stage, Path outDir, String baseName) throws IOException {
+        Path archive = outDir.resolve(baseName + ".zip");
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+            zip.putNextEntry(new ZipEntry(baseName + "/"));
+            zip.closeEntry();
+            try (var paths = Files.walk(stage)) {
+                for (Path path : paths.sorted().toList()) {
+                    if (path.equals(stage) || Files.isDirectory(path)) continue;
+                    String relative = stage.relativize(path).toString().replace('\\', '/');
+                    zip.putNextEntry(new ZipEntry(baseName + "/" + relative));
+                    Files.copy(path, zip);
+                    zip.closeEntry();
+                }
+            }
+        }
+        return archive;
+    }
+
+    private static ProcessResult runScript(String... command) throws Exception {
+        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
+        builder.environment().put("KOMPILE_MODIFY_PATH", "0");
+        Process process = builder.start();
+        assertTrue(process.waitFor(30, TimeUnit.SECONDS), "script timed out");
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        return new ProcessResult(process.exitValue(), output);
     }
 
     private static UpdateCommand command(
