@@ -60,7 +60,7 @@ public final class UpdateCommand implements Callable<Integer> {
             "[0-9]+(?:\\.[0-9]+)*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?");
     private static final Pattern QUALIFIER_TOKEN = Pattern.compile("[0-9]+|[A-Za-z]+");
     private static final Set<String> SUPPORTED_VARIANTS = Set.of(
-            "full", "local", "cli-only", "cli-harness", "hosted", "cpu-intel", "cpu-arm", "cuda", "amd-zluda");
+            "full", "local", "cli-only", "cli-harness", "cli-remote", "hosted", "cpu-intel", "cpu-arm", "cuda", "amd-zluda");
     private static final Set<String> UPDATE_CONTROL_ENV = Set.of(
             "KOMPILE_BASE_URL", "KOMPILE_VERSION", "KOMPILE_VARIANT",
             "KOMPILE_BACKEND_PROFILE", "KOMPILE_DEV", "KOMPILE_MODIFY_PATH",
@@ -149,7 +149,7 @@ public final class UpdateCommand implements Callable<Integer> {
                 OSResolver::javacppPlatform,
                 UpdateCommand::currentRuntimeIsManaged,
                 System.getenv(),
-                new DefaultReleaseResolver(new JdkTransport(), JsonUtils.standardMapper()),
+                new DefaultReleaseResolver(new JdkTransport(System.getenv()), JsonUtils.standardMapper()),
                 UpdateCommand::materializeBundledInstaller,
                 UpdateCommand::launchInstaller,
                 JsonUtils.standardMapper(),
@@ -184,6 +184,12 @@ public final class UpdateCommand implements Callable<Integer> {
         Path root = installRoot.get().toAbsolutePath().normalize();
         if (!managedRuntime.get()) {
             err.println("Cannot safely update Kompile: the running CLI does not belong to a managed distribution.");
+            Path runtimeRoot = runningDistributionRoot();
+            if (runtimeRoot != null && !samePath(root, runtimeRoot)) {
+                err.println("Running CLI is in " + runtimeRoot
+                        + ", while target install root is " + root
+                        + " (check KOMPILE_INSTALL_DIR / KOMPILE_DIST_HOME).");
+            }
             printUnmanagedRuntimeGuidance(root);
             return 3;
         }
@@ -369,6 +375,12 @@ public final class UpdateCommand implements Callable<Integer> {
             throw new IllegalArgumentException("distribution classifier does not match its variant/platform: "
                     + classifier);
         }
+        // Slim cli-harness archives are backend-agnostic (backendProfile=none) even when a
+        // local-runtime companion overlay has stamped its active backend into .dist-info.json.
+        if ("cli-harness".equals(variant) && !"none".equals(backendProfile)
+                && !classifier.contains("-" + backendProfile)) {
+            backendProfile = "none";
+        }
 
         return new InstalledDistribution(resolvedRoot, normalizeVersion(version), variant, installedPlatform,
                 backendProfile, classifier);
@@ -422,12 +434,19 @@ public final class UpdateCommand implements Callable<Integer> {
         command.add("--dir");
         command.add(installed.root().toString());
         command.add("--archive-url");
-        command.add(artifact.archiveUri().toString());
+        command.add(formatInstallerUri(artifact.archiveUri()));
         command.add("--checksum-url");
-        command.add(artifact.checksumUri().toString());
+        command.add(formatInstallerUri(artifact.checksumUri()));
         if (force) command.add("--force");
         if (verbose) command.add("--verbose");
         return List.copyOf(command);
+    }
+
+    static String formatInstallerUri(URI uri) {
+        if ("file".equalsIgnoreCase(uri.getScheme())) {
+            return Path.of(uri).toUri().toString();
+        }
+        return uri.toString();
     }
 
     static Map<String, String> installerEnvironment(Map<String, String> source, Path installRoot) {
@@ -589,10 +608,10 @@ public final class UpdateCommand implements Callable<Integer> {
             }
 
             ReleaseArtifact best = null;
+            ReleaseArtifact bestPrerelease = null;
             for (JsonNode release : releases) {
                 if (release.path("draft").asBoolean(false)) continue;
-                if (normalizedVersion == null && release.path("prerelease").asBoolean(false)
-                        && !includePrerelease) continue;
+                boolean isPrerelease = release.path("prerelease").asBoolean(false);
                 String tag = release.path("tag_name").asText("");
                 String candidateVersion;
                 try {
@@ -602,14 +621,27 @@ public final class UpdateCommand implements Callable<Integer> {
                 }
                 if (normalizedVersion != null && !normalizedVersion.equals(candidateVersion)) continue;
                 ReleaseArtifact artifact = selectAsset(release, installed, candidateVersion);
-                if (artifact != null && (normalizedVersion != null || best == null
-                        || compareVersions(artifact.version(), best.version()) > 0)) {
+                if (artifact == null) continue;
+                if (normalizedVersion == null && isPrerelease && !includePrerelease) {
+                    if (bestPrerelease == null
+                            || compareVersions(artifact.version(), bestPrerelease.version()) > 0) {
+                        bestPrerelease = artifact;
+                    }
+                    continue;
+                }
+                if (normalizedVersion != null || best == null
+                        || compareVersions(artifact.version(), best.version()) > 0) {
                     best = artifact;
                 }
             }
             if (best != null) return best;
 
             String requested = normalizedVersion == null ? "the release catalog" : "v" + normalizedVersion;
+            if (bestPrerelease != null) {
+                throw new IOException("no stable checksummed " + installed.distributionClassifier()
+                        + " archive was found in " + requested
+                        + " (newest prerelease: " + bestPrerelease.version() + "; rerun with --prerelease)");
+            }
             throw new IOException("no checksummed " + installed.distributionClassifier()
                     + " archive was found in " + requested);
         }
@@ -659,6 +691,9 @@ public final class UpdateCommand implements Callable<Integer> {
         }
 
         private static URI append(URI base, String name) {
+            if ("file".equalsIgnoreCase(base.getScheme())) {
+                return Path.of(base).resolve(name).toUri();
+            }
             return base.resolve(name);
         }
 
@@ -671,23 +706,55 @@ public final class UpdateCommand implements Callable<Integer> {
         }
     }
 
-    private static final class JdkTransport implements Transport {
+    static final class JdkTransport implements Transport {
         private final HttpClient client = HttpClient.newBuilder()
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .connectTimeout(Duration.ofSeconds(15))
                 .build();
+        private final String githubToken;
+
+        JdkTransport() {
+            this(System.getenv());
+        }
+
+        JdkTransport(Map<String, String> environment) {
+            this.githubToken = githubToken(environment);
+        }
+
+        static String githubToken(Map<String, String> environment) {
+            if (environment == null) return null;
+            return firstNonBlank(environment.get("GITHUB_TOKEN"), environment.get("GH_TOKEN"));
+        }
+
+        static boolean shouldAttachGithubAuth(URI uri, String token) {
+            return token != null && !token.isBlank()
+                    && "https".equalsIgnoreCase(uri.getScheme())
+                    && "api.github.com".equalsIgnoreCase(uri.getHost());
+        }
 
         @Override
         public String get(URI uri) throws IOException, InterruptedException {
-            HttpRequest request = HttpRequest.newBuilder(uri)
+            HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(30))
                     .header("Accept", "application/vnd.github+json")
                     .header("User-Agent", "kompile-update")
-                    .GET()
-                    .build();
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new IOException("GET " + uri + " returned HTTP " + response.statusCode());
+                    .GET();
+            if (shouldAttachGithubAuth(uri, githubToken)) {
+                builder.header("Authorization", "Bearer " + githubToken);
+            }
+            HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            int status = response.statusCode();
+            if (status < 200 || status >= 300) {
+                if ("api.github.com".equalsIgnoreCase(uri.getHost())) {
+                    if (status == 403 || status == 429) {
+                        throw new IOException("GitHub API rate limit or authorization error (HTTP " + status
+                                + "); set GH_TOKEN or GITHUB_TOKEN and retry");
+                    }
+                    if (status == 404 && uri.getPath() != null && uri.getPath().contains("/releases/tags/")) {
+                        throw new IOException("release tag not found on GitHub: " + uri);
+                    }
+                }
+                throw new IOException("GET " + uri + " returned HTTP " + status);
             }
             return response.body();
         }
