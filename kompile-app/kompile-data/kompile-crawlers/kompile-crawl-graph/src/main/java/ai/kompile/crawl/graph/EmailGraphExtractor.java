@@ -22,7 +22,13 @@ import ai.kompile.knowledgegraph.domain.EdgeProvenance;
 import ai.kompile.knowledgegraph.domain.EdgeType;
 import ai.kompile.knowledgegraph.domain.GraphNode;
 import ai.kompile.knowledgegraph.domain.NodeLevel;
+import ai.kompile.knowledgegraph.confidence.BasisType;
+import ai.kompile.knowledgegraph.confidence.KbConfig;
+import ai.kompile.knowledgegraph.confidence.KbConfigManager;
+import ai.kompile.knowledgegraph.confidence.SourceTrustResolver;
+import ai.kompile.knowledgegraph.confidence.StructuralFactAssertionService;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
+import ai.kompile.graph.reasoning.confidence.Opinion;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -54,6 +60,22 @@ class EmailGraphExtractor {
 
     @Autowired
     CrawlDocumentTracker documentTracker;
+
+    @Autowired(required = false)
+    StructuralFactAssertionService structuralFactAssertionService;
+
+    @Autowired(required = false)
+    SourceTrustResolver sourceTrustResolver;
+
+    @Autowired(required = false)
+    PersonalEmailDomains personalEmailDomains;
+
+    @Autowired(required = false)
+    KbConfigManager kbConfigManager;
+
+    private KbConfig kbCfg() {
+        return kbConfigManager != null ? kbConfigManager.current() : KbConfig.defaults();
+    }
 
     /**
      * Creates email graph entities and relationships from the metadata of the supplied documents.
@@ -94,59 +116,42 @@ class EmailGraphExtractor {
             Map<String, Object> meta = doc.getMetadata();
             if (meta == null) continue;
 
-            // Detect email.* or gmail.* namespace and normalize to common keys
-            String emailFrom = meta.get("email.from") instanceof String
-                    ? (String) meta.get("email.from") : null;
-            String emailTo = meta.get("email.to") instanceof String
-                    ? (String) meta.get("email.to") : null;
-            String emailCc = meta.get("email.cc") instanceof String
-                    ? (String) meta.get("email.cc") : null;
-            String emailBcc = meta.get("email.bcc") instanceof String
-                    ? (String) meta.get("email.bcc") : null;
-            String emailSubject = meta.get("email.subject") instanceof String
-                    ? (String) meta.get("email.subject") : null;
-            String emailInReplyTo = meta.get("email.inReplyTo") instanceof String
-                    ? (String) meta.get("email.inReplyTo") : null;
+            // Detect email.* or gmail.* namespace and normalize to common keys.
+            // asString() coerces List-typed values to a comma-joined string: the IMAP loader emits
+            // to/cc/bcc as List<String> (multiple recipients), which instanceof String silently
+            // dropped — every recipient edge was lost.
+            String emailFrom = asString(meta.get("email.from"));
+            String emailTo = asString(meta.get("email.to"));
+            String emailCc = asString(meta.get("email.cc"));
+            String emailBcc = asString(meta.get("email.bcc"));
+            String emailSubject = asString(meta.get("email.subject"));
+            String emailInReplyTo = asString(meta.get("email.inReplyTo"));
             Object emailRefsObj = meta.get("email.references");
-            String emailMessageId = meta.get("email.messageId") instanceof String
-                    ? (String) meta.get("email.messageId") : null;
+            String emailMessageId = asString(meta.get("email.messageId"));
+            String emailThreadId = asString(meta.get("email.threadId"));
+            String emailConversationId = asString(meta.get("email.conversationId"));
             Object attachObj = meta.get(GraphConstants.META_EMAIL_ATTACHMENT_NAMES);
 
             // Fall back to gmail.* namespace
-            if (emailFrom == null) {
-                emailFrom = meta.get("gmail.from") instanceof String
-                        ? (String) meta.get("gmail.from") : null;
-            }
-            if (emailTo == null) {
-                emailTo = meta.get("gmail.to") instanceof String
-                        ? (String) meta.get("gmail.to") : null;
-            }
-            if (emailCc == null) {
-                emailCc = meta.get("gmail.cc") instanceof String
-                        ? (String) meta.get("gmail.cc") : null;
-            }
-            if (emailSubject == null) {
-                emailSubject = meta.get("gmail.subject") instanceof String
-                        ? (String) meta.get("gmail.subject") : null;
-            }
-            if (emailBcc == null) {
-                emailBcc = meta.get("gmail.bcc") instanceof String
-                        ? (String) meta.get("gmail.bcc") : null;
-            }
-            if (emailInReplyTo == null) {
-                emailInReplyTo = meta.get("gmail.inReplyTo") instanceof String
-                        ? (String) meta.get("gmail.inReplyTo") : null;
-            }
-            if (emailRefsObj == null) {
-                emailRefsObj = meta.get("gmail.references");
-            }
-            if (emailMessageId == null) {
-                emailMessageId = meta.get("gmail.messageId") instanceof String
-                        ? (String) meta.get("gmail.messageId") : null;
-            }
-            if (attachObj == null) {
-                attachObj = meta.get("gmail.attachments");
-            }
+            if (emailFrom == null) emailFrom = asString(meta.get("gmail.from"));
+            if (emailTo == null) emailTo = asString(meta.get("gmail.to"));
+            if (emailCc == null) emailCc = asString(meta.get("gmail.cc"));
+            if (emailSubject == null) emailSubject = asString(meta.get("gmail.subject"));
+            if (emailBcc == null) emailBcc = asString(meta.get("gmail.bcc"));
+            if (emailInReplyTo == null) emailInReplyTo = asString(meta.get("gmail.inReplyTo"));
+            if (emailRefsObj == null) emailRefsObj = meta.get("gmail.references");
+            if (emailMessageId == null) emailMessageId = asString(meta.get("gmail.messageId"));
+            if (emailThreadId == null) emailThreadId = asString(meta.get("gmail.threadId"));
+            if (emailConversationId == null) emailConversationId = asString(meta.get("gmail.conversationId"));
+            if (attachObj == null) attachObj = meta.get("gmail.attachments");
+
+            // The message's real-world timestamp (RFC-822 Date). Read from the loader's email.date /
+            // gmail.date (falling back to received/internal date); stamped as occurredAt on the email
+            // node and every email relation so temporal / process-mining consumers order the thread.
+            String emailDate = asString(meta.get("email.date"));
+            if (emailDate == null) emailDate = asString(meta.get("email.receivedDate"));
+            if (emailDate == null) emailDate = asString(meta.get("gmail.date"));
+            if (emailDate == null) emailDate = asString(meta.get("gmail.internalDate"));
 
             if (emailFrom == null) continue;
             if (emailSubject == null) emailSubject = "Email";
@@ -186,13 +191,25 @@ class EmailGraphExtractor {
                     if (docNode.isPresent()) parentNodeId = docNode.get().getNodeId();
                 }
 
-                // Create EMAIL_MESSAGE entity
-                String emailId = "email-msg:" + UUID.nameUUIDFromBytes(
-                        (emailFrom + "|" + emailSubject).getBytes()).toString();
+                // Create EMAIL_MESSAGE entity. Key the node by the RFC-822 Message-ID when present so
+                // In-Reply-To / References threading edges resolve to the real message node instead of
+                // dangling to an unresolved node - the node id and the threading targets now share the
+                // same normalized-message-id scheme. Fall back to from|subject only when absent.
+                String emailId = emailMessageId != null && !emailMessageId.isBlank()
+                        ? emailMessageNodeId(emailMessageId)
+                        : emailFallbackNodeId(emailFrom, emailSubject);
                 Map<String, Object> emailMeta = new LinkedHashMap<>();
                 emailMeta.put("entity_type", "EMAIL_MESSAGE");
                 emailMeta.put(GraphConstants.META_SOURCE, jobId);
+                if (emailMessageId != null && !emailMessageId.isBlank()) {
+                    emailMeta.put("messageId", emailMessageId);
+                }
+                if (emailThreadId != null) emailMeta.put("threadId", emailThreadId);
+                if (emailConversationId != null) emailMeta.put("conversationId", emailConversationId);
+                if (emailDate != null) emailMeta.put("occurredAt", emailDate);
                 if (sourcePath != null) emailMeta.put(GraphConstants.META_SOURCE_PATH, sourcePath);
+                CrawlGraphProcessMetadata.normalizeEntityMetadata(emailMeta, "EMAIL_MESSAGE", jobId, sourcePath,
+                        emailMessageId != null ? emailMessageId : emailId);
 
                 GraphNode emailNode;
                 Optional<GraphNode> existingEmail = entityNodeCache.computeIfAbsent(emailId,
@@ -215,7 +232,11 @@ class EmailGraphExtractor {
                             graphPersistenceHelper.metadataProperties(
                                     "entityType", "EMAIL_MESSAGE",
                                     "subject", emailSubject,
-                                    "from", emailFrom));
+                                    "from", emailFrom,
+                                    "messageId", emailMessageId,
+                                    "threadId", emailThreadId,
+                                    "conversationId", emailConversationId,
+                                    "occurredAt", emailDate));
                     knowledgeGraphService.createEdgeWithMetadata(parentNodeId, emailNode.getNodeId(),
                             EdgeType.CONTAINS, 1.0, containsLabel, description, metaJson,
                             EdgeProvenance.EXTRACTED, factSheetId);
@@ -261,6 +282,8 @@ class EmailGraphExtractor {
                         personMeta.put("email", emailAddr);
                         personMeta.put(GraphConstants.META_SOURCE, jobId);
                         if (sourcePath != null) personMeta.put(GraphConstants.META_SOURCE_PATH, sourcePath);
+                        CrawlGraphProcessMetadata.normalizeEntityMetadata(personMeta, "PERSON", jobId, sourcePath,
+                                personId);
 
                         GraphNode personNode;
                         Optional<GraphNode> existingPerson = entityNodeCache.computeIfAbsent(personId,
@@ -295,20 +318,99 @@ class EmailGraphExtractor {
                         };
                         String finalEmailAddr = emailAddr;
                         String description = graphPersistenceHelper.semanticRelationDescription(rawDesc, label);
+
+                        // STRUCTURAL assertion: an email protocol header (From/To/Cc/Bcc) is a
+                        // structural fact, not a flat-1.0 certainty. Calibrate the edge with a
+                        // STRUCTURAL Opinion (From = highest trust). Falls back to 1.0 only when the
+                        // confidence services are absent (plain-Java contexts).
+                        String addrSourceType = "SENT_BY".equals(relationType) ? "email-from" : "email-to-cc";
+                        double addrTrust = sourceTrustResolver != null
+                                ? sourceTrustResolver.trustFor(addrSourceType)
+                                : ("SENT_BY".equals(relationType) ? kbCfg().getTrustEmailFrom() : kbCfg().getTrustEmailToCc());
+                        double addrWeight = 1.0;
+                        Map<String, Object> addrProps = graphPersistenceHelper.metadataProperties(
+                                "email", finalEmailAddr,
+                                "personName", finalPersonName,
+                                "subject", finalEmailSubject,
+                                "messageId", emailMessageId,
+                                "threadId", emailThreadId,
+                                "conversationId", emailConversationId,
+                                "occurredAt", emailDate);
+                        if (structuralFactAssertionService != null) {
+                            Opinion addrOpinion = structuralFactAssertionService.structural(addrTrust, 0.5);
+                            addrWeight = addrOpinion.expectation();
+                            addrProps.putAll(structuralFactAssertionService.metadataFor(
+                                    BasisType.STRUCTURAL, addrOpinion, addrTrust, 0.0, addrTrust,
+                                    System.currentTimeMillis()));
+                        }
                         String metaJson = graphPersistenceHelper.semanticRelationMetadataJson(jobId, sourcePath,
                                 "email_graph",
                                 "SENT_BY".equals(relationType) ? personId : emailId,
                                 "SENT_BY".equals(relationType) ? emailId : personId,
-                                label, description, 1.0,
-                                graphPersistenceHelper.metadataProperties(
-                                        "email", finalEmailAddr,
-                                        "personName", finalPersonName,
-                                        "subject", finalEmailSubject));
+                                label, description, addrWeight, addrProps);
                         knowledgeGraphService.createEdgeWithMetadata(srcId, tgtId,
-                                EdgeType.USER_DEFINED, 1.0, label,
+                                EdgeType.USER_DEFINED, addrWeight, label,
                                 description, metaJson,
                                 EdgeProvenance.EXTRACTED, factSheetId);
                         relationsCreated++;
+
+                        // person_belongs_to_org: the From sender's email DOMAIN structurally
+                        // implies org affiliation (alice@acme.com -> Acme), excluding free/personal
+                        // providers. Weaker than has_email (a corporate address need not imply
+                        // membership), so a lower structural strength (~0.71 vs ~0.90).
+                        if ("SENT_BY".equals(relationType)) {
+                            int atIdx = finalEmailAddr.lastIndexOf('@');
+                            String domain = (atIdx >= 0 && atIdx < finalEmailAddr.length() - 1)
+                                    ? finalEmailAddr.substring(atIdx + 1).trim().toLowerCase() : null;
+                            boolean assertable = domain != null && !domain.isEmpty()
+                                    && (personalEmailDomains == null || !personalEmailDomains.isPersonal(domain));
+                            if (assertable) {
+                                String orgId = "org:" + domain;
+                                Optional<GraphNode> existingOrg = entityNodeCache.computeIfAbsent(orgId,
+                                        oid -> knowledgeGraphService.getNodeByExternalId(oid, NodeLevel.ENTITY, factSheetId));
+                                GraphNode orgNode;
+                                if (existingOrg.isPresent()) {
+                                    orgNode = existingOrg.get();
+                                } else {
+                                    Map<String, Object> orgMeta = new LinkedHashMap<>();
+                                    orgMeta.put("entity_type", "ORGANIZATION");
+                                    orgMeta.put("domain", domain);
+                                    orgMeta.put(GraphConstants.META_SOURCE, jobId);
+                                    if (sourcePath != null) orgMeta.put(GraphConstants.META_SOURCE_PATH, sourcePath);
+                                    CrawlGraphProcessMetadata.normalizeEntityMetadata(orgMeta, "ORGANIZATION", jobId,
+                                            sourcePath, orgId);
+                                    orgNode = knowledgeGraphService.createNode(NodeLevel.ENTITY, orgId,
+                                            domain, "Organization (email domain " + domain + ")", orgMeta, factSheetId);
+                                    entityNodeCache.put(orgId, Optional.of(orgNode));
+                                    entitiesCreated++;
+                                }
+                                String belongsLabel = graphPersistenceHelper.semanticRelationLabel("BELONGS_TO");
+                                String belongsRaw = finalPersonName + " belongs to organization " + domain
+                                        + " (inferred from email domain)";
+                                String belongsDesc = graphPersistenceHelper.semanticRelationDescription(belongsRaw, belongsLabel);
+                                double orgWeight = 0.70;
+                                Map<String, Object> orgProps = graphPersistenceHelper.metadataProperties(
+                                        "domain", domain,
+                                        "personName", finalPersonName,
+                                        "messageId", emailMessageId,
+                                        "threadId", emailThreadId,
+                                        "conversationId", emailConversationId,
+                                        "inferredFrom", "email-domain");
+                                if (structuralFactAssertionService != null) {
+                                    Opinion orgOpinion = structuralFactAssertionService.structural(kbCfg().getBelongsToOrgStrength(), 0.5);
+                                    orgWeight = orgOpinion.expectation();
+                                    orgProps.putAll(structuralFactAssertionService.metadataFor(
+                                            BasisType.STRUCTURAL, orgOpinion, kbCfg().getBelongsToOrgStrength(), 0.0, addrTrust,
+                                            System.currentTimeMillis()));
+                                }
+                                String orgMetaJson = graphPersistenceHelper.semanticRelationMetadataJson(jobId, sourcePath,
+                                        "email_graph", personId, orgId, belongsLabel, belongsDesc, orgWeight, orgProps);
+                                knowledgeGraphService.createEdgeWithMetadata(personNode.getNodeId(), orgNode.getNodeId(),
+                                        EdgeType.USER_DEFINED, orgWeight, belongsLabel, belongsDesc, orgMetaJson,
+                                        EdgeProvenance.EXTRACTED, factSheetId);
+                                relationsCreated++;
+                            }
+                        }
                     }
                 }
 
@@ -334,6 +436,8 @@ class EmailGraphExtractor {
                         attMeta.put("filename", attName);
                         attMeta.put(GraphConstants.META_SOURCE, jobId);
                         if (sourcePath != null) attMeta.put(GraphConstants.META_SOURCE_PATH, sourcePath);
+                        CrawlGraphProcessMetadata.normalizeEntityMetadata(attMeta, "ATTACHMENT", jobId, sourcePath,
+                                attId);
 
                         GraphNode attNode;
                         Optional<GraphNode> existingAtt = entityNodeCache.computeIfAbsent(attId,
@@ -353,7 +457,11 @@ class EmailGraphExtractor {
                                 "email_graph", emailId, attId, hasAttachmentLabel, description, 1.0,
                                 graphPersistenceHelper.metadataProperties(
                                         "subject", finalEmailSubject,
-                                        "attachmentName", attName));
+                                        "attachmentName", attName,
+                                        "messageId", emailMessageId,
+                                        "threadId", emailThreadId,
+                                        "conversationId", emailConversationId,
+                                        "occurredAt", emailDate));
                         knowledgeGraphService.createEdgeWithMetadata(emailNode.getNodeId(), attNode.getNodeId(),
                                 EdgeType.USER_DEFINED, 1.0, hasAttachmentLabel, description, metaJson,
                                 EdgeProvenance.EXTRACTED, factSheetId);
@@ -363,12 +471,16 @@ class EmailGraphExtractor {
 
                 // Create REPLIED_TO edge from In-Reply-To header
                 if (emailInReplyTo != null && !emailInReplyTo.isBlank()) {
-                    String repliedMsgId = "email-msg:" + UUID.nameUUIDFromBytes(
-                            emailInReplyTo.getBytes()).toString();
+                    String repliedMsgId = emailMessageNodeId(emailInReplyTo);
                     Map<String, Object> repliedMeta = new LinkedHashMap<>();
                     repliedMeta.put("entity_type", "EMAIL_MESSAGE");
                     repliedMeta.put("messageId", emailInReplyTo);
                     repliedMeta.put(GraphConstants.META_SOURCE, jobId);
+                    if (sourcePath != null) repliedMeta.put(GraphConstants.META_SOURCE_PATH, sourcePath);
+                    if (emailThreadId != null) repliedMeta.put("threadId", emailThreadId);
+                    if (emailConversationId != null) repliedMeta.put("conversationId", emailConversationId);
+                    CrawlGraphProcessMetadata.normalizeEntityMetadata(repliedMeta, "EMAIL_MESSAGE", jobId, sourcePath,
+                            emailInReplyTo);
 
                     GraphNode repliedNode;
                     Optional<GraphNode> existingReplied = entityNodeCache.computeIfAbsent(repliedMsgId,
@@ -389,7 +501,11 @@ class EmailGraphExtractor {
                             "email_graph", emailId, repliedMsgId, repliedToLabel, description, 1.0,
                             graphPersistenceHelper.metadataProperties(
                                     "subject", finalEmailSubject,
-                                    "messageId", finalEmailInReplyTo));
+                                    "messageId", emailMessageId,
+                                    "targetMessageId", finalEmailInReplyTo,
+                                    "threadId", emailThreadId,
+                                    "conversationId", emailConversationId,
+                                    "occurredAt", emailDate));
                     knowledgeGraphService.createEdgeWithMetadata(emailNode.getNodeId(), repliedNode.getNodeId(),
                             EdgeType.USER_DEFINED, 1.0, repliedToLabel, description, metaJson,
                             EdgeProvenance.EXTRACTED, factSheetId);
@@ -415,12 +531,16 @@ class EmailGraphExtractor {
                     for (String ref : refsList) {
                         // Skip the In-Reply-To message — already handled above
                         if (ref.equals(finalEmailInReplyTo)) continue;
-                        String refMsgId = "email-msg:" + UUID.nameUUIDFromBytes(
-                                ref.getBytes()).toString();
+                        String refMsgId = emailMessageNodeId(ref);
                         Map<String, Object> refMeta = new LinkedHashMap<>();
                         refMeta.put("entity_type", "EMAIL_MESSAGE");
                         refMeta.put("messageId", ref);
                         refMeta.put(GraphConstants.META_SOURCE, jobId);
+                        if (sourcePath != null) refMeta.put(GraphConstants.META_SOURCE_PATH, sourcePath);
+                        if (emailThreadId != null) refMeta.put("threadId", emailThreadId);
+                        if (emailConversationId != null) refMeta.put("conversationId", emailConversationId);
+                        CrawlGraphProcessMetadata.normalizeEntityMetadata(refMeta, "EMAIL_MESSAGE", jobId, sourcePath,
+                                ref);
 
                         GraphNode refNode;
                         Optional<GraphNode> existingRef = entityNodeCache.computeIfAbsent(refMsgId,
@@ -440,7 +560,11 @@ class EmailGraphExtractor {
                                 "email_graph", emailId, refMsgId, referencesLabel, description, 0.9,
                                 graphPersistenceHelper.metadataProperties(
                                         "subject", finalEmailSubject,
-                                        "messageId", ref));
+                                        "messageId", emailMessageId,
+                                        "targetMessageId", ref,
+                                        "threadId", emailThreadId,
+                                        "conversationId", emailConversationId,
+                                        "occurredAt", emailDate));
                         knowledgeGraphService.createEdgeWithMetadata(emailNode.getNodeId(), refNode.getNodeId(),
                                 EdgeType.USER_DEFINED, 0.9, referencesLabel, description, metaJson,
                                 EdgeProvenance.EXTRACTED, factSheetId);
@@ -479,11 +603,67 @@ class EmailGraphExtractor {
     // -------------------------------------------------------------------------
 
     private boolean isCancelled(UnifiedCrawlJob job) {
-        if (job.getStatus().get() == UnifiedCrawlJob.Status.CANCELLED) {
-            job.setCompletedAt(Instant.now());
-            return true;
+        return job != null && job.isCancellationRequested();
+    }
+
+    /**
+     * Coerces an email-header metadata value to a single string. IMAP emits {@code email.to/cc/bcc}
+     * as {@code List<String>} (multiple recipients); reading them as {@code String} silently dropped
+     * every recipient. Lists/arrays are joined with {@code ", "}; blank/empty yields {@code null}.
+     */
+    static String asString(Object value) {
+        if (value == null) {
+            return null;
         }
-        return false;
+        if (value instanceof String s) {
+            return s.isBlank() ? null : s;
+        }
+        if (value instanceof Collection<?> c) {
+            StringBuilder sb = new StringBuilder();
+            for (Object o : c) {
+                if (o == null) {
+                    continue;
+                }
+                String v = String.valueOf(o).trim();
+                if (v.isEmpty()) {
+                    continue;
+                }
+                if (sb.length() > 0) {
+                    sb.append(", ");
+                }
+                sb.append(v);
+            }
+            return sb.length() == 0 ? null : sb.toString();
+        }
+        if (value instanceof Object[] arr) {
+            return asString(Arrays.asList(arr));
+        }
+        String s = String.valueOf(value).trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    /**
+     * Stable node id for an email message keyed by its RFC-822 Message-ID. Used both for the message
+     * node (when it has a Message-ID) and for In-Reply-To / References threading targets, so a reply
+     * resolves to the real prior-message node instead of dangling to an unresolved node. The id is
+     * normalized (angle brackets stripped, lower-cased) so a bracketed In-Reply-To ({@code <x@h>})
+     * matches a bare Message-ID ({@code x@h}).
+     */
+    static String emailMessageNodeId(String messageId) {
+        return "email-msg:" + UUID.nameUUIDFromBytes(normalizeMessageId(messageId).getBytes()).toString();
+    }
+
+    /** Fallback node id when a message has no Message-ID header. */
+    static String emailFallbackNodeId(String from, String subject) {
+        return "email-msg:" + UUID.nameUUIDFromBytes((from + "|" + subject).getBytes()).toString();
+    }
+
+    private static String normalizeMessageId(String messageId) {
+        String s = messageId.trim();
+        if (s.length() >= 2 && s.startsWith("<") && s.endsWith(">")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        return s.toLowerCase(Locale.ROOT);
     }
 
     private Long jobFactSheetId(UnifiedCrawlJob job) {

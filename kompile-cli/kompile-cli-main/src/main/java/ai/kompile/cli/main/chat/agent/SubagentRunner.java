@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.agent;
 
+import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.main.chat.render.SubagentTranscript;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 
 /**
@@ -31,6 +33,15 @@ public interface SubagentRunner {
      */
     interface LifecycleListener {
         void onSubagentStart(String id, String type, String description);
+        default void onSubagentStatus(String id, String status) {
+        }
+        default void onSubagentActivity(String id, String summary, String detail) {
+        }
+        default void onSubagentOutput(String id, String chunk) {
+        }
+        /** Immutable display snapshot: resolved route and live child-only usage. */
+        default void onSubagentMetadata(String id, java.util.Map<String, String> metadata) {
+        }
         void onSubagentEnd(String id);
     }
 
@@ -47,9 +58,70 @@ public interface SubagentRunner {
     String runSubagent(AgentConfig agent, String prompt, ToolContext parentContext) throws Exception;
 
     /**
-     * Set a lifecycle listener for subagent start/end events.
+     * Run a subagent with explicit run options (resumability, name). The default
+     * ignores the options and delegates to {@link #runSubagent(AgentConfig, String,
+     * ToolContext)} — implementations that do not support resumability keep their
+     * exact current behavior, which is correct because resumability is opt-in.
+     */
+    default String runSubagent(AgentConfig agent, String prompt, ToolContext parentContext,
+                               SubagentRunOptions options) throws Exception {
+        return runSubagent(agent, prompt, parentContext);
+    }
+
+    /** Continue a durable child with the supplied target agent, regardless of its original route. */
+    default String resumeSubagent(AgentConfig agent, String sessionId, String prompt,
+                                  ToolContext parentContext) throws Exception {
+        throw new UnsupportedOperationException("This subagent runtime does not support durable resume");
+    }
+
+    /**
+     * Set a lifecycle listener for subagent start/status/end events.
      */
     default void setLifecycleListener(LifecycleListener listener) {
         // Default no-op for implementations that don't support it
+    }
+
+    /** Results of asynchronous follow-ups that have no waiting TaskTool caller.
+     * Synchronous invocations return their result normally and must not notify twice.
+     */
+    default void setAsyncCompletionListener(java.util.function.BiConsumer<String, String> listener) {
+    }
+
+    /** Configure reminders that must be applied at each subagent provider boundary. */
+    default void setReminderManager(ReminderManager reminderManager) {
+        // Default no-op for implementations that do not send model prompts directly.
+    }
+
+    /**
+     * Queue a user follow-up for an existing subagent conversation.
+     * Implementations return false when the id is unknown or not interactive.
+     */
+    default boolean sendMessage(String subagentId, String message) {
+        return false;
+    }
+
+    /** Whether a retained child can accept a follow-up without creating a new child. */
+    default boolean canSendMessage(String subagentId) { return false; }
+
+    /** Work includes completion publication and queued follow-ups, not just cancellable execution. */
+    default boolean hasPendingWork(String subagentId) { return canCancel(subagentId); }
+
+    /** Whether the identified subagent currently owns cancellable work. */
+    default boolean canCancel(String subagentId) {
+        return false;
+    }
+
+    /**
+     * Typed transcript for the identified child, using the same parts the main
+     * chat renders. Null when the runtime does not retain one or the id is
+     * unknown; callers fall back to the legacy raw-string transcript.
+     */
+    default SubagentTranscript transcriptOf(String subagentId) {
+        return null;
+    }
+
+    /** Cancel only the identified subagent, leaving its parent turn running. */
+    default boolean cancel(String subagentId) {
+        return false;
     }
 }

@@ -67,6 +67,70 @@ class EnforcerServiceTest {
     }
 
     @Test
+    void runsAgentUnjudgedWhenJudgeReadinessFailsByDefault() {
+        AtomicInteger executorCalls = new AtomicInteger();
+        EnforcerEvaluator unavailable = new FixedEvaluator(
+                List.of(EnforcerDecision.pass("should not be reached"))) {
+            @Override
+            public boolean awaitReady(long timeoutMs) {
+                return false;
+            }
+
+            @Override
+            public String describe() {
+                return "stale-cli";
+            }
+        };
+
+        EnforcerResult result = new EnforcerService(unavailable).enforce(
+                "answer",
+                new EnforcerPolicy("Use one sentence.", 0, false),
+                prompt -> {
+                    executorCalls.incrementAndGet();
+                    return "unjudged output";
+                });
+
+        assertEquals(EnforcerResult.Status.ACCEPTED, result.getStatus());
+        assertEquals(1, executorCalls.get(), "judge unavailability must fail open");
+        assertEquals("unjudged output", result.getFinalOutput());
+    }
+
+    @Test
+    void acceptsAgentOutputWhenJudgeThrows() {
+        EnforcerEvaluator failingJudge = new FixedEvaluator(
+                List.of(EnforcerDecision.pass("unused"))) {
+            @Override
+            public EnforcerDecision evaluate(String userPrompt, String agentOutput,
+                                             EnforcerPolicy policy, int attempt) {
+                throw new IllegalStateException("judge timed out");
+            }
+        };
+
+        EnforcerResult result = new EnforcerService(failingJudge).enforce(
+                "answer",
+                new EnforcerPolicy("Use one sentence.", 0, false),
+                prompt -> "agent output");
+
+        assertEquals(EnforcerResult.Status.ACCEPTED, result.getStatus());
+        assertEquals("agent output", result.getFinalOutput());
+        assertTrue(result.getJudgeBackend().contains("fail-open"));
+    }
+
+    @Test
+    void doesNotMistakeAgentFailureForJudgeFailure() {
+        EnforcerService service = new EnforcerService(new FixedEvaluator(
+                List.of(EnforcerDecision.pass("unused"))));
+
+        EnforcerResult result = service.enforce(
+                "answer",
+                new EnforcerPolicy("Use one sentence.", 0, false),
+                prompt -> { throw new IllegalStateException("agent crashed"); });
+
+        assertEquals(EnforcerResult.Status.ERROR, result.getStatus());
+        assertTrue(result.getMessage().contains("Agent run failed"));
+    }
+
+    @Test
     void passesRecentContextToEvaluator() {
         List<EnforcerConversationContext> seen = new ArrayList<>();
         EnforcerService service = new EnforcerService(new FixedEvaluator(

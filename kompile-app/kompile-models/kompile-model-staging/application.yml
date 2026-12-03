@@ -1,5 +1,6 @@
 server:
   port: 8090
+  address: ${KOMPILE_STAGING_ADDRESS:127.0.0.1}
 
 spring:
   application:
@@ -16,12 +17,18 @@ spring:
 # Model staging configuration
 kompile:
   staging:
+    security:
+      lan-enabled: ${KOMPILE_STAGING_LAN_ENABLED:false}
+      api-token: ${KOMPILE_STAGING_API_TOKEN:}
+      allowed-origins: ${KOMPILE_STAGING_ALLOWED_ORIGINS:}
     ui:
       enabled: false
     app:
       enabled: true
     model-dir: ${user.home}/.kompile/models
     staging-dir: ${user.home}/.kompile/models/.staging
+    generated-artifacts-dir: ${user.home}/.kompile/models/.generated
+    artifact-transfer-token: ${KOMPILE_STAGING_ARTIFACT_TOKEN:}
 
   # Archive configuration
   archive:

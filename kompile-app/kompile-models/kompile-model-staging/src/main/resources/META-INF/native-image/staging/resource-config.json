@@ -1,0 +1,28 @@
+{
+  "resources": {
+    "includes": [
+      {"pattern": "\\Qlog4j2.component.properties\\E"},
+      {"pattern": "\\Qlog4j2.xml\\E"},
+      {"pattern": "\\Qlog4j2-spring.xml\\E"},
+      {"pattern": ".*Log4j2Plugins\\.dat$"},
+      {"pattern": "\\Qapplication.yml\\E"},
+      {"pattern": "\\Qapplication-standalone.yml\\E"},
+      {"pattern": "application.*"},
+      {"pattern": "\\Qmodel-sources.yml\\E"},
+      {"pattern": "static/.*"},
+      {"pattern": "META-INF/services/.*"},
+      {"pattern": "META-INF/spring/.*"},
+      {"pattern": "META-INF/spring\\.factories"},
+      {"pattern": "META-INF/spring\\.components"},
+      {"pattern": "META-INF/spring/.*\\.imports"},
+      {"pattern": "META-INF/native-image/.*\\.json"},
+      {"pattern": "org/bytedeco/.*/properties/.*"},
+      {"pattern": "org/nd4j/(linalg/factory|config)/.*"},
+      {"pattern": "org/nd4j/.*/shared-runtime-manifest\\.txt"}
+    ],
+    "excludes": [
+      {"pattern": "META-INF/services/org\\.hibernate\\.bytecode\\.spi\\.BytecodeProvider"},
+      {"pattern": ".*\\.(so(\\..*)?|dylib|dll|a|lib|o|obj|vsa|vso)$"}
+    ]
+  }
+}

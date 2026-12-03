@@ -16,10 +16,13 @@
 
 package ai.kompile.cli.main.install.registry;
 
+import ai.kompile.cli.common.JarIntegrity;
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.Info;
 import ai.kompile.cli.main.util.OSResolver;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.util.*;
 
 /**
@@ -34,19 +37,51 @@ import java.util.*;
 public class ComponentRegistry {
 
     // Default repository configuration
-    private static final String DEFAULT_GITHUB_REPO = "KonduitAI/kompile";
+    private static final String DEFAULT_GITHUB_REPO = "GetKompile/kompile";
     private static final String GITHUB_RELEASES_BASE = "https://github.com/%s/releases/download/";
     private static final String MAVEN_CENTRAL_BASE = "https://repo1.maven.org/maven2/";
     
     // Component identifiers
     public static final String KOMPILE_APP_MAIN = "kompile-app-main";
+    public static final String KOMPILE_APP_CHAT = "kompile-app-chat";
+    public static final String KOMPILE_APP_CHAT_HARNESS = "kompile-app-chat-harness";
+    public static final String KOMPILE_APP_CRAWL_MANAGER = "kompile-app-crawl-manager";
     public static final String KOMPILE_MODEL_STAGING = "kompile-model-staging";
+    public static final String KOMPILE_MODEL_SERVING = "kompile-model-serving";
+    public static final String KOMPILE_PIPELINE_SERVING = "kompile-pipeline-serving";
+    public static final String KOMPILE_GRAPH_SERVICE = "kompile-graph-service";
     public static final String KOMPILE_CLI = "kompile-cli";
+    public static final String KOMPILE_CLI_HARNESS = "kompile-cli-harness";
+    public static final String KOMPILE_LOCAL_RUNTIME = "kompile-local-runtime";
     public static final String KOMPILE_AGENT = "kompile-agent";
+    public static final String KOMPILE_REMOTE = "kompile-remote";
     public static final String KOMPILE_LITE = "kompile-lite";
 
     // Component metadata map
     private static final Map<String, ComponentDescriptor> COMPONENTS = new HashMap<>();
+
+    /**
+     * Alternate artifact/binary base names per component. Distributions ship the
+     * app as {@code kompile-server} (bin/kompile-server, lib/kompile-server.jar)
+     * while the component id stays {@code kompile-app-main}.
+     */
+    private static final Map<String, List<String>> BINARY_ALIASES = Map.ofEntries(
+            Map.entry(KOMPILE_APP_MAIN, List.of("kompile-app-main", "kompile-server")),
+            Map.entry(KOMPILE_APP_CHAT, List.of("kompile-app-chat", "kompile-chat", "kompile-app-chat-harness", "kompile-chat-harness")),
+            Map.entry(KOMPILE_APP_CHAT_HARNESS, List.of("kompile-app-chat-harness", "kompile-chat-harness")),
+            Map.entry(KOMPILE_APP_CRAWL_MANAGER, List.of("kompile-app-crawl-manager", "kompile-crawl-manager")),
+            Map.entry(KOMPILE_MODEL_STAGING, List.of("kompile-model-staging")),
+            Map.entry(KOMPILE_MODEL_SERVING, List.of("kompile-model-serving", "kompile-serving", "kompile-app-subprocess-serving")),
+            Map.entry(KOMPILE_PIPELINE_SERVING, List.of("kompile-pipeline-serving")),
+            Map.entry(KOMPILE_GRAPH_SERVICE, List.of("kompile-graph-service")),
+            Map.entry(KOMPILE_CLI, List.of("kompile-cli", "kompile", "kompile-cli-harness")),
+            Map.entry(KOMPILE_CLI_HARNESS, List.of("kompile-cli-harness", "kompile-cli")),
+            Map.entry(KOMPILE_LOCAL_RUNTIME, List.of("kompile-local-runtime", "local-runtime")),
+            Map.entry(KOMPILE_REMOTE, List.of("kompile-remote")));
+
+    private static List<String> aliasesFor(String componentId) {
+        return BINARY_ALIASES.getOrDefault(componentId, List.of(componentId));
+    }
 
     static {
         // Register kompile-app-main
@@ -58,6 +93,57 @@ public class ComponentRegistry {
                 .defaultPort(8080)
                 .mainClass("ai.kompile.app.MainApplication")
                 .artifactId("kompile-app-main")
+                .groupId("ai.kompile")
+                .build());
+
+        // Register kompile-app-chat — the end-user chat persona (chat, agents, RAG,
+        // project browsing). Ships an exec jar, unlike app-main's thin library artifact.
+        COMPONENTS.put(KOMPILE_APP_CHAT, ComponentDescriptor.builder()
+                .id(KOMPILE_APP_CHAT)
+                .name("Kompile Chat")
+                .description("End-user chat application with project browsing and RAG")
+                .type("app")
+                .defaultPort(8081)
+                .mainClass("ai.kompile.app.chat.ChatApplication")
+                .artifactId("kompile-app-chat")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        COMPONENTS.put(KOMPILE_APP_CHAT_HARNESS, ComponentDescriptor.builder()
+                .id(KOMPILE_APP_CHAT_HARNESS)
+                .name("Kompile Chat Harness (Slim)")
+                .description("Lightweight backend-agnostic chat webapp serving the Angular SPA over the CLI harness")
+                .type("app")
+                .defaultPort(8081)
+                .mainClass("ai.kompile.app.chat.harness.HarnessChatApplication")
+                .artifactId("kompile-app-chat-harness")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        COMPONENTS.put(KOMPILE_LOCAL_RUNTIME, ComponentDescriptor.builder()
+                .id(KOMPILE_LOCAL_RUNTIME)
+                .name("Kompile Local Runtime Companion")
+                .description("Local ML, ND4J backend, dense embeddings, knowledge graph reasoning, and local crawl runtime companion for slim CLI installs")
+                .type("runtime")
+                .defaultPort(0)
+                .artifactId("kompile-local-runtime")
+                .artifactClassifier("shaded")
+                .groupId("ai.kompile")
+                .build());
+
+        // Register kompile-app-crawl-manager — the end-user ingest persona (crawls,
+        // indexing, fact sheets, documents, note sync).
+        COMPONENTS.put(KOMPILE_APP_CRAWL_MANAGER, ComponentDescriptor.builder()
+                .id(KOMPILE_APP_CRAWL_MANAGER)
+                .name("Kompile Crawl Manager")
+                .description("End-user crawl, ingest, and index management application")
+                .type("app")
+                .defaultPort(8082)
+                .mainClass("ai.kompile.app.crawlmanager.CrawlManagerApplication")
+                .artifactId("kompile-app-crawl-manager")
+                .artifactClassifier("exec")
                 .groupId("ai.kompile")
                 .build());
 
@@ -73,6 +159,45 @@ public class ComponentRegistry {
                 .groupId("ai.kompile")
                 .build());
 
+        // Register the request-scoped standalone model-serving runtime. This is the narrow
+        // ServingSubprocessMain artifact, not the admin application.
+        COMPONENTS.put(KOMPILE_MODEL_SERVING, ComponentDescriptor.builder()
+                .id(KOMPILE_MODEL_SERVING)
+                .name("Kompile Model Serving")
+                .description("Standalone local language-model serving subprocess")
+                .type("serving")
+                .defaultPort(0)
+                .mainClass("ai.kompile.app.subprocess.ServingSubprocessMain")
+                .artifactId("kompile-app-subprocess-serving")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        COMPONENTS.put(KOMPILE_PIPELINE_SERVING, ComponentDescriptor.builder()
+                .id(KOMPILE_PIPELINE_SERVING)
+                .name("Kompile Pipeline Serving")
+                .description("Standalone request-scoped unified pipeline subprocess")
+                .type("serving")
+                .defaultPort(0)
+                .mainClass("ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessMain")
+                .artifactId("kompile-pipeline-serving")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        // Register the standalone graph persistence and reasoning service
+        COMPONENTS.put(KOMPILE_GRAPH_SERVICE, ComponentDescriptor.builder()
+                .id(KOMPILE_GRAPH_SERVICE)
+                .name("Kompile Graph Service")
+                .description("Knowledge-graph persistence, interchange, and reasoning service")
+                .type("graph")
+                .defaultPort(8095)
+                .mainClass("ai.kompile.graph.service.GraphServiceApplication")
+                .artifactId("kompile-graph-service")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
         // Register kompile-cli
         COMPONENTS.put(KOMPILE_CLI, ComponentDescriptor.builder()
                 .id(KOMPILE_CLI)
@@ -80,6 +205,18 @@ public class ComponentRegistry {
                 .description("Command-line interface")
                 .type("cli")
                 .artifactId("kompile-cli-main")
+                .groupId("ai.kompile")
+                .build());
+
+        // Register kompile-remote — the model-free remote request CLI. Ships an
+        // exec jar everywhere and a native binary in dists (bin/kompile-remote).
+        COMPONENTS.put(KOMPILE_REMOTE, ComponentDescriptor.builder()
+                .id(KOMPILE_REMOTE)
+                .name("Kompile Remote CLI")
+                .description("Model-free remote request CLI")
+                .type("cli")
+                .artifactId("kompile-cli-remote")
+                .artifactClassifier("exec")
                 .groupId("ai.kompile")
                 .build());
     }
@@ -95,7 +232,40 @@ public class ComponentRegistry {
         this.mavenRepoUrl = MAVEN_CENTRAL_BASE;
         this.version = Info.getVersion();
         this.customUrls = new HashMap<>();
-        this.installBaseDir = Info.homeDirectory();
+        this.installBaseDir = resolveInstallBaseDir();
+    }
+
+    /**
+     * Installation base directory holding {@code bin/} native binaries and
+     * {@code lib/} distribution jars. Custom install locations
+     * ({@code install.sh --dir}, {@code KOMPILE_INSTALL_DIR}) and side-loaded
+     * distributions ({@code kompile.dist.home}, {@code KOMPILE_DIST_HOME}) must
+     * be honored
+     * here — otherwise every component lookup silently falls back to
+     * {@code ~/.kompile} and {@code project start} cannot find the installed
+     * binaries. User/project STATE remains under {@link Info#homeDirectory()}
+     * regardless of where the binaries are installed.
+     * Resolution: {@code -Dkompile.install.dir} &gt; {@code $KOMPILE_INSTALL_DIR}
+     * &gt; {@code -Dkompile.dist.home} &gt; {@code $KOMPILE_DIST_HOME} &gt; the
+     * running native image's distribution root &gt; {@code ~/.kompile}.
+     */
+    static File resolveInstallBaseDir() {
+        return KompileHome.installDirectory();
+    }
+
+    static File resolveInstallBaseDir(Properties properties, Map<String, String> environment,
+                                      Path executablePath, File homeDirectory) {
+        return KompileHome.resolveInstallDirectory(properties, environment, executablePath, homeDirectory);
+    }
+
+    /**
+     * An artifact in {@code <dist>/bin} or {@code <dist>/lib} belongs to that
+     * distribution root. Use the shared runtime executable detector for the CLI
+     * call site so this remains a runtime decision and is never frozen to the
+     * native-image builder's executable path.
+     */
+    public static File inferDistributionHome(Path artifactPath) {
+        return KompileHome.inferDistributionHome(artifactPath);
     }
 
     /**
@@ -153,10 +323,13 @@ public class ComponentRegistry {
      * Build Maven repository URL for a component
      */
     private String buildMavenUrl(ComponentDescriptor descriptor) {
+        String classifier = descriptor.getArtifactClassifier()
+                .map(value -> "-" + value)
+                .orElse("");
         String artifactPath = descriptor.getGroupId().replace('.', '/') + "/" +
                 descriptor.getArtifactId() + "/" +
                 version + "/" +
-                descriptor.getArtifactId() + "-" + version + ".jar";
+                descriptor.getArtifactId() + "-" + version + classifier + ".jar";
         return mavenRepoUrl + artifactPath;
     }
 
@@ -178,14 +351,92 @@ public class ComponentRegistry {
     /**
      * Get the JAR path from a distribution-style install (lib/ directory).
      * Returns null if no matching JAR is found.
+     *
+     * <p>Candidates that fail the {@link JarIntegrity} probe (truncated or empty
+     * zips — the classic disk-full casualty of an install/extract) are skipped so
+     * callers fall through to a valid artifact instead of launching a jar the JVM
+     * will reject with {@code Error: Invalid or corrupt jarfile}.</p>
      */
     public File getDistributionJarPath(String componentId) {
         File libDir = new File(installBaseDir, "lib");
         if (!libDir.isDirectory()) return null;
-        File[] jars = libDir.listFiles((dir, name) ->
-                name.startsWith(componentId) && name.endsWith(".jar"));
-        if (jars != null && jars.length > 0) {
-            return jars[0];
+        // Exact <alias>.jar wins over the prefix scan: with sibling components sharing a
+        // prefix (kompile-chat.jar vs kompile-chat-local.jar) a prefix match is a coin flip.
+        for (String alias : aliasesFor(componentId)) {
+            File exact = new File(libDir, alias + ".jar");
+            if (exact.isFile() && JarIntegrity.isUsableJar(exact)) {
+                return exact;
+            }
+        }
+        for (String alias : aliasesFor(componentId)) {
+            File[] jars = libDir.listFiles((dir, name) ->
+                    name.startsWith(alias) && name.endsWith(".jar"));
+            if (jars != null) {
+                for (File jar : jars) {
+                    if (JarIntegrity.isUsableJar(jar)) {
+                        return jar;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Installed jar candidates for the component that exist on disk but fail the
+     * {@link JarIntegrity} probe. Empty when every installed artifact is either
+     * healthy or absent; used by doctor/bootstrap to report truncation precisely
+     * instead of masking it as "not installed" or a generic launch failure.
+     */
+    public List<File> corruptJarCandidates(String componentId) {
+        List<File> corrupt = new ArrayList<>();
+        File libDir = new File(installBaseDir, "lib");
+        if (libDir.isDirectory()) {
+            for (String alias : aliasesFor(componentId)) {
+                File exact = new File(libDir, alias + ".jar");
+                if (exact.isFile() && !JarIntegrity.isUsableJar(exact)) {
+                    corrupt.add(exact);
+                }
+                File[] jars = libDir.listFiles((dir, name) ->
+                        name.startsWith(alias) && name.endsWith(".jar")
+                                && !name.equals(exact.getName()));
+                if (jars != null) {
+                    for (File jar : jars) {
+                        if (!JarIntegrity.isUsableJar(jar)) {
+                            corrupt.add(jar);
+                        }
+                    }
+                }
+            }
+        }
+        File canonicalJar = getJarPath(componentId);
+        if (canonicalJar.isFile() && !JarIntegrity.isUsableJar(canonicalJar)) {
+            corrupt.add(canonicalJar);
+        }
+        File execJar = new File(getInstallDirectory(componentId),
+                componentId + "-" + version + "-exec.jar");
+        if (execJar.isFile() && !JarIntegrity.isUsableJar(execJar)) {
+            corrupt.add(execJar);
+        }
+        return corrupt;
+    }
+
+    /**
+     * Get the native executable from a distribution-style install (bin/ directory),
+     * e.g. {@code ~/.kompile/bin/kompile-server}. Returns null if none is present.
+     */
+    public File getDistributionBinaryPath(String componentId) {
+        File binDir = new File(installBaseDir, "bin");
+        if (!binDir.isDirectory()) return null;
+        for (String alias : aliasesFor(componentId)) {
+            File exe = new File(binDir, alias);
+            if (exe.isFile() && exe.canExecute() && !exe.getName().endsWith(".jar")) {
+                return exe;
+            }
+            File exeWindows = new File(binDir, alias + ".exe");
+            if (exeWindows.isFile() && exeWindows.canExecute()) {
+                return exeWindows;
+            }
         }
         return null;
     }
@@ -200,25 +451,31 @@ public class ComponentRegistry {
     /**
      * Find the installed JAR or native executable for a component.
      * Searches multiple locations and naming conventions:
-     *   1. Distribution install at ~/.kompile/lib/
+     *   0. Distribution native binary at ~/.kompile/bin/ (AOT-first; aliases apply,
+     *      e.g. kompile-app-main resolves bin/kompile-server)
+     *   1. Distribution install at ~/.kompile/lib/ (aliases apply)
      *   2. Canonical name at ~/.kompile/components/<id>/<version>/<id>-<version>.jar
      *   3. Exec JAR at ~/.kompile/components/<id>/<version>/<id>-<version>-exec.jar
      *   4. Any matching JAR in the latest version directory
      *   5. Native executable at ~/.kompile/components/<id>/<id>
      */
     public File findInstalledJar(String componentId) {
+        // 0. Distribution native binary
+        File distBinary = getDistributionBinaryPath(componentId);
+        if (distBinary != null) return distBinary;
+
         // 1. Distribution install
         File distJar = getDistributionJarPath(componentId);
         if (distJar != null && distJar.isFile()) return distJar;
 
         // 2. Canonical name
         File canonicalJar = getJarPath(componentId);
-        if (canonicalJar.isFile()) return canonicalJar;
+        if (canonicalJar.isFile() && JarIntegrity.isUsableJar(canonicalJar)) return canonicalJar;
 
         // 3. Exec JAR in canonical version dir
         File installDir = getInstallDirectory(componentId);
         File execJar = new File(installDir, componentId + "-" + version + "-exec.jar");
-        if (execJar.isFile()) return execJar;
+        if (execJar.isFile() && JarIntegrity.isUsableJar(execJar)) return execJar;
 
         // 4. Any matching JAR in any version dir (newest first)
         File componentDir = new File(installBaseDir, "components/" + componentId);
@@ -229,7 +486,11 @@ public class ComponentRegistry {
                 for (File versionDir : versionDirs) {
                     File[] jars = versionDir.listFiles(
                             (dir, name) -> name.startsWith(componentId) && name.endsWith(".jar"));
-                    if (jars != null && jars.length > 0) return jars[0];
+                    if (jars != null) {
+                        for (File jar : jars) {
+                            if (JarIntegrity.isUsableJar(jar)) return jar;
+                        }
+                    }
                 }
             }
 
@@ -303,6 +564,7 @@ public class ComponentRegistry {
         private Integer defaultPort;
         private String mainClass;
         private String artifactId;
+        private String artifactClassifier;
         private String groupId;
 
         private ComponentDescriptor(Builder builder) {
@@ -313,6 +575,7 @@ public class ComponentRegistry {
             this.defaultPort = builder.defaultPort;
             this.mainClass = builder.mainClass;
             this.artifactId = builder.artifactId;
+            this.artifactClassifier = builder.artifactClassifier;
             this.groupId = builder.groupId;
         }
 
@@ -327,6 +590,7 @@ public class ComponentRegistry {
         public Optional<Integer> getDefaultPort() { return Optional.ofNullable(defaultPort); }
         public Optional<String> getMainClass() { return Optional.ofNullable(mainClass); }
         public String getArtifactId() { return artifactId; }
+        public Optional<String> getArtifactClassifier() { return Optional.ofNullable(artifactClassifier); }
         public String getGroupId() { return groupId; }
 
         public static class Builder {
@@ -337,6 +601,7 @@ public class ComponentRegistry {
             private Integer defaultPort;
             private String mainClass;
             private String artifactId;
+            private String artifactClassifier;
             private String groupId;
 
             public Builder id(String id) { this.id = id; return this; }
@@ -346,6 +611,7 @@ public class ComponentRegistry {
             public Builder defaultPort(Integer defaultPort) { this.defaultPort = defaultPort; return this; }
             public Builder mainClass(String mainClass) { this.mainClass = mainClass; return this; }
             public Builder artifactId(String artifactId) { this.artifactId = artifactId; return this; }
+            public Builder artifactClassifier(String artifactClassifier) { this.artifactClassifier = artifactClassifier; return this; }
             public Builder groupId(String groupId) { this.groupId = groupId; return this; }
 
             public ComponentDescriptor build() {

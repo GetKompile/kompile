@@ -32,6 +32,16 @@
 </properties>
 
     <dependencies>
+        <!-- Hibernate 6 loads its ByteBuddy BytecodeProvider via ServiceLoader at EntityManagerFactory
+             bootstrap. byte-buddy is excluded from spring-boot-starter-data-jpa tree-wide
+             (kompile-app/pom.xml dependencyManagement, native-image hygiene — native profiles handle it
+             via initialize-at-run-time + AOT bytecode provider), which breaks the JVM exec-jar tier with
+             NoClassDefFoundError. Declare it explicitly so the runnable jar carries it. -->
+        <dependency>
+            <groupId>net.bytebuddy</groupId>
+            <artifactId>byte-buddy</artifactId>
+            <version>1.14.13</version>
+        </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-cli-common</artifactId>
@@ -58,6 +68,158 @@
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-app-core</artifactId>
         </dependency>
+        <!-- Shared DTO kernel (web.dto) — depended on by both the web and service layers;
+             extracting it below both broke the former services⇄web circular dependency. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-dto</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- Low-level config properties/holders (the app-main-decoupled subset of app.config). -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-config</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- Runtime observability: Micrometer binders plus Actuator/Prometheus endpoints. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-metrics</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- Isolated subprocess entry-point modules (Mains bundle into the uber jar; app-main's
+             launchers reference them by string and share their args/message data classes). -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-common</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-learning</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-graph</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-serving</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-model</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-ingest</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- Feature modules extracted from app-main (Spring-wired on the classpath, same packages). -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-rag</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-source</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-facts</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-ingest</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- Platform/resource kernel (model/gpu/memory/resource/scheduler) — the low-level layer
+             the rest of the service package sits on. See services-decomposition-spec.md. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-platform</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-mcp</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-agent</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-crawl</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-ingest-svc</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-ontology</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-crawl-svc</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--
+            Web-layer modules. app-main is the ADMIN CONSOLE: it mounts the shared surface plus the
+            admin surface, and nothing else. kompile-app-web-chat, -web-crawl and -web-graph are
+            deliberately absent — every controller in ai.kompile.app.web.controllers shares one
+            package, so scanBasePackages cannot separate the personas and the CLASSPATH IS THE
+            BOUNDARY. Adding one of them back here silently re-exposes an end-user API on :8080;
+            MainPersonaBoundaryTest fails the build if that happens.
+
+            Chat lives in kompile-app-chat (:8081), crawl/ingest in kompile-app-crawl-manager (:8082).
+            See docs/architecture/app-persona-boundary.md.
+        -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-web-shared</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-web-admin</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--
+            The admin SPA. Boot serves classpath:/static/ out of any jar, so declaring this jar is
+            the whole wiring: no unpack, no copy into src/main/resources. Declare exactly ONE spa
+            classifier here — a second one would put two index.html files on the classpath and
+            which SPA loads would come down to jar order.
+        -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-ui</artifactId>
+            <version>${project.version}</version>
+            <classifier>admin</classifier>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-enforcer</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-diff</artifactId>
+            <version>${project.version}</version>
+        </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-utils</artifactId>
@@ -66,6 +228,11 @@
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-model-manager</artifactId>
         </dependency>
+        <!-- kompile-model-staging is a STANDALONE service (separate :8090 subprocess). app-main reaches it
+             over HTTP only (ModelDeploymentHook POSTs /api/staging/graph/.../deploy; KompileLocalModelService
+             uses /v1/models). DO NOT add it as a dependency here — bundling it drags its @SpringBootApplication,
+             controllers, and Angular UI into the app and it hijacks the served root UI.
+             See memory: feedback_model_staging_never_in_app_main. -->
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-project-store</artifactId>
@@ -73,12 +240,6 @@
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-embedding-anserini</artifactId>
-            <exclusions>
-                <exclusion>
-                    <groupId>org.mockito</groupId>
-                    <artifactId>mockito-all</artifactId>
-                </exclusion>
-            </exclusions>
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
@@ -121,6 +282,18 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
+            <artifactId>kompile-graph-change-tracking</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-event-attribution</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-graph-reasoning</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
             <artifactId>kompile-graph-algorithms</artifactId>
         </dependency>
         <dependency>
@@ -147,6 +320,17 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- PersonaApiSurface + PersonaSurfaces, used by MainPersonaBoundaryTest to assert that the
+             admin console mounts the admin surface and nothing else. Shared as a test-jar so all
+             three personas scan the classpath the same way and agree on which module owns which
+             base path. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-web-shared</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -178,6 +362,31 @@
             <artifactId>nd4j-api</artifactId>
         </dependency>
 
+        <!-- Compute backend for the DIST server path. Generated RAG projects add their
+             own backend dependency in their own pom; the installed kompile-server (exec
+             jar or native image) runs app-main directly, so without a backend dependency
+             HERE the image/exec-jar ships with nd4j-api only and ND4J cannot initialize —
+             fatal under native's closed world. Select via -Dnd4j.backend (or the root
+             backend-* alias profiles, -Dkompile.backend=cuda-12.9 etc.); defaults to
+             nd4j-native. Generated projects that pick a different backend simply end up
+             multibackend (supported — runtime auto-picks). -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>${nd4j.backend}</artifactId>
+            <version>${nd4j.version}</version>
+        </dependency>
+        <!-- Platform-classified twin: carries the compute library (libnd4jcpu.so /
+             libnd4jcuda.so). Without it the image/exec-jar ships the JavaCPP JNI
+             wrappers but no libnd4j — the backend then silently falls back to CPU
+             (or fails). ${javacpp.platform} is set by the root pom's OS profiles.
+             Same pattern PomModelBuilder emits for generated projects. -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>${nd4j.native.backend}</artifactId>
+            <version>${nd4j.version}</version>
+            <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
+        </dependency>
+
         <!-- Jetty for MCP server HTTP transport -->
         <dependency>
             <groupId>org.eclipse.jetty</groupId>
@@ -206,6 +415,10 @@
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-loader-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-tika</artifactId>
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
@@ -240,7 +453,8 @@
         <dependency>
             <groupId>com.h2database</groupId>
             <artifactId>h2</artifactId>
-            <scope>runtime</scope>
+            <!-- Spring AOT emits H2ConsoleAutoConfiguration sources that javac must resolve. -->
+            <scope>compile</scope>
         </dependency>
 
         <!-- Query transformation, guardrails, and RAG evaluation -->
@@ -329,6 +543,13 @@
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-compute-graph-core</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- Language runtimes are a separate JVM worker. Keep GraalJS/Truffle/Python4J out of
+             app-main's native-image closure while preserving the normal NodeExecutor contract. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-compute-graph-scripting-client</artifactId>
             <version>${project.version}</version>
         </dependency>
 
@@ -422,17 +643,24 @@
             <version>${project.version}</version>
         </dependency>
 
-        <!-- KClaw agent -->
-        <dependency>
-            <groupId>ai.kompile</groupId>
-            <artifactId>kompile-kclaw</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-
         <!-- Unified knowledge search tool -->
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-tool-knowledge</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- Graph search/mutation/community/algorithms tools for the MCP servers -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-tool-graph</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- Graph localization tools (multi-hop topology search, structural patterns, centrality) -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-tool-graph-localization</artifactId>
             <version>${project.version}</version>
         </dependency>
 
@@ -455,159 +683,57 @@
             <artifactId>spring-boot-starter-quartz</artifactId>
         </dependency>
 
+        <!-- PTY support for headless interactive agent sessions:
+             PtyProcessBuilder allocates a POSIX PTY master+slave pair so the spawned agent
+             subprocess sees a real TTY (isatty()==true) and enters interactive mode.
+             purejavacomm + jna + jna-platform are transitive runtime deps pulled in by pty4j;
+             jna 5.16.0 is pinned explicitly because the project already uses it at that version
+             and Maven would otherwise downgrade to pty4j's declared 5.12.1. -->
+        <dependency>
+            <groupId>org.jetbrains.pty4j</groupId>
+            <artifactId>pty4j</artifactId>
+            <version>0.12.13</version>
+        </dependency>
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+            <version>${jna.version}</version>
+        </dependency>
+
     </dependencies>
 
+    <repositories>
+        <!--
+            pty4j + its purejavacomm transitive dep (used by HeadlessInteractiveSessionPool's
+            PTY-backed managed interactive sessions) are published to JetBrains' intellij-dependencies
+            repo, NOT Maven Central (purejavacomm 0.0.11.1 is 404 on Central). Declare it so the build
+            resolves reproducibly online instead of relying on a hand-seeded ~/.m2.
+        -->
+        <repository>
+            <id>intellij-dependencies</id>
+            <name>JetBrains IntelliJ Dependencies</name>
+            <url>https://cache-redirector.jetbrains.com/intellij-dependencies</url>
+            <releases><enabled>true</enabled></releases>
+            <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+    </repositories>
+
     <profiles>
-        <profile>
-            <!--
-                Profile to install node and npm dependencies.
-                Run with: mvn clean install -Dui.deps
-                Use this:
-                  * the first time you check out the source
-                  * whenever dependencies have been changed in package.json
-            -->
-            <id>Install node and npm</id>
-            <activation>
-                <property>
-                    <name>ui.deps</name>
-                </property>
-            </activation>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>com.github.eirslett</groupId>
-                        <artifactId>frontend-maven-plugin</artifactId>
-                        <version>${frontend-maven-plugin.version}</version>
-                        <executions>
-                            <execution>
-                                <id>install node and npm</id>
-                                <goals>
-                                    <goal>install-node-and-npm</goal>
-                                </goals>
-                                <configuration>
-                                    <workingDirectory>src/main/frontend</workingDirectory>
-                                    <nodeVersion>${node.version}</nodeVersion>
-                                    <npmVersion>${npm.version}</npmVersion>
-                                </configuration>
-                            </execution>
-                        </executions>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
+        <!--
+            There is no UI build here any more. The Angular workspace moved to kompile-app-ui,
+            which builds all three SPAs and attaches one classified jar each; app-main declares the
+            `admin` one as an ordinary dependency and Boot serves it from classpath:/static/.
 
-        <profile>
-            <!--
-                Build the UI by default.
-                To skip UI build, run with: mvn clean install -Dskip.ui
-                To force UI build even if skipped by default: mvn clean install -Dui.build
-            -->
-            <id>Build the UI</id>
-            <activation>
-                <property>
-                    <name>!skip.ui</name>
-                </property>
-            </activation>
-            <build>
-                <plugins>
-                    <!-- Clear Angular cache and old static files before build to ensure fresh compilation -->
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-antrun-plugin</artifactId>
-                        <version>3.1.0</version>
-                        <executions>
-                            <execution>
-                                <id>clean-angular-cache</id>
-                                <phase>initialize</phase>
-                                <goals>
-                                    <goal>run</goal>
-                                </goals>
-                                <configuration>
-                                    <target>
-                                        <delete dir="${project.basedir}/src/main/frontend/.angular/cache" quiet="true"/>
-                                        <delete dir="${project.basedir}/src/main/frontend/dist" quiet="true"/>
-                                        <!-- Also clean accumulated static files to prevent serving stale content -->
-                                        <delete quiet="true">
-                                            <fileset dir="${project.basedir}/src/main/resources/static" includes="**/*" erroronmissingdir="false"/>
-                                        </delete>
-                                    </target>
-                                </configuration>
-                            </execution>
-                        </executions>
-                    </plugin>
-                    <plugin>
-                        <groupId>com.github.eirslett</groupId>
-                        <artifactId>frontend-maven-plugin</artifactId>
-                        <version>${frontend-maven-plugin.version}</version>
-                        <executions>
-                            <execution>
-                                <id>npm install</id>
-                                <goals>
-                                    <goal>npm</goal>
-                                </goals>
-                                <configuration>
-                                    <workingDirectory>src/main/frontend</workingDirectory>
-                                    <arguments>install</arguments>
-                                </configuration>
-                            </execution>
-                            <execution>
-                                <id>npm build</id>
-                                <goals>
-                                    <goal>npm</goal>
-                                </goals>
-                                <phase>generate-resources</phase>
-                                <configuration>
-                                    <workingDirectory>src/main/frontend</workingDirectory>
-                                    <arguments>run build</arguments>
-                                </configuration>
-                            </execution>
-                        </executions>
-                    </plugin>
-
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-resources-plugin</artifactId>
-                        <executions>
-                            <execution>
-                                <id>copy-angular-to-target-classes</id>
-                                <goals>
-                                    <goal>copy-resources</goal>
-                                </goals>
-                                <phase>prepare-package</phase>
-                                <configuration>
-                                    <outputDirectory>${project.build.outputDirectory}/static</outputDirectory>
-                                    <resources>
-                                        <resource>
-                                            <directory>src/main/frontend/dist/rag-frontend/browser</directory>
-                                            <filtering>false</filtering>
-                                        </resource>
-                                    </resources>
-                                </configuration>
-                            </execution>
-                            <execution>
-                                <id>copy-angular-to-src-main-resources</id>
-                                <goals>
-                                    <goal>copy-resources</goal>
-                                </goals>
-                                <phase>prepare-package</phase>
-                                <configuration>
-                                    <outputDirectory>${project.basedir}/src/main/resources/static</outputDirectory>
-                                    <resources>
-                                        <resource>
-                                            <directory>src/main/frontend/dist/rag-frontend/browser</directory>
-                                            <filtering>false</filtering>
-                                        </resource>
-                                    </resources>
-                                </configuration>
-                            </execution>
-                        </executions>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
+            The `-Dui.deps` and `-Dskip.ui` flags still work — they now activate the profiles of the
+            same name in kompile-app-ui/pom.xml, so `-Dskip.ui` on a reactor build skips the SPA
+            build for every app at once instead of just this one.
+        -->
         <!-- GraalVM Native Image profile for kompile-app-main -->
         <profile>
             <id>native</id>
+            <properties>
+                <kompile.windows.aot.skip>false</kompile.windows.aot.skip>
+            </properties>
             <activation>
                 <property>
                     <name>kompile.dist</name>
@@ -615,6 +741,29 @@
             </activation>
             <build>
                 <plugins>
+                    <!-- Side-loaded natives: the image cannot carry the JavaCPP/ND4J .so files,
+                         so unpack them from the dependency jars into target/native-libs.
+                         NativeLibraryResolver loads them from the dist lib/ dir at runtime
+                         (build-dist.sh copies target/native-libs → dist lib/; the native-dist
+                         assembly packages them as lib/). Mirrors the generated-project poms. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>unpack-native-libs</id>
+                                <phase>prepare-package</phase>
+                                <goals>
+                                    <goal>unpack-dependencies</goal>
+                                </goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.directory}/native-libs</outputDirectory>
+                                    <includeTypes>jar</includeTypes>
+                                    <includes>**/*.so,**/*.so.*,**/*.dylib,**/*.dll,**/*.kpack,**/shared-runtime-manifest.txt</includes>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
                     <plugin>
                         <groupId>org.graalvm.buildtools</groupId>
                         <artifactId>native-maven-plugin</artifactId>
@@ -631,8 +780,9 @@
                         <configuration>
                             <mainClass>${start-class}</mainClass>
                             <imageName>kompile-app</imageName>
-                            <buildArgs>
-                                <buildArg>-J-Xmx24g</buildArg>
+                            <buildArgs combine.children="append">
+                                <buildArg>-J-Xmx32g</buildArg>
+                                <buildArg>--enable-monitoring=jfr</buildArg>
                                 <buildArg>--verbose</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -640,7 +790,11 @@
                                 <buildArg>-H:DeadlockWatchdogInterval=30</buildArg>
                                 <buildArg>-H:+DeadlockWatchdogExitOnTimeout</buildArg>
                                 <buildArg>--enable-url-protocols=https,http</buildArg>
-                                <buildArg>-Dorg.bytedeco.javacpp.nopointergc=true</buildArg>
+                                <!-- NOTE: do NOT put -Dorg.bytedeco.javacpp.* here — buildArg -D flags
+                                     set BUILDER-JVM properties only and never reach the runtime image.
+                                     (A nopointergc=true entry sat here doing nothing; runtime probing
+                                     2026-07-03 confirmed it has no effect on boot either — and as a
+                                     runtime default it would leak native memory. Removed.) -->
                                 <!-- Build-time initialization (logging + ND4J deallocation) -->
                                 <buildArg>--initialize-at-build-time=org.slf4j</buildArg>
                                 <buildArg>--initialize-at-build-time=ch.qos.logback</buildArg>
@@ -648,6 +802,10 @@
                                 <buildArg>--initialize-at-build-time=org.nd4j.shade.protobuf</buildArg>
                                 <buildArg>--initialize-at-build-time=com.google.protobuf</buildArg>
                                 <buildArg>--initialize-at-build-time=com.google.gson</buildArg>
+                                <!-- Query initializes Lucene VirtualMethod probes through Class.getDeclaredMethod.
+                                     Bake those immutable probes into the image so runtime execution does not depend
+                                     on Graal queried-method metadata for Query.rewrite(IndexReader). -->
+                                <buildArg>--initialize-at-build-time=org.apache.lucene.search.Query</buildArg>
                                 <!-- Runtime initialization (ND4J, JavaCPP, Lucene, JNI) -->
                                 <buildArg>--initialize-at-run-time=org.bytedeco.javacpp.Loader,org.bytedeco.javacpp.Loader$Helper,org.bytedeco.javacpp.Pointer,org.bytedeco.javacpp.Pointer$DeallocatorThread,org.bytedeco.javacpp.Pointer$NativeDeallocator,org.bytedeco.javacpp.PointerScope,org.bytedeco.javacpp.indexer</buildArg>
                                 <buildArg>--initialize-at-run-time=org.eclipse.deeplearning4j</buildArg>
@@ -693,18 +851,29 @@
                                 <buildArg>--initialize-at-run-time=org.apache.tomcat.util.compat,org.apache.catalina.webresources.DirResourceSet,org.apache.tomcat.jni.SSL,org.apache.tomcat.util.net.openssl.OpenSSLContext,org.apache.tomcat.util.net.openssl.OpenSSLEngine,org.apache.catalina.mbeans.MBeanUtils,org.apache.catalina.mbeans.MBeanFactory</buildArg>
                                 <buildArg>--initialize-at-run-time=org.jline.nativ.JLineLibrary,org.jline.terminal.impl.jna,org.jline.terminal.impl.jna.linux.LinuxNativePty$UtilLibrary</buildArg>
                                 <buildArg>--initialize-at-run-time=org.springframework.ai.chat.client.advisor,reactor.core.scheduler,org.springframework.web.reactive.function.client.DefaultExchangeStrategiesBuilder,org.springframework.boot.loader.ref.DefaultCleaner,org.springframework.boot.loader.ref.Cleaner,org.springframework.core.io.VfsUtils</buildArg>
+                                <!-- Microsoft ONNX Runtime Java SDK (ai.onnxruntime) - distinct from bytedeco/onnxruntime wrapper -->
+                                <buildArg>--initialize-at-run-time=ai.onnxruntime</buildArg>
+                                <!-- Holds the context classloader in static state; build-time init
+                                     bakes a dead builder classloader and Nd4jBackend service discovery
+                                     silently returns empty (NoAvailableBackendException). -->
+                                <buildArg>--initialize-at-run-time=org.nd4j.common.config.ND4JClassLoading</buildArg>
                                 <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
                                 <!-- Exclude ByteBuddy bytecode provider from ServiceLoader - Hibernate falls back to property-based selection -->
                                 <buildArg>-H:ServiceLoaderFeatureExcludeServices=org.hibernate.bytecode.spi.BytecodeProvider</buildArg>
-                                <!-- Agent-generated configs for main app -->
-                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/main</buildArg>
+                                <!-- Agent-generated configs for main app and all subprocess types.
+                                     The subprocess-args directories are closed, focused JSON traces:
+                                     shared records are available to every persona binary; app-main records
+                                     cover only its directly reachable learning/pipeline subprocesses. -->
+                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/main,${project.basedir}/src/main/resources/META-INF/native-image/ingest,${project.basedir}/src/main/resources/META-INF/native-image/vector,${project.basedir}/src/main/resources/META-INF/native-image/embedding,${project.basedir}/src/main/resources/META-INF/native-image/model-init,${project.basedir}/src/main/resources/META-INF/native-image/graph,${project.basedir}/src/main/resources/META-INF/native-image/serving,${project.basedir}/src/main/resources/META-INF/native-image/subprocess-args-shared,${project.basedir}/src/main/resources/META-INF/native-image/subprocess-args-main</buildArg>
                                 <!-- Resource inclusion -->
                                 <buildArg>-H:IncludeResources=static/.*</buildArg>
                                 <buildArg>-H:IncludeResources=application.*</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/native-image/.*\.json</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <!-- JNI/backend binaries are loaded from the distribution lib/ tree. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <!-- Exclude BytecodeProvider service file so runtime ServiceLoader won't find ByteBuddy provider -->
                                 <buildArg>-H:ExcludeResources=META-INF/services/org.hibernate.bytecode.spi.BytecodeProvider</buildArg>
@@ -741,10 +910,58 @@
                                     <goal>process-aot</goal>
                                 </goals>
                             </execution>
+                            <!-- Dist builds always ship the JVM/JBang jar fallback alongside the
+                                 native binary; kompile-dist/dist.xml hard-references the exec jar. -->
+                            <execution>
+                                <id>repackage-exec</id>
+                                <goals>
+                                    <goal>repackage</goal>
+                                </goals>
+                                <configuration>
+                                    <classifier>exec</classifier>
+                                </configuration>
+                            </execution>
                         </executions>
                         <configuration>
                             <mainClass>${start-class}</mainClass>
                         </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!--
+            Shared staging contract for opt-in per-subprocess images. Activating a
+            worker profile must not activate the main server image merely to unpack
+            its JavaCPP/ND4J payload. The canonical build scripts set
+            -Dkompile.native.side-load=true for every app-main worker.
+        -->
+        <profile>
+            <id>native-side-load</id>
+            <activation>
+                <property>
+                    <name>kompile.native.side-load</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>unpack-native-libs</id>
+                                <phase>prepare-package</phase>
+                                <goals>
+                                    <goal>unpack-dependencies</goal>
+                                </goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.directory}/native-libs</outputDirectory>
+                                    <includeTypes>jar</includeTypes>
+                                    <includes>**/*.so,**/*.so.*,**/*.dylib,**/*.dll,**/*.kpack,**/shared-runtime-manifest.txt</includes>
+                                </configuration>
+                            </execution>
+                        </executions>
                     </plugin>
                 </plugins>
             </build>
@@ -774,7 +991,7 @@
                         <configuration>
                             <mainClass>ai.kompile.app.subprocess.IngestSubprocessMain</mainClass>
                             <imageName>kompile-ingest</imageName>
-                            <buildArgs>
+                            <buildArgs combine.children="append">
                                 <buildArg>-J-Xmx18g</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -829,12 +1046,14 @@
                                 <buildArg>--initialize-at-run-time=com.sun.jna.Native</buildArg>
                                 <buildArg>--initialize-at-run-time=net.bytebuddy</buildArg>
                                 <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
                                 <!-- Agent-generated configs for ingest subprocess -->
-                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/ingest</buildArg>
+                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/ingest,${project.basedir}/src/main/resources/META-INF/native-image/subprocess-args-shared</buildArg>
                                 <buildArg>-H:IncludeResources=application.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <!-- JNI/backend binaries are loaded from the distribution lib/ tree. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/spring/.*</buildArg>
                                 <buildArg>-H:IncludeResources=opennlp/.*</buildArg>
@@ -882,7 +1101,7 @@
                         <configuration>
                             <mainClass>ai.kompile.app.subprocess.VectorPopulationSubprocessMain</mainClass>
                             <imageName>kompile-vector</imageName>
-                            <buildArgs>
+                            <buildArgs combine.children="append">
                                 <buildArg>-J-Xmx18g</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -937,12 +1156,14 @@
                                 <buildArg>--initialize-at-run-time=com.sun.jna.Native</buildArg>
                                 <buildArg>--initialize-at-run-time=net.bytebuddy</buildArg>
                                 <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
                                 <!-- Agent-generated configs for vector subprocess -->
-                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/vector</buildArg>
+                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/vector,${project.basedir}/src/main/resources/META-INF/native-image/subprocess-args-shared</buildArg>
                                 <buildArg>-H:IncludeResources=application.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <!-- JNI/backend binaries are loaded from the distribution lib/ tree. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/spring/.*</buildArg>
                                 <buildArg>-H:IncludeResources=log4j2\.component\.properties</buildArg>
@@ -989,7 +1210,7 @@
                         <configuration>
                             <mainClass>ai.kompile.embedding.anserini.subprocess.EmbeddingSubprocessMain</mainClass>
                             <imageName>kompile-embedding</imageName>
-                            <buildArgs>
+                            <buildArgs combine.children="append">
                                 <buildArg>-J-Xmx18g</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -1043,11 +1264,13 @@
                                 <buildArg>--initialize-at-run-time=com.sun.jna.Native</buildArg>
                                 <buildArg>--initialize-at-run-time=net.bytebuddy</buildArg>
                                 <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
                                 <!-- Agent-generated configs for embedding subprocess -->
                                 <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/embedding</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <!-- JNI/backend binaries are loaded from the distribution lib/ tree. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <buildArg>-H:IncludeResources=log4j2\.component\.properties</buildArg>
                                 <!-- Exclude native binaries from image - side-loaded at runtime -->
@@ -1093,7 +1316,7 @@
                         <configuration>
                             <mainClass>ai.kompile.app.subprocess.model.ModelInitSubprocessMain</mainClass>
                             <imageName>kompile-model-init</imageName>
-                            <buildArgs>
+                            <buildArgs combine.children="append">
                                 <buildArg>-J-Xmx18g</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -1147,120 +1370,14 @@
                                 <buildArg>--initialize-at-run-time=com.sun.jna.Native</buildArg>
                                 <buildArg>--initialize-at-run-time=net.bytebuddy</buildArg>
                                 <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
                                 <!-- Agent-generated configs for model-init subprocess -->
-                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/model-init</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/model-init,${project.basedir}/src/main/resources/META-INF/native-image/subprocess-args-shared</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <!-- JNI/backend binaries are loaded from the distribution lib/ tree. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
-                                <buildArg>-H:IncludeResources=log4j2\.component\.properties</buildArg>
-                                <!-- Exclude native binaries from image - side-loaded at runtime -->
-                                <buildArg>-H:ExcludeResources=org/bytedeco/.*\.so$</buildArg>
-                                <buildArg>-H:ExcludeResources=org/bytedeco/.*\.so\..*</buildArg>
-                                <buildArg>-H:ExcludeResources=org/bytedeco/.*\.dll$</buildArg>
-                                <buildArg>-H:ExcludeResources=org/bytedeco/.*\.dylib$</buildArg>
-                                <buildArg>-H:ExcludeResources=org/nd4j/.*\.so$</buildArg>
-                                <buildArg>-H:ExcludeResources=org/nd4j/.*\.so\..*</buildArg>
-                                <buildArg>-H:ExcludeResources=org/nd4j/.*\.dll$</buildArg>
-                                <buildArg>-H:ExcludeResources=org/nd4j/.*\.dylib$</buildArg>
-                                <buildArg>-H:ExcludeResources=org/eclipse/deeplearning4j/tokenizers/.*/lib.*\.so.*</buildArg>
-                                <buildArg>-H:ExcludeResources=org/eclipse/deeplearning4j/tokenizers/.*/libjni.*\.so</buildArg>
-                                <buildArg>-H:ExcludeResources=linux-x86_64/.*\.so$</buildArg>
-                                <buildArg>-H:ExcludeResources=linux-x86_64/.*\.so\..*</buildArg>
-                                <buildArg>-H:ExcludeResources=linux-aarch64/.*</buildArg>
-                                <buildArg>-H:ExcludeResources=windows-x86_64/.*</buildArg>
-                                <buildArg>-H:ExcludeResources=macosx-.*/.*</buildArg>
-                            </buildArgs>
-                        </configuration>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
-
-        <profile>
-            <id>native-vlm-test</id>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.graalvm.buildtools</groupId>
-                        <artifactId>native-maven-plugin</artifactId>
-                        <extensions>true</extensions>
-                        <executions>
-                            <execution>
-                                <id>build-native-vlm-test</id>
-                                <goals>
-                                    <goal>compile-no-fork</goal>
-                                </goals>
-                                <phase>package</phase>
-                            </execution>
-                        </executions>
-                        <configuration>
-                            <mainClass>ai.kompile.app.subprocess.VlmTestSubprocessMain</mainClass>
-                            <imageName>kompile-vlm-test</imageName>
-                            <buildArgs>
-                                <buildArg>-J-Xmx18g</buildArg>
-                                <buildArg>--no-fallback</buildArg>
-                                <buildArg>--allow-incomplete-classpath</buildArg>
-                                <buildArg>-H:+ReportExceptionStackTraces</buildArg>
-                                <buildArg>-Dorg.bytedeco.javacpp.nopointergc=true</buildArg>
-                                <buildArg>--initialize-at-build-time=org.slf4j</buildArg>
-                                <buildArg>--initialize-at-build-time=ch.qos.logback</buildArg>
-                                <buildArg>--initialize-at-build-time=org.nd4j.linalg.api.memory.deallocation</buildArg>
-                                <buildArg>--initialize-at-build-time=org.nd4j.shade.protobuf</buildArg>
-                                <buildArg>--initialize-at-build-time=com.google.protobuf</buildArg>
-                                <buildArg>--initialize-at-build-time=com.google.gson</buildArg>
-                                <!-- Runtime initialization -->
-                                <buildArg>--initialize-at-run-time=org.bytedeco.javacpp.Loader,org.bytedeco.javacpp.Loader$Helper,org.bytedeco.javacpp.Pointer,org.bytedeco.javacpp.Pointer$DeallocatorThread,org.bytedeco.javacpp.Pointer$NativeDeallocator,org.bytedeco.javacpp.PointerScope,org.bytedeco.javacpp.indexer</buildArg>
-                                <buildArg>--initialize-at-run-time=org.eclipse.deeplearning4j</buildArg>
-                                <buildArg>--initialize-at-run-time=org.nd4j</buildArg>
-                                <!-- ND4J core: points-to-hang classes + factory/ops -->
-                                <buildArg>--initialize-at-run-time=org.nd4j.imports.converters.DifferentialFunctionClassHolder,org.nd4j.linalg.api.ops,org.nd4j.autodiff.samediff,org.nd4j.linalg.factory.Nd4j,org.nd4j.nativeblas.NativeOpsHolder,org.nd4j.linalg.learning.config,org.nd4j.linalg.api.memory.deallocation.DeallocatorService</buildArg>
-                                <!-- ND4J CPU backend -->
-                                <buildArg>--initialize-at-run-time=org.nd4j.linalg.cpu.nativecpu.NDArray,org.nd4j.linalg.cpu.nativecpu.CpuNDArrayFactory,org.nd4j.linalg.cpu.nativecpu.CpuBackend,org.nd4j.linalg.cpu.nativecpu.CpuEnvironment,org.nd4j.linalg.cpu.nativecpu.buffer.CpuDeallocator,org.nd4j.linalg.cpu.nativecpu.bindings.Nd4jCpu$Environment</buildArg>
-                                <!-- ND4J CUDA backend (jcublas + JITA allocator) -->
-                                <buildArg>--initialize-at-run-time=org.nd4j.linalg.jcublas,org.nd4j.jita</buildArg>
-                                <!-- ND4J ZLUDA/AMD backend -->
-                                <buildArg>--initialize-at-run-time=org.nd4j.linalg.jzluda</buildArg>
-                                <!-- ND4J TPU backend -->
-                                <buildArg>--initialize-at-run-time=org.nd4j.linalg.jtpu</buildArg>
-                                <!-- ND4J Hexagon (Qualcomm DSP) backend -->
-                                <buildArg>--initialize-at-run-time=org.nd4j.linalg.hexagon</buildArg>
-                                <!-- ND4J SDX/DSP runtime + minimizer -->
-                                <buildArg>--initialize-at-run-time=org.nd4j.dsp,org.nd4j.linalg.minimal</buildArg>
-                                <!-- DL4J core -->
-                                <buildArg>--initialize-at-run-time=org.eclipse.deeplearning4j.nativeblas.NativeOpsHolder,org.eclipse.deeplearning4j.linalg.api.memory.deallocation.DeallocatorService$DeallocatorServiceThread,org.eclipse.deeplearning4j.linalg.factory.Nd4j,org.eclipse.deeplearning4j.autodiff.samediff.internal.memory.ArrayCacheMemoryMgr,org.eclipse.deeplearning4j.linalg.api.ops.impl.layers.ExternalErrorsFunction,org.eclipse.deeplearning4j.tokenizers.presets.TokenizersHelper,org.eclipse.deeplearning4j.tokenizers.bindings.TokenizersNative</buildArg>
-                                <!-- DL4J CPU backend -->
-                                <buildArg>--initialize-at-run-time=org.eclipse.deeplearning4j.linalg.cpu.nativecpu</buildArg>
-                                <!-- DL4J CUDA backend -->
-                                <buildArg>--initialize-at-run-time=org.eclipse.deeplearning4j.linalg.jcublas,org.eclipse.deeplearning4j.jita</buildArg>
-                                <!-- DL4J ZLUDA/TPU/Hexagon backends -->
-                                <buildArg>--initialize-at-run-time=org.eclipse.deeplearning4j.linalg.jzluda,org.eclipse.deeplearning4j.linalg.jtpu,org.eclipse.deeplearning4j.linalg.hexagon,org.eclipse.deeplearning4j.dsp,org.eclipse.deeplearning4j.linalg.minimal</buildArg>
-                                <!-- Bytedeco native libraries - package-level covers all presets+globals -->
-                                <buildArg>--initialize-at-run-time=org.bytedeco.openblas,org.bytedeco.mkl,org.bytedeco.mkldnn,org.bytedeco.dnnl</buildArg>
-                                <buildArg>--initialize-at-run-time=org.bytedeco.onnxruntime,org.bytedeco.onnx,org.bytedeco.opencl</buildArg>
-                                <buildArg>--initialize-at-run-time=org.bytedeco.tensorflow,org.bytedeco.tensorrt</buildArg>
-                                <!-- CUDA libraries (cublas, cudnn, cufft, curand, cusolver, cusparse, nccl, nvrtc, npp) -->
-                                <buildArg>--initialize-at-run-time=org.bytedeco.cuda</buildArg>
-                                <!-- OpenCV, FFmpeg, HDF5 (transitive via javacv/samediff-vlm) -->
-                                <buildArg>--initialize-at-run-time=org.bytedeco.opencv,org.bytedeco.ffmpeg,org.bytedeco.hdf5</buildArg>
-                                <!-- Javacv transitive libs -->
-                                <buildArg>--initialize-at-run-time=org.bytedeco.leptonica,org.bytedeco.tesseract,org.bytedeco.artoolkitplus,org.bytedeco.flandmark,org.bytedeco.libdc1394,org.bytedeco.libfreenect,org.bytedeco.libfreenect2,org.bytedeco.librealsense,org.bytedeco.librealsense2,org.bytedeco.flycapture,org.bytedeco.videoinput</buildArg>
-                                <!-- System/scripting/misc bytedeco libs -->
-                                <buildArg>--initialize-at-run-time=org.bytedeco.systems,org.bytedeco.cpython,org.bytedeco.numpy,org.bytedeco.tvm,org.bytedeco.llvm</buildArg>
-                                <buildArg>--initialize-at-run-time=org.apache.lucene.util.ScalarQuantizer</buildArg>
-                                <buildArg>--initialize-at-run-time=io.netty.channel.epoll.Epoll</buildArg>
-                                <buildArg>--initialize-at-run-time=com.sun.jna.Native</buildArg>
-                                <buildArg>--initialize-at-run-time=net.bytebuddy</buildArg>
-                                <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
-                                <!-- Use ingest configs as baseline (VLM test has similar deps) -->
-                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/ingest</buildArg>
-                                <buildArg>-H:IncludeResources=application.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
-                                <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
-                                <buildArg>-H:IncludeResources=META-INF/spring/.*</buildArg>
-                                <buildArg>-H:IncludeResources=opennlp/.*</buildArg>
                                 <buildArg>-H:IncludeResources=log4j2\.component\.properties</buildArg>
                                 <!-- Exclude native binaries from image - side-loaded at runtime -->
                                 <buildArg>-H:ExcludeResources=org/bytedeco/.*\.so$</buildArg>
@@ -1305,7 +1422,7 @@
                         <configuration>
                             <mainClass>ai.kompile.staging.subprocess.TrainingSubprocessMain</mainClass>
                             <imageName>kompile-training</imageName>
-                            <buildArgs>
+                            <buildArgs combine.children="append">
                                 <buildArg>-J-Xmx18g</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -1359,11 +1476,13 @@
                                 <buildArg>--initialize-at-run-time=com.sun.jna.Native</buildArg>
                                 <buildArg>--initialize-at-run-time=net.bytebuddy</buildArg>
                                 <buildArg>-H:+AllowDeprecatedBuilderClassesOnImageClasspath</buildArg>
-                                <buildArg>-H:LargeArrayThreshold=8192</buildArg>
                                 <!-- Use model-init configs as baseline (training has similar deps) -->
                                 <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/src/main/resources/META-INF/native-image/model-init</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <!-- JNI/backend binaries are loaded from the distribution lib/ tree. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <buildArg>-H:IncludeResources=log4j2\.component\.properties</buildArg>
                                 <!-- Exclude native binaries from image - side-loaded at runtime -->
@@ -1416,6 +1535,132 @@
                     </plugin>
                 </plugins>
             </build>
+        </profile>
+
+        <!-- Uber-jar profile: produces target/kompile-app-main-<version>-exec.jar (the JBang/jar
+             deployment fallback) while leaving the default thin jar (used by generated RAG
+             projects) untouched. Activation: -Dkompile.uber. Dist builds (-Dkompile.dist) get the
+             same exec jar via the repackage-exec execution in the `native` profile above.
+             The exec classifier mirrors the convention used in kompile-model-staging/pom.xml. -->
+        <profile>
+            <id>uber</id>
+            <activation>
+                <property>
+                    <name>kompile.uber</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-maven-plugin</artifactId>
+                        <version>${spring-boot.version}</version>
+                        <configuration>
+                            <mainClass>${start-class}</mainClass>
+                            <classifier>exec</classifier>
+                            <excludes>
+                                <exclude>
+                                    <groupId>org.projectlombok</groupId>
+                                    <artifactId>lombok</artifactId>
+                                </exclude>
+                            </excludes>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>repackage-exec</id>
+                                <goals>
+                                    <goal>repackage</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- CUDA dual-backend: when -Dkompile.cuda activates the CUDA-variant dist build,
+             the primary ${nd4j.backend} dep is already swapped to nd4j-cuda-12.9 (via root
+             pom's backend-cuda-12.9 alias profile). Without this profile the exec/uber jar
+             ships ONLY the CUDA backend — BackendManager cannot fall back to CPU, and any
+             subprocess spawned with CUDA_VISIBLE_DEVICES=-1 (or
+             LearningSubprocessLauncher's default -Dnd4j.backend.priority=CPU) crashes at
+             Nd4j clinit with no rescue path.
+             Real incident: CUDA-700 context-poison 2026-07-05 — GPU lane died, CPU
+             fallback was absent because nd4j-native was not on the classpath, hard crash.
+             Documented intent: docs/architecture/release-distribution-unification.md ~line 160
+             "jar tier keeps runtime multi-backend selection (BackendManager, both jars on
+             classpath)". This profile pins nd4j-native alongside nd4j-cuda-* so both
+             backends coexist at runtime; BackendManager auto-picks CUDA when GPUs are
+             present and silently falls back to CPU (CUDA_VISIBLE_DEVICES=-1 / priority=CPU)
+             without crashing.
+             Any kompile.cuda value activates it: -Dkompile.cuda=true selects NVIDIA CUDA and
+             -Dkompile.cuda=zluda selects ZLUDA on AMD, and both keep this CPU fallback. The
+             NVIDIA runtime is added separately by nvidia-cuda-redist below. -->
+        <profile>
+            <id>cuda-dual-backend</id>
+            <activation>
+                <property>
+                    <name>kompile.cuda</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-native</artifactId>
+                    <version>${nd4j.version}</version>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-native</artifactId>
+                    <version>${nd4j.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <!-- NVIDIA CUDA redistributables. JavaCPP publishes the CUDA JNI bridge and CUDA
+             redistributables as separate artifacts. Native images side-load both from
+             dist/lib, so the distribution must stage the matching platform redist lane;
+             kompile.cuda.redist.version comes from the root pom's backend-cuda-* profiles.
+             Only -Dkompile.cuda=true (NVIDIA CUDA; a bare -Dkompile.cuda also means true)
+             activates this. -Dkompile.cuda=zluda (ZLUDA on AMD) never does: the nd4j-zluda
+             classifier bundles its own runtime (ZLUDA's libcuda ABI, its AMD-backed
+             cuBLAS/cuBLASLt/cuSPARSE/cuFFT, HIP and HSA), so NVIDIA redists would add
+             gigabytes of dead weight and could be loaded in place of ZLUDA's libraries. -->
+        <profile>
+            <id>nvidia-cuda-redist</id>
+            <activation>
+                <property>
+                    <name>kompile.cuda</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist-cublas</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist-cusolver</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda-redist-cusparse</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
         </profile>
     </profiles>
 
@@ -1470,7 +1715,8 @@
                 </configuration>
                 <!-- No repackage execution - this is a library module.
                      Use 'mvn spring-boot:run' for development.
-                     For production, use the generated RAG app from kompile CLI. -->
+                     For production, use the generated RAG app from kompile CLI.
+                     To produce an exec jar: mvn package -Dkompile.uber (activates the 'uber' profile). -->
             </plugin>
         </plugins>
     </build>

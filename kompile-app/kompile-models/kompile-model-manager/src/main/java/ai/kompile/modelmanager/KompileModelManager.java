@@ -24,28 +24,40 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URI;
 import java.net.URL;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import ai.kompile.utils.HashUtils;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
-import java.io.BufferedInputStream;
-import java.util.Map;
 
 /**
  * Manages the download, caching, and retrieval of ML/NLP models.
@@ -59,6 +71,16 @@ import java.util.Map;
  */
 public class KompileModelManager {
     private static final Logger LOGGER = LoggerFactory.getLogger(KompileModelManager.class);
+    private static final String SDX_MANIFEST_CHECKSUM_NAME = SdxSdkManifest.FILE_NAME + ".sha256";
+    private static final long MAX_SDX_MANIFEST_BYTES = 16L * 1024L * 1024L;
+    private static final long MAX_SDX_CHECKSUM_BYTES = 512L;
+    private static final Duration SDX_DOWNLOAD_TIMEOUT = Duration.ofMinutes(30);
+    private static final Pattern SDX_MANIFEST_CHECKSUM = Pattern.compile(
+            "^([0-9a-fA-F]{64})[ \\t]+\\*?" + Pattern.quote(SdxSdkManifest.FILE_NAME) + "\\s*$");
+    private static final HttpClient SDX_HTTP_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(30))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
 
     // Environment variable to specify the model cache directory at runtime
     public static final String ENV_KOMPILE_MODEL_CACHE_DIR = "KOMPILE_MODEL_CACHE_DIR";
@@ -67,6 +89,7 @@ public class KompileModelManager {
 
     private final Path baseCachePath;
     private final ObjectMapper objectMapper;
+    private volatile String huggingFaceBaseUrl = "https://huggingface.co";
 
     // Cached registry
     private volatile JsonNode cachedRegistry;
@@ -78,19 +101,7 @@ public class KompileModelManager {
      * Otherwise, defaults to ~/.kompile/models.
      */
     public KompileModelManager() {
-        String cacheDirEnv = System.getenv(ENV_KOMPILE_MODEL_CACHE_DIR);
-        if (cacheDirEnv != null && !cacheDirEnv.trim().isEmpty()) {
-            this.baseCachePath = Paths.get(cacheDirEnv.trim());
-        } else {
-            this.baseCachePath = Paths.get(System.getProperty("user.home"), DEFAULT_KOMPILE_MODEL_CACHE_SUBDIR);
-        }
-        this.objectMapper = JsonUtils.standardMapper();
-        try {
-            Files.createDirectories(this.baseCachePath);
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to create base model cache directory: " + this.baseCachePath, e);
-        }
-        LOGGER.info("KompileModelManager initialized. Cache path: {}", this.baseCachePath.toAbsolutePath());
+        this(ModelConstants.resolveBaseModelCacheDir());
     }
 
     /**
@@ -230,6 +241,7 @@ public class KompileModelManager {
         entry.path = model.has("path") ? model.get("path").asText() : null;
         entry.modelFile = model.has("model_file") ? model.get("model_file").asText() : "model.sdz";
         entry.vocabFile = model.has("vocab_file") ? model.get("vocab_file").asText() : "vocab.txt";
+        entry.checksum = model.hasNonNull("checksum") ? model.get("checksum").asText() : null;
         entry.status = model.has("status") ? model.get("status").asText() : null;
 
         // Parse metadata
@@ -240,6 +252,13 @@ public class KompileModelManager {
             entry.numLayers = metadata.has("num_layers") ? metadata.get("num_layers").asInt() : null;
             entry.maxSequenceLength = metadata.has("max_sequence_length") ? metadata.get("max_sequence_length").asInt() : 512;
             entry.encoderType = metadata.has("encoder_type") ? metadata.get("encoder_type").asText() : null;
+            entry.poolingStrategy = metadata.has("pooling_strategy")
+                    ? metadata.get("pooling_strategy").asText() : null;
+            entry.inputPrefix = metadata.has("input_prefix")
+                    ? metadata.get("input_prefix").asText() : null;
+            entry.normalizeOutput = !metadata.has("normalize_output")
+                    || metadata.get("normalize_output").asBoolean(true);
+            entry.supportedLanguages = readStringList(metadata.get("supported_languages"));
             entry.optimized = metadata.has("optimized") && metadata.get("optimized").asBoolean(false);
         }
 
@@ -255,27 +274,78 @@ public class KompileModelManager {
         return entry;
     }
 
+    private static List<String> readStringList(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return List.of();
+        }
+        if (node.isArray()) {
+            ArrayList<String> values = new ArrayList<>();
+            for (JsonNode element : node) {
+                String value = element.asText(null);
+                if (value != null && !value.isBlank()) {
+                    values.add(value.trim());
+                }
+            }
+            return List.copyOf(values);
+        }
+        String value = node.asText(null);
+        if (value == null || value.isBlank()) {
+            return List.of();
+        }
+        ArrayList<String> values = new ArrayList<>();
+        for (String part : value.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                values.add(trimmed);
+            }
+        }
+        return List.copyOf(values);
+    }
+
     /**
      * Build a ModelBundle from a registry entry.
      */
     private ModelBundle buildBundleFromRegistry(RegistryModelEntry entry) throws IOException {
         // Resolve paths - registry uses relative paths from the model cache directory
-        Path modelDir = baseCachePath.resolve(entry.path);
-        Path modelPath = modelDir.resolve(entry.modelFile);
-        Path vocabPath = modelDir.resolve(entry.vocabFile);
+        Path cacheRoot = baseCachePath.toAbsolutePath().normalize();
+        Path modelDir = cacheRoot.resolve(entry.path).normalize();
+        Path modelPath = modelDir.resolve(entry.modelFile).normalize();
+        Path vocabPath = modelDir.resolve(entry.vocabFile).normalize();
+        if (!modelDir.startsWith(cacheRoot)
+                || !modelPath.startsWith(modelDir)
+                || !vocabPath.startsWith(modelDir)) {
+            throw new IOException("Registry model path escapes the configured model cache: "
+                    + entry.modelId);
+        }
 
         // Verify files exist
-        if (!Files.exists(modelPath)) {
+        if (!Files.isRegularFile(modelPath)) {
             throw new IOException("Model file not found at registry path: " + modelPath);
         }
-        if (!Files.exists(vocabPath)) {
+        if (!Files.isRegularFile(vocabPath)) {
             throw new IOException("Vocabulary file not found at registry path: " + vocabPath);
+        }
+        if (entry.checksum != null && !entry.checksum.isBlank()) {
+            String expected = entry.checksum.startsWith("sha256:")
+                    ? entry.checksum.substring("sha256:".length())
+                    : entry.checksum;
+            String actual = calculateSha256(modelPath);
+            if (!expected.equalsIgnoreCase(actual)) {
+                throw new IOException("Registry checksum mismatch for " + entry.modelId
+                        + ": expected " + expected + ", got " + actual);
+            }
         }
 
         // Build metadata map
         Map<String, Object> metadata = new HashMap<>();
         if (entry.embeddingDim != null) metadata.put("embedding_dim", entry.embeddingDim);
         if (entry.encoderType != null) metadata.put("encoder_type", entry.encoderType);
+        if (entry.poolingStrategy != null) metadata.put("pooling_strategy", entry.poolingStrategy);
+        if (entry.inputPrefix != null) metadata.put("input_prefix", entry.inputPrefix);
+        metadata.put("normalize_output", entry.normalizeOutput);
+        if (entry.supportedLanguages != null && !entry.supportedLanguages.isEmpty()) {
+            metadata.put("supported_languages", List.copyOf(entry.supportedLanguages));
+        }
         metadata.put("optimized", entry.optimized);
         metadata.put("tokenizer_do_lower_case", entry.doLowerCase);
         metadata.put("tokenizer_add_special_tokens", entry.addSpecialTokens);
@@ -300,22 +370,42 @@ public class KompileModelManager {
      */
     private CrossEncoderBundle buildCrossEncoderBundleFromRegistry(RegistryModelEntry entry) throws IOException {
         // Resolve paths - registry uses relative paths from the model cache directory
-        Path modelDir = baseCachePath.resolve(entry.path);
-        Path modelPath = modelDir.resolve(entry.modelFile);
-        Path vocabPath = modelDir.resolve(entry.vocabFile);
+        Path cacheRoot = baseCachePath.toAbsolutePath().normalize();
+        Path modelDir = cacheRoot.resolve(entry.path).normalize();
+        Path modelPath = modelDir.resolve(entry.modelFile).normalize();
+        Path vocabPath = modelDir.resolve(entry.vocabFile).normalize();
+        if (!modelDir.startsWith(cacheRoot)
+                || !modelPath.startsWith(modelDir)
+                || !vocabPath.startsWith(modelDir)) {
+            throw new IOException("Registry cross-encoder path escapes the model cache: "
+                    + entry.modelId);
+        }
 
         // Verify files exist
-        if (!Files.exists(modelPath)) {
+        if (!Files.isRegularFile(modelPath)) {
             throw new IOException("Cross-encoder model file not found at registry path: " + modelPath);
         }
-        if (!Files.exists(vocabPath)) {
+        if (!Files.isRegularFile(vocabPath)) {
             throw new IOException("Cross-encoder vocabulary file not found at registry path: " + vocabPath);
+        }
+        if (entry.checksum != null && !entry.checksum.isBlank()) {
+            String expected = entry.checksum.startsWith("sha256:")
+                    ? entry.checksum.substring("sha256:".length())
+                    : entry.checksum;
+            String actual = calculateSha256(modelPath);
+            if (!expected.equalsIgnoreCase(actual)) {
+                throw new IOException("Registry checksum mismatch for " + entry.modelId
+                        + ": expected " + expected + ", got " + actual);
+            }
         }
 
         // Build metadata map
         Map<String, Object> metadata = new HashMap<>();
         if (entry.hiddenSize != null) metadata.put("hidden_size", entry.hiddenSize);
         if (entry.numLayers != null) metadata.put("num_layers", entry.numLayers);
+        if (entry.supportedLanguages != null && !entry.supportedLanguages.isEmpty()) {
+            metadata.put("supported_languages", List.copyOf(entry.supportedLanguages));
+        }
         metadata.put("max_sequence_length", entry.maxSequenceLength);
         metadata.put("optimized", entry.optimized);
         metadata.put("tokenizer_do_lower_case", entry.doLowerCase);
@@ -398,12 +488,17 @@ public class KompileModelManager {
         String path;
         String modelFile;
         String vocabFile;
+        String checksum;
         String status;
         Integer embeddingDim;
         Integer hiddenSize;
         Integer numLayers;
         int maxSequenceLength = 512;
         String encoderType;
+        String poolingStrategy;
+        String inputPrefix;
+        boolean normalizeOutput = true;
+        List<String> supportedLanguages;
         boolean optimized;
         boolean doLowerCase = true;
         boolean addSpecialTokens = true;
@@ -513,7 +608,7 @@ public class KompileModelManager {
                     if(Files.exists(modelPathInCache) && Files.isDirectory(modelPathInCache)) {
                         // Simple cleanup, for robust solution use more careful deletion
                         try (var walkStream = Files.walk(modelPathInCache)) {
-                            walkStream.sorted(java.util.Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
+                            walkStream.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
                         }
                     }
                     Files.createDirectories(modelPathInCache);
@@ -779,6 +874,9 @@ public class KompileModelManager {
         Map<String, Object> metadata = new HashMap<>();
         metadata.put("model_type", entry.type);
         if (entry.embeddingDim != null) metadata.put("embedding_dim", entry.embeddingDim);
+        if (entry.supportedLanguages != null && !entry.supportedLanguages.isEmpty()) {
+            metadata.put("supported_languages", List.copyOf(entry.supportedLanguages));
+        }
         metadata.put("optimized", entry.optimized);
 
         LOGGER.info("Loading OCR model {} from registry: {}", entry.modelId, modelPath);
@@ -939,20 +1037,7 @@ public class KompileModelManager {
     }
 
     private String calculateSha256(Path path) throws IOException {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            try (InputStream fis = Files.newInputStream(path)) {
-                byte[] byteArray = new byte[1024];
-                int bytesCount;
-                while ((bytesCount = fis.read(byteArray)) != -1) {
-                    digest.update(byteArray, 0, bytesCount);
-                }
-            }
-            byte[] bytes = digest.digest();
-            return HexFormat.of().formatHex(bytes);
-        } catch (NoSuchAlgorithmException e) {
-            throw new RuntimeException("SHA-256 algorithm not found", e);
-        }
+        return HashUtils.sha256Hex(path);
     }
 
     private void extractTarGz(Path tarGzPath, Path destinationDir) throws IOException {
@@ -1361,17 +1446,24 @@ public class KompileModelManager {
      * @param hfToken            HuggingFace API token for private models (may be null)
      * @param progressConsumer   Receives progress messages during download (may be null)
      * @return Path to the downloaded model directory
-     * @throws java.io.IOException if the download fails
+     * @throws IOException if the download fails
      */
+    void setHuggingFaceBaseUrlForTest(String baseUrl) {
+        this.huggingFaceBaseUrl = baseUrl == null || baseUrl.isBlank()
+                ? "https://huggingface.co"
+                : baseUrl.replaceAll("/+$", "");
+    }
+
     public Path downloadPipelineModel(String huggingFaceRepoId, String revision, String hfToken,
-                                      java.util.function.Consumer<String> progressConsumer)
-            throws java.io.IOException {
+                                      Consumer<String> progressConsumer)
+            throws IOException {
         String effectiveRevision = (revision != null && !revision.isBlank()) ? revision : "main";
         Path modelDir = getPipelineModelDirectory(huggingFaceRepoId);
-        java.nio.file.Files.createDirectories(modelDir);
+        Files.createDirectories(modelDir);
 
         // Build the HuggingFace Hub URL base
-        String baseUrl = "https://huggingface.co/" + huggingFaceRepoId + "/resolve/" + effectiveRevision;
+        String origin = huggingFaceBaseUrl.replaceAll("/+$", "");
+        String baseUrl = origin + "/" + huggingFaceRepoId + "/resolve/" + effectiveRevision;
 
         // Files to try downloading (standard HuggingFace repo layout)
         String[] candidateFiles = {
@@ -1379,67 +1471,459 @@ public class KompileModelManager {
             "tokenizer.json",
             "tokenizer_config.json",
             "special_tokens_map.json",
+            "added_tokens.json",
+            "chat_template.jinja",
+            "generation_config.json",
+            "vocab.txt",
             "model.safetensors",
+            "model.safetensors.index.json",
             "pytorch_model.bin",
             "model.gguf",
             "model.onnx"
         };
 
         boolean anyDownloaded = false;
-        java.net.http.HttpClient httpClient = java.net.http.HttpClient.newBuilder()
-                .connectTimeout(java.time.Duration.ofSeconds(30))
-                .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
+        HttpClient httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(30))
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
 
         for (String fileName : candidateFiles) {
             String fileUrl = baseUrl + "/" + fileName;
             Path destPath = modelDir.resolve(fileName);
 
-            if (java.nio.file.Files.exists(destPath)) {
+            if (Files.isRegularFile(destPath)) {
                 if (progressConsumer != null) progressConsumer.accept("Cached: " + fileName);
                 anyDownloaded = true;
                 continue;
             }
-
-            try {
-                var requestBuilder = java.net.http.HttpRequest.newBuilder()
-                        .uri(java.net.URI.create(fileUrl))
-                        .timeout(java.time.Duration.ofMinutes(30))
-                        .GET();
-                if (hfToken != null && !hfToken.isBlank()) {
-                    requestBuilder.header("Authorization", "Bearer " + hfToken);
-                }
-
-                var response = httpClient.send(requestBuilder.build(),
-                        java.net.http.HttpResponse.BodyHandlers.ofInputStream());
-
-                if (response.statusCode() == 200) {
-                    if (progressConsumer != null) progressConsumer.accept("Downloading: " + fileName);
-                    try (var in = response.body()) {
-                        java.nio.file.Files.copy(in, destPath,
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    }
-                    anyDownloaded = true;
-                    if (progressConsumer != null) progressConsumer.accept("Downloaded: " + fileName);
-                }
-                // 404/401 = file doesn't exist in this repo, skip silently
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new java.io.IOException("Download interrupted", e);
-            } catch (Exception e) {
-                LOGGER.debug("Could not download {}: {}", fileUrl, e.getMessage());
+            if (downloadSingleFile(fileUrl, destPath, httpClient, hfToken, progressConsumer)) {
+                anyDownloaded = true;
             }
         }
 
-        if (!anyDownloaded) {
-            throw new java.io.IOException("Could not download any files for model: " + huggingFaceRepoId
-                    + ". Check the model ID and ensure the model exists on HuggingFace Hub.");
+        // Sharded safetensors repositories split weights across
+        // model-XXXXX-of-XXXXX.safetensors files listed in the index shard map.
+        // The fixed candidate list cannot name those files, so resolve them from
+        // the downloaded index; a repo without the index is untouched.
+        anyDownloaded |= downloadShardedWeights(
+                modelDir.resolve("model.safetensors.index.json"),
+                baseUrl, modelDir, httpClient, hfToken, progressConsumer);
+
+        // Real HuggingFace GGUF repos (e.g., Qwen/Qwen2.5-0.5B-Instruct-GGUF) name files by
+        // quantization (qwen2.5-0.5b-instruct-q4_k_m.gguf) and ONNX repos often place weights
+        // under onnx/model.onnx. When fixed candidate probing did not find a weight file, discover
+        // actual repository files through the HuggingFace Hub tree API.
+        if (!hasCachedWeightFile(modelDir)) {
+            anyDownloaded |= downloadDiscoveredHuggingFaceWeights(
+                    origin, huggingFaceRepoId, effectiveRevision, baseUrl, modelDir,
+                    httpClient, hfToken, progressConsumer);
+        }
+
+        if (!anyDownloaded || !hasCachedWeightFile(modelDir)) {
+            throw new IOException("Could not download model weights for: " + huggingFaceRepoId
+                    + ". Check the model ID and ensure the model exists on HuggingFace Hub"
+                    + (hfToken == null || hfToken.isBlank()
+                    ? " (set HF_TOKEN or configure huggingface auth for gated repositories)." : "."));
         }
 
         if (progressConsumer != null) {
             progressConsumer.accept("Model saved to: " + modelDir);
         }
         return modelDir;
+    }
+
+    private boolean downloadDiscoveredHuggingFaceWeights(
+            String origin,
+            String huggingFaceRepoId,
+            String revision,
+            String resolveBaseUrl,
+            Path modelDir,
+            HttpClient httpClient,
+            String hfToken,
+            Consumer<String> progressConsumer) throws IOException {
+        List<HfTreeEntry> rootEntries = listHuggingFaceTree(origin, huggingFaceRepoId, revision, "", httpClient, hfToken);
+        if (rootEntries.isEmpty()) {
+            return false;
+        }
+        List<HfTreeEntry> ggufMain = new ArrayList<>();
+        List<HfTreeEntry> ggufMmproj = new ArrayList<>();
+        List<HfTreeEntry> sdzFiles = new ArrayList<>();
+        List<HfTreeEntry> onnxFiles = new ArrayList<>();
+        List<HfTreeEntry> auxiliaryFiles = new ArrayList<>();
+        boolean hasOnnxSubdir = false;
+        for (HfTreeEntry entry : rootEntries) {
+            if ("directory".equalsIgnoreCase(entry.type())) {
+                if ("onnx".equalsIgnoreCase(entry.path())) {
+                    hasOnnxSubdir = true;
+                }
+                continue;
+            }
+            String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
+            if (lower.endsWith(".gguf")) {
+                if (lower.contains("mmproj")) {
+                    ggufMmproj.add(entry);
+                } else {
+                    ggufMain.add(entry);
+                }
+            } else if (lower.endsWith(".sdz")) {
+                sdzFiles.add(entry);
+            } else if (lower.endsWith(".onnx")) {
+                onnxFiles.add(entry);
+            } else if (isAuxiliaryModelFile(lower)) {
+                auxiliaryFiles.add(entry);
+            }
+        }
+
+        List<String> selectedPaths = new ArrayList<>();
+        if (!ggufMain.isEmpty()) {
+            selectedPaths.add(selectPreferredGguf(ggufMain).path());
+            if (!ggufMmproj.isEmpty()) {
+                selectedPaths.add(selectPreferredGguf(ggufMmproj).path());
+            }
+        } else if (!sdzFiles.isEmpty()) {
+            for (HfTreeEntry entry : sdzFiles) {
+                selectedPaths.add(entry.path());
+            }
+        } else {
+            if (onnxFiles.isEmpty() && hasOnnxSubdir) {
+                List<HfTreeEntry> onnxDirEntries = listHuggingFaceTree(
+                        origin, huggingFaceRepoId, revision, "onnx", httpClient, hfToken);
+                for (HfTreeEntry entry : onnxDirEntries) {
+                    if (!"file".equalsIgnoreCase(entry.type())) continue;
+                    String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
+                    if (lower.endsWith(".onnx")) {
+                        onnxFiles.add(entry);
+                    } else if (isAuxiliaryModelFile(lower)) {
+                        auxiliaryFiles.add(entry);
+                    }
+                }
+            }
+            if (!onnxFiles.isEmpty()) {
+                selectedPaths.add(selectPreferredOnnx(onnxFiles).path());
+            }
+        }
+        if (selectedPaths.isEmpty()) {
+            return false;
+        }
+        for (HfTreeEntry aux : auxiliaryFiles) {
+            selectedPaths.add(aux.path());
+        }
+
+        boolean downloadedAny = false;
+        Path normalizedDir = modelDir.toAbsolutePath().normalize();
+        for (String repoPath : new java.util.LinkedHashSet<>(selectedPaths)) {
+            if (!isSafeRepoRelativePath(repoPath)) {
+                LOGGER.warn("Skipping unsafe HuggingFace tree path: {}", repoPath);
+                continue;
+            }
+            String localName = repoPath.contains("/")
+                    ? repoPath.substring(repoPath.lastIndexOf('/') + 1)
+                    : repoPath;
+            Path destPath = normalizedDir.resolve(localName).normalize();
+            if (!destPath.startsWith(normalizedDir)) {
+                continue;
+            }
+            if (Files.isRegularFile(destPath)) {
+                if (progressConsumer != null) progressConsumer.accept("Cached: " + localName);
+                downloadedAny = true;
+                continue;
+            }
+            String encodedPath = encodeRepoPath(repoPath);
+            downloadedAny |= downloadSingleFile(
+                    resolveBaseUrl + "/" + encodedPath, destPath, httpClient, hfToken, progressConsumer);
+        }
+        return downloadedAny;
+    }
+
+    private record HfTreeEntry(String type, String path, long size) { }
+
+    private List<HfTreeEntry> listHuggingFaceTree(
+            String origin,
+            String repoId,
+            String revision,
+            String subpath,
+            HttpClient httpClient,
+            String hfToken) throws IOException {
+        String apiUrl = origin + "/api/models/" + repoId + "/tree/" + revision
+                + (subpath == null || subpath.isBlank() ? "" : "/" + encodeRepoPath(subpath));
+        try {
+            var requestBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(apiUrl))
+                    .timeout(Duration.ofSeconds(30))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "Kompile-ModelManager/1.0")
+                    .GET();
+            if (hfToken != null && !hfToken.isBlank()) {
+                requestBuilder.header("Authorization", "Bearer " + hfToken.trim());
+            }
+            var response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                LOGGER.debug("HuggingFace tree API returned HTTP {} for {}", response.statusCode(), apiUrl);
+                return List.of();
+            }
+            JsonNode tree = objectMapper.readTree(response.body());
+            if (!tree.isArray()) {
+                return List.of();
+            }
+            List<HfTreeEntry> entries = new ArrayList<>();
+            for (JsonNode item : tree) {
+                String type = item.path("type").asText("");
+                String path = item.path("path").asText("");
+                long size = item.path("size").asLong(0L);
+                if (!path.isBlank()) {
+                    entries.add(new HfTreeEntry(type, path, size));
+                }
+            }
+            return entries;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while listing HuggingFace repository " + repoId, e);
+        } catch (Exception e) {
+            LOGGER.debug("Could not list HuggingFace tree {}: {}", apiUrl, e.getMessage());
+            return List.of();
+        }
+    }
+
+    static String selectPreferredGgufPath(List<String> paths) {
+        List<HfTreeEntry> entries = paths.stream().map(p -> new HfTreeEntry("file", p, 0L)).toList();
+        return selectPreferredGguf(entries).path();
+    }
+
+    private static HfTreeEntry selectPreferredGguf(List<HfTreeEntry> candidates) {
+        return candidates.stream()
+                .min(Comparator.comparingInt((HfTreeEntry e) -> ggufQuantizationRank(e.path()))
+                        .thenComparingLong(e -> e.size() > 0 ? e.size() : Long.MAX_VALUE)
+                        .thenComparing(HfTreeEntry::path))
+                .orElseThrow();
+    }
+
+    private static int ggufQuantizationRank(String path) {
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("q4_k_m")) return 0;
+        if (lower.contains("q4_k_s")) return 1;
+        if (lower.contains("q5_k_m")) return 2;
+        if (lower.contains("q5_k_s")) return 3;
+        if (lower.contains("q6_k")) return 4;
+        if (lower.contains("q8_0")) return 5;
+        if (lower.contains("q4_0")) return 6;
+        if (lower.contains("f16") || lower.contains("fp16")) return 7;
+        if (lower.contains("bf16")) return 8;
+        if (lower.contains("f32") || lower.contains("fp32")) return 9;
+        return 10;
+    }
+
+    private static HfTreeEntry selectPreferredOnnx(List<HfTreeEntry> candidates) {
+        return candidates.stream()
+                .min(Comparator.comparingInt((HfTreeEntry e) -> {
+                            String name = e.path().toLowerCase(java.util.Locale.ROOT);
+                            if (name.equals("model.onnx") || name.endsWith("/model.onnx")) return 0;
+                            if (!name.contains("quantized") && !name.contains("int8") && !name.contains("q4")) return 1;
+                            return 2;
+                        })
+                        .thenComparing(HfTreeEntry::path))
+                .orElseThrow();
+    }
+
+    private static boolean isAuxiliaryModelFile(String lowerPath) {
+        String name = lowerPath.contains("/")
+                ? lowerPath.substring(lowerPath.lastIndexOf('/') + 1)
+                : lowerPath;
+        return name.equals("tokenizer.json")
+                || name.equals("tokenizer_config.json")
+                || name.equals("special_tokens_map.json")
+                || name.equals("added_tokens.json")
+                || name.equals("chat_template.jinja")
+                || name.equals("generation_config.json")
+                || name.equals("config.json")
+                || name.equals("vocab.txt");
+    }
+
+    private static boolean isSafeRepoRelativePath(String path) {
+        if (path == null || path.isBlank() || path.startsWith("/") || path.contains("\\")) {
+            return false;
+        }
+        for (String segment : path.split("/")) {
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String encodeRepoPath(String repoPath) {
+        String[] parts = repoPath.split("/");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('/');
+            sb.append(java.net.URLEncoder.encode(parts[i], java.nio.charset.StandardCharsets.UTF_8)
+                    .replace("+", "%20"));
+        }
+        return sb.toString();
+    }
+
+    private static boolean hasCachedWeightFile(Path modelDir) {
+        if (!Files.isDirectory(modelDir)) {
+            return false;
+        }
+        try (var modelFiles = Files.walk(modelDir, 2)) {
+            return modelFiles
+                    .filter(Files::isRegularFile)
+                    .anyMatch(p -> {
+                        String name = p.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                        return !name.endsWith(".part") && (name.endsWith(".safetensors")
+                                || name.endsWith(".gguf")
+                                || name.endsWith(".onnx")
+                                || name.endsWith(".sdz")
+                                || name.endsWith(".bin"));
+                    });
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Download every unique shard named in a safetensors index weight map.
+     * Returns whether at least one shard was fetched or already cached.
+     */
+    private boolean downloadShardedWeights(
+            Path indexPath,
+            String baseUrl,
+            Path modelDir,
+            HttpClient httpClient,
+            String hfToken,
+            Consumer<String> progressConsumer) throws IOException {
+        if (!Files.isRegularFile(indexPath)) {
+            return false;
+        }
+        java.util.Set<String> shards;
+        try {
+            JsonNode weightMap = objectMapper.readTree(indexPath.toFile())
+                    .path("weight_map");
+            if (!weightMap.isObject()) {
+                LOGGER.warn("Safetensors index {} has no weight_map; skipping shard download",
+                        indexPath);
+                return false;
+            }
+            shards = new java.util.LinkedHashSet<>();
+            weightMap.forEach(node -> {
+                if (node.isTextual() && !node.asText().isBlank()) {
+                    shards.add(node.asText());
+                }
+            });
+        } catch (IOException e) {
+            throw new IOException("Could not parse safetensors index " + indexPath
+                    + ": " + e.getMessage(), e);
+        }
+        if (shards.isEmpty()) {
+            return false;
+        }
+        if (progressConsumer != null) {
+            progressConsumer.accept("Fetching " + shards.size() + " sharded weight file(s)…");
+        }
+        boolean any = false;
+        for (String shard : shards) {
+            // Shard names come from the trusted index file; reject anything that
+            // is not a plain file name so ../ traversal cannot escape modelDir.
+            if (shard.contains("/") || shard.contains("\\") || shard.contains("..")) {
+                throw new IOException("Safetensors index names an unsafe shard path: " + shard);
+            }
+            Path destination = modelDir.resolve(shard);
+            if (Files.exists(destination)) {
+                if (progressConsumer != null) progressConsumer.accept("Cached: " + shard);
+                any = true;
+                continue;
+            }
+            any |= downloadSingleFile(
+                    baseUrl + "/" + shard, destination, httpClient, hfToken, progressConsumer);
+        }
+        return any;
+    }
+
+    /** Download one URL to one destination file; false when the server says it does not exist. */
+    private boolean downloadSingleFile(
+            String fileUrl,
+            Path destPath,
+            HttpClient httpClient,
+            String hfToken,
+            Consumer<String> progressConsumer) throws IOException {
+        try {
+            URI initialUri = URI.create(fileUrl);
+            URI currentUri = initialUri;
+            HttpResponse<InputStream> response = null;
+            for (int redirect = 0; redirect <= 8; redirect++) {
+                var requestBuilder = HttpRequest.newBuilder()
+                        .uri(currentUri)
+                        .timeout(Duration.ofMinutes(30))
+                        .header("User-Agent", "Kompile-ModelManager/1.0")
+                        .GET();
+                if (hfToken != null && !hfToken.isBlank()
+                        && sameAuthOrigin(initialUri, currentUri)) {
+                    requestBuilder.header("Authorization", "Bearer " + hfToken.trim());
+                }
+                response = httpClient.send(requestBuilder.build(),
+                        HttpResponse.BodyHandlers.ofInputStream());
+                int status = response.statusCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    try (var ignored = response.body()) {
+                        // Drain/close redirect body before following.
+                    }
+                    String location = response.headers().firstValue("Location").orElse(null);
+                    if (location == null || location.isBlank()) {
+                        return false;
+                    }
+                    currentUri = currentUri.resolve(location);
+                    continue;
+                }
+                break;
+            }
+            if (response == null || response.statusCode() != 200) {
+                if (response != null) {
+                    try (var ignored = response.body()) {
+                        // Close non-200 body.
+                    }
+                }
+                return false;
+            }
+            if (progressConsumer != null) progressConsumer.accept("Downloading: " + destPath.getFileName());
+            Files.createDirectories(destPath.getParent());
+            Path tempPart = Files.createTempFile(destPath.getParent(), destPath.getFileName().toString() + ".", ".part");
+            try {
+                try (var in = response.body()) {
+                    Files.copy(in, tempPart, StandardCopyOption.REPLACE_EXISTING);
+                }
+                try {
+                    Files.move(tempPart, destPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                    Files.move(tempPart, destPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tempPart);
+            }
+            if (progressConsumer != null) progressConsumer.accept("Downloaded: " + destPath.getFileName());
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Download interrupted", e);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            LOGGER.debug("Could not download {}: {}", fileUrl, e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean sameAuthOrigin(URI initialUri, URI currentUri) {
+        if (initialUri == null || currentUri == null) return false;
+        String initialHost = initialUri.getHost();
+        String currentHost = currentUri.getHost();
+        if (initialHost == null || currentHost == null) return false;
+        if (initialHost.equalsIgnoreCase(currentHost) && initialUri.getPort() == currentUri.getPort()) {
+            return true;
+        }
+        String lower = currentHost.toLowerCase(java.util.Locale.ROOT);
+        return lower.equals("huggingface.co") || lower.equals("hf.co");
     }
 
     /**
@@ -1458,7 +1942,7 @@ public class KompileModelManager {
      * Check if a pipeline model is cached locally.
      *
      * @param huggingFaceRepoId The HuggingFace repository ID
-     * @return true if the model directory exists and contains a config.json
+     * @return true if the model directory exists and contains runnable/convertible weights
      */
     public boolean isPipelineModelCached(String huggingFaceRepoId) {
         Path modelDir = getPipelineModelDirectory(huggingFaceRepoId);
@@ -1466,25 +1950,29 @@ public class KompileModelManager {
             return false;
         }
 
-        // Must have config.json
-        if (!Files.exists(modelDir.resolve("config.json"))) {
-            return false;
-        }
-
-        // Check for weight files
-        try (var modelFiles = Files.list(modelDir)) {
-            return modelFiles
-                    .anyMatch(p -> {
-                        String name = p.getFileName().toString().toLowerCase();
-                        return name.endsWith(".safetensors") ||
-                               name.endsWith(".gguf") ||
-                               name.endsWith(".onnx") ||
-                               name.endsWith(".sdz") ||
-                               name.endsWith(".bin");
-                    });
+        boolean hasSelfContained = false;
+        boolean hasOtherWeights = false;
+        boolean hasMetadata = Files.isRegularFile(modelDir.resolve("config.json"))
+                || Files.isRegularFile(modelDir.resolve("tokenizer.json"))
+                || Files.isRegularFile(modelDir.resolve("vocab.txt"));
+        try (var modelFiles = Files.walk(modelDir, 2)) {
+            for (Path p : (Iterable<Path>) modelFiles.filter(Files::isRegularFile)::iterator) {
+                String name = p.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                if (name.endsWith(".part")) {
+                    continue;
+                }
+                if (name.endsWith(".gguf") || name.endsWith(".sdz")) {
+                    hasSelfContained = true;
+                    break;
+                }
+                if (name.endsWith(".safetensors") || name.endsWith(".onnx") || name.endsWith(".bin")) {
+                    hasOtherWeights = true;
+                }
+            }
         } catch (IOException e) {
             return false;
         }
+        return hasSelfContained || (hasOtherWeights && hasMetadata);
     }
 
     /**
@@ -1575,14 +2063,14 @@ public class KompileModelManager {
      *
      * @return List of model IDs that are cached
      */
-    public java.util.List<String> listCachedPipelineModels() {
-        java.util.List<String> models = new java.util.ArrayList<>();
+    public List<String> listCachedPipelineModels() {
+        List<String> models = new ArrayList<>();
         Path pipelinesDir = baseCachePath.resolve("pipelines");
         if (!Files.exists(pipelinesDir)) {
             return models;
         }
 
-        try (java.util.stream.Stream<Path> stream = Files.list(pipelinesDir)) {
+        try (Stream<Path> stream = Files.list(pipelinesDir)) {
             stream.filter(Files::isDirectory)
                   .filter(p -> isPipelineModelCached(p.getFileName().toString().replace("_", "/")))
                   .forEach(p -> models.add(p.getFileName().toString().replace("_", "/")));
@@ -1607,7 +2095,7 @@ public class KompileModelManager {
 
         try (var walkStream = Files.walk(modelDir)) {
             walkStream
-                 .sorted(java.util.Comparator.reverseOrder())
+                 .sorted(Comparator.reverseOrder())
                  .forEach(path -> {
                      try {
                          Files.delete(path);
@@ -1622,11 +2110,11 @@ public class KompileModelManager {
         }
     }
 
-    // ==================== SDX SDK Support ====================
+    // ==================== SDK Support ====================
 
     /**
      * Downloads an SDX SDK artifact for a specific platform classifier.
-     * Downloaded to ~/.kompile/models/sdx-sdk/{version}/{classifier}/
+     * Downloaded to ~/.kompile/models/sdx-sdk/{sdkId}/{version}/{platform}/{variant}/
      *
      * @param sdkDescriptor The SDK descriptor
      * @param platformClassifier The platform classifier (e.g., "ios-arm64", "android-arm64-nnapi")
@@ -1634,13 +2122,23 @@ public class KompileModelManager {
      * @throws IOException if download fails
      */
     public Path downloadSdk(SdkDescriptor sdkDescriptor, String platformClassifier) throws IOException {
+        if ("sdx-runtime".equals(sdkDescriptor.getSdkId()) && sdkDescriptor.getPlatformArtifacts().isEmpty()) {
+            SdxSdkManifest manifest = loadSdxManifest(sdkDescriptor.getVersion(), sdkDescriptor.getBaseDownloadUrl());
+            return downloadManifestArtifact(sdkDescriptor.getSdkId(), manifest,
+                    manifest.selectClassifier("runtime", "platform-sdk", platformClassifier),
+                    releaseBaseUrl(sdkDescriptor.getVersion(), sdkDescriptor.getBaseDownloadUrl()));
+        }
         SdkDescriptor.PlatformArtifact artifact = sdkDescriptor.getArtifact(platformClassifier);
         if (artifact == null) {
             throw new IOException("No SDK artifact found for platform: " + platformClassifier +
                     ". Available platforms: " + sdkDescriptor.getPlatformArtifacts().keySet());
         }
 
+        requireSafeCacheSegment(sdkDescriptor.getSdkId(), "sdkId");
+        requireSafeCacheSegment(sdkDescriptor.getVersion(), "version");
+        requireSafeCacheSegment(platformClassifier, "platformClassifier");
         Path sdkDir = baseCachePath.resolve("sdx-sdk")
+                .resolve(sdkDescriptor.getSdkId())
                 .resolve(sdkDescriptor.getVersion())
                 .resolve(platformClassifier);
         Path artifactPath = sdkDir.resolve(artifact.getArtifactFileName());
@@ -1684,6 +2182,256 @@ public class KompileModelManager {
     }
 
     /**
+     * Resolves and downloads one canonical SDX SDK artifact from the release manifest.
+     * The manifest, not the consumer, owns the artifact filename.
+     */
+    public record ResolvedSdxSdkArtifact(Path path, SdxSdkManifest.Artifact artifact) {}
+
+    public Path downloadSdxSdk(String version, String component, String packageRole,
+                               String platform, String variant, String baseUrl) throws IOException {
+        return resolveAndDownloadSdxSdk(version, component, packageRole, platform, variant, baseUrl).path();
+    }
+
+    /** Resolves the exact manifest entry and returns it with the verified cached artifact. */
+    public ResolvedSdxSdkArtifact resolveAndDownloadSdxSdk(String version, String component, String packageRole,
+                                                           String platform, String variant, String baseUrl)
+            throws IOException {
+        if (version == null) version = SdkConstants.DEFAULT_SDX_SDK_VERSION;
+        if (baseUrl == null) baseUrl = SdkConstants.resolveBaseUrl();
+        String versionUrl = releaseBaseUrl(version, baseUrl);
+        SdxSdkManifest manifest = loadSdxManifest(version, versionUrl);
+        if (variant == null || variant.isBlank()) {
+            variant = SdxSdkManifest.defaultVariant(manifest, component, packageRole, platform);
+        }
+        SdxSdkManifest.Artifact artifact = manifest.select(component, packageRole, platform, variant);
+        Path path = downloadManifestArtifact(manifestSdkId(artifact.component()), manifest, artifact, versionUrl);
+        return new ResolvedSdxSdkArtifact(path, artifact);
+    }
+
+    public SdxSdkManifest loadSdxManifest(String version, String baseUrl) throws IOException {
+        requireSafeCacheSegment(version, "version");
+        String versionUrl = releaseBaseUrl(version, baseUrl == null ? SdkConstants.resolveBaseUrl() : baseUrl);
+        Path manifestDir = getSdxManifestCachePath(version, versionUrl).getParent();
+        Path manifestPath = manifestDir.resolve(SdxSdkManifest.FILE_NAME);
+        Path checksumPath = manifestDir.resolve(SDX_MANIFEST_CHECKSUM_NAME);
+        boolean hasManifest = Files.exists(manifestPath);
+        boolean hasChecksum = Files.exists(checksumPath);
+        if (hasManifest != hasChecksum) {
+            throw new IOException("Incomplete cached SDX manifest at " + manifestDir
+                    + ": both manifest and checksum sidecar are required");
+        }
+        if (!hasManifest) {
+            Files.createDirectories(manifestDir);
+            Path tempManifest = Files.createTempFile(manifestDir, "manifest-download-", ".tmp");
+            Path tempChecksum = Files.createTempFile(manifestDir, "manifest-checksum-download-", ".tmp");
+            try {
+                URI releaseUri = URI.create(versionUrl);
+                downloadUrl(releaseUri.resolve(SDX_MANIFEST_CHECKSUM_NAME), tempChecksum,
+                        MAX_SDX_CHECKSUM_BYTES);
+                downloadUrl(releaseUri.resolve(SdxSdkManifest.FILE_NAME), tempManifest,
+                        MAX_SDX_MANIFEST_BYTES);
+                parseAndVerifyManifest(version, tempManifest, tempChecksum);
+                Files.move(tempChecksum, checksumPath, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(tempManifest, manifestPath, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tempManifest);
+                Files.deleteIfExists(tempChecksum);
+            }
+        }
+        return parseAndVerifyManifest(version, manifestPath, checksumPath);
+    }
+
+    /** Returns the source-qualified manifest cache path used for a release URL. */
+    Path getSdxManifestCachePath(String version, String baseUrl) throws IOException {
+        requireSafeCacheSegment(version, "version");
+        String versionUrl = releaseBaseUrl(version, baseUrl == null ? SdkConstants.resolveBaseUrl() : baseUrl);
+        return baseCachePath.resolve("sdx-sdk").resolve("sdx-runtime").resolve(version)
+                .resolve("origins").resolve(sourceCacheKey(versionUrl)).resolve(SdxSdkManifest.FILE_NAME);
+    }
+
+    private SdxSdkManifest parseAndVerifyManifest(String version, Path manifestPath, Path checksumPath)
+            throws IOException {
+        if (!Files.isRegularFile(manifestPath) || Files.size(manifestPath) > MAX_SDX_MANIFEST_BYTES) {
+            throw new IOException("Cached " + SdxSdkManifest.FILE_NAME + " is missing or exceeds the size limit");
+        }
+        if (!Files.isRegularFile(checksumPath) || Files.size(checksumPath) > MAX_SDX_CHECKSUM_BYTES) {
+            throw new IOException("Cached " + SDX_MANIFEST_CHECKSUM_NAME + " is missing or exceeds the size limit");
+        }
+        String expected = readManifestChecksum(checksumPath);
+        String actual = calculateSha256(manifestPath);
+        if (!expected.equalsIgnoreCase(actual)) {
+            throw new IOException("Checksum mismatch for " + SdxSdkManifest.FILE_NAME
+                    + ": expected " + expected + ", got " + actual);
+        }
+        try (InputStream input = Files.newInputStream(manifestPath)) {
+            return SdxSdkManifest.parse(objectMapper, input, version);
+        }
+    }
+
+    private static String readManifestChecksum(Path checksumPath) throws IOException {
+        String sidecar = Files.readString(checksumPath);
+        Matcher matcher = SDX_MANIFEST_CHECKSUM.matcher(sidecar);
+        if (!matcher.matches()) {
+            throw new IOException("Invalid " + SDX_MANIFEST_CHECKSUM_NAME
+                    + ": expected '<64 hex>  " + SdxSdkManifest.FILE_NAME + "'");
+        }
+        return matcher.group(1).toLowerCase();
+    }
+
+    private Path downloadManifestArtifact(String sdkId, SdxSdkManifest manifest,
+                                          SdxSdkManifest.Artifact artifact, String versionUrl) throws IOException {
+        Path qualifiedDir = baseCachePath.resolve("sdx-sdk").resolve(sdkId)
+                .resolve(manifest.releaseVersion()).resolve("origins").resolve(sourceCacheKey(versionUrl))
+                .resolve(artifact.platform()).resolve(artifact.variant());
+        Path qualifiedPath = qualifiedDir.resolve(artifact.fileName());
+        if (validArtifact(qualifiedPath, artifact)) return qualifiedPath;
+        Files.deleteIfExists(qualifiedPath);
+
+        Files.createDirectories(qualifiedDir);
+        Path temp = Files.createTempFile(qualifiedDir, "sdk-download-", ".tmp");
+        try {
+            downloadUrl(URI.create(versionUrl).resolve(artifact.fileName()), temp, artifact.size());
+            verifyArtifact(temp, artifact);
+            Files.move(temp, qualifiedPath, StandardCopyOption.REPLACE_EXISTING);
+            return qualifiedPath;
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    private boolean validArtifact(Path path, SdxSdkManifest.Artifact artifact) throws IOException {
+        if (!Files.isRegularFile(path)) return false;
+        try {
+            verifyArtifact(path, artifact);
+            return true;
+        } catch (IOException invalid) {
+            LOGGER.warn("Ignoring invalid cached SDK artifact {}: {}", path, invalid.getMessage());
+            return false;
+        }
+    }
+
+    private void verifyArtifact(Path path, SdxSdkManifest.Artifact artifact) throws IOException {
+        long actualSize = Files.size(path);
+        if (actualSize != artifact.size()) {
+            throw new IOException("Size mismatch for SDK artifact " + artifact.fileName() +
+                    ": expected " + artifact.size() + ", got " + actualSize);
+        }
+        String actual = calculateSha256(path);
+        if (!artifact.sha256().equalsIgnoreCase(actual)) {
+            throw new IOException("Checksum mismatch for SDK artifact " + artifact.fileName() +
+                    ": expected " + artifact.sha256() + ", got " + actual);
+        }
+    }
+
+    private static String releaseBaseUrl(String version, String baseUrl) throws IOException {
+        requireSafeCacheSegment(version, "version");
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw new IOException("SDX SDK base URL must not be blank");
+        }
+        String value = baseUrl.trim();
+        String tag = "sdk-v" + version;
+        String suffix = "/" + tag + "/";
+        if (value.endsWith("/" + tag)) {
+            value += "/";
+        } else if (!value.endsWith(suffix)) {
+            value = (value.endsWith("/") ? value : value + "/") + tag + "/";
+        }
+        final URI uri;
+        try {
+            uri = URI.create(value).normalize();
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid SDX SDK base URL", invalid);
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null || !(scheme.equalsIgnoreCase("https") || scheme.equalsIgnoreCase("http")
+                || scheme.equalsIgnoreCase("file")) || uri.getQuery() != null || uri.getFragment() != null) {
+            throw new IOException("SDX SDK base URL must be an absolute http, https, or file URL without query/fragment");
+        }
+        return uri.toString();
+    }
+
+    private static String sourceCacheKey(String versionUrl) {
+        return HashUtils.sha256HexShort(versionUrl, 16);
+    }
+
+    private static String manifestSdkId(String component) throws IOException {
+        return switch (component) {
+            case "runtime" -> "sdx-runtime";
+            case "aot" -> "sdx-aot";
+            case "java" -> "sdx-java";
+            default -> throw new IOException("Unsupported SDX manifest component: " + component);
+        };
+    }
+
+    private static void requireSafeCacheSegment(String value, String name) throws IOException {
+        if (value == null || value.isBlank() || value.equals(".") || value.equals("..") ||
+                value.indexOf('/') >= 0 || value.indexOf('\\') >= 0 || value.indexOf('\0') >= 0) {
+            throw new IOException(name + " is not a safe cache path segment");
+        }
+    }
+
+    private static void downloadUrl(URI source, Path destination, long maxBytes) throws IOException {
+        if (maxBytes <= 0) {
+            throw new IOException("Download size limit must be positive");
+        }
+        String scheme = source.getScheme();
+        if (scheme == null) {
+            throw new IOException("Download URI has no scheme: " + source);
+        }
+        if (scheme.equalsIgnoreCase("file")) {
+            try (InputStream input = Files.newInputStream(Paths.get(source))) {
+                copyBounded(input, destination, maxBytes);
+            }
+            return;
+        }
+        if (!scheme.equalsIgnoreCase("https") && !scheme.equalsIgnoreCase("http")) {
+            throw new IOException("Unsupported SDK download URI scheme: " + scheme);
+        }
+        HttpRequest request = HttpRequest.newBuilder(source)
+                .timeout(SDX_DOWNLOAD_TIMEOUT)
+                .GET()
+                .build();
+        final HttpResponse<InputStream> response;
+        try {
+            response = SDX_HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("SDK download interrupted: " + source, interrupted);
+        }
+        try (InputStream input = response.body()) {
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                throw new IOException("SDK download failed with HTTP " + response.statusCode() + ": " + source);
+            }
+            Optional<String> contentLength = response.headers().firstValue("Content-Length");
+            if (contentLength.isPresent()) {
+                try {
+                    if (Long.parseLong(contentLength.get()) > maxBytes) {
+                        throw new IOException("SDK download exceeds size limit of " + maxBytes + " bytes: " + source);
+                    }
+                } catch (NumberFormatException invalidLength) {
+                    throw new IOException("Invalid Content-Length for SDK download: " + source, invalidLength);
+                }
+            }
+            copyBounded(input, destination, maxBytes);
+        }
+    }
+
+    private static void copyBounded(InputStream input, Path destination, long maxBytes) throws IOException {
+        try (OutputStream output = Files.newOutputStream(destination)) {
+            byte[] buffer = new byte[8192];
+            long total = 0;
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                if (read > maxBytes - total) {
+                    throw new IOException("SDK download exceeds size limit of " + maxBytes + " bytes");
+                }
+                output.write(buffer, 0, read);
+                total += read;
+            }
+        }
+    }
+
+    /**
      * Downloads an SDZ model bundle.
      * Downloaded to ~/.kompile/models/sdz-bundles/{modelId}/
      *
@@ -1701,11 +2449,13 @@ public class KompileModelManager {
     /**
      * Lists available SDKs by merging hardcoded SdkConstants with registry.json "sdks" section.
      */
-    public java.util.List<SdkDescriptor> listAvailableSdks() {
-        java.util.List<SdkDescriptor> sdks = new java.util.ArrayList<>();
+    public List<SdkDescriptor> listAvailableSdks() {
+        List<SdkDescriptor> sdks = new ArrayList<>();
 
-        // Add hardcoded SDK
+        // Add hardcoded SDKs
         sdks.add(SdkConstants.createSdxRuntimeDescriptor(null, null));
+        sdks.add(SdkConstants.createKompileReasoningDescriptor(null, null));
+        sdks.add(SdkConstants.createKompileLocalSdkDescriptor(null, null));
 
         // Merge from registry
         JsonNode registry = loadLocalRegistry();
@@ -1744,8 +2494,8 @@ public class KompileModelManager {
     /**
      * Lists available SDZ model bundles by merging hardcoded constants with registry.json "sdz_bundles" section.
      */
-    public java.util.List<ModelDescriptor> listAvailableSdzBundles() {
-        java.util.List<ModelDescriptor> bundles = new java.util.ArrayList<>();
+    public List<ModelDescriptor> listAvailableSdzBundles() {
+        List<ModelDescriptor> bundles = new ArrayList<>();
 
         // Add hardcoded bundles
         ModelDescriptor smollm = SdkConstants.getSdzBundleDescriptor("smollm-135m");
@@ -1791,27 +2541,50 @@ public class KompileModelManager {
      * Checks if an SDK artifact is cached for the given platform.
      */
     public boolean isSdkCached(String sdkVersion, String platformClassifier) {
-        Path sdkDir = baseCachePath.resolve("sdx-sdk").resolve(sdkVersion).resolve(platformClassifier);
-        if (!Files.exists(sdkDir)) {
-            return false;
-        }
-        try (var sdkFiles = Files.list(sdkDir)) {
-            return sdkFiles.findAny().isPresent();
-        } catch (IOException e) {
-            return false;
-        }
+        return isSdkCached("sdx-runtime", sdkVersion, platformClassifier);
+    }
+
+    public boolean isSdkCached(String sdkId, String sdkVersion, String platformClassifier) {
+        return findSdkArtifactPath(sdkId, sdkVersion, platformClassifier) != null;
     }
 
     /**
      * Gets the cached SDK artifact path, or null if not cached.
      */
     public Path getSdkArtifactPath(String sdkVersion, String platformClassifier) {
-        Path sdkDir = baseCachePath.resolve("sdx-sdk").resolve(sdkVersion).resolve(platformClassifier);
-        if (!Files.exists(sdkDir)) {
-            return null;
+        return getSdkArtifactPath("sdx-runtime", sdkVersion, platformClassifier);
+    }
+
+    public Path getSdkArtifactPath(String sdkId, String sdkVersion, String platformClassifier) {
+        return findSdkArtifactPath(sdkId, sdkVersion, platformClassifier);
+    }
+
+    private Path findSdkArtifactPath(String sdkId, String sdkVersion, String platformClassifier) {
+        if (sdkId == null || sdkVersion == null || platformClassifier == null) return null;
+        String canonicalClassifier = platformClassifier.startsWith("macosx-")
+                ? "macos-" + platformClassifier.substring("macosx-".length()) : platformClassifier;
+        Path versionDir = baseCachePath.resolve("sdx-sdk").resolve(sdkId).resolve(sdkVersion);
+        Path legacyDir = versionDir.resolve(platformClassifier);
+        if (Files.isDirectory(legacyDir)) {
+            try (Stream<Path> files = Files.list(legacyDir)) {
+                Optional<Path> legacy = files.filter(Files::isRegularFile).sorted().findFirst();
+                if (legacy.isPresent()) return legacy.get();
+            } catch (IOException ignored) {
+                return null;
+            }
         }
-        try (var sdkFiles = Files.list(sdkDir)) {
-            return sdkFiles.findFirst().orElse(null);
+        Path origins = versionDir.resolve("origins");
+        if (!Files.isDirectory(origins)) return null;
+        try (Stream<Path> paths = Files.walk(origins, 4)) {
+            return paths.filter(Files::isRegularFile)
+                    .filter(path -> {
+                        Path relative = origins.relativize(path);
+                        return relative.getNameCount() == 4
+                                && (relative.getName(1) + "-" + relative.getName(2)).equals(canonicalClassifier);
+                    })
+                    .sorted()
+                    .findFirst()
+                    .orElse(null);
         } catch (IOException e) {
             return null;
         }

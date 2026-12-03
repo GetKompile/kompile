@@ -24,10 +24,18 @@ import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import ai.kompile.cli.main.chat.tools.TaskTool;
 import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.ToolRegistry;
+import ai.kompile.cli.main.chat.tui.KompileTui;
+
+import ai.kompile.cli.main.chat.tools.ResumeTool;
 
 import java.io.InputStream;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -71,52 +79,189 @@ public class SessionLifecycleManager {
     }
 
     // ========================================================================
+    // Session registry tracking (crash recovery)
+    // ========================================================================
+
+    /**
+     * Track this session in the persistent session registry so that
+     * {@code kompile resume-all} (and the {@code resume} tool's
+     * {@code recent}/{@code resume_all} actions) can restore it after a crash.
+     * <p>
+     * A live entry carries a real PID; a crashed session is detected as a
+     * {@code running} entry whose PID is gone ({@link SessionRegistry#refreshStatuses()}).
+     * Failures are non-fatal — registry tracking must never break chat startup.
+     */
+    public void registerSession() {
+        try {
+            SessionRegistry registry = SessionRegistry.load();
+            String trackedAgent = repl != null ? repl.getAgentName() : null;
+            if (trackedAgent == null || trackedAgent.isBlank()) {
+                trackedAgent = "kompile";
+            }
+            registry.register(
+                    sessionId,
+                    trackedAgent,
+                    workingDirectoryForRegistry(),
+                    localMode ? "local" : "server",
+                    ProcessHandle.current().pid());
+        } catch (Exception e) {
+            System.err.println("Warning: Could not track session in registry: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Mirror the session title into the registry when it is first set, so
+     * resume listings can show a human-readable label instead of a bare UUID.
+     */
+    void syncSessionTitle(String title) {
+        if (title == null || title.isBlank()) return;
+        try {
+            SessionRegistry registry = SessionRegistry.load();
+            registry.setTitle(sessionId, title);
+        } catch (Exception ignored) {
+            // Best-effort — title sync must never break the REPL.
+        }
+    }
+
+    /**
+     * Mark this session exited in the registry. Called from the REPL's clean
+     * shutdown path; a crashed session leaves its entry {@code running} and is
+     * detected later via dead-PID refresh.
+     */
+    void markSessionExited() {
+        try {
+            SessionRegistry registry = SessionRegistry.load();
+            registry.markExited(sessionId, ProcessHandle.current().pid());
+        } catch (Exception ignored) {
+            // Best-effort — exit marking must never break shutdown.
+        }
+    }
+
+    private String workingDirectoryForRegistry() {
+        if (repl != null && repl.getWorkingDirectory() != null) {
+            return repl.getWorkingDirectory().toAbsolutePath().normalize().toString();
+        }
+        return Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize().toString();
+    }
+
+    // ========================================================================
     // Session restore
     // ========================================================================
+
+    private static final String RESUME_LOADING_BLOCK_KEY = "__session_restore_loading__";
 
     /**
      * Restore a previous conversation session by replaying transcript turns
      * into the DirectLlmClient history (local mode) or printing the transcript (server mode).
      */
     public void restoreSession() {
+        restoreSession(System.out::println);
+    }
+
+    /**
+     * Restore a previous conversation into the managed TUI: show a single
+     * {@code Loading...} indicator while reading/rendering turns and restoring
+     * model context, then replace it with the complete transcript in one paint
+     * instead of streaming intermediate frames line by line.
+     */
+    public void restoreSession(KompileTui tui) {
+        if (tui == null) {
+            restoreSession(System.out::println);
+            return;
+        }
         if (!ChatHistory.exists(sessionId)) return;
 
+        tui.showTransientTranscriptStatus(RESUME_LOADING_BLOCK_KEY, renderer.dim("  Loading..."));
+        List<String> lines = new ArrayList<>();
+        boolean committed = false;
+        try {
+            if (collectRestoredSessionLines(lines)) {
+                tui.replaceMainTranscriptBlockWithLines(RESUME_LOADING_BLOCK_KEY, lines);
+                committed = true;
+            }
+        } finally {
+            if (!committed) {
+                tui.removeMainTranscriptBlock(RESUME_LOADING_BLOCK_KEY);
+            }
+        }
+    }
+
+    /**
+     * Restore a previous conversation and send every display line through the
+     * supplied output sink.
+     */
+    public void restoreSession(Consumer<String> output) {
+        if (!ChatHistory.exists(sessionId)) return;
+
+        Consumer<String> sink = output != null ? output : ignored -> { };
+        List<String> lines = new ArrayList<>();
+        if (collectRestoredSessionLines(lines)) {
+            lines.forEach(sink);
+        }
+    }
+
+    private boolean collectRestoredSessionLines(List<String> out) {
         try {
             ChatHistory history = new ChatHistory(sessionId);
             List<ChatHistory.Turn> turns = history.readTurns();
 
-            if (turns.isEmpty()) return;
+            if (turns.isEmpty()) return false;
 
-            // Print the previous transcript
-            String transcript = history.readTranscript();
-            if (transcript != null) {
-                System.out.println();
-                // Print a condensed version — last 50 lines
-                String[] lines = transcript.split("\n");
-                if (lines.length > 50) {
-                    System.out.println(renderer.dim("  ... (" + (lines.length - 50) + " earlier lines)"));
-                    for (int i = lines.length - 50; i < lines.length; i++) {
-                        System.out.println(lines[i]);
-                    }
-                } else {
-                    System.out.println(transcript);
-                }
-                System.out.println(renderer.dim("─── end of previous conversation (" + turns.size() + " turns) ───"));
-                System.out.println();
+            // A non-empty transcript means this is a continuation in a fresh CLI runtime.
+            // Make that process boundary visible to the model on the first outbound turn;
+            // the ReminderManager consumes the notice once and never persists it.
+            if (repl != null && repl.getReminderManager() != null) {
+                repl.getReminderManager().scheduleSessionResumeReminder();
             }
+
+            // Render parsed turns rather than replaying the physical transcript file.
+            // The file contains role prefixes and metadata for persistence; displaying
+            // those raw lines makes resumed markdown look like literal inline code and
+            // bypasses the TUI's normal role/markdown presentation.
+            renderRestoredTurns(turns, out::add);
 
             // In local mode, replay turns into the DirectLlmClient
             if (localMode && agenticLoop != null) {
                 agenticLoop.restoreHistory(turns);
-                System.out.println(renderer.dim("  Restored " + turns.size() + " turns to context."));
+                out.add(renderer.dim("  Restored " + turns.size() + " turns to context."));
             }
 
             // Validate and report subagent availability on resume
-            validateAndReportSubagentAvailability();
-
+            validateAndReportSubagentAvailability(out::add);
+            return true;
         } catch (Exception e) {
             System.err.println("Warning: Could not restore session: " + e.getMessage());
+            return false;
         }
+    }
+
+    private void renderRestoredTurns(List<ChatHistory.Turn> turns, Consumer<String> sink) {
+        sink.accept("");
+        sink.accept(renderer.dim("─── previous conversation (" + turns.size() + " turns) ───"));
+        for (ChatHistory.Turn turn : turns) {
+            String role = turn.role() == null
+                    ? "assistant"
+                    : turn.role().trim().toLowerCase(Locale.ROOT);
+            String label = switch (role) {
+                case "user" -> renderer.cyan("You:");
+                case "assistant" -> renderer.green("Assistant:");
+                case "system" -> renderer.dim("System:");
+                case "tool", "tool_result" -> renderer.yellow("Tool:");
+                default -> renderer.dim(role + ":");
+            };
+            sink.accept(label);
+
+            String content = turn.content();
+            if (content != null && !content.isBlank()) {
+                String rendered = ascii.renderMarkdown(content);
+                for (String line : rendered.split("\\n", -1)) {
+                    sink.accept("  " + line);
+                }
+            }
+            sink.accept("");
+        }
+        sink.accept(renderer.dim("─── end of previous conversation (" + turns.size() + " turns) ───"));
+        sink.accept("");
     }
 
     /**
@@ -124,11 +269,16 @@ public class SessionLifecycleManager {
      * availability to the user when resuming a session.
      */
     public void validateAndReportSubagentAvailability() {
+        validateAndReportSubagentAvailability(System.out::println);
+    }
+
+    private void validateAndReportSubagentAvailability(Consumer<String> output) {
+        Consumer<String> sink = output != null ? output : ignored -> { };
         try {
             // Check if TaskTool is registered
             CliTool taskTool = toolRegistry.get("task");
             if (taskTool == null) {
-                System.out.println(renderer.warn("  ⚠ Subagent delegation (task tool) not available"));
+                sink.accept(renderer.warn("  ⚠ Subagent delegation (task tool) not available"));
                 return;
             }
 
@@ -136,23 +286,23 @@ public class SessionLifecycleManager {
             if (taskTool instanceof TaskTool) {
                 TaskTool task = (TaskTool) taskTool;
                 if (!task.isHealthy()) {
-                    System.out.println(renderer.warn("  ⚠ Subagent delegation tool is not properly configured"));
+                    sink.accept(renderer.warn("  ⚠ Subagent delegation tool is not properly configured"));
                     return;
                 }
             }
 
             // Check subagent registry health
             if (!agentRegistry.isSubagentDelegationHealthy()) {
-                System.out.println(renderer.warn("  ⚠ Subagent registry may not be properly configured"));
+                sink.accept(renderer.warn("  ⚠ Subagent registry may not be properly configured"));
             }
 
             // Report subagent availability
             String summary = agentRegistry.getSubagentSummary();
-            System.out.println(renderer.dim("  ✓ Subagent delegation enabled: " + summary));
+            sink.accept(renderer.dim("  ✓ Subagent delegation enabled: " + summary));
 
         } catch (Exception e) {
             // Non-fatal - subagents are optional, but log the issue
-            System.out.println(renderer.dim("  ⚠ Subagent validation skipped: " + e.getMessage()));
+            sink.accept(renderer.dim("  ⚠ Subagent validation skipped: " + e.getMessage()));
         }
     }
 
@@ -160,12 +310,18 @@ public class SessionLifecycleManager {
     // Session summary
     // ========================================================================
 
-    /**
-     * Prints comprehensive session summary on exit.
-     * Inspired by Claude Code /cost, Codex CLI stats, and Aider session metrics.
-     */
+    /** Prints live session statistics without changing registry lifecycle state. */
     public void printSessionSummary() {
-        java.time.Duration duration = sessionMetrics.getSessionDuration();
+        printSessionSummary(true, false);
+    }
+
+    /** Prints the final summary and marks the current process-owned row exited. */
+    void printSessionSummary(boolean includeResumeCommand) {
+        printSessionSummary(includeResumeCommand, true);
+    }
+
+    private void printSessionSummary(boolean includeResumeCommand, boolean endingSession) {
+        Duration duration = sessionMetrics.getSessionDuration();
         StringBuilder body = new StringBuilder();
 
         // Session info
@@ -176,7 +332,7 @@ public class SessionLifecycleManager {
         if (localMode && chatConfig != null) {
             body.append("  Provider:  ").append(chatConfig.getProvider()).append("/").append(chatConfig.getModel()).append("\n");
         }
-        body.append("  Agent:     ").append(repl.getAgentName());
+        body.append("  Agent:     ").append(localMode ? repl.getLocalAgentName() : repl.getAgentName());
         if (localMode) body.append(" (local)");
         body.append("\n");
         body.append("  RAG:       ").append(repl.isRagEnabled() ? "enabled" : "disabled").append("\n");
@@ -233,12 +389,23 @@ public class SessionLifecycleManager {
         }
 
         // Agentic
-        if (sessionMetrics.getAgenticSteps() > 0) {
+        if (sessionMetrics.getCompactionEvents() > 0) {
             body.append("\n").append(renderer.bold("Agentic")).append("\n");
-            body.append("  Steps:     ").append(sessionMetrics.getAgenticSteps()).append("\n");
-            if (sessionMetrics.getCompactionEvents() > 0) {
-                body.append("  Compacts:  ").append(sessionMetrics.getCompactionEvents()).append("\n");
+            body.append("  Compacts:  ").append(sessionMetrics.getCompactionEvents());
+            if (sessionMetrics.getTotalTokensBeforeCompaction() > 0) {
+                body.append(" (saved ").append(formatNumber(sessionMetrics.getTotalTokensSavedByCompaction()))
+                    .append(" tokens, last ")
+                    .append(formatNumber(sessionMetrics.getLastCompactionBeforeTokens())).append(" → ")
+                    .append(formatNumber(sessionMetrics.getLastCompactionAfterTokens())).append(")");
             }
+            body.append("\n");
+        }
+
+        // Judge session
+        String judgeSummary = sessionMetrics.judgeTokenSummary();
+        if (!judgeSummary.isEmpty()) {
+            body.append("\n").append(renderer.bold("Judge")).append("\n");
+            body.append("  ").append(judgeSummary).append("\n");
         }
 
         // RAG
@@ -266,19 +433,27 @@ public class SessionLifecycleManager {
         body.append("\n").append(renderer.bold("Files")).append("\n");
         body.append("  Transcript: ").append(chatHistory.getTranscriptFile()).append("\n");
         body.append("  Metrics:    ").append(chatHistory.getTranscriptFile().resolveSibling(sessionId + ".metrics.json")).append("\n");
-        body.append("  Resume:     kompile chat --resume ").append(sessionId).append("\n");
+        if (includeResumeCommand) {
+            body.append("  Resume:     kompile chat --resume ").append(sessionId)
+                    .append(" --mode standard\n");
+        }
 
         System.out.println();
         System.out.println(ascii.panel("Session Summary", body.toString(), AsciiRenderer.ROUNDED, "cyan"));
         System.out.println();
 
-        // Also log summary to transcript
-        chatHistory.logSystem("Session ended — " + sessionMetrics.formatDuration(duration) +
-                ", " + sessionMetrics.getTotalTurns() + " turns" +
-                (sessionMetrics.hasActualTokenCounts() ?
-                        ", " + formatNumber(sessionMetrics.getTotalTokens()) + " tokens" :
-                        ", ~" + formatNumber(sessionMetrics.getEstimatedInputTokens() + sessionMetrics.getEstimatedOutputTokens()) + " est. tokens") +
-                (sessionMetrics.getTotalToolCalls() > 0 ? ", " + sessionMetrics.getTotalToolCalls() + " tool calls" : ""));
+        if (endingSession) {
+            chatHistory.logSystem("Session ended — " + sessionMetrics.formatDuration(duration) +
+                    ", " + sessionMetrics.getTotalTurns() + " turns" +
+                    (sessionMetrics.hasActualTokenCounts() ?
+                            ", " + formatNumber(sessionMetrics.getTotalTokens()) + " tokens" :
+                            ", ~" + formatNumber(sessionMetrics.getEstimatedInputTokens() + sessionMetrics.getEstimatedOutputTokens()) + " est. tokens") +
+                    (sessionMetrics.getTotalToolCalls() > 0 ? ", " + sessionMetrics.getTotalToolCalls() + " tool calls" : ""));
+
+            // Both run() and runHeadless() use this final-summary overload. Crashed
+            // sessions never reach it and remain running until dead-PID refresh.
+            markSessionExited();
+        }
     }
 
     public String formatNumber(long n) {
@@ -298,7 +473,7 @@ public class SessionLifecycleManager {
         System.out.println(ascii.panel("Kompile Main Menu",
                 "  1. Chat        - Continue this conversation\n" +
                 "  2. Passthrough - Launch external CLI agent (Claude, Codex, Qwen, etc.)\n" +
-                "  3. Resume      - Browse & resume past conversations\n" +
+                "  3. Resume      - Browse one or restore recent crashed conversations\n" +
                 "  4. Setup       - Reconfigure LLM provider settings\n" +
                 "  5. Back        - Return to chat",
                 AsciiRenderer.ROUNDED, "cyan"));
@@ -390,11 +565,49 @@ public class SessionLifecycleManager {
         }
     }
 
+    record MidSessionResumeRequest(String sessionId, Path workingDirectory, List<String> commandArgs) {
+        MidSessionResumeRequest {
+            commandArgs = List.copyOf(commandArgs);
+        }
+    }
+
     /**
      * Launch resume tool from within the chat REPL.
-     * Delegates to ResumeTool for browsing and resuming conversations.
+     * With no arguments, opens the interactive ResumeTool browser.
+     * With a session ID or CLI resume command (e.g. {@code <id>},
+     * {@code <id> --mode standard}, or {@code kompile chat --resume <id> --mode standard}),
+     * hands off cleanly in-place in the current terminal via {@link SessionRestartLauncher}.
      */
     public void launchResumeTool(String args) {
+        String trimmed = args == null ? "" : args.trim();
+        if (!trimmed.isEmpty()) {
+            if ("help".equalsIgnoreCase(trimmed) || "--help".equalsIgnoreCase(trimmed)
+                    || "-h".equalsIgnoreCase(trimmed)) {
+                printResumeUsage();
+                return;
+            }
+            try {
+                MidSessionResumeRequest request = parseMidSessionResumeRequest(
+                        trimmed, repl.getWorkingDirectory());
+                SessionRestartLauncher.LaunchResult result = SessionRestartLauncher.resumeSessionInPlace(
+                        request.sessionId(), request.workingDirectory(), request.commandArgs());
+                if (!result.started()) {
+                    System.out.println(renderer.red("  Could not resume session " + request.sessionId()
+                            + ": " + result.error()));
+                    return;
+                }
+                chatHistory.logSystem("Mid-session resume requested for " + request.sessionId()
+                        + "; handing off in place.");
+                System.out.println(renderer.cyan("  Resuming session " + request.sessionId()
+                        + " in the current terminal..."));
+                return;
+            } catch (IllegalArgumentException invalid) {
+                System.out.println(renderer.yellow("  " + invalid.getMessage()));
+                printResumeUsage();
+                return;
+            }
+        }
+
         try {
             System.out.println();
             System.out.println(renderer.dim("  Launching resume tool..."));
@@ -403,9 +616,9 @@ public class SessionLifecycleManager {
             System.out.println();
 
             // Create and execute ResumeTool
-            ai.kompile.cli.main.chat.tools.ResumeTool resumeTool = new ai.kompile.cli.main.chat.tools.ResumeTool();
+            ResumeTool resumeTool = new ResumeTool();
 
-            // Launch interactive browser (args are handled within the tool)
+            // Launch interactive browser
             resumeTool.runInteractiveBrowser();
 
             // Clean up terminal state after resume tool returns
@@ -423,6 +636,220 @@ public class SessionLifecycleManager {
         } catch (Exception e) {
             System.err.println("Error launching resume tool: " + e.getMessage());
             chatHistory.logSystem("Failed to launch resume tool: " + e.getMessage());
+        }
+    }
+
+    private void printResumeUsage() {
+        System.out.println(renderer.dim("  Usage: /resume                                        Browse past sessions"));
+        System.out.println(renderer.dim("         /resume <session-id> [--mode standard ...]     Resume a session in place"));
+        System.out.println(renderer.dim("         /resume --resume <session-id> --mode standard  Same flags as `kompile chat --resume`"));
+    }
+
+    /**
+     * Parse mid-session {@code /resume <args>} into a Kompile CLI subcommand suitable
+     * for {@link SessionRestartLauncher#resumeSessionInPlace}.
+     */
+    static MidSessionResumeRequest parseMidSessionResumeRequest(String rawArgs, Path defaultWorkingDirectory) {
+        List<String> tokens = tokenizeResumeArguments(rawArgs);
+        if (tokens.isEmpty()) {
+            throw new IllegalArgumentException("Session ID is required.");
+        }
+
+        int index = 0;
+        if ("kompile".equalsIgnoreCase(tokens.get(index))) {
+            index++;
+        }
+        String explicitSubcommand = null;
+        if (index < tokens.size() && ("chat".equalsIgnoreCase(tokens.get(index))
+                || "resume".equalsIgnoreCase(tokens.get(index)))) {
+            explicitSubcommand = tokens.get(index).toLowerCase(Locale.ROOT);
+            index++;
+        }
+
+        List<String> remaining = new ArrayList<>();
+        String targetSessionId = null;
+        boolean sawResumeFlag = false;
+        boolean sawSessionIdFlag = false;
+        Path workingDirectory = defaultWorkingDirectory;
+
+        for (int i = index; i < tokens.size(); i++) {
+            String token = tokens.get(i);
+            if (token.startsWith(SessionRestartLauncher.PARENT_PID_ARGUMENT)
+                    || token.startsWith(SessionRestartLauncher.SUPERVISOR_ARGUMENT)) {
+                throw new IllegalArgumentException("Internal restart flags cannot be passed to /resume.");
+            }
+            if ("--resume".equals(token) || "-r".equals(token)) {
+                if (i + 1 >= tokens.size() || tokens.get(i + 1).startsWith("-")) {
+                    throw new IllegalArgumentException("Missing session ID after " + token + ".");
+                }
+                targetSessionId = tokens.get(++i);
+                sawResumeFlag = true;
+                remaining.add("--resume");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if (token.startsWith("--resume=")) {
+                targetSessionId = token.substring("--resume=".length()).trim();
+                if (targetSessionId.isEmpty()) {
+                    throw new IllegalArgumentException("Missing session ID after --resume=.");
+                }
+                sawResumeFlag = true;
+                remaining.add("--resume");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if ("--session-id".equals(token) || "-s".equals(token)) {
+                if (i + 1 >= tokens.size() || tokens.get(i + 1).startsWith("-")) {
+                    throw new IllegalArgumentException("Missing session ID after " + token + ".");
+                }
+                targetSessionId = tokens.get(++i);
+                sawSessionIdFlag = true;
+                remaining.add("--session-id");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if (token.startsWith("--session-id=")) {
+                targetSessionId = token.substring("--session-id=".length()).trim();
+                if (targetSessionId.isEmpty()) {
+                    throw new IllegalArgumentException("Missing session ID after --session-id=.");
+                }
+                sawSessionIdFlag = true;
+                remaining.add("--session-id");
+                remaining.add(targetSessionId);
+                continue;
+            }
+            if ("--working-dir".equals(token)) {
+                if (i + 1 >= tokens.size() || tokens.get(i + 1).startsWith("-")) {
+                    throw new IllegalArgumentException("Missing path after --working-dir.");
+                }
+                String dirArg = tokens.get(++i);
+                workingDirectory = resolveResumeWorkingDir(dirArg, defaultWorkingDirectory);
+                remaining.add("--working-dir");
+                remaining.add(workingDirectory.toString());
+                continue;
+            }
+            if (token.startsWith("--working-dir=")) {
+                String dirArg = token.substring("--working-dir=".length()).trim();
+                if (dirArg.isEmpty()) {
+                    throw new IllegalArgumentException("Missing path after --working-dir=.");
+                }
+                workingDirectory = resolveResumeWorkingDir(dirArg, defaultWorkingDirectory);
+                remaining.add("--working-dir");
+                remaining.add(workingDirectory.toString());
+                continue;
+            }
+            if (i == index && targetSessionId == null && !token.startsWith("-")) {
+                targetSessionId = token;
+                continue;
+            }
+            remaining.add(token);
+        }
+
+        if (targetSessionId == null || targetSessionId.isBlank()) {
+            throw new IllegalArgumentException("Session ID is required to resume.");
+        }
+
+        boolean useChatSubcommand;
+        if ("chat".equals(explicitSubcommand)) {
+            useChatSubcommand = true;
+        } else if ("resume".equals(explicitSubcommand) || sawSessionIdFlag) {
+            useChatSubcommand = false;
+        } else {
+            useChatSubcommand = sawResumeFlag || !remaining.isEmpty();
+        }
+
+        List<String> commandArgs = new ArrayList<>();
+        if (useChatSubcommand) {
+            commandArgs.add("chat");
+            if (!sawResumeFlag) {
+                commandArgs.add("--resume");
+                commandArgs.add(targetSessionId);
+            }
+            commandArgs.addAll(remaining);
+        } else {
+            commandArgs.add("resume");
+            if (!sawSessionIdFlag) {
+                commandArgs.add("--session-id");
+                commandArgs.add(targetSessionId);
+            }
+            commandArgs.addAll(remaining);
+        }
+        return new MidSessionResumeRequest(targetSessionId, workingDirectory, commandArgs);
+    }
+
+    private static Path resolveResumeWorkingDir(String rawPath, Path baseDirectory) {
+        try {
+            Path parsed = Path.of(rawPath);
+            if (!parsed.isAbsolute() && baseDirectory != null) {
+                parsed = baseDirectory.resolve(parsed);
+            }
+            return parsed.toAbsolutePath().normalize();
+        } catch (RuntimeException invalidPath) {
+            throw new IllegalArgumentException("Invalid --working-dir path: " + rawPath, invalidPath);
+        }
+    }
+
+    private static List<String> tokenizeResumeArguments(String raw) {
+        List<String> tokens = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        char quote = 0;
+        boolean escaping = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (escaping) {
+                current.append(ch);
+                escaping = false;
+                continue;
+            }
+            if (quote == 0 && ch == '\\') {
+                escaping = true;
+                continue;
+            }
+            if (quote != 0) {
+                if (ch == quote) {
+                    quote = 0;
+                } else {
+                    current.append(ch);
+                }
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (Character.isWhitespace(ch)) {
+                if (!current.isEmpty()) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                }
+                continue;
+            }
+            current.append(ch);
+        }
+        if (escaping || quote != 0) {
+            throw new IllegalArgumentException("Unclosed quote or escape in /resume arguments.");
+        }
+        if (!current.isEmpty()) {
+            tokens.add(current.toString());
+        }
+        return tokens;
+    }
+
+    /**
+     * Restore the configured number of recent exited or crash-detected chats
+     * directly from the standard chat REPL. The root CLI and in-chat command
+     * share one implementation and option set.
+     */
+    public void launchResumeAll(String args) {
+        try {
+            int exitCode = repl.executeResumeAll(args);
+            if (exitCode != 0) {
+                System.err.println("Resume-all exited with code " + exitCode);
+            }
+            chatHistory.logSystem("Resume-all command ended (exit: " + exitCode + ")");
+        } catch (RuntimeException e) {
+            System.err.println("Error restoring recent sessions: " + e.getMessage());
+            chatHistory.logSystem("Resume-all command failed: " + e.getMessage());
         }
     }
 

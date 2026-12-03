@@ -1,0 +1,688 @@
+<section class="processes-page">
+  <header class="page-header">
+    <div>
+      <h1>Processes &amp; Subagents</h1>
+      <p class="subtitle">
+        Live background commands, subagent runs, durable child transcripts, active agent sessions, and runtime limits.
+        <span *ngIf="workingDirectory" class="mono small"> · {{ workingDirectory }}</span>
+      </p>
+    </div>
+    <div class="header-actions">
+      <mat-slide-toggle [(ngModel)]="autoRefresh" (change)="toggleAutoRefresh()" color="primary">
+        Auto-refresh (5s)
+      </mat-slide-toggle>
+      <button mat-stroked-button type="button" (click)="runCleanup()" [disabled]="cleaningUp"
+        matTooltip="Evict stale coordination entries and dead instance records">
+        <mat-icon>cleaning_services</mat-icon>
+        {{ cleaningUp ? 'Cleaning…' : 'Evict stale' }}
+      </button>
+      <button mat-flat-button color="primary" type="button" (click)="refreshAll()" [disabled]="loading">
+        <mat-icon>refresh</mat-icon>
+        Refresh
+      </button>
+    </div>
+  </header>
+
+  <div class="kpi-strip">
+    <div class="kpi-pill" [class.kpi-active]="summary.runningProcesses > 0">
+      <span class="kpi-num">{{ summary.runningProcesses }}</span>
+      <span class="kpi-label">Running</span>
+    </div>
+    <div class="kpi-pill" [class.kpi-active]="summary.activeSubagents > 0">
+      <span class="kpi-num">{{ summary.activeSubagents }}</span>
+      <span class="kpi-label">Active Subagents</span>
+    </div>
+    <div class="kpi-pill">
+      <span class="kpi-num">{{ summary.activeAgents }}</span>
+      <span class="kpi-label">Agent Sessions</span>
+    </div>
+    <div class="kpi-pill">
+      <span class="kpi-num">{{ summary.monitoredCount }}</span>
+      <span class="kpi-label">Monitored</span>
+    </div>
+    <div class="kpi-pill">
+      <span class="kpi-num">{{ savedChildren.length }}</span>
+      <span class="kpi-label">Durable Children</span>
+    </div>
+    <div class="kpi-pill" [class.kpi-warn]="summary.failedProcesses > 0">
+      <span class="kpi-num">{{ summary.failedProcesses }}</span>
+      <span class="kpi-label">Failed</span>
+    </div>
+  </div>
+
+  <div *ngIf="error" class="error-banner" role="alert">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+    <button mat-icon-button type="button" (click)="error = ''" aria-label="Dismiss error">
+      <mat-icon>close</mat-icon>
+    </button>
+  </div>
+
+  <mat-tab-group [(selectedIndex)]="selectedTabIndex" (selectedIndexChange)="onTabChanged($event)">
+    <!-- ── TAB 1: PROCESSES & LIVE LOGS ──────────────────────────────────── -->
+    <mat-tab [label]="'Processes (' + summary.runningProcesses + '/' + summary.totalProcesses + ')'">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="toolbar-row">
+            <div class="filter-pills" role="group" aria-label="Filter by state">
+              <button *ngFor="let st of ['all', 'running', 'completed', 'failed', 'killed']"
+                type="button" class="pill-btn" [class.active]="stateFilter === st"
+                (click)="setStateFilter($any(st))">{{ st | titlecase }}</button>
+            </div>
+            <mat-form-field appearance="outline" class="compact-select">
+              <mat-label>Kind</mat-label>
+              <mat-select [ngModel]="kindFilter" (ngModelChange)="setKindFilter($event)">
+                <mat-option value="all">All kinds</mat-option>
+                <mat-option value="command">Commands</mat-option>
+                <mat-option value="subagent">Subagents</mat-option>
+                <mat-option value="watcher">Watchers</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline" class="grow-field">
+              <mat-label>Filter processes (ID, PID, command, session, agent)</mat-label>
+              <input matInput [(ngModel)]="searchQuery" placeholder="e.g. proc-001, mvn, subagent">
+            </mat-form-field>
+          </div>
+
+          <div *ngIf="loading" class="center-pad"><mat-spinner diameter="28"></mat-spinner></div>
+
+          <div *ngIf="!loading" class="split-pane">
+            <div class="pane-list" data-testid="process-list">
+              <div *ngIf="!filteredProcesses.length" class="empty-pad muted">
+                No processes match the current filters.
+              </div>
+              <div *ngFor="let proc of filteredProcesses; trackBy: trackProcess"
+                class="list-entry"
+                [class.selected]="selectedProcess?.id === proc.id && selectedProcess?.sessionId === proc.sessionId"
+                (click)="selectProcess(proc)">
+                <div class="row-title">
+                  <span class="state-dot" [ngClass]="'state-' + (proc.state || '').toLowerCase()">
+                    {{ stateIcon(proc.state) }}
+                  </span>
+                  <strong>{{ proc.id }}</strong>
+                  <span class="badge" [class.sub-badge]="proc.kind === 'subagent'">{{ proc.kind }}</span>
+                  <span class="badge muted-badge" *ngIf="proc.pid">PID {{ proc.pid }}</span>
+                  <span class="badge ok-badge" *ngIf="proc.monitored && isRunning(proc)">monitored</span>
+                </div>
+                <div class="entry-desc">{{ proc.description || proc.command }}</div>
+                <div class="muted small">
+                  {{ proc.state }}
+                  <span *ngIf="proc.durationMs != null"> · {{ formatDuration(proc.durationMs) }}</span>
+                  <span *ngIf="proc.exitCode != null"> · exit {{ proc.exitCode }}</span>
+                  <span *ngIf="proc.agentName || proc.sessionId"> · {{ proc.agentName || proc.sessionId }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="pane-reader" data-testid="process-inspector">
+              <div *ngIf="!selectedProcess" class="muted empty-pad">
+                Select a process on the left to inspect its metadata, telemetry, and live log tail.
+              </div>
+
+              <ng-container *ngIf="selectedProcess as proc">
+                <div class="inspector-head">
+                  <div>
+                    <div class="row-title">
+                      <span class="state-dot" [ngClass]="'state-' + (proc.state || '').toLowerCase()">
+                        {{ stateIcon(proc.state) }}
+                      </span>
+                      <strong>{{ proc.id }}</strong>
+                      <span class="badge" [class.sub-badge]="proc.kind === 'subagent'">{{ proc.kind }}</span>
+                      <span class="badge" [class.ok-badge]="proc.state === 'COMPLETED' || proc.alive"
+                        [class.warn-badge]="proc.state === 'FAILED' || proc.state === 'KILLED' || proc.state === 'LOST'">
+                        {{ proc.state }}
+                      </span>
+                    </div>
+                    <div class="small mono command-line">{{ proc.command }}</div>
+                  </div>
+
+                  <div class="row-actions">
+                    <mat-form-field appearance="outline" class="tail-select">
+                      <mat-label>Tail</mat-label>
+                      <mat-select [(ngModel)]="tailLines" (selectionChange)="loadLog(proc)">
+                        <mat-option [value]="100">100 lines</mat-option>
+                        <mat-option [value]="200">200 lines</mat-option>
+                        <mat-option [value]="500">500 lines</mat-option>
+                        <mat-option [value]="1000">1000 lines</mat-option>
+                      </mat-select>
+                    </mat-form-field>
+                    <button mat-stroked-button type="button" (click)="loadLog(proc)" [disabled]="loadingLog">
+                      <mat-icon>refresh</mat-icon> Log
+                    </button>
+                    <button mat-stroked-button color="primary" type="button" (click)="openProcessInLogBrowser(proc)"
+                      data-testid="open-in-log-browser-btn">
+                      <mat-icon>manage_search</mat-icon> Browse / Search
+                    </button>
+                    <button mat-stroked-button type="button" (click)="copyLog()" [disabled]="!selectedLog?.output">
+                      <mat-icon>content_copy</mat-icon>
+                    </button>
+                    <button mat-stroked-button color="warn" type="button"
+                      [disabled]="!isRunning(proc) || killing"
+                      (click)="requestKill(proc, false)" data-testid="kill-btn">
+                      <mat-icon>stop_circle</mat-icon> Stop
+                    </button>
+                    <button mat-flat-button color="warn" type="button"
+                      [disabled]="!isRunning(proc) || killing"
+                      (click)="requestKill(proc, true)" data-testid="force-kill-btn">
+                      <mat-icon>dangerous</mat-icon> Force Kill
+                    </button>
+                  </div>
+                </div>
+
+                <div *ngIf="confirmKillTarget && confirmKillTarget.id === proc.id" class="confirm-bar" role="alert">
+                  <span>
+                    {{ confirmKillTarget.force ? 'Force-kill (SIGKILL)' : 'Terminate (SIGTERM)' }}
+                    <strong>{{ proc.id }}</strong> (PID {{ proc.pid }})?
+                  </span>
+                  <div class="row-actions">
+                    <button mat-flat-button color="warn" type="button" (click)="confirmKill()" [disabled]="killing" data-testid="confirm-kill-btn">
+                      {{ killing ? 'Stopping…' : 'Confirm' }}
+                    </button>
+                    <button mat-stroked-button type="button" (click)="cancelKill()" [disabled]="killing">Cancel</button>
+                  </div>
+                </div>
+
+                <div class="meta-grid">
+                  <div><span class="muted">PID:</span> {{ proc.pid || '—' }} ({{ proc.alive ? 'alive' : 'exited' }})</div>
+                  <div><span class="muted">Session:</span> <span class="mono">{{ proc.sessionId || '—' }}</span></div>
+                  <div><span class="muted">Agent / Role:</span> {{ proc.agentName || '—' }}<span *ngIf="proc.roleName"> ({{ proc.roleName }})</span></div>
+                  <div><span class="muted">Duration:</span> {{ formatDuration(proc.durationMs) || '—' }}</div>
+                  <div><span class="muted">Exit code:</span> {{ proc.exitCode ?? '—' }}</div>
+                  <div><span class="muted">Resource / Lanes:</span> {{ proc.resourceClass || 'default' }} · {{ (proc.lanes || []).join(', ') || 'none' }}</div>
+                  <div class="span-2" *ngIf="proc.outputFile">
+                    <span class="muted">Log file:</span> <span class="mono small">{{ proc.outputFile }}</span>
+                    <span *ngIf="selectedLog?.fileBytes != null" class="muted small"> ({{ formatBytes(selectedLog?.fileBytes) }})</span>
+                  </div>
+                  <div class="span-2" *ngIf="proc.monitored">
+                    <span class="muted">Monitor:</span> {{ proc.monitorMessage || 'Agent wake-up armed on exit' }}
+                  </div>
+                </div>
+
+                <div *ngIf="detailEntries(proc).length" class="chip-row">
+                  <span *ngFor="let kv of detailEntries(proc)" class="badge muted-badge">
+                    {{ kv.key }}: {{ kv.value }}
+                  </span>
+                </div>
+
+                <div *ngIf="loadingLog" class="center-pad"><mat-spinner diameter="22"></mat-spinner></div>
+                <pre *ngIf="!loadingLog" class="log-viewer" data-testid="process-log-output">{{ selectedLog?.output || '(No output captured yet)' }}</pre>
+              </ng-container>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 2: SUBAGENTS ──────────────────────────────────────────────── -->
+    <mat-tab [label]="'Subagents (' + activeSubagentProcesses.length + ' active · ' + savedChildren.length + ' saved)'">
+      <div class="tab-body">
+        <div *ngIf="loadingSubagents" class="center-pad"><mat-spinner diameter="28"></mat-spinner></div>
+
+        <!-- Active Subagent Processes & Child Sessions -->
+        <mat-card class="section-card">
+          <div class="card-head">
+            <h2>Active &amp; Recent Subagent Runs ({{ activeSubagentProcesses.length }})</h2>
+            <button mat-stroked-button type="button" (click)="loadSubagents(false)" [disabled]="loadingSubagents">
+              <mat-icon>refresh</mat-icon> Refresh Subagents
+            </button>
+          </div>
+          <p *ngIf="!activeSubagentProcesses.length && !activeSubagentSessions.length" class="muted">
+            No active or recent subagent runs in this workspace.
+          </p>
+          <div class="item-list" *ngIf="activeSubagentProcesses.length">
+            <div *ngFor="let sp of activeSubagentProcesses; trackBy: trackProcess" class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <span class="state-dot" [ngClass]="'state-' + (sp.state || '').toLowerCase()">{{ stateIcon(sp.state) }}</span>
+                  <strong>{{ sp.id }}</strong>
+                  <span class="badge sub-badge">{{ sp.details?.['model'] || sp.agentName || 'subagent' }}</span>
+                  <span class="badge muted-badge">{{ sp.state }}</span>
+                  <span class="badge muted-badge" *ngIf="sp.durationMs != null">{{ formatDuration(sp.durationMs) }}</span>
+                </div>
+                <div class="small">{{ sp.description || sp.command }}</div>
+                <div class="muted small" *ngIf="sp.details?.['vendor'] || sp.details?.['input_tokens'] || sp.details?.['budget_pct']">
+                  <span *ngIf="sp.details?.['vendor']">{{ sp.details?.['vendor'] }}</span>
+                  <span *ngIf="sp.details?.['input_tokens']"> · ↑{{ sp.details?.['input_tokens'] }} in / ↓{{ sp.details?.['output_tokens'] || '?' }} out</span>
+                  <span *ngIf="sp.details?.['budget_pct']"> · budget {{ sp.details?.['budget_pct'] }}%</span>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="inspectProcessFromSubagents(sp)">
+                  <mat-icon>article</mat-icon> Inspect &amp; Log
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+
+        <!-- Saved Durable Child Conversations -->
+        <mat-card class="section-card">
+          <h2>Saved Durable Subagent Conversations ({{ savedChildren.length }})</h2>
+          <p class="muted small">Project-scoped durable child conversations with bounded plain-transcript history.</p>
+          <div *ngIf="!savedChildren.length" class="muted empty-pad">No saved durable child conversations in this project yet.</div>
+          <div *ngIf="savedChildren.length" class="split-pane">
+            <div class="pane-list">
+              <div *ngFor="let child of savedChildren" class="list-entry"
+                [class.selected]="selectedChild?.sessionId === child.sessionId"
+                (click)="openDurableChild(child)">
+                <div class="row-title">
+                  <strong>{{ child.name || child.sessionId }}</strong>
+                  <span class="badge sub-badge" *ngIf="child.agentType">{{ child.agentType }}</span>
+                  <span class="badge warn-badge" *ngIf="child.locked">busy</span>
+                </div>
+                <div class="muted small">
+                  {{ child.model || 'default model' }}
+                  <span *ngIf="child.lastActivity"> · {{ child.lastActivity }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="pane-reader">
+              <div *ngIf="loadingChild" class="center-pad"><mat-spinner diameter="24"></mat-spinner></div>
+              <div *ngIf="!loadingChild && !selectedChild" class="muted empty-pad">
+                Select a saved durable child to inspect its recent conversation turns and token breakdown.
+              </div>
+              <ng-container *ngIf="!loadingChild && selectedChild as sc">
+                <div class="inspector-head">
+                  <div>
+                    <strong>{{ sc.name || sc.sessionId }}</strong>
+                    <span class="muted small"> · {{ sc.agentType }} · {{ sc.model || 'model unknown' }}</span>
+                  </div>
+                  <span class="badge" [class.warn-badge]="sc.locked" [class.ok-badge]="!sc.locked">
+                    {{ sc.locked ? 'Busy / locked' : 'Idle' }}
+                  </span>
+                </div>
+                <div class="turns-box">
+                  <div *ngFor="let turn of sc.history" class="turn-card">
+                    <div class="small"><strong>{{ turn.role | uppercase }}</strong></div>
+                    <pre class="turn-pre">{{ turn.content }}</pre>
+                  </div>
+                  <div *ngIf="!sc.history.length" class="muted small">No plain user/assistant turns stored.</div>
+                </div>
+                <div *ngIf="sc.breakdown" class="breakdown-box">
+                  <h3>Token Breakdown</h3>
+                  <pre class="log-viewer">{{ sc.breakdown }}</pre>
+                </div>
+              </ng-container>
+            </div>
+          </div>
+        </mat-card>
+
+        <!-- Recent Subagent Token Breakdowns -->
+        <mat-card class="section-card">
+          <h2>Recent Subagent Token Breakdowns ({{ breakdowns.length }})</h2>
+          <p *ngIf="!breakdowns.length" class="muted">No project subagent breakdowns recorded yet.</p>
+          <div class="item-list" *ngIf="breakdowns.length">
+            <div *ngFor="let b of breakdowns" class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong class="mono">{{ b.id }}</strong>
+                  <span class="badge" *ngIf="b.label">{{ b.label }}</span>
+                  <span class="badge muted-badge">{{ b.route || b.model || 'route unknown' }}</span>
+                  <span class="badge warn-badge" *ngIf="b.stopReason">{{ b.stopReason }}</span>
+                </div>
+                <div class="muted small">
+                  {{ b.requestCount }} reqs · {{ b.eventCount }} events · ↑{{ formatTokens(b.inputTokens) }} in · ↓{{ formatTokens(b.outputTokens) }} out · {{ formatTokens(b.billedTokens) }} billed · {{ formatCost(b.costUsd) }}
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="openBreakdown(b.id)">
+                  <mat-icon>analytics</mat-icon> View Breakdown
+                </button>
+              </div>
+            </div>
+          </div>
+          <div *ngIf="loadingBreakdown" class="center-pad"><mat-spinner diameter="22"></mat-spinner></div>
+          <div *ngIf="!loadingBreakdown && selectedBreakdownReport" class="breakdown-box">
+            <div class="card-head">
+              <h3>Breakdown: {{ selectedBreakdownId }}</h3>
+              <button mat-button type="button" (click)="selectedBreakdownReport = ''">Close</button>
+            </div>
+            <pre class="log-viewer">{{ selectedBreakdownReport }}</pre>
+          </div>
+        </mat-card>
+
+        <!-- Registered Subagent Types Catalog -->
+        <mat-card class="section-card">
+          <h2>Available Subagent Types ({{ subagentTypes.length }})</h2>
+          <div class="catalog-grid">
+            <div *ngFor="let t of subagentTypes" class="catalog-card">
+              <div class="row-title">
+                <strong>{{ t.displayName || t.name }}</strong>
+                <span class="badge" [class.ok-badge]="t.custom" [class.muted-badge]="!t.custom">
+                  {{ t.custom ? 'custom' : 'built-in' }}
+                </span>
+                <span class="badge muted-badge" *ngIf="t.model || t.modelHint">{{ t.model || t.modelHint }}</span>
+              </div>
+              <p class="small muted">{{ t.description || 'No description.' }}</p>
+              <div class="small muted">
+                <span *ngIf="t.provider">Provider: {{ t.provider }} · </span>
+                <span *ngIf="t.tokenBudget">Budget: {{ formatTokens(t.tokenBudget) }} tok · </span>
+                <span *ngIf="t.canSpawnSubagents">Can spawn subagents</span>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 3: ACTIVE AGENTS & INSTANCES ──────────────────────────────── -->
+    <mat-tab [label]="'Agents & Instances (' + agents.length + ' · ' + instances.length + ')'">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <h2>Coordinated Agent Sessions ({{ agents.length }})</h2>
+          <p *ngIf="!agents.length" class="muted">No active coordinated agent sessions in this workspace.</p>
+          <div class="item-list" *ngIf="agents.length">
+            <div *ngFor="let ag of agents" class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <span class="state-dot" [class.state-running]="ag.alive" [class.state-failed]="!ag.alive">●</span>
+                  <strong>{{ ag.agentName || ag.sessionId }}</strong>
+                  <span class="badge muted-badge" *ngIf="ag.agentType">{{ ag.agentType }}</span>
+                  <span class="badge" *ngIf="ag.roleName">role: {{ ag.roleName }}</span>
+                  <span class="badge sub-badge" *ngIf="ag.depth > 0">child depth {{ ag.depth }}</span>
+                  <span class="badge ok-badge" *ngIf="ag.wakeBridge">wake-bridge</span>
+                </div>
+                <div class="small">{{ ag.task || '(no task description)' }}</div>
+                <div class="muted small mono">
+                  session={{ ag.sessionId }} · pid={{ ag.pid }} ({{ ag.alive ? 'alive' : 'dead' }})
+                  <span *ngIf="ag.parentSessionId"> · parent={{ ag.parentSessionId }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+
+        <mat-card class="section-card">
+          <h2>Registered Kompile Instances ({{ instances.length }})</h2>
+          <p *ngIf="!instances.length" class="muted">No registered Kompile daemon or app instances found.</p>
+          <div class="item-list" *ngIf="instances.length">
+            <div *ngFor="let inst of instances" class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <span class="state-dot" [class.state-running]="inst.alive" [class.state-failed]="!inst.alive">●</span>
+                  <strong>{{ inst.name }}</strong>
+                  <span class="badge">{{ inst.type }}</span>
+                  <span class="badge muted-badge" *ngIf="inst.port">port {{ inst.port }}</span>
+                  <span class="badge muted-badge">PID {{ inst.pid }}</span>
+                </div>
+                <div class="muted small mono">
+                  <span *ngIf="inst.url">{{ inst.url }} · </span>
+                  <span>{{ inst.projectDir || '(global)' }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 4: LIMITS & POLICY ────────────────────────────────────────── -->
+    <mat-tab label="Limits & Policy">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="card-head">
+            <div>
+              <h2>Global Background Process Limits (<code>/process-config global</code>)</h2>
+              <p class="muted small" *ngIf="processConfigPath">Stored in {{ processConfigPath }}</p>
+            </div>
+            <mat-slide-toggle [(ngModel)]="procEnabled" color="primary">Enforce limits</mat-slide-toggle>
+          </div>
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Max runtime (minutes, 0 = off)</mat-label>
+              <input matInput type="number" min="0" max="10080" [(ngModel)]="procMaxRuntimeMinutes">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Test timeout (minutes, 0 = off)</mat-label>
+              <input matInput type="number" min="0" max="10080" [(ngModel)]="procTestTimeoutMinutes">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Idle timeout (minutes, blank = inherit)</mat-label>
+              <input matInput [(ngModel)]="procIdleTimeoutMinutes" placeholder="inherit">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Max concurrent processes (0 = off)</mat-label>
+              <input matInput type="number" min="0" max="1000" [(ngModel)]="procMaxConcurrent">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Test command patterns (regex per line)</mat-label>
+              <textarea matInput rows="3" [(ngModel)]="procTestPatternsText"></textarea>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Excluded command patterns (regex per line)</mat-label>
+              <textarea matInput rows="3" [(ngModel)]="procExcludePatternsText"></textarea>
+            </mat-form-field>
+          </div>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" type="button" (click)="saveProcessConfig()"
+              [disabled]="savingProcessConfig" data-testid="save-process-config-btn">
+              <mat-icon>save</mat-icon> {{ savingProcessConfig ? 'Saving…' : 'Save Process Limits' }}
+            </button>
+          </div>
+        </mat-card>
+
+        <mat-card class="section-card">
+          <div class="card-head">
+            <div>
+              <h2>Subagent Concurrency &amp; Harness Budgets (<code>/subagent-config</code>)</h2>
+              <p class="muted small">Applies to newly spawned subagent children; preserves existing failover rungs and routes.</p>
+            </div>
+            <mat-slide-toggle [(ngModel)]="subFailoverEnabled" color="primary">Failover ladder</mat-slide-toggle>
+          </div>
+          <p *ngIf="subRoutesError" class="small warn-text">{{ subRoutesError }}</p>
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Max concurrent subagents (-1 = unlimited, 0 = disabled)</mat-label>
+              <input matInput type="number" min="-1" max="100" [(ngModel)]="subMaxConcurrent">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Default token budget per child</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="subDefaultTokenBudget">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Default context ceiling (tokens)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="subDefaultContextCeilingTok">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Default active model time limit (minutes)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="subDefaultWallClockMinutes">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Default session total token budget</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="subDefaultSessionTokenBudget">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Worker auto-resume grace (seconds)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="subWorkerResumeGraceSeconds">
+            </mat-form-field>
+            <mat-form-field appearance="outline" class="span-2">
+              <mat-label>Banned models for subagents (one per line)</mat-label>
+              <textarea matInput rows="3" [(ngModel)]="subBannedModelsText" placeholder="e.g. gpt-4o-mini"></textarea>
+            </mat-form-field>
+          </div>
+          <div class="form-actions">
+            <mat-checkbox [(ngModel)]="subWorkerAutoResume">Auto-resume interrupted workers</mat-checkbox>
+            <button mat-flat-button color="primary" type="button" (click)="saveSubagentConfig()"
+              [disabled]="savingSubagentConfig" data-testid="save-subagent-config-btn">
+              <mat-icon>save</mat-icon> {{ savingSubagentConfig ? 'Saving…' : 'Save Subagent Policy' }}
+            </button>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 5: PROCESS LOGS BROWSER ────────────────────────────────────── -->
+    <mat-tab [label]="'Process Logs' + (logListTotal > 0 ? ' (' + logListTotal + ')' : '')">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="toolbar-row">
+            <div class="filter-pills" role="group" aria-label="Filter log scope">
+              <button *ngFor="let sc of logScopeOptions" type="button" class="pill-btn"
+                [class.active]="logScope === sc.value" (click)="setLogScope(sc.value)">
+                {{ sc.label }}
+              </button>
+            </div>
+            <mat-form-field appearance="outline" class="grow-field">
+              <mat-label>Filter logs (filename, session, proc-NNN, command)</mat-label>
+              <input matInput [(ngModel)]="logListQuery" (keyup.enter)="loadBrowserLogs(true)"
+                placeholder="e.g. proc-034, peer-listener, build">
+            </mat-form-field>
+            <button mat-flat-button color="primary" type="button" (click)="loadBrowserLogs(true)" [disabled]="loadingLogsList">
+              <mat-icon>search</mat-icon> Search Logs
+            </button>
+          </div>
+
+          <div class="log-pager-bar">
+            <span class="muted small">{{ logListRangeLabel }}</span>
+            <div class="row-actions">
+              <button mat-stroked-button type="button" (click)="prevLogsPage()"
+                [disabled]="logListOffset <= 0 || loadingLogsList">Prev</button>
+              <button mat-stroked-button type="button" (click)="nextLogsPage()"
+                [disabled]="!logListHasMore || loadingLogsList">Next</button>
+            </div>
+          </div>
+
+          <div *ngIf="loadingLogsList" class="center-pad"><mat-spinner diameter="26"></mat-spinner></div>
+
+          <div *ngIf="!loadingLogsList" class="split-pane">
+            <div class="pane-list" data-testid="process-logs-list">
+              <div *ngIf="!browserLogs.length" class="empty-pad muted">
+                No process or runtime logs match the current scope/filter.
+              </div>
+              <div *ngFor="let entry of browserLogs; trackBy: trackBrowserLog"
+                class="list-entry"
+                [class.selected]="selectedBrowserLogId === entry.logId"
+                (click)="selectBrowserLog(entry)">
+                <div class="row-title">
+                  <strong class="mono">{{ entry.fileName }}</strong>
+                  <span class="badge muted-badge">{{ entry.scope }}</span>
+                  <span *ngIf="entry.state" class="badge"
+                    [class.ok-badge]="entry.state === 'COMPLETED' || entry.state === 'RUNNING'"
+                    [class.warn-badge]="entry.state === 'FAILED' || entry.state === 'KILLED'">
+                    {{ entry.state }}
+                  </span>
+                </div>
+                <div class="muted small mono" *ngIf="entry.sessionId">{{ entry.sessionId }}</div>
+                <div class="entry-desc" *ngIf="entry.description">{{ entry.description }}</div>
+                <div class="muted small">
+                  {{ formatBytes(entry.sizeBytes) }}
+                  <span *ngIf="entry.modifiedAt"> · {{ entry.modifiedAt | date:'short' }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="pane-reader" data-testid="process-logs-reader">
+              <div *ngIf="!selectedBrowserLogId" class="muted empty-pad">
+                Select a log on the left to tail, page by line offset, search, or regex-grep its contents.
+              </div>
+
+              <ng-container *ngIf="selectedBrowserLogId">
+                <div class="inspector-head">
+                  <div>
+                    <div class="row-title">
+                      <strong class="mono">{{ browserLogContent?.logId || selectedBrowserLogId }}</strong>
+                      <span *ngIf="browserLogContent?.scope" class="badge muted-badge">{{ browserLogContent?.scope }}</span>
+                      <span *ngIf="browserLogContent?.state" class="badge">{{ browserLogContent?.state }}</span>
+                    </div>
+                    <div class="muted small" *ngIf="browserLogContent">
+                      {{ formatBytes(browserLogContent.fileBytes) }} · {{ browserLogContent.totalLines }} total lines
+                      <span *ngIf="browserLogContent.returnedLines > 0">
+                        · showing lines {{ browserLogContent.startLine }}–{{ browserLogContent.endLine }}
+                      </span>
+                      <span *ngIf="browserLogContent.totalMatches != null">
+                        · {{ browserLogContent.totalMatches }} match(es)
+                      </span>
+                    </div>
+                  </div>
+                  <div class="row-actions">
+                    <button mat-stroked-button type="button" (click)="loadSelectedBrowserLog()" [disabled]="loadingBrowserLog">
+                      <mat-icon>refresh</mat-icon> Reload
+                    </button>
+                    <button mat-stroked-button type="button" (click)="copyBrowserLog()" [disabled]="!browserLogContent?.output">
+                      <mat-icon>content_copy</mat-icon>
+                    </button>
+                    <button mat-stroked-button type="button" (click)="downloadBrowserLog()" [disabled]="!browserLogContent?.output">
+                      <mat-icon>download</mat-icon>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="log-mode-bar">
+                  <div class="filter-pills" role="group" aria-label="Log read mode">
+                    <button type="button" class="pill-btn" [class.active]="logReadMode === 'tail'"
+                      (click)="setLogReadMode('tail')" data-testid="log-mode-tail">Tail</button>
+                    <button type="button" class="pill-btn" [class.active]="logReadMode === 'read'"
+                      (click)="setLogReadMode('read')" data-testid="log-mode-read">Page</button>
+                    <button type="button" class="pill-btn" [class.active]="logReadMode === 'search'"
+                      (click)="setLogReadMode('search')" data-testid="log-mode-search">Search</button>
+                    <button type="button" class="pill-btn" [class.active]="logReadMode === 'grep'"
+                      (click)="setLogReadMode('grep')" data-testid="log-mode-grep">Regex Grep</button>
+                  </div>
+
+                  <ng-container *ngIf="logReadMode === 'tail'">
+                    <mat-form-field appearance="outline" class="compact-select">
+                      <mat-label>Tail lines</mat-label>
+                      <mat-select [(ngModel)]="logReadTail" (selectionChange)="loadSelectedBrowserLog()">
+                        <mat-option [value]="100">100 lines</mat-option>
+                        <mat-option [value]="200">200 lines</mat-option>
+                        <mat-option [value]="500">500 lines</mat-option>
+                        <mat-option [value]="1000">1000 lines</mat-option>
+                      </mat-select>
+                    </mat-form-field>
+                  </ng-container>
+
+                  <ng-container *ngIf="logReadMode === 'read'">
+                    <mat-form-field appearance="outline" class="num-field">
+                      <mat-label>Start line</mat-label>
+                      <input matInput type="number" min="1" [(ngModel)]="logReadOffset" (keyup.enter)="loadSelectedBrowserLog()">
+                    </mat-form-field>
+                    <mat-form-field appearance="outline" class="compact-select">
+                      <mat-label>Page size</mat-label>
+                      <mat-select [(ngModel)]="logReadLimit" (selectionChange)="loadSelectedBrowserLog()">
+                        <mat-option [value]="100">100 lines</mat-option>
+                        <mat-option [value]="200">200 lines</mat-option>
+                        <mat-option [value]="500">500 lines</mat-option>
+                      </mat-select>
+                    </mat-form-field>
+                    <button mat-stroked-button type="button" (click)="prevLogLinesPage()"
+                      [disabled]="logReadOffset <= 1 || loadingBrowserLog">Prev Page</button>
+                    <button mat-stroked-button type="button" (click)="nextLogLinesPage()"
+                      [disabled]="!browserLogContent?.hasMore || loadingBrowserLog">Next Page</button>
+                    <button mat-flat-button color="primary" type="button" (click)="loadSelectedBrowserLog()"
+                      [disabled]="loadingBrowserLog">Go</button>
+                  </ng-container>
+
+                  <ng-container *ngIf="logReadMode === 'search' || logReadMode === 'grep'">
+                    <mat-form-field appearance="outline" class="grow-field">
+                      <mat-label>{{ logReadMode === 'search' ? 'Literal search text' : 'Java regex pattern' }}</mat-label>
+                      <input matInput [(ngModel)]="logSearchText" (keyup.enter)="loadSelectedBrowserLog()"
+                        [placeholder]="logReadMode === 'search' ? 'e.g. BUILD FAILURE' : 'e.g. ERROR|Exception'"
+                        data-testid="log-search-input">
+                    </mat-form-field>
+                    <mat-form-field appearance="outline" class="num-field">
+                      <mat-label>Context</mat-label>
+                      <mat-select [(ngModel)]="logContextLines">
+                        <mat-option [value]="0">0 lines</mat-option>
+                        <mat-option [value]="2">2 lines</mat-option>
+                        <mat-option [value]="5">5 lines</mat-option>
+                        <mat-option [value]="10">10 lines</mat-option>
+                      </mat-select>
+                    </mat-form-field>
+                    <mat-checkbox [(ngModel)]="logIgnoreCase">Ignore case</mat-checkbox>
+                    <button mat-flat-button color="primary" type="button" (click)="loadSelectedBrowserLog()"
+                      [disabled]="loadingBrowserLog" data-testid="log-search-submit">
+                      <mat-icon>search</mat-icon> Run
+                    </button>
+                  </ng-container>
+                </div>
+
+                <div *ngIf="loadingBrowserLog" class="center-pad"><mat-spinner diameter="22"></mat-spinner></div>
+                <pre *ngIf="!loadingBrowserLog" class="log-viewer" data-testid="process-logs-output">{{ browserLogContent?.output || '(No matching lines or empty log)' }}</pre>
+              </ng-container>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+  </mat-tab-group>
+</section>

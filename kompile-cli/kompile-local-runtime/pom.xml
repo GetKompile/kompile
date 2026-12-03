@@ -1,0 +1,221 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ~ Copyright 2026 Kompile Inc.
+  ~
+  ~ Licensed under the Apache License, Version 2.0 (the "License");
+  ~ you may not use this file except in compliance with the License.
+  ~ You may obtain a copy of the License at
+  ~
+  ~ http://www.apache.org/licenses/LICENSE-2.0
+  -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>ai.kompile</groupId>
+        <artifactId>kompile-cli</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>kompile-local-runtime</artifactId>
+    <packaging>jar</packaging>
+    <name>Kompile CLI - Local Runtime Companion</name>
+    <description>
+        Backend-coupled local runtime companion JAR for slim Kompile CLI installs.
+        Supplies the ND4J backend, dense SameDiff embeddings (kompile-embedding-anserini),
+        portable knowledge graph reasoning and learning (kompile-graph-reasoning,
+        kompile-app-subprocess-learning), document/source loaders, pipelines, and model manager.
+        Placed at lib/kompile-local-runtime.jar so bin/kompile appends it automatically.
+    </description>
+
+    <dependencies>
+        <!-- Slim harness is provided by lib/kompile-cli.jar at runtime; used in tests to prove
+             combined harness + local-runtime restores full local capabilities. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-harness</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Heavy local runtime modules (exact complement of kompile-cli-harness exclusions) -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-graph-reasoning</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-learning</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-pipelines-framework-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-pipelines-framework-core</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-pipelines-framework-runtime</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-pipeline-serving</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-model-manager</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-core</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-embedding-anserini</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-crawl-graph</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- Document & external source loaders -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <version>3.0.4</version>
+            <exclusions>
+                <exclusion><groupId>commons-logging</groupId><artifactId>commons-logging</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-excel</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-web</artifactId><version>${project.version}</version></dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-pdf-extended</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>commons-logging</groupId><artifactId>commons-logging</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-erp</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-jira</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-reddit</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-notion</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-confluence</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-slack</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-discord</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-email-imap</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-gmail</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-gdocs</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-gdrive</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-google-workspace</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-onedrive</artifactId><version>${project.version}</version></dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-mail</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>org.eclipse.angus</groupId><artifactId>jakarta.mail</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-microsoft</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>commons-logging</groupId><artifactId>commons-logging</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-email-inbox</artifactId><version>${project.version}</version></dependency>
+
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+            <version>6.1.6</version>
+        </dependency>
+
+        <!-- ND4J compute backend for the selected lane -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>nd4j-common</artifactId>
+            <version>${nd4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>${nd4j.backend}</artifactId>
+            <version>${nd4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>${nd4j.native.backend}</artifactId>
+            <version>${nd4j.version}</version>
+            <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-api</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-engine</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <configuration>
+                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                    <filters>
+                        <filter>
+                            <artifact>*:*</artifact>
+                            <excludes>
+                                <exclude>org/datanucleus/**</exclude>
+                                <exclude>lib/arm64-v8a/**</exclude>
+                                <exclude>lib/x86_64/**</exclude>
+                                <exclude>META-INF/*.SF</exclude>
+                                <exclude>META-INF/*.DSA</exclude>
+                                <exclude>META-INF/*.RSA</exclude>
+                            </excludes>
+                        </filter>
+                    </filters>
+                </configuration>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
+                                    <resource>reference.conf</resource>
+                                </transformer>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

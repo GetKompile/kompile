@@ -1,37 +1,71 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Kompile release pipeline
 #
-# Builds the cross-platform `kompile` CLI as a GraalVM native image, packages it
-# into the canonical distribution archive, generates a SHA-256 checksum, and
-# publishes a GitHub Release. The published archives are exactly what
-# `install.sh` (curl -fsSL https://get.kompile.ai/install.sh | bash) downloads.
+# Publishes both execution forms without paying AOT runner costs for the JVM tier:
+# cross-platform GraalVM CLI images and complete JVM distributions built with
+# `build-dist.sh --jars-only`. Both use the canonical distribution builder,
+# include SHA-256 checksums, and are attached to one GitHub Release. ZIP is the
+# primary release artifact; the AOT and Linux x64 JVM jobs also publish tar.gz
+# for installer compatibility.
+#
+# Every job runs on GitHub Actions on GitHub-hosted runners. Each job's first
+# step fails when runner.environment is not github-hosted, whatever label a
+# runner variable names. The release/aws VM farm never builds or publishes
+# these assets.
+#
+# GitHub Releases is the download source. Once the release job has published,
+# mirror-r2 (mirror-release-to-r2.yml) copies every asset and a manifest.json to
+# Cloudflare R2 at dl4j-cache/kompile/releases/<version>/.
 #
 # Archive naming (must match install.sh + docs/getting-started/installation.md):
-#   kompile-dist-<version>-<variant>-<os>-<arch>.<ext>
+#   kompile-dist-<version>-<variant>-<os>-<arch>.zip
+#   kompile-dist-<version>-<variant>-<os>-<arch>.tar.gz
 #     os   ∈ { linux, macosx, windows }
 #     arch ∈ { x86_64, arm64 }
-#     ext  =  tar.gz (linux/macOS) | zip (windows)
 #
 # ⚠️  RUNNER SIZING — READ THIS FIRST
-#   The CLI native-image build passes `-J-Xmx18g`
-#   (kompile-cli/kompile-cli-main/pom.xml). It will OOM on standard GitHub-hosted
-#   runners (16 GB). Point the `runner` matrix values at machines with ≥ 32 GB RAM
-#   (GitHub "larger runners" or self-hosted) by setting these repository variables
-#   (Settings -> Secrets and variables -> Actions -> Variables):
-#       KOMPILE_LINUX_X64_RUNNER     (default: ubuntu-latest)
-#       KOMPILE_MACOS_ARM64_RUNNER   (default: macos-14)
-#       KOMPILE_WINDOWS_X64_RUNNER   (default: windows-latest)
-#       KOMPILE_RELEASE_RUNNER       (default: ubuntu-latest; lightweight, no native build)
-#   Until you set them, the defaults run on standard hosted runners and the native
-#   build step is expected to OOM.
+#   Java and AOT builds intentionally use separate runner variables. The JVM build
+#   is suitable for a standard runner. Optimized CLI AOT completed without OOM on
+#   all three standard GitHub-hosted runners: Linux x64 peaked at 9.82 GB on
+#   15.61 GB physical RAM; Windows x64 peaked at 13.06 GB on 15.99 GB; macOS ARM64
+#   peaked at 3.32 GB on the 7 GB M1 runner. The capacity gate asks 32 GB of any
+#   platform without such a measurement.
+#   Configure these repository variables (Settings -> Secrets and variables ->
+#   Actions -> Variables):
+#       KOMPILE_JAVA_RUNNER             (default: ubuntu-22.04; JVM build + smoke)
+#       KOMPILE_AOT_LINUX_X64_RUNNER    (legacy fallback: KOMPILE_LINUX_X64_RUNNER)
+#       KOMPILE_AOT_MACOS_ARM64_RUNNER  (legacy fallback: KOMPILE_MACOS_ARM64_RUNNER)
+#       KOMPILE_AOT_WINDOWS_X64_RUNNER  (legacy fallback: KOMPILE_WINDOWS_X64_RUNNER)
+#       KOMPILE_RELEASE_RUNNER          (default: ubuntu-22.04; lightweight publisher)
+#       DL4J_MAVEN_REPOSITORY_URL    (optional repository containing the matching DL4J build)
+#       DL4J_MAVEN_REPOSITORY_ID     (default: dl4j-release)
+#       DL4J_VERSION                 (optional published DL4J version; defaults to the POM)
+#   All three AOT platforms can use their standard hosted defaults. Windows x64 has
+#   the least headroom (about 3 GB), so point KOMPILE_AOT_WINDOWS_X64_RUNNER at a
+#   larger GitHub-hosted label if its native-image step starts running out of memory.
+#   The cross-platform JVM matrix uses the fixed GitHub-hosted labels in
+#   build-java-distributions.yml.
 #
 # Variants:
-#   This workflow builds the `cli-only` variant (just the `kompile` binary; the
-#   app-main backend is fetched on demand at runtime via `kompile install
-#   kompile-app`). The heavier `hosted` variant (CLI + the ~1.9 GB app-main
-#   native image, ~22 min) and GPU variants (`cuda`, `amd-zluda`) need a
-#   dedicated/self-hosted runner — see the commented `build-hosted` job at the
-#   bottom for the template.
+#   Tag pushes publish AOT `cli-only` archives (linux-x86_64, macosx-arm64,
+#   windows-x86_64), the smoke-tested Linux x64 JVM `full` archive with its
+#   standalone JARs (full-dist-linux), and JVM `full` ZIPs for linux-arm64,
+#   macosx-arm64 and windows-x86_64 (build-java-distributions.yml). A JVM
+#   `full` archive bundles the CLI/service JARs and a Java runtime. The release
+#   job refuses to publish when two builds produce the same asset name.
+#   Native CPU/GPU service variants are not built here. When they are added they
+#   build through build-dist.sh on GitHub-hosted runners and publish through the
+#   same release job.
+#
+# Per-classifier JVM distributions:
+#   A dispatch with java_variants (comma-separated classifiers from
+#   release/github/java-matrix.json, or all) builds one JVM distribution per
+#   classifier and uploads it to R2 under
+#   dl4j-cache/kompile/releases/<version>/java/ (java-variants). They replace the
+#   JVM platform archives for that run and are never published, so such a
+#   dispatch needs publish=false; execution still decides whether AOT images
+#   build. GitHub dispatches only workflows on the default branch, and this is
+#   the dispatchable entry point for build-java-distributions.yml.
 # ──────────────────────────────────────────────────────────────────────────────
 name: release
 
@@ -45,54 +79,286 @@ on:
         description: 'Version to build (without leading v), e.g. 0.1.0'
         required: true
         default: '0.0.0-dev'
+      execution:
+        description: 'Execution form to build'
+        required: true
+        type: choice
+        options:
+          - java
+          - native
+          - both
+        default: java
+      distribution:
+        description: 'Distribution shape to build'
+        required: true
+        type: choice
+        options:
+          - cli
+          - cli-harness
+          - local-runtime
+          - full
+          - both
+        default: cli
+      platforms:
+        description: 'Comma-separated Java platform ids'
+        required: true
+        type: string
+        default: 'linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64'
+      java_variants:
+        description: 'Comma-separated DL4J release classifiers, or all: one JVM distribution each, to R2 only, instead of the JVM platform archives'
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: 'Create/update v<version> from the selected branch commit'
+        required: true
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark a manually published release as a prerelease'
+        required: true
+        type: boolean
+        default: true
+      allow_constrained_aot:
+        description: 'Allow a manual AOT trial below the platform memory floor'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: write          # needed to create the GitHub Release
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
   cancel-in-progress: false
 
 env:
   GRAALVM_JAVA_VERSION: '21'
+  DL4J_MAVEN_REPOSITORY_URL: ${{ vars.DL4J_MAVEN_REPOSITORY_URL || 'https://central.sonatype.com/repository/maven-snapshots/' }}
+  DL4J_MAVEN_REPOSITORY_ID: ${{ vars.DL4J_MAVEN_REPOSITORY_ID || 'dl4j-release' }}
+  ND4J_VERSION: ${{ vars.DL4J_VERSION || '1.0.0-SNAPSHOT' }}
 
 jobs:
+  plan:
+    name: Plan release builds
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      native_variant: ${{ steps.plan.outputs.native_variant }}
+      java_distribution: ${{ steps.plan.outputs.java_distribution }}
+      java_platforms: ${{ steps.plan.outputs.java_platforms }}
+      java_variants: ${{ steps.plan.outputs.java_variants }}
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Resolve version and JVM matrix
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_EXECUTION: ${{ inputs.execution }}
+          INPUT_DISTRIBUTION: ${{ inputs.distribution }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_JAVA_VARIANTS: ${{ inputs.java_variants }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          JAVA_DISTRIBUTION=""
+          JAVA_PLATFORMS=""
+          JAVA_VARIANTS=""
+          NATIVE_VARIANT="cli-only"
+          if [ "${EVENT_NAME}" = "push" ]; then
+            VERSION="${REF_NAME#v}"
+            # full-dist-linux owns linux-x86_64 (smoke test + standalone JARs);
+            # the JVM matrix covers every other supported platform.
+            JAVA_DISTRIBUTION=full
+            JAVA_PLATFORMS=linux-arm64,windows-x86_64,macosx-arm64
+          else
+            VERSION="${INPUT_VERSION}"
+            if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ]; then
+              NATIVE_VARIANT="cli-harness"
+            fi
+            if [ "${INPUT_DISTRIBUTION}" = "local-runtime" ] && [ "${INPUT_EXECUTION}" != "java" ]; then
+              echo "ERROR: distribution=local-runtime is a JVM companion overlay; dispatch it with execution=java." >&2
+              exit 2
+            fi
+            JAVA_VARIANTS="${INPUT_JAVA_VARIANTS//[[:space:]]/}"
+            if [ -n "${JAVA_VARIANTS}" ]; then
+              # Per-classifier distributions go to R2 in place of the JVM
+              # platform archives, so a release would have no JVM archive.
+              if [[ ! "${JAVA_VARIANTS}" =~ ^[A-Za-z0-9._,-]+$ ]]; then
+                echo "ERROR: invalid java_variants: ${JAVA_VARIANTS}" >&2
+                exit 2
+              fi
+              if [ "${INPUT_PUBLISH}" = "true" ]; then
+                echo "ERROR: java_variants builds distributions into R2 only; dispatch it with publish=false." >&2
+                exit 2
+              fi
+            elif [ "${INPUT_EXECUTION}" = "java" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
+              JAVA_DISTRIBUTION="${INPUT_DISTRIBUTION}"
+              if [ "${INPUT_DISTRIBUTION}" = "cli-harness" ] && [ "${INPUT_EXECUTION}" = "both" ]; then
+                # Portable cli-harness-any.zip coexists with platform native cli-harness-<os>-<arch>.zip
+                JAVA_PLATFORMS="any"
+              else
+                JAVA_PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
+              fi
+              if [ -z "${JAVA_PLATFORMS}" ]; then
+                echo "ERROR: execution=${INPUT_EXECUTION} needs at least one platform." >&2
+                exit 2
+              fi
+            fi
+            # JVM and AOT cli-only archives share one file name per platform.
+            if [ "${INPUT_PUBLISH}" = "true" ] && [ "${INPUT_EXECUTION}" = "both" ] \
+                && [ "${INPUT_DISTRIBUTION}" != "full" ] && [ "${INPUT_DISTRIBUTION}" != "cli-harness" ]; then
+              echo "ERROR: execution=both with distribution=${INPUT_DISTRIBUTION} builds JVM and AOT cli-only archives under the same names." >&2
+              echo "A release carries one cli-only archive per platform: publish with distribution=full, cli-harness, or with execution=java or native alone." >&2
+              exit 2
+            fi
+          fi
+          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Invalid release version: ${VERSION}" >&2
+            exit 2
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "native_variant=${NATIVE_VARIANT}"
+            echo "java_distribution=${JAVA_DISTRIBUTION}"
+            echo "java_platforms=${JAVA_PLATFORMS}"
+            echo "java_variants=${JAVA_VARIANTS}"
+          } >> "$GITHUB_OUTPUT"
+          if [ -n "${JAVA_VARIANTS}" ]; then
+            echo "Release ${VERSION}: JVM distributions for ${JAVA_VARIANTS} to R2"
+          else
+            echo "Release ${VERSION}: JVM ${JAVA_DISTRIBUTION:-none} on ${JAVA_PLATFORMS:-no platforms}"
+          fi
+
+  java-distributions:
+    name: Java distributions
+    needs: plan
+    if: needs.plan.outputs.java_platforms != ''
+    uses: ./.github/workflows/build-java-distributions.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      distribution: ${{ needs.plan.outputs.java_distribution }}
+      platforms: ${{ needs.plan.outputs.java_platforms }}
+    secrets:
+      DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}
+      DL4J_MAVEN_PASSWORD: ${{ secrets.DL4J_MAVEN_PASSWORD }}
+
+  # R2 only: the release job neither needs nor publishes these.
+  java-variants:
+    name: Java distributions per classifier
+    needs: plan
+    if: needs.plan.outputs.java_variants != ''
+    uses: ./.github/workflows/build-java-distributions.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      variants: ${{ needs.plan.outputs.java_variants }}
+      upload_r2: true
+    secrets:
+      DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}
+      DL4J_MAVEN_PASSWORD: ${{ secrets.DL4J_MAVEN_PASSWORD }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
   build:
-    name: build ${{ matrix.variant }} (${{ matrix.os_id }}-${{ matrix.arch }})
+    name: build ${{ needs.plan.outputs.native_variant }} (${{ matrix.os_id }}-${{ matrix.arch }})
+    needs: plan
+    if: github.event_name == 'push' || inputs.execution == 'native' || inputs.execution == 'both'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # `runner` resolves from a repo variable, falling back to a hosted runner.
-          # Set the variables (see header) to ≥ 32 GB / self-hosted labels.
-          - runner: ${{ vars.KOMPILE_LINUX_X64_RUNNER || 'ubuntu-latest' }}
+          # AOT runners resolve independently from the standard JVM runner. The
+          # legacy variables remain fallbacks while repositories migrate.
+          - runner: ${{ vars.KOMPILE_AOT_LINUX_X64_RUNNER || vars.KOMPILE_LINUX_X64_RUNNER || 'ubuntu-latest' }}
             os_id: linux
             arch: x86_64
-            variant: cli-only
-            ext: tar.gz
-          - runner: ${{ vars.KOMPILE_MACOS_ARM64_RUNNER || 'macos-14' }}   # Apple Silicon
+          - runner: ${{ vars.KOMPILE_AOT_MACOS_ARM64_RUNNER || vars.KOMPILE_MACOS_ARM64_RUNNER || 'macos-15' }}   # Apple Silicon
             os_id: macosx
             arch: arm64
-            variant: cli-only
-            ext: tar.gz
-          - runner: ${{ vars.KOMPILE_WINDOWS_X64_RUNNER || 'windows-latest' }}
+          - runner: ${{ vars.KOMPILE_AOT_WINDOWS_X64_RUNNER || vars.KOMPILE_WINDOWS_X64_RUNNER || 'windows-latest' }}
             os_id: windows
             arch: x86_64
-            variant: cli-only
-            ext: zip
           # Enable once you have arm64 Linux runners:
           # - runner: ubuntu-24.04-arm
           #   os_id: linux
           #   arch: arm64
-          #   variant: cli-only
-          #   ext: tar.gz
 
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Select requested native platform
+        id: platform
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            SELECTED=true
+          else
+            REQUESTED=",${{ inputs.platforms }},"
+            REQUESTED="${REQUESTED//[[:space:]]/}"
+            CANDIDATE=",${{ matrix.os_id }}-${{ matrix.arch }},"
+            if [[ "${REQUESTED}" == *"${CANDIDATE}"* ]]; then
+              SELECTED=true
+            else
+              SELECTED=false
+            fi
+          fi
+          echo "selected=${SELECTED}" >> "$GITHUB_OUTPUT"
+          echo "Native platform ${{ matrix.os_id }}-${{ matrix.arch }} selected: ${SELECTED}"
+
+      - name: Verify AOT runner capacity
+        if: steps.platform.outputs.selected == 'true'
+        shell: bash
+        run: |
+          TOTAL_GIB="$(node -e "console.log(Math.floor(require('os').totalmem() / 1024 / 1024 / 1024))")"
+          MIN_GIB=30
+          EXPECTED_GIB=32
+          case "${{ matrix.os_id }}-${{ matrix.arch }}" in
+            linux-x86_64|windows-x86_64)
+              MIN_GIB=15
+              EXPECTED_GIB=16
+              ;;
+            macosx-arm64)
+              MIN_GIB=7
+              EXPECTED_GIB=7
+              ;;
+          esac
+          echo "AOT runner memory: ${TOTAL_GIB} GiB (expected ${EXPECTED_GIB} GiB)"
+          if [ "${TOTAL_GIB}" -lt "${MIN_GIB}" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
+                && [ "${{ inputs.allow_constrained_aot }}" = "true" ]; then
+              echo "::warning::Running an explicitly requested constrained AOT trial below ${EXPECTED_GIB} GiB; the job may OOM."
+            else
+              echo "ERROR: ${{ matrix.os_id }}-${{ matrix.arch }} AOT builds require at least ${EXPECTED_GIB} GiB RAM." >&2
+              echo "Configure the matching KOMPILE_AOT_*_RUNNER repository variable or explicitly allow a constrained manual trial." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Enable Windows long paths
+        if: steps.platform.outputs.selected == 'true' && matrix.os_id == 'windows'
+        shell: powershell
+        run: git config --global core.longpaths true
+
       - name: Checkout
+        id: checkout
+        if: steps.platform.outputs.selected == 'true'
         uses: actions/checkout@v4
 
       - name: Set up GraalVM ${{ env.GRAALVM_JAVA_VERSION }}
+        if: steps.platform.outputs.selected == 'true'
         uses: graalvm/setup-graalvm@v1
         with:
           java-version: ${{ env.GRAALVM_JAVA_VERSION }}
@@ -100,6 +366,248 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           native-image-job-reports: 'true'
           cache: 'maven'
+
+      - name: Drop snapshots and Kompile artifacts from the restored Maven cache
+        if: steps.platform.outputs.selected == 'true'
+        uses: ./.github/actions/prune-maven-cache
+
+      - name: Cache npm packages for Kompile App UI
+        if: steps.platform.outputs.selected == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+
+      - name: Resolve version
+        id: ver
+        if: steps.platform.outputs.selected == 'true'
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="${{ github.event.inputs.version }}"
+          fi
+          if [[ ! "${V}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Invalid release version: ${V}" >&2
+            exit 2
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "Building version ${V}"
+
+      - name: Set reactor release version
+        if: steps.platform.outputs.selected == 'true'
+        shell: bash
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          mvn -B -ntp org.codehaus.mojo:versions-maven-plugin:2.18.0:set \
+            -DnewVersion="${VERSION}" \
+            -DprocessAllModules=true \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=project.version \
+            -DnewVersion="${VERSION}" \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=anserini.version \
+            -DnewVersion="${VERSION}" \
+            -DgenerateBackupPoms=false
+
+      - name: Install CLI Java reactor
+        if: steps.platform.outputs.selected == 'true'
+        shell: bash
+        # Applying -Dkompile.dist to -am would activate every upstream native
+        # profile and AOT-build unrelated pipeline/service images before the CLI.
+        env:
+          VARIANT: ${{ needs.plan.outputs.native_variant }}
+          # Skip E2E browser binaries (Cypress/Playwright) and audit chatter during release packaging;
+          # use IPv4-first + bounded sockets to prevent Node/npm EIDLETIMEOUT on macOS runners.
+          CYPRESS_INSTALL_BINARY: "0"
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+          npm_config_audit: "false"
+          npm_config_fund: "false"
+          npm_config_prefer_offline: "true"
+          NODE_OPTIONS: --dns-result-order=ipv4first
+          npm_config_fetch_retries: "5"
+          npm_config_fetch_retry_mintimeout: "20000"
+          npm_config_fetch_retry_maxtimeout: "120000"
+          npm_config_maxsockets: "5"
+        run: |
+          if [ "${VARIANT}" = "cli-harness" ]; then
+            mvn -B -ntp -DskipTests -Dkompile.skip.nd4j.backend=true \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
+              -pl :kompile-cli-harness,:kompile-app-chat-harness,:kompile-cli-remote -am \
+              clean install
+          else
+            mvn -B -ntp -DskipTests \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
+              -pl kompile-cli/kompile-cli-main -am \
+              clean install
+          fi
+
+      - name: Test Windows direct-provider model discovery
+        if: steps.platform.outputs.selected == 'true' && matrix.os_id == 'windows' && needs.plan.outputs.native_variant != 'cli-harness'
+        shell: bash
+        run: |
+          mvn -B -ntp -pl :kompile-cli-main \
+            -Dnd4j.version="${ND4J_VERSION}" \
+            -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
+            -Dtest=ModelDiscoveryHttpTest,SetupWizardRuntimeTest \
+            -Dsurefire.failIfNoSpecifiedTests=false \
+            test
+
+      - name: Build CLI native image
+        if: steps.platform.outputs.selected == 'true'
+        shell: bash
+        # Activate the native profile only in the target CLI/chat module, matching build-dist.sh.
+        # GitHub macos-15 runners have 7 GiB RAM; cap native-image heap to 5g there so AOT stays
+        # in physical memory instead of swap-thrashing with the default 12g/18g desktop limits.
+        env:
+          VARIANT: ${{ needs.plan.outputs.native_variant }}
+          NATIVE_XMX_ARGS: ${{ matrix.os_id == 'macos' && '-Dkompile.native.xmx=5g -Dkompile.cli.native.xmx=5g' || '' }}
+        run: |
+          if [ "${VARIANT}" = "cli-harness" ]; then
+            mvn -B -ntp -f kompile-cli/kompile-cli-harness/pom.xml \
+              -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              ${NATIVE_XMX_ARGS} \
+              package
+            mvn -B -ntp -f kompile-app/kompile-app-parent/kompile-app-chat-harness/pom.xml \
+              -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              ${NATIVE_XMX_ARGS} \
+              package
+          else
+            mvn -B -ntp -f kompile-cli/kompile-cli-main/pom.xml \
+              -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              ${NATIVE_XMX_ARGS} \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
+              package
+          fi
+
+      - name: Build chat handoff JAR
+        if: steps.platform.outputs.selected == 'true' && needs.plan.outputs.native_variant != 'cli-harness'
+        shell: bash
+        # The CLI web handoff (ChatInstanceBootstrap) launches lib/kompile-chat.jar
+        # from the archive and refuses to run without an installed chat persona.
+        # Assembly below runs with --skip-java-build, so the chat exec JAR must
+        # already sit in target/ — build-dist.sh reuses it as-is.
+        run: |
+          mvn -B -ntp -pl :kompile-app-chat -am package -DskipTests \
+            -Dnd4j.version="${ND4J_VERSION}" \
+            -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
+
+      - name: Install Linux packaging tools
+        if: steps.platform.outputs.selected == 'true' && matrix.os_id == 'linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y patchelf
+
+      - name: Assemble canonical distribution archives
+        id: pkg
+        if: steps.platform.outputs.selected == 'true'
+        shell: bash
+        env:
+          VARIANT: ${{ needs.plan.outputs.native_variant }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          PLATFORM="${{ matrix.os_id }}-${{ matrix.arch }}"
+          NAME="kompile-dist-${VERSION}-${VARIANT}-${PLATFORM}"
+          OUTPUT_DIR="${PWD}/release-dist"
+
+          # Reuse the installed CLI native image and build sibling binaries
+          # at release optimization. The canonical builder owns layout, metadata,
+          # manifests, archives, and platform-specific executable naming.
+          export EXTRA_MVN_FLAGS="-Dnative.quickBuild=false"
+          DIST_ARGS=(
+            "${VARIANT}"
+            --skip-java-build
+            --skip-maven-install
+            --version "${VERSION}"
+            --platform "${PLATFORM}"
+            --output-dir "${OUTPUT_DIR}"
+            --archive-format both
+          )
+          ./build-dist.sh "${DIST_ARGS[@]}"
+
+          if [ "${VARIANT}" = "cli-harness" ]; then
+            python3 kompile-dist/src/main/build/verify-persona-artifacts.py \
+              --dist-root "${OUTPUT_DIR}/${NAME}" \
+              --variant "${VARIANT}" \
+              --platform "${PLATFORM}" \
+              --require-native
+          fi
+
+          cp "${OUTPUT_DIR}/${NAME}.zip" "${NAME}.zip"
+          cp "${OUTPUT_DIR}/${NAME}.zip.sha256" "${NAME}.zip.sha256"
+          cp "${OUTPUT_DIR}/${NAME}.tar.gz" "${NAME}.tar.gz"
+          cp "${OUTPUT_DIR}/${NAME}.tar.gz.sha256" "${NAME}.tar.gz.sha256"
+
+          echo "archive=${NAME}.zip" >> "$GITHUB_OUTPUT"
+          echo "compatibility_archive=${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
+          RELEASE_FILES=(
+            "${NAME}.zip" "${NAME}.zip.sha256"
+            "${NAME}.tar.gz" "${NAME}.tar.gz.sha256"
+          )
+          ls -lh "${RELEASE_FILES[@]}"
+
+      - name: Upload build artifacts
+        if: steps.platform.outputs.selected == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.archive }}
+          path: |
+            ${{ steps.pkg.outputs.archive }}
+            ${{ steps.pkg.outputs.archive }}.sha256
+            ${{ steps.pkg.outputs.compatibility_archive }}
+            ${{ steps.pkg.outputs.compatibility_archive }}.sha256
+          if-no-files-found: error
+
+      - name: Keep snapshots and Kompile artifacts out of the saved Maven cache
+        if: always() && steps.checkout.outcome == 'success'
+        uses: ./.github/actions/prune-maven-cache
+
+  # ── JVM distribution: shaded/exec JARs + jlink runtime on a standard runner ──
+  full-dist-linux:
+    name: build full JVM (linux-x86_64)
+    needs: plan
+    if: github.event_name == 'push'
+    runs-on: ${{ vars.KOMPILE_JAVA_RUNNER || 'ubuntu-22.04' }}
+    env:
+      DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}
+      DL4J_MAVEN_PASSWORD: ${{ secrets.DL4J_MAVEN_PASSWORD }}
+      MAVEN_OPTS: '-Xmx6g'
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'maven'
+          server-id: ${{ env.DL4J_MAVEN_REPOSITORY_ID }}
+          server-username: DL4J_MAVEN_USERNAME
+          server-password: DL4J_MAVEN_PASSWORD
+
+      - name: Drop snapshots and Kompile artifacts from the restored Maven cache
+        uses: ./.github/actions/prune-maven-cache
 
       - name: Resolve version
         id: ver
@@ -110,96 +618,429 @@ jobs:
           else
             V="${{ github.event.inputs.version }}"
           fi
+          if [[ ! "${V}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Invalid release version: ${V}" >&2
+            exit 2
+          fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
           echo "Building version ${V}"
 
-      - name: Build CLI native image
+      - name: Set reactor release version
         shell: bash
-        # -Dkompile.dist=true activates the `native` profile (see cli-main pom).
-        # -am builds the CLI's upstream reactor dependencies from a clean checkout
-        #     (the local "no -am" rule assumes deps are already installed).
-        # -DskipTests skips the slow native test execution.
         run: |
-          mvn -B -ntp -Dkompile.dist=true -DskipTests \
-            -pl kompile-cli/kompile-cli-main -am \
-            clean package
+          VERSION="${{ steps.ver.outputs.version }}"
+          mvn -B -ntp org.codehaus.mojo:versions-maven-plugin:2.18.0:set \
+            -DnewVersion="${VERSION}" \
+            -DprocessAllModules=true \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=project.version \
+            -DnewVersion="${VERSION}" \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=anserini.version \
+            -DnewVersion="${VERSION}" \
+            -DgenerateBackupPoms=false
 
-      - name: Assemble distribution archive
+      - name: Assemble full distribution archive
         id: pkg
         shell: bash
+        env:
+          CYPRESS_INSTALL_BINARY: "0"
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+          npm_config_audit: "false"
+          npm_config_fund: "false"
+          npm_config_prefer_offline: "true"
+          NODE_OPTIONS: --dns-result-order=ipv4first
+          npm_config_fetch_retries: "5"
+          npm_config_fetch_retry_mintimeout: "20000"
+          npm_config_fetch_retry_maxtimeout: "120000"
+          npm_config_maxsockets: "5"
         run: |
           set -euo pipefail
           VERSION="${{ steps.ver.outputs.version }}"
-          VARIANT="${{ matrix.variant }}"
-          OS_ID="${{ matrix.os_id }}"
-          ARCH="${{ matrix.arch }}"
-          EXT="${{ matrix.ext }}"
-          NAME="kompile-dist-${VERSION}-${VARIANT}-${OS_ID}-${ARCH}"
-          TOP="kompile-${VERSION}"
-          STAGE="staging/${TOP}"
-          BIN="kompile-cli/kompile-cli-main/target/kompile-cli-main"
+          NAME="kompile-dist-${VERSION}-full-linux-x86_64"
+          OUTPUT_DIR="${PWD}/release-dist"
+          export GRAALVM_HOME="${JAVA_HOME}"
+          export KOMPILE_JAVA="${JAVA_HOME}/bin/java"
 
-          mkdir -p "${STAGE}/bin"
-          if [ "${OS_ID}" = "windows" ]; then
-            cp "${BIN}.exe" "${STAGE}/bin/kompile.exe"
-          else
-            cp "${BIN}" "${STAGE}/bin/kompile"
-            chmod +x "${STAGE}/bin/kompile"
-          fi
-          # Ship the Unix launcher scripts alongside the binary.
-          cp kompile-dist/src/main/scripts/*.sh "${STAGE}/bin/" 2>/dev/null || true
+          # build-dist.sh owns the complete JVM boundary: reactor build, shaded
+          # and exec JARs, JBang wrapper, jlink runtime, manifest, and checksums.
+          ./build-dist.sh full \
+            --jars-only \
+            --skip-maven-install \
+            --version "${VERSION}" \
+            --platform linux-x86_64 \
+            --output-dir "${OUTPUT_DIR}" \
+            --archive-format both
 
-          # Archive (single top-level dir; install.sh strips it on extract).
-          if [ "${EXT}" = "zip" ]; then
-            ( cd staging && 7z a -tzip "../${NAME}.zip" "${TOP}" >/dev/null )
-          else
-            tar -C staging -czf "${NAME}.tar.gz" "${TOP}"
-          fi
+          cp "${OUTPUT_DIR}/${NAME}.zip" "${NAME}.zip"
+          cp "${OUTPUT_DIR}/${NAME}.zip.sha256" "${NAME}.zip.sha256"
+          cp "${OUTPUT_DIR}/${NAME}.tar.gz" "${NAME}.tar.gz"
+          cp "${OUTPUT_DIR}/${NAME}.tar.gz.sha256" "${NAME}.tar.gz.sha256"
 
-          # SHA-256 checksum (sha256sum on Linux/Git-Bash, shasum on macOS).
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${NAME}.${EXT}" > "${NAME}.${EXT}.sha256"
-          else
-            shasum -a 256 "${NAME}.${EXT}" > "${NAME}.${EXT}.sha256"
-          fi
+          DIST_ROOT="${OUTPUT_DIR}/${NAME}"
+          for asset in kompile-cli.jar kompile-server.jar kompile-chat.jar \
+                       kompile-crawl-manager.jar kompile-model-staging.jar; do
+            test -f "${DIST_ROOT}/lib/${asset}"
+            cp "${DIST_ROOT}/lib/${asset}" "${asset}"
+          done
 
-          echo "archive=${NAME}.${EXT}" >> "$GITHUB_OUTPUT"
-          ls -lh "${NAME}.${EXT}" "${NAME}.${EXT}.sha256"
+          echo "archive=${NAME}.zip" >> "$GITHUB_OUTPUT"
+          echo "compatibility_archive=${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
+          ls -lh "${NAME}.zip" "${NAME}.zip.sha256" \
+            "${NAME}.tar.gz" "${NAME}.tar.gz.sha256" kompile-*.jar
 
-      - name: Upload build artifacts
+      - name: Upload full-dist artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.pkg.outputs.archive }}
           path: |
             ${{ steps.pkg.outputs.archive }}
             ${{ steps.pkg.outputs.archive }}.sha256
+            ${{ steps.pkg.outputs.compatibility_archive }}
+            ${{ steps.pkg.outputs.compatibility_archive }}.sha256
+            kompile-cli.jar
+            kompile-server.jar
+            kompile-chat.jar
+            kompile-crawl-manager.jar
+            kompile-model-staging.jar
           if-no-files-found: error
+
+      - name: Keep snapshots and Kompile artifacts out of the saved Maven cache
+        if: always() && steps.checkout.outcome == 'success'
+        uses: ./.github/actions/prune-maven-cache
+
+  # ── Smoke-test the full-dist archive before publishing ───────────────────
+  smoke-full-dist:
+    name: Smoke-test full distribution (linux-x86_64)
+    needs: full-dist-linux
+    runs-on: ${{ vars.KOMPILE_JAVA_RUNNER || 'ubuntu-22.04' }}
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="${{ github.event.inputs.version }}"
+          fi
+          if [[ ! "${V}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Invalid release version: ${V}" >&2
+            exit 2
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout artifact verifiers
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download full-dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kompile-dist-${{ steps.ver.outputs.version }}-full-linux-x86_64.zip
+          path: full-dist-download
+
+      - name: Verify and extract complete ZIP to $HOME/.kompile
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$(find full-dist-download -maxdepth 1 -name '*.zip' -print -quit)"
+          if [ -z "${ARCHIVE}" ]; then
+            echo "ERROR: no complete distribution ZIP found in full-dist-download/" >&2
+            exit 1
+          fi
+          CHECKSUM="${ARCHIVE}.sha256"
+          test -f "${CHECKSUM}"
+          (cd "$(dirname "${ARCHIVE}")" && sha256sum -c "$(basename "${CHECKSUM}")")
+
+          EXTRACTED="${RUNNER_TEMP}/full-dist-extracted"
+          rm -rf "${EXTRACTED}"
+          mkdir -p "${EXTRACTED}" "$HOME/.kompile"
+          unzip -q "${ARCHIVE}" -d "${EXTRACTED}"
+          DIST_ROOT="$(find "${EXTRACTED}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          if [ -z "${DIST_ROOT}" ]; then
+            echo "ERROR: distribution ZIP has no root directory" >&2
+            exit 1
+          fi
+          cp -a "${DIST_ROOT}/." "$HOME/.kompile/"
+
+          # Attest the internal payload and the JVM execution form.
+          (cd "$HOME/.kompile" && sha256sum -c manifest.sha256)
+          python3 kompile-dist/src/main/build/verify-persona-artifacts.py \
+            --dist-root "$HOME/.kompile" \
+            --variant full \
+            --platform linux-x86_64
+          python3 - "$HOME/.kompile/.dist-info.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          info = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert info["variant"] == "full"
+          assert info["components"]["cli"]["native"] is False
+          assert info["components"]["cli"]["jar"] is True
+          for component in ("server", "chat", "crawl-manager", "model-staging"):
+              assert info["components"][component]["jar"] is True, component
+          assert info["components"]["bundled-runtime"]["present"] is True
+          PY
+          echo "Complete ZIP extracted and verified"
+
+      - name: Set permissions
+        shell: bash
+        run: |
+          chmod +x "$HOME/.kompile/bin/"* 2>/dev/null || true
+          if [ -d "$HOME/.kompile/runtime/bin" ]; then
+            chmod +x "$HOME/.kompile/runtime/bin/"* 2>/dev/null || true
+          fi
+
+      - name: Assert kompile --version
+        shell: bash
+        run: |
+          export PATH="$HOME/.kompile/bin:$PATH"
+          echo "Testing: kompile --version"
+          kompile --version
+          echo "kompile --version OK"
+
+      - name: Assert bundled runtime java -version (when present)
+        shell: bash
+        run: |
+          if [ -x "$HOME/.kompile/runtime/bin/java" ]; then
+            echo "Testing: runtime/bin/java -version"
+            "$HOME/.kompile/runtime/bin/java" -version
+            echo "runtime/bin/java OK"
+          else
+            echo "INFO: no bundled runtime found at $HOME/.kompile/runtime/bin/java — skipping"
+          fi
+
+      - name: Assert project init creates expected files
+        shell: bash
+        run: |
+          export PATH="$HOME/.kompile/bin:$PATH"
+          PROJ_DIR="$RUNNER_TEMP/smoke-proj"
+          mkdir -p "$PROJ_DIR"
+          printf '# Smoke test\n\nThis is a smoke test document.\n' > "$PROJ_DIR/README.md"
+          echo "Running: kompile project init --root $PROJ_DIR --name smoke --backend local"
+          kompile project init --root "$PROJ_DIR" --name smoke --backend local
+          for f in kompile.project.json config/project-runtime.json .mcp.json; do
+            if [ ! -f "$PROJ_DIR/$f" ]; then
+              echo "ERROR: expected file missing: $PROJ_DIR/$f"
+              ls -la "$PROJ_DIR/" || true
+              exit 1
+            fi
+            echo "  OK: $f"
+          done
+          echo "project init assertions passed"
+
+      - name: Smoke-test JVM staging server startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGING_LOG="$RUNNER_TEMP/staging-server.log"
+          STAGING_LAUNCHER="$HOME/.kompile/bin/kompile-model-staging.sh"
+          if [ ! -x "${STAGING_LAUNCHER}" ]; then
+            echo "ERROR: required staging launcher is missing: ${STAGING_LAUNCHER}" >&2
+            exit 1
+          fi
+
+          export KOMPILE_DIST_HOME="$HOME/.kompile"
+          export KOMPILE_NATIVE_LIB_DIR="$HOME/.kompile/lib"
+          export LD_LIBRARY_PATH="$HOME/.kompile/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+          echo "Starting JVM staging server on port 18090 (log: ${STAGING_LOG}) ..."
+          "${STAGING_LAUNCHER}" \
+            --port 18090 \
+            --spring.main.web-application-type=servlet \
+            >> "${STAGING_LOG}" 2>&1 &
+          STAGING_PID=$!
+          echo "Staging server PID: ${STAGING_PID}"
+
+          # There is no Spring Actuator in this application. Poll the staging
+          # MCP status endpoint for up to 90 seconds.
+          DEADLINE=$(( $(date +%s) + 90 ))
+          HEALTHY=false
+          while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
+            HTTP_CODE=$(curl -sf -o /dev/null -w '%{http_code}' \
+              http://localhost:18090/mcp/status 2>/dev/null || echo "000")
+            if [ "${HTTP_CODE}" = "200" ]; then
+              HEALTHY=true
+              echo "Staging server healthy (HTTP 200)"
+              break
+            fi
+            if ! kill -0 "${STAGING_PID}" 2>/dev/null; then
+              echo "ERROR: staging server process exited prematurely"
+              cat "${STAGING_LOG}" || true
+              exit 1
+            fi
+            sleep 3
+          done
+
+          # Terminate the server
+          kill "${STAGING_PID}" 2>/dev/null || true
+          wait "${STAGING_PID}" 2>/dev/null || true
+
+          if [ "${HEALTHY}" = false ]; then
+            echo "ERROR: staging server did not become healthy within 90s"
+            exit 1
+          fi
+          echo "Staging server smoke test passed"
+
+      - name: Upload staging server log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-staging-log
+          path: ${{ runner.temp }}/staging-server.log
+          if-no-files-found: ignore
 
   release:
     name: Publish GitHub Release
-    needs: build
-    runs-on: ${{ vars.KOMPILE_RELEASE_RUNNER || 'ubuntu-latest' }}
-    if: github.event_name == 'push'        # tags publish; manual dispatch only builds
+    needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist]
+    runs-on: ${{ vars.KOMPILE_RELEASE_RUNNER || 'ubuntu-22.04' }}
+    if: >-
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (github.event_name == 'push' || inputs.publish)
+    environment: release
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Verify manual release tag targets this branch commit
+        id: verify_tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: v${{ inputs.version }}
+        run: |
+          EXISTING_SHA=""
+          if ! EXISTING_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_TAG}" --jq .sha 2>/dev/null)"; then
+            EXISTING_SHA=""
+          fi
+          if [ -n "${EXISTING_SHA}" ] && [ "${EXISTING_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "ERROR: ${RELEASE_TAG} already targets ${EXISTING_SHA}, not selected commit ${GITHUB_SHA}." >&2
+            echo "Choose a new version; release publication never moves an existing tag." >&2
+            exit 1
+          fi
+          if [ -n "${EXISTING_SHA}" ]; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: artifacts
 
-      - name: Publish release
+      - name: Collect and verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One directory per artifact. Flatten by file name and refuse duplicates
+          # instead of letting one build silently overwrite another's asset.
+          mkdir -p dist
+          declare -A SOURCE=()
+          while IFS= read -r -d '' FILE; do
+            NAME="$(basename "${FILE}")"
+            if [ -n "${SOURCE[${NAME}]:-}" ]; then
+              echo "ERROR: release asset ${NAME} is produced by both ${SOURCE[${NAME}]} and ${FILE}." >&2
+              exit 1
+            fi
+            SOURCE[${NAME}]="${FILE}"
+            mv "${FILE}" "dist/${NAME}"
+          done < <(find artifacts -type f -print0 | sort -z)
+
+          cd dist
+          shopt -s nullglob
+          CHECKSUMS=(*.sha256)
+          if [ "${#CHECKSUMS[@]}" -eq 0 ]; then
+            echo "ERROR: no checksummed release archives were built." >&2
+            exit 1
+          fi
+          for ARCHIVE in *.zip *.tar.gz; do
+            if [ ! -f "${ARCHIVE}.sha256" ]; then
+              echo "ERROR: ${ARCHIVE} has no ${ARCHIVE}.sha256" >&2
+              exit 1
+            fi
+          done
+          # GitHub rejects a release asset of 2 GiB or more only once the release
+          # already exists, so refuse one here, before anything is published.
+          LIMIT=$((2 * 1024 * 1024 * 1024))
+          TOO_LARGE=0
+          for FILE in *; do
+            BYTES="$(stat -c %s "${FILE}")"
+            if [ "${BYTES}" -ge "${LIMIT}" ]; then
+              echo "ERROR: ${FILE} is ${BYTES} bytes; GitHub release assets must be under 2 GiB." >&2
+              TOO_LARGE=1
+            fi
+          done
+          if [ "${TOO_LARGE}" != 0 ]; then
+            exit 1
+          fi
+          sha256sum -c "${CHECKSUMS[@]}"
+          ls -lh
+
+      # When the tag already exists on GITHUB_SHA (tag push or pre-pushed branch tag),
+      # omit target_commitish so GitHub does not reject GITHUB_TOKEN with 403 when a
+      # feature branch's .github/workflows/* differs from the default branch.
+      - name: Publish release (existing verified tag)
+        if: github.event_name == 'push' || steps.verify_tag.outputs.tag_exists == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          tag_name: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' && steps.verify_tag.outputs.tag_exists != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          tag_name: ${{ format('v{0}', inputs.version) }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ inputs.prerelease }}
+
+  mirror-r2:
+    name: Mirror release to R2
+    needs: [plan, release]
+    # A skipped optional build upstream must not skip the mirror; it runs only
+    # after the release job has published.
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mirror-release-to-r2.yml
+    with:
+      tag: v${{ needs.plan.outputs.version }}
+    secrets:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Template: hosted / GPU variants (needs a dedicated or self-hosted runner)
+# Template: hosted / GPU variants (needs a larger GitHub-hosted runner)
 #
 #   build-hosted:
 #     name: build hosted (${{ matrix.os_id }}-${{ matrix.arch }})
-#     runs-on: [self-hosted, linux, x64, gpu]   # your capable runner labels
+#     runs-on: your-larger-github-hosted-runner   # GitHub-hosted larger/GPU runner label
 #     strategy:
 #       fail-fast: false
 #       matrix:
@@ -207,16 +1048,14 @@ jobs:
 #           - os_id: linux
 #             arch: x86_64
 #             variant: cuda            # or: hosted | cpu-intel | amd-zluda
-#             ext: tar.gz
 #     steps:
+#       # First the same "Require a GitHub-hosted runner" step as every other job.
 #       - uses: actions/checkout@v4
 #       - uses: graalvm/setup-graalvm@v1
 #         with: { java-version: '21', distribution: 'graalvm-community' }
-#       # Build EVERY native image in the reactor, then run the kompile-dist
-#       # assembly. For GPU variants also pass the backend flags, e.g.
-#       #   -Plibnd4j-cuda -Dlibnd4j.chip=cuda -Dlibnd4j.compute=86,89
-#       - run: mvn -B -ntp -Dkompile.dist=true -DskipTests clean package
-#       # The assembly emits kompile-dist/target/kompile-dist-<version>.<ext>;
-#       # rename it to kompile-dist-<version>-<variant>-<os>-<arch>.<ext>,
-#       # checksum, and upload exactly like the `build` job above.
+#       # Build through the canonical variant orchestrator. It stages side-loaded
+#       # libraries and enforces the same ELF contract used by the Maven assembly.
+#       - run: ./build-dist.sh cuda --version "${GITHUB_REF_NAME#v}"
+#       # Upload the emitted archive + checksum as build artifacts and add this job
+#       # to release.needs; the release job remains the sole GitHub Release writer.
 # ──────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,36 @@
+.model-scheduler-panel { padding: 16px; }
+.section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+.section-header h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 18px; }
+.loading { display: flex; justify-content: center; padding: 32px; }
+.error-bar, .success-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-size: 13px; }
+.error-bar { background: #fce4ec; color: #c62828; }
+.success-bar { background: #e8f5e9; color: #2e7d32; }
+
+.status-section { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
+.status-block { background: var(--bg-surface-elevated); border-radius: 8px; padding: 14px; }
+.status-block h4 { margin: 0 0 10px 0; font-size: 14px; }
+.kv-grid { display: flex; flex-direction: column; gap: 4px; }
+.kv-row { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; border-bottom: 1px solid var(--border-color); }
+.kv-key { color: var(--text-secondary); font-weight: 500; }
+.kv-value { color: var(--text-primary); font-family: monospace; max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
+.empty-note { font-size: 12px; color: var(--text-tertiary); font-style: italic; }
+
+.config-section { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border-color); }
+.config-section h4 { display: flex; align-items: center; gap: 6px; font-size: 14px; margin: 0 0 12px 0; }
+.config-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
+.config-field { display: flex; flex-direction: column; gap: 4px; }
+.config-field label { font-size: 11px; color: var(--text-secondary); font-weight: 500; }
+.config-field input { padding: 6px 8px; border: 1px solid var(--border-color); border-radius: 4px; font-size: 13px; }
+.config-value { font-family: monospace; font-size: 13px; color: var(--text-primary); }
+.config-actions { display: flex; align-items: center; gap: 8px; }
+
+@media (max-width: 600px) {
+  .model-scheduler-panel { padding: 8px; }
+  .section-header { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .status-section,
+  .config-grid { grid-template-columns: minmax(0, 1fr); }
+  .kv-row { align-items: flex-start; flex-direction: column; gap: 2px; }
+  .kv-value { max-width: 100%; overflow-wrap: anywhere; }
+  .config-actions { align-items: stretch; flex-direction: column; }
+  .config-actions button { min-height: 44px; }
+}

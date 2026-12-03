@@ -16,9 +16,12 @@
 
 package ai.kompile.staging.execution;
 
+import ai.kompile.modelmanager.llm.LlmModelSet;
 import ai.kompile.staging.conversion.ggml.GgmlImporter;
 import ai.kompile.staging.conversion.ggml.GgmlModelInfo;
 import ai.kompile.staging.web.dto.*;
+import ai.kompile.utils.inference.InferenceBatchPlanner;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
@@ -73,6 +76,37 @@ public class LlmExecutionService {
     // Path used to load the current model
     private volatile String currentDecoderPath = null;
 
+    // KV-bucket / DSP-plan shape chosen at load time via InferenceBatchPlanner.
+    // 0 means no model loaded or bucketing not computed yet.
+    private volatile int currentKvBucket = 0;
+
+    // Model context window (max_position_embeddings) for the loaded model.
+    private volatile int currentModelContextWindow = 0;
+
+    // Hidden size for the loaded model (used for memory-ceiling estimation).
+    private volatile int currentHiddenSize = 0;
+
+    // Default sequence buckets for KV-cache / position plan reuse.
+    // Configurable via system property: kompile.llm.seqBuckets (comma-separated ints).
+    private static final String SEQ_BUCKETS_PROP = "kompile.llm.seqBuckets";
+    private static final String SEQ_BUCKETS_DEFAULT = "256,512,1024,2048,4096";
+
+    // Decode chunk size for retained-KV continuation on in-graph-KV GGUF models.
+    // maxTokens remains the total per-request output ceiling.
+    static final String CONTINUATION_CHUNK_TOKENS_PROP =
+            "kompile.llm.continuationChunkTokens";
+    private static final int CONTINUATION_CHUNK_TOKENS_DEFAULT = 384;
+
+    // Safety fraction for native-memory ceiling estimate.
+    // Configurable via system property: kompile.llm.memorySafetyFraction
+    private static final String SAFETY_FRACTION_PROP = "kompile.llm.memorySafetyFraction";
+    private static final double SAFETY_FRACTION_DEFAULT = 0.5;
+
+    // Activation factor for native-memory ceiling estimate.
+    // Configurable via system property: kompile.llm.activationFactor
+    private static final String ACTIVATION_FACTOR_PROP = "kompile.llm.activationFactor";
+    private static final double ACTIVATION_FACTOR_DEFAULT = 16.0;
+
     // ==================== Model Management ====================
 
     /**
@@ -83,7 +117,7 @@ public class LlmExecutionService {
      * @param kvCacheType the KV cache type to use (STATIC, PAGED, QUANTIZED)
      * @return status response
      */
-    public LlmModelStatusResponse loadModel(String modelId, String modelPath, String kvCacheType) {
+    public synchronized LlmModelStatusResponse loadModel(String modelId, String modelPath, String kvCacheType) {
         if (modelLoading.get()) {
             return LlmModelStatusResponse.builder()
                     .modelId(modelId)
@@ -111,12 +145,40 @@ public class LlmExecutionService {
             // Resolve KV cache strategy
             KvCacheStrategy cacheStrategy = resolveKvCacheStrategy(kvCacheType);
 
-            // Build GenerationPipeline from model path
+            // Resolve model context window and hidden size from LlmModelSet catalogue
+            // (keyed by modelId). Falls back to decoderConfig when set, otherwise uses
+            // a safe conservative default so bucketing still works for unknown models.
+            LlmModelSet modelSet = LlmModelSet.getModelSet(modelId);
+            int modelContextWindow;
+            int hiddenSize;
+            if (modelSet != null) {
+                modelContextWindow = modelSet.getMaxPositionEmbeddings();
+                hiddenSize = modelSet.getHiddenSize();
+            } else {
+                // Caller-supplied decoderConfig.maxContextLength takes priority over defaults.
+                modelContextWindow = decoderConfig.getMaxContextLength() > 0
+                        ? decoderConfig.getMaxContextLength() : 2048;
+                // Hidden size 0 → estimateMaxBatchTokens still runs but is conservative.
+                hiddenSize = 0;
+            }
+
+            // KV-cache / DSP-plan position bucketing via InferenceBatchPlanner.
+            // Rounds up the context window to the nearest configured bucket,
+            // then clamps it by the native-memory ceiling so one request can't
+            // exhaust native memory (org.bytedeco.javacpp.maxphysicalbytes).
+            if (decoderConfig.getMaxContextLength() > 0) {
+                modelContextWindow = Math.min(modelContextWindow, decoderConfig.getMaxContextLength());
+            }
+            int kvBucket = computeKvBucket(modelContextWindow, hiddenSize);
+
+            // Build GenerationPipeline from model path with the bucketed maxKvCacheLength.
             SamplingConfig defaultConfig = SamplingConfig.defaultConfig();
             GenerationPipelineConfig config = GenerationPipelineConfig.builder()
                     .decoderPath(modelPath)
                     .samplingConfig(defaultConfig)
                     .kvCacheStrategy(cacheStrategy)
+                    .maxKvCacheLength(kvBucket)
+                    .prefillLastPositionLogitsEnabled(true)
                     .build();
 
             GenerationPipeline pipeline = GenerationPipeline.create(config);
@@ -126,10 +188,14 @@ public class LlmExecutionService {
             currentSamplingConfig.set(defaultConfig);
             this.kvCacheType = kvCacheType != null ? kvCacheType : "STATIC";
             this.currentDecoderPath = modelPath;
+            this.currentKvBucket = kvBucket;
+            this.currentModelContextWindow = modelContextWindow;
+            this.currentHiddenSize = hiddenSize;
 
             long memoryUsage = estimateMemoryUsageMb(null);
 
-            log.info("LLM model loaded successfully: {} (memory ~{}MB)", modelId, memoryUsage);
+            log.info("LLM model loaded successfully: {} (memory ~{}MB, kvBucket={}, contextWindow={})",
+                    modelId, memoryUsage, kvBucket, modelContextWindow);
 
             return LlmModelStatusResponse.builder()
                     .modelId(modelId)
@@ -137,7 +203,9 @@ public class LlmExecutionService {
                     .memoryUsageMb(memoryUsage)
                     .kvCacheType(this.kvCacheType)
                     .decoderPath(modelPath)
-                    .maxContextLength(decoderConfig.getMaxContextLength())
+                    .maxContextLength(effectiveExecutionContext(
+                            decoderConfig.getMaxContextLength(), modelContextWindow, kvBucket))
+                    .kvBucket(kvBucket)
                     .message("Model loaded successfully")
                     .build();
 
@@ -156,7 +224,7 @@ public class LlmExecutionService {
     /**
      * Unload the currently loaded model and free resources.
      */
-    public LlmModelStatusResponse unloadModel() {
+    public synchronized LlmModelStatusResponse unloadModel() {
         String modelId = currentModelId.get();
         unloadModelInternal();
         return LlmModelStatusResponse.builder()
@@ -172,6 +240,9 @@ public class LlmExecutionService {
         String modelId = currentModelId.getAndSet(null);
         currentSamplingConfig.set(null);
         currentDecoderPath = null;
+        currentKvBucket = 0;
+        currentModelContextWindow = 0;
+        currentHiddenSize = 0;
         if (pipeline != null) {
             pipeline.close();
             log.info("Unloaded LLM model: {}", modelId);
@@ -181,10 +252,16 @@ public class LlmExecutionService {
     /**
      * Get the current model status.
      */
-    public LlmModelStatusResponse getStatus() {
+    public synchronized LlmModelStatusResponse getStatus() {
         String modelId = currentModelId.get();
         GenerationPipeline pipeline = currentPipeline.get();
         boolean loaded = pipeline != null && modelId != null;
+        int effectiveMaxContext = loaded
+                ? effectiveExecutionContext(
+                        decoderConfig.getMaxContextLength(),
+                        currentModelContextWindow,
+                        currentKvBucket)
+                : 0;
 
         return LlmModelStatusResponse.builder()
                 .modelId(modelId)
@@ -192,9 +269,79 @@ public class LlmExecutionService {
                 .memoryUsageMb(loaded ? estimateMemoryUsageMb(null) : 0)
                 .kvCacheType(loaded ? this.kvCacheType : null)
                 .decoderPath(loaded ? this.currentDecoderPath : null)
-                .maxContextLength(loaded ? decoderConfig.getMaxContextLength() : 0)
+                .maxContextLength(effectiveMaxContext)
+                .kvBucket(loaded ? this.currentKvBucket : 0)
                 .message(loaded ? "Model ready" : "No model loaded")
                 .build();
+    }
+
+    /**
+     * Capture the effective, read-only execution configuration for one request. This uses
+     * the same preset/default resolution and stop-sequence fallback as generation itself,
+     * while the service monitor prevents a concurrent load or configuration update from
+     * producing a torn snapshot.
+     */
+    public synchronized ExecutionConfigurationSnapshot snapshotExecutionConfiguration(
+            LlmGenerateRequest request) {
+        SamplingConfig sampling = buildSamplingConfig(request, currentSamplingConfig.get());
+
+        Map<String, Object> resolvedSampling = new LinkedHashMap<>();
+        resolvedSampling.put("temperature", sampling.getTemperature());
+        resolvedSampling.put("topK", sampling.getTopK());
+        resolvedSampling.put("topP", sampling.getTopP());
+        resolvedSampling.put("repetitionPenalty", sampling.getRepetitionPenalty());
+        resolvedSampling.put("doSample", sampling.isDoSample());
+        resolvedSampling.put("maxNewTokens", sampling.getMaxNewTokens());
+        resolvedSampling.put("minNewTokens", sampling.getMinNewTokens());
+        resolvedSampling.put("frequencyPenalty", sampling.getFrequencyPenalty());
+        resolvedSampling.put("presencePenalty", sampling.getPresencePenalty());
+        resolvedSampling.put("seed", sampling.getSeed());
+        resolvedSampling.put("eosTokenId", sampling.getEosTokenId());
+        resolvedSampling.put("padTokenId", sampling.getPadTokenId());
+
+        DecoderConfigRequest decoder = this.decoderConfig;
+        Map<String, Object> decoderSnapshot = new LinkedHashMap<>();
+        decoderSnapshot.put("eosTokenId", decoder.getEosTokenId());
+        decoderSnapshot.put("maxContextLength", decoder.getMaxContextLength());
+        decoderSnapshot.put("minNewTokens", decoder.getMinNewTokens());
+        decoderSnapshot.put("stopSequences", immutableList(decoder.getStopSequences()));
+        decoderSnapshot.put("seed", decoder.getSeed());
+        decoderSnapshot.put("frequencyPenalty", decoder.getFrequencyPenalty());
+        decoderSnapshot.put("presencePenalty", decoder.getPresencePenalty());
+        decoderSnapshot.put("numHeads", decoder.getNumHeads());
+        decoderSnapshot.put("headDim", decoder.getHeadDim());
+        decoderSnapshot.put("numKvLayers", decoder.getNumKvLayers());
+
+        Map<String, Object> requested = new LinkedHashMap<>();
+        requested.put("maxTokens", request.getMaxTokens());
+        requested.put("minTokens", request.getMinTokens());
+        requested.put("frequencyPenalty", request.getFrequencyPenalty());
+        requested.put("presencePenalty", request.getPresencePenalty());
+        requested.put("temperature", request.getTemperature());
+        requested.put("topK", request.getTopK());
+        requested.put("topP", request.getTopP());
+        requested.put("repetitionPenalty", request.getRepetitionPenalty());
+        requested.put("doSample", request.isDoSample());
+        requested.put("presetName", request.getPresetName());
+        requested.put("seed", request.getSeed());
+        requested.put("stopSequences", immutableList(request.getStopSequences()));
+
+        SpeculativeDecodingConfig speculative = this.speculativeConfig;
+        Map<String, Object> speculativeSnapshot = new LinkedHashMap<>();
+        speculativeSnapshot.put("enabled", speculative.isEnabled());
+        speculativeSnapshot.put("ngramSize", speculative.getNgramSize());
+        speculativeSnapshot.put("maxSpeculativeTokens", speculative.getMaxSpeculativeTokens());
+        speculativeSnapshot.put("useDraftModel", speculative.isUseDraftModel());
+        speculativeSnapshot.put("draftModelId", speculative.getDraftModelId());
+
+        return new ExecutionConfigurationSnapshot(
+                currentModelId.get(), currentDecoderPath,
+                resolvedSampling, effectiveStopSequences(request),
+                kvCacheType, currentKvBucket,
+                effectiveExecutionContext(decoder.getMaxContextLength(),
+                        currentModelContextWindow, currentKvBucket),
+                currentModelContextWindow, currentHiddenSize, decoderSnapshot,
+                requested, speculativeSnapshot);
     }
 
     // ==================== Text Generation ====================
@@ -205,7 +352,7 @@ public class LlmExecutionService {
      * @param request generation parameters
      * @return generation response with metrics
      */
-    public LlmGenerateResponse generate(LlmGenerateRequest request) {
+    public synchronized LlmGenerateResponse generate(LlmGenerateRequest request) {
         GenerationPipeline pipeline = currentPipeline.get();
         if (pipeline == null) {
             return LlmGenerateResponse.builder()
@@ -224,17 +371,17 @@ public class LlmExecutionService {
         try {
             int maxTokens = request.getMaxTokens();
             long startTime = System.currentTimeMillis();
+            SamplingConfig requestSampling = buildSamplingConfig(
+                    request, currentSamplingConfig.get());
 
-            GenerationResult result = pipeline.generate(request.getPrompt(), maxTokens);
+            GenerationResult result = generateWithOptionalContinuation(
+                    pipeline, request.getPrompt(), maxTokens, requestSampling);
 
             long totalTime = System.currentTimeMillis() - startTime;
             String generatedText = result.getText();
 
             // Apply stop sequences if configured
-            List<String> stopSequences = request.getStopSequences();
-            if (stopSequences == null || stopSequences.isEmpty()) {
-                stopSequences = decoderConfig.getStopSequences();
-            }
+            List<String> stopSequences = effectiveStopSequences(request);
             if (stopSequences != null && !stopSequences.isEmpty() && generatedText != null) {
                 generatedText = applyStopSequences(generatedText, stopSequences);
             }
@@ -267,7 +414,7 @@ public class LlmExecutionService {
      * @param tokenCallback callback invoked for each generated token
      * @return final generation response with metrics
      */
-    public LlmGenerateResponse generateStreaming(LlmGenerateRequest request, Consumer<String> tokenCallback) {
+    public synchronized LlmGenerateResponse generateStreaming(LlmGenerateRequest request, Consumer<String> tokenCallback) {
         GenerationPipeline pipeline = currentPipeline.get();
         if (pipeline == null) {
             return LlmGenerateResponse.builder()
@@ -287,15 +434,23 @@ public class LlmExecutionService {
             int maxTokens = request.getMaxTokens();
             long startTime = System.currentTimeMillis();
             StringBuilder fullText = new StringBuilder();
+            SamplingConfig requestSampling = buildSamplingConfig(
+                    request, currentSamplingConfig.get());
+            SamplingConfig previousSampling = pipeline.getSamplingConfig();
 
-            pipeline.generateStream(
-                    request.getPrompt(),
-                    maxTokens,
-                    token -> {
-                        fullText.append(token);
-                        tokenCallback.accept(token);
-                    }
-            );
+            pipeline.setSamplingConfig(requestSampling);
+            try {
+                pipeline.generateStream(
+                        request.getPrompt(),
+                        maxTokens,
+                        token -> {
+                            fullText.append(token);
+                            tokenCallback.accept(token);
+                        }
+                );
+            } finally {
+                pipeline.setSamplingConfig(previousSampling);
+            }
 
             long totalTime = System.currentTimeMillis() - startTime;
 
@@ -450,7 +605,7 @@ public class LlmExecutionService {
     /**
      * Update decoder configuration.
      */
-    public DecoderConfigRequest updateDecoderConfig(DecoderConfigRequest config) {
+    public synchronized DecoderConfigRequest updateDecoderConfig(DecoderConfigRequest config) {
         this.decoderConfig = config;
         log.info("Updated decoder config: eosTokenId={}, maxContextLength={}, seed={}, " +
                         "frequencyPenalty={}, presencePenalty={}, minNewTokens={}, stopSequences={}",
@@ -464,7 +619,7 @@ public class LlmExecutionService {
     /**
      * Get the current decoder configuration.
      */
-    public DecoderConfigRequest getDecoderConfig() {
+    public synchronized DecoderConfigRequest getDecoderConfig() {
         return this.decoderConfig;
     }
 
@@ -514,7 +669,7 @@ public class LlmExecutionService {
     /**
      * Update speculative decoding configuration.
      */
-    public SpeculativeDecodingConfig updateSpeculativeConfig(SpeculativeDecodingConfig config) {
+    public synchronized SpeculativeDecodingConfig updateSpeculativeConfig(SpeculativeDecodingConfig config) {
         this.speculativeConfig = config;
 
         // Apply speculative decoding system properties
@@ -535,7 +690,7 @@ public class LlmExecutionService {
     /**
      * Get current speculative decoding configuration.
      */
-    public SpeculativeDecodingConfig getSpeculativeConfig() {
+    public synchronized SpeculativeDecodingConfig getSpeculativeConfig() {
         return this.speculativeConfig;
     }
 
@@ -597,42 +752,137 @@ public class LlmExecutionService {
     // ==================== Internal Helpers ====================
 
     /**
-     * Build SamplingConfig from a generate request, respecting presets.
+     * Generate through retained in-graph KV when the requested output is larger than one
+     * bounded decode chunk. The session owns the total output ceiling; continuation calls
+     * only divide that ceiling and never re-prefill or silently increase it.
      */
-    private SamplingConfig buildSamplingConfig(LlmGenerateRequest request) {
-        // Check for named presets first
+    private GenerationResult generateWithOptionalContinuation(
+            GenerationPipeline pipeline,
+            String prompt,
+            int maxTokens,
+            SamplingConfig requestSampling) {
+        int chunkTokens = continuationChunkTokens(maxTokens);
+        boolean supportsContinuation = currentDecoderPath != null
+                && currentDecoderPath.toLowerCase(Locale.ROOT).endsWith(".gguf");
+        if (!supportsContinuation || maxTokens <= chunkTokens) {
+            return pipeline.generate(prompt, maxTokens, requestSampling);
+        }
+
+        SamplingConfig previousSampling = pipeline.getSamplingConfig();
+        pipeline.setSamplingConfig(requestSampling);
+        long startedAt = System.currentTimeMillis();
+        try (GenerationPipeline.GenerationSession session =
+                     pipeline.startSession(prompt, maxTokens)) {
+            int firstBudget = Math.min(chunkTokens, session.getRemainingCapacity());
+            GenerationResult first = session.generate(firstBudget);
+            GenerationResult last = first;
+            int chunks = 1;
+
+            while (last.isTruncated()
+                    && !session.isEosReached()
+                    && session.getRemainingCapacity() > 0) {
+                int nextBudget = Math.min(chunkTokens, session.getRemainingCapacity());
+                last = session.continueGeneration(nextBudget);
+                chunks++;
+            }
+
+            int[] allTokens = session.getAllTokens();
+            long elapsedMs = System.currentTimeMillis() - startedAt;
+            log.info("Completed retained-KV generation in {} chunk(s): generated={}, finishReason={}, "
+                            + "remainingCapacity={}",
+                    chunks, allTokens.length, last.getFinishReason(), session.getRemainingCapacity());
+            return GenerationResult.builder()
+                    .text(session.getFullText())
+                    .tokenIds(allTokens)
+                    .generatedTokenCount(allTokens.length)
+                    .promptTokenCount(first.getPromptTokenCount())
+                    .totalTokenCount(first.getPromptTokenCount() + allTokens.length)
+                    .finishReason(last.getFinishReason())
+                    .firstTokenLatencyMs(first.getFirstTokenLatencyMs())
+                    .generationTimeMs(elapsedMs)
+                    .tokensPerSecond(elapsedMs > 0 ? allTokens.length * 1000.0 / elapsedMs : 0.0)
+                    .decodeTokensPerSecond(last.getDecodeTokensPerSecond())
+                    .steadyStateTokensPerSecond(last.getSteadyStateTokensPerSecond())
+                    .lateSteadyStateTokensPerSecond(last.getLateSteadyStateTokensPerSecond())
+                    .sessionId(session.getSessionId())
+                    .build();
+        } finally {
+            pipeline.setSamplingConfig(previousSampling);
+        }
+    }
+
+    static int continuationChunkTokens(int maxTokens) {
+        String raw = System.getProperty(CONTINUATION_CHUNK_TOKENS_PROP);
+        int configured = CONTINUATION_CHUNK_TOKENS_DEFAULT;
+        if (raw != null && !raw.isBlank()) {
+            try {
+                configured = Integer.parseInt(raw.trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(
+                        CONTINUATION_CHUNK_TOKENS_PROP + " must be a positive integer: " + raw, e);
+            }
+        }
+        return validateContinuationChunkTokens(configured, maxTokens);
+    }
+
+    static int validateContinuationChunkTokens(int configured, int maxTokens) {
+        if (maxTokens <= 0) {
+            throw new IllegalArgumentException("maxTokens must be positive: " + maxTokens);
+        }
+        if (configured <= 0) {
+            throw new IllegalArgumentException(
+                    CONTINUATION_CHUNK_TOKENS_PROP + " must be positive: " + configured);
+        }
+        return Math.min(configured, maxTokens);
+    }
+
+    /**
+     * Build SamplingConfig from a generate request, respecting presets while retaining
+     * tokenizer-specific EOS/pad IDs and other pipeline defaults.
+     */
+    static SamplingConfig buildSamplingConfig(
+            LlmGenerateRequest request,
+            SamplingConfig defaults) {
+        Objects.requireNonNull(request, "request");
+        SamplingConfig base = defaults != null ? defaults : SamplingConfig.defaultConfig();
+        int maxTokens = request.getMaxTokens();
+        if (maxTokens <= 0) {
+            throw new IllegalArgumentException("maxTokens must be positive: " + maxTokens);
+        }
+
+        Long requestSeed = request.getSeed() >= 0
+                ? Long.valueOf(request.getSeed())
+                : base.getSeed();
+        SamplingConfig.SamplingConfigBuilder builder = base.toBuilder()
+                .maxNewTokens(maxTokens)
+                .minNewTokens(Math.min(Math.max(0, request.getMinTokens()), maxTokens))
+                .frequencyPenalty(request.getFrequencyPenalty())
+                .presencePenalty(request.getPresencePenalty())
+                .repetitionPenalty(request.getRepetitionPenalty())
+                .seed(requestSeed);
+
         if (request.getPresetName() != null) {
-            switch (request.getPresetName().toLowerCase()) {
+            switch (request.getPresetName().toLowerCase(Locale.ROOT)) {
                 case "greedy":
-                    return SamplingConfig.builder()
-                            .doSample(false).temperature(0.0)
-                            .maxNewTokens(request.getMaxTokens()).build();
+                    return builder.doSample(false).temperature(0.0).build();
                 case "default":
-                    return SamplingConfig.builder()
-                            .temperature(0.7).topP(0.9).doSample(true)
-                            .maxNewTokens(request.getMaxTokens()).build();
+                    return builder.temperature(0.7).topP(0.9).doSample(true).build();
                 case "creative":
-                    return SamplingConfig.builder()
-                            .temperature(0.9).topK(50).topP(0.95).doSample(true)
-                            .maxNewTokens(request.getMaxTokens()).build();
+                    return builder.temperature(0.9).topK(50).topP(0.95).doSample(true).build();
                 case "precise":
-                    return SamplingConfig.builder()
-                            .temperature(0.3).topP(0.85).doSample(true)
-                            .maxNewTokens(request.getMaxTokens()).build();
+                    return builder.temperature(0.3).topP(0.85).doSample(true).build();
                 default:
-                    log.warn("Unknown sampling preset '{}', using explicit parameters", request.getPresetName());
+                    log.warn("Unknown sampling preset '{}', using explicit parameters",
+                            request.getPresetName());
                     break;
             }
         }
 
-        // Build from individual parameters
-        return SamplingConfig.builder()
+        return builder
                 .temperature(request.getTemperature())
                 .topK(request.getTopK())
                 .topP(request.getTopP())
-                .repetitionPenalty(request.getRepetitionPenalty())
-                .doSample(request.isDoSample())
-                .maxNewTokens(request.getMaxTokens())
+                .doSample(request.isDoSample() && request.getTemperature() > 0.0)
                 .build();
     }
 
@@ -666,6 +916,172 @@ public class LlmExecutionService {
         return earliestStop < text.length() ? text.substring(0, earliestStop) : text;
     }
 
+    private List<String> effectiveStopSequences(LlmGenerateRequest request) {
+        List<String> stopSequences = request.getStopSequences();
+        if (stopSequences == null || stopSequences.isEmpty()) {
+            stopSequences = decoderConfig.getStopSequences();
+        }
+        return immutableList(stopSequences);
+    }
+
+    private static <T> List<T> immutableList(List<T> values) {
+        if (values == null || values.isEmpty()) {
+            return List.of();
+        }
+        return Collections.unmodifiableList(new ArrayList<>(values));
+    }
+
+    private static Map<String, Object> immutableMap(Map<String, Object> values) {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(values));
+    }
+
+    /**
+     * Return the context window this loaded lane can actually execute. A declared model
+     * window or caller override is never allowed to exceed the allocated KV ceiling.
+     */
+    static int effectiveExecutionContext(
+            int configuredContext,
+            int modelContext,
+            int kvBucket) {
+        int effective = Integer.MAX_VALUE;
+        if (configuredContext > 0) {
+            effective = Math.min(effective, configuredContext);
+        }
+        if (modelContext > 0) {
+            effective = Math.min(effective, modelContext);
+        }
+        if (kvBucket > 0) {
+            effective = Math.min(effective, kvBucket);
+        }
+        return effective == Integer.MAX_VALUE ? 0 : Math.max(1, effective);
+    }
+
+    /**
+     * Largest configured bucket that does not exceed a hard resource cap.
+     */
+    static int floorBucketFor(int hardCap, int[] sortedBuckets) {
+        if (hardCap <= 0) {
+            throw new IllegalArgumentException("hardCap must be positive: " + hardCap);
+        }
+        int selected = 0;
+        if (sortedBuckets != null) {
+            for (int bucket : sortedBuckets) {
+                if (bucket > 0 && bucket <= hardCap) {
+                    selected = Math.max(selected, bucket);
+                }
+            }
+        }
+        return selected > 0 ? selected : hardCap;
+    }
+
+    /**
+     * Parse the comma-separated sequence-bucket system property into a sorted int array.
+     * Falls back to {@link #SEQ_BUCKETS_DEFAULT} when the property is absent or unparseable.
+     */
+    private static int[] parseSeqBuckets() {
+        String raw = System.getProperty(SEQ_BUCKETS_PROP, SEQ_BUCKETS_DEFAULT);
+        String[] parts = raw.split(",");
+        List<Integer> list = new ArrayList<>();
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                try {
+                    int v = Integer.parseInt(trimmed);
+                    if (v > 0) {
+                        list.add(v);
+                    }
+                } catch (NumberFormatException ignored) {
+                    log.warn("Ignoring invalid seq bucket value '{}' in system property {}", trimmed, SEQ_BUCKETS_PROP);
+                }
+            }
+        }
+        if (list.isEmpty()) {
+            // Absolute fallback if the property was set to something unusable
+            return new int[]{256, 512, 1024, 2048, 4096};
+        }
+        Collections.sort(list);
+        int[] result = new int[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            result[i] = list.get(i);
+        }
+        return result;
+    }
+
+    /**
+     * Compute the KV-cache / DSP-plan position bucket for this model using
+     * {@link InferenceBatchPlanner#bucketFor} and then clamp it by an upper bound
+     * derived from the native-memory ceiling via
+     * {@link InferenceBatchPlanner#estimateMaxBatchTokens}.
+     *
+     * <p>The bucket determines the {@code maxKvCacheLength} passed to
+     * {@link GenerationPipelineConfig}, which (when STATIC KV cache is used)
+     * pre-allocates the KV buffer at exactly that length. Using a small set of
+     * buckets rather than an arbitrary per-request value means ND4J's
+     * DynamicShapePlanExecutor reuses a single execution plan per bucket
+     * instead of building a new one for every request length.</p>
+     *
+     * @param modelContextWindow the model's max_position_embeddings (hard cap)
+     * @param hiddenSize         the model's hidden size; 0 if unknown (skips memory estimate)
+     * @return the effective KV bucket to pass as maxKvCacheLength
+     */
+    private int computeKvBucket(int modelContextWindow, int hiddenSize) {
+        int[] seqBuckets = parseSeqBuckets();
+        double safetyFraction = parseDoubleProperty(SAFETY_FRACTION_PROP, SAFETY_FRACTION_DEFAULT);
+        double activationFactor = parseDoubleProperty(ACTIVATION_FACTOR_PROP, ACTIVATION_FACTOR_DEFAULT);
+
+        // The largest configured bucket is an explicit executable-context ceiling.
+        // A model may declare 128k, but advertising or allocating that much is unsafe when this
+        // lane was configured only for 4k. Operators can opt into larger contexts by extending
+        // kompile.llm.seqBuckets.
+        int configuredCeiling = seqBuckets[seqBuckets.length - 1];
+        int executionHardCap = Math.max(1, Math.min(modelContextWindow, configuredCeiling));
+        int bucketedContext = InferenceBatchPlanner.bucketFor(
+                executionHardCap, seqBuckets, executionHardCap);
+
+        // Clamp by native-memory ceiling if both hiddenSize > 0 and the
+        // org.bytedeco.javacpp.maxphysicalbytes property is set. Use a floor bucket:
+        // rounding upward would violate the memory cap it is meant to enforce.
+        int memoryClamped = bucketedContext;
+        if (hiddenSize > 0) {
+            String maxPhysicalProp = System.getProperty(ND4JSystemProperties.JAVACPP_MEMORY_MAX_PHYSICAL_BYTES);
+            long maxPhysicalBytes = InferenceBatchPlanner.parseByteSize(maxPhysicalProp);
+            if (maxPhysicalBytes > 0) {
+                long memTokenBudget = InferenceBatchPlanner.estimateMaxBatchTokens(
+                        maxPhysicalBytes, hiddenSize, 4, safetyFraction, activationFactor, executionHardCap);
+                int memCapContext = (int) Math.max(
+                        1L, Math.min(memTokenBudget, executionHardCap));
+                int memCappedBucket = floorBucketFor(memCapContext, seqBuckets);
+                memoryClamped = Math.min(bucketedContext, memCappedBucket);
+                if (memoryClamped < bucketedContext) {
+                    log.info("LLM KV bucket memory-clamped: {} → {} (maxphysicalbytes={}, hiddenSize={}, safety={}, activationFactor={})",
+                            bucketedContext, memoryClamped, maxPhysicalBytes, hiddenSize, safetyFraction, activationFactor);
+                }
+            } else if (maxPhysicalProp != null && !maxPhysicalProp.isBlank()) {
+                log.warn("Could not parse org.bytedeco.javacpp.maxphysicalbytes='{}', skipping memory clamp", maxPhysicalProp);
+            }
+        }
+
+        log.info("LLM KV bucket selected: {} (declaredContext={}, configuredCeiling={}, hiddenSize={}, seqBuckets={})",
+                memoryClamped, modelContextWindow, configuredCeiling, hiddenSize, Arrays.toString(seqBuckets));
+        return memoryClamped;
+    }
+
+    /**
+     * Parse a double system property, returning the default value on parse failure or absence.
+     */
+    private static double parseDoubleProperty(String key, double defaultValue) {
+        String raw = System.getProperty(key);
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Double.parseDouble(raw.trim());
+        } catch (NumberFormatException e) {
+            log.warn("Could not parse system property {}='{}', using default {}", key, raw, defaultValue);
+            return defaultValue;
+        }
+    }
+
     /**
      * Estimate memory usage in MB for the loaded model.
      */
@@ -676,6 +1092,48 @@ public class LlmExecutionService {
             return usedMemory / (1024 * 1024);
         } catch (Exception e) {
             return -1;
+        }
+    }
+
+    /** Immutable provenance view of the settings that can affect one generation. */
+    public record ExecutionConfigurationSnapshot(
+            String loadedModelId,
+            String loadedDecoderPath,
+            Map<String, Object> resolvedSamplingConfig,
+            List<String> effectiveStopSequences,
+            String kvCacheType,
+            int kvBucket,
+            int effectiveContextLength,
+            int modelContextWindow,
+            int hiddenSize,
+            Map<String, Object> decoderConfiguration,
+            Map<String, Object> requestedSettings,
+            Map<String, Object> speculativeConfiguration) {
+
+        public ExecutionConfigurationSnapshot {
+            resolvedSamplingConfig = immutableMap(resolvedSamplingConfig);
+            effectiveStopSequences = immutableList(effectiveStopSequences);
+            decoderConfiguration = immutableMap(decoderConfiguration);
+            requestedSettings = immutableMap(requestedSettings);
+            speculativeConfiguration = immutableMap(speculativeConfiguration);
+        }
+
+        public Map<String, Object> asEvidence() {
+            Map<String, Object> evidence = new LinkedHashMap<>();
+            evidence.put("loadedModelId", loadedModelId);
+            // Do not expose an absolute host path; durable generation verifies it separately
+            // against the registry artifact before and after execution.
+            evidence.put("resolvedSamplingConfig", resolvedSamplingConfig);
+            evidence.put("effectiveStopSequences", effectiveStopSequences);
+            evidence.put("kvCacheType", kvCacheType);
+            evidence.put("kvBucket", kvBucket);
+            evidence.put("effectiveContextLength", effectiveContextLength);
+            evidence.put("modelContextWindow", modelContextWindow);
+            evidence.put("hiddenSize", hiddenSize);
+            evidence.put("decoderConfiguration", decoderConfiguration);
+            evidence.put("requestedSettings", requestedSettings);
+            evidence.put("speculativeConfiguration", speculativeConfiguration);
+            return immutableMap(evidence);
         }
     }
 }

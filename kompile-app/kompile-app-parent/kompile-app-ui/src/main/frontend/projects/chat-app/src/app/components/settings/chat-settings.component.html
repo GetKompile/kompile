@@ -1,0 +1,119 @@
+<section class="settings-page">
+  <header>
+    <h1>Connections</h1>
+    <p>Configure the service this standalone Chat package uses for local model inference.</p>
+  </header>
+
+  <mat-card *ngIf="!harnessMode">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>model_training</mat-icon>
+      <mat-card-title>Model Staging</mat-card-title>
+      <mat-card-subtitle>Required for the Kompile Local model provider</mat-card-subtitle>
+    </mat-card-header>
+
+    <mat-card-content>
+      <p>
+        Chat uses this endpoint to discover staged models and connect the Kompile Local
+        provider. The same value is honored by the CLI and project launcher.
+      </p>
+
+      <mat-form-field appearance="outline">
+        <mat-label>Model Staging base URL</mat-label>
+        <input matInput type="url" [(ngModel)]="stagingUrl"
+               placeholder="http://localhost:8090" [disabled]="loading || saving">
+        <mat-hint>Stored in the managed service-endpoints.json configuration.</mat-hint>
+      </mat-form-field>
+
+      <p class="error" *ngIf="error" role="alert">{{ error }}</p>
+    </mat-card-content>
+
+    <mat-card-actions align="end">
+      <button mat-flat-button color="primary" (click)="save()" [disabled]="loading || saving">
+        <mat-spinner *ngIf="saving" diameter="18"></mat-spinner>
+        <mat-icon *ngIf="!saving">save</mat-icon>
+        Save connection
+      </button>
+    </mat-card-actions>
+  </mat-card>
+
+  <mat-card class="cli-auth-card">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>vpn_key</mat-icon>
+      <mat-card-title>Provider Accounts &amp; Sign-In</mat-card-title>
+      <mat-card-subtitle>Antigravity (agy), Claude Code, OpenAI, GitHub Copilot, and API keys</mat-card-subtitle>
+    </mat-card-header>
+    <mat-card-content>
+      <p>
+        Sign in to native CLIs, complete OAuth flows, save API keys, and switch active credentials
+        through the local Kompile CLI credential store.
+      </p>
+    </mat-card-content>
+    <mat-card-actions align="end">
+      <button mat-flat-button color="primary" (click)="openProviderAuth()">
+        <mat-icon>login</mat-icon>
+        Manage Accounts &amp; Sign-In
+      </button>
+    </mat-card-actions>
+  </mat-card>
+
+  <mat-card class="cli-auth-card">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>hub</mat-icon>
+      <mat-card-title>Harness Sources, Peers &amp; Blob Stores</mat-card-title>
+      <mat-card-subtitle>External CLI transcripts, TLS peers, local directories, and S3/filesystem blob stores</mat-card-subtitle>
+    </mat-card-header>
+    <mat-card-content>
+      <p>
+        Discover and attach local harnesses, pair TLS peers, configure blob stores, browse and
+        search memories or transcripts, and pull or push portable components.
+      </p>
+    </mat-card-content>
+    <mat-card-actions align="end">
+      <button mat-stroked-button color="primary" (click)="openSourcesAndPeers()">
+        <mat-icon>hub</mat-icon>
+        Open Sources &amp; Peers
+      </button>
+    </mat-card-actions>
+  </mat-card>
+
+  <mat-card class="cli-auth-card">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>memory</mat-icon>
+      <mat-card-title>Processes &amp; Subagents Manager</mat-card-title>
+      <mat-card-subtitle>Live background commands, logs, subagent runs, durable children, and runtime limits</mat-card-subtitle>
+    </mat-card-header>
+    <mat-card-content>
+      <p>
+        Monitor running background processes, tail logs, terminate stuck jobs, inspect durable
+        subagent conversations and token breakdowns, and configure process and subagent limits.
+      </p>
+    </mat-card-content>
+    <mat-card-actions align="end">
+      <button mat-stroked-button color="primary" (click)="openProcessesManager()">
+        <mat-icon>memory</mat-icon>
+        Open Processes &amp; Subagents
+      </button>
+    </mat-card-actions>
+  </mat-card>
+
+  <mat-card class="cli-session-card">
+    <mat-card-header>
+      <mat-icon mat-card-avatar>tune</mat-icon>
+      <mat-card-title>CLI Session Configuration</mat-card-title>
+      <mat-card-subtitle>Model, role, fast mode, reminders, loops and message queue</mat-card-subtitle>
+    </mat-card-header>
+    <mat-card-content>
+      <p>
+        These live with the chat session (they dispatch through the running harness),
+        so they open from the chat's own settings sidebar. Click below to jump back to
+        the chat and open the configuration dialog.
+      </p>
+    </mat-card-content>
+    <mat-card-actions align="end">
+      <button mat-stroked-button color="primary" (click)="openCliChatConfiguration()">
+        <mat-icon>open_in_new</mat-icon>
+        Open CLI Session Configuration
+      </button>
+    </mat-card-actions>
+  </mat-card>
+</section>

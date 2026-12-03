@@ -461,6 +461,10 @@ public final class GraphConstants {
 
     // Google Docs relationship types
     public static final String REL_OWNED_BY = "OWNED_BY";
+    /** Source entity has an owner; inverse of {@code OWNED_BY}. Maps to {@code EdgeType.HAS_OWNER}. */
+    public static final String REL_HAS_OWNER = "HAS_OWNER";
+    /** Alternative string form for ownership used by some extractors. Maps to {@code EdgeType.OWNED_BY}. */
+    public static final String REL_OWNS = "OWNS";
     public static final String REL_REVISION_OF = "REVISION_OF";
     public static final String REL_MODIFIED_BY = "MODIFIED_BY";
     public static final String REL_SUCCESSOR_OF = "SUCCESSOR_OF";
@@ -558,6 +562,9 @@ public final class GraphConstants {
     public static final String META_SUBJECT = "subject";
     public static final String META_DESCRIPTION = "description";
     public static final String META_LANGUAGE = "language";
+    public static final String META_LANGUAGE_CONFIDENCE = "languageConfidence";
+    public static final String META_LANGUAGE_SOURCE = "languageSource";
+    public static final String META_LANGUAGE_REASON = "languageReason";
     public static final String META_FILE_SIZE = "fileSize";
     public static final String META_PAGE_COUNT = "pageCount";
     public static final String META_CREATION_DATE = "creationDate";
@@ -855,6 +862,19 @@ public final class GraphConstants {
     public static final String META_FORMULA_GRAPH = "formulaGraph";
     public static final String META_CONTENT_TYPE = "content_type";
     public static final String META_SOURCE_PATH = "source_path";
+    /** Complete ordered, chunk-relative source event plan: [{start,end,kind}, ...]. */
+    public static final String META_SOURCE_EVENT_SPANS = "source_event_spans";
+    /** Original-document character range for a chunk whose source spans were rebased. */
+    public static final String META_CHUNK_SOURCE_START = "_kompile_chunk_source_start";
+    public static final String META_CHUNK_SOURCE_END = "_kompile_chunk_source_end";
+    public static final String META_CHUNKER_NAME = "_kompile_chunker_name";
+    public static final String META_CHUNK_SIZE_OVERRIDE = "_kompile_chunk_size";
+    public static final String META_CHUNK_OVERLAP_OVERRIDE = "_kompile_chunk_overlap";
+    public static final String META_CHUNKER_OPTIONS = "_kompile_chunker_options";
+    public static final String META_PIPELINE_ID = "_kompile_pipeline_id";
+    public static final String META_PIPELINE_TYPE = "_kompile_pipeline_type";
+    public static final String META_PIPELINE_ROUTE = "_kompile_pipeline_route";
+    public static final String META_PIPELINE_FINGERPRINT = "_kompile_pipeline_fingerprint";
 
     // SQL crawler metadata
     public static final String META_SQL_TABLE_NAME = "sql.tableName";
@@ -888,4 +908,46 @@ public final class GraphConstants {
     public static final String SOURCE_PDF_EXTRACTOR = "pdf-metadata-extractor";
     public static final String SOURCE_GWORKSPACE_EXTRACTOR = "gworkspace-rule-extractor";
     public static final String SOURCE_AUDIO_EXTRACTOR = "audio-transcript-extractor";
+
+    // ── Entity-type normalisation ───────────────────────────────────────
+
+    /**
+     * Normalises a raw entity-type string produced by LLM extraction, OCR, or structured-doc
+     * extractors so that junk values (e.g. {@code entity_entity_number}) never reach the graph
+     * store.  Rules applied in order:
+     * <ol>
+     *   <li>Trim leading/trailing whitespace.</li>
+     *   <li>null or blank → {@code "entity"}.</li>
+     *   <li>Strip PSL atom-breaking characters: {@code ( ) ,}.</li>
+     *   <li>Collapse <em>consecutive</em> duplicate tokens (split on {@code _}):
+     *       {@code entity_entity_number} → {@code entity_number}.</li>
+     *   <li>If result is blank after the above → {@code "entity"}.</li>
+     * </ol>
+     * The method is deterministic, idempotent, and conservative: it does NOT change
+     * case, strip meaningful single tokens, or alter non-adjacent duplicate sequences.
+     *
+     * @param type raw type string (may be null)
+     * @return normalised type, never null, never blank
+     */
+    public static String normalizeEntityType(String type) {
+        if (type == null || type.isBlank()) {
+            return "entity";
+        }
+        String trimmed = type.trim();
+        // Strip PSL atom-breaking characters
+        String clean = trimmed.replace("(", "").replace(")", "").replace(",", "");
+        // Collapse consecutive duplicate tokens on '_'
+        String[] tokens = clean.split("_", -1);
+        StringBuilder sb = new StringBuilder();
+        String prev = null;
+        for (String token : tokens) {
+            if (!token.equalsIgnoreCase(prev)) {
+                if (sb.length() > 0) sb.append('_');
+                sb.append(token);
+                prev = token;
+            }
+        }
+        String result = sb.toString();
+        return result.isBlank() ? "entity" : result;
+    }
 }

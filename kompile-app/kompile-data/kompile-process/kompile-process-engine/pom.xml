@@ -30,7 +30,7 @@
     <name>Kompile Process Engine</name>
     <description>
         Generalized core for building ontologies and executable processes with human-in-the-loop.
-        Powers domain-specific workflow demos such as Prossimo FP&amp;A.
+        Powers domain-specific workflow demonstrations.
     </description>
 
     <dependencies>
@@ -43,10 +43,22 @@
             <artifactId>kompile-app-core</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-utils</artifactId>
+        </dependency>
 
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-pipelines-framework-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- Reasoning type system: bridge OntologySchema is-a declarations onto the generic,
+             infra-free TypeRegistry/TypeHierarchy used by MEBN/SSBN subsumption grounding. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-graph-reasoning</artifactId>
             <version>${project.version}</version>
         </dependency>
 

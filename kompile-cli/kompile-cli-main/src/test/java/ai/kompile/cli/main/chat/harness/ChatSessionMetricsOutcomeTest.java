@@ -89,16 +89,12 @@ class ChatSessionMetricsOutcomeTest {
 
         ObjectNode json = metrics.toJson(mapper);
         JsonNode agentic = json.get("agentic");
-        // agentic section is always present, but judgeCalls only when > 0
-        // However, agentic section requires steps > 0 to appear... let me check
-        // Actually, looking at the code, agentic is always serialized
-        assertTrue(agentic.has("judgeCalls") || !agentic.has("judgeCalls"));
-        // Since we didn't record agentic steps, the value depends on impl
+        assertNotNull(agentic);
+        assertEquals(2, agentic.path("judgeCalls").asInt());
     }
 
     @Test
     void escapeTrackingSerialized() {
-        metrics.recordAgenticStep(); // ensure agentic section exists
         metrics.recordEscape("EXPLICIT_REFUSAL");
         metrics.recordEscape("EXPLICIT_REFUSAL");
         metrics.recordEscape("EMPTY_OUTPUT");
@@ -142,7 +138,6 @@ class ChatSessionMetricsOutcomeTest {
 
     @Test
     void modelSwapsSerialized() {
-        metrics.recordAgenticStep();
         metrics.recordModelSwap();
         metrics.recordModelSwap();
 
@@ -153,7 +148,6 @@ class ChatSessionMetricsOutcomeTest {
 
     @Test
     void thinkingTokensSerialized() {
-        metrics.recordAgenticStep();
         metrics.recordThinkingTokens(5000);
         metrics.recordThinkingTokens(3000);
 
@@ -194,6 +188,21 @@ class ChatSessionMetricsOutcomeTest {
         assertEquals("COMPLETED", root.get("outcome").get("outcome").asText());
         assertEquals("Do something", root.get("outcome").get("taskPrompt").asText());
         assertEquals(1, root.get("escapes").get("totalEscapes").asInt());
+    }
+
+    @Test
+    void publishesUsageAndCompactionsBeforeSessionEnds(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("live.metrics.json");
+        metrics.enableLivePersistence(file, mapper);
+        metrics.recordTokenUsage(120, 40, 5, 0);
+        metrics.recordCompaction(1000, 250);
+        JsonNode live = mapper.readTree(file.toFile());
+        assertEquals(120, live.path("tokens").path("input").asLong());
+        assertEquals(40, live.path("tokens").path("output").asLong());
+        assertEquals(5, live.path("tokens").path("cacheRead").asLong());
+        assertEquals(165, live.path("tokens").path("total").asLong());
+        assertEquals(1, live.path("agentic").path("compactions").asInt());
+        assertEquals(750, live.path("agentic").path("tokensSavedByCompaction").asLong());
     }
 
     // ========================================================================

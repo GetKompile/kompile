@@ -1,17 +1,40 @@
 package ai.kompile.oauth.service;
 
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 @DisplayName("TokenEncryptionService")
 class TokenEncryptionServiceTest {
+
+    @org.junit.jupiter.api.io.TempDir
+    Path tempDir;
 
     private TokenEncryptionService service;
 
@@ -191,5 +214,229 @@ class TokenEncryptionServiceTest {
     void notInitialized() throws Exception {
         TokenEncryptionService uninitializedService = new TokenEncryptionService();
         assertFalse(uninitializedService.isInitialized());
+    }
+
+    @Test
+    @DisplayName("separate processes reuse the atomically created file key")
+    void fileKeyIsStableAcrossInitializers() throws Exception {
+        TokenEncryptionService first = fileBackedService();
+        TokenEncryptionService second = fileBackedService();
+
+        first.init();
+        String ciphertext = first.encrypt("shared-secret");
+        second.init();
+
+        assertEquals("shared-secret", second.decrypt(ciphertext));
+    }
+
+    @Test
+    @DisplayName("existing file keys are repaired to owner-only permissions before reading")
+    void existingKeyPermissionsAreRepaired() throws Exception {
+        Path keyPath = tempDir.resolve("config/oauth-encryption.key");
+        Files.createDirectories(keyPath.getParent());
+        byte[] keyBytes = new byte[32];
+        new SecureRandom().nextBytes(keyBytes);
+        Files.writeString(keyPath, Base64.getEncoder().encodeToString(keyBytes));
+        try {
+            Files.setPosixFilePermissions(keyPath, Set.of(
+                    PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+                    PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ));
+        } catch (UnsupportedOperationException unsupported) {
+            Assumptions.abort("POSIX permission assertions are not supported on this filesystem");
+        }
+
+        fileBackedService().init();
+
+        assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                Files.getPosixFilePermissions(keyPath));
+    }
+
+    @Test
+    @DisplayName("ACL restriction replaces all grants with a verified owner-only ACL")
+    void aclPermissionsAreRestrictedAndVerified() throws Exception {
+        AclFileAttributeView view = mock(AclFileAttributeView.class);
+        UserPrincipal owner = () -> "owner";
+        List<AclEntry> expected = ownerAcl(owner);
+        when(view.getOwner()).thenReturn(owner);
+        when(view.getAcl()).thenReturn(expected);
+
+        TokenEncryptionService.restrictAclPermissions(tempDir.resolve("key"), view);
+
+        verify(view).setAcl(expected);
+        verify(view).getAcl();
+    }
+
+    @Test
+    @DisplayName("ACL verification rejects residual non-owner grants and empty ACLs")
+    void aclVerificationFailsClosed() throws Exception {
+        AclFileAttributeView view = mock(AclFileAttributeView.class);
+        UserPrincipal owner = () -> "owner";
+        UserPrincipal everyone = () -> "everyone";
+        when(view.getOwner()).thenReturn(owner);
+        when(view.getAcl()).thenReturn(List.of(ownerAcl(owner).get(0), ownerAcl(everyone).get(0)))
+                .thenReturn(List.of());
+
+        assertThrows(IOException.class,
+                () -> TokenEncryptionService.restrictAclPermissions(tempDir.resolve("key"), view));
+        assertThrows(IOException.class,
+                () -> TokenEncryptionService.restrictAclPermissions(tempDir.resolve("key"), view));
+    }
+
+    @Test
+    @DisplayName("ACL write failures are not silently ignored")
+    void aclWriteFailureFailsClosed() throws Exception {
+        AclFileAttributeView view = mock(AclFileAttributeView.class);
+        when(view.getOwner()).thenReturn(() -> "owner");
+        doThrow(new IOException("ACL write denied")).when(view).setAcl(anyList());
+
+        assertThrows(IOException.class,
+                () -> TokenEncryptionService.restrictAclPermissions(tempDir.resolve("key"), view));
+        verify(view, never()).getAcl();
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    @DisplayName("Windows file-backed initialization keeps the key and lock private across restart")
+    void windowsFileKeyIsPrivateAndPersistent() throws Exception {
+        TokenEncryptionService first = fileBackedService();
+        first.init();
+        Path keyPath = tempDir.resolve("config/oauth-encryption.key");
+        Path lockPath = tempDir.resolve("config/oauth-encryption.key.lock");
+        String originalKey = Files.readString(keyPath);
+        String ciphertext = first.encrypt("windows-secret");
+        assertOwnerOnlyAcl(keyPath);
+        assertOwnerOnlyAcl(lockPath);
+
+        TokenEncryptionService restarted = fileBackedService();
+        restarted.init();
+        assertEquals(originalKey, Files.readString(keyPath));
+        assertEquals("windows-secret", restarted.decrypt(ciphertext));
+        assertOwnerOnlyAcl(keyPath);
+        assertOwnerOnlyAcl(lockPath);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    @DisplayName("Windows existing keys and temporary key files use owner-only ACLs")
+    void windowsExistingAndTemporaryKeyAclsAreRestricted() throws Exception {
+        Path keyPath = tempDir.resolve("config/oauth-encryption.key");
+        Files.createDirectories(keyPath.getParent());
+        byte[] keyBytes = new byte[32];
+        new SecureRandom().nextBytes(keyBytes);
+        String originalKey = Base64.getEncoder().encodeToString(keyBytes);
+        // Starts with the directory's inherited ACL, just like an older distribution's key.
+        Files.writeString(keyPath, originalKey);
+        fileBackedService().init();
+        assertEquals(originalKey, Files.readString(keyPath));
+        assertOwnerOnlyAcl(keyPath);
+        assertOwnerOnlyAcl(tempDir.resolve("config/oauth-encryption.key.lock"));
+
+        Path temporary = Files.createTempFile(keyPath.getParent(), ".oauth-key-", ".tmp");
+        ReflectionTestUtils.invokeMethod(TokenEncryptionService.class, "restrictPermissions", temporary);
+        assertOwnerOnlyAcl(temporary);
+    }
+
+    private static List<AclEntry> ownerAcl(UserPrincipal owner) {
+        return List.of(AclEntry.newBuilder()
+                .setType(AclEntryType.ALLOW)
+                .setPrincipal(owner)
+                .setPermissions(EnumSet.allOf(AclEntryPermission.class))
+                .build());
+    }
+
+    private static void assertOwnerOnlyAcl(Path path) throws IOException {
+        AclFileAttributeView view = Files.getFileAttributeView(path, AclFileAttributeView.class);
+        assertNotNull(view, "Windows tests require an ACL-capable filesystem");
+        assertEquals(ownerAcl(view.getOwner()), view.getAcl(), "Unexpected ACL on " + path);
+    }
+
+    @Test
+    @DisplayName("concurrent persona initialization publishes one shared file key")
+    void concurrentInitializersShareOneKey() throws Exception {
+        TokenEncryptionService first = fileBackedService();
+        TokenEncryptionService second = fileBackedService();
+        CountDownLatch start = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var firstInit = executor.submit(() -> {
+                start.await();
+                first.init();
+                return first;
+            });
+            var secondInit = executor.submit(() -> {
+                start.await();
+                second.init();
+                return second;
+            });
+            start.countDown();
+
+            TokenEncryptionService initializedFirst = firstInit.get(10, TimeUnit.SECONDS);
+            TokenEncryptionService initializedSecond = secondInit.get(10, TimeUnit.SECONDS);
+            assertEquals("shared-secret",
+                    initializedSecond.decrypt(initializedFirst.encrypt("shared-secret")));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("forked personas converge on one file key")
+    void forkedInitializersShareOneKey() throws Exception {
+        Path signal = tempDir.resolve("start.signal");
+        Path firstCiphertext = tempDir.resolve("first.token");
+        Path secondCiphertext = tempDir.resolve("second.token");
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String classpath = System.getProperty(
+                "surefire.test.class.path", System.getProperty("java.class.path"));
+        Process first = new ProcessBuilder(java, "-cp", classpath,
+                ProcessProbe.class.getName(), tempDir.toString(), signal.toString(),
+                firstCiphertext.toString(), "first-secret")
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        Process second = new ProcessBuilder(java, "-cp", classpath,
+                ProcessProbe.class.getName(), tempDir.toString(), signal.toString(),
+                secondCiphertext.toString(), "second-secret")
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        Files.createFile(signal);
+
+        assertTrue(first.waitFor(20, TimeUnit.SECONDS));
+        assertTrue(second.waitFor(20, TimeUnit.SECONDS));
+        assertEquals(0, first.exitValue());
+        assertEquals(0, second.exitValue());
+        TokenEncryptionService reader = fileBackedService();
+        reader.init();
+        assertEquals("first-secret", reader.decrypt(Files.readString(firstCiphertext)));
+        assertEquals("second-secret", reader.decrypt(Files.readString(secondCiphertext)));
+    }
+
+    public static final class ProcessProbe {
+        private ProcessProbe() {
+        }
+
+        public static void main(String[] args) throws Exception {
+            Path dataDir = Path.of(args[0]);
+            Path signal = Path.of(args[1]);
+            Path output = Path.of(args[2]);
+            while (!Files.exists(signal)) Thread.sleep(5L);
+            TokenEncryptionService service = new TokenEncryptionService();
+            Field configured = TokenEncryptionService.class.getDeclaredField("configuredKey");
+            configured.setAccessible(true);
+            configured.set(service, "");
+            Field configuredDataDir = TokenEncryptionService.class.getDeclaredField("kompileDataDir");
+            configuredDataDir.setAccessible(true);
+            configuredDataDir.set(service, dataDir.toString());
+            service.init();
+            Files.writeString(output, service.encrypt(args[3]), StandardCharsets.UTF_8);
+        }
+    }
+
+    private TokenEncryptionService fileBackedService() throws Exception {
+        TokenEncryptionService result = new TokenEncryptionService();
+        Field configured = TokenEncryptionService.class.getDeclaredField("configuredKey");
+        configured.setAccessible(true);
+        configured.set(result, "");
+        Field dataDir = TokenEncryptionService.class.getDeclaredField("kompileDataDir");
+        dataDir.setAccessible(true);
+        dataDir.set(result, tempDir.toString());
+        return result;
     }
 }

@@ -1,0 +1,23 @@
+{
+  "description": "JBang catalog for the slim Kompile CLI Harness distribution (kompile-cli-harness + kompile-app-chat-harness). Runs on any OS/architecture with automatic JDK provisioning via JBang.",
+  "catalogs": {},
+  "aliases": {
+    "kompile": {
+      "script-ref": "lib/kompile-cli.jar",
+      "description": "Kompile CLI Harness — terminal chat, MCP stdio server, LSP, code index, peer sync, local/peer model chat",
+      "java": "17+",
+      "java-options": [
+        "-Dfile.encoding=UTF-8"
+      ]
+    },
+    "kompile-chat": {
+      "script-ref": "lib/kompile-chat-harness.jar",
+      "description": "Kompile Chat Harness (:8081) — slim Angular web chat UI backed directly by the Kompile CLI harness",
+      "java": "21+",
+      "java-options": [
+        "-XX:+ExitOnOutOfMemoryError",
+        "-Dfile.encoding=UTF-8"
+      ]
+    }
+  }
+}

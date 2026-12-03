@@ -86,22 +86,35 @@ public class CodeIndexCommand implements Callable<Integer> {
                     Paths.get(directory).toAbsolutePath() :
                     Paths.get(System.getProperty("user.dir"));
 
-            String projectId = (project != null && !project.isEmpty()) ?
-                    project : dir.getFileName().toString();
+            String projectId = ProjectIdResolver.resolve(project, dir).projectId();
+            Path requested = dir;
+            dir = ProjectIdResolver.indexRoot(projectId, requested);
 
             LocalCodeIndexer indexer = new LocalCodeIndexer();
             LocalCodeIndexer.IndexResult result = indexer.index(
                     dir, projectId, include, exclude, force, System.out);
+            LocalCodeKGraphPublisher.ProjectionResult projection =
+                    LocalCodeKGraphPublisher.publish(dir, projectId, include, exclude);
 
             System.out.println();
             System.out.println("Index Summary:");
             System.out.println("  Project:              " + result.projectId());
             System.out.println("  Root:                 " + result.rootPath());
+            if (!dir.equals(requested)) {
+                System.out.println("  Indexed project root: " + requested + " is part of project '"
+                        + projectId + "', whose index covers " + dir);
+            }
             System.out.println("  Files (total):        " + result.filesProcessed());
             System.out.println("  Files (skipped):      " + result.filesSkipped());
             System.out.println("  Files (re-indexed):   " + (result.filesProcessed() - result.filesSkipped() - result.filesDeleted()));
             System.out.println("  Files (deleted):      " + result.filesDeleted());
             System.out.println("  Entities:             " + result.entitiesFound());
+            if (projection.published()) {
+                System.out.println("  Knowledge base:       " + projection.knowledgeBaseId());
+                System.out.println("  KGraph:               " + projection.graphPath());
+            } else {
+                System.out.println("  KGraph:               not published — " + projection.skippedReason());
+            }
             if (result.errors() > 0) {
                 System.out.println("  Errors:               " + result.errors());
             }
@@ -148,8 +161,8 @@ public class CodeIndexCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                String projectId = (project != null && !project.isEmpty()) ?
-                        project : Paths.get(System.getProperty("user.dir")).getFileName().toString();
+                String projectId = ProjectIdResolver.resolve(project,
+                        Paths.get(System.getProperty("user.dir"))).projectId();
 
                 LocalCodeIndexer indexer = new LocalCodeIndexer();
                 List<Map<String, Object>> results = indexer.search(projectId, query, entityType, maxResults);
@@ -247,8 +260,8 @@ public class CodeIndexCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                String projectId = (project != null && !project.isEmpty()) ?
-                        project : Paths.get(System.getProperty("user.dir")).getFileName().toString();
+                String projectId = ProjectIdResolver.resolve(project,
+                        Paths.get(System.getProperty("user.dir"))).projectId();
 
                 SpathResolver resolver = new SpathResolver(projectId);
                 SpathResolver.SpathResult result = resolver.resolve(spathQuery, maxResults);
@@ -371,8 +384,8 @@ public class CodeIndexCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                String projectId = (project != null && !project.isEmpty()) ?
-                        project : Paths.get(System.getProperty("user.dir")).getFileName().toString();
+                String projectId = ProjectIdResolver.resolve(project,
+                        Paths.get(System.getProperty("user.dir"))).projectId();
 
                 LocalCodeIndexer indexer = new LocalCodeIndexer();
                 CodeSearchEngine engine = new CodeSearchEngine(indexer);
@@ -457,8 +470,8 @@ public class CodeIndexCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                String projectId = (project != null && !project.isEmpty()) ?
-                        project : Paths.get(System.getProperty("user.dir")).getFileName().toString();
+                String projectId = ProjectIdResolver.resolve(project,
+                        Paths.get(System.getProperty("user.dir"))).projectId();
 
                 LocalCodeIndexer indexer = new LocalCodeIndexer();
                 CodeSearchEngine engine = new CodeSearchEngine(indexer);
@@ -526,8 +539,8 @@ public class CodeIndexCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                String projectId = (project != null && !project.isEmpty()) ?
-                        project : Paths.get(System.getProperty("user.dir")).getFileName().toString();
+                String projectId = ProjectIdResolver.resolve(project,
+                        Paths.get(System.getProperty("user.dir"))).projectId();
 
                 LocalCodeIndexer indexer = new LocalCodeIndexer();
                 CodeSearchEngine engine = new CodeSearchEngine(indexer);
@@ -593,18 +606,27 @@ public class CodeIndexCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                Path dir = directory != null ?
+                Path requested = directory != null ?
                         Paths.get(directory).toAbsolutePath() :
                         Paths.get(System.getProperty("user.dir"));
 
-                String projectId = (project != null && !project.isEmpty()) ?
-                        project : dir.getFileName().toString();
+                String projectId = ProjectIdResolver.resolve(project, requested).projectId();
+                Path dir = ProjectIdResolver.indexRoot(projectId, requested);
+                if (!dir.equals(requested)) {
+                    System.out.println("Watching the project root " + dir + ": " + requested
+                            + " is part of project '" + projectId + "'");
+                }
 
                 LocalCodeIndexer indexer = new LocalCodeIndexer();
 
                 // Do an initial index first
                 System.out.println("Running initial index...");
                 indexer.index(dir, projectId, null, null, System.out);
+                LocalCodeKGraphPublisher.ProjectionResult projection =
+                        LocalCodeKGraphPublisher.publish(dir, projectId, null, null);
+                if (!projection.published()) {
+                    System.out.println("KGraph not published: " + projection.skippedReason());
+                }
 
                 // Start watching
                 IndexFileWatcher watcher = indexer.createWatcher(dir, projectId, System.out);
@@ -616,7 +638,11 @@ public class CodeIndexCommand implements Callable<Integer> {
 
                     @Override
                     public void onIndexUpdated(LocalCodeIndexer.IndexResult result) {
-                        // Output is handled by the watcher itself
+                        try {
+                            LocalCodeKGraphPublisher.publish(dir, projectId, null, null);
+                        } catch (Exception e) {
+                            System.err.println("[watch] KGraph publication failed: " + e.getMessage());
+                        }
                     }
 
                     @Override
@@ -693,8 +719,8 @@ public class CodeIndexCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                String projectId = (project != null && !project.isEmpty()) ?
-                        project : Paths.get(System.getProperty("user.dir")).getFileName().toString();
+                String projectId = ProjectIdResolver.resolve(project,
+                        Paths.get(System.getProperty("user.dir"))).projectId();
 
                 LocalCodeIndexer indexer = new LocalCodeIndexer();
                 Map<String, Object> stats = indexer.getStats(projectId);

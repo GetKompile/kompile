@@ -16,6 +16,13 @@
 package ai.kompile.app.services;
 
 import ai.kompile.app.services.GraphExtractionConfigService.GraphExtractionConfig;
+import ai.kompile.app.services.agent.CliAgentModelService;
+import ai.kompile.core.crawl.graph.GraphExtractionValidationPolicy;
+import ai.kompile.core.crawl.graph.GraphExtractionValidationPolicy.FailureMode;
+import ai.kompile.core.graphrag.model.schema.GraphSchema;
+import ai.kompile.core.graphrag.model.schema.NodeType;
+import ai.kompile.core.graphrag.model.schema.PropertyType;
+import ai.kompile.core.graphrag.model.schema.RelationshipType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -46,7 +53,7 @@ class GraphExtractionConfigServiceTest {
     void initCreatesDefaultConfig() {
         GraphExtractionConfig config = service.getConfig();
         assertNotNull(config);
-        assertFalse(config.enabled);
+        assertTrue(service.isEnabled());
         assertEquals(10, config.batchSize);
         assertEquals("LENIENT", config.schemaEnforcement);
         assertEquals(20, config.maxEntitiesPerChunk);
@@ -61,6 +68,11 @@ class GraphExtractionConfigServiceTest {
         assertEquals(0.0, config.extractionTemperature);
         assertEquals(4096, config.extractionMaxTokens);
         assertNull(config.customExtractionPrompt);
+        assertEquals(List.of("opencode", "opencode-go", "local"), config.extractionModelProviderAllow);
+        assertEquals(List.of("claude", "codex", "opus", "sonnet", "gpt", "gemini"),
+                config.extractionModelExcludeMarkers);
+        assertEquals(List.of(), config.extractionModelAllow);
+        assertEquals(CliAgentModelService.DEFAULT_EXTRACTION_MODEL_PRIORITY, config.extractionModelPriority);
     }
 
     @Test
@@ -80,16 +92,19 @@ class GraphExtractionConfigServiceTest {
     }
 
     @Test
-    void defaultConfigWritesJsonFile() {
+    void defaultConfigWritesOnlyPersistedConfigurationKeys() throws IOException {
         Path configFile = tempDir.resolve("config").resolve("graph-extraction-config.json");
         assertTrue(Files.exists(configFile));
+        String persisted = Files.readString(configFile);
+        assertFalse(persisted.contains("\"enabled\""));
+        assertFalse(persisted.contains("\"extractionModelDisplayName\""));
     }
 
     // --- isEnabled / getBatchSize ---
 
     @Test
-    void isEnabledReturnsFalseByDefault() {
-        assertFalse(service.isEnabled());
+    void isEnabledReturnsTrueBecauseGraphExtractionIsMandatory() {
+        assertTrue(service.isEnabled());
     }
 
     @Test
@@ -97,12 +112,49 @@ class GraphExtractionConfigServiceTest {
         assertEquals(10, service.getBatchSize());
     }
 
+    @Test
+    void defaultConfigEnablesProductionValidationPolicy() {
+        GraphExtractionConfig config = service.getConfig();
+
+        assertNotNull(config.validationPolicy);
+        assertEquals(FailureMode.RETRY, config.validationPolicy.effectiveFailureMode());
+        assertTrue(config.validationPolicy.effectiveEnabledValidators()
+                .contains(GraphExtractionValidationPolicy.ENTITY_NAME_TYPE_CONSISTENCY));
+        assertTrue(config.validationPolicy.effectiveEnabledValidators()
+                .contains(GraphExtractionValidationPolicy.RELATION_SCHEMA_PATTERN));
+    }
+
+    @Test
+    void legacyConfigWithoutValidationPolicyIsMigratedAndPersisted() throws IOException {
+        Path legacyRoot = tempDir.resolve("legacy-project");
+        Path configDir = legacyRoot.resolve("config");
+        Files.createDirectories(configDir);
+        Files.writeString(configDir.resolve("graph-extraction-config.json"), """
+                {
+                  "batchSize": 7,
+                  "schemaEnforcement": "LENIENT",
+                  "entityTypes": [],
+                  "relationshipTypes": []
+                }
+                """);
+
+        GraphExtractionConfigService legacyService = new GraphExtractionConfigService(legacyRoot.toString());
+        legacyService.init();
+
+        GraphExtractionConfig migrated = legacyService.getConfig();
+        assertEquals(7, migrated.batchSize);
+        assertNotNull(migrated.validationPolicy);
+        assertEquals(FailureMode.RETRY, migrated.validationPolicy.effectiveFailureMode());
+
+        String persisted = Files.readString(configDir.resolve("graph-extraction-config.json"));
+        assertTrue(persisted.contains("\"validationPolicy\""));
+    }
+
     // --- updateConfig ---
 
     @Test
-    void updateConfigMergesEnabledField() {
+    void updateConfigKeepsGraphExtractionMandatory() {
         GraphExtractionConfig update = new GraphExtractionConfig();
-        update.enabled = true;
         service.updateConfig(update);
 
         assertTrue(service.isEnabled());
@@ -249,7 +301,6 @@ class GraphExtractionConfigServiceTest {
     void updateConfigIgnoresNullFields() {
         // First set everything
         GraphExtractionConfig fullUpdate = new GraphExtractionConfig();
-        fullUpdate.enabled = true;
         fullUpdate.batchSize = 20;
         fullUpdate.schemaEnforcement = "STRICT";
         service.updateConfig(fullUpdate);
@@ -260,9 +311,81 @@ class GraphExtractionConfigServiceTest {
         service.updateConfig(partialUpdate);
 
         GraphExtractionConfig config = service.getConfig();
-        assertTrue(config.enabled); // unchanged
+        assertTrue(service.isEnabled());
         assertEquals(5, config.batchSize); // updated
         assertEquals("STRICT", config.schemaEnforcement); // unchanged
+    }
+
+    @Test
+    void updateConfigPersistsAndDeepCopiesValidationPolicy() {
+        GraphExtractionValidationPolicy policy = GraphExtractionValidationPolicy.builder()
+                .failureMode(FailureMode.WARN)
+                .enabledValidators(List.of(GraphExtractionValidationPolicy.TYPE_NAME_FORMAT))
+                .relationPatterns(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"))
+                .requiredOccurredAtRelationTypes(List.of("FORECASTED_AT"))
+                .requirePatternForEveryRelationType(true)
+                .maxErrorsInRetryPrompt(3)
+                .build();
+        GraphExtractionConfig update = new GraphExtractionConfig();
+        update.validationPolicy = policy;
+
+        GraphExtractionConfig result = service.updateConfig(update);
+
+        assertEquals(FailureMode.WARN, result.validationPolicy.effectiveFailureMode());
+        assertEquals(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"),
+                result.validationPolicy.effectiveRelationPatterns());
+        assertEquals(List.of("FORECASTED_AT"),
+                result.validationPolicy.effectiveRequiredOccurredAtRelationTypes());
+        assertEquals(3, result.validationPolicy.effectiveMaxErrorsInRetryPrompt());
+
+        result.validationPolicy.setRelationPatterns(List.of("(MUTATED)-[:MUTATED]->(MUTATED)"));
+        policy.setFailureMode(FailureMode.DISABLED);
+        GraphExtractionConfig stored = service.getConfig();
+        assertEquals(FailureMode.WARN, stored.validationPolicy.effectiveFailureMode());
+        assertEquals(List.of("(PERSON)-[:APPROVED_BY]->(CLOSE_STEP)"),
+                stored.validationPolicy.effectiveRelationPatterns());
+
+        GraphExtractionConfigService reloaded = new GraphExtractionConfigService(tempDir.toString());
+        reloaded.init();
+        assertEquals(FailureMode.WARN, reloaded.getConfig().validationPolicy.effectiveFailureMode());
+        assertTrue(reloaded.getConfig().validationPolicy.isRequirePatternForEveryRelationType());
+    }
+
+    @Test
+    void updateConfigPersistsAndDeepCopiesCanonicalSchema() {
+        GraphSchema schema = new GraphSchema(
+                List.of(
+                        new NodeType("PERSON", "A person",
+                                List.of(new PropertyType("role", "String"))),
+                        new NodeType("ROLE", "A business role", null)),
+                List.of(new RelationshipType("HAS_ROLE", "Person has role",
+                        List.of(new PropertyType("since", "String")), List.of("serves_as"))),
+                List.of("(PERSON)-[:HAS_ROLE]->(ROLE)"));
+        GraphExtractionConfig update = new GraphExtractionConfig();
+        update.standardizedSchema = schema;
+
+        GraphExtractionConfig result = service.updateConfig(update);
+
+        assertEquals(List.of("PERSON", "ROLE"), result.entityTypes);
+        assertEquals(List.of("HAS_ROLE"), result.relationshipTypes);
+        assertEquals(List.of("(PERSON)-[:HAS_ROLE]->(ROLE)"),
+                result.validationPolicy.effectiveRelationPatterns());
+        assertEquals("role", result.standardizedSchema.getNodeTypes().get(0)
+                .getProperties().get(0).getName());
+        assertEquals(List.of("serves_as"), result.standardizedSchema
+                .getRelationshipTypes().get(0).getAliases());
+
+        schema.getNodeTypes().get(0).setDescription("mutated input");
+        result.standardizedSchema.getRelationshipTypes().get(0).setDescription("mutated result");
+        GraphExtractionConfig stored = service.getConfig();
+        assertEquals("A person", stored.standardizedSchema.getNodeTypes().get(0).getDescription());
+        assertEquals("Person has role",
+                stored.standardizedSchema.getRelationshipTypes().get(0).getDescription());
+
+        GraphExtractionConfigService reloaded = new GraphExtractionConfigService(tempDir.toString());
+        reloaded.init();
+        assertEquals("String", reloaded.getConfig().standardizedSchema
+                .getRelationshipTypes().get(0).getProperties().get(0).getType());
     }
 
     // --- resetToDefaults ---
@@ -270,14 +393,13 @@ class GraphExtractionConfigServiceTest {
     @Test
     void resetToDefaultsRestoresAllFields() {
         GraphExtractionConfig update = new GraphExtractionConfig();
-        update.enabled = true;
         update.batchSize = 50;
         update.schemaEnforcement = "STRICT";
         update.extractionTemperature = 1.5;
         service.updateConfig(update);
 
         GraphExtractionConfig reset = service.resetToDefaults();
-        assertFalse(reset.enabled);
+        assertTrue(service.isEnabled());
         assertEquals(10, reset.batchSize);
         assertEquals("LENIENT", reset.schemaEnforcement);
         assertEquals(0.0, reset.extractionTemperature);
@@ -288,7 +410,6 @@ class GraphExtractionConfigServiceTest {
     @Test
     void configPersistsAcrossServiceInstances() {
         GraphExtractionConfig update = new GraphExtractionConfig();
-        update.enabled = true;
         update.batchSize = 25;
         update.entityTypes = List.of("PERSON", "DOCUMENT");
         service.updateConfig(update);
@@ -298,7 +419,7 @@ class GraphExtractionConfigServiceTest {
         service2.init();
 
         GraphExtractionConfig loaded = service2.getConfig();
-        assertTrue(loaded.enabled);
+        assertTrue(service2.isEnabled());
         assertEquals(25, loaded.batchSize);
         assertEquals(2, loaded.entityTypes.size());
     }
@@ -308,11 +429,9 @@ class GraphExtractionConfigServiceTest {
     @Test
     void getConfigReturnsCopyNotReference() {
         GraphExtractionConfig config1 = service.getConfig();
-        config1.enabled = true;
         config1.batchSize = 99;
 
         GraphExtractionConfig config2 = service.getConfig();
-        assertFalse(config2.enabled);
         assertEquals(10, config2.batchSize);
     }
 
@@ -384,7 +503,7 @@ class GraphExtractionConfigServiceTest {
 
         GraphExtractionConfig config = corruptService.getConfig();
         assertNotNull(config);
-        assertFalse(config.enabled);
+        assertTrue(corruptService.isEnabled());
         assertEquals(10, config.batchSize);
     }
 }

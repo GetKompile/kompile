@@ -1,6 +1,8 @@
 package ai.kompile.cli.main.chat.enforcer;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -10,6 +12,17 @@ import static org.junit.jupiter.api.Assertions.*;
 class KeywordEnforcerEvaluatorTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    /** This suite uses `mvn test` as its compliant baseline; the build enforcer is covered separately. */
+    @BeforeEach
+    void disableBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = false;
+    }
+
+    @AfterEach
+    void restoreBuildEnforcer() {
+        BuildEnforcerPolicy.testOverride = null;
+    }
 
     @Test
     void passesWhenNoBannedKeywordsFound() {
@@ -233,10 +246,34 @@ class KeywordEnforcerEvaluatorTest {
                         "rm -rf", false, false, "No rm -rf", "error", "command")),
                 "No rm -rf");
 
+        // "echo hello" is compliant under both the keyword rules and the shell mandate.
         EnforcerToolCallDecision decision = eval.evaluateToolCall("bash",
-                "{\"command\": \"ls -la\"}", EnforcerPolicy.from("No rm -rf", 2));
+                "{\"command\": \"echo hello\"}", EnforcerPolicy.from("No rm -rf", 2));
 
         assertTrue(decision.isAllowed());
+    }
+
+    @Test
+    void toolCallAllowedWhenShellMandateIsCompliant() {
+        // No rules at all — a build without shell search remains compliant.
+        KeywordEnforcerEvaluator eval = new KeywordEnforcerEvaluator(List.of(), "");
+
+        EnforcerToolCallDecision build = eval.evaluateToolCall("bash",
+                "{\"command\": \"mvn test\"}", EnforcerPolicy.from("", 2));
+
+        assertTrue(build.isAllowed());
+    }
+
+    @Test
+    void toolCallBlockedByShellMandateEvenWithoutRules() {
+        KeywordEnforcerEvaluator eval = new KeywordEnforcerEvaluator(List.of(), "");
+
+        EnforcerToolCallDecision sed = eval.evaluateToolCall("bash",
+                "{\"command\": \"sed -i 's/a/b/' src/Foo.java\"}", EnforcerPolicy.from("", 2));
+
+        assertFalse(sed.isAllowed(), "shell mandate must block sed -i even with no user rules");
+        assertEquals(EnforcerToolCallDecision.Action.BLOCK, sed.getAction());
+        assertTrue(sed.blockMessage().contains("edit"), "must name the replacement tool");
     }
 
     @Test
@@ -283,11 +320,11 @@ class KeywordEnforcerEvaluatorTest {
 
     @Test
     void toolCallCorrectionIncludesRulesAndRecomplianceSteps() {
-        EnforcerPolicy policy = new EnforcerPolicy("BAN_TOOL: bash\nBAN_CMD: rm -rf", 2, false);
+        EnforcerPolicy policy = new EnforcerPolicy("BAN_TOOL: bash\nBAN_CMD: echo forbidden", 2, false);
         KeywordEnforcerEvaluator eval = KeywordEnforcerEvaluator.fromPolicy(policy, objectMapper);
 
         EnforcerToolCallDecision decision = eval.evaluateToolCall("bash",
-                "{\"command\": \"rm -rf /\"}", policy);
+                "{\"command\": \"echo forbidden\"}", policy);
 
         assertFalse(decision.isAllowed());
         String correction = decision.getCorrectionPrompt();

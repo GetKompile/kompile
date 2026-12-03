@@ -55,8 +55,9 @@ class ChatHistoryTest {
     class TranscriptWriting {
 
         @Test
-        void openCreatesFileWithHeader() throws IOException {
+        void firstWriteCreatesFileWithHeader() throws IOException {
             history.open("http://localhost:8080", "claude", true);
+            history.logSystem("session opened");
             history.close();
 
             String content = history.readTranscript();
@@ -66,6 +67,7 @@ class ChatHistoryTest {
             assertTrue(content.contains("Server:  http://localhost:8080"));
             assertTrue(content.contains("Agent:   claude"));
             assertTrue(content.contains("RAG:     enabled"));
+            assertTrue(content.contains("CWD:     " + System.getProperty("user.dir")));
         }
 
         @Test
@@ -162,15 +164,6 @@ class ChatHistoryTest {
             assertTrue(content.contains("[todo:create] #1 Fix the bug"));
         }
 
-        @Test
-        void logAgenticStep() throws IOException {
-            history.open("http://localhost:8080", "claude", false);
-            history.logAgenticStep(3, 10, 2);
-            history.close();
-
-            String content = history.readTranscript();
-            assertTrue(content.contains("[agentic-step] 3/10 (2 tool calls)"));
-        }
     }
 
     @Nested
@@ -194,6 +187,19 @@ class ChatHistoryTest {
             assertEquals("Kompile is an AI platform.", turns.get(1).content());
             assertEquals("user", turns.get(2).role());
             assertEquals("assistant", turns.get(3).role());
+        }
+
+        @Test
+        void preservesMultilineAndMultiParagraphTurns() throws IOException {
+            history.open("http://localhost:8080", "claude", false);
+            history.logUserMessage("first line\n\nthird line");
+            history.logAssistantMessage("first paragraph\n\nsecond paragraph", 0, 50);
+            history.close();
+
+            List<ChatHistory.Turn> turns = history.readTurns();
+            assertEquals(2, turns.size());
+            assertEquals("first line\n\nthird line", turns.get(0).content());
+            assertEquals("first paragraph\n\nsecond paragraph", turns.get(1).content());
         }
 
         @Test
@@ -255,7 +261,6 @@ class ChatHistoryTest {
             assertDoesNotThrow(() -> history.logAgentResponse("claude", "test", 100));
             assertDoesNotThrow(() -> history.logSubagent("explorer", "desc", 100, false));
             assertDoesNotThrow(() -> history.logTodoEvent("create", "1", "task"));
-            assertDoesNotThrow(() -> history.logAgenticStep(1, 10, 2));
         }
     }
 

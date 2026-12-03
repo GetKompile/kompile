@@ -144,25 +144,30 @@ class KnowledgeGraphControllerTest {
     }
 
     @Test
-    void listNodes_withTypeOnly_callsSearchNodesWithEmptyQuery() {
+    void listNodes_withTypeOnly_callsGetNodesByType() {
         GraphNode node = makeNode(NODE_ID, NodeLevel.DOCUMENT);
-        when(graphService.searchNodes(eq(""), eq(NodeLevel.DOCUMENT), anyInt()))
+        when(graphService.getNodesByType(eq(NodeLevel.DOCUMENT), eq(50)))
                 .thenReturn(List.of(node));
 
         ResponseEntity<?> resp = controller.listNodes("document", null, 50);
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
-        verify(graphService).searchNodes("", NodeLevel.DOCUMENT, 50);
+        List<?> body = (List<?>) resp.getBody();
+        assertEquals(1, body.size());
+        assertEquals(NODE_ID, ((GraphNode) body.get(0)).getNodeId());
+        verify(graphService).getNodesByType(NodeLevel.DOCUMENT, 50);
     }
 
     @Test
-    void listNodes_noParams_callsGetAllSources() {
-        when(graphService.getAllSources()).thenReturn(List.of(makeNode(NODE_ID, NodeLevel.SOURCE)));
+    void listNodes_noParams_callsGetAllNodes() {
+        when(graphService.getAllNodes(50)).thenReturn(List.of(makeNode(NODE_ID, NodeLevel.SOURCE)));
 
         ResponseEntity<?> resp = controller.listNodes(null, null, 50);
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
-        verify(graphService).getAllSources();
+        List<?> body = (List<?>) resp.getBody();
+        assertEquals(1, body.size());
+        verify(graphService).getAllNodes(50);
     }
 
     // --- getNode ---
@@ -231,19 +236,19 @@ class KnowledgeGraphControllerTest {
     void createNode_delegatesToGraphService() {
         GraphNode created = makeNode(NODE_ID, NodeLevel.ENTITY);
         when(graphService.createNode(eq(NodeLevel.ENTITY), anyString(), anyString(),
-                anyString(), any())).thenReturn(created);
+                anyString(), any(), any())).thenReturn(created);
 
         KnowledgeGraphController.CreateNodeRequest req =
                 new KnowledgeGraphController.CreateNodeRequest(
                         "entity", "ext-1", "My Entity", "a description",
-                        Map.of("k", "v"));
+                        Map.of("k", "v"), 1L);
 
         ResponseEntity<GraphNode> resp = controller.createNode(req);
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
         assertEquals(NODE_ID, resp.getBody().getNodeId());
         verify(graphService).createNode(NodeLevel.ENTITY, "ext-1", "My Entity",
-                "a description", Map.of("k", "v"));
+                "a description", Map.of("k", "v"), 1L);
     }
 
     // --- updateNode ---
@@ -423,10 +428,11 @@ class KnowledgeGraphControllerTest {
 
     @Test
     void listWeights_withSourceId_delegatesToService() {
+        // SourceWeight with no sourceNode → SourceWeightView.from() returns null fields (safe)
         SourceWeight sw = new SourceWeight();
         when(weightingService.getAllWeightsForSource("src-1")).thenReturn(List.of(sw));
 
-        ResponseEntity<List<SourceWeight>> resp = controller.listWeights("src-1");
+        ResponseEntity<List<SourceWeightView>> resp = controller.listWeights("src-1");
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
         assertEquals(1, resp.getBody().size());
@@ -434,12 +440,17 @@ class KnowledgeGraphControllerTest {
     }
 
     @Test
-    void listWeights_withoutSourceId_returnsEmpty() {
-        ResponseEntity<List<SourceWeight>> resp = controller.listWeights(null);
+    void listWeights_withoutSourceId_delegatesToService() {
+        SourceWeightView view = new SourceWeightView(null, "node-1", "Source A", "PDF",
+                null, null, 1.0, 1.0, null, null, null, true);
+        when(weightingService.listAllSourcesWithWeights()).thenReturn(List.of(view));
+
+        ResponseEntity<List<SourceWeightView>> resp = controller.listWeights(null);
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
-        assertTrue(resp.getBody().isEmpty());
-        verifyNoInteractions(weightingService);
+        assertEquals(1, resp.getBody().size());
+        assertEquals("node-1", resp.getBody().get(0).sourceNodeId());
+        verify(weightingService).listAllSourcesWithWeights();
     }
 
     // --- getWeight ---
@@ -578,6 +589,33 @@ class KnowledgeGraphControllerTest {
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
         verify(graphService).getVisualizationData("root-1", 2, 50);
+    }
+
+    @Test
+    void expandNeighborhood_passesTheFactSheetAndClampsTheNeighborCap() {
+        Map<String, Object> viz = Map.of("nodes", List.of(Map.of("id", NODE_ID)), "edges", List.of());
+        when(graphService.expandNeighborhoodVisualization(NODE_ID, 500, List.of("SEMANTIC"), FS_ID))
+                .thenReturn(viz);
+
+        ResponseEntity<Map<String, Object>> resp =
+                controller.expandNeighborhood(NODE_ID, 10_000, List.of("SEMANTIC"), FS_ID);
+
+        assertEquals(HttpStatus.OK, resp.getStatusCode());
+        assertSame(viz, resp.getBody());
+    }
+
+    @Test
+    void expandNeighborhood_withoutAFactSheetLeavesTheScopeToTheService() {
+        controller.expandNeighborhood(NODE_ID, 0, null, null);
+
+        verify(graphService).expandNeighborhoodVisualization(NODE_ID, 1, null, null);
+    }
+
+    @Test
+    void topKVisualization_passesTheFactSheet() {
+        controller.getTopKVisualization(0, "degree", FS_ID);
+
+        verify(graphService).getTopKVisualizationData(FS_ID, 1, "degree");
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

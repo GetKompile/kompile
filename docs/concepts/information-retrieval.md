@@ -238,6 +238,89 @@ document ("This chunk is from the introduction of a paper about...").
 Disabled by default (`enabled=false`). Config persisted to
 `~/.kompile/config/contextual-rag-config.json`.
 
+## Memory deduplication and compaction
+
+`memory action=save` does not add a second copy of a memory. When the new memory is a
+near duplicate of an existing one of the same type, or shares its series name (the name
+without dates and attempt/run numbers) and vocabulary, the save updates that memory:
+the new content first, then only the paragraphs the old one adds. A save without a
+description is indexed by its first line of prose.
+
+To collapse duplicates already on disk, run `memory action=compact` (MCP or chat tool)
+or `/memory compact [global] [apply]` in chat. Without `apply` it only reports the
+groups. With `apply`, each group keeps its newest file and gains the paragraphs the older
+ones add. The older files are deleted after a backup to
+`memory-backups/compaction-<timestamp>/` beside the memory directory. `MEMORY.md` is
+repointed at the survivors, and duplicate and dangling entries are dropped. The ambient
+gardener reports the same groups.
+
+Compaction only finds lexical duplicates. A rule saved twice in different words needs
+judgment. The agent merges those with `memory action=merge names=["a.md","b.md"]
+content="<the consolidated memory>"`, optionally with `name`, `description` and
+`memoryType`. `names` takes file names or memory names. The members are backed up the
+same way. The merged memory takes the first member's place in `MEMORY.md`, so it stays
+in its curated section.
+
+Memory reaches more than the main chat turn:
+
+- **Subagents** start with the parent's selected `MEMORY.md` indexes. Native subagents
+  get them in the system prompt. Vendor-CLI subagents from the MCP
+  `task`/`multi_task`/`quorum_task` tools get them as a `<memory_context>` envelope on
+  their first message. Turn this off with `-Dkompile.subagent.memory=false`.
+- **After compaction**, a checkpoint that summarizes the running turn's own prompt
+  restores that turn's reminders and the current `MEMORY.md` index. Nothing else would
+  deliver them again before the next user message.
+
+## Required workflow memories
+
+Saving a Markdown memory makes it searchable; it does not make it a policy rule.
+Normal chat injects the bounded `MEMORY.md` indexes, not every linked file.
+For workflow guidance that must be present before work, explicitly select files
+in `.kompile/enforcer-config.json`:
+
+```json
+{
+  "workflowMode": "enforced",
+  "workflowRequiredMemories": ["project:release-rules.md", "global:build-rules.md"]
+}
+```
+
+Agents can configure this through the existing `enforcer_config` tool, available
+in the `workflow` activation group in chat and registered on both MCP transports:
+
+```json
+{"action":"set","field":"workflow_required_memories","value":"project:release-rules.md,global:build-rules.md"}
+```
+
+To persist enforced mode, call the same tool with
+`{"action":"set","field":"workflow_mode","value":"enforced"}`.
+Use `action="status"` or `action="get"` to inspect the saved selection. These calls
+save configuration; they do not silently change a running turn's frozen policy.
+A bare filename defaults to project scope; paths and unknown scopes are rejected.
+`/judge workflow status` lists the configured memories. Use `/judge workflow reload` after changing the
+selection; selected file contents are read fresh
+at the beginning of each turn.
+
+The standard/headless agentic harness loads these files **in full before the first
+model request**. Missing, empty, escaping-symlink, or over-budget files fail the
+turn before work, rather than silently omitting or truncating policy. The complete
+selected memory block is limited to 32,000 characters, independently of the
+normal 6,000-character chat memory envelope. Direct subagents inherit the frozen
+parent snapshot, including read-only planner children.
+
+In enforced mode, the inline LLM enforcer receives selected memory in a distinct
+workflow-constraint block for tool, streaming, and final-response review. Only
+applicable workflow guidance is enforceable; historical facts are not new tasks,
+and current user instructions and explicit enforcer rules take precedence.
+Advisory mode loads the files without promoting them into judge constraints;
+workflow off/global off skips loading. Unselected memory remains advisory.
+
+Host loading is deterministic. Semantic compliance review still depends on the
+configured LLM judge, its availability, and fallback policy; keyword-only mode
+does not interpret Markdown rules. This setting does not add a memory gate to
+external provider passthrough or standalone MCP clients. Memory read/search/recall
+calls remain available during read-only discovery; write/save/delete actions do not.
+
 ## Semantic memory
 
 The `SemanticMemoryEngine` embeds and indexes agent conversation turns
@@ -251,6 +334,24 @@ previous sessions.
 3. Watches `~/.kompile/memory/` and `~/.claude/projects/` directories
 4. Refreshes index every 60 seconds
 5. Encoder loads asynchronously (non-blocking startup)
+
+### Lexical-only memory for lightweight CLI/MCP hosts
+
+Dense memory encoding is enabled by default. To prevent `SemanticMemoryEngine`
+from starting its background SameDiff/BGE encoder loader, set
+`KOMPILE_MEMORY_DENSE_ENABLED=false` in the host environment (including an MCP
+client's server `env`), or pass the JVM system property
+`-Dkompile.memory.dense.enabled=false`. An explicitly set system property takes
+precedence over the environment variable. Only `false` (case-insensitive, with
+surrounding whitespace ignored) disables it; unset or other values keep it enabled.
+The setting is captured when the engine is constructed, so restart the host after
+changing it.
+
+Disabled mode reports `tfidf (dense disabled)` and retains the initial memory scan,
+60-second refresh, turn indexing, and TF-IDF queries without loading encoder
+classes, native libraries, or weights through this engine. This is independent of
+MCP tool profiles and `--no-daemon`; it does not disable other model runtimes,
+crawl/RAG embeddings, or explicitly requested pipelines.
 
 **MCP tool: `semantic_memory`**
 
@@ -270,14 +371,38 @@ OpenCode, and Kompile itself.
 
 | Action | Description |
 |--------|-------------|
-| `list` | List all available transcripts |
-| `read` | Read a specific session by ID |
-| `search` | Grep-style search across transcripts |
+| `list` | List transcripts, optionally filtered by `session_id` prefix and/or `agent` |
+| `read` | Read a specific session by exact ID or unique ID prefix |
+| `search` | Grep-style content search, or ID-prefix lookup when no pattern is supplied |
 | `recent` | Show recent sessions |
 
 Search supports regex/literal matching, case sensitivity, inverted
 matching, context lines (before/after), agent filter, session ID filter,
 `files_with_matches` mode, and result limits.
+
+For `list` and `search`, `session_id` is a literal, case-sensitive **begins-with**
+filter, not a regex or substring. Supply the prefix directly; no `*` is needed.
+For `read`, an exact ID takes precedence; otherwise the prefix must match exactly
+one saved session. An ambiguous prefix returns an error with candidate IDs, so
+use a longer prefix or an exact ID. `case_sensitive` controls content matching only.
+
+```json
+{"action":"search","session_id":"abc123"}
+```
+
+This lists sessions whose IDs begin with `abc123`, without requiring a content
+pattern. `{"action":"list","session_id":"abc123"}` does the same. Add
+`"agent":"codex"` to narrow the results and `"max_results":10` to cap the listing.
+
+```json
+{"action":"search","session_id":"abc123","pattern":"failure","literal":true}
+```
+
+This searches only those sessions' content. To read a uniquely matching session:
+
+```json
+{"action":"read","session_id":"abc123"}
+```
 
 ## Code search
 
@@ -346,15 +471,21 @@ entry point that fans out across all available backends:
 
 `knowledge_status` reports which backends are active and their node counts.
 
-## Cross-index search
+## Local and managed RAG search
 
-The REST endpoint `POST /api/search/cross-index` provides unified search
-across the entire indexed corpus. The CLI's `rag_search` MCP tool calls
-this endpoint.
+The CLI's `rag_search` MCP tool has two explicit execution modes:
 
-Parameters: `query`, `max_results` (default 5),
-`search_type` (`semantic`/`keyword`/`hybrid`),
-`similarity_threshold` (default 0.0).
+- **Local stdio (default):** resolves the nearest `kompile.project.json` and searches only that
+  directory's `data/crawls` knowledge bases. It launches the configured local `ENCODER` model as a
+  bounded, reusable embedding subprocess, reads artifacts only from `<project>/data/models`, and
+  never contacts the model-staging server. Chunk vectors are cached beside `chunks.jsonl` and are
+  invalidated by model-artifact and content fingerprints. If the encoder is not materialized,
+  retrieval degrades to lexical matching and reports `retrievalMode=lexical-fallback`.
+- **Explicit remote (`--url`):** calls `POST /api/knowledge/search`, where
+  `UnifiedKnowledgeTool` fans out across the managed deployment's document retrievers and graph.
+
+Local parameters are `query`, optional `topic`, optional folder-local `knowledgeBase`, and `limit`
+(default 20, maximum 50). A local invocation never enumerates or merges sibling project folders.
 
 ## RAG tool for agents
 

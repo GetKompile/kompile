@@ -22,6 +22,9 @@ import lombok.*;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -64,6 +67,10 @@ public class GraphEdge {
     @EqualsAndHashCode.Exclude
     private GraphNode sourceNode;
 
+    /** Store-neutral source ID used when the full endpoint is not materialized. */
+    @Transient
+    private String sourceNodeId;
+
     /**
      * Target node of this edge
      */
@@ -73,12 +80,24 @@ public class GraphEdge {
     @EqualsAndHashCode.Exclude
     private GraphNode targetNode;
 
+    /** Store-neutral target ID used when the full endpoint is not materialized. */
+    @Transient
+    private String targetNodeId;
+
     /**
      * Type of this edge
      */
     @Column(nullable = false, length = 30)
     @Enumerated(EnumType.STRING)
     private EdgeType edgeType;
+
+    /**
+     * Semantic relationship type as extracted/asserted (e.g. "WORKS_AT", "FEEDS_INTO"), distinct from
+     * the structural {@link EdgeType}. Null for purely structural edges (hierarchy, similarity, etc.).
+     * Used for ontology relationship-conformance validation.
+     */
+    @Column(name = "relation_type", length = 255)
+    private String relationType;
 
     /**
      * Edge weight (0.0 to 1.0 for most types, higher is stronger relationship)
@@ -152,6 +171,16 @@ public class GraphEdge {
      */
     @Column(columnDefinition = "TEXT")
     private String provenance;
+
+    /**
+     * [M-10] Typed epistemological classification of how this edge was derived
+     * ({@code EXTRACTED} / {@code INFERRED} / {@code AMBIGUOUS}) — distinct from the free-text
+     * {@link #provenance} which records the <em>source</em>. Stored typed (rather than flattened
+     * into the freetext field) so the classification round-trips as an enum.
+     */
+    @Column(name = "provenance_type", length = 32)
+    @Enumerated(EnumType.STRING)
+    private EdgeProvenance provenanceType;
 
     // ═══════════════════════════════════════════════════════════════════════════
     // KNOWLEDGE GRAPH EMBEDDINGS
@@ -251,5 +280,83 @@ public class GraphEdge {
     public boolean isStale(int days) {
         if (computedAt == null) return true;
         return computedAt.isBefore(LocalDateTime.now().minusDays(days));
+    }
+
+    /**
+     * Source endpoint, synthesized as an ID-only placeholder when transport supplied only an ID.
+     */
+    public GraphNode getSourceNode() {
+        return sourceNode != null
+                ? sourceNode
+                : sourceNodeId != null ? GraphNode.builder().nodeId(sourceNodeId).build() : null;
+    }
+
+    /**
+     * Target endpoint, synthesized as an ID-only placeholder when transport supplied only an ID.
+     */
+    public GraphNode getTargetNode() {
+        return targetNode != null
+                ? targetNode
+                : targetNodeId != null ? GraphNode.builder().nodeId(targetNodeId).build() : null;
+    }
+
+    /** Shared parser for {@link #metadataJson}; ObjectMapper is thread-safe for reads. */
+    private static final com.fasterxml.jackson.databind.ObjectMapper METADATA_MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
+    /**
+     * Store-neutral parsed view of the edge's open metadata bag.
+     *
+     * <p>Keeping this on the shared domain object gives JPA and matrix/vector stores the same
+     * contract. Callers can consume bounded inference, embedding, and provenance facets without
+     * reparsing JSON or depending on a particular backing store.</p>
+     */
+    @Transient
+    @com.fasterxml.jackson.annotation.JsonProperty(value = "metadata",
+            access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    public Map<String, Object> getMetadata() {
+        if (metadataJson == null || metadataJson.isBlank()) {
+            return Collections.emptyMap();
+        }
+        try {
+            return METADATA_MAPPER.readValue(metadataJson,
+                    METADATA_MAPPER.getTypeFactory().constructMapType(
+                            LinkedHashMap.class, String.class, Object.class));
+        } catch (Exception e) {
+            return Collections.emptyMap();
+        }
+    }
+
+    /** Source endpoint ID independent of whether the endpoint is fully materialized. */
+    @Transient
+    public String getSourceNodeId() {
+        return sourceNode != null ? sourceNode.getNodeId() : sourceNodeId;
+    }
+
+    /** Target endpoint ID independent of whether the endpoint is fully materialized. */
+    @Transient
+    public String getTargetNodeId() {
+        return targetNode != null ? targetNode.getNodeId() : targetNodeId;
+    }
+
+    /** Resolve an ID-only source endpoint from a caller-provided node index. */
+    public GraphNode resolvedSourceNode(java.util.Map<String, GraphNode> nodesById) {
+        return resolveEndpoint(getSourceNode(), getSourceNodeId(), nodesById);
+    }
+
+    /** Resolve an ID-only target endpoint from a caller-provided node index. */
+    public GraphNode resolvedTargetNode(java.util.Map<String, GraphNode> nodesById) {
+        return resolveEndpoint(getTargetNode(), getTargetNodeId(), nodesById);
+    }
+
+    private static GraphNode resolveEndpoint(
+            GraphNode endpoint, String endpointId, java.util.Map<String, GraphNode> nodesById) {
+        if (endpointId == null || nodesById == null || nodesById.isEmpty()) {
+            return endpoint;
+        }
+        if (endpoint != null && !endpoint.isHollow()) {
+            return endpoint;
+        }
+        return nodesById.getOrDefault(endpointId, endpoint);
     }
 }

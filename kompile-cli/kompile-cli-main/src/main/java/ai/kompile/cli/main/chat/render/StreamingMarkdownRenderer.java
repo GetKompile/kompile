@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat.render;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.function.Consumer;
 
 /**
  * Incremental markdown renderer for streaming LLM output.
@@ -28,13 +29,16 @@ import java.util.regex.Pattern;
  * each line as soon as it's complete — preserving the streaming feel while
  * producing formatted output.
  * <p>
- * Code blocks are buffered entirely and rendered as a bordered box with line
- * numbers when the closing fence arrives.
+ * Fenced code is rendered through a streaming gutter so a long block remains
+ * visible while the model is still generating it. Holding the complete block
+ * until its closing fence can make a healthy token stream look stalled.
  */
 public class StreamingMarkdownRenderer {
 
     private final AsciiRenderer ascii;
     private final TerminalRenderer term;
+    private final Consumer<String> linePrinter;
+    private final SyntaxHighlighter syntaxHighlighter;
 
     // Line buffer — accumulates tokens until a newline arrives
     private final StringBuilder lineBuffer = new StringBuilder();
@@ -42,7 +46,7 @@ public class StreamingMarkdownRenderer {
     // Code block state
     private boolean inCodeBlock = false;
     private String codeBlockLang = null;
-    private final StringBuilder codeBuffer = new StringBuilder();
+    private int codeLineNumber = 1;
 
     // Patterns (same as AsciiRenderer)
     private static final Pattern HEADING_PATTERN = Pattern.compile("^(#{1,6})\\s+(.+)$");
@@ -52,13 +56,24 @@ public class StreamingMarkdownRenderer {
     private static final Pattern STRIKETHROUGH_PATTERN = Pattern.compile("~~(.+?)~~");
     private static final Pattern LINK_PATTERN = Pattern.compile("\\[([^]]+)]\\(([^)]+)\\)");
     private static final Pattern UNORDERED_LIST_PATTERN = Pattern.compile("^(\\s*)[-*+]\\s+(.+)$");
-    private static final Pattern ORDERED_LIST_PATTERN = Pattern.compile("^(\\s*)\\d+\\.\\s+(.+)$");
+    private static final Pattern ORDERED_LIST_PATTERN = Pattern.compile("^(\\s*)(\\d+)\\.\\s+(.+)$");
     private static final Pattern BLOCKQUOTE_PATTERN = Pattern.compile("^>\\s?(.*)$");
     private static final Pattern HR_PATTERN = Pattern.compile("^([-*_])\\1{2,}\\s*$");
 
     public StreamingMarkdownRenderer(AsciiRenderer ascii) {
+        this(ascii, line -> System.out.println(line));
+    }
+
+    /**
+     * Create a streaming renderer with a caller-owned complete-line sink.
+     * Interactive REPLs use this to route asynchronous model output through
+     * JLine's {@code printAbove} path without corrupting the active input buffer.
+     */
+    public StreamingMarkdownRenderer(AsciiRenderer ascii, Consumer<String> linePrinter) {
         this.ascii = ascii;
         this.term = ascii.getTerminalRenderer();
+        this.linePrinter = linePrinter != null ? linePrinter : line -> System.out.println(line);
+        this.syntaxHighlighter = new SyntaxHighlighter(term);
     }
 
     /**
@@ -81,6 +96,13 @@ public class StreamingMarkdownRenderer {
         }
     }
 
+    /** Side-effect-free preview for replaceable managed transcript snapshots. */
+    protected String pendingLinePreview() {
+        if (lineBuffer.isEmpty()) return "";
+        return inCodeBlock ? renderCodeLine(lineBuffer.toString(), codeLineNumber)
+                : renderInline(lineBuffer.toString());
+    }
+
     /**
      * Flush any remaining buffered content (partial line at end of stream).
      */
@@ -90,38 +112,28 @@ public class StreamingMarkdownRenderer {
             lineBuffer.setLength(0);
 
             if (inCodeBlock) {
-                // Unclosed code block — render what we have
-                if (codeBuffer.length() > 0) codeBuffer.append("\n");
-                codeBuffer.append(line);
-                System.out.println(ascii.renderCodeBlock(
-                        codeBuffer.toString().stripTrailing(), codeBlockLang));
-                codeBuffer.setLength(0);
-                inCodeBlock = false;
-                codeBlockLang = null;
+                if (!line.startsWith("```")) {
+                    printCodeLine(line);
+                }
+                closeCodeBlock();
             } else {
                 // Partial line — render with inline formatting
-                System.out.print(renderInline(line));
+                printLine(renderInline(line));
             }
-            System.out.flush();
-        } else if (inCodeBlock && codeBuffer.length() > 0) {
-            // Unclosed code block at end of stream
-            System.out.println(ascii.renderCodeBlock(
-                    codeBuffer.toString().stripTrailing(), codeBlockLang));
-            codeBuffer.setLength(0);
-            inCodeBlock = false;
-            codeBlockLang = null;
-            System.out.flush();
+        } else if (inCodeBlock) {
+            closeCodeBlock();
         }
     }
 
     /**
-     * Reset state for a new response.
+     * Discard buffered state without emitting it. Normal stream completion
+     * should call {@link #flush()} so an open code gutter is closed.
      */
     public void reset() {
         lineBuffer.setLength(0);
-        codeBuffer.setLength(0);
         inCodeBlock = false;
         codeBlockLang = null;
+        codeLineNumber = 1;
     }
 
     // ── Line processing ──────────────────────────────────────────────────
@@ -130,32 +142,30 @@ public class StreamingMarkdownRenderer {
         // Code block fence
         if (line.startsWith("```")) {
             if (inCodeBlock) {
-                // End code block — render the entire block
-                System.out.println(ascii.renderCodeBlock(
-                        codeBuffer.toString().stripTrailing(), codeBlockLang));
-                System.out.flush();
-                codeBuffer.setLength(0);
-                inCodeBlock = false;
-                codeBlockLang = null;
+                closeCodeBlock();
             } else {
                 inCodeBlock = true;
                 codeBlockLang = line.length() > 3 ? line.substring(3).trim() : null;
                 if (codeBlockLang != null && codeBlockLang.isEmpty()) codeBlockLang = null;
+                codeLineNumber = 1;
+                printLine(codeBlockLang == null
+                        ? term.dim("╭─")
+                        : term.dim("╭─") + " " + term.dim(term.cyan(codeBlockLang)));
             }
             return;
         }
 
-        // Inside code block — buffer without formatting
+        // Emit complete code lines immediately. The direct provider parser runs
+        // this callback on its stream-reading thread, so buffering until the
+        // closing fence otherwise hides seconds of already-received output.
         if (inCodeBlock) {
-            if (codeBuffer.length() > 0) codeBuffer.append("\n");
-            codeBuffer.append(line);
+            printCodeLine(line);
             return;
         }
 
         // Horizontal rule
         if (HR_PATTERN.matcher(line).matches()) {
-            System.out.println(ascii.horizontalRule());
-            System.out.flush();
+            printLine(ascii.horizontalRule());
             return;
         }
 
@@ -164,8 +174,7 @@ public class StreamingMarkdownRenderer {
         if (headingMatcher.matches()) {
             int level = headingMatcher.group(1).length();
             String text = headingMatcher.group(2);
-            System.out.println(renderHeading(text, level));
-            System.out.flush();
+            printLine(renderHeading(text, level));
             return;
         }
 
@@ -174,8 +183,7 @@ public class StreamingMarkdownRenderer {
         if (quoteMatcher.matches()) {
             String quoteText = quoteMatcher.group(1);
             String bar = term.dim(term.cyan("│"));
-            System.out.println(bar + " " + term.dim(renderInline(quoteText)));
-            System.out.flush();
+            printLine(bar + " " + term.dim(renderInline(quoteText)));
             return;
         }
 
@@ -188,8 +196,7 @@ public class StreamingMarkdownRenderer {
             String[] bullets = {"●", "○", "▪", "▫"};
             String sym = bullets[Math.min(depth, bullets.length - 1)];
             String bullet = term.dim("  " + indent) + term.cyan(sym) + " ";
-            System.out.println(bullet + renderInline(text));
-            System.out.flush();
+            printLine(bullet + renderInline(text));
             return;
         }
 
@@ -197,23 +204,43 @@ public class StreamingMarkdownRenderer {
         Matcher olMatcher = ORDERED_LIST_PATTERN.matcher(line);
         if (olMatcher.matches()) {
             String indent = olMatcher.group(1);
-            String text = olMatcher.group(2);
-            String bullet = term.dim("  " + indent) + term.cyan("•") + " ";
-            System.out.println(bullet + renderInline(text));
-            System.out.flush();
+            String number = olMatcher.group(2);
+            String text = olMatcher.group(3);
+            String bullet = term.dim("  " + indent) + term.cyan(number + ".") + " ";
+            printLine(bullet + renderInline(text));
             return;
         }
 
         // Empty line
         if (line.isEmpty()) {
-            System.out.println();
-            System.out.flush();
+            printLine("");
             return;
         }
 
         // Regular text — apply inline formatting
-        System.out.println(renderInline(line));
-        System.out.flush();
+        printLine(renderInline(line));
+    }
+
+    private void printLine(String line) {
+        linePrinter.accept(line == null ? "" : line);
+    }
+
+    private void printCodeLine(String line) {
+        printLine(renderCodeLine(line, codeLineNumber++));
+    }
+
+    private String renderCodeLine(String line, int lineNumber) {
+        String number = Integer.toString(lineNumber);
+        number = " ".repeat(Math.max(0, 4 - number.length())) + number;
+        String highlighted = syntaxHighlighter.highlight(line, codeBlockLang);
+        return term.dim("│ " + number + " │") + " " + highlighted;
+    }
+
+    private void closeCodeBlock() {
+        printLine(term.dim("╰─"));
+        inCodeBlock = false;
+        codeBlockLang = null;
+        codeLineNumber = 1;
     }
 
     // ── Inline formatting ────────────────────────────────────────────────
@@ -221,7 +248,7 @@ public class StreamingMarkdownRenderer {
     private String renderInline(String text) {
         // Bold before italic to avoid conflict on single *
         text = replacePatterned(text, BOLD_PATTERN, m -> term.bold(m.group(1)));
-        text = replacePatterned(text, ITALIC_PATTERN, m -> term.dim(m.group(1)));
+        text = replacePatterned(text, ITALIC_PATTERN, m -> term.italic(m.group(1)));
         text = replacePatterned(text, INLINE_CODE_PATTERN, m ->
                 term.yellow("`" + m.group(1) + "`"));
         text = replacePatterned(text, STRIKETHROUGH_PATTERN, m -> {

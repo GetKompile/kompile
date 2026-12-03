@@ -16,8 +16,13 @@
 
 package ai.kompile.cli.main.manage;
 
+import ai.kompile.cli.common.logs.LogPaths;
+import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.config.HardwareAutoConfigurator;
+import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
+import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import org.zeroturnaround.exec.ProcessExecutor;
 import org.zeroturnaround.exec.stream.LogOutputStream;
@@ -29,6 +34,7 @@ import java.net.URL;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeoutException;
 
@@ -40,6 +46,39 @@ public class ServiceManager {
 
     private static final int DEFAULT_STARTUP_TIMEOUT_SECONDS = 120;
     private static final int HEALTH_CHECK_TIMEOUT_MS = 5000;
+
+    /**
+     * Machine-sized default heap for a component/instance type when the caller
+     * passed no -Xmx. Replaces the old fixed 4g default, which oversubscribed
+     * small boxes and starved large ones.
+     */
+    private static String defaultHeapFor(String componentOrType) {
+        HardwareAutoConfigurator.Tier tier = HardwareAutoConfigurator.currentTier();
+        String key = componentOrType == null ? "" : componentOrType.toLowerCase();
+        if (key.contains("staging")) {
+            return HardwareAutoConfigurator.stagingHeapForTier(tier);
+        }
+        if (key.contains("serving")) {
+            return HardwareAutoConfigurator.servingHeapForTier(tier);
+        }
+        return HardwareAutoConfigurator.appHeapForTier(tier);
+    }
+
+    private static File[] componentLogFiles(String componentId) {
+        File dir = new File(LogPaths.logsDirectory(), "components");
+        String safeName = safeFileName(componentId);
+        return new File[] {
+                new File(dir, safeName + ".out.log"),
+                new File(dir, safeName + ".err.log")
+        };
+    }
+
+    private static String safeFileName(String value) {
+        if (value == null || value.isBlank()) {
+            return "_unknown";
+        }
+        return value.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
 
     /**
      * Start a component as a background process
@@ -70,21 +109,26 @@ public class ServiceManager {
 
         // Build command
         List<String> command = new ArrayList<>();
-        command.add("java");
-        
-        // Add JVM arguments
-        if (jvmArgs != null) {
-            command.addAll(jvmArgs);
+        boolean isNative = !jarFile.getName().endsWith(".jar");
+        if (isNative) {
+            command.add(jarFile.getAbsolutePath());
+        } else {
+            command.add(JavaRuntimeLocator.javaExecutable());
+
+            // Add JVM arguments
+            if (jvmArgs != null) {
+                command.addAll(jvmArgs);
+            }
+
+            // Add default memory settings if not specified, sized to this machine
+            boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
+            if (!hasXmx) {
+                command.add("-Xmx" + defaultHeapFor(componentId));
+            }
+
+            command.add("-jar");
+            command.add(jarFile.getAbsolutePath());
         }
-        
-        // Add default memory settings if not specified
-        boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
-        if (!hasXmx) {
-            command.add("-Xmx4g");
-        }
-        
-        command.add("-jar");
-        command.add(jarFile.getAbsolutePath());
         
         // Add Spring Boot port argument
         command.add("--server.port=" + port);
@@ -99,14 +143,26 @@ public class ServiceManager {
         System.out.println("  Port: " + port);
         System.out.println("  Command: " + String.join(" ", command));
 
+        File[] logFiles = componentLogFiles(componentId);
+        java.nio.file.Path logDirPath = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(logFiles[0].getParentFile().toPath());
+        File logDir = logDirPath.toFile();
+        if (!java.nio.file.Files.isDirectory(logDirPath)) {
+            try {
+                java.nio.file.Files.createDirectories(logDirPath);
+            } catch (IOException e) {
+                throw new IOException("Failed to create log directory: " + logDirPath + " (" + e.getMessage() + ")", e);
+            }
+        }
+
         // Start process
         Process process = new ProcessBuilder(command)
-                .redirectOutput(ProcessBuilder.Redirect.PIPE)
-                .redirectError(ProcessBuilder.Redirect.PIPE)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(logFiles[0]))
+                .redirectError(ProcessBuilder.Redirect.appendTo(logFiles[1]))
                 .start();
 
         long pid = process.pid();
         System.out.println("  PID: " + pid);
+        System.out.println("  Logs: " + logDir.getAbsolutePath());
 
         // Register instance
         InstanceInfo instanceInfo = InstanceInfo.builder()
@@ -230,33 +286,29 @@ public class ServiceManager {
     }
 
     public boolean checkHealth(int port, int timeoutMs) {
+        String baseUrl = "http://localhost:" + port;
+        if (new KompileHttpClient(baseUrl).isHealthy()) {
+            return true;
+        }
+        // Non-persona services do not mount /api/setup/status. Probe their
+        // stable read endpoints after the shared Kompile readiness check.
+        return probeHealthEndpoint(baseUrl + "/api/staging/models", timeoutMs)
+                || probeHealthEndpoint(baseUrl + "/health", timeoutMs)
+                || probeHealthEndpoint(baseUrl + "/", timeoutMs);
+    }
+
+    private boolean probeHealthEndpoint(String endpoint, int timeoutMs) {
         try {
-            URL url = new URL("http://localhost:" + port + "/actuator/health");
+            URL url = new URL(endpoint);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
-            
             int responseCode = conn.getResponseCode();
             conn.disconnect();
-            
-            return responseCode == 200;
+            return responseCode >= 200 && responseCode < 300;
         } catch (Exception e) {
-            // Try root endpoint as fallback
-            try {
-                URL url = new URL("http://localhost:" + port + "/");
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(timeoutMs);
-                conn.setReadTimeout(timeoutMs);
-                
-                int responseCode = conn.getResponseCode();
-                conn.disconnect();
-                
-                return responseCode == 200;
-            } catch (Exception ex) {
-                return false;
-            }
+            return false;
         }
     }
 
@@ -264,12 +316,35 @@ public class ServiceManager {
      * Wait for service to become healthy
      */
     public boolean waitForHealth(int port, int timeoutSeconds) {
+        return waitForHealth(port, timeoutSeconds, null);
+    }
+
+    /**
+     * Wait for the service to become healthy, aborting as soon as {@code process} exits
+     * (pass null for the plain port-only polling of {@link #waitForHealth(int, int)}).
+     * When a process is supplied, a heartbeat line is printed every 15 seconds so a slow
+     * boot never reads as a silent hang, and a child that died during startup returns
+     * immediately instead of burning the rest of the timeout in silence.
+     */
+    public boolean waitForHealth(int port, int timeoutSeconds, Process process) {
         long startTime = System.currentTimeMillis();
         long timeoutMs = timeoutSeconds * 1000L;
+        long nextHeartbeat = startTime + 15000;
 
         while (System.currentTimeMillis() - startTime < timeoutMs) {
             if (checkHealth(port)) {
                 return true;
+            }
+            if (process != null && !process.isAlive()) {
+                // Died on boot — polling a dead process for the rest of the timeout
+                // only adds silence before the same error.
+                return false;
+            }
+            if (process != null && System.currentTimeMillis() >= nextHeartbeat) {
+                long remaining = Math.max(0, (startTime + timeoutMs - System.currentTimeMillis()) / 1000);
+                System.out.println("  Still waiting for the service to accept requests... ("
+                        + remaining + "s of " + timeoutSeconds + "s left)");
+                nextHeartbeat += 15000;
             }
             try {
                 Thread.sleep(2000); // Check every 2 seconds
@@ -301,19 +376,36 @@ public class ServiceManager {
                                          int port, File workDir,
                                          List<String> jvmArgs, List<String> appArgs,
                                          File logDir, boolean foreground) throws IOException {
+        return startProjectComponent(instanceName, type, jarFile, port, workDir,
+                jvmArgs, appArgs, logDir, foreground, Map.of());
+    }
+
+    /** Explicit process environment works for both native executables and JVM children. */
+    public Process startProjectComponent(String instanceName, String type, File jarFile,
+                                         int port, File workDir,
+                                         List<String> jvmArgs, List<String> appArgs,
+                                         File logDir, boolean foreground,
+                                         Map<String, String> environment) throws IOException {
         List<String> command = new ArrayList<>();
+        File distributionHome = ComponentRegistry.inferDistributionHome(jarFile.toPath());
 
         boolean isNative = !jarFile.getName().endsWith(".jar");
         if (isNative) {
             command.add(jarFile.getAbsolutePath());
+            if (distributionHome != null) {
+                command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
+            }
         } else {
-            command.add("java");
+            command.add(JavaRuntimeLocator.javaExecutable());
             if (jvmArgs != null) {
                 command.addAll(jvmArgs);
             }
             boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
             if (!hasXmx) {
-                command.add("-Xmx4g");
+                command.add("-Xmx" + defaultHeapFor(type));
+            }
+            if (distributionHome != null) {
+                command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
             }
             command.add("-jar");
             command.add(jarFile.getAbsolutePath());
@@ -327,6 +419,9 @@ public class ServiceManager {
 
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(workDir);
+        // Non-Spring managed services (including the endpoint topology REST surface) use this
+        // launch context to select <project>/config instead of the standalone ~/.kompile/config.
+        configureProjectEnvironment(pb.environment(), distributionHome, workDir, environment);
 
         if (foreground) {
             pb.inheritIO();
@@ -334,6 +429,10 @@ public class ServiceManager {
             logDir.mkdirs();
             pb.redirectOutput(new File(logDir, instanceName + ".out.log"));
             pb.redirectError(new File(logDir, instanceName + ".err.log"));
+        } else {
+            // Pipe consumers read a single stream; without the merge, launch
+            // errors (e.g. invalid jar) land on an unread stderr pipe.
+            pb.redirectErrorStream(true);
         }
 
         Process process = pb.start();
@@ -345,6 +444,44 @@ public class ServiceManager {
         InstanceRegistry.register(info);
 
         return process;
+    }
+
+    static void configureProjectEnvironment(Map<String, String> environment, File distributionHome,
+                                            File workDir, Map<String, String> launchEnvironment) {
+        environment.put("KOMPILE_PROJECT_ROOT", workDir.getAbsolutePath());
+        configureDistributionEnvironment(environment, distributionHome);
+        // Do not propagate the current CHAT server's context to ordinary managed launches.
+        WebChatContext.clearEnvironment(environment);
+        environment.putAll(launchEnvironment);
+    }
+
+    /**
+     * Mirror the distribution launchers for components started indirectly by
+     * {@code kompile project start/open}: keep the side-loaded native library
+     * directory and backend bundle attached to the child process. This deliberately
+     * uses path configuration only; no library is force-loaded.
+     */
+    static void configureDistributionEnvironment(Map<String, String> environment, File distributionHome) {
+        if (distributionHome == null) {
+            return;
+        }
+        File binDir = new File(distributionHome, "bin");
+        File libDir = new File(distributionHome, "lib");
+        environment.put("KOMPILE_DIST_HOME", distributionHome.getAbsolutePath());
+        environment.putIfAbsent("KOMPILE_NATIVE_LIB_DIR", libDir.getAbsolutePath());
+        prependPath(environment, "LD_LIBRARY_PATH", List.of(binDir, libDir));
+        prependPath(environment, "DYLD_LIBRARY_PATH", List.of(binDir, libDir));
+    }
+
+    private static void prependPath(Map<String, String> environment, String key, List<File> directories) {
+        String prefix = directories.stream()
+                .map(File::getAbsolutePath)
+                .reduce((left, right) -> left + File.pathSeparator + right)
+                .orElse("");
+        String existing = environment.get(key);
+        environment.put(key, existing == null || existing.isBlank()
+                ? prefix
+                : prefix + File.pathSeparator + existing);
     }
 
     /**

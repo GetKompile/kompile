@@ -28,6 +28,7 @@ import java.util.List;
  */
 public class MessageQueueManager {
 
+    private final ChatRepl repl;
     private final MessageQueue messageQueue;
     private final ChatMessageHandler messageHandler;
     private final BackgroundTaskManager backgroundTaskManager;
@@ -37,6 +38,7 @@ public class MessageQueueManager {
     private boolean autoDequeueEnabled;
 
     public MessageQueueManager(
+            ChatRepl repl,
             MessageQueue messageQueue,
             ChatMessageHandler messageHandler,
             BackgroundTaskManager backgroundTaskManager,
@@ -44,6 +46,7 @@ public class MessageQueueManager {
             TerminalRenderer renderer,
             AsciiRenderer ascii,
             boolean autoDequeueEnabled) {
+        this.repl = repl;
         this.messageQueue = messageQueue;
         this.messageHandler = messageHandler;
         this.backgroundTaskManager = backgroundTaskManager;
@@ -82,6 +85,8 @@ public class MessageQueueManager {
         }
 
         MessageQueue.QueuedMessage msg = messageQueue.enqueue(content);
+        if (msg == null) return;
+        repl.requestStatusRedraw();
         System.out.println(renderer.green("Message queued [") + msg.getId() + renderer.green("]"));
         System.out.println(renderer.dim("  Use /queues to view, /queue-send to send now, /queue-remove <id> to cancel"));
         System.out.println();
@@ -115,6 +120,8 @@ public class MessageQueueManager {
         System.out.println();
         System.out.println(renderer.dim("Commands:"));
         System.out.println(renderer.dim("  /queue-send [id]     Send the next message (or specific ID)"));
+        System.out.println(renderer.dim("  /queue-edit <id> <text>  Edit a queued message"));
+        System.out.println(renderer.dim("  /queue-move <id> <n>     Move a message to position n"));
         System.out.println(renderer.dim("  /queue-send-all      Send all queued messages"));
         System.out.println(renderer.dim("  /queue-remove <id>   Remove a message from the queue"));
         System.out.println(renderer.dim("  /queue-clear         Clear all queued messages"));
@@ -130,10 +137,28 @@ public class MessageQueueManager {
             System.out.println(renderer.yellow("Queue is empty"));
             return;
         }
+        if (repl.isLlmBusy()) {
+            System.out.println(renderer.yellow("Current turn is still active; message remains queued [")
+                    + msg.getId() + renderer.yellow("]"));
+            System.out.println(renderer.dim("  It will be acknowledged and removed when dispatch actually starts."));
+            return;
+        }
 
-        System.out.println(renderer.cyan("Sending queued message [") + msg.getId() + renderer.cyan("]"));
-        messageQueue.dequeue();
-        messageHandler.handleChatMessage(msg.getContent());
+        if (isBeingEdited(msg)) {
+            System.out.println(renderer.yellow("Message is currently being edited [")
+                    + msg.getId() + renderer.yellow("]"));
+            return;
+        }
+
+        MessageQueue.QueuedMessage dequeued = messageHandler.dispatchNextQueuedMessage();
+        if (dequeued == null) {
+            System.out.println(renderer.yellow("Message is currently being edited [")
+                    + msg.getId() + renderer.yellow("]"));
+            return;
+        }
+        System.out.println(renderer.cyan("Sending queued message [")
+                + dequeued.getId() + renderer.cyan("]"));
+        repl.requestStatusRedraw();
     }
 
     /**
@@ -152,10 +177,27 @@ public class MessageQueueManager {
             System.out.println(renderer.red("Message not found: ") + id);
             return;
         }
+        if (repl.isLlmBusy()) {
+            System.out.println(renderer.yellow("Current turn is still active; message remains queued [")
+                    + id + renderer.yellow("]"));
+            System.out.println(renderer.dim("  It will be acknowledged and removed when dispatch actually starts."));
+            return;
+        }
 
+        if (isBeingEdited(msg)) {
+            System.out.println(renderer.yellow("Message is currently being edited [")
+                    + id + renderer.yellow("]"));
+            return;
+        }
+
+        MessageQueue.QueuedMessage dequeued = messageHandler.dispatchQueuedMessage(id);
+        if (dequeued == null) {
+            System.out.println(renderer.yellow("Message is currently being edited or no longer queued [")
+                    + id + renderer.yellow("]"));
+            return;
+        }
         System.out.println(renderer.cyan("Sending queued message [") + id + renderer.cyan("]"));
-        messageQueue.remove(id);
-        messageHandler.handleChatMessage(msg.getContent());
+        repl.requestStatusRedraw();
     }
 
     /**
@@ -166,23 +208,39 @@ public class MessageQueueManager {
             System.out.println(renderer.yellow("Queue is empty"));
             return;
         }
+        if (repl.isLlmBusy()) {
+            System.out.println(renderer.yellow("Current turn is still active; the queue was not changed."));
+            if (autoDequeueEnabled) {
+                System.out.println(renderer.dim("  All queued messages will dispatch in order after it completes."));
+            } else {
+                System.out.println(renderer.dim("  Enable /auto-dequeue or run /queue-send-all again when idle."));
+            }
+            return;
+        }
+        MessageQueue.QueuedMessage first = messageQueue.peek();
+        if (first != null && isBeingEdited(first)) {
+            System.out.println(renderer.yellow("The upcoming message is being edited; queue order was not changed."));
+            return;
+        }
 
         int total = messageQueue.size();
         backgroundTaskManager.startQueueChain(total);
         System.out.println(renderer.cyan("Sending all " + total + " queued messages..."));
         System.out.println();
 
-        int count = 0;
-        while (!messageQueue.isEmpty()) {
-            count++;
-            backgroundTaskManager.advanceQueueChain();
-            MessageQueue.QueuedMessage msg = messageQueue.dequeue();
-            System.out.println(renderer.dim("→ [" + count + "/" + total + "] Sending: ") + StringUtils.truncate(msg.getContent(), 55));
-            messageHandler.handleChatMessage(msg.getContent());
+        // Start only the first turn. The asynchronous message handler keeps the
+        // REPL readable, and ChatRepl's normal auto-dequeue hand-off drains the
+        // remaining messages in order. Looping here would dequeue and immediately
+        // re-enqueue every item while the first turn is busy.
+        backgroundTaskManager.advanceQueueChain();
+        MessageQueue.QueuedMessage msg = messageHandler.dispatchNextQueuedMessage();
+        if (msg == null) {
+            backgroundTaskManager.endQueueChain();
+            return;
         }
-
-        backgroundTaskManager.endQueueChain();
-        System.out.println(renderer.green("✓ All " + total + " queued messages sent"));
+        repl.requestStatusRedraw();
+        System.out.println(renderer.dim("→ [1/" + total + "] Sending: ")
+                + StringUtils.truncate(msg.getContent(), 55));
     }
 
     /**
@@ -197,9 +255,53 @@ public class MessageQueueManager {
         }
 
         if (messageQueue.remove(id)) {
+            repl.requestStatusRedraw();
             System.out.println(renderer.green("Removed message [") + id + renderer.green("]"));
         } else {
             System.out.println(renderer.red("Message not found: ") + id);
+        }
+    }
+
+    /** Edit a queued message by ID without changing its queue position. */
+    public void editQueuedMessage(String arguments) {
+        String[] parts = arguments == null ? new String[0] : arguments.strip().split("\\s+", 2);
+        if (parts.length < 2 || parts[0].isBlank() || parts[1].isBlank()) {
+            System.out.println("Usage: /queue-edit <id> <new message>");
+            System.out.println(renderer.dim("  Press ↑ on an empty prompt to edit the latest queued message interactively."));
+            return;
+        }
+        if (messageQueue.update(parts[0], parts[1].strip())) {
+            repl.requestStatusRedraw();
+            System.out.println(renderer.green("Updated message [") + parts[0] + renderer.green("]"));
+        } else {
+            System.out.println(renderer.red("Message not found: ") + parts[0]);
+        }
+    }
+
+    /** Move a queued message to a one-based queue position. */
+    public void moveQueuedMessage(String arguments) {
+        String[] parts = arguments == null ? new String[0] : arguments.strip().split("\\s+", 2);
+        if (parts.length < 2) {
+            System.out.println("Usage: /queue-move <id> <position>");
+            return;
+        }
+        int position;
+        try {
+            position = Integer.parseInt(parts[1].strip());
+        } catch (NumberFormatException e) {
+            System.out.println(renderer.red("Queue position must be a number: ") + parts[1]);
+            return;
+        }
+        if (position < 1 || position > messageQueue.size()) {
+            System.out.println(renderer.red("Queue position must be between 1 and ") + messageQueue.size());
+            return;
+        }
+        if (messageQueue.move(parts[0], position - 1)) {
+            repl.requestStatusRedraw();
+            System.out.println(renderer.green("Moved message [") + parts[0]
+                    + renderer.green("] to position " + position));
+        } else {
+            System.out.println(renderer.red("Message not found: ") + parts[0]);
         }
     }
 
@@ -208,6 +310,7 @@ public class MessageQueueManager {
      */
     public void clearQueuedMessages() {
         messageQueue.clear();
+        repl.requestStatusRedraw();
         System.out.println(renderer.green("Queue cleared"));
     }
 
@@ -225,7 +328,7 @@ public class MessageQueueManager {
         autoDequeueEnabled = !autoDequeueEnabled;
         if (autoDequeueEnabled) {
             System.out.println(renderer.green("✓ Auto-dequeue enabled"));
-            System.out.println(renderer.dim("  Queued messages will send automatically when tasks complete"));
+            System.out.println(renderer.dim("  Queued messages will send at the next model/tool boundary"));
             if (!messageQueue.isEmpty()) {
                 System.out.println(renderer.dim("  " + messageQueue.size() + " message(s) in queue"));
             }
@@ -237,6 +340,11 @@ public class MessageQueueManager {
             }
         }
         System.out.println();
+    }
+
+    private static boolean isBeingEdited(MessageQueue.QueuedMessage message) {
+        return message != null && message.getStatus()
+                == MessageQueue.QueuedMessage.QueuedMessageStatus.EDITING;
     }
 
 }

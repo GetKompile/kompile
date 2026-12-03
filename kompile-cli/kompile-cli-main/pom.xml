@@ -29,6 +29,11 @@
     <name>Kompile CLI</name>
     <description>Command Line Interface for Kompile Pipelines</description>
 
+    <properties>
+        <!-- Man-page/asciidoc generation dominates test-run output; -DskipManPages=true quiets it. -->
+        <skipManPages>false</skipManPages>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>ai.kompile</groupId>
@@ -36,7 +41,27 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
+            <artifactId>kompile-agent-catalog</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
             <artifactId>kompile-cli-plugin-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-tool-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-chat-contract</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-remote-transport</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>
@@ -46,10 +71,40 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
+            <artifactId>kompile-code-index-core</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-insights</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-channel-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
             <artifactId>kompile-project-store</artifactId>
             <version>${project.version}</version>
         </dependency>
-
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-graph-reasoning</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--
+          Local learning variant: launches the Spring-free LearningSubprocessMain
+          child directly from the current classpath (no HTTP server, no UI, no
+          MainApplication boot). Same PORTABLE_GRAPH_LEARNING protocol and the
+          same underlying graph-reasoning libraries as the installed dist child.
+        -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-learning</artifactId>
+            <version>${project.version}</version>
+        </dependency>
         <!-- MCP SDK for stdio server -->
         <dependency>
             <groupId>io.modelcontextprotocol.sdk</groupId>
@@ -76,7 +131,6 @@
             <artifactId>kompile-pipeline-serving</artifactId>
             <version>${project.version}</version>
         </dependency>
-
         <dependency>
             <groupId>org.apache.maven</groupId>
             <artifactId>plexus-utils</artifactId>
@@ -94,11 +148,6 @@
         </dependency>
 
         <dependency>
-            <groupId>org.conscrypt</groupId>
-            <artifactId>conscrypt-openjdk-uber</artifactId>
-            <version>${conscrypt.version}</version>
-        </dependency>
-        <dependency>
             <groupId>org.eclipse.jgit</groupId>
             <artifactId>org.eclipse.jgit</artifactId>
             <version>${jgit.version}</version>
@@ -107,6 +156,10 @@
             <groupId>org.apache.pdfbox</groupId>
             <artifactId>pdfbox</artifactId>
             <version>3.0.4</version>
+            <exclusions>
+                <!-- spring-jcl supplies the Commons Logging API without discovery conflicts. -->
+                <exclusion><groupId>commons-logging</groupId><artifactId>commons-logging</artifactId></exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.jsoup</groupId>
@@ -122,6 +175,10 @@
             <groupId>me.tongfei</groupId>
             <artifactId>progressbar</artifactId>
             <version>${progressbar.version}</version>
+            <exclusions>
+                <!-- Use the explicit Java-compatible JLine bundle below, not both classifiers. -->
+                <exclusion><groupId>org.jline</groupId><artifactId>jline</artifactId></exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.zeroturnaround</groupId>
@@ -159,18 +216,16 @@
         <dependency>
             <groupId>org.xerial</groupId>
             <artifactId>sqlite-jdbc</artifactId>
-            <version>3.45.1.0</version>
+            <version>${sqlite.jdbc.version}</version>
         </dependency>
 
+        <!-- Eclipse LSP4J: language-server protocol client for the `lsp` tool.
+             Pulls org.eclipse.lsp4j.jsonrpc + gson transitively. -->
         <dependency>
-            <groupId>io.netty</groupId>
-            <artifactId>netty-transport-native-unix-common</artifactId>
+            <groupId>org.eclipse.lsp4j</groupId>
+            <artifactId>org.eclipse.lsp4j</artifactId>
+            <version>0.23.1</version>
         </dependency>
-
-        <dependency>
-            <groupId>io.github.microutils</groupId>
-            <artifactId>kotlin-logging-jvm</artifactId>
-            <version>3.0.5</version> </dependency>
 
         <dependency>
             <groupId>commons-io</groupId>
@@ -179,19 +234,11 @@
         <dependency>
             <groupId>org.jline</groupId>
             <artifactId>jline</artifactId>
+            <!-- Keep the Java 17 CLI free of the bundle's Java 22-only FFM provider.
+                 Classifiers have a distinct dependency-management key. -->
+            <version>${jline.version}</version>
+            <classifier>jdk11</classifier>
         </dependency>
-
-        <dependency>
-            <groupId>io.github.classgraph</groupId>
-            <artifactId>classgraph</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>com.google.flatbuffers</groupId>
-            <artifactId>flatbuffers-java</artifactId>
-            <version>${flatbuffers.version}</version>
-        </dependency>
-
 
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
@@ -199,12 +246,6 @@
             <version>${nd4j.version}</version>
         </dependency>
 
-
-        <dependency>
-            <groupId>com.github.oshi</groupId>
-            <artifactId>oshi-core</artifactId>
-            <version>5.2.0</version>
-        </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-model-manager</artifactId>
@@ -214,8 +255,89 @@
             <artifactId>kompile-app-core</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-embedding-anserini</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-excel</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-web</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-pdf-extended</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <!-- Keep XMPBox on the same spring-jcl bridge as PDFBox. -->
+                <exclusion><groupId>commons-logging</groupId><artifactId>commons-logging</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <!-- Explicit source loaders used by the non-Spring project-local crawl runtime. -->
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-erp</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-jira</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-reddit</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-notion</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-source-confluence</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-slack</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-discord</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-email-imap</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-gmail</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-gdocs</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-gdrive</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-google-workspace</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-onedrive</artifactId><version>${project.version}</version></dependency>
+        <!-- Local file formats (eml/mbox/msg, doc/docx/ppt/pptx) and the deterministic email graph extractor. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-mail</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <!-- Bundles the jakarta.mail API with the Angus implementation, duplicating the
+                     jakarta.mail-api + angus-mail pair kompile-loader-email-imap already provides. -->
+                <exclusion><groupId>org.eclipse.angus</groupId><artifactId>jakarta.mail</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-loader-microsoft</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <!-- Jackcess also uses the Commons Logging API supplied by spring-jcl. -->
+                <exclusion><groupId>commons-logging</groupId><artifactId>commons-logging</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-loader-email-inbox</artifactId><version>${project.version}</version></dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-crawl-graph</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-diff-core</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- RestTemplate for GroundingBackendClient (grounding tools HTTP seam) -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+            <version>6.1.6</version>
+        </dependency>
 
         <!-- Test Dependencies -->
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-api</artifactId>
@@ -232,9 +354,120 @@
             <version>${junit.jupiter.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- FakeAcpServer: the scripted `agy acp` the agy lanes are tested against. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-common</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <!-- MockRestServiceServer for ask_graph_* tool HTTP tests -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-test</artifactId>
+            <version>6.1.6</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- spring-test transitively requires hamcrest at compile time -->
+        <dependency>
+            <groupId>org.hamcrest</groupId>
+            <artifactId>hamcrest</artifactId>
+            <version>2.2</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <profiles>
+        <!-- ND4J host backend: the fat CLI jar doubles as the MCP host JVM. Crawl
+             pipelines legitimately use Nd4j parent-side (embeddings, graph projection),
+             so the build-selected backend's JAVA classes (CpuBackend registration,
+             Nd4jBackend service entries) must be on the runtime classpath. Native .so
+             binaries continue to side-load from javacpp cache / native-libs.
+             Omitted when -Dkompile.skip.nd4j.backend=true (backend-agnostic cli-harness builds). -->
+        <profile>
+            <id>nd4j-backend-runtime</id>
+            <activation>
+                <property>
+                    <name>!kompile.skip.nd4j.backend</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.native.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                    <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+        <!-- Refresh an existing installation without rebuilding its dependency bundle.
+             Run: mvn -pl :kompile-cli-main -Pdeploy-local-cli verify
+             Use -Dkompile.deploy.incremental=false to rebuild and replace the entire
+             shaded CLI bundle after installing changed upstream modules.
+             Override the destination with -Dkompile.install.home=... . -->
+        <profile>
+            <id>deploy-local-cli</id>
+            <properties>
+                <kompile.install.home>${user.home}/.kompile</kompile.install.home>
+                <kompile.deploy.incremental>true</kompile.deploy.incremental>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-shade-plugin</artifactId>
+                        <configuration>
+                            <skip>${kompile.deploy.incremental}</skip>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <version>3.1.0</version>
+                        <executions>
+                            <execution>
+                                <id>deploy-local-cli</id>
+                                <phase>verify</phase>
+                                <goals><goal>run</goal></goals>
+                                <configuration>
+                                    <target xmlns:if="ant:if" xmlns:unless="ant:unless">
+                                        <property name="installed.cli" value="${kompile.install.home}/lib/kompile-cli.jar"/>
+                                        <available file="${installed.cli}" property="installed.cli.exists"/>
+                                        <fail unless="installed.cli.exists" message="An existing CLI installation is required at ${installed.cli}"/>
+                                        <!-- First entry wins: overlay the entire module, retaining
+                                             the executable manifest and merged service providers. -->
+                                        <zip if:true="${kompile.deploy.incremental}"
+                                             destfile="${installed.cli}.candidate" duplicate="preserve">
+                                            <zipfileset src="${project.build.directory}/${project.build.finalName}.jar"
+                                                        excludes="META-INF/MANIFEST.MF,META-INF/services/**"/>
+                                            <zipfileset src="${installed.cli}"/>
+                                        </zip>
+                                        <!-- Full-bundle mode includes current dependencies and merged
+                                             services; do not retain stale classes from the old bundle. -->
+                                        <copy unless:true="${kompile.deploy.incremental}"
+                                              file="${project.build.directory}/${project.build.finalName}-shaded.jar"
+                                              tofile="${installed.cli}.candidate" overwrite="true"/>
+                                        <exec executable="${java.home}/bin/java" failonerror="true" timeout="60000">
+                                            <arg value="-jar"/>
+                                            <arg value="${installed.cli}.candidate"/>
+                                            <arg value="--version"/>
+                                        </exec>
+                                        <copy file="${installed.cli}" tofile="${installed.cli}.bak-local-deploy" overwrite="true"/>
+                                        <move file="${installed.cli}.candidate" tofile="${installed.cli}" overwrite="true"/>
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
         <profile>
             <id>native</id>
             <activation>
@@ -244,6 +477,53 @@
             </activation>
             <build>
                 <plugins>
+                    <!-- Native payloads are never embedded in a Graal image. Unpack every
+                         runtime dependency's native members, then select and flatten only
+                         the current platform into target/lib for both direct execution and
+                         distribution packaging. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>unpack-native-payloads</id>
+                                <phase>prepare-package</phase>
+                                <goals>
+                                    <goal>unpack-dependencies</goal>
+                                </goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.directory}/native-libs</outputDirectory>
+                                    <includeTypes>jar</includeTypes>
+                                    <includes>**/*.so,**/*.so.*,**/*.dylib,**/*.dll,**/shared-runtime-manifest.txt</includes>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.5.0</version>
+                        <executions>
+                            <execution>
+                                <id>stage-native-payloads</id>
+                                <phase>prepare-package</phase>
+                                <goals>
+                                    <goal>exec</goal>
+                                </goals>
+                                <configuration>
+                                    <executable>bash</executable>
+                                    <arguments>
+                                        <argument>${project.basedir}/../../kompile-dist/src/main/build/stage-native-libs.sh</argument>
+                                        <argument>${project.build.directory}/native-libs</argument>
+                                        <argument>${project.build.directory}/lib</argument>
+                                        <argument>${javacpp.platform}</argument>
+                                        <argument>${javacpp.platform.extension}</argument>
+                                        <argument>none</argument>
+                                    </arguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
                     <plugin>
                         <groupId>org.graalvm.buildtools</groupId>
                         <artifactId>native-maven-plugin</artifactId>
@@ -267,8 +547,8 @@
                         <configuration>
                             <mainClass>ai.kompile.cli.main.MainCommand</mainClass>
                             <imageName>${project.artifactId}</imageName>
-                            <buildArgs>
-                                <buildArg>-J-Xmx18g</buildArg>
+                            <buildArgs combine.children="append">
+                                <buildArg>-J-Xmx${kompile.cli.native.xmx}</buildArg>
                                 <buildArg>--verbose</buildArg>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>--allow-incomplete-classpath</buildArg>
@@ -293,15 +573,30 @@
                                 <buildArg>-H:IncludeResources=cli-agents\.json</buildArg>
                                 <buildArg>-H:IncludeResources=version\.properties</buildArg>
                                 <buildArg>-H:IncludeResources=kompile-cli-versions\.properties</buildArg>
+                                <buildArg>-H:IncludeResources=installer/install\.sh</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/native-image/.*\.json</buildArg>
                                 <buildArg>-H:IncludeResources=ai/kompile/.*\.schema\.json</buildArg>
-                                <buildArg>-H:IncludeResources=org/nd4j/.*</buildArg>
-                                <buildArg>-H:IncludeResources=org/bytedeco/.*</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/chat/providers/.*\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/chat/model-catalogs\.json</buildArg>
+                                <buildArg>-H:IncludeResources=ai/kompile/cli/main/chat/context-metadata\.json</buildArg>
+                                <buildArg>-H:IncludeResources=${native.nd4j.config.pattern}</buildArg>
+                                <buildArg>-H:IncludeResources=${native.bytedeco.metadata.pattern}</buildArg>
+                                <!-- JNI/backend binaries are loaded from the distribution lib/ tree. -->
+                                <buildArg>-H:ExcludeResources=${native.exclude.platform.payload}</buildArg>
+                                <buildArg>-H:ExcludeResources=${native.exclude.library.payload}</buildArg>
                                 <buildArg>-H:IncludeResources=org/apache/pdfbox/resources/afm/.*</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/.*</buildArg>
                                 <buildArg>-H:IncludeResources=org/jline/.*</buildArg>
                                 <buildArg>-H:IncludeResources=META-INF/services/org/jline/.*</buildArg>
-                                <buildArg>-H:IncludeResources=build-scripts/.*\.sh</buildArg> </buildArgs>
+                                <buildArg>-H:IncludeResources=build-scripts/.*\.sh</buildArg>
+                                <!-- The default image carries only the standard charsets: POI's StringUtil needs
+                                     cp1252 to initialize at all, and mail/HTML loaders decode legacy charsets. -->
+                                <buildArg>-H:+AddAllCharsets</buildArg>
+                                <!-- Bulk-register lsp4j protocol POJOs for gson reflective (de)serialization. -->
+                                <buildArg>--features=ai.kompile.cli.main.lsp.graal.Lsp4jFeature</buildArg>
+                                <!-- Bulk-register POI's XMLBeans schema types, which XMLBeans loads reflectively. -->
+                                <buildArg>--features=ai.kompile.cli.main.project.graal.PoiOoxmlFeature</buildArg>
+                            </buildArgs>
                         </configuration>
                     </plugin>
                 </plugins>
@@ -327,6 +622,16 @@
                     <include>kompile-cli-versions.properties</include>
                 </includes>
             </resource>
+            <!-- Bundle the canonical installer so self-update never executes a freshly downloaded script. -->
+            <resource>
+                <!-- project.basedir is stable even when build-dist.sh invokes Maven from this module. -->
+                <directory>${project.basedir}/../..</directory>
+                <targetPath>installer</targetPath>
+                <filtering>false</filtering>
+                <includes>
+                    <include>install.sh</include>
+                </includes>
+            </resource>
             <!-- Bundle build-scripts/ as classpath resources for extraction at runtime -->
             <resource>
                 <directory>${project.basedir}/../../build-scripts</directory>
@@ -338,6 +643,72 @@
             </resource>
         </resources>
         <plugins>
+            <!-- Registry gate: the packaged cli-agents.json comes from the kompile-app-core
+                 jar RESOLVED at build time (reactor or ~/.m2), so a stale or gutted jar
+                 silently ships an agent-locked CLI even when the source tree is correct
+                 (this happened 2026-07-11: a codex-only registry was installed to ~/.m2).
+                 Extract the resolved registry and fail unless the full roster is present.
+                 Bound to package so the reactor's kompile-app-core jar has been packaged
+                 before dependency:unpack runs; this keeps compile/test reactor builds valid
+                 while still gating every packaged jar/native distribution, including -DskipTests.
+                 Roster changes must also update kompile-app-core's gate and
+                 CliAgentRegistryTest. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.8.1</version>
+                <executions>
+                    <execution>
+                        <id>extract-resolved-cli-agent-registry</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>unpack</goal>
+                        </goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>ai.kompile</groupId>
+                                    <artifactId>kompile-agent-catalog</artifactId>
+                                    <version>${project.version}</version>
+                                    <includes>cli-agents.json</includes>
+                                    <outputDirectory>${project.build.directory}/cli-agents-gate</outputDirectory>
+                                </artifactItem>
+                            </artifactItems>
+                            <overWriteSnapshots>true</overWriteSnapshots>
+                            <overWriteReleases>true</overWriteReleases>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>verify-resolved-cli-agent-roster</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <condition property="cliAgentsRosterComplete">
+                                    <and>
+                                        <resourcecontains resource="${project.build.directory}/cli-agents-gate/cli-agents.json" substring="&quot;claude-cli&quot;"/>
+                                        <resourcecontains resource="${project.build.directory}/cli-agents-gate/cli-agents.json" substring="&quot;codex-cli&quot;"/>
+                                        <resourcecontains resource="${project.build.directory}/cli-agents-gate/cli-agents.json" substring="&quot;gemini-cli&quot;"/>
+                                        <resourcecontains resource="${project.build.directory}/cli-agents-gate/cli-agents.json" substring="&quot;opencode-cli&quot;"/>
+                                        <resourcecontains resource="${project.build.directory}/cli-agents-gate/cli-agents.json" substring="&quot;pi-cli&quot;"/>
+                                        <resourcecontains resource="${project.build.directory}/cli-agents-gate/cli-agents.json" substring="&quot;agy-cli&quot;"/>
+                                    </and>
+                                </condition>
+                                <fail unless="cliAgentsRosterComplete">The cli-agents.json resolved from the kompile-agent-catalog jar is missing part of the required agent roster (claude-cli, codex-cli, gemini-cli, opencode-cli, pi-cli, agy-cli). The kompile-agent-catalog artifact in the reactor/~/.m2 is stale or was built from a gutted registry. Rebuild it from a correct tree first: mvn -f kompile-app/kompile-app-parent/kompile-agent-catalog/pom.xml install -DskipTests. If the roster is genuinely changing, update this gate, kompile-agent-catalog's gate, and CliAgentRegistryTest in the same commit.</fail>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>
@@ -352,48 +723,17 @@
                     </execution>
                 </executions>
                 <configuration>
+                    <!-- exec-maven-plugin 3.x renamed skipExec → skip; skipExec was ignored
+                         (maven logged "Parameter 'skipExec' is unknown") so -DskipManPages did nothing. -->
+                    <skip>${skipManPages}</skip>
                     <includeProjectDependencies>true</includeProjectDependencies>
                     <includePluginDependencies>true</includePluginDependencies>
+                    <blockSystemExit>true</blockSystemExit>
                     <mainClass>picocli.codegen.docgen.manpage.ManPageGenerator</mainClass>
                     <arguments>
                         <argument>--outdir=${project.build.directory}/generated-picocli-docs</argument>
-                        <argument>-v</argument>
-                        <argument>--template-dir=src/docs/mantemplates</argument>
+                        <argument>--exit</argument>
                         <argument>ai.kompile.cli.main.MainCommand</argument>
-                        <argument>ai.kompile.cli.main.Bootstrap</argument>
-                        <argument>ai.kompile.cli.main.Info</argument>
-                        <argument>ai.kompile.cli.main.build.BuildMain</argument>
-                        <argument>ai.kompile.cli.main.build.CloneBuildComponents</argument>
-                        <argument>ai.kompile.cli.main.build.GenerateImageAndSDK</argument>
-                        <argument>ai.kompile.cli.main.build.NativeImageBuilder</argument>
-                        <argument>ai.kompile.cli.main.build.PipelineCommandGenerator</argument>
-                        <argument>ai.kompile.cli.main.build.PomGenerator</argument>
-                        <argument>ai.kompile.cli.main.build.RagPomGenerator</argument>
-                        <argument>ai.kompile.cli.main.build.BuildAppCommand</argument>
-                        <argument>ai.kompile.cli.main.build.generators.SampleProjectSync</argument>
-                        <argument>ai.kompile.cli.main.config.ConfigMain</argument>
-                        <argument>ai.kompile.cli.main.exec.ExecMain</argument>
-                        <argument>ai.kompile.cli.main.exec.InferenceServerCreate</argument>
-                        <argument>ai.kompile.cli.main.exec.PipelineGenerator</argument>
-                        <argument>ai.kompile.cli.main.exec.SequencePipelineCombiner</argument>
-                        <argument>ai.kompile.cli.main.exec.NewStepCreator</argument> <argument>ai.kompile.cli.main.install.InstallAll</argument>
-                        <argument>ai.kompile.cli.main.install.InstallGraalvm</argument>
-                        <argument>ai.kompile.cli.main.install.InstallMain</argument>
-                        <argument>ai.kompile.cli.main.install.InstallMaven</argument>
-                        <argument>ai.kompile.cli.main.install.InstallPython</argument>
-                        <argument>ai.kompile.cli.main.install.InstallSDK</argument>
-                        <argument>ai.kompile.cli.main.models.Convert</argument>
-                        <argument>ai.kompile.cli.main.models.DL4jSummary</argument>
-                        <argument>ai.kompile.cli.main.models.OnnxPrint</argument>
-                        <argument>ai.kompile.cli.main.models.samediff.SameDiffSummary</argument>
-                        <argument>ai.kompile.cli.main.models.TensorflowPrint</argument>
-                        <argument>ai.kompile.cli.main.uninstall.UnInstallAll</argument>
-                        <argument>ai.kompile.cli.main.uninstall.UnInstallGraalvm</argument>
-                        <argument>ai.kompile.cli.main.uninstall.UnInstallMain</argument>
-                        <argument>ai.kompile.cli.main.uninstall.UnInstallMaven</argument>
-                        <argument>ai.kompile.cli.main.uninstall.UnInstallPython</argument>
-                        <argument>ai.kompile.cli.main.util.ModelFileDebug</argument>
-                        <argument>ai.kompile.cli.main.chat.ChatCommand</argument>
                     </arguments>
                 </configuration>
                 <dependencies>
@@ -408,6 +748,10 @@
                 <groupId>org.asciidoctor</groupId>
                 <artifactId>asciidoctor-maven-plugin</artifactId>
                 <version>2.2.6</version>
+                <configuration>
+                    <skip>${skipManPages}</skip>
+                    <sourceDirectory>${project.build.directory}/generated-picocli-docs</sourceDirectory>
+                </configuration>
                 <executions>
                     <execution>
                         <id>output-html</id>
@@ -416,7 +760,6 @@
                             <goal>process-asciidoc</goal>
                         </goals>
                         <configuration>
-                            <sourceHighlighter>coderay</sourceHighlighter>
                             <backend>html5</backend>
                         </configuration>
                     </execution>
@@ -427,14 +770,10 @@
                             <goal>process-asciidoc</goal>
                         </goals>
                         <configuration>
-                            <sourceHighlighter>coderay</sourceHighlighter>
                             <backend>manpage</backend>
                         </configuration>
                     </execution>
                 </executions>
-                <configuration>
-                    <sourceDirectory>${project.build.directory}/generated-picocli-docs</sourceDirectory>
-                </configuration>
             </plugin>
 
             <plugin>
@@ -450,6 +789,22 @@
                     <includes>
                         <include>**/*Test.java</include>
                     </includes>
+                    <systemPropertyVariables>
+                        <!-- Unit tests exercise the deterministic portable learners directly. The
+                             dedicated child-process bridge has its own process-level contract test. -->
+                        <kompile.local.learning.subprocess.enabled>false</kompile.local.learning.subprocess.enabled>
+                        <kompile.local.learning.inlineFallback>true</kompile.local.learning.inlineFallback>
+                        <!-- Test JVMs launch background commands too: keep their process leases (and so
+                             the box-wide watchdog's view) away from the developer's live sessions. -->
+                        <kompile.process.leases.dir>${project.build.directory}/process-leases</kompile.process.leases.dir>
+                    </systemPropertyVariables>
+                    <excludedEnvironmentVariables>
+                        <!-- Set on the kompile MCP server Claude Code launches (Claude loads the
+                             project's .mcp.json itself). A build run from inside that server would
+                             hand it to the tests, and McpBundleToolLoader.load would then skip every
+                             project .mcp.json the tests write. -->
+                        <excludedEnvironmentVariable>KOMPILE_MCP_HOST_LOADS_PROJECT</excludedEnvironmentVariable>
+                    </excludedEnvironmentVariables>
                 </configuration>
             </plugin>
 
@@ -495,6 +850,12 @@
                             <artifact>*:*</artifact>
                             <excludes>
                                 <exclude>org/datanucleus/**</exclude>
+                                <!-- Android AAR/JAR staging paths occasionally leak into a locally
+                                     installed host-classified ND4J artifact. They are never loadable
+                                     by the desktop CLI and can add multiple gigabytes (including
+                                     interrupted .tmp native copies) to the shaded executable. -->
+                                <exclude>lib/arm64-v8a/**</exclude>
+                                <exclude>lib/x86_64/**</exclude>
                                 <exclude>META-INF/*.SF</exclude>
                                 <exclude>META-INF/*.DSA</exclude>
                                 <exclude>META-INF/*.RSA</exclude>

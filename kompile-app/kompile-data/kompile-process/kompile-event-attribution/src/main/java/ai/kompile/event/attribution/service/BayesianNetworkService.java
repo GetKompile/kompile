@@ -12,12 +12,19 @@ package ai.kompile.event.attribution.service;
 import ai.kompile.event.attribution.algorithm.bayesian.*;
 import ai.kompile.event.attribution.algorithm.bayesian.mebn.*;
 import ai.kompile.event.attribution.algorithm.bayesian.mebn.logic.GraphKnowledgeBase;
-import ai.kompile.event.attribution.domain.BayesianInferenceResult;
-import ai.kompile.event.attribution.domain.InferenceStep;
-import ai.kompile.event.attribution.domain.MpeResult;
-import ai.kompile.event.attribution.domain.SensitivityResult;
+import ai.kompile.graph.reasoning.bayesian.*;
+import ai.kompile.graph.reasoning.mebn.*;
+import ai.kompile.graph.reasoning.mebn.logic.*;
+import ai.kompile.graph.reasoning.domain.BayesianInferenceResult;
+import ai.kompile.graph.reasoning.domain.InferenceStep;
+import ai.kompile.graph.reasoning.domain.MTheoryStructure;
+import ai.kompile.graph.reasoning.domain.MpeResult;
+import ai.kompile.graph.reasoning.domain.SensitivityResult;
+import ai.kompile.graph.reasoning.mebn.type.TypeHierarchy;
 import ai.kompile.core.events.EmpiricalPriorSource;
+import ai.kompile.knowledgegraph.domain.GraphEdge;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
+import ai.kompile.knowledgegraph.unified.ManagedMebnUnifiedGraphArtifacts;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -51,6 +58,7 @@ public class BayesianNetworkService {
 
     private final KnowledgeGraphService graphService;
     private EmpiricalPriorSource empiricalPriors;
+    private ManagedMebnUnifiedGraphArtifacts managedMebn;
 
     @Autowired
     public BayesianNetworkService(KnowledgeGraphService graphService) {
@@ -64,6 +72,11 @@ public class BayesianNetworkService {
     @Autowired(required = false)
     public void setEmpiricalPriors(EmpiricalPriorSource empiricalPriors) {
         this.empiricalPriors = empiricalPriors;
+    }
+
+    @Autowired(required = false)
+    public void setManagedMebn(ManagedMebnUnifiedGraphArtifacts managedMebn) {
+        this.managedMebn = managedMebn;
     }
 
     /**
@@ -250,17 +263,40 @@ public class BayesianNetworkService {
      */
     public BayesianInferenceResult queryWithMTheory(MTheory mTheory,
                                                       Map<String, Integer> evidence) {
+        return queryWithMTheory(mTheory, evidence, null);
+    }
+
+    /**
+     * As {@link #queryWithMTheory(MTheory, Map)}, but grounds the SSBN with subsumption (is-a)
+     * navigation when {@code typeHierarchy} is non-null: an RV declared over a supertype grounds
+     * over instances of its declared subtypes. Pass {@code null} for exact-type grounding.
+     */
+    public BayesianInferenceResult queryWithMTheory(MTheory mTheory,
+                                                      Map<String, Integer> evidence,
+                                                      TypeHierarchy typeHierarchy) {
+        return queryWithMTheory(mTheory, evidence, typeHierarchy, null);
+    }
+
+    /**
+     * As {@link #queryWithMTheory(MTheory, Map, TypeHierarchy)}, but grounds the SSBN against the
+     * facts of one fact sheet ({@code null} = the whole graph).
+     */
+    public BayesianInferenceResult queryWithMTheory(MTheory mTheory,
+                                                        Map<String, Integer> evidence,
+                                                        TypeHierarchy typeHierarchy,
+                                                        Long factSheetId) {
         long startTime = System.currentTimeMillis();
 
-        GraphKnowledgeBase kb = new GraphKnowledgeBase(graphService);
+        GraphKnowledgeBase kb = new GraphKnowledgeBase(graphService, factSheetId);
 
         // Register entity types for quantifier evaluation
         for (EntityType entityType : mTheory.getEntityTypes()) {
             kb.registerEntityType(entityType.getTypeName(), entityType.getEntityIds());
         }
 
-        SSBNGenerator generator = new SSBNGenerator(mTheory, kb);
+        SSBNGenerator generator = new SSBNGenerator(mTheory, kb).typeHierarchy(typeHierarchy);
         BayesianNetwork network = generator.generate();
+        requireApplicableEvidence(evidence, network);
 
         if (network.size() == 0) {
             return BayesianInferenceResult.builder()
@@ -292,6 +328,18 @@ public class BayesianNetworkService {
                                                           String queryRvName,
                                                           String queryEntityId,
                                                           Map<String, Integer> evidence) {
+        return queryMTheoryVariable(mTheory, queryRvName, queryEntityId, evidence, null);
+    }
+
+    /**
+     * As {@link #queryMTheoryVariable(MTheory, String, String, Map)}, with optional subsumption
+     * (is-a) grounding via {@code typeHierarchy} ({@code null} = exact-type grounding).
+     */
+    public BayesianInferenceResult queryMTheoryVariable(MTheory mTheory,
+                                                          String queryRvName,
+                                                          String queryEntityId,
+                                                          Map<String, Integer> evidence,
+                                                          TypeHierarchy typeHierarchy) {
         long startTime = System.currentTimeMillis();
 
         GraphKnowledgeBase kb = new GraphKnowledgeBase(graphService);
@@ -299,7 +347,7 @@ public class BayesianNetworkService {
             kb.registerEntityType(entityType.getTypeName(), entityType.getEntityIds());
         }
 
-        SSBNGenerator generator = new SSBNGenerator(mTheory, kb);
+        SSBNGenerator generator = new SSBNGenerator(mTheory, kb).typeHierarchy(typeHierarchy);
         BayesianNetwork network = generator.generateForQuery(queryRvName);
 
         if (network.size() == 0) {
@@ -348,30 +396,142 @@ public class BayesianNetworkService {
      * from edge patterns, and run SSBN generation + variable elimination.</p>
      *
      * @param seedNodeIds KG node IDs to build the MTheory from
-     * @param evidence    map of grounded variable name → observed state index
+     * @param evidence    map of grounded variable name (a posterior key) → observed state index
      * @param maxDepth    maximum traversal depth
      * @param maxNodes    maximum nodes to discover
      * @return inference result with entity-specific posteriors
+     * @throws IllegalArgumentException when an evidence name is not a grounded variable or a
+     *                                  state is outside the variable's states
      */
     public BayesianInferenceResult queryMebnFromKg(Collection<String> seedNodeIds,
                                                       Map<String, Integer> evidence,
                                                       int maxDepth, int maxNodes) {
+        return queryMebnFromKg(seedNodeIds, evidence, maxDepth, maxNodes, null);
+    }
+
+    /**
+     * As {@link #queryMebnFromKg(Collection, Map, int, int)}, but grounds the SSBN with subsumption
+     * (is-a) navigation using {@code typeHierarchy}. Callers that have resolved the active ontology
+     * schema (e.g. via the graph-ontology binding) build it with
+     * {@code OntologySchemaTypeRegistry.toHierarchy(schema, graph)} and pass it here; {@code null}
+     * preserves exact-type grounding.
+     */
+    public BayesianInferenceResult queryMebnFromKg(Collection<String> seedNodeIds,
+                                                      Map<String, Integer> evidence,
+                                                      int maxDepth, int maxNodes,
+                                                      TypeHierarchy typeHierarchy) {
+        return queryMebnFromKg(seedNodeIds, evidence, maxDepth, maxNodes, typeHierarchy, null);
+    }
+
+    /**
+     * As {@link #queryMebnFromKg(Collection, Map, int, int, TypeHierarchy)}, but scopes the BFS
+     * traversal to nodes belonging to the given {@code factSheetId}.  When {@code factSheetId} is
+     * {@code null} or ≤ 0, the filter is disabled and the full global graph is used (legacy
+     * behaviour).
+     *
+     * <p>Scoping works by filtering nodes during BFS: any discovered node whose
+     * {@code factSheetId} does not match the requested fact sheet is excluded from the
+     * subgraph passed to the MEBN builder.  The seed node itself is always included
+     * regardless (the caller is responsible for supplying a node from the correct sheet). The
+     * SSBN's node and edge predicates read the same fact sheet.</p>
+     */
+    public BayesianInferenceResult queryMebnFromKg(Collection<String> seedNodeIds,
+                                                      Map<String, Integer> evidence,
+                                                      int maxDepth, int maxNodes,
+                                                      TypeHierarchy typeHierarchy,
+                                                      Long factSheetId) {
         long startTime = System.currentTimeMillis();
+
+        if (factSheetId != null && factSheetId > 0 && managedMebn != null) {
+            Optional<MTheory> managedTheory = managedMebn.theoryForFactSheet(factSheetId);
+            if (managedTheory.isPresent()) {
+                MTheory queryTheory = restrictManagedTheory(
+                        managedTheory.get(), seedNodeIds, maxDepth, maxNodes, factSheetId);
+                return queryWithMTheory(queryTheory, evidence, typeHierarchy, factSheetId);
+            }
+        }
 
         KgMTheoryBuilder builder = new KgMTheoryBuilder(graphService)
                 .maxDepth(maxDepth)
                 .maxNodes(maxNodes)
                 .withEmpiricalPriors(empiricalPriors);
+
+        // Apply fact-sheet scoping when requested
+        if (factSheetId != null && factSheetId > 0) {
+            builder.filterByFactSheetId(factSheetId);
+        }
+
         MTheory mTheory = builder.build(seedNodeIds);
 
         if (mTheory.getMFrags().isEmpty()) {
+            requireApplicableEvidence(evidence, new BayesianNetwork());
             return BayesianInferenceResult.builder()
                     .computedAt(Instant.now())
                     .computationTimeMs(System.currentTimeMillis() - startTime)
                     .build();
         }
 
-        return queryWithMTheory(mTheory, evidence);
+        return queryWithMTheory(mTheory, evidence, typeHierarchy, factSheetId);
+    }
+
+    private MTheory restrictManagedTheory(MTheory fullTheory,
+                                          Collection<String> seedNodeIds,
+                                          int maxDepth,
+                                          int maxNodes,
+                                          Long factSheetId) {
+        int nodeLimit = Math.max(0, Math.min(1_000, maxNodes));
+        int depthLimit = Math.max(0, Math.min(10, maxDepth));
+        Set<String> theoryEntityIds = fullTheory.getEntityTypes().stream()
+                .flatMap(type -> type.getEntityIds().stream())
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        Set<String> allowed = boundedTheoryEntityIds(
+                theoryEntityIds, seedNodeIds, depthLimit, nodeLimit, factSheetId);
+        return RelationalMTheoryArtifactCodec.restrictToEntityIds(fullTheory, allowed);
+    }
+
+    private Set<String> boundedTheoryEntityIds(Set<String> theoryEntityIds,
+                                               Collection<String> seedNodeIds,
+                                               int maxDepth,
+                                               int maxNodes,
+                                               Long factSheetId) {
+        LinkedHashSet<String> discovered = new LinkedHashSet<>();
+        ArrayDeque<ManagedNodeDepth> queue = new ArrayDeque<>();
+
+        if (seedNodeIds == null || seedNodeIds.isEmpty() || maxNodes == 0) {
+            return discovered;
+        }
+        for (String seedId : seedNodeIds) {
+            if (seedId != null && theoryEntityIds.contains(seedId) && discovered.size() < maxNodes
+                    && discovered.add(seedId)) {
+                queue.addLast(new ManagedNodeDepth(seedId, 0));
+            }
+        }
+
+        while (!queue.isEmpty() && discovered.size() < maxNodes) {
+            ManagedNodeDepth current = queue.removeFirst();
+            if (current.depth() >= maxDepth) continue;
+            List<GraphEdge> edges = factSheetId != null && factSheetId > 0
+                    ? graphService.getEdgesForNodeInFactSheet(current.nodeId(), factSheetId)
+                    : graphService.getEdgesForNode(current.nodeId());
+            if (edges == null || edges.isEmpty()) continue;
+
+            TreeSet<String> neighbors = new TreeSet<>();
+            for (GraphEdge edge : edges) {
+                String sourceId = edge.getSourceNode() != null
+                        ? edge.getSourceNode().getNodeId() : edge.getSourceNodeId();
+                String targetId = edge.getTargetNode() != null
+                        ? edge.getTargetNode().getNodeId() : edge.getTargetNodeId();
+                if (current.nodeId().equals(sourceId) && targetId != null) neighbors.add(targetId);
+                else if (current.nodeId().equals(targetId) && sourceId != null) neighbors.add(sourceId);
+            }
+            for (String neighborId : neighbors) {
+                if (discovered.size() >= maxNodes) break;
+                if (theoryEntityIds.contains(neighborId) && discovered.add(neighborId)) {
+                    queue.addLast(new ManagedNodeDepth(neighborId, current.depth() + 1));
+                }
+            }
+        }
+        return discovered;
     }
 
     /**
@@ -385,6 +545,28 @@ public class BayesianNetworkService {
                 .withEmpiricalPriors(empiricalPriors);
         MTheory mTheory = builder.build(seedNodeIds);
         return mTheory.getStatistics();
+    }
+
+    /**
+     * Build the MEBN {@link MTheory} (fragment structure — typed variables, roles, context
+     * constraints, parent→child edges with learned strengths) without running inference.
+     * Used by the "MEBN theory structure" UI to surface each fragment's rich relationships.
+     */
+    public MTheory buildMebnTheory(Collection<String> seedNodeIds, int maxDepth, int maxNodes) {
+        return new KgMTheoryBuilder(graphService)
+                .maxDepth(maxDepth)
+                .maxNodes(maxNodes)
+                .withEmpiricalPriors(empiricalPriors)
+                .build(seedNodeIds);
+    }
+
+    /**
+     * The structure of {@link #buildMebnTheory}'s theory as plain data. The theory itself holds
+     * Java local distributions and cannot be serialized, so this is the form that crosses the
+     * graph-subprocess boundary.
+     */
+    public MTheoryStructure describeMebnTheory(Collection<String> seedNodeIds, int maxDepth, int maxNodes) {
+        return MTheoryStructure.of(buildMebnTheory(seedNodeIds, maxDepth, maxNodes));
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -556,6 +738,37 @@ public class BayesianNetworkService {
         return meta;
     }
 
+    /**
+     * Rejects MEBN evidence the network cannot apply. Variable elimination skips a name it does not
+     * know and zeroes every assignment for an out-of-range state, so either would come back looking
+     * like a conditioned answer. The names are the grounded variables, i.e. the posterior keys.
+     */
+    static void requireApplicableEvidence(Map<String, Integer> evidence, BayesianNetwork network) {
+        if (evidence == null || evidence.isEmpty()) return;
+        List<String> unknown = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : evidence.entrySet()) {
+            BayesianNode node = network.getNode(entry.getKey());
+            if (node == null) {
+                unknown.add(entry.getKey());
+                continue;
+            }
+            Integer state = entry.getValue();
+            int cardinality = node.getCardinality();
+            if (state == null || state < 0 || state >= cardinality) {
+                throw new IllegalArgumentException("MEBN evidence state for " + entry.getKey() + " must be "
+                        + (cardinality == 2 ? "0 or 1" : "between 0 and " + (cardinality - 1)) + ": " + state);
+            }
+        }
+        if (unknown.isEmpty()) return;
+        List<String> names = network.getNodes().stream().map(BayesianNode::getVariableName).sorted().toList();
+        List<String> shown = names.subList(0, Math.min(10, names.size()));
+        throw new IllegalArgumentException("Unknown MEBN evidence variable(s): " + String.join(", ", unknown) + ". "
+                + (names.isEmpty()
+                        ? "The network has no variables."
+                        : "Use names from posteriors, e.g. " + String.join(", ", shown)
+                                + (names.size() > shown.size() ? " (" + names.size() + " in total)." : ".")));
+    }
+
     private Map<String, Integer> translateEvidence(BayesianNetwork network,
                                                      Map<String, Integer> kgEvidence) {
         Map<String, Integer> bnEvidence = new LinkedHashMap<>();
@@ -631,4 +844,6 @@ public class BayesianNetworkService {
         }
         return new ArrayList<>();
     }
+
+    private record ManagedNodeDepth(String nodeId, int depth) { }
 }

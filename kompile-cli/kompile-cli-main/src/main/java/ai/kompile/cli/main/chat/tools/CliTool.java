@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.plugin.api.tools.ExtensionTool;
 import com.fasterxml.jackson.databind.JsonNode;
 
 /**
@@ -23,7 +24,7 @@ import com.fasterxml.jackson.databind.JsonNode;
  * tool system. Tools can read/write files, execute shell commands, search
  * codebases, and delegate work to subagents.
  */
-public interface CliTool {
+public interface CliTool extends ExtensionTool<ToolContext> {
 
     /** Unique tool identifier (e.g. "read", "bash", "grep"). */
     String id();
@@ -45,6 +46,7 @@ public interface CliTool {
      * @return result containing output text, title, and metadata
      * @throws ToolExecutionException if the tool fails
      */
+    @Override
     ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException;
 
     /**
@@ -54,5 +56,33 @@ public interface CliTool {
      */
     default McpToolAnnotations mcpAnnotations() {
         return McpToolAnnotations.WRITE;
+    }
+
+    /**
+     * A curated one-line "compact form" of this tool, used when the MCP schema
+     * optimizer compresses tool definitions at the COMPACT/AGGRESSIVE levels —
+     * which otherwise blind-truncate {@link #description()} to a few dozen
+     * characters and strip every parameter description. Return the single most
+     * useful line an agent needs to call the tool correctly: its purpose plus
+     * its #1 gotcha (valid parameter values, the common failure mode). Keep it
+     * to one dense line (≲180 chars); it is substituted verbatim for the
+     * truncated description. Return {@code null} (the default) to fall back to
+     * blind truncation of {@link #description()}.
+     */
+    default String compactHint() {
+        return null;
+    }
+
+    /**
+     * Whether the running chat loop may detach this tool's invocation in the
+     * background (the agent via a {@code background} parameter, or the user via
+     * Ctrl+B while the call blocks). Long-running tools whose work survives
+     * losing the foreground return true; quick read-style tools keep the
+     * default false. Declaring the capability here — instead of a tool-name
+     * switch in the chat loop — lets the backgroundable phase follow the tools
+     * themselves, including through wrapper implementations.
+     */
+    default boolean isBackgroundable() {
+        return false;
     }
 }

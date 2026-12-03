@@ -15,6 +15,7 @@
  */
 package ai.kompile.enrichment.impl.clean;
 
+import ai.kompile.core.graphrag.typing.GraphNodeTypes;
 import ai.kompile.enrichment.config.EnrichmentConfig;
 import ai.kompile.enrichment.impl.EnrichmentAuditService;
 import ai.kompile.knowledgegraph.domain.GraphNode;
@@ -29,7 +30,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -98,11 +104,15 @@ public class EntityNormalizationService {
                         }
                     }
 
-                    // Ensure entity_type is present
+                    // Ensure entity_type is present — prefer the canonical resolved type (e.g. promote a
+                    // known entity_category) and only fall back to keyword inference when nothing is known.
                     if (!meta.has("entity_type") || meta.get("entity_type").asText().isBlank()) {
-                        String inferredType = inferEntityType(entity);
-                        if (inferredType != null) {
-                            meta.put("entity_type", inferredType);
+                        String resolvedType = extractEntityType(entity);
+                        if (resolvedType == null) {
+                            resolvedType = inferEntityType(entity);
+                        }
+                        if (resolvedType != null) {
+                            meta.put("entity_type", resolvedType);
                             metaChanged = true;
                         }
                     }
@@ -122,7 +132,7 @@ public class EntityNormalizationService {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> metaMap = entity.getMetadataJson() != null && !entity.getMetadataJson().isBlank()
                             ? objectMapper.readValue(entity.getMetadataJson(), new TypeReference<Map<String, Object>>() {})
-                            : new java.util.LinkedHashMap<>();
+                            : new LinkedHashMap<>();
                     knowledgeGraphService.updateNode(entity.getNodeId(), entity.getTitle(), entity.getDescription(), metaMap);
                 } catch (Exception saveEx) {
                     log.warn("Failed to persist normalized entity {} to vector store: {}", entity.getNodeId(), saveEx.getMessage());
@@ -144,14 +154,10 @@ public class EntityNormalizationService {
     }
 
     private String extractEntityType(GraphNode node) {
-        if (node.getMetadataJson() == null) return null;
-        try {
-            JsonNode meta = objectMapper.readTree(node.getMetadataJson());
-            JsonNode typeNode = meta.path("entity_type");
-            return typeNode.isMissingNode() ? null : typeNode.asText();
-        } catch (Exception e) {
-            return null;
-        }
+        // Canonical resolution (entity_category -> entity_type -> entity_subtype), shared with the
+        // ontology-conformance and compaction paths so every consumer agrees on a node's semantic type.
+        // Previously this read only entity_type and so missed types stored under entity_category.
+        return GraphNodeTypes.resolveEntityType(node.getMetadata(), null);
     }
 
     private String inferEntityType(GraphNode node) {

@@ -19,8 +19,11 @@ package ai.kompile.cli.main.configure;
 import ai.kompile.cli.main.GlobalBootstrap;
 import ai.kompile.cli.main.Info;
 import ai.kompile.cli.main.chat.McpUrlResolver;
+import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.ChatUiConfig;
+import ai.kompile.cli.main.chat.config.ChatUiWizard;
 import ai.kompile.cli.main.chat.config.SetupWizard;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerSetupWizard;
@@ -29,6 +32,7 @@ import ai.kompile.cli.main.codeindex.CodeIndexCommand;
 import ai.kompile.cli.main.codeindex.LocalCodeIndexer;
 import ai.kompile.cli.main.config.AppConfigWizard;
 import ai.kompile.cli.main.config.ToolGatewayWizard;
+import ai.kompile.cli.main.onboarding.OnboardCommand;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.jline.reader.LineReader;
@@ -55,10 +59,12 @@ import java.util.concurrent.Callable;
                 ConfigureCommand.InitConfigureCommand.class,
                 ConfigureCommand.AppConfigureCommand.class,
                 ConfigureCommand.ChatConfigureCommand.class,
+                ConfigureCommand.UiConfigureCommand.class,
                 ConfigureCommand.PassthroughConfigureCommand.class,
                 ConfigureCommand.EnforcerConfigureCommand.class,
                 ConfigureCommand.JudgeConfigureCommand.class,
                 ConfigureCommand.CodeIndexConfigureCommand.class,
+                ConfigureCommand.AgentDefaultsConfigureCommand.class,
                 ConfigureCommand.McpConfigureCommand.class,
                 ConfigureCommand.GatewayConfigureCommand.class
         })
@@ -94,30 +100,36 @@ public class ConfigureCommand implements Callable<Integer> {
                 System.out.println(BOLD + "  What do you want to configure?" + RESET);
                 System.out.println();
                 List<String> items = List.of(
-                        "Initialize global ~/.kompile home and default configs",
+                        "Quick onboard: auto-detect harnesses, download CLIs, import conversations, connect peers",
+                        "Initialize this project's .kompile directory and global defaults",
                         "Application config: vector store, embeddings, ingestion, feature flags",
-                        "Chat session intent: choose mode, provider, and agent for this run",
+                        "Chat session intent: choose mode, provider, and agent for this project",
                         "Passthrough prep: inspect agents and MCP/tool injection guidance",
                         "Enforcer: project rules, banned tools, judge mode, semantic matching",
                         "Judge/performance harness: judge backend and quality scoring",
                         "Code indexing: index this or another source tree",
-                        "MCP: choose profile/schema and generate launch settings",
+                        "MCP: choose profile/schema and manage custom servers",
                         "Tool gateway: LLM-based tool evaluation rules",
-                        "Show status only"
+                        "Agent defaults: model and per-model thinking for Codex, Claude, OpenCode",
+                        "Show status only",
+                        "Chat display: layout, sidebar and inline content routing"
                 );
                 int choice = selectNumbered(reader, items, true);
                 if (choice < 0 || choice == 0) return 0;
                 int result = switch (choice) {
-                    case 1 -> new InitConfigureCommand().call();
-                    case 2 -> new AppConfigureCommand().call();
-                    case 3 -> new ChatConfigureCommand().call();
-                    case 4 -> new PassthroughConfigureCommand().call();
-                    case 5 -> new EnforcerConfigureCommand().call();
-                    case 6 -> new JudgeConfigureCommand().call();
-                    case 7 -> new CodeIndexConfigureCommand().call();
-                    case 8 -> new McpConfigureCommand().call();
-                    case 9 -> new GatewayConfigureCommand().call();
-                    case 10 -> { printStatus(workingDir); yield 0; }
+                    case 1 -> new CommandLine(new OnboardCommand()).execute();
+                    case 2 -> new InitConfigureCommand().call();
+                    case 3 -> new AppConfigureCommand().call();
+                    case 4 -> new ChatConfigureCommand().call();
+                    case 5 -> new PassthroughConfigureCommand().call();
+                    case 6 -> new EnforcerConfigureCommand().call();
+                    case 7 -> new JudgeConfigureCommand().call();
+                    case 8 -> new CodeIndexConfigureCommand().call();
+                    case 9 -> new McpConfigureCommand().call();
+                    case 10 -> new GatewayConfigureCommand().call();
+                    case 11 -> new AgentDefaultsConfigureCommand().call();
+                    case 12 -> { printStatus(workingDir); yield 0; }
+                    case 13 -> new UiConfigureCommand().call();
                     default -> 0;
                 };
                 if (result != 0) return result;
@@ -131,14 +143,17 @@ public class ConfigureCommand implements Callable<Integer> {
 
     private static void printStatus(Path workingDir) {
         File home = Info.homeDirectory();
+        Path projectRoot = ChatConfig.defaultProjectRoot();
+        Path globalChatConfig = ChatConfig.globalConfigPath();
         System.out.println(BOLD + "  Current status" + RESET);
-        System.out.println("    Home:       " + status(Files.isDirectory(home.toPath())) + " " + home.getAbsolutePath());
-        System.out.println("    App config: " + status(Files.isRegularFile(home.toPath().resolve("config").resolve(AppConfigWizard.APP_INDEX_CONFIG))));
-        System.out.println("    Chat:       " + status(ChatConfig.exists()) + " " + home.toPath().resolve("chat-config.json"));
-        System.out.println("    Enforcer:   " + status(EnforcerConfig.exists(workingDir)) + " " + EnforcerConfig.resolveConfigPath(workingDir));
-        System.out.println("    Judge:      " + status(Files.isRegularFile(HarnessConfig.getConfigFilePath())) + " " + HarnessConfig.getConfigFilePath());
-        System.out.println("    Code index: " + status(Files.isDirectory(LocalCodeIndexer.getBaseIndexDir())) + " " + LocalCodeIndexer.getBaseIndexDir());
-        System.out.println("    Agents:     " + detectedAgentsSummary());
+        System.out.println("    Home:          " + status(Files.isDirectory(home.toPath())) + " " + home.getAbsolutePath());
+        System.out.println("    Project:       " + status(Files.isDirectory(projectRoot.resolve(".kompile"))) + " " + projectRoot.resolve(".kompile"));
+        System.out.println("    App config:    " + status(Files.isRegularFile(home.toPath().resolve("config").resolve(AppConfigWizard.APP_INDEX_CONFIG))));
+        System.out.println("    Chat:          " + status(ChatConfig.existsGlobal()) + " " + globalChatConfig);
+        System.out.println("    Enforcer:      " + status(EnforcerConfig.exists(workingDir)) + " " + EnforcerConfig.resolveConfigPath(workingDir));
+        System.out.println("    Judge:         " + status(Files.isRegularFile(HarnessConfig.getConfigFilePath())) + " " + HarnessConfig.getConfigFilePath());
+        System.out.println("    Code index:    " + status(Files.isDirectory(LocalCodeIndexer.getBaseIndexDir())) + " " + LocalCodeIndexer.getBaseIndexDir());
+        System.out.println("    Agents:        " + detectedAgentsSummary());
         System.out.println();
     }
 
@@ -203,20 +218,56 @@ public class ConfigureCommand implements Callable<Integer> {
         return input.trim().toLowerCase(Locale.ROOT).startsWith("y");
     }
 
+    private static Path resolveProjectDir(String projectDir) {
+        if (projectDir == null || projectDir.isBlank()) {
+            return ChatConfig.defaultProjectRoot();
+        }
+        return Path.of(projectDir).toAbsolutePath().normalize();
+    }
+
     @Command(name = "init", mixinStandardHelpOptions = true,
-            description = "Initialize ~/.kompile and write missing default config files.")
+            description = "Initialize this project's .kompile directory and write missing global default config files.")
     public static class InitConfigureCommand implements Callable<Integer> {
         @Option(names = "--app-wizard", description = "Run app configuration wizard after bootstrapping")
         boolean appWizard;
 
+        @Option(names = {"--project-dir", "-d"}, description = "Project directory to initialize (default: resolved project root)")
+        String projectDir;
+
+        @Option(names = "--global-only", description = "Initialize only global ~/.kompile defaults")
+        boolean globalOnly;
+
+        @Option(names = "--chat-wizard", description = "Run chat setup wizard after bootstrapping")
+        boolean chatWizard;
+
+        @Option(names = "--global-chat", description = "When used with --chat-wizard, save chat config globally")
+        boolean globalChat;
+
         @Override
         public Integer call() {
-            System.out.println("Initializing Kompile home...");
-            GlobalBootstrap.ensureHomeDirectory();
-            boolean wrote = GlobalBootstrap.ensureConfigs();
-            System.out.println(wrote ? "Default configs written." : "Default configs already exist.");
-            if (appWizard) AppConfigWizard.run();
-            return 0;
+            try {
+                Path projectRoot = resolveProjectDir(projectDir);
+                if (!globalOnly) {
+                    Path projectConfigDir = projectRoot.resolve(".kompile");
+                    Files.createDirectories(projectConfigDir);
+                    System.out.println("Project config directory: " + projectConfigDir);
+                }
+
+                System.out.println("Initializing Kompile home...");
+                GlobalBootstrap.ensureHomeDirectory();
+                boolean wrote = GlobalBootstrap.ensureConfigs();
+                System.out.println(wrote ? "Default configs written." : "Default configs already exist.");
+
+                if (chatWizard) {
+                    ChatConfig config = SetupWizard.run(ChatConfig.Scope.GLOBAL, projectRoot);
+                    if (config == null) return 1;
+                }
+                if (appWizard) AppConfigWizard.run();
+                return 0;
+            } catch (Exception e) {
+                System.err.println("Initialization failed: " + e.getMessage());
+                return 1;
+            }
         }
     }
 
@@ -231,14 +282,41 @@ public class ConfigureCommand implements Callable<Integer> {
     }
 
     @Command(name = "chat", mixinStandardHelpOptions = true,
-            description = "Choose chat intent, provider, and agent. No implicit chat defaults are used.")
+            description = "Choose chat intent, provider, and agent. Saves to ~/.kompile/chat-config.json.")
     public static class ChatConfigureCommand implements Callable<Integer> {
+        @Option(names = {"--project-dir", "-d"}, description = "Project directory context for workflows and judges (default: resolved project root)")
+        String projectDir;
+
+        @Option(names = {"--global-config"}, description = "Compatibility flag; chat config is saved to ~/.kompile/chat-config.json")
+        boolean globalConfig;
+
         @Override
         public Integer call() {
             System.out.println();
             System.out.println(DIM + "Chat is task-specific. This wizard asks for the session mode and agent/provider each time." + RESET);
-            ChatConfig config = SetupWizard.run();
+            ChatConfig config = SetupWizard.run(ChatConfig.Scope.GLOBAL, resolveProjectDir(projectDir));
             return config != null ? 0 : 1;
+        }
+    }
+
+    @Command(name = "ui", mixinStandardHelpOptions = true,
+            description = "Configure chat layout, inline content and collapsible sidebar.")
+    public static class UiConfigureCommand implements Callable<Integer> {
+        @Option(names = {"--project-dir", "-d"}, description = "Project directory (default: resolved project)")
+        String projectDir;
+        @Option(names = "--status", description = "Print effective display preferences without opening the wizard")
+        boolean statusOnly;
+        @Override public Integer call() {
+            Path project = resolveProjectDir(projectDir);
+            ChatUiConfig config = ChatUiConfig.loadEffective(project, null);
+            if (statusOnly) { config.describe().forEach(System.out::println); return 0; }
+            try (Terminal terminal = TerminalBuilder.builder().system(true).build()) {
+                LineReader reader = LineReaderBuilder.builder().terminal(terminal).build();
+                ChatUiWizard.run(reader, config, ignored -> { }, (title, lines) -> {
+                    printHeader(title); lines.forEach(System.out::println);
+                }, () -> { }, project, null);
+                return 0;
+            } catch (Exception e) { System.err.println("UI configuration failed: " + e.getMessage()); return 1; }
         }
     }
 
@@ -321,7 +399,7 @@ public class ConfigureCommand implements Callable<Integer> {
                         "cli - force an authenticated CLI agent judge",
                         "remote - use a cloud or OpenAI-compatible judge API",
                         "local - use in-process local model classes when available",
-                        "auto-server - use a running kompile or Ollama server"
+                        "auto-server - use a running kompile-model-staging server"
                 );
                 int selected = selectNumbered(reader, modes, false);
                 if (selected < 0) return 1;
@@ -339,7 +417,7 @@ public class ConfigureCommand implements Callable<Integer> {
                 config.setJudgeModel(model == null || model.isBlank() ? null : model.trim());
 
                 if ("remote".equals(mode)) {
-                    String provider = prompt(reader, "  Judge provider (anthropic/openai/gemini/ollama/kompile): ");
+                    String provider = prompt(reader, "  Judge provider (anthropic/openai/gemini/kompile): ");
                     config.setJudgeProvider(provider == null || provider.isBlank() ? null : provider.trim());
                     String baseUrl = prompt(reader, "  Judge base URL (blank for provider default): ");
                     config.setJudgeBaseUrl(baseUrl == null || baseUrl.isBlank() ? null : baseUrl.trim());
@@ -351,9 +429,9 @@ public class ConfigureCommand implements Callable<Integer> {
                     String quant = prompt(reader, "  Local quantization (blank for default): ");
                     config.setJudgeLocalQuant(quant == null || quant.isBlank() ? null : quant.trim());
                 } else if ("auto-server".equals(mode)) {
-                    String serverType = prompt(reader, "  Server type (kompile/ollama, blank for kompile): ");
-                    config.setJudgeServerType(serverType == null || serverType.isBlank() ? null : serverType.trim());
-                    String port = prompt(reader, "  Server port (blank for default): ");
+                    // kompile-model-staging is the only auto-server backend; clear any stale type.
+                    config.setJudgeServerType(null);
+                    String port = prompt(reader, "  kompile-model-staging port (blank for default): ");
                     if (port != null && !port.isBlank()) config.setJudgeServerPort(Integer.parseInt(port.trim()));
                 }
 
@@ -422,8 +500,94 @@ public class ConfigureCommand implements Callable<Integer> {
         }
     }
 
+    @Command(name = "agent-defaults", aliases = {"agents"}, mixinStandardHelpOptions = true,
+            description = "Configure per-agent model and per-model thinking defaults.")
+    public static class AgentDefaultsConfigureCommand implements Callable<Integer> {
+        @Option(names = "--agent", required = true,
+                description = "Target agent: codex, claude, opencode, gemini, qwen, pi")
+        String agent;
+
+        @Option(names = {"--model", "-m"},
+                description = "Default model for this agent")
+        String model;
+
+        @Option(names = {"--thinking", "--effort"},
+                description = "Thinking/effort value to persist")
+        String thinking;
+
+        @Option(names = "--thinking-model",
+                description = "Exact model to associate with --thinking (defaults to --model; otherwise agent fallback)")
+        String thinkingModel;
+
+        @Option(names = "--global",
+                description = "Write user defaults under ~/.kompile/config instead of this project")
+        boolean globalConfig;
+
+        @Option(names = {"--project-dir", "-d"},
+                description = "Project directory to configure (default: resolved project root)")
+        String projectDir;
+
+        @Option(names = "--show",
+                description = "Show the effective selection without changing configuration")
+        boolean showOnly;
+
+        @Override
+        public Integer call() {
+            String selectedAgent = AgentLaunchDefaults.normalizeSupportedAgent(agent);
+            if (selectedAgent == null) {
+                System.err.println("Unsupported agent '" + agent + "'. Expected one of: "
+                        + String.join(", ", AgentLaunchDefaults.SUPPORTED_AGENTS));
+                return 2;
+            }
+            if (thinkingModel != null && !thinkingModel.isBlank()
+                    && (thinking == null || thinking.isBlank())) {
+                System.err.println("--thinking-model requires --thinking");
+                return 2;
+            }
+
+            Path projectRoot = resolveProjectDir(projectDir);
+            Path configPath = globalConfig
+                    ? AgentLaunchDefaults.userConfigPath()
+                    : AgentLaunchDefaults.projectConfigPath(projectRoot);
+            boolean hasUpdate = (model != null && !model.isBlank())
+                    || (thinking != null && !thinking.isBlank());
+            if (showOnly && hasUpdate) {
+                System.err.println("--show cannot be combined with --model or --thinking");
+                return 2;
+            }
+
+            try {
+                if (!showOnly && hasUpdate) {
+                    String selectedThinkingModel = thinkingModel;
+                    if ((selectedThinkingModel == null || selectedThinkingModel.isBlank())
+                            && model != null && !model.isBlank() && thinking != null && !thinking.isBlank()) {
+                        selectedThinkingModel = model;
+                    }
+                    AgentLaunchDefaults.save(
+                            configPath, selectedAgent, model, thinking, selectedThinkingModel);
+                    System.out.println("Saved " + selectedAgent + " defaults to " + configPath);
+                }
+
+                AgentLaunchDefaults.Selection effective = AgentLaunchDefaults.resolve(
+                        selectedAgent, projectRoot, null, null);
+                System.out.println("Effective " + selectedAgent + " model: "
+                        + (effective.model() == null ? "native default" : effective.model()));
+                System.out.println("Effective " + selectedAgent + " thinking: "
+                        + (effective.thinking() == null ? "native default" : effective.thinking()));
+                System.out.println("Precedence: explicit MCP/CLI > project > user > native CLI");
+                if (!hasUpdate && !showOnly) {
+                    System.out.println("Pass --model and/or --thinking to update these defaults.");
+                }
+                return 0;
+            } catch (Exception e) {
+                System.err.println("Could not configure agent defaults: " + e.getMessage());
+                return 1;
+            }
+        }
+    }
+
     @Command(name = "mcp", mixinStandardHelpOptions = true,
-            description = "Guide MCP profile/schema selection and print launch settings.")
+            description = "Guide MCP profile/schema selection and custom-server setup.")
     public static class McpConfigureCommand implements Callable<Integer> {
         @Option(names = "--agent", description = "Target agent: claude, codex, gemini, qwen, opencode")
         String agent;
@@ -473,6 +637,11 @@ public class ConfigureCommand implements Callable<Integer> {
                 System.out.println();
                 System.out.println("For managed passthrough, Kompile injects these settings automatically:");
                 System.out.println("  kompile chat --mode passthrough --agent " + selectedAgent);
+                System.out.println();
+                System.out.println("Install and manage custom MCP servers with:");
+                System.out.println("  kompile mcp add <name> -- <command> [args...]");
+                System.out.println("  kompile mcp add --transport http <name> <url>");
+                System.out.println("  kompile mcp list");
                 return 0;
             } catch (Exception e) {
                 System.err.println("MCP setup failed: " + e.getMessage());

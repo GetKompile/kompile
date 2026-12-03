@@ -22,6 +22,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -36,11 +38,17 @@ public class PassthroughStreamParser {
 
     private final ObjectMapper objectMapper = JsonUtils.standardMapper();
 
+    /** Match Claude tool-result user frames to the calls whose output they carry. */
+    private final Map<String, String> claudeToolNames = new HashMap<>();
+
     /** Tracks last aggregated_output per Codex item ID for delta computation. */
     private final Map<String, String> codexAggregatedOutputs = new HashMap<>();
 
     /** Tracks last streamed text per Codex agent_message item ID for delta computation. */
     private final Map<String, String> codexAgentMessages = new HashMap<>();
+
+    /** Final OpenCode parts have stable IDs; the same part can be published again. */
+    private final Set<String> openCodeUsageParts = new HashSet<>();
 
     /**
      * Parsed event from agent output.
@@ -69,7 +77,13 @@ public class PassthroughStreamParser {
         }
     }
     public record SessionInit(String sessionId) implements PassthroughEvent {}
+    /** The agent compacted its own context (a summary replaced earlier history). */
+    public record ContextCompacted() implements PassthroughEvent {}
     public record PromptDetected() implements PassthroughEvent {}
+
+    /** A turn the provider ended in error: status + message + any partial response. */
+    public record TurnError(String status, String message, String response)
+            implements PassthroughEvent {}
 
     /** A single option in an interactive question. */
     public record QuestionOption(String label, String description) {}
@@ -139,9 +153,18 @@ public class PassthroughStreamParser {
                     if (node.has("message") && node.get("message").has("content")) {
                         List<PassthroughEvent> events = new ArrayList<>();
                         StringBuilder text = new StringBuilder();
+                        StringBuilder thinking = new StringBuilder();
                         for (JsonNode block : node.get("message").get("content")) {
                             String blockType = block.has("type") ? block.get("type").asText() : "";
-                            if ("text".equals(blockType) && block.has("text")) {
+                            if ("thinking".equals(blockType) && block.has("thinking")) {
+                                // Claude extended-thinking block — stream it so reasoning is
+                                // visible in the transcript, separate from response text.
+                                if (text.length() > 0) {
+                                    events.add(new TextChunk(text.toString()));
+                                    text.setLength(0);
+                                }
+                                thinking.append(block.get("thinking").asText(""));
+                            } else if ("text".equals(blockType) && block.has("text")) {
                                 text.append(block.get("text").asText());
                             } else if ("tool_use".equals(blockType)) {
                                 // Flush accumulated text before the tool event
@@ -155,9 +178,15 @@ public class PassthroughStreamParser {
                                 } else {
                                     String name = block.has("name") ? block.get("name").asText() : "unknown";
                                     String input = block.has("input") ? block.get("input").toString() : "";
+                                    String callId = block.path("id").asText("");
+                                    if (!callId.isBlank()) claudeToolNames.put(callId, name);
                                     events.add(new ToolUse(name, input));
                                 }
                             }
+                        }
+                        // Flush accumulated thinking before trailing text
+                        if (thinking.length() > 0) {
+                            events.add(new ThinkingChunk(thinking.toString()));
                         }
                         // Flush any remaining text after all blocks
                         if (text.length() > 0) {
@@ -165,17 +194,79 @@ public class PassthroughStreamParser {
                         }
                         return events;
                     }
-                    // Incremental content_block_delta
+                    // Incremental content_block_delta (stream-json --include-partial-messages)
+                    JsonNode cbDelta = node.get("content_block_delta");
+                    if (cbDelta != null && cbDelta.isObject()) {
+                        JsonNode delta = cbDelta.get("delta");
+                        if (delta != null && delta.isObject()) {
+                            String deltaType = delta.has("type") ? delta.get("type").asText() : "";
+                            if ("thinking_delta".equals(deltaType) && delta.has("thinking")) {
+                                return List.of(new ThinkingChunk(delta.get("thinking").asText("")));
+                            }
+                            if ("text_delta".equals(deltaType) && delta.has("text")) {
+                                return List.of(new TextChunk(delta.get("text").asText("")));
+                            }
+                        }
+                    }
                     if (node.has("content_block") && node.get("content_block").has("text")) {
                         return List.of(new TextChunk(node.get("content_block").get("text").asText()));
                     }
                     return List.of();
                 }
+                case "stream_event" -> {
+                    // Claude Code --include-partial-messages wraps raw API events:
+                    // {"type":"stream_event","event":{"type":"content_block_delta","delta":{...}}}
+                    JsonNode event = node.get("event");
+                    if (event != null && event.isObject()) {
+                        String eventType = event.has("type") ? event.get("type").asText() : "";
+                        if ("content_block_delta".equals(eventType)) {
+                            JsonNode delta = event.get("delta");
+                            if (delta != null && delta.isObject()) {
+                                String deltaType = delta.has("type") ? delta.get("type").asText() : "";
+                                if ("thinking_delta".equals(deltaType) && delta.has("thinking")) {
+                                    return List.of(new ThinkingChunk(delta.get("thinking").asText("")));
+                                }
+                                if ("text_delta".equals(deltaType) && delta.has("text")) {
+                                    return List.of(new TextChunk(delta.get("text").asText("")));
+                                }
+                            }
+                        }
+                    }
+                    return List.of();
+                }
+                case "user" -> {
+                    List<PassthroughEvent> events = new ArrayList<>();
+                    for (JsonNode block : node.path("message").path("content")) {
+                        if (!"tool_result".equals(block.path("type").asText())) continue;
+                        String callId = block.path("tool_use_id").asText("");
+                        String name = claudeToolNames.remove(callId);
+                        String output = extractToolOutputText(block.path("content"));
+                        boolean error = block.path("is_error").asBoolean();
+                        events.add(new ToolComplete(name == null ? "tool" : name, output, error ? 1 : 0, error));
+                    }
+                    // User prompts are not model text, but tool results are observable output.
+                    return events;
+                }
                 case "result" -> {
                     long duration = node.has("duration_ms") ? node.get("duration_ms").asLong() : 0;
-                    double cost = node.has("cost_usd") ? node.get("cost_usd").asDouble() : 0.0;
+                    double cost = node.path("total_cost_usd").asDouble(node.path("cost_usd").asDouble(0.0));
                     int turns = node.has("num_turns") ? node.get("num_turns").asInt() : 0;
-                    return List.of(new TurnComplete(duration, cost, turns));
+                    // Final result events carry the turn's cumulative usage. The API
+                    // reports input_tokens without the cache reads and writes, so the
+                    // three counts are already disjoint and add up to the input.
+                    long inputTokens = 0;
+                    long outputTokens = 0;
+                    long cacheRead = 0;
+                    long cacheCreation = 0;
+                    JsonNode usage = node.path("usage");
+                    if (!usage.isMissingNode() && usage.isObject()) {
+                        outputTokens = usage.path("output_tokens").asLong(0);
+                        cacheRead = usage.path("cache_read_input_tokens").asLong(0);
+                        cacheCreation = usage.path("cache_creation_input_tokens").asLong(0);
+                        inputTokens = Math.max(0, usage.path("input_tokens").asLong(0));
+                    }
+                    return List.of(new TurnComplete(duration, cost, turns,
+                            inputTokens, outputTokens, cacheRead, cacheCreation));
                 }
                 default -> {
                     if (node.has("content_block")) {
@@ -263,7 +354,10 @@ public class PassthroughStreamParser {
                 }
                 case "step_finish" -> {
                     JsonNode part = node.get("part");
-                    if (part != null && part.has("tokens")) {
+                    if (part != null && part.path("tokens").isObject()) {
+                        String id = part.path("id").asText("");
+                        String session = part.path("sessionID").asText(node.path("sessionID").asText(""));
+                        if (!id.isBlank() && !openCodeUsageParts.add(session + ":" + id)) return null;
                         JsonNode tokens = part.get("tokens");
                         long input = tokens.has("input") ? tokens.get("input").asLong() : 0;
                         long output = tokens.has("output") ? tokens.get("output").asLong() : 0;
@@ -296,7 +390,8 @@ public class PassthroughStreamParser {
     /**
      * Parse a line of Gemini/Qwen stream-json output ({@code -o stream-json}).
      * <p>
-     * These agents share the same output format:
+     * Gemini and older Qwen versions share these events. Current Qwen result
+     * envelopes use top-level usage instead of stats; their counts are also inclusive.
      * <ul>
      *   <li>{@code init} — session start with {@code session_id}, {@code model}</li>
      *   <li>{@code message} with {@code role: "assistant"} and {@code delta: true} — text chunk</li>
@@ -329,17 +424,22 @@ public class PassthroughStreamParser {
                     // Skip user messages and non-delta messages
                     return null;
                 }
+                case "thought" -> {
+                    // Gemini/Qwen stream-json reasoning event ({"type":"thought","thought":...})
+                    String thought = firstText(node, "thought", "content", "text");
+                    return thought != null && !thought.isEmpty()
+                            ? new ThinkingChunk(thought) : null;
+                }
                 case "tool_use" -> {
                     String toolName = node.has("tool_name") ? node.get("tool_name").asText() : "unknown";
                     String params = node.has("parameters") ? node.get("parameters").toString() : "";
                     return new ToolUse(toolName, params);
                 }
                 case "tool_result" -> {
-                    // Tool completion — skip (result displayed via tool_use)
                     return null;
                 }
                 case "result" -> {
-                    long durationMs = 0;
+                    long durationMs = node.path("duration_ms").asLong(0);
                     double cost = 0.0;
                     int toolCallCount = 0;
                     if (node.has("stats")) {
@@ -347,7 +447,33 @@ public class PassthroughStreamParser {
                         if (stats.has("duration_ms")) durationMs = stats.get("duration_ms").asLong();
                         if (stats.has("tool_calls")) toolCallCount = stats.get("tool_calls").asInt();
                     }
-                    return new TurnComplete(durationMs, cost, toolCallCount > 0 ? 1 : 0);
+                    // Gemini emits flat result.stats; Qwen emits result.usage with
+                    // Anthropic-shaped names but INCLUSIVE input (computed from
+                    // telemetry prompt tokens). Count the final aggregate only,
+                    // never the per-model breakdown or assistant-message copies.
+                    long inputTokens = 0;
+                    long outputTokens = 0;
+                    long cacheReadTokens = 0;
+                    long cacheCreationTokens = 0;
+                    JsonNode usage = node.path("usage");
+                    if (usage.isMissingNode() || !usage.isObject()) {
+                        usage = node.path("stats").path("usage");
+                    }
+                    if (!usage.isObject()) usage = node.path("stats");
+                    if (usage.isObject()) {
+                        long promptTokens = usage.has("prompt_tokens")
+                                ? usage.get("prompt_tokens").asLong()
+                                : usage.path("input_tokens").asLong(0);
+                        cacheReadTokens = Math.max(0, usage.path("cache_read_input_tokens").asLong(
+                                usage.path("cached").asLong(usage.path("prompt_tokens_details")
+                                        .path("cached_content_token_count").asLong(0))));
+                        outputTokens = usage.has("candidates_tokens")
+                                ? usage.get("candidates_tokens").asLong()
+                                : usage.path("output_tokens").asLong(0);
+                        inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+                    }
+                    return new TurnComplete(durationMs, cost, node.path("num_turns").asInt(toolCallCount > 0 ? 1 : 0),
+                            inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens);
                 }
                 default -> {
                     return null;
@@ -371,10 +497,141 @@ public class PassthroughStreamParser {
     }
 
     /**
-     * Alias for {@link #parseGeminiLine(String)} used by the Agy/Qwen adapter.
+     * Parse a line of Antigravity CLI ({@code agy}) stream-json output
+     * ({@code --output-format stream-json}).
+     * <p>
+     * Agy's envelopes are keyed by an {@code event} field rather than {@code type}
+     * (verified against the installed CLI):
+     * <ul>
+     *   <li>{@code init} — one per session, carries {@code conversation_id} (session id)</li>
+     *   <li>{@code step_update} — per-step progress; {@code step_type} {@code agent_response}
+     *       with a {@code text_delta} streams text, {@code step_type} {@code tool} carries
+     *       {@code tool_name} + {@code tool_info.parameters}, and a DONE agent step reports
+     *       cumulative {@code duration_seconds} and {@code usage}</li>
+     *   <li>{@code result} — turn end: {@code response} (this turn's text), {@code status},
+     *       {@code error}, cumulative {@code num_turns}/{@code usage}; usage counters are
+     *       already disjoint ({@code input_tokens} excludes {@code cache_read_tokens})</li>
+     *   <li>{@code command_result} — a slash command answered by the CLI itself</li>
+     * </ul>
+     * Plain-text lines (agy writes its own notices to stdout, e.g. permission denials)
+     * surface as {@link TextChunk} unless they match a known noise pattern.
      */
     public PassthroughEvent parseAgyLine(String line) {
-        return parseGeminiLine(line);
+        if (line == null || line.isBlank()) {
+            return null;
+        }
+
+        try {
+            JsonNode node = objectMapper.readTree(line);
+            String event = node.has("event") ? node.get("event").asText() : "";
+
+            switch (event) {
+                case "init" -> {
+                    String conversationId = node.path("conversation_id").asText("");
+                    return conversationId.isEmpty() ? null : new SessionInit(conversationId);
+                }
+                case "step_update" -> {
+                    JsonNode step = node.path("step_update");
+                    if (step.isMissingNode() || !step.isObject()) {
+                        return null;
+                    }
+                    String stepType = step.path("step_type").asText("");
+                    String state = step.path("state").asText("");
+                    switch (stepType) {
+                        case "agent_response" -> {
+                            // Text deltas stream while ACTIVE; the DONE step carries the
+                            // cumulative turn usage and is reported by the result event.
+                            String delta = step.path("text_delta").asText("");
+                            if (!delta.isEmpty()) {
+                                return new TextChunk(delta);
+                            }
+                            return null;
+                        }
+                        case "tool" -> {
+                            String toolName = step.path("tool_name").asText("unknown");
+                            if ("ACTIVE".equals(state)) {
+                                JsonNode params = step.path("tool_info").path("parameters");
+                                String serialized = params.isMissingNode() || !params.isObject()
+                                        ? "" : params.toString();
+                                return new ToolUse(toolName, serialized);
+                            }
+                            // DONE/ERROR: the call settled — surface completion so the
+                            // activity trail closes. Agy reports tool failures through
+                            // tool_info.error; keep the transcript's tool trail accurate.
+                            JsonNode info = step.path("tool_info");
+                            String output = info.path("output").asText("");
+                            if (output.isEmpty()) {
+                                output = info.path("result").asText("");
+                            }
+                            boolean errored = "ERROR".equals(state)
+                                    || !info.path("error").asText("").isBlank();
+                            return new ToolComplete(toolName, output, errored ? 1 : 0, errored);
+                        }
+                        // agy's compaction step: CORTEX_STEP_TYPE_CHECKPOINT carries the session
+                        // summary, in the stream's lower-cased step-type naming (as user_input).
+                        case "checkpoint", "compaction" -> {
+                            return "DONE".equals(state) ? new ContextCompacted() : null;
+                        }
+                        default -> {
+                            // user_input and other internal steps carry no renderable content
+                            return null;
+                        }
+                    }
+                }
+                case "result" -> {
+                    JsonNode result = node.path("result");
+                    if (result.isMissingNode() || !result.isObject()) {
+                        return null;
+                    }
+                    JsonNode usage = result.path("usage");
+                    // Agy's usage is already disjoint: input_tokens excludes cache reads.
+                    long inputTokens = Math.max(0, usage.path("input_tokens").asLong(0));
+                    long outputTokens = Math.max(0, usage.path("output_tokens").asLong(0));
+                    long cacheReadTokens = Math.max(0, usage.path("cache_read_tokens").asLong(0));
+                    long durationMs = Math.round(result.path("duration_seconds").asDouble(0) * 1000.0);
+                    String status = result.path("status").asText("");
+                    String error = result.path("error").asText("");
+                    if (!error.isBlank() || (!status.isBlank() && !"SUCCESS".equalsIgnoreCase(status))) {
+                        // A failed turn (e.g. the Code Assist quota envelope) settles with
+                        // status/error; usage counters ride along but stay secondary.
+                        return new TurnError(status.isBlank() ? "FAILED" : status, error,
+                                result.path("response").asText(""));
+                    }
+                    return new TurnComplete(durationMs, 0.0,
+                            result.path("num_turns").asInt(0),
+                            inputTokens, outputTokens, cacheReadTokens, 0);
+                }
+                case "command_result" -> {
+                    // A CLI-internal report (e.g. `agy -p /model`); its result event follows.
+                    return null;
+                }
+                default -> {
+                    // Unknown future events are ignored, mirroring agy's own forward
+                    // compatibility contract for stream input.
+                    return null;
+                }
+            }
+        } catch (Exception e) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty() && !isAgyNoiseLine(trimmed)) {
+                return new TextChunk(trimmed);
+            }
+            return null;
+        }
+    }
+
+    /** Lines agy writes to stdout that we should suppress (its notices echo `jetski:`). */
+    private static boolean isAgyNoiseLine(String line) {
+        return line.startsWith("jetski:")
+                || line.startsWith("YOLO mode is enabled")
+                || line.startsWith("Attempt ") && line.contains("failed:")
+                || line.startsWith("Retrying after");
+    }
+
+    /** Multi-event variant of {@link #parseAgyLine(String)} for the agent dispatch loops. */
+    public List<PassthroughEvent> parseAgyLineMulti(String line) {
+        PassthroughEvent event = parseAgyLine(line);
+        return event != null ? List.of(event) : List.of();
     }
 
     /**
@@ -416,6 +673,19 @@ public class PassthroughStreamParser {
                 case "message.delta", "agent_message_delta", "response.output_text.delta" -> {
                     String text = firstText(node, "delta", "text", "content");
                     return text != null && !text.isEmpty() ? new TextChunk(text) : null;
+                }
+                case "agent_reasoning_delta", "agent_reasoning_text.delta",
+                     "response.reasoning_summary_text.delta", "response.reasoning_text.delta" -> {
+                    // Codex reasoning stream (raw deltas from JSONL or Responses wire format)
+                    String text = firstText(node, "delta", "text");
+                    return text != null && !text.isEmpty() ? new ThinkingChunk(text) : null;
+                }
+                case "agent_reasoning", "agent_reasoning_raw_content",
+                     "response.reasoning_summary_part.done", "response.reasoning_text.done" -> {
+                    // Completed reasoning section — emit only the trailing delta so an
+                    // upstream summary snapshot is not rendered twice.
+                    String text = firstText(node, "text", "delta");
+                    return text != null && !text.isEmpty() ? new ThinkingChunk(text) : null;
                 }
                 case "message.completed", "agent_message", "response.output_text.done" -> {
                     String text = extractCodexText(node);
@@ -564,9 +834,13 @@ public class PassthroughStreamParser {
                     long cacheCreationTokens = 0;
                     if (node.has("usage")) {
                         JsonNode usage = node.get("usage");
-                        inputTokens = usage.has("input_tokens") ? usage.get("input_tokens").asLong() : 0;
+                        long inclusiveInputTokens = usage.has("input_tokens")
+                                ? usage.get("input_tokens").asLong() : 0;
                         outputTokens = usage.has("output_tokens") ? usage.get("output_tokens").asLong() : 0;
                         cacheReadTokens = usage.has("cached_input_tokens") ? usage.get("cached_input_tokens").asLong() : 0;
+                        // Codex reports cached_input_tokens as a subset of input_tokens. Internally
+                        // the counters are disjoint so totals can safely add ordinary + cached input.
+                        inputTokens = Math.max(0, inclusiveInputTokens - cacheReadTokens);
                     }
                     return new TurnComplete(durationMs, cost, 0, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens);
                 }
@@ -791,7 +1065,7 @@ public class PassthroughStreamParser {
                             }
                         }
                         if (state.has("output")) {
-                            output = state.get("output").asText();
+                            output = extractToolOutputText(state.get("output"));
                         }
                         if (state.has("metadata") && state.get("metadata").has("exit")) {
                             exitCode = state.get("metadata").get("exit").asInt();
@@ -816,6 +1090,65 @@ public class PassthroughStreamParser {
         }
     }
 
+    /**
+     * Extract a human-readable text summary from an OpenCode tool output node.
+     * <p>
+     * OpenCode tool outputs vary by tool type:
+     * <ul>
+     *   <li>Plain string: returned as-is (parsed and recursed if it is itself JSON).</li>
+     *   <li>MCP content array: {@code [{"type":"text","text":"..."},...]} — concatenate text blocks.</li>
+     *   <li>OpenAI-style function call: {@code {"function":{"name":"...","arguments":{...}}}} — skipped
+     *       (that is the tool's own call, not its result).</li>
+     *   <li>Other object: a {@code text}/{@code content} field, or compact JSON as a last resort.</li>
+     * </ul>
+     * Callers still truncate before display; this just avoids dumping raw JSON blobs where a
+     * readable summary is available.
+     */
+    private String extractToolOutputText(JsonNode outputNode) {
+        if (outputNode == null || outputNode.isNull()) return "";
+
+        // Plain string — but it may itself be a serialized JSON payload (MCP results are
+        // often JSON-encoded strings), so try to parse it and recurse.
+        if (outputNode.isTextual()) {
+            String text = outputNode.asText();
+            String trimmed = text.stripLeading();
+            if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                try {
+                    String extracted = extractToolOutputText(objectMapper.readTree(trimmed));
+                    return extracted.isEmpty() ? text : extracted;
+                } catch (Exception ignored) {
+                    // Not JSON after all — fall through to the raw string.
+                }
+            }
+            return text;
+        }
+
+        // MCP content array: [{"type":"text","text":"..."}, ...]
+        if (outputNode.isArray()) {
+            StringBuilder sb = new StringBuilder();
+            for (JsonNode item : outputNode) {
+                String type = item.has("type") ? item.get("type").asText() : "";
+                if ("text".equals(type) && item.has("text")) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(item.get("text").asText());
+                }
+            }
+            if (sb.length() > 0) return sb.toString();
+        }
+
+        if (outputNode.isObject()) {
+            // OpenAI-style function-call wrapper — the tool's own call, not its result.
+            if (outputNode.has("function")) return "";
+            if (outputNode.has("text")) return outputNode.get("text").asText();
+            if (outputNode.has("content") && outputNode.get("content").isTextual()) {
+                return outputNode.get("content").asText();
+            }
+        }
+
+        // Fallback: compact JSON (callers truncate before display).
+        return outputNode.toString();
+    }
+
     /** Tracks last Pi tool output per callId for delta computation. */
     private final Map<String, String> piToolOutputs = new HashMap<>();
 
@@ -826,7 +1159,7 @@ public class PassthroughStreamParser {
      * <ul>
      *   <li>{@code session} — session start with {@code id}</li>
      *   <li>{@code message_update} — text delta via {@code assistantMessageEvent.delta}</li>
-     *   <li>{@code message_end} — message completed (suppressed to avoid duplicating deltas)</li>
+     *   <li>{@code message_end} — final assistant usage (text suppressed to avoid duplicating deltas)</li>
      *   <li>{@code tool_execution_start} — tool invocation with {@code toolName}, {@code args}</li>
      *   <li>{@code tool_execution_update} — partial tool output</li>
      *   <li>{@code tool_execution_end} — tool completion with {@code result}, {@code exitCode}</li>
@@ -851,12 +1184,26 @@ public class PassthroughStreamParser {
                         if ("text_delta".equals(eventType) && event.has("delta")) {
                             return new TextChunk(event.get("delta").asText());
                         }
+                        if ("thinking_delta".equals(eventType) && event.has("delta")) {
+                            return new ThinkingChunk(event.get("delta").asText());
+                        }
                     }
                     return null;
                 }
                 case "message_end" -> {
-                    // Suppress — text was already emitted as text_delta events
-                    return null;
+                    // Text was emitted as deltas. Usage is final here; turn_end
+                    // and agent_end repeat these messages and must not add it again.
+                    JsonNode message = node.path("message");
+                    JsonNode usage = message.path("usage");
+                    if (!"assistant".equals(message.path("role").asText()) || !usage.isObject()) {
+                        return null;
+                    }
+                    // Pi already normalizes input/cache buckets across its providers;
+                    // output includes reasoning, so reasoning/totalTokens are not additive.
+                    return new TokenUsage(Math.max(0, usage.path("input").asLong(0)),
+                            Math.max(0, usage.path("output").asLong(0)),
+                            Math.max(0, usage.path("cacheRead").asLong(0)),
+                            Math.max(0, usage.path("cacheWrite").asLong(0)));
                 }
                 case "tool_execution_start" -> {
                     String toolName = node.has("toolName") ? node.get("toolName").asText() : "unknown";

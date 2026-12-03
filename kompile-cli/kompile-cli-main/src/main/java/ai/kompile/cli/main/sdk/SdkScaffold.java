@@ -61,6 +61,30 @@ public class SdkScaffold implements Callable<Integer> {
             description = "Include model bundle in project (default: ${DEFAULT-VALUE})")
     private boolean includeModel;
 
+    @CommandLine.Option(names = "--include-graph",
+            description = "Path to a .kgraph file to embed in the generated project (copies to " +
+                    "ios: Resources/Graphs/, android: app/src/main/assets/graphs/)")
+    private File includeGraph;
+
+    @CommandLine.Option(names = "--sdk-version",
+            description = "SDK version (default: " + SdkConstants.DEFAULT_SDX_SDK_VERSION + ")")
+    private String sdkVersion;
+
+    @CommandLine.Option(names = "--sdk-base-url", description = "Override SDK release base URL")
+    private String sdkBaseUrl;
+
+    @CommandLine.Option(names = "--sdk-component", defaultValue = "runtime",
+            description = "Manifest component (default: ${DEFAULT-VALUE})")
+    private String sdkComponent;
+
+    @CommandLine.Option(names = "--sdk-package-role",
+            description = "Manifest package role; defaults to android-aar or apple-xcframework")
+    private String sdkPackageRole;
+
+    @CommandLine.Option(names = "--sdk-variant",
+            description = "Manifest variant; cpu is defaulted only when it is the sole available variant")
+    private String sdkVariant;
+
     @Override
     public Integer call() throws Exception {
         if (!"ios".equals(platform) && !"android".equals(platform)) {
@@ -97,14 +121,23 @@ public class SdkScaffold implements Callable<Integer> {
             sdkClassifier = SdkConstants.ANDROID_ARM64;
         }
 
-        SdkDescriptor sdkDescriptor = SdkConstants.createSdxRuntimeDescriptor(null, null);
-        Path sdkArtifactPath = null;
-        try {
-            sdkArtifactPath = manager.downloadSdk(sdkDescriptor, sdkClassifier);
-            System.out.println("  SDK ready: " + sdkArtifactPath);
-        } catch (Exception e) {
-            System.err.println("  SDK download failed (will scaffold without SDK binary): " + e.getMessage());
+        KompileModelManager.ResolvedSdxSdkArtifact resolvedSdk = null;
+        String packageRole = sdkPackageRole;
+        if (packageRole == null || packageRole.isBlank()) {
+            packageRole = "ios".equals(platform) ? "apple-xcframework" : "android-aar";
         }
+        try {
+            resolvedSdk = manager.resolveAndDownloadSdxSdk(sdkVersion, sdkComponent, packageRole,
+                    sdkClassifier, sdkVariant, sdkBaseUrl);
+            System.out.println("  SDK ready: " + resolvedSdk.path());
+        } catch (Exception e) {
+            System.err.println("  SDK download failed: " + e.getMessage());
+            return 1;
+        }
+
+        // TODO(P3): add kompile-reasoning xcframework/aar copy step here once
+        // SdkConstants.createKompileReasoningDescriptor returns ios-arm64/android-arm64 artifacts.
+        // See SdkConstants.createKompileReasoningDescriptor() for the descriptor.
 
         // 2. Download model bundle
         Path modelBundlePath = null;
@@ -130,7 +163,7 @@ public class SdkScaffold implements Callable<Integer> {
         context.setPackageName(packageName);
         context.setModelId(model);
         context.setModelFileName(model + ".sdz");
-        context.setSdkVersion(sdkDescriptor.getVersion());
+        context.setSdkVersion(sdkVersion == null ? SdkConstants.DEFAULT_SDX_SDK_VERSION : sdkVersion);
         context.setInferenceMode(mode);
         context.setApiKeyPlaceholder(apiKeyPlaceholder);
         context.setPlatform(platform);
@@ -141,18 +174,16 @@ public class SdkScaffold implements Callable<Integer> {
         System.out.println("  Project files generated.");
 
         // 4. Copy SDK binary into project
-        if (sdkArtifactPath != null) {
-            System.out.println("\nStep 4: Copying SDK binary...");
+        if (resolvedSdk != null) {
+            System.out.println("\nStep 4: Installing SDK artifact...");
             Path sdkDest;
             if ("ios".equals(platform)) {
                 sdkDest = output.resolve("Frameworks");
             } else {
                 sdkDest = output.resolve("app/libs");
             }
-            Files.createDirectories(sdkDest);
-            Files.copy(sdkArtifactPath, sdkDest.resolve(sdkArtifactPath.getFileName()),
-                    StandardCopyOption.REPLACE_EXISTING);
-            System.out.println("  SDK binary copied to: " + sdkDest);
+            Path installed = SdxSdkArtifactInstaller.install(resolvedSdk, sdkDest);
+            System.out.println("  SDK artifact installed at: " + installed);
         }
 
         // 5. Copy model bundle
@@ -170,7 +201,27 @@ public class SdkScaffold implements Callable<Integer> {
             System.out.println("  Model copied to: " + modelDest);
         }
 
-        // 6. Print build instructions
+        // 6. Copy .kgraph file if provided
+        if (includeGraph != null) {
+            System.out.println("\nStep 6: Embedding graph file...");
+            if (!includeGraph.exists()) {
+                System.err.println("  WARNING: --include-graph path does not exist: " + includeGraph);
+            } else {
+                Path graphDest;
+                if ("ios".equals(platform)) {
+                    graphDest = output.resolve(projectName).resolve("Resources/Graphs");
+                } else {
+                    graphDest = output.resolve("app/src/main/assets/graphs");
+                }
+                Files.createDirectories(graphDest);
+                Files.copy(includeGraph.toPath(),
+                        graphDest.resolve(includeGraph.getName()),
+                        StandardCopyOption.REPLACE_EXISTING);
+                System.out.println("  Graph copied to: " + graphDest);
+            }
+        }
+
+        // 7. Print build instructions
         System.out.println("\n=== Project scaffolded successfully! ===\n");
         if ("ios".equals(platform)) {
             System.out.println("To build the iOS project:");
@@ -180,6 +231,10 @@ public class SdkScaffold implements Callable<Integer> {
             if ("remote".equals(mode) || "hybrid".equals(mode)) {
                 System.out.println("  4. Set your API key in Settings within the app");
             }
+            if (includeGraph != null) {
+                System.out.println("  Your graph is available at " + projectName + "/Resources/Graphs/" +
+                        includeGraph.getName() + " — load it with kgr_open() at app startup.");
+            }
         } else {
             System.out.println("To build the Android project:");
             System.out.println("  1. Open " + output.toAbsolutePath() + " in Android Studio");
@@ -187,6 +242,10 @@ public class SdkScaffold implements Callable<Integer> {
             System.out.println("  3. Run on a device or emulator");
             if ("remote".equals(mode) || "hybrid".equals(mode)) {
                 System.out.println("  4. Set your API key in Settings within the app");
+            }
+            if (includeGraph != null) {
+                System.out.println("  Your graph is available at app/src/main/assets/graphs/" +
+                        includeGraph.getName() + ".");
             }
         }
 

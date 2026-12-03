@@ -19,6 +19,7 @@ import ai.kompile.gateway.core.model.AgentRequest;
 import ai.kompile.gateway.core.model.AgentResponse;
 import ai.kompile.gateway.core.service.AgentExecutor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,9 +35,22 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
     protected final AgentExecutor agentExecutor;
     protected final Map<String, AdapterConfig> channelConfigs = new ConcurrentHashMap<>();
     protected volatile boolean running = false;
+    protected volatile boolean ready = false;
+    protected volatile String lastError;
+
+    /**
+     * Optional publisher for {@link ChannelMessageReceivedEvent}. Set by the wiring layer
+     * (KClawAutoConfiguration) so inbound messages can drive graph-update pipelines via
+     * GraphUpdateChannelBridge, independently of any agent response. Null in plain/test setups.
+     */
+    protected ApplicationEventPublisher eventPublisher;
 
     protected BaseChannelAdapter(AgentExecutor agentExecutor) {
         this.agentExecutor = agentExecutor;
+    }
+
+    public void setEventPublisher(ApplicationEventPublisher eventPublisher) {
+        this.eventPublisher = eventPublisher;
     }
 
     @Override
@@ -45,9 +59,22 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
             log.warn("{} adapter already running", getChannelName());
             return;
         }
-        running = true;
-        doStart();
-        log.info("{} adapter started", getChannelName());
+        try {
+            lastError = null;
+            ready = false;
+            doStart();
+            running = true;
+            log.info("{} adapter started", getChannelName());
+        } catch (RuntimeException e) {
+            running = false;
+            recordError(e);
+            try {
+                doStop();
+            } catch (RuntimeException cleanupError) {
+                e.addSuppressed(cleanupError);
+            }
+            throw e;
+        }
     }
 
     @Override
@@ -56,6 +83,7 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
             return;
         }
         running = false;
+        ready = false;
         doStop();
         log.info("{} adapter stopped", getChannelName());
     }
@@ -63,6 +91,33 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
     @Override
     public boolean isRunning() {
         return running;
+    }
+
+    @Override
+    public boolean isReady() {
+        return running && ready;
+    }
+
+    @Override
+    public String getLastError() {
+        return lastError;
+    }
+
+    protected void recordError(Throwable error) {
+        ready = false;
+        String message = error == null ? null : error.getMessage();
+        lastError = message == null || message.isBlank()
+                ? error == null ? "Unknown channel error" : error.getClass().getSimpleName()
+                : message.length() <= 300 ? message : message.substring(0, 300);
+    }
+
+    protected void clearError() {
+        lastError = null;
+    }
+
+    protected void markReady() {
+        ready = true;
+        clearError();
     }
 
     @Override
@@ -77,7 +132,13 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
 
     protected MessageHandler createAgentHandler() {
         return (message, responder) -> {
+            // Offer every inbound message to graph-update pipelines (no-op unless a pipeline
+            // is configured for this channel) — independent of whether an agent responds.
+            publishReceived(message);
             AdapterConfig config = channelConfigs.get(message.channelId());
+            if (config == null) {
+                config = channelConfigs.get("*");
+            }
             if (config == null || !config.enabled()) {
                 log.warn("No config or disabled for channel: {}", message.channelId());
                 return;
@@ -115,12 +176,30 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
         };
     }
 
+    /** Publish a {@link ChannelMessageReceivedEvent} so graph-update pipelines can react. */
+    private void publishReceived(IncomingMessage message) {
+        if (eventPublisher == null) {
+            return;
+        }
+        try {
+            eventPublisher.publishEvent(new ChannelMessageReceivedEvent(this, message, getChannelName()));
+        } catch (Exception e) {
+            log.warn("Failed to publish channel message event for {}: {}", getChannelName(), e.getMessage());
+        }
+    }
+
     protected String buildSessionKey(AdapterConfig config, IncomingMessage message) {
         String prefix = config.sessionKeyPrefix();
         if (prefix == null || prefix.isEmpty()) {
             prefix = config.channelId() + ":";
         }
-        return prefix + message.userId();
+        Object canonical = message.metadata() == null
+                ? null : message.metadata().get("conversation_key");
+        String conversation = canonical != null && !canonical.toString().isBlank()
+                ? canonical.toString()
+                : message.channelId() == null || message.channelId().isBlank()
+                        ? "direct" : message.channelId();
+        return prefix + conversation + ":" + message.userId();
     }
 
     protected String truncateMessage(String content, int maxLength) {

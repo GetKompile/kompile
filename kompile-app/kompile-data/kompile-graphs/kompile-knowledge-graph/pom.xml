@@ -44,6 +44,12 @@
             <artifactId>kompile-utils</artifactId>
         </dependency>
 
+        <!-- Generic reasoning library: the store adapts itself onto the unified ReasoningGraph -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-graph-reasoning</artifactId>
+        </dependency>
+
         <!-- Spring Boot Starter -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -131,22 +137,35 @@
             <artifactId>byte-buddy</artifactId>
             <scope>test</scope>
         </dependency>
-
-        <!-- ND4J native backend for matrix-based graph tests (MatrixGraphRagServiceTest) -->
-        <dependency>
-            <groupId>org.eclipse.deeplearning4j</groupId>
-            <artifactId>nd4j-native</artifactId>
-            <version>${nd4j.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.eclipse.deeplearning4j</groupId>
-            <artifactId>nd4j-native</artifactId>
-            <version>${nd4j.version}</version>
-            <classifier>${javacpp.platform}</classifier>
-            <scope>test</scope>
-        </dependency>
     </dependencies>
+
+    <profiles>
+        <!-- ND4J backend for matrix-based graph tests (MatrixGraphRagServiceTest);
+             resolved from ${nd4j.backend} so CUDA builds run tests against the same backend. -->
+        <profile>
+            <id>nd4j-backend-runtime</id>
+            <activation>
+                <property>
+                    <name>!kompile.skip.nd4j.backend</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>${nd4j.native.backend}</artifactId>
+                    <version>${nd4j.version}</version>
+                    <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 
     <build>
         <plugins>

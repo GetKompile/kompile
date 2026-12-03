@@ -45,9 +45,7 @@ public class CrawlTool implements CliTool {
     public CrawlTool(String baseUrl, ObjectMapper objectMapper) {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
     }
 
     @Override

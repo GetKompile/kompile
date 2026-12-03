@@ -21,7 +21,6 @@
                 <include>kompile-vector</include>
                 <include>kompile-embedding</include>
                 <include>kompile-model-init</include>
-                <include>kompile-vlm-test</include>
                 <include>kompile-training</include>
             </includes>
             <fileMode>0755</fileMode>
@@ -33,6 +32,20 @@
             <outputDirectory>bin</outputDirectory>
             <includes>
                 <include>*.sh</include>
+            </includes>
+            <fileMode>0755</fileMode>
+        </fileSet>
+
+        <!-- Side-loaded native libraries (ND4J/OpenBLAS/JavaCPP .so files unpacked by the
+             unpack-native-libs execution). NativeLibraryResolver resolves bin/../lib at runtime. -->
+        <fileSet>
+            <directory>${project.build.directory}/native-libs</directory>
+            <outputDirectory>lib</outputDirectory>
+            <includes>
+                <include>**/*.so</include>
+                <include>**/*.so.*</include>
+                <include>**/*.dylib</include>
+                <include>**/*.dll</include>
             </includes>
             <fileMode>0755</fileMode>
         </fileSet>

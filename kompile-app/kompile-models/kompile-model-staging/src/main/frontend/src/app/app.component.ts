@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
-import { Component } from '@angular/core';
+import { Component, DestroyRef, inject } from '@angular/core';
+import { BreakpointObserver } from '@angular/cdk/layout';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { StagingPairingService } from './services/staging-pairing.service';
 
 @Component({
   selector: 'app-root',
@@ -24,6 +27,61 @@ import { Component } from '@angular/core';
 })
 export class AppComponent {
   title = 'Kompile Model Staging';
+  isMobile = false;
+  pairingPanelOpen = false;
+  pairingRequired = false;
+  pairingTokenInput = '';
+  pairingError = '';
+
+  private readonly destroyRef = inject(DestroyRef);
+
+  constructor(
+    breakpointObserver: BreakpointObserver,
+    readonly pairing: StagingPairingService
+  ) {
+    const mobileQuery = '(max-width: 768px)';
+    this.isMobile = breakpointObserver.isMatched(mobileQuery);
+
+    breakpointObserver.observe(mobileQuery)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(result => {
+        this.isMobile = result.matches;
+      });
+
+    pairing.pairingRequired$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(required => {
+        this.pairingRequired = required;
+        if (required) {
+          this.pairingPanelOpen = true;
+        }
+      });
+  }
+
+  get pairingActive(): boolean {
+    return this.pairing.hasToken;
+  }
+
+  togglePairingPanel(): void {
+    this.pairingPanelOpen = !this.pairingPanelOpen;
+    this.pairingError = '';
+  }
+
+  savePairing(): void {
+    if (!this.pairing.pair(this.pairingTokenInput)) {
+      this.pairingError = 'Enter the non-empty token printed by the staging server.';
+      return;
+    }
+    this.pairingTokenInput = '';
+    this.pairingError = '';
+    this.pairingPanelOpen = false;
+  }
+
+  clearPairing(): void {
+    this.pairing.clear();
+    this.pairingTokenInput = '';
+    this.pairingError = '';
+  }
 
   navItems = [
     { path: '/dashboard', icon: 'dashboard', label: 'Dashboard' },
@@ -34,6 +92,7 @@ export class AppComponent {
     { path: '/registry', icon: 'inventory_2', label: 'Registry' },
     { path: '/export-import', icon: 'import_export', label: 'Export/Import' },
     { path: '/archives', icon: 'archive', label: 'Archives' },
+    { path: '/connections', icon: 'lan', label: 'Connections' },
     { path: '/config', icon: 'settings', label: 'Configuration' },
     { path: '/experiments', icon: 'science', label: 'Experiments' },
     { path: '/eval-datasets', icon: 'dataset', label: 'Eval Datasets' }

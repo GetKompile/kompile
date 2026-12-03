@@ -9,8 +9,8 @@
  */
 package ai.kompile.event.attribution.algorithm;
 
-import ai.kompile.event.attribution.domain.AttributionEvidence;
-import ai.kompile.event.attribution.domain.EvidenceType;
+import ai.kompile.graph.reasoning.domain.AttributionEvidence;
+import ai.kompile.graph.reasoning.domain.EvidenceType;
 import ai.kompile.knowledgegraph.domain.EdgeType;
 import ai.kompile.knowledgegraph.domain.GraphEdge;
 import ai.kompile.knowledgegraph.domain.GraphNode;
@@ -22,6 +22,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -217,7 +218,7 @@ public class TemporalChainExtractor {
     static Instant extractTimestamp(GraphNode node) {
         // Try createdAt field first
         if (node.getCreatedAt() != null) {
-            return node.getCreatedAt().atZone(java.time.ZoneOffset.UTC).toInstant();
+            return node.getCreatedAt().atZone(ZoneOffset.UTC).toInstant();
         }
 
         // Try metadata JSON

@@ -56,8 +56,8 @@ public class RagPomGenerator implements Callable<Void> {
     @CommandLine.Option(names = { "--databaseUsername" }, description = "Database username", defaultValue = "postgres")
     private String databaseUsername = "postgres";
 
-    @CommandLine.Option(names = { "--databasePassword" }, description = "Database password", defaultValue = "postgres")
-    private String databasePassword = "postgres";
+    @CommandLine.Option(names = { "--databasePassword" }, description = "Database password (none unless given)", defaultValue = "")
+    private String databasePassword = "";
 
     @CommandLine.Option(names = {
             "--enableSchemaInit" }, description = "Enable automatic schema initialization with SQL scripts", defaultValue = "true")
@@ -235,6 +235,12 @@ public class RagPomGenerator implements Callable<Void> {
     @CommandLine.Option(names = {
             "--buildNative" }, description = "Configure build for GraalVM native image", defaultValue = "true")
     private boolean buildNative = true;
+
+    @CommandLine.Option(names = {
+            "--multiBackend" }, negatable = true, description = "Package BOTH the primary backend (--backend, typically nd4j-cuda) AND nd4j-native (CPU) so the app "
+                    + "can route work per-device at runtime via ND4J multi-backend. ND4J auto-activates multi-backend when both are on the classpath; "
+                    + "the CUDA backend self-skips when no GPU/libcudart is present, so this is safe on CPU-only machines. Use --no-multiBackend for a single ${backend} build.", defaultValue = "true")
+    private boolean multiBackend = true;
 
     @CommandLine.Option(names = {
             "--appTitle" }, description = "Application title displayed in the UI banner", defaultValue = "Kompile RAG Console")
@@ -573,6 +579,7 @@ public class RagPomGenerator implements Callable<Void> {
         parentPom.setGroupId("org.springframework.boot");
         parentPom.setArtifactId("spring-boot-starter-parent");
         parentPom.setVersion(DEFAULT_SPRING_BOOT_VERSION);
+        parentPom.setRelativePath("");
         model.setParent(parentPom);
         model.getProperties().setProperty("javacpp.platform", javacppPlatform);
 
@@ -685,6 +692,7 @@ public class RagPomGenerator implements Callable<Void> {
         props.setProperty("maven-compiler-plugin.version", DEFAULT_MAVEN_COMPILER_PLUGIN_VERSION);
         props.setProperty("maven-resources-plugin.version", DEFAULT_MAVEN_RESOURCES_PLUGIN_VERSION);
         props.setProperty("maven-jar-plugin.version", DEFAULT_MAVEN_JAR_PLUGIN_VERSION);
+        props.setProperty("nd4j.version", "1.0.0-SNAPSHOT");
         props.setProperty("postgres.version", DEFAULT_POSTGRES_VERSION);
         props.setProperty("native-maven-plugin.version", DEFAULT_NATIVE_MAVEN_PLUGIN_VERSION);
         props.setProperty("build-helper-maven-plugin.version", DEFAULT_BUILD_HELPER_MAVEN_PLUGIN_VERSION);
@@ -936,10 +944,17 @@ public class RagPomGenerator implements Callable<Void> {
 
             Plugin jarPlugin = createPlugin("org.apache.maven.plugins", "maven-jar-plugin",
                     "${maven-jar-plugin.version}");
+            // Bake the ND4J/JavaCPP module-access flags into the jar MANIFEST (honoured automatically by
+            // `java -jar`), so no --add-opens/--add-exports are needed on the launch command line.
             Xpp3Dom jarConfig = Xpp3DomBuilder.build(new StringReader(
                     "<configuration>" +
-                            "  <archive><manifest><mainClass>${start-class}</mainClass><addClasspath>true</addClasspath><classpathPrefix>BOOT-INF/lib/</classpathPrefix></manifest></archive>"
-                            +
+                            "  <archive>" +
+                            "    <manifest><mainClass>${start-class}</mainClass><addClasspath>true</addClasspath><classpathPrefix>BOOT-INF/lib/</classpathPrefix></manifest>" +
+                            "    <manifestEntries>" +
+                            "      <Add-Opens>java.base/java.lang java.base/java.lang.invoke java.base/java.lang.reflect java.base/java.io java.base/java.net java.base/java.nio java.base/java.util java.base/java.util.concurrent java.base/sun.nio.ch java.base/sun.misc</Add-Opens>" +
+                            "      <Add-Exports>java.base/jdk.internal.misc</Add-Exports>" +
+                            "    </manifestEntries>" +
+                            "  </archive>" +
                             "</configuration>"));
             jarPlugin.setConfiguration(jarConfig);
             build.addPlugin(jarPlugin);
@@ -969,10 +984,22 @@ public class RagPomGenerator implements Callable<Void> {
      * This allows -Pcpu to swap the entire backend by overriding the property.
      */
     private void addBackendDependencies() {
+        // Primary backend (from --backend, typically nd4j-cuda-12.9), base + platform-classified.
         addDependency(defaultDependencies, "org.eclipse.deeplearning4j", "${backend}",
                 "1.0.0-SNAPSHOT");
         addDependency(defaultDependencies, "org.eclipse.deeplearning4j", "${backend}",
                 "1.0.0-SNAPSHOT", "compile", javacppPlatform, false);
+        // Multi-backend: also ship nd4j-native (CPU) alongside the primary so the app can route
+        // some services to CPU and others to CUDA at runtime. ND4J auto-activates multi-backend
+        // when both backends are on one classpath; the CUDA backend self-skips when no GPU is
+        // present (so this is safe on CPU-only hosts). With -Pcpu the ${backend} property flips to
+        // nd4j-native, making both deps resolve to nd4j-native (deduped) => CPU-only build.
+        if (multiBackend && !"nd4j-native".equals(backend)) {
+            addDependency(defaultDependencies, "org.eclipse.deeplearning4j", "nd4j-native",
+                    "1.0.0-SNAPSHOT");
+            addDependency(defaultDependencies, "org.eclipse.deeplearning4j", "nd4j-native",
+                    "1.0.0-SNAPSHOT", "compile", javacppPlatform, false);
+        }
     }
 
     /**
@@ -1286,6 +1313,19 @@ public class RagPomGenerator implements Callable<Void> {
         snapshotsPolicyReleases.setEnabled(false);
         springReleases.setSnapshots(snapshotsPolicyReleases);
         model.addRepository(springReleases);
+
+        // pty4j + its purejavacomm transitive dep (PTY-backed managed interactive sessions in
+        // kompile-app-main) are published to JetBrains' intellij-dependencies repo, NOT Maven
+        // Central (purejavacomm 0.0.11.1 is 404 on Central). Generated projects depend on
+        // app-main, so the uber build must declare this repo to resolve pty4j reproducibly.
+        Repository intellijDeps = new Repository();
+        intellijDeps.setId("intellij-dependencies");
+        intellijDeps.setName("JetBrains IntelliJ Dependencies");
+        intellijDeps.setUrl("https://cache-redirector.jetbrains.com/intellij-dependencies");
+        RepositoryPolicy intellijSnapshots = new RepositoryPolicy();
+        intellijSnapshots.setEnabled(false);
+        intellijDeps.setSnapshots(intellijSnapshots);
+        model.addRepository(intellijDeps);
     }
 
     private Plugin createPlugin(String groupId, String artifactId, String version) {

@@ -1,0 +1,96 @@
+package ai.kompile.cli.main.chat.context;
+
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.render.CompactionService;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Turn cancellation leaves the writing thread's interrupt flag set while the chat
+ * loop keeps appending (INC-a925609eb468). Every FileChannel operation then fails
+ * with a message-less {@link java.nio.channels.ClosedByInterruptException}, and a
+ * mid-write interrupt used to poison the journal until process restart. The
+ * restart handoff leaves the same stale flag on the first append after a resume,
+ * where refusing the append DROPPED the record: the persisted ledger diverged
+ * from the wire history and every later replay missed the provider's prompt
+ * cache and re-prefilled the whole conversation as one cache write. Appends now
+ * run interrupt-free with the signal restored afterwards; only an interrupt
+ * landing mid-write still fails, via the rollback path.
+ */
+@TemporaryUserHome
+class ConversationLedgerJournalInterruptTest {
+
+    private static ConversationLedger.Event event(long sequence) {
+        return new ConversationLedger.Event(sequence, CompactionService.EntryType.USER,
+                "user", "request " + sequence, null, null, Instant.now(), List.of());
+    }
+
+    private static ConversationLedgerJournal journal(String id) {
+        return new ConversationLedgerJournal(JsonUtils.standardMapper(),
+                Path.of(System.getProperty("user.home"), ".kompile", "conversations"), id);
+    }
+
+    @Test
+    void anInterruptedThreadPersistsTheRecordAndRestoresTheFlag() throws Exception {
+        ConversationLedgerJournal journal = journal("interrupt-" + UUID.randomUUID());
+        journal.open();
+
+        Thread.currentThread().interrupt();
+        try {
+            assertDoesNotThrow(() -> journal.append(0, 1, "event", event(1)),
+                    "a stale interrupt flag must not drop the record: a skipped append "
+                    + "leaves a hole that the next replay diverges from");
+        } finally {
+            assertTrue(Thread.interrupted(), "the interrupt signal must be restored after the append");
+        }
+        assertDoesNotThrow(() -> journal.append(1, 2, "event", event(2)),
+                "no poisoning: later versions still commit");
+    }
+
+    @Test
+    void anInterruptLandingMidWriteRollsBackOnAFreshChannelWithoutPoisoning() throws Exception {
+        AtomicBoolean interruptOnce = new AtomicBoolean(true);
+        ConversationLedgerJournal journal = new ConversationLedgerJournal(
+                JsonUtils.standardMapper(),
+                Path.of(System.getProperty("user.home"), ".kompile", "conversations"),
+                "mid-write-" + UUID.randomUUID(), () -> {
+                    if (interruptOnce.compareAndSet(true, false))
+                        Thread.currentThread().interrupt();
+                });
+        journal.open();
+
+        IOException failed = assertThrows(IOException.class,
+                () -> journal.append(0, 1, "event", event(1)));
+        assertNotNull(failed.getMessage(), "a message-less ClosedByInterruptException must be wrapped");
+
+        Thread.interrupted();
+        assertTrue(journal.isCurrent(0), "the rolled-back journal stays writable, not poisoned");
+        assertDoesNotThrow(() -> journal.append(0, 1, "event", event(1)));
+        assertDoesNotThrow(() -> journal.append(1, 2, "event", event(2)));
+    }
+
+    @Test
+    void theLedgerPersistsThroughAStaleInterruptAndKeepsTheSignal() {
+        ConversationLedger ledger = new ConversationLedger(JsonUtils.standardMapper());
+        ledger.configureSession("ledger-interrupt-" + UUID.randomUUID());
+
+        Thread.currentThread().interrupt();
+        assertDoesNotThrow(() -> ledger.append(CompactionService.ConversationEntry.user("hello")),
+                "a stale interrupt must not drop the durable append");
+        assertTrue(Thread.interrupted(), "the interrupt signal must survive the append");
+        assertTrue(ledger.snapshot().activeEntries().stream()
+                .anyMatch(entry -> "hello".equals(entry.content)));
+    }
+}

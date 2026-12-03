@@ -19,10 +19,12 @@ package ai.kompile.crawl.graph;
 import ai.kompile.core.crawl.graph.UnifiedCrawlRequest;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -37,16 +39,30 @@ import java.util.TreeMap;
  * <p>Two selection modes:</p>
  * <ul>
  *   <li><b>Legacy / default</b> — {@code enabledSteps} and {@code archivedSteps} both empty: every step
- *       RUNs, with the coarse {@code graphExtraction.enabled} / {@code vectorIndex.enabled} toggles and
- *       the PREPROCESSING opt-in folded in (so old requests behave exactly as before).</li>
- *   <li><b>Explicit selection</b> — {@code enabledSteps}/{@code archivedSteps} non-empty: only the
- *       selected steps (plus their transitive hard dependencies and all foundational steps) RUN;
- *       everything else is SKIP. This makes the UI's per-step toggles dependency-safe.</li>
+ *       RUNs, with vector indexing and preprocessing remaining optional. Graph construction always runs.</li>
+ *   <li><b>Explicit RUN</b> — {@code enabledSteps} non-empty: those steps, their transitive hard
+ *       dependencies, all foundational steps, and the mandatory graph spine RUN; everything else is SKIP.
+ *       Dependency-safe.</li>
+ *   <li><b>Strict explicit RUN</b> — {@code enabledSteps} non-empty AND {@code strictSteps=true}: same
+ *       as explicit RUN but the mandatory graph spine is NOT force-added, so a caller can run e.g. only
+ *       VECTOR_INDEXING or only GRAPH_EXTRACTION. Dependency closure and validation still apply.</li>
+ *   <li><b>Archive</b> — {@code archivedSteps} non-empty while {@code enabledSteps} is empty: the
+ *       default "every step RUNs" still holds, MINUS archivable non-mandatory steps. Mandatory graph
+ *       steps cannot be archived out. (Archiving + enabling together: explicit RUN of the enabled set,
+ *       then the archived non-mandatory steps are removed from it.)</li>
  * </ul>
  */
 public final class CrawlStepPlan {
 
     public enum Action { RUN, SKIP, ARCHIVE }
+
+    private static final Set<String> MANDATORY_GRAPH_STEPS = Set.of(
+            "GRAPH_PREP",
+            "GRAPH_EXTRACTION",
+            "SURFACING",
+            "ENTITY_RESOLUTION",
+            "EDGE_COMPUTATION"
+    );
 
     private final Map<String, Action> actions;
 
@@ -80,24 +96,33 @@ public final class CrawlStepPlan {
      * Build a plan from a request. See the class Javadoc for the two selection modes.
      */
     public static CrawlStepPlan from(UnifiedCrawlRequest request) {
-        // Sorted so the resolved plan is deterministic for logging / equality in tests.
-        Map<String, Action> plan = new TreeMap<>();
-        for (CrawlPipelineStepRegistry.StepDescriptor d : CrawlPipelineStepRegistry.all()) {
-            plan.put(d.id(), Action.RUN);
-        }
         if (request == null) {
-            return new CrawlStepPlan(plan);
+            return new CrawlStepPlan(defaultPlan());
         }
 
-        List<String> enabled = request.getEnabledSteps();
-        List<String> archived = request.getArchivedSteps();
+        // Validate and canonicalize before resolving legacy defaults or explicit selection. An invalid
+        // request must never be able to fall through to the full-pipeline plan.
+        List<String> enabled = normalizeAndValidate("enabledSteps", request.getEnabledSteps());
+        List<String> archived = normalizeAndValidate("archivedSteps", request.getArchivedSteps());
 
-        // Seed of explicitly-selected steps (to RUN or ARCHIVE). Both pull in their dependencies.
-        Set<String> selected = new LinkedHashSet<>();
-        addKnown(selected, enabled);
-        addKnown(selected, archived);
+        // Sorted so the resolved plan is deterministic for logging / equality in tests.
+        Map<String, Action> plan = defaultPlan();
 
-        if (!selected.isEmpty()) {
+        // Seed of explicitly-ENABLED steps only. Archiving must NOT flip the plan to whitelist mode:
+        // archived steps are subtracted from the default-everything-runs below. Seeding `archived` here
+        // (the old behaviour) meant archiving ONE step silently SKIPped every unselected step —
+        // ENRICHMENT and the rest of the graph pipeline — which is the opposite of a modular opt-out.
+        Set<String> selected = new LinkedHashSet<>(enabled);
+        boolean explicitSelection = !selected.isEmpty();
+        // Strict mode: honor the explicit selection as-is (plus hard deps + foundational steps below)
+        // instead of force-seeding the graph spine. Only meaningful with a non-empty selection; legacy
+        // requests (strictSteps null/false) keep the spine mandatory, byte-identical to before.
+        boolean strictSelection = explicitSelection && Boolean.TRUE.equals(request.getStrictSteps());
+        if (!strictSelection) {
+            selected.addAll(MANDATORY_GRAPH_STEPS);
+        }
+
+        if (explicitSelection) {
             // Explicit selection: keep = selected + their transitive hard deps + all foundational steps.
             Set<String> keep = transitiveClosure(selected);
             for (CrawlPipelineStepRegistry.StepDescriptor d : CrawlPipelineStepRegistry.all()) {
@@ -108,10 +133,7 @@ public final class CrawlStepPlan {
                 }
             }
         } else {
-            // Legacy mode: coarse config toggles + PREPROCESSING opt-in.
-            if (request.getGraphExtraction() == null || !request.getGraphExtraction().isEnabled()) {
-                plan.put("GRAPH_EXTRACTION", Action.SKIP);
-            }
+            // Legacy mode: vector config toggle + PREPROCESSING opt-in. Graph construction is mandatory.
             if (request.getVectorIndex() == null || !request.getVectorIndex().isEnabled()) {
                 plan.put("VECTOR_INDEXING", Action.SKIP);
             }
@@ -125,15 +147,14 @@ public final class CrawlStepPlan {
         if (archived != null) {
             for (String id : archived) {
                 CrawlPipelineStepRegistry.StepDescriptor d = CrawlPipelineStepRegistry.get(id);
-                if (d != null && d.archivable() && !d.foundational()) {
+                if (d != null && d.archivable() && !d.foundational() && !MANDATORY_GRAPH_STEPS.contains(id)) {
                     plan.put(id, Action.ARCHIVE);
                 }
             }
         }
 
         // A step can only RUN now if all its hard dependencies RUN. Propagate SKIP/ARCHIVE downstream so
-        // the plan is self-consistent (e.g. no graph config => GRAPH_EXTRACTION skipped => ENTITY_RESOLUTION
-        // / EDGE_COMPUTATION skipped too; archive CHUNKING-consumers leaves their own dependents skipped).
+        // the plan is self-consistent (e.g. archive CHUNKING-consumers leaves their own dependents skipped).
         cascadeNonRun(plan);
         return new CrawlStepPlan(plan);
     }
@@ -192,15 +213,36 @@ public final class CrawlStepPlan {
         }
     }
 
-    private static void addKnown(Set<String> target, List<String> ids) {
-        if (ids == null) {
-            return;
+    private static Map<String, Action> defaultPlan() {
+        Map<String, Action> plan = new TreeMap<>();
+        for (CrawlPipelineStepRegistry.StepDescriptor d : CrawlPipelineStepRegistry.all()) {
+            plan.put(d.id(), Action.RUN);
         }
-        for (String id : ids) {
-            if (CrawlPipelineStepRegistry.isKnown(id)) {
-                target.add(id);
+        return plan;
+    }
+
+    private static List<String> normalizeAndValidate(String fieldName, List<String> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        List<String> normalized = new ArrayList<>(ids.size());
+        List<String> invalid = new ArrayList<>();
+        for (String rawId : ids) {
+            String id = rawId == null ? "" : rawId.trim().toUpperCase(Locale.ROOT);
+            if (id.isEmpty() || !CrawlPipelineStepRegistry.isKnown(id)) {
+                invalid.add(rawId == null ? "<null>" : rawId.isBlank() ? "<blank>" : rawId);
+            } else {
+                normalized.add(id);
             }
         }
+        if (!invalid.isEmpty()) {
+            List<String> validIds = CrawlPipelineStepRegistry.all().stream()
+                    .map(CrawlPipelineStepRegistry.StepDescriptor::id)
+                    .toList();
+            throw new IllegalArgumentException("Unknown " + fieldName + " step ID(s): " + invalid
+                    + ". Valid step IDs: " + validIds);
+        }
+        return normalized;
     }
 
     /** All selected steps plus every step reachable through their hard-dependency edges. */

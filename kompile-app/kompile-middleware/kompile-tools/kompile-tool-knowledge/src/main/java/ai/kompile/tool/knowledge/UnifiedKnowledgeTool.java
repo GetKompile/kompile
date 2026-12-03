@@ -15,6 +15,7 @@
  */
 package ai.kompile.tool.knowledge;
 
+import ai.kompile.core.citation.CitationDto;
 import ai.kompile.core.graphrag.GraphRagService;
 import ai.kompile.core.graphrag.query.GraphRagQuery;
 import ai.kompile.core.graphrag.query.GraphRagResult;
@@ -24,8 +25,8 @@ import ai.kompile.core.mcp.optimization.McpOptimizationConfigProvider;
 import ai.kompile.core.retrievers.DocumentRetriever;
 import ai.kompile.core.retrievers.NoOpDocumentRetrieverImpl;
 import ai.kompile.core.retrievers.RetrievedDoc;
-import ai.kompile.knowledgegraph.domain.NodeLevel;
-import ai.kompile.knowledgegraph.repository.GraphNodeRepository;
+import ai.kompile.knowledgegraph.citation.CitationSupport;
+import ai.kompile.knowledgegraph.domain.GraphProvenanceKeys;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,8 +64,6 @@ public class UnifiedKnowledgeTool {
     private final McpOptimizationConfigProvider optimizationProvider;
     private final ObjectMapper objectMapper;
 
-    private GraphNodeRepository graphNodeRepository;
-
     public record SearchInput(String query, String topic) {}
 
     public record StatusInput() {}
@@ -81,11 +80,6 @@ public class UnifiedKnowledgeTool {
                 ? optimizationProvider
                 : McpOptimizationConfigProvider.ofDefaults();
         this.objectMapper = objectMapper;
-    }
-
-    @Autowired(required = false)
-    public void setGraphNodeRepository(GraphNodeRepository graphNodeRepository) {
-        this.graphNodeRepository = graphNodeRepository;
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -282,6 +276,38 @@ public class UnifiedKnowledgeTool {
             entry.put("relevance", Math.round(doc.getScore() * 100.0) / 100.0);
         }
 
+        // Citation fields: expose document identity so agents can cite sources
+        doc.getSourceId().ifPresent(sid -> entry.put("documentId", sid));
+        doc.getPageNumber().ifPresent(pg -> entry.put("page", pg));
+        doc.getChunkIndex().ifPresent(idx -> entry.put("chunk", idx));
+
+        // Provenance sub-map: extract any graph-provenance keys stored in doc metadata
+        Map<String, Object> docMeta = doc.getMetadata();
+        Double confValue = null;
+        if (docMeta != null && !docMeta.isEmpty()) {
+            // Confidence from metadata (stored by grounding/extraction pipeline)
+            Object conf = docMeta.get("confidence");
+            if (conf instanceof Number) {
+                confValue = ((Number) conf).doubleValue();
+                entry.put("confidence", confValue);
+            }
+
+            Map<String, Object> prov = new LinkedHashMap<>();
+            for (String key : GraphProvenanceKeys.ALL) {
+                Object val = docMeta.get(key);
+                if (val != null) {
+                    prov.put(key.substring(1), val);
+                }
+            }
+            if (!prov.isEmpty()) {
+                entry.put("provenance", prov);
+            }
+        }
+
+        // Uniform citation object
+        CitationDto citation = CitationSupport.from(docMeta, doc.getScore(), confValue);
+        entry.put("citation", citation);
+
         // Internal fields for dedup
         entry.put("_id", doc.getId());
         entry.put("_score", doc.getScore() != null ? doc.getScore() : 0.0);
@@ -363,13 +389,7 @@ public class UnifiedKnowledgeTool {
     }
 
     private long countByNodeType(String typeName) {
-        if (graphNodeRepository == null) return -1;
-        try {
-            return graphNodeRepository.countByNodeType(NodeLevel.valueOf(typeName));
-        } catch (Exception e) {
-            logger.debug("Could not count {} nodes: {}", typeName, e.getMessage());
-            return -1;
-        }
+        return -1;
     }
 
     private int resolveMaxDocs(McpOptimizationConfig cfg) {

@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "provider": "anthropic",
+  "metadataSource": "DOCUMENTED_FALLBACK",
+  "source": {
+    "label": "Anthropic Models API capability schema",
+    "url": "https://docs.anthropic.com/en/api/models/list.md",
+    "verifiedAt": "2026-08-20",
+    "notice": "DOCUMENTED_FALLBACK — live provider capability metadata always takes precedence; this resource is used only when the selected model has no live thinking metadata."
+  },
+  "fastMode": {
+    "metadataSource": "DOCUMENTED_FALLBACK",
+    "source": {
+      "url": "https://platform.claude.com/docs/en/build-with-claude/fast-mode",
+      "verifiedAt": "2026-09-26",
+      "notice": "Higher per-token cost; requires fast-mode access/usage credits and organization approval. The provider validates model support, availability and capacity; no client model restrictions."
+    },
+    "onRequest": {"speed": "fast"},
+    "offRequest": {}
+  },
+  "ultracode": {
+    "metadataSource": "DOCUMENTED_FALLBACK",
+    "source": {
+      "url": "https://code.claude.com/docs/en/model-config",
+      "verifiedAt": "2026-09-26",
+      "notice": "Claude Code route only: Claude plans a dynamic workflow for each substantive task at xhigh effort. Each request uses more tokens and takes longer; on a subscription it reaches usage limits sooner. Requires Claude Code v2.1.203+; unavailable when workflows are off or an effort cap is below xhigh."
+    },
+    "effort": "ultracode",
+    "requiresEffort": "xhigh"
+  },
+  "profiles": []
+}

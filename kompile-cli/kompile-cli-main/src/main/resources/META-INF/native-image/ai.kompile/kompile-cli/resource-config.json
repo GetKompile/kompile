@@ -1,0 +1,31 @@
+{
+  "resources": {
+    "includes": [
+      {"pattern": "cli-agents\\.json"},
+      {"pattern": "log4j2\\.component\\.properties"},
+      {"pattern": "installer/install\\.sh"},
+      {"pattern": "templates/.*"},
+      {"pattern": "ai/kompile/pipelines/steps/.*/.*\\.schema\\.json"},
+      {"pattern": "META-INF/services/org\\.apache\\.sshd\\..*"},
+      {"pattern": ".*-theme\\.properties"},
+      {"pattern": "multilang/lanterna-ui.*\\.properties"},
+      {"pattern": "ai/kompile/modelmanager/.*"},
+      {"pattern": "ai/kompile/cli/main/chat/model-catalogs\\.json"},
+      {"pattern": "ai/kompile/cli/main/chat/context-metadata\\.json"},
+      {"pattern": "ai/kompile/cli/main/chat/model-prices\\.json"},
+      {"pattern": "ai/kompile/cli/main/usage/otel-usage-mappings\\.json"},
+      {"pattern": "ai/kompile/cli/main/usage/plan-allowances\\.json"},
+      {"pattern": "ai/kompile/cli/main/chat/providers/.*\\.json"},
+      {"pattern": "io/anserini/encoder/.*"},
+      {"pattern": "org/jline/.*"},
+      {"pattern": "META-INF/services/org/jline/.*"},
+      {"pattern": "org/apache/poi/schemas/ooxml/.*\\.xsb"},
+      {"pattern": "org/apache/xmlbeans/metadata/.*\\.xsb"},
+      {"pattern": "org/apache/poi/ss/formula/function/functionMetadata.*\\.txt"}
+    ]
+  },
+  "bundles": [
+    {"name": "org.apache.xmlbeans.impl.regex.message"},
+    {"name": "org.apache.xmlbeans.message"}
+  ]
+}

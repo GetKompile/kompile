@@ -1,0 +1,1082 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package ai.kompile.app.services.agent;
+
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.blob.BlobStoreConfig;
+import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Slim web-harness bridge to Kompile CLI's unified sources, peers, blob-store, and explain
+ * commands. Delegates through {@link KompileCliHarnessClient#resolveLauncher()} with direct
+ * argv invocation (never shell interpolation) so both {@code kompile-app-chat-harness} and
+ * {@code kompile-app-chat} expose identical source/peer browse, search, connect, and pull/push
+ * capabilities without pulling ML/runtime dependencies onto the web classpath.
+ */
+@Service
+public class HarnessSourcesWebService {
+
+    public static final List<String> AVAILABLE_COMPONENTS = List.of(
+            "memories", "transcripts", "skills", "roles", "prompts",
+            "provider-skills", "agents", "config", "extensions");
+
+    /** Portable, non-secret families a peer listener may expose from the Web UI (never credentials). */
+    public static final List<String> AVAILABLE_LISTENER_COMPONENTS = List.of(
+            "skills", "memories", "roles", "prompts", "provider-skills",
+            "agents", "config", "extensions", "transcripts", "judge-records");
+
+    public static final List<String> AVAILABLE_TYPES = List.of(
+            "peer", "blob-store", "github-releases", "local-dir", "external-harness");
+
+    private static final Set<String> VALID_MODES = Set.of("read-write", "read-only", "write-only");
+    private static final Set<String> VALID_CATALOG_KINDS = Set.of(
+            "all", "local-runtime", "backend-libs", "extension", "distribution");
+    private static final Set<String> VALID_ARTIFACT_FAMILIES = Set.of(
+            "launcher", "cli", "cli-harness", "local-runtime", "native-runtime",
+            "backend-libs", "backends", "native-libs", "plugins", "extensions",
+            "agent-cli", "app-cli", "model-cli", "component-cli", "remote-cli",
+            "chat", "chat-harness", "serving", "runtime", "harness", "cli-all", "all");
+    private static final int DEFAULT_TIMEOUT_SECONDS = 30;
+    private static final int ARTIFACT_TRANSFER_TIMEOUT_SECONDS = 600;
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+
+    @FunctionalInterface
+    public interface CommandRunner {
+        CommandOutcome run(List<String> cliArgs, int timeoutSeconds) throws IOException;
+    }
+
+    @FunctionalInterface
+    public interface DetachedLauncher {
+        Process start(List<String> cliArgs, Path logFile) throws IOException;
+    }
+
+    public record CommandOutcome(int exitCode, String stdout, String stderr) { }
+
+    private final CommandRunner runner;
+    private final DetachedLauncher detachedLauncher;
+    private final Path kompileHome;
+    private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
+    private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
+
+    @Autowired
+    public HarnessSourcesWebService() {
+        this(HarnessSourcesWebService::runViaResolvedLauncher, HarnessSourcesWebService::launchDetachedViaResolvedLauncher, null);
+    }
+
+    public HarnessSourcesWebService(CommandRunner runner, Path kompileHome) {
+        this(runner, HarnessSourcesWebService::launchDetachedViaResolvedLauncher, kompileHome);
+    }
+
+    public HarnessSourcesWebService(CommandRunner runner, DetachedLauncher detachedLauncher, Path kompileHome) {
+        this.runner = runner;
+        this.detachedLauncher = detachedLauncher;
+        this.kompileHome = kompileHome;
+    }
+
+    public ObjectNode status() throws IOException {
+        ObjectNode out = runJson(List.of("sources", "status", "--json"));
+        out.set("availableComponents", MAPPER.valueToTree(AVAILABLE_COMPONENTS));
+        out.set("availableTypes", MAPPER.valueToTree(AVAILABLE_TYPES));
+        return out;
+    }
+
+    public ObjectNode discover() throws IOException {
+        return runJson(List.of("sources", "discover", "--json"));
+    }
+
+    public ObjectNode explain(String section, boolean probePeers) throws IOException {
+        List<String> args = new ArrayList<>();
+        args.add("explain");
+        if (section != null && !section.isBlank()) {
+            args.add(validateToken(section, "section"));
+        }
+        args.add("--json");
+        if (probePeers) {
+            args.add("--probe-peers");
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode autoAttach(boolean apply) throws IOException {
+        List<String> args = new ArrayList<>(List.of("sources", "auto-attach", "--json"));
+        if (apply) {
+            args.add("--yes");
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode addSource(String name, String type, String ref, String mode,
+                                List<String> components, Integer priority, String prefix,
+                                Boolean autoIncludeInSearch, String description) throws IOException {
+        String validName = validateName(name, "name");
+        String validType = validateToken(type, "type");
+        if (ref == null || ref.isBlank()) {
+            throw new IllegalArgumentException("ref is required");
+        }
+        List<String> args = new ArrayList<>(List.of(
+                "sources", "add", validName,
+                "type=" + validType,
+                "ref=" + cleanValue(ref, "ref"),
+                "--json"));
+        if (mode != null && !mode.isBlank()) {
+            String m = mode.trim();
+            if (!VALID_MODES.contains(m)) {
+                throw new IllegalArgumentException("mode must be read-write, read-only, or write-only");
+            }
+            args.add("mode=" + m);
+        }
+        if (components != null && !components.isEmpty()) {
+            args.add("components=" + String.join(",", validateComponents(components)));
+        }
+        if (priority != null) {
+            args.add("priority=" + priority);
+        }
+        if (prefix != null && !prefix.isBlank()) {
+            args.add("prefix=" + cleanValue(prefix, "prefix"));
+        }
+        if (autoIncludeInSearch != null) {
+            args.add("auto_search=" + autoIncludeInSearch);
+        }
+        if (description != null && !description.isBlank()) {
+            args.add("description=" + cleanValue(description, "description"));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode configureSource(String name, Boolean enabled, String mode,
+                                      List<String> components, Integer priority,
+                                      String prefix, Boolean autoIncludeInSearch) throws IOException {
+        List<String> args = new ArrayList<>(List.of("sources", "config", validateName(name, "name"), "--json"));
+        if (enabled != null) args.add("enabled=" + enabled);
+        if (mode != null && !mode.isBlank()) {
+            String m = mode.trim();
+            if (!VALID_MODES.contains(m)) {
+                throw new IllegalArgumentException("mode must be read-write, read-only, or write-only");
+            }
+            args.add("mode=" + m);
+        }
+        if (components != null && !components.isEmpty()) {
+            args.add("components=" + String.join(",", validateComponents(components)));
+        }
+        if (priority != null) args.add("priority=" + priority);
+        if (prefix != null) args.add("prefix=" + cleanValue(prefix, "prefix"));
+        if (autoIncludeInSearch != null) args.add("auto_search=" + autoIncludeInSearch);
+        return runJson(args);
+    }
+
+    public ObjectNode removeSource(String name) throws IOException {
+        return runJson(List.of("sources", "remove", validateName(name, "name"), "--json"));
+    }
+
+    public ObjectNode testSources(String name) throws IOException {
+        List<String> args = new ArrayList<>(List.of("sources", "test", "--json"));
+        if (name != null && !name.isBlank() && !"all".equalsIgnoreCase(name.trim())) {
+            args.add(validateName(name, "name"));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode search(String query, List<String> components, String source,
+                             boolean includeLocal, int limit) throws IOException {
+        if (query == null || query.isBlank()) {
+            throw new IllegalArgumentException("query is required");
+        }
+        List<String> args = new ArrayList<>(List.of("sources", "search", cleanValue(query, "query"), "--json"));
+        if (components != null && !components.isEmpty()) {
+            args.add("--components");
+            args.add(String.join(",", validateComponents(components)));
+        }
+        if (source != null && !source.isBlank() && !"all".equalsIgnoreCase(source.trim())) {
+            args.add("--source");
+            args.add(validateName(source, "source"));
+        }
+        if (!includeLocal) {
+            args.add("--no-local");
+        }
+        if (limit > 0) {
+            args.add("--limit");
+            args.add(Integer.toString(Math.min(limit, 200)));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode listItems(String source, String component, String prefix) throws IOException {
+        return listItems(source, component, prefix, null, 0, 100);
+    }
+
+    public ObjectNode listItems(String source, String component, String prefix,
+                                String query, int offset, int limit) throws IOException {
+        int safeOffset = Math.max(0, offset);
+        int safeLimit = limit <= 0 ? 100 : Math.min(limit, 500);
+        List<String> args = new ArrayList<>(List.of(
+                "sources", "items",
+                validateName(source, "source"),
+                validateComponent(component),
+                "--offset", Integer.toString(safeOffset),
+                "--limit", Integer.toString(safeLimit),
+                "--json"));
+        if (prefix != null && !prefix.isBlank()) {
+            args.add("--prefix");
+            args.add(cleanValue(prefix, "prefix"));
+        }
+        if (query != null && !query.isBlank()) {
+            args.add("--query");
+            args.add(cleanValue(query, "query"));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode readItem(String source, String component, String path, int offset, int limit) throws IOException {
+        List<String> args = new ArrayList<>(List.of(
+                "sources", "read",
+                validateName(source, "source"),
+                validateComponent(component),
+                cleanValue(path, "path"),
+                "--offset", Integer.toString(Math.max(1, offset)),
+                "--limit", Integer.toString(limit <= 0 ? 200 : Math.min(limit, 2000)),
+                "--json"));
+        return runJson(args);
+    }
+
+    public ObjectNode writeItem(String source, String component, String path, String content) throws IOException {
+        Path tmp = Files.createTempFile("kompile-web-src-write-", ".txt");
+        try {
+            try {
+                Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"));
+            } catch (UnsupportedOperationException ignored) { }
+            Files.writeString(tmp, content == null ? "" : content, StandardCharsets.UTF_8);
+            return runJson(List.of(
+                    "sources", "write",
+                    validateName(source, "source"),
+                    validateComponent(component),
+                    cleanValue(path, "path"),
+                    "--file", tmp.toAbsolutePath().toString(),
+                    "--yes", "--json"));
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    public ObjectNode deleteItem(String source, String component, String path) throws IOException {
+        return runJson(List.of(
+                "sources", "delete",
+                validateName(source, "source"),
+                validateComponent(component),
+                cleanValue(path, "path"),
+                "--yes", "--json"));
+    }
+
+    public ObjectNode pull(String source, List<String> components, List<String> paths, boolean apply) throws IOException {
+        return transfer("pull", source, components, paths, apply);
+    }
+
+    public ObjectNode push(String source, List<String> components, List<String> paths, boolean apply) throws IOException {
+        return transfer("push", source, components, paths, apply);
+    }
+
+    public ObjectNode sourceCatalog(String source, String kind) throws IOException {
+        List<String> args = new ArrayList<>(List.of(
+                "sources", "catalog", validateName(source, "source")));
+        if (kind != null && !kind.isBlank()) {
+            String cleanKind = kind.trim().toLowerCase(Locale.ROOT);
+            if (!VALID_CATALOG_KINDS.contains(cleanKind)) {
+                throw new IllegalArgumentException("Unsupported artifact kind: " + kind);
+            }
+            args.add("--kind");
+            args.add(cleanKind);
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode installFromSource(String source, String artifactId, String kind,
+                                        String backend, boolean replace, boolean apply) throws IOException {
+        List<String> args = new ArrayList<>(List.of(
+                "sources", "install", validateName(source, "source")));
+        if (artifactId != null && !artifactId.isBlank()) {
+            args.add("--artifact");
+            args.add(cleanValue(artifactId, "artifactId"));
+        }
+        if (kind != null && !kind.isBlank()) {
+            String cleanKind = kind.trim().toLowerCase(Locale.ROOT);
+            if (!VALID_CATALOG_KINDS.contains(cleanKind)) {
+                throw new IllegalArgumentException("Unsupported artifact kind: " + kind);
+            }
+            args.add("--kind");
+            args.add(cleanKind);
+        }
+        if (backend != null && !backend.isBlank() && !"auto".equalsIgnoreCase(backend.trim())) {
+            String trimmedBackend = backend.trim();
+            if (trimmedBackend.contains("..") || !trimmedBackend.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,40}")) {
+                throw new IllegalArgumentException("Invalid backend: " + backend);
+            }
+            args.add("--backend");
+            args.add(trimmedBackend);
+        }
+        if (replace) {
+            args.add("--replace");
+        }
+        if (apply) {
+            args.add("--yes");
+        }
+        args.add("--json");
+        return runJson(args, apply ? ARTIFACT_TRANSFER_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode listPeers() throws IOException {
+        ObjectNode list = runJson(List.of("peer", "list"));
+        if (!list.has("localIdentityInitialized")) {
+            Path home = effectiveHome();
+            Path idDir = home.resolve("peer").resolve("identity");
+            boolean hasIdentity = Files.isRegularFile(idDir.resolve("identity.p12"))
+                    && Files.isRegularFile(idDir.resolve("password"));
+            list.put("localIdentityInitialized", hasIdentity);
+            if (hasIdentity && !list.has("localTokenFile")) {
+                list.put("localTokenFile", idDir.resolve("token").toString());
+            }
+        }
+        return list;
+    }
+
+    public ObjectNode initPeerIdentity() throws IOException {
+        return runJson(List.of("peer", "init", "--yes"));
+    }
+
+    public ObjectNode discoverPeers(Integer timeoutMs) throws IOException {
+        List<String> args = new ArrayList<>(List.of("peer", "discover"));
+        if (timeoutMs != null && timeoutMs > 0) {
+            args.add("--timeout-ms");
+            args.add(Integer.toString(Math.min(timeoutMs, 10_000)));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode addPeer(String name, String address, String fingerprint, String tokenFile,
+                              boolean autoAttachSource) throws IOException {
+        String validName = validateName(name, "name");
+        List<String> args = new ArrayList<>(List.of("peer", "add", validName));
+        if (address != null && !address.isBlank()) {
+            if (!address.trim().startsWith("tls://")) {
+                throw new IllegalArgumentException("address must start with tls://");
+            }
+            args.add("--address");
+            args.add(cleanValue(address, "address"));
+        }
+        if (fingerprint != null && !fingerprint.isBlank()) {
+            args.add("--fingerprint");
+            args.add(cleanValue(fingerprint, "fingerprint"));
+        }
+        if (tokenFile != null && !tokenFile.isBlank()) {
+            args.add("--token-file");
+            args.add(cleanValue(tokenFile, "tokenFile"));
+        }
+        args.add("--yes");
+        ObjectNode added = runJson(args);
+        if (autoAttachSource && added.path("ok").asBoolean(false)) {
+            try {
+                ObjectNode attached = addSource("peer-" + validName, "peer", validName,
+                        "read-write", null, 100, "", true, "TLS peer " + validName);
+                added.set("attachedSource", attached.path("source"));
+            } catch (Exception ex) {
+                added.put("attachWarning", ex.getMessage() != null ? ex.getMessage() : ex.toString());
+            }
+        }
+        return added;
+    }
+
+    public ObjectNode peerStatus(String name) throws IOException {
+        return runJson(List.of("peer", "status", validateName(name, "name")));
+    }
+
+    public ObjectNode peerArtifacts(String name) throws IOException {
+        return runJson(List.of("peer", "artifacts", validateName(name, "name")));
+    }
+
+    public ObjectNode localModelsStatus() throws IOException {
+        return runJson(List.of("local-models", "status", "--json"));
+    }
+
+    public ObjectNode localModelsList() throws IOException {
+        return runJson(List.of("local-models", "list", "--json"));
+    }
+
+    public ObjectNode searchHuggingFaceModels(String query, boolean ggufOnly, Integer limit) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "search"));
+        if (query != null && !query.isBlank()) {
+            args.add(cleanValue(query, "query"));
+        }
+        if (!ggufOnly) {
+            args.add("--no-gguf-only");
+        }
+        if (limit != null && limit > 0) {
+            args.add("--limit");
+            args.add(Integer.toString(Math.min(limit, 50)));
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode downloadLocalModel(String repository, String revision) throws IOException {
+        String repo = cleanValue(repository, "repository");
+        if (!repo.matches("[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")) {
+            throw new IllegalArgumentException("repository must be a HuggingFace owner/model id");
+        }
+        List<String> args = new ArrayList<>(List.of("local-models", "download", repo));
+        if (revision != null && !revision.isBlank()) {
+            args.add("--revision");
+            args.add(cleanValue(revision, "revision"));
+        }
+        args.add("--json");
+        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode startLocalModel(String modelId, Integer port, boolean viaStaging) throws IOException {
+        String cleanModel = cleanValue(modelId, "modelId");
+        List<String> args = new ArrayList<>(List.of("local-models", "start", cleanModel));
+        if (port != null && port > 0) {
+            if (port > 65535) throw new IllegalArgumentException("port must be between 1 and 65535");
+            args.add("--port");
+            args.add(Integer.toString(port));
+        }
+        if (viaStaging) {
+            args.add("--via-staging");
+        }
+        args.add("--json");
+        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode stopLocalModel(String modelId) throws IOException {
+        String cleanModel = cleanValue(modelId, "modelId");
+        return runJson(List.of("local-models", "stop", cleanModel, "--json"));
+    }
+
+    public ObjectNode removeLocalModel(String modelId) throws IOException {
+        String cleanModel = cleanValue(modelId, "modelId");
+        return runJson(List.of("local-models", "remove", cleanModel, "--yes", "--json"));
+    }
+
+    public ObjectNode peerModels(String peerName) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "peers"));
+        if (peerName != null && !peerName.isBlank()) {
+            args.add(validateName(peerName, "peer"));
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode transferPeerArtifacts(String name, String direction, List<String> artifacts,
+                                            String backend, boolean apply) throws IOException {
+        String validPeer = validateName(name, "name");
+        String dir = direction == null ? "" : direction.trim().toLowerCase(Locale.ROOT);
+        if (!"pull".equals(dir) && !"push".equals(dir)) {
+            throw new IllegalArgumentException("direction must be 'pull' or 'push'");
+        }
+        if (artifacts == null || artifacts.isEmpty()) {
+            throw new IllegalArgumentException("At least one artifact family is required (e.g. local-runtime, backend-libs, plugins, harness)");
+        }
+        List<String> cleanArtifacts = new ArrayList<>();
+        for (String raw : artifacts) {
+            if (raw == null || raw.isBlank()) continue;
+            String token = raw.trim().toLowerCase(Locale.ROOT);
+            if (!VALID_ARTIFACT_FAMILIES.contains(token)) {
+                throw new IllegalArgumentException("Unsupported artifact family: " + raw);
+            }
+            if (!cleanArtifacts.contains(token)) {
+                cleanArtifacts.add(token);
+            }
+        }
+        if (cleanArtifacts.isEmpty()) {
+            throw new IllegalArgumentException("At least one artifact family is required.");
+        }
+        List<String> args = new ArrayList<>(List.of(
+                "peer", "sync", validPeer,
+                "--artifacts", String.join(",", cleanArtifacts),
+                "--artifacts-only",
+                "--direction", dir));
+        if (backend != null && !backend.isBlank() && !"auto".equalsIgnoreCase(backend.trim())) {
+            String trimmedBackend = backend.trim();
+            if (trimmedBackend.contains("..") || !trimmedBackend.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,40}")) {
+                throw new IllegalArgumentException("Invalid backend: " + backend);
+            }
+            args.add("--backend");
+            args.add(trimmedBackend);
+        }
+        if (apply) {
+            args.add("--apply");
+            args.add("--yes");
+        }
+        return runJson(args, apply ? ARTIFACT_TRANSFER_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode removePeer(String name) throws IOException {
+        return runJson(List.of("peer", "remove", validateName(name, "name"), "--yes"));
+    }
+
+    public ObjectNode peerListenerStatus() throws IOException {
+        ObjectNode out = runJson(List.of("peer", "local_status"));
+        out.set("availableListenerComponents", MAPPER.valueToTree(AVAILABLE_LISTENER_COMPONENTS));
+        String logPath = out.path("logFile").asText("");
+        if (!logPath.isBlank()) {
+            String tail = readManagedLogTail(Path.of(logPath), 80);
+            if (!tail.isEmpty()) {
+                out.put("logTail", tail);
+            }
+        }
+        return out;
+    }
+
+    public ObjectNode startPeerListener(String bind, Integer port, List<String> components,
+                                        List<String> searchComponents, boolean allowSearch,
+                                        boolean allowArtifacts, boolean allowDelete,
+                                        boolean allowJudge, boolean autoInit) throws IOException {
+        return startPeerListener(bind, port, components, searchComponents, allowSearch,
+                allowArtifacts, allowDelete, allowJudge, autoInit, true, false);
+    }
+
+    public ObjectNode startPeerListener(String bind, Integer port, List<String> components,
+                                        List<String> searchComponents, boolean allowSearch,
+                                        boolean allowArtifacts, boolean allowDelete,
+                                        boolean allowJudge, boolean autoInit, boolean broadcast) throws IOException {
+        return startPeerListener(bind, port, components, searchComponents, allowSearch,
+                allowArtifacts, allowDelete, allowJudge, autoInit, broadcast, false);
+    }
+
+    public ObjectNode startPeerListener(String bind, Integer port, List<String> components,
+                                        List<String> searchComponents, boolean allowSearch,
+                                        boolean allowArtifacts, boolean allowDelete,
+                                        boolean allowJudge, boolean autoInit, boolean broadcast,
+                                        boolean allowModels) throws IOException {
+        String validBind = validateBindHost(bind);
+        int validPort = port == null ? 7337 : port;
+        if (validPort < 1 || validPort > 65535) {
+            throw new IllegalArgumentException("port must be between 1 and 65535");
+        }
+        List<String> validComponents = validateListenerComponents(components);
+        if (validComponents.isEmpty()) {
+            validComponents = List.of("skills", "memories", "roles");
+        }
+        List<String> validSearchOnly = searchComponents == null ? List.of() : validateListenerComponents(searchComponents);
+
+        ObjectNode current = peerListenerStatus();
+        if (current.path("listening").asBoolean(false)) {
+            throw new IllegalArgumentException("Peer listener is already running on "
+                    + current.path("bind").asText("127.0.0.1") + ":" + current.path("port").asInt()
+                    + " (PID " + current.path("pid").asLong() + "). Stop it first.");
+        }
+        if (!current.path("localIdentityInitialized").asBoolean(false)) {
+            if (!autoInit) {
+                throw new IllegalArgumentException("Local TLS peer identity is not initialized yet.");
+            }
+            ObjectNode initRes = initPeerIdentity();
+            if (!initRes.path("ok").asBoolean(false)) {
+                throw new IOException("Failed to initialize local TLS peer identity: " + initRes.path("error").asText("unknown error"));
+            }
+        }
+
+        List<String> cliArgs = new ArrayList<>(List.of(
+                "peer", "listen",
+                "--bind", validBind,
+                "--port", Integer.toString(validPort),
+                "--only", String.join(",", validComponents)));
+        if (!validSearchOnly.isEmpty()) {
+            cliArgs.add("--search-only");
+            cliArgs.add(String.join(",", validSearchOnly));
+        }
+        if (!allowSearch) cliArgs.add("--no-search");
+        if (!broadcast) cliArgs.add("--no-broadcast");
+        if (allowArtifacts) cliArgs.add("--allow-artifacts");
+        if (allowModels) cliArgs.add("--allow-models");
+        if (allowDelete) cliArgs.add("--allow-delete");
+        if (allowJudge) cliArgs.add("--allow-judge");
+        cliArgs.add("--yes");
+
+        Path home = effectiveHome();
+        Path logFile = home.resolve("logs").resolve("peer-listener.log");
+        Path stateFile = home.resolve("peer").resolve("listener.json");
+        Files.createDirectories(logFile.getParent());
+
+        Process child = detachedLauncher.start(cliArgs, logFile);
+        if (child != null) {
+            managedListenerProcess.set(child);
+            ensureListenerShutdownHook();
+        }
+        long deadline = System.currentTimeMillis() + 8_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (child != null && !child.isAlive()) {
+                String tail = readManagedLogTail(logFile, 40);
+                throw new IOException("Peer listener exited before becoming ready (exit "
+                        + child.exitValue() + ")" + (tail.isEmpty() ? "" : ":\n" + tail));
+            }
+            if (Files.isRegularFile(stateFile)) {
+                try {
+                    JsonNode node = MAPPER.readTree(stateFile.toFile());
+                    long pid = node.path("pid").asLong(-1L);
+                    if (pid > 1 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) {
+                        break;
+                    }
+                } catch (IOException ignored) {
+                    // File may still be flushing.
+                }
+            }
+            try {
+                Thread.sleep(150L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for peer listener startup", e);
+            }
+        }
+        ObjectNode after = peerListenerStatus();
+        if (!after.path("listening").asBoolean(false)) {
+            String tail = readManagedLogTail(logFile, 40);
+            throw new IOException("Peer listener did not report ready within 8s"
+                    + (tail.isEmpty() ? "." : ":\n" + tail));
+        }
+        return after;
+    }
+
+    public ObjectNode stopPeerListener() throws IOException {
+        Process tracked = managedListenerProcess.getAndSet(null);
+        ObjectNode stopped = runJson(List.of("peer", "stop", "--yes"));
+        if (tracked != null && tracked.isAlive()) {
+            terminateProcessTree(tracked);
+        }
+        ObjectNode status = peerListenerStatus();
+        status.put("stopped", stopped.path("stopped").asBoolean(false));
+        if (stopped.has("note")) {
+            status.put("note", stopped.path("note").asText());
+        }
+        return status;
+    }
+
+    /**
+     * Stops any peer listener subprocess spawned by this web harness when the web application
+     * shuts down so port 7337/7338 are never left orphaned on restart.
+     */
+    @PreDestroy
+    public void shutdownManagedListener() {
+        Process tracked = managedListenerProcess.getAndSet(null);
+        if (tracked != null) {
+            terminateProcessTree(tracked);
+        }
+        // Also stop any listener whose recorded parentPid matches this JVM (e.g. if Process handle was lost).
+        try {
+            Path stateFile = effectiveHome().resolve("peer").resolve("listener.json");
+            if (Files.isRegularFile(stateFile)) {
+                JsonNode node = MAPPER.readTree(stateFile.toFile());
+                long selfPid = ProcessHandle.current().pid();
+                long pid = node.path("pid").asLong(-1L);
+                long parentPid = node.path("parentPid").asLong(-1L);
+                if (parentPid == selfPid && pid > 1 && pid != selfPid) {
+                    ProcessHandle.of(pid).ifPresent(HarnessSourcesWebService::terminateHandleTree);
+                    Files.deleteIfExists(stateFile);
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort cleanup during shutdown.
+        }
+        Thread hook = listenerShutdownHook.getAndSet(null);
+        if (hook != null) {
+            try {
+                Runtime.getRuntime().removeShutdownHook(hook);
+            } catch (IllegalStateException ignored) {
+                // Already shutting down.
+            }
+        }
+    }
+
+    private void ensureListenerShutdownHook() {
+        if (listenerShutdownHook.get() != null) return;
+        Thread hook = new Thread(this::shutdownManagedListener, "kompile-web-peer-listener-shutdown");
+        if (listenerShutdownHook.compareAndSet(null, hook)) {
+            try {
+                Runtime.getRuntime().addShutdownHook(hook);
+            } catch (IllegalStateException ignored) {
+                listenerShutdownHook.compareAndSet(hook, null);
+            }
+        }
+    }
+
+    private static void terminateProcessTree(Process proc) {
+        if (proc == null) return;
+        try {
+            terminateHandleTree(proc.toHandle());
+        } catch (UnsupportedOperationException ignored) {
+            proc.destroy();
+            try {
+                if (!proc.waitFor(600, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                proc.destroyForcibly();
+            }
+        }
+    }
+
+    private static void terminateHandleTree(ProcessHandle handle) {
+        if (handle == null || !handle.isAlive()) return;
+        for (ProcessHandle child : handle.descendants().toList()) {
+            child.destroy();
+        }
+        handle.destroy();
+        long deadline = System.currentTimeMillis() + 600L;
+        while (handle.isAlive() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (handle.isAlive()) {
+            for (ProcessHandle child : handle.descendants().toList()) {
+                child.destroyForcibly();
+            }
+            handle.destroyForcibly();
+        }
+    }
+
+    public ObjectNode listBlobStores() throws IOException {
+        Path home = effectiveHome();
+        BlobStoreConfig cfg = BlobStoreConfig.load(BlobStoreConfig.configFile(home));
+        ObjectNode out = MAPPER.createObjectNode()
+                .put("ok", true)
+                .put("configFile", BlobStoreConfig.configFile(home).toString())
+                .put("count", cfg.stores.size());
+        ArrayNode arr = out.putArray("stores");
+        cfg.stores.forEach((storeName, entry) -> {
+            ObjectNode s = arr.addObject()
+                    .put("name", storeName)
+                    .put("enabled", entry.enabled)
+                    .put("provider", entry.provider == null ? "" : entry.provider)
+                    .put("readOnly", entry.readOnly);
+            if (entry.endpoint != null && !entry.endpoint.isBlank()) s.put("endpoint", entry.endpoint);
+            if (entry.bucket != null && !entry.bucket.isBlank()) s.put("bucket", entry.bucket);
+            if (entry.localPath != null && !entry.localPath.isBlank()) s.put("localPath", entry.localPath);
+            s.set("scopes", MAPPER.valueToTree(entry.scopes));
+        });
+        return out;
+    }
+
+    public ObjectNode addBlobStore(String name, String provider, String localPath, String endpoint,
+                                   String bucket, String region, String prefix, String fingerprint,
+                                   String secretFile, boolean useEnvCredentials, boolean readOnly,
+                                   boolean autoAttachSource) throws IOException {
+        String validName = validateName(name, "name");
+        String validProvider = validateToken(provider, "provider");
+        if (!Set.of("filesystem", "s3", "kompile-http").contains(validProvider)) {
+            throw new IllegalArgumentException("provider must be filesystem, s3, or kompile-http");
+        }
+        List<String> args = new ArrayList<>(List.of("blob-store", "add", validName, "provider=" + validProvider));
+        if ("filesystem".equals(validProvider)) {
+            if (localPath == null || localPath.isBlank()) {
+                throw new IllegalArgumentException("localPath is required for filesystem blob stores");
+            }
+            args.add("local_path=" + cleanValue(localPath, "localPath"));
+        } else if ("s3".equals(validProvider)) {
+            if (bucket == null || bucket.isBlank()) {
+                throw new IllegalArgumentException("bucket is required for s3 blob stores");
+            }
+            args.add("bucket=" + cleanValue(bucket, "bucket"));
+            if (endpoint != null && !endpoint.isBlank()) args.add("endpoint=" + cleanValue(endpoint, "endpoint"));
+            if (region != null && !region.isBlank()) args.add("region=" + cleanValue(region, "region"));
+            if (prefix != null && !prefix.isBlank()) args.add("prefix=" + cleanValue(prefix, "prefix"));
+        } else {
+            if (endpoint == null || endpoint.isBlank()) {
+                throw new IllegalArgumentException("endpoint is required for kompile-http blob stores");
+            }
+            args.add("endpoint=" + cleanValue(endpoint, "endpoint"));
+            if (fingerprint != null && !fingerprint.isBlank()) {
+                args.add("fingerprint=" + cleanValue(fingerprint, "fingerprint"));
+            }
+        }
+        if (secretFile != null && !secretFile.isBlank()) {
+            args.add("secret_file=" + cleanValue(secretFile, "secretFile"));
+        }
+        if (useEnvCredentials) {
+            args.add("--from-env");
+        }
+        if (readOnly) {
+            args.add("--read-only");
+        }
+        ObjectNode added = runJson(args);
+        if (autoAttachSource && added.path("ok").asBoolean(false)) {
+            try {
+                ObjectNode attached = addSource("blob-" + validName, "blob-store", validName,
+                        readOnly ? "read-only" : "read-write", null, 100, "", true, "Blob store " + validName);
+                added.set("attachedSource", attached.path("source"));
+            } catch (Exception ex) {
+                added.put("attachWarning", ex.getMessage() != null ? ex.getMessage() : ex.toString());
+            }
+        }
+        return added;
+    }
+
+    public ObjectNode testBlobStore(String name) throws IOException {
+        return runJson(List.of("blob-store", "test", validateName(name, "name")));
+    }
+
+    public ObjectNode removeBlobStore(String name) throws IOException {
+        return runJson(List.of("blob-store", "remove", validateName(name, "name")));
+    }
+
+    private ObjectNode transfer(String dir, String source, List<String> components,
+                                List<String> paths, boolean apply) throws IOException {
+        List<String> args = new ArrayList<>(List.of("sources", dir, validateName(source, "source"), "--json"));
+        if (components != null && !components.isEmpty()) {
+            args.add("--components");
+            args.add(String.join(",", validateComponents(components)));
+        }
+        if (paths != null && !paths.isEmpty()) {
+            List<String> clean = new ArrayList<>();
+            for (String p : paths) {
+                if (p != null && !p.isBlank()) clean.add(cleanValue(p, "path"));
+            }
+            if (!clean.isEmpty()) {
+                args.add("--paths");
+                args.add(String.join(",", clean));
+            }
+        }
+        if (apply) {
+            args.add("--yes");
+        }
+        return runJson(args);
+    }
+
+    private ObjectNode runJson(List<String> args) throws IOException {
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    private ObjectNode runJson(List<String> args, int timeoutSeconds) throws IOException {
+        CommandOutcome outcome = runner.run(args, timeoutSeconds);
+        ObjectNode parsed = extractJsonObject(outcome.stdout());
+        if (parsed != null) {
+            if (!parsed.has("ok")) {
+                parsed.put("ok", outcome.exitCode() == 0);
+            }
+            return parsed;
+        }
+        if (outcome.exitCode() != 0) {
+            throw new IOException(summarizeCliError(outcome.stderr(), outcome.stdout(), outcome.exitCode()));
+        }
+        return MAPPER.createObjectNode().put("ok", true).put("output", outcome.stdout());
+    }
+
+    /**
+     * Extracts the actionable error line from CLI stderr/stdout, stripping routine
+     * startup warnings (such as NativeLibraryResolver) and Java stack-trace frames.
+     */
+    static String summarizeCliError(String stderr, String stdout, int exitCode) {
+        String raw = (stderr != null && !stderr.isBlank()) ? stderr
+                : (stdout != null && !stdout.isBlank() ? stdout : "");
+        if (raw.isBlank()) {
+            return "CLI exited with status " + exitCode;
+        }
+        String firstMeaningful = null;
+        for (String line : raw.split("\\R")) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            if (t.startsWith("at ") || t.startsWith("... ")) continue;
+            if (t.contains("NativeLibraryResolver")) continue;
+            if (t.startsWith("WARNING: KOMPILE_NATIVE_LIB_DIR=")) continue;
+            if (t.startsWith("Caused by: ")) {
+                int colon = t.indexOf(": ", "Caused by: ".length());
+                return colon > 0 ? t.substring(colon + 2).trim() : t.substring("Caused by: ".length()).trim();
+            }
+            if (t.startsWith("java.io.IOException: ") || t.startsWith("java.lang.IllegalArgumentException: ")) {
+                int colon = t.indexOf(": ");
+                return t.substring(colon + 2).trim();
+            }
+            if (firstMeaningful == null) {
+                firstMeaningful = t;
+            }
+        }
+        return firstMeaningful != null ? firstMeaningful : raw.trim();
+    }
+
+    private static ObjectNode extractJsonObject(String stdout) {
+        if (stdout == null || stdout.isBlank()) return null;
+        int start = stdout.indexOf('{');
+        int end = stdout.lastIndexOf('}');
+        if (start < 0 || end <= start) return null;
+        try {
+            JsonNode node = MAPPER.readTree(stdout.substring(start, end + 1));
+            return node instanceof ObjectNode obj ? obj : null;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static CommandOutcome runViaResolvedLauncher(List<String> cliArgs, int timeoutSeconds) throws IOException {
+        List<String> fullCmd = new ArrayList<>(KompileCliHarnessClient.resolveLauncher());
+        fullCmd.addAll(cliArgs);
+        ProcessBuilder pb = new ProcessBuilder(fullCmd);
+        Process proc = pb.start();
+        StringBuilder out = new StringBuilder();
+        StringBuilder err = new StringBuilder();
+        Thread tOut = readStream(proc.getInputStream(), out);
+        Thread tErr = readStream(proc.getErrorStream(), err);
+        try {
+            if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+                throw new IOException("Kompile CLI timed out after " + timeoutSeconds + "s");
+            }
+            tOut.join(2000);
+            tErr.join(2000);
+            return new CommandOutcome(proc.exitValue(), out.toString(), err.toString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            proc.destroyForcibly();
+            throw new IOException("Interrupted waiting for Kompile CLI", e);
+        }
+    }
+
+    private static Thread readStream(InputStream in, StringBuilder dest) {
+        Thread t = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (dest.length() < 4 * 1024 * 1024) {
+                        if (!dest.isEmpty()) dest.append('\n');
+                        dest.append(line);
+                    }
+                }
+            } catch (IOException ignored) { }
+        }, "kompile-web-sources-io");
+        t.setDaemon(true);
+        t.start();
+        return t;
+    }
+
+    private static Process launchDetachedViaResolvedLauncher(List<String> cliArgs, Path logFile) throws IOException {
+        List<String> fullCmd = new ArrayList<>(KompileCliHarnessClient.resolveLauncher());
+        fullCmd.addAll(cliArgs);
+        ProcessBuilder pb = new ProcessBuilder(fullCmd);
+        pb.environment().put("KOMPILE_PEER_LISTENER_LOG", logFile.toAbsolutePath().normalize().toString());
+        pb.environment().put("KOMPILE_PEER_PARENT_PID", Long.toString(ProcessHandle.current().pid()));
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(ProcessBuilder.Redirect.to(logFile.toFile()));
+        return pb.start();
+    }
+
+    private String readManagedLogTail(Path logFile, int maxLines) {
+        if (logFile == null) return "";
+        try {
+            Path normalized = logFile.toAbsolutePath().normalize();
+            Path allowedRoot = effectiveHome().resolve("logs").toAbsolutePath().normalize();
+            if (!normalized.startsWith(allowedRoot) || !Files.isRegularFile(normalized)) return "";
+            List<String> lines = Files.readAllLines(normalized, StandardCharsets.UTF_8);
+            int from = Math.max(0, lines.size() - Math.max(1, maxLines));
+            String joined = String.join("\n", lines.subList(from, lines.size()));
+            return joined.length() > 32_768 ? joined.substring(joined.length() - 32_768) : joined;
+        } catch (IOException | RuntimeException ignored) {
+            return "";
+        }
+    }
+
+    private static String validateBindHost(String bind) {
+        if (bind == null || bind.isBlank()) return "127.0.0.1";
+        String trimmed = bind.trim();
+        if (!trimmed.matches("[A-Za-z0-9.:_-]{1,64}")) {
+            throw new IllegalArgumentException("Invalid bind host: " + bind);
+        }
+        return trimmed;
+    }
+
+    private static List<String> validateListenerComponents(List<String> components) {
+        if (components == null) return List.of();
+        List<String> out = new ArrayList<>();
+        for (String c : components) {
+            if (c == null || c.isBlank()) continue;
+            String tok = validateToken(c, "component");
+            if (!AVAILABLE_LISTENER_COMPONENTS.contains(tok)) {
+                throw new IllegalArgumentException("Component not allowed for web peer listener: " + c);
+            }
+            if (!out.contains(tok)) out.add(tok);
+        }
+        return out;
+    }
+
+    private Path effectiveHome() {
+        return kompileHome != null ? kompileHome : KompileHome.homeDirectory().toPath();
+    }
+
+    private static String validateName(String value, String field) {
+        if (value == null || !value.trim().matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")) {
+            throw new IllegalArgumentException("Invalid " + field + ": " + value);
+        }
+        return value.trim();
+    }
+
+    private static String validateToken(String value, String field) {
+        if (value == null || !value.trim().matches("[a-zA-Z0-9_-]{1,40}")) {
+            throw new IllegalArgumentException("Invalid " + field + ": " + value);
+        }
+        return value.trim();
+    }
+
+    private static String validateComponent(String value) {
+        String c = validateToken(value, "component");
+        if (!AVAILABLE_COMPONENTS.contains(c)) {
+            throw new IllegalArgumentException("Unknown component: " + value);
+        }
+        return c;
+    }
+
+    private static List<String> validateComponents(List<String> components) {
+        List<String> out = new ArrayList<>();
+        for (String c : components) {
+            if (c != null && !c.isBlank()) {
+                out.add(validateComponent(c));
+            }
+        }
+        return out;
+    }
+
+    private static String cleanValue(String value, String field) {
+        if (value == null) throw new IllegalArgumentException(field + " is required");
+        String trimmed = value.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch < 0x20 || ch == 0x7f) {
+                throw new IllegalArgumentException(field + " contains control characters");
+            }
+        }
+        return trimmed;
+    }
+}

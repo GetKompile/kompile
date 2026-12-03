@@ -27,6 +27,11 @@ on:
       prerelease:
         type: string
         default: 'true'
+    secrets:
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
   workflow_dispatch:
     inputs:
       buildThreads:
@@ -54,11 +59,11 @@ on:
         required: false
         default: '12'
       releaseVersion:
-        description: 'Release version (e.g., 1.0.0). When set, uploads binaries to GitHub Release v<version>'
+        description: 'Version label for workflow artifacts; canonical GitHub Release publishing is handled centrally'
         required: false
         default: ''
       prerelease:
-        description: 'Mark the GitHub Release as a pre-release'
+        description: 'Compatibility input; release state is owned by release.yml'
         required: false
         default: 'true'
       debug_enabled:
@@ -68,18 +73,32 @@ on:
 
 jobs:
   build-nd4j-native:
-    name: "nd4j ${{ matrix.helper || 'base' }}-${{ matrix.extension || 'base' }}"
+    name: "nd4j ${{ matrix.name }}"
     runs-on: ${{ inputs.runsOn || 'ubuntu-22.04' }}
     if: ${{ inputs.skipNd4jBuild != 'true' }}
     timeout-minutes: 240
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
+      # Seven real classifiers. A Cartesian helper x extension matrix creates
+      # duplicate compile jobs because the compile classifier ignores AVX extensions.
       matrix:
-        helper: [onednn, compile, ""]
-        extension: [avx2, avx512, ""]
+        include:
+          - { name: base, helper: "", extension: "" }
+          - { name: avx2, helper: "", extension: avx2 }
+          - { name: avx512, helper: "", extension: avx512 }
+          - { name: onednn, helper: onednn, extension: "" }
+          - { name: onednn-avx2, helper: onednn, extension: avx2 }
+          - { name: onednn-avx512, helper: onednn, extension: avx512 }
+          - { name: compile, helper: compile, extension: "" }
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
       - uses: AutoModality/action-clean@v1
 
       - name: Cancel Previous Runs
@@ -308,8 +327,14 @@ jobs:
     if: always() && (needs.build-nd4j-native.result == 'success' || inputs.skipNd4jBuild == 'true')
     timeout-minutes: 120
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
       - uses: AutoModality/action-clean@v1
 
       - name: Free Disk Space
@@ -337,6 +362,41 @@ jobs:
 
       - name: Checkout kompile
         uses: actions/checkout@v4
+
+      # The durable AOT cache lives in DL4J's Cloudflare R2 bucket under the same
+      # key root the Azure container used, so migrated entries stay valid. Only
+      # non-secret settings go to GITHUB_ENV; the R2 key pair is mapped into the
+      # steps that transfer objects and is never written to disk.
+      - name: Configure durable R2 AOT cache
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "${R2_ACCESS_KEY_ID}" ] && [ -n "${R2_SECRET_ACCESS_KEY}" ]; then
+            {
+              echo "KOMPILE_NATIVE_CACHE_REMOTE_ROOT=deeplearning4j/releases/kompile-native-cache/v1"
+              echo "KOMPILE_NATIVE_CACHE_REMOTE_CONTAINER=dl4j-cache"
+              echo "KOMPILE_NATIVE_CACHE_REMOTE_TOOL=aws-cli"
+              echo "KOMPILE_NATIVE_CACHE_REMOTE_ENDPOINT=https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com"
+              echo "KOMPILE_NATIVE_CACHE_REMOTE_REGION=auto"
+            } >> "${GITHUB_ENV}"
+            echo "R2 AOT cache enabled: dl4j-cache/deeplearning4j/releases/kompile-native-cache/v1"
+          else
+            echo "KOMPILE_NATIVE_CACHE_REMOTE_ROOT=" >> "${GITHUB_ENV}"
+            echo "R2 AOT cache disabled (R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY are not configured)"
+          fi
+
+      - name: Ensure AWS CLI for durable R2 AOT cache
+        if: env.KOMPILE_NATIVE_CACHE_REMOTE_ROOT != ''
+        shell: bash
+        run: |
+          if ! command -v aws >/dev/null 2>&1; then
+            curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o "${RUNNER_TEMP}/awscliv2.zip"
+            unzip -q -o "${RUNNER_TEMP}/awscliv2.zip" -d "${RUNNER_TEMP}/awscliv2"
+            sudo "${RUNNER_TEMP}/awscliv2/aws/install" --update
+          fi
+          aws --version
 
       - name: Download nd4j-native artifacts (base variant)
         if: ${{ inputs.skipNd4jBuild != 'true' }}
@@ -419,85 +479,73 @@ jobs:
             echo "build_component=$(echo $TARGETS | grep -qw component && echo true || echo false)" >> $GITHUB_OUTPUT
           fi
 
-      - name: Build kompile-cli native image
-        if: steps.targets.outputs.build_cli == 'true'
+      - name: Build kompile native images (content-addressed AOT cache)
+        if: steps.targets.outputs.build_cli == 'true' || steps.targets.outputs.build_agent == 'true' || steps.targets.outputs.build_app_cli == 'true' || steps.targets.outputs.build_model == 'true' || steps.targets.outputs.build_component == 'true'
         shell: bash
-        timeout-minutes: 60
+        timeout-minutes: 90
         env:
           MAVEN_OPTS: "-Xmx4g"
+          KOMPILE_NATIVE_CACHE: "1"
+          KOMPILE_NATIVE_PLATFORM: "linux-x86_64"
+          KOMPILE_NATIVE_CACHE_REMOTE_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          KOMPILE_NATIVE_CACHE_REMOTE_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          cd kompile-cli
-          mvn package -Dkompile.dist=true -DskipTests \
-            --no-transfer-progress --batch-mode \
-            2>&1 | tee /tmp/kompile-cli-native.log
-          echo "=== Native image built ==="
-          ls -lh target/kompile-cli || echo "kompile-cli binary not found"
+          TARGETS=""
+          REQUESTED_TARGETS="${{ inputs.nativeTargets || 'all' }}"
+          if [ "${REQUESTED_TARGETS}" = "all" ]; then
+            TARGETS="cli,agent,app-cli,model,component"
+          else
+            TARGETS="${REQUESTED_TARGETS}"
+          fi
+          NATIVE_TARGETS="${TARGETS}" ./build-scripts/build-kompile-native-only.sh \
+            2>&1 | tee kompile-native.log
+          echo "=== Native images built ==="
+          ls -lh kompile-cli/kompile-*/target/kompile-* 2>/dev/null || true
 
-      - name: Build kompile-agent native image
-        if: steps.targets.outputs.build_agent == 'true'
+      - name: Verify durable R2 AOT cache activity
+        if: env.KOMPILE_NATIVE_CACHE_REMOTE_ROOT != ''
         shell: bash
-        timeout-minutes: 30
         env:
-          MAVEN_OPTS: "-Xmx4g"
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          cd kompile-agent-cli
-          mvn package -Dkompile.dist=true -DskipTests \
-            --no-transfer-progress --batch-mode \
-            2>&1 | tee /tmp/kompile-agent-native.log
-          ls -lh target/kompile-agent || echo "kompile-agent binary not found"
-
-      - name: Build kompile-app-cli native image
-        if: steps.targets.outputs.build_app_cli == 'true'
-        shell: bash
-        timeout-minutes: 30
-        env:
-          MAVEN_OPTS: "-Xmx4g"
-        run: |
-          cd kompile-app-cli
-          mvn package -Dkompile.dist=true -DskipTests \
-            --no-transfer-progress --batch-mode \
-            2>&1 | tee /tmp/kompile-app-cli-native.log
-          ls -lh target/kompile-app-cli || echo "kompile-app-cli binary not found"
-
-      - name: Build kompile-model native image
-        if: steps.targets.outputs.build_model == 'true'
-        shell: bash
-        timeout-minutes: 30
-        env:
-          MAVEN_OPTS: "-Xmx4g"
-        run: |
-          cd kompile-model-cli
-          mvn package -Dkompile.dist=true -DskipTests \
-            --no-transfer-progress --batch-mode \
-            2>&1 | tee /tmp/kompile-model-native.log
-          ls -lh target/kompile-model || echo "kompile-model binary not found"
-
-      - name: Build kompile-component native image
-        if: steps.targets.outputs.build_component == 'true'
-        shell: bash
-        timeout-minutes: 30
-        env:
-          MAVEN_OPTS: "-Xmx4g"
-        run: |
-          cd kompile-component-cli
-          mvn package -Dkompile.dist=true -DskipTests \
-            --no-transfer-progress --batch-mode \
-            2>&1 | tee /tmp/kompile-component-native.log
-          ls -lh target/kompile-component || echo "kompile-component binary not found"
+          set -euo pipefail
+          if ! grep -Eq 'REMOTE CACHE HIT|Published native image' kompile-native.log; then
+            echo "::error::Native build produced no durable R2 cache hit or publish receipt"
+            exit 1
+          fi
+          # Same credential handling as build-common.sh: trimmed keys, no ambient
+          # AWS profile or session token, DL4J's R2 checksum settings.
+          unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+          AWS_ACCESS_KEY_ID="$(printf '%s' "${R2_ACCESS_KEY_ID}" | tr -d '[:space:]')"
+          AWS_SECRET_ACCESS_KEY="$(printf '%s' "${R2_SECRET_ACCESS_KEY}" | tr -d '[:space:]')"
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+          export AWS_DEFAULT_REGION="${KOMPILE_NATIVE_CACHE_REMOTE_REGION}"
+          export AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AWS_RESPONSE_CHECKSUM_VALIDATION=WHEN_REQUIRED
+          cache_count="$(aws s3api list-objects-v2 \
+            --endpoint-url "${KOMPILE_NATIVE_CACHE_REMOTE_ENDPOINT}" \
+            --bucket "${KOMPILE_NATIVE_CACHE_REMOTE_CONTAINER}" \
+            --prefix "${KOMPILE_NATIVE_CACHE_REMOTE_ROOT%/}/" \
+            --max-items 1000 --query 'length(Contents || `[]`)' --output text | tr -d '[:space:]')"
+          if [ "${cache_count:-0}" -lt 1 ]; then
+            echo "::error::Durable R2 AOT cache prefix is empty"
+            exit 1
+          fi
+          echo "Durable R2 AOT cache objects: ${cache_count}"
 
       - name: Collect native binaries
         shell: bash
         run: |
           mkdir -p native-binaries
-          cp kompile-cli/target/kompile-cli native-binaries/ 2>/dev/null || true
-          cp kompile-agent-cli/target/kompile-agent native-binaries/ 2>/dev/null || true
-          cp kompile-app-cli/target/kompile-app-cli native-binaries/ 2>/dev/null || true
-          cp kompile-model-cli/target/kompile-model native-binaries/ 2>/dev/null || true
-          cp kompile-component-cli/target/kompile-component native-binaries/ 2>/dev/null || true
+          cp kompile-cli/kompile-cli-main/target/kompile-cli-main native-binaries/ 2>/dev/null || true
+          cp kompile-cli/kompile-agent-cli/target/kompile-agent native-binaries/ 2>/dev/null || true
+          cp kompile-cli/kompile-app-cli/target/kompile-app-cli native-binaries/ 2>/dev/null || true
+          cp kompile-cli/kompile-model-cli/target/kompile-model native-binaries/ 2>/dev/null || true
+          cp kompile-cli/kompile-component-cli/target/kompile-component native-binaries/ 2>/dev/null || true
           echo "=== Native binaries collected ==="
           ls -lh native-binaries/
 
-      - name: Publish native binaries
+      - name: Package native binaries as workflow artifact
         uses: ./.github/actions/publish-native-binaries
         with:
           artifact-name: kompile-native-linux-x86_64
@@ -511,7 +559,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: kompile-native-build-logs-linux-x86_64
-          path: /tmp/kompile-*.log
+          path: |
+            kompile-native.log
+            dist/native-*.log
           retention-days: 3
 
       - name: Cleanup swap

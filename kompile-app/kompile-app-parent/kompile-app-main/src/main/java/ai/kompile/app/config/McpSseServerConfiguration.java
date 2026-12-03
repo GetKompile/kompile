@@ -16,30 +16,22 @@
 
 package ai.kompile.app.config;
 
+import ai.kompile.app.services.mcp.McpToolCallbackCatalog;
 import ai.kompile.app.services.mcp.optimization.CompressingToolCallbackProvider;
 import ai.kompile.app.services.mcp.optimization.ToolResponseCompressorRegistry;
-import ai.kompile.app.tools.*;
 import ai.kompile.core.mcp.optimization.McpOptimizationConfig;
 import ai.kompile.core.mcp.optimization.McpOptimizationConfig.MetaToolMode;
 import ai.kompile.core.mcp.optimization.McpOptimizationConfigProvider;
-import ai.kompile.tool.filesystem.FilesystemToolImpl;
-import ai.kompile.tool.rag.RagToolImpl;
-import ai.kompile.tool.tablesearch.TableSearchToolImpl;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.tool.ToolCallbackProvider;
-import org.springframework.ai.tool.annotation.Tool;
-import org.springframework.ai.tool.method.MethodToolCallbackProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-import java.lang.reflect.Method;
-import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 
 /**
@@ -66,64 +58,14 @@ public class McpSseServerConfiguration {
 
     private static final Logger logger = LoggerFactory.getLogger(McpSseServerConfiguration.class);
 
-    // Core tools from kompile-tool modules
-    @Autowired(required = false)
-    private RagToolImpl ragTool;
-
-    @Autowired(required = false)
-    private FilesystemToolImpl filesystemTool;
-
-    @Autowired(required = false)
-    private TableSearchToolImpl tableSearchTool;
-
-    // Application tools from kompile-app-main
-    @Autowired(required = false)
-    private ModelDebugTool modelDebugTool;
-
-    @Autowired(required = false)
-    private ChatSessionTool chatSessionTool;
-
-    @Autowired(required = false)
-    private ActionLogTool actionLogTool;
-
-    @Autowired(required = false)
-    private ApplicationConfigTool applicationConfigTool;
-
-    @Autowired(required = false)
-    private IndexOperationsTool indexOperationsTool;
-
-    @Autowired(required = false)
-    private DocumentManagementTool documentManagementTool;
-
-    @Autowired(required = false)
-    private SystemDiagnosticsTool systemDiagnosticsTool;
-
-    @Autowired(required = false)
-    private ModelManagementTool modelManagementTool;
-
-    @Autowired(required = false)
-    private AgentDelegationTool agentDelegationTool;
-
-    @Autowired(required = false)
-    private AgentTaskTool agentTaskTool;
-
-    @Autowired(required = false)
-    private DiffTrackerTool diffTrackerTool;
-
-    @Autowired(required = false)
-    private DiffIndexTool diffIndexTool;
+    @Autowired
+    private McpToolCallbackCatalog toolCallbackCatalog;
 
     @Autowired(required = false)
     private ToolResponseCompressorRegistry compressorRegistry;
 
     @Autowired
     private ObjectMapper objectMapper;
-
-    @Autowired(required = false)
-    private DynamicToolsetsMetaTool dynamicToolsetsMetaTool;
-
-    @Autowired(required = false)
-    private ResultFetchTool resultFetchTool;
 
     @Autowired(required = false)
     private McpOptimizationConfigProvider optimizationConfigProvider;
@@ -136,42 +78,19 @@ public class McpSseServerConfiguration {
      * <p>When {@link ToolResponseCompressorRegistry} is available the provider
      * is wrapped in {@link CompressingToolCallbackProvider} so every tool result
      * goes through the configured compressor chain before reaching the client.
+     *
+     * <p>The shared callback catalog is also consumed by stdio registration, discovery,
+     * and dynamic invocation. That guarantees every transport uses Spring AI's same
+     * native-safe schema and invocation implementation.
      */
     @Bean
     public ToolCallbackProvider kompileToolCallbackProvider() {
-        List<Object> toolObjects = new ArrayList<>();
+      try {
+        ToolCallbackProvider base = toolCallbackCatalog::getToolCallbacks;
+        logger.info("Created MCP SSE tool callback provider with {} callbacks",
+                toolCallbackCatalog.getToolCallbacks().length);
 
-        // Add core tools from kompile-tool modules
-        addToolIfAvailable(toolObjects, ragTool, "RAG");
-        addToolIfAvailable(toolObjects, filesystemTool, "Filesystem");
-        addToolIfAvailable(toolObjects, tableSearchTool, "Table Search");
-
-        // Add application tools from kompile-app-main
-        addToolIfAvailable(toolObjects, modelDebugTool, "Model Debug");
-        addToolIfAvailable(toolObjects, chatSessionTool, "Chat Session");
-        addToolIfAvailable(toolObjects, actionLogTool, "Action Log");
-        addToolIfAvailable(toolObjects, applicationConfigTool, "Application Config");
-        addToolIfAvailable(toolObjects, indexOperationsTool, "Index Operations");
-        addToolIfAvailable(toolObjects, documentManagementTool, "Document Management");
-        addToolIfAvailable(toolObjects, systemDiagnosticsTool, "System Diagnostics");
-        addToolIfAvailable(toolObjects, modelManagementTool, "Model Management");
-        addToolIfAvailable(toolObjects, agentDelegationTool, "Agent Delegation");
-        addToolIfAvailable(toolObjects, agentTaskTool, "Agent Task");
-        addToolIfAvailable(toolObjects, diffTrackerTool, "Diff Tracker");
-        addToolIfAvailable(toolObjects, diffIndexTool, "Diff Index");
-
-        // Meta-tools are always registered; the mode filter below decides which
-        // tool *names* the MCP client actually sees.
-        addToolIfAvailable(toolObjects, dynamicToolsetsMetaTool, "Dynamic Toolsets");
-        addToolIfAvailable(toolObjects, resultFetchTool, "Result Fetch");
-
-        logger.info("Created MCP SSE tool callback provider with {} tool objects", toolObjects.size());
-
-        ToolCallbackProvider base = MethodToolCallbackProvider.builder()
-                .toolObjects(toolObjects.toArray())
-                .build();
-
-        Set<String> allowedToolNames = resolveAllowedToolNames(toolObjects);
+        Set<String> allowedToolNames = resolveAllowedToolNames();
         if (allowedToolNames != null) {
             logger.info("MCP SSE meta-tool mode active: exposing {} tool names", allowedToolNames.size());
         }
@@ -185,6 +104,12 @@ public class McpSseServerConfiguration {
             return new CompressingToolCallbackProvider(base, null, objectMapper, allowedToolNames);
         }
         return base;
+      } catch (Throwable t) {
+        // Under native image the AOT instance supplier swallows the cause chain
+        // ("Instantiation of supplied bean failed") — log it before rethrowing.
+        logger.error("kompileToolCallbackProvider construction failed", t);
+        throw t;
+      }
     }
 
     /**
@@ -192,7 +117,7 @@ public class McpSseServerConfiguration {
      * exposes only meta-tools + {@code alwaysExposedTools}; for HYBRID the
      * same plus a small built-in whitelist.
      */
-    private Set<String> resolveAllowedToolNames(List<Object> toolObjects) {
+    private Set<String> resolveAllowedToolNames() {
         McpOptimizationConfig cfg = optimizationConfigProvider != null
                 ? optimizationConfigProvider.getConfiguration()
                 : null;
@@ -237,32 +162,10 @@ public class McpSseServerConfiguration {
             });
         }
 
-        // Sanity: if a listed tool doesn't exist among toolObjects we still
-        // leave it in the set (Spring AI just won't match it); no harm done.
+        // If a configured name does not exist, filtering simply never matches it.
         return allowed;
-    }
-
-    @SuppressWarnings("unused")
-    private Set<String> extractToolNames(List<Object> toolObjects) {
-        Set<String> names = new HashSet<>();
-        for (Object bean : toolObjects) {
-            for (Method m : bean.getClass().getDeclaredMethods()) {
-                Tool t = m.getAnnotation(Tool.class);
-                if (t != null) {
-                    names.add(t.name().isBlank() ? m.getName() : t.name());
-                }
-            }
-        }
-        return names;
     }
 
     // Note: SpringMvcSseServerTransport is now created in McpServerConfig.java
     // to avoid bean definition conflicts and provide proper MCP server integration.
-
-    private void addToolIfAvailable(List<Object> toolObjects, Object tool, String toolName) {
-        if (tool != null) {
-            toolObjects.add(tool);
-            logger.info("Registered {} tool for MCP SSE server", toolName);
-        }
-    }
 }

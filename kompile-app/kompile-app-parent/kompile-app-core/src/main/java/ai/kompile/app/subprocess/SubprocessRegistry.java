@@ -53,6 +53,7 @@ public class SubprocessRegistry {
     private static final int FORCE_KILL_WAIT_SECONDS = 2;
 
     private final ConcurrentHashMap<String, TrackedProcess> processes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, RestartableSubprocess> restartHandlers = new ConcurrentHashMap<>();
     private volatile boolean shutdownHookRegistered = false;
 
     public SubprocessRegistry() {
@@ -67,7 +68,21 @@ public class SubprocessRegistry {
      * @param type    human-readable type label (e.g. "embedding", "vector-population", "ingest")
      */
     public void register(String id, Process process, String type) {
-        TrackedProcess tracked = new TrackedProcess(id, process, type, Instant.now());
+        register(id, process, type, null);
+    }
+
+    /**
+     * Register a subprocess together with the handler that restarts it, so
+     * {@link #getRestartHandler} finds that handler under this same {@code id} for as long as
+     * the entry exists. A launcher that registers each run under its own id
+     * ({@code graph-matrix-<runId>}) needs this: the watchdog looks handlers up by the ids
+     * {@link #listAll()} reports, and a handler registered under the bare subprocess id is
+     * never found there.
+     *
+     * @param restartHandler restarts this subprocess; may be {@code null}
+     */
+    public void register(String id, Process process, String type, RestartableSubprocess restartHandler) {
+        TrackedProcess tracked = new TrackedProcess(id, process, type, Instant.now(), restartHandler);
         TrackedProcess previous = processes.put(id, tracked);
         if (previous != null && previous.process.isAlive()) {
             logger.warn("Replacing already-registered subprocess id={} (PID={}, type={}) — destroying old process",
@@ -213,6 +228,60 @@ public class SubprocessRegistry {
     }
 
     /**
+     * Register a restart handler for a subprocess.
+     *
+     * <p>Launchers that implement {@link RestartableSubprocess} call this on startup
+     * so the parent-side watchdog can trigger a restart without knowing the concrete
+     * launcher type.
+     *
+     * @param id      the same id passed to {@link #register(String, Process, String)}
+     * @param handler the launcher that can restart the subprocess
+     */
+    public void registerRestartHandler(String id, RestartableSubprocess handler) {
+        restartHandlers.put(id, handler);
+        logger.debug("Restart handler registered: id={}", id);
+    }
+
+    /**
+     * Look up the restart handler for the given subprocess id: the one registered under that id
+     * with {@link #registerRestartHandler}, else the one bound to the subprocess registered
+     * under it.
+     *
+     * @param id subprocess id
+     * @return the handler, or empty if none was registered
+     */
+    public Optional<RestartableSubprocess> getRestartHandler(String id) {
+        RestartableSubprocess handler = restartHandlers.get(id);
+        if (handler == null) {
+            TrackedProcess tracked = processes.get(id);
+            handler = tracked != null ? tracked.restartHandler : null;
+        }
+        return Optional.ofNullable(handler);
+    }
+
+    /**
+     * Fallback for subprocesses that have no registered {@link RestartableSubprocess}:
+     * forcibly destroy the OS process via {@link Process#destroyForcibly()}.
+     *
+     * <p>The watchdog calls this when no restart handler is registered, ensuring
+     * even unregistered runaway subprocesses are killed.
+     *
+     * @param id subprocess id
+     * @return {@code true} if the process was found and destroyed, {@code false} if
+     *         not tracked or already dead
+     */
+    public boolean forceDestroyProcess(String id) {
+        TrackedProcess tracked = processes.get(id);
+        if (tracked == null || !tracked.process.isAlive()) {
+            return false;
+        }
+        logger.warn("Force-destroying subprocess without restart handler: id={}, PID={}, type={}",
+                id, tracked.process.pid(), tracked.type);
+        tracked.process.destroyForcibly();
+        return true;
+    }
+
+    /**
      * Clean up entries for processes that have exited but were never deregistered.
      */
     public int cleanupDead() {
@@ -300,13 +369,16 @@ public class SubprocessRegistry {
         final Process process;
         final String type;
         final Instant registeredAt;
+        final RestartableSubprocess restartHandler;
         volatile Instant readyAt;
 
-        TrackedProcess(String id, Process process, String type, Instant registeredAt) {
+        TrackedProcess(String id, Process process, String type, Instant registeredAt,
+                       RestartableSubprocess restartHandler) {
             this.id = id;
             this.process = process;
             this.type = type;
             this.registeredAt = registeredAt;
+            this.restartHandler = restartHandler;
         }
     }
 

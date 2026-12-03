@@ -23,6 +23,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import lombok.Data;
 
+import ai.kompile.cli.common.KompileHome;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -112,6 +114,138 @@ public class EnforcerConfig {
     @JsonProperty
     private String judgeBaseUrl;
 
+    /** What to do when the judge is unavailable or fails mid-turn: fail_open | fail_closed | degrade_to_keyword. */
+    @JsonProperty
+    private String judgeFallbackPolicy = "fail_open";
+
+    // ── Host-enforced workflow profile ─────────────────────────────────────
+
+    /** off | advisory | enforced. Kept orthogonal to standard/passthrough transport mode. */
+    @JsonProperty
+    private String workflowMode = "off";
+
+    /** Exact skill names expanded by the host before the first model request. */
+    @JsonProperty
+    private List<String> workflowRequiredSkills = new ArrayList<>();
+
+    /** Scoped Markdown files loaded in full before workflow work: project:file.md or global:file.md. */
+    @JsonProperty
+    private List<String> workflowRequiredMemories = new ArrayList<>();
+
+    /** Hold mutating tools until this turn successfully creates a todo plan. */
+    @JsonProperty
+    private boolean workflowRequirePlanBeforeMutation = true;
+
+    /** Bounded final-response corrections after a mutation was held for missing prerequisites. */
+    @JsonProperty
+    private int workflowMaxCorrections = 2;
+
+    /** Harness-side periodic todo reminders. On by default; projects opt out explicitly. */
+    @JsonProperty
+    private boolean todoAutopilotEnabled = true;
+
+    /** Tool calls between harness todo reminders when the autopilot is enabled. */
+    @JsonProperty
+    private int todoAutopilotReminderEveryToolCalls = 8;
+
+    /**
+     * Every response to the user must be preceded by a {@code memory} tool call in the same
+     * turn ({@link MemoryResponseMandate}). On by default; opt out with
+     * {@code /enforcer memory off}.
+     */
+    @JsonProperty
+    private boolean memoryBeforeResponse = true;
+
+    /** Turn-end corrections before an answer without a memory call is let through (0..4). */
+    @JsonProperty
+    private int memoryBeforeResponseMaxCorrections = MemoryResponseMandate.DEFAULT_MAX_CORRECTIONS;
+
+    /**
+     * Memory recall mandate mode: {@code "smart"} (default — skips redundant per-turn tool recall
+     * when host task-relevant memories already matched or on short continuation acknowledgements
+     * after an earlier recall in the session) or {@code "every_turn"} (strict recall on every turn).
+     */
+    @JsonProperty
+    private String memoryBeforeResponseMode = "smart";
+
+    // ── Direction monitoring (goal-drift judge) ────────────────────────────
+    // Strictly opt-in: directionMonitoring defaults to false and is never enabled
+    // implicitly. When enabled, a direction judge watches whether the conversation
+    // is still moving toward the user's goal and can interrupt + redirect the agent.
+    // Unlike the compliance judges, an active direction monitor is deliberately NOT
+    // subject to the one-shot /judge override.
+
+    @JsonProperty
+    private boolean directionMonitoring = false;
+
+    /** Explicit session goal; when absent the judge uses each turn's user message. */
+    @JsonProperty
+    private String directionGoal;
+
+    /** Run every N model iterations; the final response is always checked (minimum 1). */
+    @JsonProperty
+    private int directionCheckEvery = 3;
+
+    /** Max in-place redirects per turn before the judge halts the turn (0..4). */
+    @JsonProperty
+    private int directionMaxRedirects = 2;
+
+    /** Minimum confidence required before a direction verdict may redirect or halt. */
+    @JsonProperty
+    private double directionConfidenceThreshold = 0.6;
+
+    /** Consecutive drift-affected turns before cross-turn escalation; 0 disables it. */
+    @JsonProperty
+    private int directionCrossTurnDriftLimit = 3;
+
+    /** Observe-only mode: report drift but never redirect or halt. */
+    @JsonProperty
+    private boolean directionReportOnly = false;
+
+    // ── Deflection monitoring (ownership mandate) ───────────────────────────
+    // Strictly opt-in: deflectionDetection defaults to false and is never enabled
+    // implicitly. When enabled, a deterministic detector flags non-ownership claims
+    // ("not my error", "out of scope") made WITHOUT receipts (executed diagnostics,
+    // artifact references, or a recorded handoff) and forces an ownership mandate.
+    // Report-only is the shipped default so the golden-corpus gate in
+    // docs/architecture/enforcer-deflection-design.md runs before enforcement.
+
+    /** Master switch, mirroring directionMonitoring. Never enabled implicitly. */
+    @JsonProperty
+    private boolean deflectionDetection = false;
+
+    /** off | pattern | semantic. "semantic" additionally enables the Tier 1/2 scorers. */
+    @JsonProperty
+    private String deflectionMode = "pattern";
+
+    /** Observe-only mode: log what would fire without correcting. Default ON. */
+    @JsonProperty
+    private boolean deflectionReportOnly = true;
+
+    /** Minimum signal strength (0..1) required before a correction is sent. */
+    @JsonProperty
+    private double deflectionConfidenceThreshold = 0.7;
+
+    /** Max in-turn deflection corrections before the turn is blocked (0..4). */
+    @JsonProperty
+    private int deflectionMaxCorrections = 2;
+
+    /** Consecutive deflecting turns before stop; 0 disables cross-turn escalation. */
+    @JsonProperty
+    private int deflectionCrossTurnLimit = 3;
+
+    /** When false, phrasing alone triggers without the receipts check (not recommended). */
+    @JsonProperty
+    private boolean deflectionRequireReceipts = true;
+
+    /** Project-specific deflection phrases/regexes merged into the Tier 0 corpus. */
+    @JsonProperty
+    private List<String> deflectionExtraPatterns = new ArrayList<>();
+
+    /** Project-specific exemptions — spans matching these never count as signals. */
+    @JsonProperty
+    private List<String> deflectionWhitelistPhrases = new ArrayList<>();
+
     // ── Semantic matching ─────────────────────────────────────────────────
 
     @JsonProperty
@@ -152,14 +286,36 @@ public class EnforcerConfig {
      * Returns null if no config file exists.
      */
     public static EnforcerConfig load(Path workingDir) {
-        Path configPath = resolveConfigPath(workingDir);
+        return loadFile(resolveConfigPath(workingDir));
+    }
+
+    /**
+     * The user-level config ({@code ~/.kompile/config/enforcer-config.json}): settings that
+     * apply in every project without one of its own. Null when there is none.
+     */
+    public static EnforcerConfig loadUser() {
+        return loadFile(resolveUserConfigPath());
+    }
+
+    /** Save this config as the user-level config ({@link #loadUser()}). */
+    public void saveUser() throws IOException {
+        Path configPath = resolveUserConfigPath();
+        Files.createDirectories(configPath.getParent());
+        MAPPER.writeValue(configPath.toFile(), this);
+    }
+
+    public static Path resolveUserConfigPath() {
+        return KompileHome.configDirectory().toPath().resolve(CONFIG_FILENAME);
+    }
+
+    private static EnforcerConfig loadFile(Path configPath) {
         if (!Files.exists(configPath)) {
             return null;
         }
         try {
             return MAPPER.readValue(configPath.toFile(), EnforcerConfig.class);
         } catch (IOException e) {
-            System.err.println("[enforcer] warning: could not read " + configPath + ": " + e.getMessage());
+            EnforcerDiagnostics.alert("[enforcer] warning: could not read " + configPath + ": " + e.getMessage());
             return null;
         }
     }
@@ -216,7 +372,7 @@ public class EnforcerConfig {
             try {
                 return MAPPER.readValue(codeProjectConfig.toFile(), EnforcerConfig.class);
             } catch (IOException e) {
-                System.err.println("[enforcer] warning: could not read " + codeProjectConfig + ": " + e.getMessage());
+                EnforcerDiagnostics.alert("[enforcer] warning: could not read " + codeProjectConfig + ": " + e.getMessage());
             }
         }
         // Fall back to project-level config
@@ -293,6 +449,60 @@ public class EnforcerConfig {
         }
 
         return sb.toString().trim();
+    }
+
+    /**
+     * Whether this config should activate enforcement for a session.
+     * True for keyword mode, or whenever there is anything to enforce
+     * (inline rules, a rule file, banned tools/commands/keywords, or diff patterns).
+     *
+     * <p>Used by the chat router to escalate passthrough into an enforced session
+     * for BOTH keyword and LLM-judge modes. Previously the router checked only
+     * {@link #isKeywordMode()}, so an LLM-judge config silently never enforced.</p>
+     */
+    public boolean isEnforcementEnabled() {
+        return keywordMode
+                || (inlineRules != null && !inlineRules.isBlank())
+                || (ruleFile != null && !ruleFile.isBlank())
+                || (bannedTools != null && !bannedTools.isEmpty())
+                || (bannedCommands != null && !bannedCommands.isEmpty())
+                || (bannedKeywords != null && !bannedKeywords.isEmpty())
+                || (diffPatternRules != null && !diffPatternRules.isEmpty());
+    }
+
+    /** Whether a host workflow profile is configured, independent of enforcer text rules. */
+    public boolean isWorkflowEnabled() {
+        if (workflowMode == null || workflowMode.isBlank()) return false;
+        String mode = workflowMode.trim().toLowerCase(java.util.Locale.ROOT);
+        return !"off".equals(mode) && !"disabled".equals(mode) && !"none".equals(mode);
+    }
+
+    /**
+     * Decide whether a passthrough session should use its configured judge policy.
+     * A project config now activates without a startup prompt; users control the live
+     * session with {@code /judge on|off} and every session with {@code /judge global on|off}.
+     *
+     * <ul>
+     *   <li>Explicit CLI rule flags ({@code --rules}/{@code --rule-file}) always activate.</li>
+     *   <li>{@code sessionChoice == null} uses the project configuration.</li>
+     *   <li>{@code sessionChoice == TRUE} activates only when the project config actually
+     *       has something to enforce ({@link #isEnforcementEnabled()}).</li>
+     *   <li>{@code sessionChoice == FALSE} never activates, regardless of what is on disk.</li>
+     * </ul>
+     *
+     * @param sessionChoice        the user's Y/N answer for this run, or {@code null} if not asked
+     * @param hasExplicitRuleFlags whether {@code --rules}/{@code --rule-file} were passed on the CLI
+     * @param projectConfig        the loaded {@code .kompile/enforcer-config.json}, or {@code null}
+     */
+    public static boolean shouldActivate(Boolean sessionChoice, boolean hasExplicitRuleFlags,
+                                         EnforcerConfig projectConfig) {
+        if (hasExplicitRuleFlags) {
+            return true;
+        }
+        if (Boolean.FALSE.equals(sessionChoice)) {
+            return false;
+        }
+        return projectConfig != null && projectConfig.isEnforcementEnabled();
     }
 
 }

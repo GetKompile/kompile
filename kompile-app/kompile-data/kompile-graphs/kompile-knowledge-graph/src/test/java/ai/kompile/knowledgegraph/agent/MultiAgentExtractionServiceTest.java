@@ -117,14 +117,12 @@ class MultiAgentExtractionServiceTest {
     }
 
     @Test
-    void runExtractionWithNoAgentsReturnsEmptyGraph() {
+    void runExtractionWithNoAgentsFails() {
         List<RetrievedDoc> chunks = List.of(
                 new RetrievedDoc("c1", "Some text.", Map.of()));
 
-        MergedGraphResult result = service.runExtraction(chunks, null, "UNION", null);
-
-        assertNotNull(result);
-        assertEquals(0, result.totalEntities());
+        assertThrows(IllegalArgumentException.class,
+                () -> service.runExtraction(chunks, null, "UNION", null));
     }
 
     @Test
@@ -157,16 +155,14 @@ class MultiAgentExtractionServiceTest {
     }
 
     @Test
-    void runExtractionDefaultsToUnionWhenStrategyUnknown() {
+    void runExtractionRejectsUnknownStrategy() {
         RelationExtractionAgent a1 = stubAgent("a1",
                 List.of(entity("e1", "Alice", "PERSON")), List.of());
         service = new MultiAgentExtractionService(List.of(a1));
 
         List<RetrievedDoc> chunks = List.of(new RetrievedDoc("c1", "Some text.", Map.of()));
-        MergedGraphResult result = service.runExtraction(chunks, null, "INVALID_STRATEGY", null);
-
-        assertNotNull(result);
-        assertEquals(GraphMergeStrategy.UNION, result.strategy());
+        assertThrows(IllegalArgumentException.class,
+                () -> service.runExtraction(chunks, null, "INVALID_STRATEGY", null));
     }
 
     @Test
@@ -214,14 +210,14 @@ class MultiAgentExtractionServiceTest {
                 .nodeId("entity_e1")
                 .build();
         when(graphService.createNode(any(NodeLevel.class), anyString(), anyString(),
-                any(), any())).thenReturn(mockNode);
+                any(), any(), any())).thenReturn(mockNode);
 
         MultiAgentExtractionService.PersistenceSummary summary =
                 service.persistToGraph(result, graphService, null);
 
         assertEquals(1, summary.entitiesCreated());
         assertEquals(0, summary.edgesCreated());
-        verify(graphService).createNode(eq(NodeLevel.ENTITY), anyString(), anyString(), any(), any());
+        verify(graphService).createNode(eq(NodeLevel.ENTITY), anyString(), anyString(), any(), any(), any());
     }
 
     @Test
@@ -239,10 +235,10 @@ class MultiAgentExtractionServiceTest {
 
         // Nodes must be returned from createNode so their IDs can be used for edges
         when(graphService.createNode(any(NodeLevel.class), eq("entity:e1"), anyString(),
-                any(), any()))
+                any(), any(), any()))
                 .thenReturn(GraphNode.builder().nodeId("node-alice").build());
         when(graphService.createNode(any(NodeLevel.class), eq("entity:e2"), anyString(),
-                any(), any()))
+                any(), any(), any()))
                 .thenReturn(GraphNode.builder().nodeId("node-acme").build());
         when(graphService.createEdge(eq("node-alice"), eq("node-acme"), any(), any(), any()))
                 .thenReturn(mock(ai.kompile.knowledgegraph.domain.GraphEdge.class));
@@ -267,9 +263,9 @@ class MultiAgentExtractionServiceTest {
         MergedGraphResult result = buildMergedResult(graph, "UNION");
 
         // Alice creation fails
-        when(graphService.createNode(any(), eq("entity:e1"), anyString(), any(), any()))
+        when(graphService.createNode(any(), eq("entity:e1"), anyString(), any(), any(), any()))
                 .thenThrow(new RuntimeException("DB error"));
-        when(graphService.createNode(any(), eq("entity:e2"), anyString(), any(), any()))
+        when(graphService.createNode(any(), eq("entity:e2"), anyString(), any(), any(), any()))
                 .thenReturn(GraphNode.builder().nodeId("node-acme").build());
 
         MultiAgentExtractionService.PersistenceSummary summary =
@@ -290,14 +286,76 @@ class MultiAgentExtractionServiceTest {
         graph.setRelationships(List.of());
 
         MergedGraphResult result = buildMergedResult(graph, "UNION");
-        when(graphService.createNode(any(), anyString(), anyString(), any(), any()))
+        when(graphService.createNode(any(), anyString(), anyString(), any(), any(), any()))
                 .thenReturn(GraphNode.builder().nodeId("n1").build());
 
         service.persistToGraph(result, graphService, 42L);
 
-        // Verify the metadata map passed to createNode contains factSheetId
+        // Node is scoped to the fact sheet (6-arg overload) and retains factSheetId in metadata.
         verify(graphService).createNode(any(), anyString(), anyString(), any(),
-                argThat(meta -> meta != null && "42".equals(meta.get("factSheetId"))));
+                argThat(meta -> meta != null && "42".equals(meta.get("factSheetId"))), eq(42L));
+    }
+
+    @Test
+    void persistWithDedup_reusesExistingEntityByNormalizedName() {
+        Entity acme = entity("x1", "Acme Corp", "ORGANIZATION");
+        Graph graph = new Graph();
+        graph.setEntities(List.of(acme));
+        graph.setRelationships(List.of());
+        MergedGraphResult result = buildMergedResult(graph, "UNION");
+
+        // A node with the normalized-name external id already exists in the fact sheet.
+        when(graphService.getNodeByExternalIdInFactSheet(eq("entity:acme corp"), eq(NodeLevel.ENTITY), eq(42L)))
+                .thenReturn(java.util.Optional.of(GraphNode.builder().nodeId("existing-acme").build()));
+
+        MultiAgentExtractionService.PersistenceSummary summary =
+                service.persistToGraph(result, graphService, 42L, true);
+
+        assertEquals(0, summary.entitiesCreated());
+        verify(graphService, never()).createNode(any(), anyString(), anyString(), any(), any(), any());
+    }
+
+    @Test
+    void persistWithDedup_createsWhenAbsentUsingNormalizedNameKey() {
+        Entity acme = entity("x1", "Acme Corp", "ORGANIZATION");
+        Graph graph = new Graph();
+        graph.setEntities(List.of(acme));
+        graph.setRelationships(List.of());
+        MergedGraphResult result = buildMergedResult(graph, "UNION");
+
+        when(graphService.getNodeByExternalIdInFactSheet(anyString(), any(), eq(42L)))
+                .thenReturn(java.util.Optional.empty());
+        when(graphService.createNode(any(), eq("entity:acme corp"), anyString(), any(), any(), eq(42L)))
+                .thenReturn(GraphNode.builder().nodeId("new-acme").build());
+
+        MultiAgentExtractionService.PersistenceSummary summary =
+                service.persistToGraph(result, graphService, 42L, true);
+
+        assertEquals(1, summary.entitiesCreated());
+        // Keyed by normalized name, not the extraction id "x1".
+        verify(graphService).createNode(eq(NodeLevel.ENTITY), eq("entity:acme corp"), anyString(), any(), any(), eq(42L));
+    }
+
+    @Test
+    void persistWithProvenance_mergesProvenanceIntoEntityMetadata() {
+        Entity acme = entity("x1", "Acme Corp", "ORGANIZATION");
+        Graph graph = new Graph();
+        graph.setEntities(List.of(acme));
+        graph.setRelationships(List.of());
+        MergedGraphResult result = buildMergedResult(graph, "UNION");
+
+        when(graphService.getNodeByExternalIdInFactSheet(anyString(), any(), eq(42L)))
+                .thenReturn(java.util.Optional.empty());
+        when(graphService.createNode(any(), anyString(), anyString(), any(), any(), eq(42L)))
+                .thenReturn(GraphNode.builder().nodeId("n1").build());
+
+        java.util.Map<String, Object> provenance =
+                java.util.Map.of("_source", "channel:slack", "_sourceDocumentId", "channel:slack:m1");
+        service.persistToGraph(result, graphService, 42L, true, provenance);
+
+        verify(graphService).createNode(eq(NodeLevel.ENTITY), eq("entity:acme corp"), anyString(), any(),
+                argThat(meta -> "channel:slack".equals(meta.get("_source"))
+                        && "channel:slack:m1".equals(meta.get("_sourceDocumentId"))), eq(42L));
     }
 
     @Test
@@ -312,18 +370,13 @@ class MultiAgentExtractionServiceTest {
     }
 
     @Test
-    void unknownAgentIdInSelectionIsWarned() {
+    void unknownAgentIdInSelectionFails() {
         RelationExtractionAgent a1 = stubAgent("known-agent", List.of(), List.of());
         service = new MultiAgentExtractionService(List.of(a1));
 
         List<RetrievedDoc> chunks = List.of(new RetrievedDoc("c1", "Text.", Map.of()));
-        // Requesting unknown agent should not crash
-        MergedGraphResult result = service.runExtraction(
-                chunks, List.of("nonexistent-agent"), "UNION", null);
-
-        assertNotNull(result);
-        // No agents selected, so result is empty
-        assertEquals(0, result.totalEntities());
+        assertThrows(IllegalArgumentException.class, () -> service.runExtraction(
+                chunks, List.of("nonexistent-agent"), "UNION", null));
     }
 
     // Helper: build a minimal MergedGraphResult from a graph

@@ -53,7 +53,9 @@ public class ToolCallCatalogTool implements CliTool {
                 "Actions: 'search' (query tool calls by text, tool name, category, project, agent), " +
                 "'list' (list with filters and sorting), 'stats' (aggregate statistics), " +
                 "'index' (index tool calls from provider transcripts like Claude, Codex, Qwen, OpenCode, Gemini), " +
-                "'filters' (get available filter options). " +
+                "'filters' (get available filter options), " +
+                "'usage' (session-scoped token usage report: payload vs model executions, " +
+                "requires 'session', format=json|markdown, optional include_calls). " +
                 "Supports grouping by category, project, agent, or tool. " +
                 "Useful for understanding what tools were used across sessions and projects.";
     }
@@ -65,7 +67,7 @@ public class ToolCallCatalogTool implements CliTool {
         ObjectNode props = schema.putObject("properties");
 
         prop(props, "action", "string",
-                "Action: 'search', 'list', 'stats', 'index', or 'filters'");
+                "Action: 'search', 'list', 'stats', 'index', 'filters', or 'usage'");
         prop(props, "query", "string",
                 "Search query (for 'search' action). Matches tool name, input, category, agent, session, project.");
         prop(props, "tool", "string",
@@ -85,11 +87,17 @@ public class ToolCallCatalogTool implements CliTool {
         prop(props, "group_by", "string",
                 "Group results by field (for 'list' action): 'category', 'project', 'agent', 'tool'");
         prop(props, "limit", "integer",
-                "Maximum results to return (default 50)");
+                "Page size for search/list: 1-500 (default 50); grouped list uses a per-group limit (default 20)");
         prop(props, "source", "string",
                 "For 'index' action: provider source to index ('all', 'claude-code', 'codex', 'qwen', 'opencode', 'gemini')");
         prop(props, "reindex", "boolean",
                 "For 'index' action: re-index already indexed sessions (default false)");
+        prop(props, "include_calls", "boolean",
+                "For 'usage' action: include bounded call-detail rows (default false)");
+        prop(props, "format", "string",
+                "For 'usage' action: response format 'json' (default) or 'markdown'");
+        prop(props, "offset", "integer",
+                "For 'search' and ungrouped 'list': zero-based row offset (default 0); continue with metadata.next_offset. Also applies to 'usage' include_calls.");
 
         schema.putArray("required").add("action");
         return schema;
@@ -103,16 +111,72 @@ public class ToolCallCatalogTool implements CliTool {
     @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         String action = params.path("action").asText("").toLowerCase();
-
+        if ("search".equals(action) || "list".equals(action)) {
+            int limit = params.path("limit").asInt(50);
+            int offset = params.path("offset").asInt(0);
+            if (limit < 1 || limit > 500) return ToolResult.error("limit must be between 1 and 500");
+            if (offset < 0 || offset > Integer.MAX_VALUE - 500) return ToolResult.error("offset must be non-negative and leave room for a page");
+            if (offset > 0 && params.hasNonNull("group_by")) {
+                return ToolResult.error("offset paging applies to ungrouped list/search; filter a group and omit group_by to page its calls");
+            }
+        }
         return switch (action) {
             case "search" -> doSearch(params);
             case "list" -> doList(params);
             case "stats" -> doStats();
             case "index" -> doIndex(params);
             case "filters" -> doFilters();
+            case "usage" -> doUsage(params, context);
             default -> ToolResult.error("Unknown action: '" + action
-                    + "'. Use 'search', 'list', 'stats', 'index', or 'filters'.");
+                    + "'. Use 'search', 'list', 'stats', 'index', 'filters', or 'usage'.");
         };
+    }
+
+    /**
+     * 'usage' action (Task 5): session-scoped tool-usage report from the shared usage
+     * journal. Requires a session scope; the report is an asOf snapshot that excludes
+     * THIS invocation (its own response is recorded normally afterward).
+     */
+    private ToolResult doUsage(JsonNode params, ToolContext context) {
+        String session = nullIfEmpty(params.path("session").asText(""));
+        if (session == null) {
+            // scope to the CURRENT session when not explicitly given
+            session = context != null ? context.getSessionId() : null;
+        }
+        if (session == null || session.isBlank()) {
+            return ToolResult.error("'session' parameter is required for 'usage' action "
+                    + "(reports are session-scoped, never global).");
+        }
+        try {
+            ai.kompile.cli.common.metrics.ToolUsageReportService service =
+                    new ai.kompile.cli.common.metrics.ToolUsageReportService(
+                            MAPPER,
+                            usageJournalFile());
+            // The report invocation's own usage is finalized AFTER this snapshot
+            // returns (measurement happens in the dispatch loop post-serialization),
+            // so no self-exclusion is needed here in practice; reserved param exists
+            // for async/report-over-MCP reentry.
+            ObjectNode report = service.sessionReport(session, null);
+            if (params.path("include_calls").asBoolean(false)) {
+                int offset = params.path("offset").asInt(0);
+                int limit = Math.min(params.path("limit").asInt(50), 500);
+                report.set("callDetails",
+                        service.sessionCallDetails(session, Math.max(0, offset), limit));
+            }
+            String format = params.path("format").asText("json");
+            String rendered = ai.kompile.cli.common.metrics.ToolUsageReportService.render(report, format);
+            return ToolResult.success(rendered);
+        } catch (IllegalArgumentException requiredScopeMissing) {
+            return ToolResult.error(requiredScopeMissing.getMessage());
+        } catch (Exception reportFailure) {
+            return ToolResult.error("usage report failed: " + reportFailure.getMessage());
+        }
+    }
+
+    private static java.nio.file.Path usageJournalFile() {
+        return ai.kompile.cli.common.metrics.ToolCallUsageJournal.defaultJournalFile(
+                ai.kompile.cli.common.KompileHome.homeDirectory().toPath()
+                        .resolve("conversations").resolve("tool-calls"));
     }
 
     private ToolResult doSearch(JsonNode params) {
@@ -131,9 +195,9 @@ public class ToolCallCatalogTool implements CliTool {
                 nullIfEmpty(params.path("project").asText("")),
                 parseSortField(params.path("sort_by").asText("")),
                 parseSortDir(params.path("sort_dir").asText("")),
-                params.path("limit").asInt(50));
+                params.path("limit").asInt(50) + 1, params.path("offset").asInt(0));
 
-        return formatResults("search", results, query);
+        return formatResults("search", results, query, params);
     }
 
     private ToolResult doList(JsonNode params) {
@@ -153,9 +217,9 @@ public class ToolCallCatalogTool implements CliTool {
                 nullIfEmpty(params.path("project").asText("")),
                 parseSortField(params.path("sort_by").asText("")),
                 parseSortDir(params.path("sort_dir").asText("")),
-                params.path("limit").asInt(50));
+                params.path("limit").asInt(50) + 1, params.path("offset").asInt(0));
 
-        return formatResults("list", results, null);
+        return formatResults("list", results, null, params);
     }
 
     private ToolResult doGroupedList(JsonNode params, ToolCallIndex index, String groupBy) {
@@ -163,22 +227,17 @@ public class ToolCallCatalogTool implements CliTool {
         ToolCallIndex.SortDirection sd = parseSortDir(params.path("sort_dir").asText(""));
         int limit = params.path("limit").asInt(20);
 
-        Map<String, List<ToolCallRecord>> grouped;
-        if ("project".equals(groupBy) || "proj".equals(groupBy)) {
-            grouped = index.groupByProject(null,
-                    nullIfEmpty(params.path("tool").asText("")),
-                    nullIfEmpty(params.path("session").asText("")),
-                    nullIfEmpty(params.path("category").asText("")),
-                    nullIfEmpty(params.path("agent").asText("")),
-                    sf, sd, limit);
-        } else {
-            grouped = index.groupByCategory(null,
-                    nullIfEmpty(params.path("tool").asText("")),
-                    nullIfEmpty(params.path("session").asText("")),
-                    nullIfEmpty(params.path("agent").asText("")),
-                    nullIfEmpty(params.path("project").asText("")),
-                    sf, sd, limit);
+        if ("proj".equals(groupBy)) groupBy = "project";
+        if (!Set.of("category", "project", "agent", "tool").contains(groupBy)) {
+            return ToolResult.error("group_by must be category, project, agent, or tool");
         }
+        Map<String, List<ToolCallRecord>> grouped = index.groupedSearch(groupBy,
+                nullIfEmpty(params.path("query").asText("")),
+                nullIfEmpty(params.path("tool").asText("")),
+                nullIfEmpty(params.path("session").asText("")),
+                nullIfEmpty(params.path("category").asText("")),
+                nullIfEmpty(params.path("agent").asText("")),
+                nullIfEmpty(params.path("project").asText("")), sf, sd, limit);
 
         StringBuilder sb = new StringBuilder();
         int total = grouped.values().stream().mapToInt(List::size).sum();
@@ -194,6 +253,8 @@ public class ToolCallCatalogTool implements CliTool {
             }
             sb.append("\n");
         }
+        sb.append("Rows are capped at ").append(limit)
+                .append(" per group; filter a group and omit group_by to page all its calls.\n");
         return ToolResult.success("Grouped tool calls", sb.toString());
     }
 
@@ -258,12 +319,21 @@ public class ToolCallCatalogTool implements CliTool {
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
-    private ToolResult formatResults(String action, List<ToolCallRecord> results, String query) {
+    private ToolResult formatResults(String action, List<ToolCallRecord> results, String query, JsonNode params) {
+        int limit = params.path("limit").asInt(50);
+        int offset = params.path("offset").asInt(0);
+        boolean more = results.size() > limit;
+        if (more) results = results.subList(0, limit);
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("count", results.size());
+        metadata.put("offset", offset);
+        metadata.put("has_more", more);
+        if (more) metadata.put("next_offset", offset + results.size());
         if (results.isEmpty()) {
             String msg = query != null
                     ? "No tool calls found matching: " + query
                     : "No tool calls found.";
-            return ToolResult.success(msg, msg);
+            return ToolResult.success(msg, msg, metadata);
         }
         StringBuilder sb = new StringBuilder();
         sb.append("Found ").append(results.size()).append(" tool call(s)");
@@ -272,7 +342,9 @@ public class ToolCallCatalogTool implements CliTool {
         for (ToolCallRecord r : results) {
             sb.append(formatRecord(r)).append("\n");
         }
-        return ToolResult.success(action + ": " + results.size() + " results", sb.toString());
+        if (more) sb.append("\nMore calls available; repeat the same filters with offset=")
+                .append(offset + results.size()).append(" and limit=").append(limit).append('.');
+        return ToolResult.success(action + ": " + results.size() + " results", sb.toString(), metadata);
     }
 
     private String formatRecord(ToolCallRecord r) {
@@ -287,6 +359,7 @@ public class ToolCallCatalogTool implements CliTool {
         StringBuilder sb = new StringBuilder();
         sb.append("[").append(ts != null ? ts : "?").append("] ");
         sb.append(r.getToolName()).append(" (").append(r.getCategory()).append(")");
+        sb.append(" id=").append(r.getId()).append(" session=").append(r.getSessionId());
         if (!projShort.isEmpty()) sb.append(" project=").append(projShort);
         sb.append(" agent=").append(r.getAgentName() != null ? r.getAgentName() : "?");
         if (r.getToolInputSummary() != null && !r.getToolInputSummary().isEmpty()) {

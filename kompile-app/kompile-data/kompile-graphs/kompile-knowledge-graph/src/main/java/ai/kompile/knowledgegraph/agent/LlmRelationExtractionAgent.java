@@ -16,6 +16,7 @@
 package ai.kompile.knowledgegraph.agent;
 
 import ai.kompile.core.graphrag.GraphConstants;
+import ai.kompile.core.graphrag.ExtractorUtils;
 import ai.kompile.core.graphrag.agent.ExtractionLlmService;
 import ai.kompile.core.graphrag.agent.ExtractionLlmServiceRegistry;
 import ai.kompile.core.graphrag.agent.RelationExtractionAgent;
@@ -27,7 +28,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import java.util.*;
+import java.util.LinkedHashMap;
 
 /**
  * A {@link RelationExtractionAgent} that delegates to the active language model (if one is
@@ -92,8 +97,7 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
         // Resolve the LLM provider from config options
         ExtractionLlmService llmService = resolveLlmService(effectiveConfig);
         if (llmService == null) {
-            log.warn("LlmRelationExtractionAgent: no LLM provider available, returning empty graph");
-            return emptyResult(0, System.currentTimeMillis() - startTime);
+            throw new ExtractionLlmService.ExtractionLlmException("No LLM provider available for extraction");
         }
         log.info("LlmRelationExtractionAgent: using provider '{}' for {} chunks",
                 llmService.getId(), chunks.size());
@@ -103,8 +107,7 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
 
         for (RetrievedDoc chunk : chunks) {
             if (Thread.currentThread().isInterrupted()) {
-                log.info("LlmRelationExtractionAgent interrupted, stopping early");
-                break;
+                throw new java.util.concurrent.CancellationException("Graph extraction cancelled");
             }
             if (!chunk.isText() || chunk.getText() == null || chunk.getText().isBlank()) {
                 continue;
@@ -112,9 +115,9 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
             processChunk(chunk, effectiveConfig, llmService, allEntities, allRelations);
         }
 
-        // Deduplicate entities by ID (keep first occurrence)
+        // Deduplicate entities by ID while retaining evidence from every chunk.
         List<GraphExtractionSchema.ExtractedEntity> dedupedEntities = deduplicateEntities(allEntities);
-        // Deduplicate relations by (source, target, type) triple
+        // Deduplicate relation atoms while retaining evidence from every chunk.
         List<GraphExtractionSchema.ExtractedRelation> dedupedRelations = deduplicateRelations(allRelations);
 
         // Filter by minimum confidence
@@ -176,7 +179,8 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
             }
         }
 
-        return llmServiceRegistry.getOrFallback(requestedProvider);
+        String requestedModel = config.options() != null && config.options().get("modelName") instanceof String s ? s : null;
+        return llmServiceRegistry.select(requestedProvider, requestedModel);
     }
 
     private void processChunk(
@@ -213,8 +217,7 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
             String response = llmService.complete(prompt);
 
             if (response == null || response.isBlank()) {
-                log.debug("LlmRelationExtractionAgent: empty response for chunk {}", chunk.getId());
-                return;
+                throw new IllegalArgumentException("Extraction returned an empty response");
             }
 
             // For local models, the prompt ends with "{" so the response continues
@@ -228,14 +231,13 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
                     response.substring(0, Math.min(300, response.length())));
 
             GraphExtractionSchema.ExtractionResult parsed = parseResponse(response);
-            if (parsed != null) {
-                entityAccum.addAll(parsed.entities());
-                relationAccum.addAll(parsed.relations());
-            }
+            if (parsed == null) throw new IllegalArgumentException("Extraction returned an invalid graph response");
+            entityAccum.addAll(parsed.entities());
+            relationAccum.addAll(parsed.relations());
 
         } catch (Exception e) {
-            log.warn("LlmRelationExtractionAgent: failed to process chunk {}: {}",
-                    chunk.getId(), e.getMessage());
+            throw new ExtractionLlmService.ExtractionLlmException(
+                    "Extraction failed for chunk " + chunk.getId() + " using " + llmService.getId(), e);
         }
     }
 
@@ -419,7 +421,7 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
      */
     private GraphExtractionSchema.ExtractionResult parseLenient(String json) {
         try {
-            com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
+            ObjectMapper om = new ObjectMapper();
             List<GraphExtractionSchema.ExtractedEntity> entities = new ArrayList<>();
             List<GraphExtractionSchema.ExtractedRelation> relations = new ArrayList<>();
 
@@ -442,7 +444,7 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
                     if (depth == 0 && objStart >= 0) {
                         String objStr = json.substring(objStart, i + 1);
                         try {
-                            com.fasterxml.jackson.databind.JsonNode node = om.readTree(objStr);
+                            JsonNode node = om.readTree(objStr);
                             entityCounter++;
                             String id = node.has("id") ? node.get("id").asText()
                                     : "e" + entityCounter;
@@ -479,7 +481,7 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
                             if (depth == 0 && objStart >= 0) {
                                 String objStr = json.substring(objStart, i + 1);
                                 try {
-                                    com.fasterxml.jackson.databind.JsonNode node = om.readTree(objStr);
+                                    JsonNode node = om.readTree(objStr);
                                     String src = node.has("source") ? node.get("source").asText() : null;
                                     String tgt = node.has("target") ? node.get("target").asText() : null;
                                     String type = node.has("type") ? node.get("type").asText() : "RELATED_TO";
@@ -513,19 +515,18 @@ public class LlmRelationExtractionAgent implements RelationExtractionAgent {
 
     private List<GraphExtractionSchema.ExtractedEntity> deduplicateEntities(
             List<GraphExtractionSchema.ExtractedEntity> entities) {
-        Map<String, GraphExtractionSchema.ExtractedEntity> seen = new java.util.LinkedHashMap<>();
+        Map<String, GraphExtractionSchema.ExtractedEntity> seen = new LinkedHashMap<>();
         for (GraphExtractionSchema.ExtractedEntity e : entities) {
-            seen.putIfAbsent(e.id(), e);
+            ExtractorUtils.addEntity(seen, e);
         }
         return new ArrayList<>(seen.values());
     }
 
     private List<GraphExtractionSchema.ExtractedRelation> deduplicateRelations(
             List<GraphExtractionSchema.ExtractedRelation> relations) {
-        Map<String, GraphExtractionSchema.ExtractedRelation> seen = new java.util.LinkedHashMap<>();
+        Map<String, GraphExtractionSchema.ExtractedRelation> seen = new LinkedHashMap<>();
         for (GraphExtractionSchema.ExtractedRelation r : relations) {
-            String key = r.source() + "|" + r.target() + "|" + r.type();
-            seen.putIfAbsent(key, r);
+            ExtractorUtils.addRelation(seen, r);
         }
         return new ArrayList<>(seen.values());
     }

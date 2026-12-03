@@ -322,7 +322,7 @@ public class ConfigArchiveService {
 
     private static void collectChatProviderConfigs(ZipOutputStream zos, ConfigArchiveManifest manifest,
                                                     ComponentFilter filter) throws IOException {
-        Path home = Path.of(System.getProperty("user.home"));
+        Path home = KompileHome.userHomeDirectory();
 
         if (filter.includeProvider("claude"))
             collectProviderDir(zos, manifest, "claude",
@@ -378,7 +378,7 @@ public class ConfigArchiveService {
                                                    ComponentFilter filter) throws IOException {
         ImportResult result = new ImportResult();
         Path kompileHome = KompileHome.homeDirectory().toPath();
-        Path userHome = Path.of(System.getProperty("user.home"));
+        Path userHome = KompileHome.userHomeDirectory();
 
         ZipEntry entry;
         while ((entry = zis.getNextEntry()) != null) {

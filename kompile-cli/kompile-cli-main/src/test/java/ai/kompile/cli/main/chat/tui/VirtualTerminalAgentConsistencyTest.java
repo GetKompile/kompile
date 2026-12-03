@@ -21,7 +21,6 @@ import static org.junit.jupiter.api.Assertions.*;
  * - codex-cli:    24x80,  tui-scrape
  * - gemini-cli:   50x200, stream-json
  * - opencode-cli: 24x80,  tui-scrape
- * - qwen-cli:     50x200, stream-json
  * - pi-cli:       50x200, stream-json
  */
 class VirtualTerminalAgentConsistencyTest {
@@ -36,7 +35,6 @@ class VirtualTerminalAgentConsistencyTest {
                 Arguments.of("codex-cli",    24,   80),
                 Arguments.of("gemini-cli",   50,  200),
                 Arguments.of("opencode-cli", 24,   80),
-                Arguments.of("qwen-cli",     50,  200),
                 Arguments.of("pi-cli",       50,  200)
         );
     }
@@ -52,7 +50,6 @@ class VirtualTerminalAgentConsistencyTest {
         return Stream.of(
                 Arguments.of("claude-cli",  50,  200),
                 Arguments.of("gemini-cli",  50,  200),
-                Arguments.of("qwen-cli",    50,  200),
                 Arguments.of("pi-cli",      50,  200)
         );
     }
@@ -319,7 +316,7 @@ class VirtualTerminalAgentConsistencyTest {
         assertEquals(cols - 1, vt.getCursorCol(), agent + ": col");
 
         // CPR should report the 1-indexed position
-        String response = vt.terminalResponsesFor("\033[6n");
+        String response = TerminalQueryResponder.respond("\033[6n", vt, QueryPolicy.DEFAULT);
         assertEquals("\033[" + rows + ";" + cols + "R", response,
                 agent + ": CPR should match dimensions");
     }
@@ -328,7 +325,7 @@ class VirtualTerminalAgentConsistencyTest {
     @MethodSource("agentConfigs")
     void windowSizeReportMatchesDimensions(String agent, int rows, int cols) {
         VirtualTerminal vt = new VirtualTerminal(rows, cols);
-        String response = vt.terminalResponsesFor("\033[18t");
+        String response = TerminalQueryResponder.respond("\033[18t", vt, QueryPolicy.DEFAULT);
         String expected = "\033[8;" + rows + ";" + cols + "t";
         assertEquals(expected, response, agent + ": window size should match");
     }

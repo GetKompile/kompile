@@ -31,18 +31,24 @@ import ai.kompile.process.ingest.SubmissionManifest;
 import ai.kompile.process.ontology.EntityTypeDefinition;
 import ai.kompile.process.ontology.FieldDefinition;
 import ai.kompile.process.ontology.FieldType;
+import ai.kompile.process.ontology.OntologyConformanceValidator;
 import ai.kompile.process.ontology.OntologySchema;
 import ai.kompile.process.ontology.ValidationRule;
+import ai.kompile.process.release.ExecutableArtifactResolver;
+import ai.kompile.process.release.ExecutableKind;
+import ai.kompile.process.release.ProcessRelease;
+import ai.kompile.process.release.ProcessReleaseRepository;
 import ai.kompile.process.workflow.ProcessDefinition;
 import ai.kompile.process.workflow.ProcessPhase;
 import ai.kompile.process.workflow.ProcessStatus;
 import ai.kompile.process.workflow.ProcessStep;
 import ai.kompile.process.workflow.StepType;
-import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.HashUtils;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.expression.Expression;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
@@ -51,23 +57,27 @@ import org.springframework.stereotype.Service;
 
 import jakarta.annotation.PostConstruct;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.lang.reflect.Array;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -147,10 +157,15 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     /** Optional dispatcher for TOOL_CALL and HTTP_CALL steps. Null if not wired. */
     private StepExecutionDispatcher stepExecutionDispatcher;
 
-    /** Optional callback for writing execution results to the knowledge graph. */
-    private ProcessGraphCallback processGraphCallback;
+    /** Optional release services; legacy installations continue to execute inline definitions. */
+    private ProcessReleaseRepository processReleaseRepository;
+    private ExecutableArtifactResolver executableArtifactResolver;
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    /** Optional callbacks for writing execution results to the knowledge graph. Multiple
+     * {@link ProcessGraphCallback} beans (e.g. KG writeback + step-event observation) coexist. */
+    private List<ProcessGraphCallback> processGraphCallbacks = Collections.emptyList();
+
+    @Autowired(required = false)
     public void setStepExecutionDispatcher(StepExecutionDispatcher dispatcher) {
         this.stepExecutionDispatcher = dispatcher;
         if (dispatcher != null) {
@@ -158,16 +173,35 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         }
     }
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setProcessGraphCallback(ProcessGraphCallback callback) {
-        this.processGraphCallback = callback;
-        if (callback != null) {
-            log.info("ProcessGraphCallback wired — execution results will be written to KG");
+    @Autowired(required = false)
+    public void setProcessReleaseRepository(ProcessReleaseRepository repository) {
+        this.processReleaseRepository = repository;
+    }
+
+    @Autowired(required = false)
+    public void setExecutableArtifactResolver(ExecutableArtifactResolver resolver) {
+        this.executableArtifactResolver = resolver;
+    }
+
+    @Autowired(required = false)
+    public void setProcessGraphCallbacks(List<ProcessGraphCallback> callbacks) {
+        this.processGraphCallbacks = (callbacks == null)
+                ? Collections.emptyList() : List.copyOf(callbacks);
+        if (!this.processGraphCallbacks.isEmpty()) {
+            log.info("ProcessGraphCallback wired ({} callback(s)) — execution results will be written to KG",
+                    this.processGraphCallbacks.size());
         }
     }
 
+    /** Backward-compatible single-callback setter (used by tests / programmatic wiring). */
+    public void setProcessGraphCallback(ProcessGraphCallback callback) {
+        this.processGraphCallbacks = (callback == null)
+                ? Collections.emptyList() : List.of(callback);
+    }
+
     public ProcessEngineServiceImpl() {
-        this.objectMapper = JsonUtils.newStandardMapper()
+        this.objectMapper = new ObjectMapper()
+                .findAndRegisterModules()
                 .setSerializationInclusion(JsonInclude.Include.NON_NULL);
     }
 
@@ -208,6 +242,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     @Override
     public OntologySchema createOntology(OntologySchema schema) {
         String id = schema.getId() != null ? schema.getId() : UUID.randomUUID().toString();
+        validateOntologyId(id);
         Instant now = Instant.now();
         OntologySchema created = OntologySchema.builder()
                 .id(id)
@@ -233,16 +268,111 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
 
     @Override
     public OntologySchema getOntology(String id, int version) {
+        validateOntologyId(id);
         String key = versionedKey(id, version);
         OntologySchema schema = ontologies.get(key);
         if (schema == null) {
-            throw new IllegalArgumentException("Ontology not found: id=" + id + " version=" + version);
+            Path file = ontologyDir != null ? ontologyPath(id, version) : null;
+            if (file != null && Files.isRegularFile(file)) {
+                try {
+                    schema = objectMapper.readValue(file.toFile(), OntologySchema.class);
+                    ontologies.put(key, schema);
+                    ontologyVersions.merge(id, version, Math::max);
+                } catch (IOException e) {
+                    throw new IllegalStateException("Could not load ontology " + key, e);
+                }
+            }
+            if (schema == null) {
+                throw new IllegalArgumentException("Ontology not found: id=" + id + " version=" + version);
+            }
         }
         return schema;
     }
 
     @Override
+    public synchronized OntologySchema restoreOntologySchema(OntologySchema schema) {
+        if (schema == null || schema.getId() == null || schema.getId().isBlank()
+                || schema.getVersion() < 1) {
+            throw new IllegalArgumentException("Ontology snapshot requires a nonblank ID and version >= 1");
+        }
+        validateOntologyId(schema.getId());
+        String key = versionedKey(schema.getId(), schema.getVersion());
+        Path lockPath = ontologyDir.resolve("." + key + ".lock");
+        try (FileChannel channel = FileChannel.open(lockPath,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            return restoreOntologySchemaLocked(schema, key);
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not lock ontology snapshot " + key, e);
+        }
+    }
+
+    private OntologySchema restoreOntologySchemaLocked(OntologySchema schema, String key) {
+        Path file = ontologyPath(schema.getId(), schema.getVersion());
+        if (Files.isRegularFile(file)) {
+            OntologySchema durable = readOntologySnapshot(file);
+            if (!objectMapper.valueToTree(durable).equals(objectMapper.valueToTree(schema))) {
+                throw new IllegalStateException("Conflicting ontology snapshot: " + key);
+            }
+            ontologies.put(key, durable);
+            ontologyVersions.merge(schema.getId(), schema.getVersion(), Math::max);
+            return durable;
+        }
+        OntologySchema existing = ontologies.get(key);
+        if (existing != null) {
+            if (objectMapper.valueToTree(existing).equals(objectMapper.valueToTree(schema))) return existing;
+            throw new IllegalStateException("Conflicting ontology snapshot: " + key);
+        }
+        Path temporary = null;
+        try {
+            temporary = Files.createTempFile(ontologyDir, key + "-", ".tmp");
+            objectMapper.writeValue(temporary.toFile(), schema);
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temporary, file);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not persist ontology snapshot " + key, e);
+        } finally {
+            if (temporary != null) {
+                try { Files.deleteIfExists(temporary); } catch (IOException ignored) { }
+            }
+        }
+        ontologies.put(key, schema);
+        ontologyVersions.merge(schema.getId(), schema.getVersion(), Math::max);
+        return schema;
+    }
+
+    @Override
+    public synchronized void removeOntologySchemaSnapshot(String id, int version) {
+        validateOntologyId(id);
+        if (version < 1) throw new IllegalArgumentException("Ontology version must be >= 1");
+        String key = versionedKey(id, version);
+        Path lockPath = ontologyDir.resolve("." + key + ".lock");
+        try (FileChannel channel = FileChannel.open(lockPath,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            Files.deleteIfExists(ontologyPath(id, version));
+            ontologies.remove(key);
+            int latest = ontologies.values().stream()
+                    .filter(schema -> id.equals(schema.getId()))
+                    .mapToInt(OntologySchema::getVersion).max().orElse(0);
+            if (latest == 0) ontologyVersions.remove(id);
+            else ontologyVersions.put(id, latest);
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not remove ontology snapshot " + key, e);
+        }
+    }
+
+    @Override
+    public boolean supportsOntologySnapshotRemoval() {
+        return true;
+    }
+
+    @Override
     public OntologySchema updateOntology(String id, OntologySchema schema) {
+        validateOntologyId(id);
         int currentVersion = ontologyVersions.getOrDefault(id, 0);
         if (currentVersion == 0) {
             throw new IllegalArgumentException("No ontology exists with id=" + id);
@@ -254,7 +384,9 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                 .name(schema.getName() != null ? schema.getName() : ontologies.get(versionedKey(id, currentVersion)).getName())
                 .version(newVersion)
                 .templateId(schema.getTemplateId())
-                .createdAt(ontologies.get(versionedKey(id, 1)).getCreatedAt())
+                .createdAt(Optional.ofNullable(ontologies.get(versionedKey(id, 1)))
+                        .map(OntologySchema::getCreatedAt)
+                        .orElseGet(() -> ontologies.get(versionedKey(id, currentVersion)).getCreatedAt()))
                 .updatedAt(now)
                 .updatedBy(schema.getUpdatedBy())
                 .entityTypes(schema.getEntityTypes())
@@ -332,12 +464,13 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     @Override
     public ProcessDefinition createProcess(ProcessDefinition definition) {
         String id = definition.getId() != null ? definition.getId() : UUID.randomUUID().toString();
+        validateProcessDefinitionId(id);
         ProcessDefinition created = cloneDefinitionWithIdVersionStatus(definition, id, 1, ProcessStatus.DRAFT);
 
         String key = versionedKey(id, 1);
+        persistDefinition(created);
         definitions.put(key, created);
         definitionVersions.put(id, 1);
-        persistDefinition(created);
         log.debug("Created process definition id={} version=1", id);
         return created;
     }
@@ -353,6 +486,96 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     }
 
     @Override
+    public ProcessDefinition reviseProcess(String id, ProcessDefinition definition) {
+        int currentVersion = definitionVersions.getOrDefault(id, 0);
+        if (currentVersion == 0) {
+            throw new IllegalArgumentException("Cannot revise unknown process definition: id=" + id);
+        }
+        int nextVersion = currentVersion + 1;
+        ProcessDefinition revised = cloneDefinitionWithIdVersionStatus(
+                definition, id, nextVersion, ProcessStatus.DRAFT);
+
+        persistDefinition(revised);
+        definitions.put(versionedKey(id, nextVersion), revised);
+        definitionVersions.put(id, nextVersion);
+        log.info("Revised process definition id={} version={} (previous versions stay immutable)",
+                id, nextVersion);
+        return revised;
+    }
+
+    @Override
+    public synchronized ProcessDefinition restoreProcessDefinition(ProcessDefinition definition) {
+        if (definition == null) {
+            throw new IllegalArgumentException("Process definition snapshot must not be null");
+        }
+        if (definition.getId() == null || definition.getId().isBlank()) {
+            return createProcess(definition);
+        }
+        validateProcessDefinitionId(definition.getId());
+        if (definition.getVersion() < 1) {
+            throw new IllegalArgumentException("Process definition snapshot requires version >= 1");
+        }
+        int version = definition.getVersion();
+        ProcessStatus status = definition.getStatus() != null ? definition.getStatus() : ProcessStatus.DRAFT;
+        ProcessDefinition restored = cloneDefinitionWithIdVersionStatus(
+                definition, definition.getId(), version, status);
+
+        String key = versionedKey(restored.getId(), restored.getVersion());
+        ProcessDefinition existing = definitions.get(key);
+        if (existing != null) {
+            if (!existing.equals(restored)) {
+                throw new IllegalStateException("Conflicting process definition snapshot: " + key);
+            }
+            return existing;
+        }
+        Path file = definitionPath(restored);
+        if (Files.isRegularFile(file)) {
+            try {
+                ProcessDefinition durable = objectMapper.readValue(file.toFile(), ProcessDefinition.class);
+                if (!durable.equals(restored)) {
+                    throw new IllegalStateException("Conflicting durable process definition snapshot: " + key);
+                }
+                definitions.put(key, durable);
+                definitionVersions.merge(durable.getId(), durable.getVersion(), Math::max);
+                return durable;
+            } catch (IOException e) {
+                throw new IllegalStateException("Could not read durable process definition snapshot " + key, e);
+            }
+        }
+        persistDefinition(restored);
+        definitions.put(key, restored);
+        definitionVersions.merge(restored.getId(), restored.getVersion(), Math::max);
+        log.info("Restored process definition id={} version={} status={}",
+                restored.getId(), restored.getVersion(), restored.getStatus());
+        return restored;
+    }
+
+    @Override
+    public synchronized void removeProcessDefinitionSnapshot(String id, int version) {
+        validateProcessDefinitionId(id);
+        if (version < 1) throw new IllegalArgumentException("Process definition version must be >= 1");
+        String key = versionedKey(id, version);
+        Path file = definitionPath(ProcessDefinition.builder().id(id).version(version).build());
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not delete process definition snapshot " + key, e);
+        }
+        definitions.remove(key);
+        int latest = definitions.values().stream()
+                .filter(definition -> id.equals(definition.getId()))
+                .mapToInt(ProcessDefinition::getVersion)
+                .max().orElse(0);
+        if (latest == 0) definitionVersions.remove(id);
+        else definitionVersions.put(id, latest);
+    }
+
+    @Override
+    public boolean supportsProcessDefinitionSnapshotRemoval() {
+        return true;
+    }
+
+    @Override
     public ProcessDefinition approveProcess(String id, String approvedBy) {
         int currentVersion = definitionVersions.getOrDefault(id, 0);
         if (currentVersion == 0) {
@@ -364,6 +587,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         ProcessDefinition approved = ProcessDefinition.builder()
                 .id(id)
                 .name(existing.getName())
+                .description(existing.getDescription())
                 .version(newVersion)
                 .ontologySchemaId(existing.getOntologySchemaId())
                 .ontologyVersion(existing.getOntologyVersion())
@@ -374,12 +598,22 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                 .controls(existing.getControls())
                 .agentSpecs(existing.getAgentSpecs())
                 .metadata(existing.getMetadata())
+                .narrative(existing.getNarrative())
+                .narrativeSource(existing.getNarrativeSource())
+                .processDocument(existing.getProcessDocument())
+                .processDocumentSource(existing.getProcessDocumentSource())
+                .factSheetId(existing.getFactSheetId())
+                .sourceSuggestionId(existing.getSourceSuggestionId())
+                .sourceGraphNodeIds(existing.getSourceGraphNodeIds())
+                .discoveryConfidence(existing.getDiscoveryConfidence())
+                .parentProcessId(existing.getParentProcessId())
+                .childProcessIds(existing.getChildProcessIds())
                 .build();
 
         String key = versionedKey(id, newVersion);
+        persistDefinition(approved);
         definitions.put(key, approved);
         definitionVersions.put(id, newVersion);
-        persistDefinition(approved);
         log.debug("Approved process definition id={} newVersion={} approvedBy={}", id, newVersion, approvedBy);
         return approved;
     }
@@ -390,7 +624,13 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
 
     @Override
     public WorkflowRun startRun(String processDefinitionId, Map<String, Object> initialData) {
-        int version = definitionVersions.getOrDefault(processDefinitionId, 0);
+        Map<String, Object> runData = initialData != null ? new HashMap<>(initialData) : new HashMap<>();
+        String environment = Objects.toString(runData.getOrDefault("_environment", "production"));
+        ProcessRelease pinnedRelease = processReleaseRepository == null ? null
+                : processReleaseRepository.findActive(processDefinitionId, environment).orElse(null);
+
+        int version = pinnedRelease != null ? pinnedRelease.getProcessDefinitionVersion()
+                : definitionVersions.getOrDefault(processDefinitionId, 0);
         if (version == 0) {
             throw new IllegalArgumentException("Process definition not found: " + processDefinitionId);
         }
@@ -399,10 +639,12 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
             throw new IllegalStateException(
                     "Process definition " + processDefinitionId + " is not approved (status=" + def.getStatus() + ")");
         }
+        if (pinnedRelease != null) {
+            runData.put("_processReleaseId", pinnedRelease.getId());
+        }
 
         String runId = "wf-" + Instant.now().toString().substring(0, 10) + "-" + shortId();
         Instant now = Instant.now();
-        Map<String, Object> runData = initialData != null ? new HashMap<>(initialData) : new HashMap<>();
 
         // Build step executions from every phase/step in definition order
         List<StepExecution> stepExecutions = new ArrayList<>();
@@ -427,6 +669,8 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                 .id(runId)
                 .processDefinitionId(processDefinitionId)
                 .processVersion(version)
+                .processReleaseId(pinnedRelease != null ? pinnedRelease.getId() : null)
+                .releaseEnvironment(environment)
                 .ontologySnapshotId(def.getOntologySchemaId())
                 .status(RunStatus.RUNNING)
                 .startedAt(now)
@@ -485,7 +729,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         WorkflowRun cancelled = WorkflowRun.builder()
                 .id(run.getId())
                 .processDefinitionId(run.getProcessDefinitionId())
-                .processVersion(run.getProcessVersion())
+                .processVersion(run.getProcessVersion()).processReleaseId(run.getProcessReleaseId()).releaseEnvironment(run.getReleaseEnvironment())
                 .ontologySnapshotId(run.getOntologySnapshotId())
                 .status(RunStatus.CANCELLED)
                 .startedAt(run.getStartedAt())
@@ -502,9 +746,9 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         persistRun(cancelled);
 
         // Fire graph callback for cancelled run
-        if (processGraphCallback != null) {
+        if (!processGraphCallbacks.isEmpty()) {
             try {
-                processGraphCallback.onRunCompleted(cancelled);
+                for (ProcessGraphCallback cb : processGraphCallbacks) cb.onRunCompleted(cancelled);
             } catch (Exception e) {
                 log.debug("Graph callback onRunCompleted failed for cancelled run {}: {}",
                         cancelled.getId(), e.getMessage());
@@ -525,7 +769,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         WorkflowRun updated = WorkflowRun.builder()
                 .id(run.getId())
                 .processDefinitionId(run.getProcessDefinitionId())
-                .processVersion(run.getProcessVersion())
+                .processVersion(run.getProcessVersion()).processReleaseId(run.getProcessReleaseId()).releaseEnvironment(run.getReleaseEnvironment())
                 .ontologySnapshotId(run.getOntologySnapshotId())
                 .status(run.getStatus())
                 .startedAt(run.getStartedAt())
@@ -590,7 +834,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         WorkflowRun resumed = WorkflowRun.builder()
                 .id(run.getId())
                 .processDefinitionId(run.getProcessDefinitionId())
-                .processVersion(run.getProcessVersion())
+                .processVersion(run.getProcessVersion()).processReleaseId(run.getProcessReleaseId()).releaseEnvironment(run.getReleaseEnvironment())
                 .ontologySnapshotId(run.getOntologySnapshotId())
                 .status(RunStatus.RUNNING)
                 .startedAt(run.getStartedAt())
@@ -740,7 +984,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         WorkflowRun resumed = WorkflowRun.builder()
                 .id(run.getId())
                 .processDefinitionId(run.getProcessDefinitionId())
-                .processVersion(run.getProcessVersion())
+                .processVersion(run.getProcessVersion()).processReleaseId(run.getProcessReleaseId()).releaseEnvironment(run.getReleaseEnvironment())
                 .ontologySnapshotId(run.getOntologySnapshotId())
                 .status(nextRunStatus)
                 .startedAt(run.getStartedAt())
@@ -815,7 +1059,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
             WorkflowRun updated = WorkflowRun.builder()
                     .id(run.getId())
                     .processDefinitionId(run.getProcessDefinitionId())
-                    .processVersion(run.getProcessVersion())
+                    .processVersion(run.getProcessVersion()).processReleaseId(run.getProcessReleaseId()).releaseEnvironment(run.getReleaseEnvironment())
                     .ontologySnapshotId(run.getOntologySnapshotId())
                     .status(run.getStatus())
                     .startedAt(run.getStartedAt())
@@ -1020,7 +1264,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         RunStatus runStatus = RunStatus.RUNNING;
 
         // Build a set of completed step IDs for dependency checking
-        java.util.Set<String> completedStepIds = stepExecutions.stream()
+        Set<String> completedStepIds = stepExecutions.stream()
                 .filter(s -> s.getStatus() == StepExecutionStatus.COMPLETED
                           || s.getStatus() == StepExecutionStatus.SKIPPED)
                 .map(StepExecution::getStepId)
@@ -1137,7 +1381,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                         metrics.put("ontologyViolations_" + se.getStepId(), validationErrors);
                         run = WorkflowRun.builder()
                                 .id(run.getId()).processDefinitionId(run.getProcessDefinitionId())
-                                .processVersion(run.getProcessVersion()).ontologySnapshotId(run.getOntologySnapshotId())
+                                .processVersion(run.getProcessVersion()).processReleaseId(run.getProcessReleaseId()).releaseEnvironment(run.getReleaseEnvironment()).ontologySnapshotId(run.getOntologySnapshotId())
                                 .status(run.getStatus()).startedAt(run.getStartedAt()).completedAt(run.getCompletedAt())
                                 .estimatedCompletion(run.getEstimatedCompletion()).stepExecutions(run.getStepExecutions())
                                 .pendingApprovals(run.getPendingApprovals()).controlResults(run.getControlResults())
@@ -1371,13 +1615,36 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
 
                     Map<String, Object> inputs = extractInputs(stepDef, runData);
                     String inputHash = sha256(inputs);
+                    String scriptBody = stepDef.getScriptBody();
+                    String language = stepDef.getScriptLanguage() != null
+                            ? stepDef.getScriptLanguage() : "javascript";
+                    String executableIdentity = "inline";
+                    try {
+                        if (stepDef.getExecutableRef() != null) {
+                            ExecutableArtifactResolver.ResolvedExecutable resolved =
+                                    resolvePinnedExecutable(run, stepDef, ExecutableKind.SCRIPT);
+                            scriptBody = resolved.content();
+                            language = resolved.language();
+                            executableIdentity = resolved.manifest().getArtifactId() + "@"
+                                    + resolved.manifest().getVersion();
+                        }
+                    } catch (Exception e) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(Instant.now())
+                                .inputs(inputs).inputHash(inputHash)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error("Executable resolution failed: " + e.getMessage())
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
 
-                    if (stepDef.getScriptBody() != null && !stepDef.getScriptBody().isBlank()) {
+                    if (scriptBody != null && !scriptBody.isBlank()) {
                         try {
-                            String language = stepDef.getScriptLanguage() != null
-                                    ? stepDef.getScriptLanguage() : "javascript";
                             Map<String, Object> scriptOutputs = stepExecutionDispatcher.executeScript(
-                                    language, stepDef.getScriptBody(), runData);
+                                    language, scriptBody, runData);
 
                             // Store outputs under scriptOutputKey or merge directly
                             String outputKey = stepDef.getScriptOutputKey();
@@ -1404,7 +1671,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                                     .stepId(se.getStepId()).stepName(se.getStepName())
                                     .status(StepExecutionStatus.COMPLETED)
                                     .startedAt(now).completedAt(Instant.now())
-                                    .executedBy("script:" + language)
+                                    .executedBy("script:" + language + ":" + executableIdentity)
                                     .inputs(inputs).outputs(outputs)
                                     .inputHash(inputHash).outputHash(outputHash)
                                     .graphNodeIds(stepDef.getGraphNodeIds())
@@ -1435,6 +1702,74 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                                 .build();
                         stepExecutions.set(i, completed);
                         completedStepIds.add(se.getStepId());
+                    }
+                    controlResults.addAll(evaluateStepControls(stepDef, run.getId(), runData));
+                    break;
+                }
+
+                case AGENT_SESSION: {
+                    if (stepExecutionDispatcher == null) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(now)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error("AGENT_SESSION step requires StepExecutionDispatcher but none is wired")
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
+                    Map<String, Object> inputs = extractInputs(stepDef, runData);
+                    String inputHash = sha256(inputs);
+                    try {
+                        String prompt = stepDef.getAgentPromptTemplate();
+                        String identity = "inline";
+                        if (stepDef.getExecutableRef() != null) {
+                            ExecutableArtifactResolver.ResolvedExecutable resolved =
+                                    resolvePinnedExecutable(run, stepDef, ExecutableKind.AGENT_SESSION);
+                            prompt = resolved.content();
+                            identity = resolved.manifest().getArtifactId() + "@"
+                                    + resolved.manifest().getVersion();
+                        }
+                        if (prompt == null || prompt.isBlank()) {
+                            throw new IllegalStateException("Agent prompt template is required");
+                        }
+                        String conversationId = stepDef.getConversationIdKey() == null ? null
+                                : String.valueOf(runData.get(stepDef.getConversationIdKey()));
+                        if ("null".equals(conversationId)) {
+                            conversationId = null;
+                        }
+                        Map<String, Object> agentResult = stepExecutionDispatcher.executeAgentSession(
+                                stepDef.getAgentSpecId(), prompt, conversationId, new HashMap<>(runData));
+                        Map<String, Object> outputs = new HashMap<>();
+                        String outputKey = stepDef.getConversationOutputKey() == null
+                                ? "conversationResult" : stepDef.getConversationOutputKey();
+                        outputs.put(outputKey, agentResult);
+                        if (stepDef.getConversationIdKey() != null
+                                && agentResult.get("conversationId") != null) {
+                            outputs.put(stepDef.getConversationIdKey(), agentResult.get("conversationId"));
+                        }
+                        runData.putAll(outputs);
+                        StepExecution completed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.COMPLETED)
+                                .startedAt(now).completedAt(Instant.now())
+                                .executedBy("agent:" + stepDef.getAgentSpecId() + ":" + identity)
+                                .inputs(inputs).outputs(outputs)
+                                .inputHash(inputHash).outputHash(sha256(outputs))
+                                .graphNodeIds(stepDef.getGraphNodeIds()).build();
+                        stepExecutions.set(i, completed);
+                        completedStepIds.add(se.getStepId());
+                    } catch (Exception e) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(Instant.now())
+                                .inputs(inputs).inputHash(inputHash)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error("Agent session execution failed: " + e.getMessage()).build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
                     }
                     controlResults.addAll(evaluateStepControls(stepDef, run.getId(), runData));
                     break;
@@ -1592,6 +1927,8 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                     break;
                 }
 
+                // Deprecated DROOLS_* types forward transparently to the native FOL/PSL executor
+                // via the @Deprecated bridge in StepExecutionDispatcher (no KIE at runtime).
                 case DROOLS_RULE:
                 case DROOLS_INFERENCE: {
                     if (stepExecutionDispatcher == null) {
@@ -1621,6 +1958,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                     String inputHash = sha256(facts);
 
                     try {
+                        @SuppressWarnings("deprecation")
                         Map<String, Object> droolsOutputs = stepExecutionDispatcher.executeDroolsRules(
                                 stepDef.getDroolsRuleDrl(), facts, stepDef.getDroolsAgendaGroup(),
                                 stepDef.getDroolsMaxFirings(), stepType == StepType.DROOLS_INFERENCE);
@@ -1631,7 +1969,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                                 .stepId(se.getStepId()).stepName(se.getStepName())
                                 .status(StepExecutionStatus.COMPLETED)
                                 .startedAt(now).completedAt(Instant.now())
-                                .executedBy("drools:" + stepType.name().toLowerCase())
+                                .executedBy("native:" + stepType.name().toLowerCase())
                                 .inputs(facts).outputs(outputs)
                                 .inputHash(inputHash).outputHash(sha256(outputs))
                                 .graphNodeIds(stepDef.getGraphNodeIds())
@@ -1682,6 +2020,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                     String inputHash = sha256(facts);
 
                     try {
+                        @SuppressWarnings("deprecation")
                         Map<String, Object> tableOutputs = stepExecutionDispatcher.executeDroolsDecisionTable(
                                 stepDef.getDroolsDecisionTable(), stepDef.getDroolsInputType(),
                                 facts, stepDef.getDroolsWorksheetName());
@@ -1692,7 +2031,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                                 .stepId(se.getStepId()).stepName(se.getStepName())
                                 .status(StepExecutionStatus.COMPLETED)
                                 .startedAt(now).completedAt(Instant.now())
-                                .executedBy("drools:decision-table")
+                                .executedBy("native:tabular_rule")
                                 .inputs(facts).outputs(outputs)
                                 .inputHash(inputHash).outputHash(sha256(outputs))
                                 .graphNodeIds(stepDef.getGraphNodeIds())
@@ -1705,7 +2044,138 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                                 .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(Instant.now())
                                 .inputs(facts).inputHash(inputHash)
                                 .graphNodeIds(stepDef.getGraphNodeIds())
-                                .error("Drools decision table execution failed: " + e.getMessage())
+                                .error("DROOLS_DECISION_TABLE (native) execution failed: " + e.getMessage())
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
+                    controlResults.addAll(evaluateStepControls(stepDef, run.getId(), runData));
+                    break;
+                }
+
+                // ─── Native FOL/PSL/Tabular — parallel to DROOLS_* (Step 2) ────────
+                case FOL_RULE:
+                case PSL_RULE: {
+                    if (stepExecutionDispatcher == null) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(now)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error(stepType + " step requires StepExecutionDispatcher but none is wired")
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
+                    if (stepDef.getDroolsRuleDrl() == null || stepDef.getDroolsRuleDrl().isBlank()) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(now)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error(stepType + " step requires droolsRuleDrl (PSL rule script) but none is provided")
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
+
+                    Map<String, Object> folFacts = enrichDroolsFacts(stepDef, extractInputsOrAllRunData(stepDef, runData), runData);
+                    String folInputHash = sha256(folFacts);
+
+                    try {
+                        Map<String, Object> folOutputs;
+                        if (stepType == StepType.PSL_RULE) {
+                            folOutputs = stepExecutionDispatcher.executePslRules(
+                                    stepDef.getDroolsRuleDrl(), folFacts);
+                        } else {
+                            folOutputs = stepExecutionDispatcher.executeFolRules(
+                                    stepDef.getDroolsRuleDrl(), folFacts,
+                                    stepDef.getDroolsAgendaGroup(), stepDef.getDroolsMaxFirings());
+                        }
+                        Map<String, Object> outputs = applyDroolsOutputs(stepDef, folOutputs);
+                        runData.putAll(outputs);
+
+                        StepExecution completed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.COMPLETED)
+                                .startedAt(now).completedAt(Instant.now())
+                                .executedBy("native:" + stepType.name().toLowerCase())
+                                .inputs(folFacts).outputs(outputs)
+                                .inputHash(folInputHash).outputHash(sha256(outputs))
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .build();
+                        stepExecutions.set(i, completed);
+                        completedStepIds.add(se.getStepId());
+                    } catch (Exception e) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(Instant.now())
+                                .inputs(folFacts).inputHash(folInputHash)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error(stepType + " execution failed: " + e.getMessage())
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
+                    controlResults.addAll(evaluateStepControls(stepDef, run.getId(), runData));
+                    break;
+                }
+
+                case TABULAR_RULE: {
+                    if (stepExecutionDispatcher == null) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(now)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error("TABULAR_RULE step requires StepExecutionDispatcher but none is wired")
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
+                    if (stepDef.getDroolsDecisionTable() == null || stepDef.getDroolsDecisionTable().isBlank()) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(now)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error("TABULAR_RULE step requires droolsDecisionTable (CSV) but none is provided")
+                                .build();
+                        stepExecutions.set(i, failed);
+                        runStatus = RunStatus.FAILED;
+                        return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
+                    }
+
+                    Map<String, Object> tabFacts = enrichDroolsFacts(stepDef, extractInputsOrAllRunData(stepDef, runData), runData);
+                    String tabInputHash = sha256(tabFacts);
+
+                    try {
+                        Double tabWeight = stepDef.getDroolsInputType() != null ? null : null; // future: dedicated field
+                        Map<String, Object> tabOutputs = stepExecutionDispatcher.executeTabularRule(
+                                stepDef.getDroolsDecisionTable(), stepDef.getDroolsInputType(),
+                                tabWeight, tabFacts);
+                        Map<String, Object> outputs = applyDroolsOutputs(stepDef, tabOutputs);
+                        runData.putAll(outputs);
+
+                        StepExecution completed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.COMPLETED)
+                                .startedAt(now).completedAt(Instant.now())
+                                .executedBy("native:tabular-rule")
+                                .inputs(tabFacts).outputs(outputs)
+                                .inputHash(tabInputHash).outputHash(sha256(outputs))
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .build();
+                        stepExecutions.set(i, completed);
+                        completedStepIds.add(se.getStepId());
+                    } catch (Exception e) {
+                        StepExecution failed = StepExecution.builder()
+                                .stepId(se.getStepId()).stepName(se.getStepName())
+                                .status(StepExecutionStatus.FAILED).startedAt(now).completedAt(Instant.now())
+                                .inputs(tabFacts).inputHash(tabInputHash)
+                                .graphNodeIds(stepDef.getGraphNodeIds())
+                                .error("TABULAR_RULE execution failed: " + e.getMessage())
                                 .build();
                         stepExecutions.set(i, failed);
                         runStatus = RunStatus.FAILED;
@@ -1732,9 +2202,18 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                     String inputHash = sha256(workflowInputs);
 
                     try {
+                        String workflowContent = stepDef.getWorkflowInlineContent();
+                        String executableIdentity = "inline";
+                        if (stepDef.getExecutableRef() != null) {
+                            ExecutableArtifactResolver.ResolvedExecutable resolved =
+                                    resolvePinnedExecutable(run, stepDef, ExecutableKind.WORKFLOW);
+                            workflowContent = resolved.content();
+                            executableIdentity = resolved.manifest().getArtifactId() + "@"
+                                    + resolved.manifest().getVersion();
+                        }
                         Map<String, Object> workflowOutputs = stepExecutionDispatcher.executeWorkflow(
                                 stepDef.getWorkflowEngineType(), stepDef.getWorkflowName(),
-                                stepDef.getWorkflowInlineContent(), workflowInputs,
+                                workflowContent, workflowInputs,
                                 stepDef.getWorkflowTimeoutSeconds());
                         Map<String, Object> outputs = applyOutputKey(stepDef.getWorkflowOutputKey(), workflowOutputs);
                         runData.putAll(outputs);
@@ -1743,7 +2222,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                                 .stepId(se.getStepId()).stepName(se.getStepName())
                                 .status(StepExecutionStatus.COMPLETED)
                                 .startedAt(now).completedAt(Instant.now())
-                                .executedBy("workflow:" + firstNonBlank(stepDef.getWorkflowEngineType(), "unknown"))
+                                .executedBy("workflow:" + firstNonBlank(stepDef.getWorkflowEngineType(), "unknown") + ":" + executableIdentity)
                                 .inputs(workflowInputs).outputs(outputs)
                                 .inputHash(inputHash).outputHash(sha256(outputs))
                                 .graphNodeIds(stepDef.getGraphNodeIds())
@@ -1883,6 +2362,24 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         return buildRun(run, stepExecutions, pendingApprovals, controlResults, runData, runStatus);
     }
 
+    private ExecutableArtifactResolver.ResolvedExecutable resolvePinnedExecutable(
+            WorkflowRun run, ProcessStep step, ExecutableKind expectedKind) {
+        if (processReleaseRepository == null || executableArtifactResolver == null) {
+            throw new IllegalStateException("Pinned executable runtime services are not available");
+        }
+        if (run.getProcessReleaseId() == null || run.getProcessReleaseId().isBlank()) {
+            throw new IllegalStateException("Process run is not pinned to an active release");
+        }
+        if (step.getExecutableRef().getKind() != expectedKind) {
+            throw new IllegalStateException("Step executable kind " + step.getExecutableRef().getKind()
+                    + " cannot execute as " + expectedKind);
+        }
+        ProcessRelease release = processReleaseRepository.findById(run.getProcessReleaseId())
+                .orElseThrow(() -> new IllegalStateException(
+                        "Pinned process release no longer exists: " + run.getProcessReleaseId()));
+        return executableArtifactResolver.resolve(release, step.getExecutableRef());
+    }
+
     // ---------------------------------------------------------------------------
     // Private helpers — run construction
     // ---------------------------------------------------------------------------
@@ -1914,7 +2411,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         WorkflowRun run = WorkflowRun.builder()
                 .id(original.getId())
                 .processDefinitionId(original.getProcessDefinitionId())
-                .processVersion(original.getProcessVersion())
+                .processVersion(original.getProcessVersion()).processReleaseId(original.getProcessReleaseId()).releaseEnvironment(original.getReleaseEnvironment())
                 .ontologySnapshotId(original.getOntologySnapshotId())
                 .status(status)
                 .startedAt(original.getStartedAt())
@@ -1929,7 +2426,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                 .build();
 
         // Fire graph callbacks for newly completed/failed steps
-        if (processGraphCallback != null) {
+        if (!processGraphCallbacks.isEmpty()) {
             // Build a set of previously-terminal step IDs to avoid re-notifying
             Set<String> previouslyTerminal = new HashSet<>();
             if (original.getStepExecutions() != null) {
@@ -1945,7 +2442,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                         || se.getStatus() == StepExecutionStatus.FAILED)
                         && !previouslyTerminal.contains(se.getStepId())) {
                     try {
-                        processGraphCallback.onStepCompleted(run, se);
+                        for (ProcessGraphCallback cb : processGraphCallbacks) cb.onStepCompleted(run, se);
                     } catch (Exception e) {
                         log.debug("Graph callback onStepCompleted failed for step {}: {}",
                                 se.getStepId(), e.getMessage());
@@ -1957,7 +2454,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
             if (status == RunStatus.COMPLETED || status == RunStatus.FAILED
                     || status == RunStatus.CANCELLED) {
                 try {
-                    processGraphCallback.onRunCompleted(run);
+                    for (ProcessGraphCallback cb : processGraphCallbacks) cb.onRunCompleted(run);
                 } catch (Exception e) {
                     log.debug("Graph callback onRunCompleted failed for run {}: {}",
                             run.getId(), e.getMessage());
@@ -2190,9 +2687,9 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
             return;
         }
         if (value.getClass().isArray()) {
-            int length = java.lang.reflect.Array.getLength(value);
+            int length = Array.getLength(value);
             for (int i = 0; i < length; i++) {
-                collectStrings(target, java.lang.reflect.Array.get(value, i));
+                collectStrings(target, Array.get(value, i));
             }
             return;
         }
@@ -2221,10 +2718,10 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
             return true;
         }
         Set<String> normalizedActual = actual.stream()
-                .map(value -> value.toLowerCase(java.util.Locale.ROOT))
+                .map(value -> value.toLowerCase(Locale.ROOT))
                 .collect(Collectors.toSet());
         return required.stream()
-                .map(value -> value.toLowerCase(java.util.Locale.ROOT))
+                .map(value -> value.toLowerCase(Locale.ROOT))
                 .anyMatch(normalizedActual::contains);
     }
 
@@ -2233,10 +2730,10 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
             return List.of();
         }
         Set<String> normalizedActual = actual.stream()
-                .map(value -> value.toLowerCase(java.util.Locale.ROOT))
+                .map(value -> value.toLowerCase(Locale.ROOT))
                 .collect(Collectors.toSet());
         return required.stream()
-                .filter(value -> !normalizedActual.contains(value.toLowerCase(java.util.Locale.ROOT)))
+                .filter(value -> !normalizedActual.contains(value.toLowerCase(Locale.ROOT)))
                 .collect(Collectors.toList());
     }
 
@@ -2346,72 +2843,12 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     /**
      * Validates a single field constraint from the ontology against runData.
      * Checks: required, min, max, regex, enum values.
+     *
+     * <p>Delegates to {@link OntologyConformanceValidator#validateField} — the shared engine — so a
+     * workflow run-data map and a knowledge-graph node are judged by identical field rules.
      */
     private List<String> validateFieldConstraint(FieldDefinition field, Map<String, Object> runData) {
-        List<String> violations = new ArrayList<>();
-        String fieldName = field.getName();
-        Object value = runData.get(fieldName);
-
-        // Required check
-        if (field.isRequired() && value == null) {
-            violations.add(String.format("Required field '%s' is missing", fieldName));
-            return violations; // no point checking further
-        }
-
-        if (value == null) return violations;
-
-        // Min/max for numeric fields
-        if (field.getMin() != null || field.getMax() != null) {
-            double numVal;
-            try {
-                numVal = ((Number) value).doubleValue();
-                if (field.getMin() != null && numVal < field.getMin()) {
-                    violations.add(String.format("Field '%s' value %.2f is below minimum %.2f",
-                            fieldName, numVal, field.getMin()));
-                }
-                if (field.getMax() != null && numVal > field.getMax()) {
-                    violations.add(String.format("Field '%s' value %.2f exceeds maximum %.2f",
-                            fieldName, numVal, field.getMax()));
-                }
-            } catch (ClassCastException e) {
-                // Not a number — skip numeric checks
-            }
-        }
-
-        // Regex for string fields
-        if (field.getRegex() != null && value instanceof String) {
-            if (!((String) value).matches(field.getRegex())) {
-                violations.add(String.format("Field '%s' value '%s' does not match pattern '%s'",
-                        fieldName, value, field.getRegex()));
-            }
-        }
-
-        // Enum validation
-        if (field.getEnumValues() != null && !field.getEnumValues().isEmpty()) {
-            if (value instanceof String) {
-                if (!field.getEnumValues().contains(value)) {
-                    violations.add(String.format("Field '%s' value '%s' not in allowed values: %s",
-                            fieldName, value, field.getEnumValues()));
-                }
-            } else if (value instanceof List) {
-                for (Object item : (List<?>) value) {
-                    if (!field.getEnumValues().contains(String.valueOf(item))) {
-                        violations.add(String.format("Field '%s' array item '%s' not in allowed values: %s",
-                                fieldName, item, field.getEnumValues()));
-                    }
-                }
-            }
-        }
-
-        // MaxLength for string fields
-        if (field.getMaxLength() != null && value instanceof String) {
-            if (((String) value).length() > field.getMaxLength()) {
-                violations.add(String.format("Field '%s' length %d exceeds maximum %d",
-                        fieldName, ((String) value).length(), field.getMaxLength()));
-            }
-        }
-
-        return violations;
+        return OntologyConformanceValidator.validateField(field, runData.get(field.getName()));
     }
 
     /**
@@ -2554,6 +2991,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
         return ProcessDefinition.builder()
                 .id(id)
                 .name(src.getName())
+                .description(src.getDescription())
                 .version(version)
                 .ontologySchemaId(src.getOntologySchemaId())
                 .ontologyVersion(src.getOntologyVersion())
@@ -2564,6 +3002,16 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
                 .controls(src.getControls())
                 .agentSpecs(src.getAgentSpecs())
                 .metadata(src.getMetadata())
+                .narrative(src.getNarrative())
+                .narrativeSource(src.getNarrativeSource())
+                .processDocument(src.getProcessDocument())
+                .processDocumentSource(src.getProcessDocumentSource())
+                .factSheetId(src.getFactSheetId())
+                .sourceSuggestionId(src.getSourceSuggestionId())
+                .sourceGraphNodeIds(src.getSourceGraphNodeIds())
+                .discoveryConfidence(src.getDiscoveryConfidence())
+                .parentProcessId(src.getParentProcessId())
+                .childProcessIds(src.getChildProcessIds())
                 .build();
     }
 
@@ -2652,9 +3100,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     private String sha256(Map<String, Object> data) {
         try {
             String json = data == null ? "{}" : objectMapper.writeValueAsString(data);
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(json.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest);
+            return HashUtils.sha256Hex(json);
         } catch (Exception e) {
             log.warn("SHA-256 computation failed: {}", e.getMessage());
             return "error";
@@ -2667,9 +3113,7 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     private String sha256Object(Object obj) {
         try {
             String json = objectMapper.writeValueAsString(obj);
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(json.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest);
+            return HashUtils.sha256Hex(json);
         } catch (Exception e) {
             log.warn("SHA-256 computation failed: {}", e.getMessage());
             return "error";
@@ -2693,13 +3137,51 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     // ---------------------------------------------------------------------------
 
     private void persistOntology(OntologySchema schema) {
-        Path file = ontologyDir.resolve(versionedKey(schema.getId(), schema.getVersion()) + ".json");
+        Path file = ontologyPath(schema.getId(), schema.getVersion());
         writeJson(file, schema);
     }
 
+    private Path ontologyPath(String id, int version) {
+        validateOntologyId(id);
+        Path file = ontologyDir.resolve(versionedKey(id, version) + ".json").normalize();
+        if (!file.startsWith(ontologyDir.normalize())) {
+            throw new IllegalArgumentException("Ontology path escapes storage directory");
+        }
+        return file;
+    }
+
+    private OntologySchema readOntologySnapshot(Path file) {
+        try {
+            return objectMapper.readValue(file.toFile(), OntologySchema.class);
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not read ontology snapshot " + file, e);
+        }
+    }
+
+    private static void validateOntologyId(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,199}") || id.contains("..")) {
+            throw new IllegalArgumentException("Invalid ontology ID");
+        }
+    }
+
     private void persistDefinition(ProcessDefinition def) {
-        Path file = definitionDir.resolve(versionedKey(def.getId(), def.getVersion()) + ".json");
-        writeJson(file, def);
+        writeJson(definitionPath(def), def);
+    }
+
+    private Path definitionPath(ProcessDefinition def) {
+        validateProcessDefinitionId(def.getId());
+        Path root = definitionDir.toAbsolutePath().normalize();
+        Path file = root.resolve(versionedKey(def.getId(), def.getVersion()) + ".json").normalize();
+        if (!file.startsWith(root)) {
+            throw new IllegalArgumentException("Process definition path escapes storage directory");
+        }
+        return file;
+    }
+
+    private static void validateProcessDefinitionId(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,199}") || id.contains("..")) {
+            throw new IllegalArgumentException("Invalid process definition ID");
+        }
     }
 
     private void persistRun(WorkflowRun run) {
@@ -2728,10 +3210,22 @@ public class ProcessEngineServiceImpl implements ProcessEngineService {
     }
 
     private void writeJson(Path path, Object value) {
+        Path temp = null;
         try {
-            objectMapper.writeValue(path.toFile(), value);
+            Files.createDirectories(path.toAbsolutePath().normalize().getParent());
+            temp = path.resolveSibling(path.getFileName() + ".tmp");
+            objectMapper.writeValue(temp.toFile(), value);
+            try {
+                Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
-            log.error("Failed to persist to {}: {}", path, e.getMessage(), e);
+            throw new IllegalStateException("Failed to persist to " + path, e);
+        } finally {
+            if (temp != null) {
+                try { Files.deleteIfExists(temp); } catch (IOException ignored) { }
+            }
         }
     }
 

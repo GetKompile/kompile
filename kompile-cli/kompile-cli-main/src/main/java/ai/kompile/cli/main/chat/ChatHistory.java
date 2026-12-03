@@ -17,11 +17,14 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -33,7 +36,7 @@ import java.util.*;
  * Each session is stored at {@code ~/.kompile/conversations/<session-id>.txt}
  * with a human-readable format:
  * <pre>
- * ──── Conversation: cli-a1b2c3d4 ────
+ * ──── Conversation: 123e4567-e89b-12d3-a456-426614174000 ────
  * Started: 2025-06-15 14:30:00
  * Server:  http://localhost:8080
  * Agent:   claude
@@ -71,6 +74,7 @@ public class ChatHistory {
                     .withZone(ZoneId.systemDefault());
 
     private static final String SEPARATOR = "──────────────────────────────────";
+    private static final String TITLE_PREFIX = "[title] ";
 
     private final String sessionId;
     private final Path transcriptFile;
@@ -82,7 +86,10 @@ public class ChatHistory {
     private String pendingServerUrl;
     private String pendingAgentName;
     private boolean pendingRagEnabled;
+    private Path pendingWorkingDirectory;
+    private boolean writeFailureReported;
     private final List<String> harvestedSourceIds = new ArrayList<>();
+    private ClaudeTranscriptLink claudeTranscriptLink;
 
     public ChatHistory(String sessionId) {
         this.sessionId = sessionId;
@@ -95,11 +102,21 @@ public class ChatHistory {
      * The file is created lazily on the first actual content write,
      * preventing empty stub files from accumulating.
      */
-    public void open(String serverUrl, String agentName, boolean ragEnabled) throws IOException {
+    public synchronized void open(String serverUrl, String agentName, boolean ragEnabled) throws IOException {
+        open(serverUrl, agentName, ragEnabled, Path.of(System.getProperty("user.dir")));
+    }
+
+    /**
+     * Opens a transcript with an explicit project directory for scoped app sync.
+     */
+    public synchronized void open(String serverUrl, String agentName, boolean ragEnabled,
+                     Path workingDirectory) throws IOException {
         this.opened = true;
         this.pendingServerUrl = serverUrl;
         this.pendingAgentName = agentName;
         this.pendingRagEnabled = ragEnabled;
+        this.pendingWorkingDirectory = workingDirectory == null
+                ? null : workingDirectory.toAbsolutePath().normalize();
     }
 
     /**
@@ -124,6 +141,7 @@ public class ChatHistory {
                 writer.println("Server:  " + (pendingServerUrl != null ? pendingServerUrl : ""));
                 writer.println("Agent:   " + (pendingAgentName != null ? pendingAgentName : ""));
                 writer.println("RAG:     " + (pendingRagEnabled ? "enabled" : "disabled"));
+                writer.println("CWD:     " + (pendingWorkingDirectory != null ? pendingWorkingDirectory : ""));
                 writer.println();
                 writer.println(SEPARATOR);
                 writer.println();
@@ -132,57 +150,92 @@ public class ChatHistory {
             } else {
                 writer.println();
                 writer.println("[resumed " + TIMESTAMP_FMT.format(Instant.now()) + "]");
+                // Record the CURRENT agent on resume. Header readers treat every
+                // "Agent:" line after a "[resumed ...]" marker as authoritative
+                // (last-wins), so the resume listing and --agent auto resolution
+                // track the vendor the transcript is actually continued with
+                // instead of freezing on the vendor that created it.
+                if (pendingAgentName != null && !pendingAgentName.isBlank()) {
+                    String currentRecorded = readRecordedAgent();
+                    if (!pendingAgentName.equals(currentRecorded)) {
+                        writer.println("Agent:   " + pendingAgentName);
+                    }
+                }
+                if (pendingWorkingDirectory != null) {
+                    writer.println("CWD:     " + pendingWorkingDirectory);
+                }
                 writer.println();
             }
         } catch (IOException e) {
-            // Best effort — writer stays null, subsequent writes are no-ops
+            if (!writeFailureReported) {
+                System.err.println("Warning: Could not write chat transcript "
+                        + transcriptFile + ": " + e.getMessage());
+                writeFailureReported = true;
+            }
         }
     }
 
     /**
      * Logs a user message.
      */
-    public void logUserMessage(String message) {
+    public synchronized void logUserMessage(String message) {
         ensureWriter();
         if (writer != null) {
-            writer.println("> " + message);
-            writer.println();
+            KompileTranscriptFormat.writeTurn(writer, "user", message);
         }
     }
 
     /**
      * Logs an assistant response from inline RAG chat.
      */
-    public void logAssistantMessage(String answer, int docsRetrieved, long timeMs) {
+    public synchronized void logAssistantMessage(String answer, int docsRetrieved, long timeMs) {
         ensureWriter();
         if (writer != null) {
-            writer.println(answer);
+            KompileTranscriptFormat.writeTurn(writer, "assistant", answer);
             if (docsRetrieved > 0) {
-                writer.printf("  [%d docs retrieved, %dms]%n", docsRetrieved, timeMs);
+                writer.printf("  [%d docs retrieved, %dms]%n%n", docsRetrieved, timeMs);
             }
-            writer.println();
         }
     }
 
     /**
      * Logs an agent streaming response (from /ask).
      */
-    public void logAgentResponse(String agentName, String fullResponse, long durationMs) {
+    public synchronized void logAgentResponse(String agentName, String fullResponse, long durationMs) {
         ensureWriter();
         if (writer != null) {
             writer.println("[agent:" + agentName + "]");
-            writer.println(fullResponse);
+            KompileTranscriptFormat.writeTurn(writer, "assistant", fullResponse);
             if (durationMs > 0) {
-                writer.printf("  [completed in %dms]%n", durationMs);
+                writer.printf("  [completed in %dms]%n%n", durationMs);
             }
-            writer.println();
+        }
+    }
+
+    /** Display metadata shares the existing assistant record and writer lock, never model history. */
+    public synchronized void logProductAgentResponse(String agentName, String fullResponse, long durationMs,
+            String productTurnId, List<ai.kompile.cli.common.chat.sources.ProductDisplayTurn.ToolPresentation> presentations) {
+        ensureWriter();
+        if (writer == null) return;
+        // Validate before writing any metadata. A display failure cannot fail or resubmit a tool action.
+        com.fasterxml.jackson.databind.node.ObjectNode display = null;
+        try {
+            display = ai.kompile.cli.common.chat.sources.ProductDisplayTurn.metadata(sessionId, productTurnId, presentations);
+        } catch (RuntimeException ignored) { /* Text transcript remains available. */ }
+        writer.println("[agent:" + agentName + "]");
+        if (display != null) writer.println(KompileTranscriptFormat.PRODUCT_DISPLAY_PREFIX + display);
+        KompileTranscriptFormat.writeTurn(writer, "assistant", fullResponse);
+        if (durationMs > 0) writer.printf("  [completed in %dms]%n%n", durationMs);
+        if (writer.checkError() && !writeFailureReported) {
+            System.err.println("Warning: Product display transcript unavailable; do not resubmit completed actions.");
+            writeFailureReported = true;
         }
     }
 
     /**
      * Logs a system event (slash commands, config changes, etc.).
      */
-    public void logSystem(String event) {
+    public synchronized void logSystem(String event) {
         ensureWriter();
         if (writer != null) {
             writer.println("[system] " + event);
@@ -190,10 +243,55 @@ public class ChatHistory {
         }
     }
 
+    /** Persist an explicit user-selected title as transcript metadata. */
+    public synchronized void logSessionTitle(String title) {
+        String normalized = ChatSessionTitle.fromPrompt(title);
+        if (normalized == null) return;
+        ensureWriter();
+        if (writer != null) {
+            writer.println(TITLE_PREFIX + normalized);
+        }
+    }
+
+    public String renameSession(String title) {
+        try {
+            String updated = KompileTranscriptFormat.writeTitleOverride(transcriptFile, title);
+            logSessionTitle(updated);
+            return updated;
+        } catch (IOException failed) {
+            throw new IllegalStateException("Could not save session title", failed);
+        }
+    }
+
+    public String readTitleOverride() {
+        try { return KompileTranscriptFormat.readTitleOverride(transcriptFile); }
+        catch (IOException unavailable) { return null; }
+    }
+
+    /** Return the latest explicit title recorded for this transcript, if any. */
+    public String readSessionTitle() {
+        String override = readTitleOverride();
+        if (override != null) return override;
+        if (!Files.exists(transcriptFile)) return null;
+        String latest = null;
+        try (BufferedReader reader = Files.newBufferedReader(transcriptFile, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith(TITLE_PREFIX)) {
+                    String candidate = line.substring(TITLE_PREFIX.length()).strip();
+                    if (!candidate.isEmpty()) latest = candidate;
+                }
+            }
+        } catch (IOException ignored) {
+            return null;
+        }
+        return latest;
+    }
+
     /**
      * Logs a tool call execution.
      */
-    public void logToolCall(String toolName, boolean isError, long durationMs) {
+    public synchronized void logToolCall(String toolName, boolean isError, long durationMs) {
         ensureWriter();
         if (writer != null) {
             String status = isError ? "error" : "ok";
@@ -204,7 +302,7 @@ public class ChatHistory {
     /**
      * Logs a subagent invocation.
      */
-    public void logSubagent(String agentType, String description, long durationMs, boolean isError) {
+    public synchronized void logSubagent(String agentType, String description, long durationMs, boolean isError) {
         ensureWriter();
         if (writer != null) {
             String status = isError ? "error" : "complete";
@@ -215,7 +313,7 @@ public class ChatHistory {
     /**
      * Logs a todo task event.
      */
-    public void logTodoEvent(String action, String taskId, String subject) {
+    public synchronized void logTodoEvent(String action, String taskId, String subject) {
         ensureWriter();
         if (writer != null) {
             writer.printf("[todo:%s] #%s %s%n", action, taskId, subject);
@@ -223,25 +321,23 @@ public class ChatHistory {
     }
 
     /**
-     * Logs an agentic chat loop step.
-     */
-    public void logAgenticStep(int step, int maxSteps, int toolCallCount) {
-        ensureWriter();
-        if (writer != null) {
-            writer.printf("[agentic-step] %d/%d (%d tool calls)%n", step, maxSteps, toolCallCount);
-        }
-    }
-
-    /**
      * Records that this session harvested content from an external agent session.
      * Written as a header-level metadata line so the resume tool can deduplicate.
      */
-    public void logHarvestedSource(String externalSessionId) {
+    public synchronized void logHarvestedSource(String externalSessionId) {
         if (externalSessionId == null || externalSessionId.isEmpty()) return;
+        if (harvestedSourceIds.contains(externalSessionId)) {
+            if (claudeTranscriptLink != null) claudeTranscriptLink.publish(externalSessionId);
+            return;
+        }
         harvestedSourceIds.add(externalSessionId);
         ensureWriter();
         if (writer != null) {
             writer.println("[harvested:" + externalSessionId + "]");
+        }
+        if (pendingAgentName != null && pendingAgentName.toLowerCase(Locale.ROOT).contains("claude")) {
+            if (claudeTranscriptLink == null) claudeTranscriptLink = new ClaudeTranscriptLink(sessionId);
+            claudeTranscriptLink.publish(externalSessionId);
         }
     }
 
@@ -261,74 +357,36 @@ public class ChatHistory {
      */
     public List<Turn> readTurns() throws IOException {
         List<Turn> turns = new ArrayList<>();
-        if (!Files.exists(transcriptFile)) {
-            return turns;
+        for (ChatTurn turn : KompileTranscriptFormat.readTurns(transcriptFile)) {
+            turns.add(new Turn(turn.role(), turn.content()));
         }
-
-        List<String> lines = Files.readAllLines(transcriptFile, StandardCharsets.UTF_8);
-        StringBuilder currentContent = new StringBuilder();
-        String currentRole = null;
-
-        for (String line : lines) {
-            // Skip header lines
-            if (line.startsWith("────") || line.startsWith("Started:") ||
-                    line.startsWith("Server:") || line.startsWith("Agent:") ||
-                    line.startsWith("RAG:") || line.equals(SEPARATOR)) {
-                continue;
-            }
-
-            // Skip system events and resume markers
-            if (line.startsWith("[system]") || line.startsWith("[resumed")) {
-                continue;
-            }
-
-            if (line.startsWith("> ")) {
-                // Flush previous turn
-                if (currentRole != null && currentContent.length() > 0) {
-                    turns.add(new Turn(currentRole, currentContent.toString().trim()));
-                }
-                currentRole = "user";
-                currentContent.setLength(0);
-                currentContent.append(line.substring(2));
-            } else if (currentRole != null && currentRole.equals("user") && line.isEmpty()) {
-                // End of user message, start assistant
-                if (currentContent.length() > 0) {
-                    turns.add(new Turn("user", currentContent.toString().trim()));
-                    currentContent.setLength(0);
-                    currentRole = "assistant";
-                }
-            } else if (currentRole != null && currentRole.equals("assistant")) {
-                if (line.startsWith("  [") && (line.contains("docs retrieved") || line.contains("completed in"))) {
-                    // Metadata line - skip it from content
-                    continue;
-                }
-                if (line.startsWith("[agent:")) {
-                    // Agent prefix - skip
-                    continue;
-                }
-                if (line.isEmpty() && currentContent.length() > 0) {
-                    // End of assistant message
-                    turns.add(new Turn("assistant", currentContent.toString().trim()));
-                    currentContent.setLength(0);
-                    currentRole = null;
-                } else {
-                    if (currentContent.length() > 0) {
-                        currentContent.append("\n");
-                    }
-                    currentContent.append(line);
-                }
-            }
-        }
-
-        // Flush final turn
-        if (currentRole != null && currentContent.length() > 0) {
-            turns.add(new Turn(currentRole, currentContent.toString().trim()));
-        }
-
         return turns;
     }
 
-    public void close() {
+    /** Returns the newest non-empty assistant turn as clean transcript text. */
+    public synchronized Optional<String> latestAssistantMessage() {
+        if (writer != null) {
+            writer.flush();
+        }
+        try {
+            List<ChatTurn> turns = KompileTranscriptFormat.readTurns(transcriptFile);
+            for (int i = turns.size() - 1; i >= 0; i--) {
+                ChatTurn turn = turns.get(i);
+                if ("assistant".equalsIgnoreCase(turn.role())
+                        && turn.content() != null && !turn.content().isBlank()) {
+                    return Optional.of(turn.content());
+                }
+            }
+        } catch (IOException ignored) {
+            // A missing or partially-written transcript simply has nothing to copy.
+        }
+        return Optional.empty();
+    }
+
+    public synchronized void close() {
+        // A late dispatch callback must not lazily reopen the previous owner's
+        // transcript after a same-terminal reset has resumed it in a new process.
+        opened = false;
         if (writer != null) {
             writer.close();
             writer = null;
@@ -339,6 +397,30 @@ public class ChatHistory {
      * Lists all saved conversations from the index.
      */
     public static List<ConversationSummary> listConversations() {
+        return listConversations(true, null);
+    }
+
+    /**
+     * Lists user-resumable Kompile conversations while rejecting persisted
+     * multi-task/subagent transcripts before any transcript file is opened.
+     */
+    public static List<ConversationSummary> listResumableConversations() {
+        return listConversations(false, null);
+    }
+
+    /**
+     * Lists resumable conversations recorded for exactly the requested working directory.
+     * Legacy transcripts without usable CWD metadata remain available through explicit IDs
+     * and the unscoped listing, but cannot be assumed to belong to a local project.
+     */
+    public static List<ConversationSummary> listResumableConversations(Path workingDirectory) {
+        Path scope = workingDirectory == null
+                ? null : workingDirectory.toAbsolutePath().normalize();
+        return listConversations(false, scope);
+    }
+
+    private static List<ConversationSummary> listConversations(
+            boolean includeSubagents, Path workingDirectory) {
         Path dir = KompileHome.homeDirectory().toPath().resolve("conversations");
         List<ConversationSummary> results = new ArrayList<>();
 
@@ -346,57 +428,52 @@ public class ChatHistory {
             return results;
         }
 
-        File[] files = dir.toFile().listFiles((d, name) -> name.endsWith(".txt") && !name.equals("index.properties"));
-        if (files == null) return results;
+        File[] candidates = dir.toFile().listFiles((d, name) ->
+                name.endsWith(".txt")
+                        && !name.equals("index.properties")
+                        && (includeSubagents
+                        || !name.toLowerCase(Locale.ROOT).contains("subagent-")));
+        if (candidates == null) {
+            return results;
+        }
 
-        // Sort by modified time, newest first
-        Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        // Read each mtime once. Calling File.lastModified() inside the sort comparator
+        // turns a large transcript directory into an O(n log n) stat storm.
+        List<TranscriptFile> files = Arrays.stream(candidates)
+                .map(file -> new TranscriptFile(file, file.lastModified()))
+                .sorted(Comparator.comparingLong(
+                        TranscriptFile::lastModified).reversed())
+                .toList();
 
-        for (File file : files) {
-            String sid = file.getName().replace(".txt", "");
-            String title = "";
-            List<String> harvested = new ArrayList<>();
-            try (BufferedReader reader = new BufferedReader(new FileReader(file, StandardCharsets.UTF_8))) {
-                // Read header to get metadata
-                String line;
-                String started = "";
-                String agent = "";
-                while ((line = reader.readLine()) != null) {
-                    if (line.startsWith("Started:")) {
-                        started = line.substring(8).trim();
-                    } else if (line.startsWith("Agent:")) {
-                        agent = line.substring(6).trim();
-                    } else if (line.startsWith("[harvested:") && line.endsWith("]")) {
-                        harvested.add(line.substring(11, line.length() - 1));
-                    } else if (line.startsWith("> ")) {
-                        String candidate = line.substring(2).trim();
-                        // Skip Claude Code internal command messages — not real user content
-                        if (candidate.startsWith("<local-command-") || candidate.startsWith("<command-")) {
-                            continue;
-                        }
-                        title = candidate;
-                        // For enforcer sessions, the first user message is boilerplate.
-                        // Read ahead to find the actual user prompt after "## User Prompt".
-                        if (title.startsWith("# Enforcer-Controlled Task")) {
-                            String userPrompt = extractEnforcerUserPrompt(reader);
-                            if (userPrompt != null && !userPrompt.isEmpty()) {
-                                title = userPrompt;
-                            }
-                        }
-                        break;
-                    }
+        for (TranscriptFile transcript : files) {
+            File file = transcript.file();
+            String fileName = file.getName();
+            String sid = fileName.substring(0, fileName.length() - ".txt".length());
+            try {
+                // One pass parses the header AND collects [harvested:] markers.
+                var parsed = KompileTranscriptFormat.readHeaderAndHarvested(file.toPath());
+                var header = parsed.header();
+                String title = header.title();
+                String started = header.started() == null ? "" : header.started();
+                String agent = header.agent();
+                String recordedDirectory = header.workingDirectory();
+
+                if (workingDirectory != null
+                        && !workingDirectoryMatches(recordedDirectory, workingDirectory)) {
+                    continue;
                 }
                 // Skip empty sessions (header-only stubs with no user messages)
-                if (title.isEmpty()) {
+                if ("(untitled)".equals(title)) {
                     continue;
                 }
                 results.add(new ConversationSummary(
                         sid,
-                        title.length() > 80 ? title.substring(0, 77) + "..." : title,
+                        title,
                         started,
                         agent,
-                        file.lastModified(),
-                        harvested
+                        transcript.lastModified(),
+                        parsed.harvested(),
+                        recordedDirectory
                 ));
             } catch (IOException e) {
                 // Skip unreadable files
@@ -404,6 +481,19 @@ public class ChatHistory {
         }
 
         return results;
+    }
+
+    private static boolean workingDirectoryMatches(String recordedDirectory, Path workingDirectory) {
+        if (recordedDirectory == null || recordedDirectory.isBlank()) {
+            return false;
+        }
+        try {
+            Path recordedPath = Path.of(recordedDirectory);
+            return recordedPath.isAbsolute()
+                    && workingDirectory.equals(recordedPath.normalize());
+        } catch (RuntimeException invalidPath) {
+            return false;
+        }
     }
 
     /**
@@ -414,23 +504,247 @@ public class ChatHistory {
         return Files.exists(dir.resolve(sessionId + ".txt"));
     }
 
+    /** Resolves the latest working directory recorded in a Kompile transcript. */
+    public static Optional<Path> resolveWorkingDirectory(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        Path file = KompileHome.homeDirectory().toPath()
+                .resolve("conversations").resolve(sessionId + ".txt");
+        String recordedDirectory = KompileTranscriptFormat.readHeader(file).workingDirectory();
+        if (recordedDirectory == null || recordedDirectory.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            Path path = Path.of(recordedDirectory);
+            return path.isAbsolute() ? Optional.of(path.normalize()) : Optional.empty();
+        } catch (RuntimeException invalidPath) {
+            throw new IOException("Invalid transcript working directory: " + recordedDirectory,
+                    invalidPath);
+        }
+    }
+
+    /**
+     * Records a native session id created while reconstructing this Kompile transcript.
+     * The marker is append-only so older transcripts remain readable and the existing
+     * last-marker resolution semantics continue to work after a native store rebuild.
+     */
+    public static synchronized void recordNativeSessionId(String sessionId, String nativeSessionId)
+            throws IOException {
+        if (sessionId == null || sessionId.isBlank()
+                || nativeSessionId == null || nativeSessionId.isBlank()) {
+            return;
+        }
+        Path file = KompileHome.homeDirectory().toPath()
+                .resolve("conversations").resolve(sessionId + ".txt");
+        if (!Files.exists(file)) {
+            return;
+        }
+        String marker = "[harvested:" + nativeSessionId + "]";
+        // Deduplicate only the latest association: A -> B -> A must append A again.
+        // Stream the scan so a large transcript need not be materialized in memory.
+        String latestMarker = null;
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("[harvested:") && line.endsWith("]")) latestMarker = line;
+            }
+        }
+        if (marker.equals(latestMarker)) return;
+        Files.writeString(file, "\n" + marker + "\n", StandardCharsets.UTF_8,
+                StandardOpenOption.APPEND);
+    }
+
+    /**
+     * Appends harness metadata to an existing transcript without opening/resuming a
+     * chat or creating an orphan transcript. Safe for command completion in an MCP
+     * process that does not own the chat's ChatHistory instance. Like logSystem,
+     * this is transcript metadata, not a user/assistant turn or model input.
+     */
+    public static synchronized void recordSystemEvent(String sessionId, String event) throws IOException {
+        if (sessionId == null || sessionId.isBlank() || event == null || event.isBlank()) return;
+        if (!sessionId.matches("[A-Za-z0-9_-][A-Za-z0-9._-]*")) {
+            throw new IOException("Invalid transcript session id");
+        }
+        Path root = KompileHome.homeDirectory().toPath().resolve("conversations").toAbsolutePath().normalize();
+        Path file = ai.kompile.cli.main.chat.activity.ActivitySourceRef.resolve(
+                root.resolve(sessionId + ".txt").toString(), root);
+        if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        String line = event.replaceAll("\\R|\\p{Cntrl}", " ");
+        Files.writeString(file, "\n[system] " + line + "\n\n", StandardCharsets.UTF_8,
+                StandardOpenOption.APPEND, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /**
+     * Resolves the real underlying agent session id for a kompile-stored session.
+     * <p>
+     * Passthrough/managed sessions save their transcript under a synthetic kompile id
+     * (e.g. {@code passthrough-1a2b3c4d}) and record the wrapped agent's own session via
+     * {@code [harvested:<id>]} markers. Native resume ({@code claude --resume},
+     * {@code codex resume}, {@code opencode --session}) must use the harvested id —
+     * the synthetic kompile id means nothing to the agent.
+     *
+     * @param sessionId kompile session id whose transcript to inspect
+     * @param agent the agent that ran the session, used to normalize
+     *              file-name-derived ids; may be null
+     * @return the most recently harvested native session id, or null if the transcript
+     *         is missing or never recorded one
+     */
+    public static String resolveNativeSessionId(String sessionId, String agent) {
+        if (sessionId == null || sessionId.isEmpty()) return null;
+        Path file = KompileHome.homeDirectory().toPath()
+                .resolve("conversations").resolve(sessionId + ".txt");
+        return resolveNativeSessionIdFrom(file, agent);
+    }
+
+    /**
+     * Transcript-file variant of {@link #resolveNativeSessionId(String, String)}.
+     * Scans the whole file and keeps the LAST marker: the underlying agent session can
+     * change across resumes, and each harvest appends a fresh marker.
+     */
+    static String resolveNativeSessionIdFrom(Path transcriptFile, String agent) {
+        if (transcriptFile == null || !Files.exists(transcriptFile)) return null;
+        String lastHarvested = null;
+        try (BufferedReader reader = new BufferedReader(
+                new FileReader(transcriptFile.toFile(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("[harvested:") && line.endsWith("]")) {
+                    lastHarvested = line.substring("[harvested:".length(), line.length() - 1);
+                }
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        return normalizeNativeSessionId(lastHarvested, agent);
+    }
+
+    /**
+     * Normalizes a harvested id to the form the agent's native resume accepts.
+     * Harvested ids are usually session FILE names: codex logs are named
+     * {@code rollout-<timestamp>-<uuid>.jsonl} while {@code codex resume} takes the
+     * bare uuid; the other agents name the file by the session id itself.
+     */
+    public static String normalizeNativeSessionId(String harvestedId, String agent) {
+        if (harvestedId == null || harvestedId.isEmpty()) return null;
+        String lowerAgent = agent == null ? "" : agent.toLowerCase();
+        if (harvestedId.startsWith("rollout-")
+                && (lowerAgent.isEmpty() || lowerAgent.contains("codex"))) {
+            // rollout-2025-06-27T10-30-00-<uuid> → the timestamp is 20 chars before the uuid
+            String trimmed = harvestedId.substring("rollout-".length());
+            return trimmed.length() > 20 ? trimmed.substring(20) : trimmed;
+        }
+        return harvestedId;
+    }
+
+    /**
+     * Returns the agent currently recorded in this transcript's header (last
+     * "Agent:" line). Mirrors the last-wins semantics of the resume listing.
+     */
+    private String readRecordedAgent() {
+        String agent = "";
+        try (BufferedReader reader = new BufferedReader(
+                new FileReader(transcriptFile.toFile(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("Agent:")) {
+                    agent = line.substring("Agent:".length()).trim();
+                }
+            }
+        } catch (IOException e) {
+            return "";
+        }
+        return agent;
+    }
+
+    /**
+     * Records the agent currently running a session so resume (especially
+     * {@code --agent auto}) continues with the latest vendor rather than the
+     * one that created the transcript. Also refreshes the listable
+     * {@code index.properties} agent entry without resetting its creation time.
+     * Best effort: transcript persistence must never block a resume.
+     *
+     * @param sessionId the Kompile transcript id to update
+     * @param agentName the current agent name (wrapper decorations preserved)
+     */
+    public static synchronized void recordAgent(String sessionId, String agentName) {
+        if (sessionId == null || sessionId.isBlank()
+                || agentName == null || agentName.isBlank()) {
+            return;
+        }
+        try {
+            Path file = KompileHome.homeDirectory().toPath()
+                    .resolve("conversations").resolve(sessionId + ".txt");
+            if (Files.exists(file)) {
+                String existing = Files.readString(file, StandardCharsets.UTF_8);
+                String lastRecorded = "";
+                for (String line : existing.lines().toList()) {
+                    if (line.startsWith("Agent:")) {
+                        lastRecorded = line.substring("Agent:".length()).trim();
+                    }
+                }
+                if (!agentName.equals(lastRecorded)) {
+                    // The "[resumed ...]" marker re-opens the header metadata window,
+                    // so the appended "Agent:" line is honored by every reader even
+                    // though it lands after the transcript's last turn.
+                    String prefix = existing.endsWith("\n") ? "" : "\n";
+                    String resumeMarker = "[resumed " + TIMESTAMP_FMT.format(Instant.now()) + "]";
+                    Files.writeString(file, prefix + resumeMarker + "\nAgent:   " + agentName + "\n",
+                            StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+                }
+            }
+            Path indexFile = KompileHome.homeDirectory().toPath()
+                    .resolve("conversations").resolve("index.properties");
+            if (Files.exists(indexFile)) {
+                updateIndexPropertiesLocked(indexFile, props -> props.setProperty(sessionId + ".agent", agentName));
+            }
+        } catch (IOException e) {
+            // Best effort — a failed agent annotation must never break the resume.
+        }
+    }
+
     private void updateIndex(String sessionId, String serverUrl, String agentName) {
         try {
             Path indexFile = conversationsDir.resolve("index.properties");
+            updateIndexPropertiesLocked(indexFile, props -> {
+                props.setProperty(sessionId + ".created", TIMESTAMP_FMT.format(Instant.now()));
+                props.setProperty(sessionId + ".server", serverUrl != null ? serverUrl : "local");
+                props.setProperty(sessionId + ".agent", agentName != null ? agentName : "unknown");
+            });
+        } catch (IOException e) {
+            // Best effort
+        }
+    }
+
+    private static void updateIndexPropertiesLocked(Path indexFile,
+                                                    java.util.function.Consumer<Properties> mutator) throws IOException {
+        Path parent = indexFile.getParent();
+        if (parent != null) Files.createDirectories(parent);
+        Path lockFile = indexFile.resolveSibling(".index.properties.lock");
+        try (java.nio.channels.FileChannel lockChannel = java.nio.channels.FileChannel.open(
+                lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             java.nio.channels.FileLock ignored = lockChannel.lock()) {
             Properties props = new Properties();
-            if (Files.exists(indexFile)) {
-                try (Reader r = new FileReader(indexFile.toFile(), StandardCharsets.UTF_8)) {
+            if (Files.isRegularFile(indexFile)) {
+                try (Reader r = Files.newBufferedReader(indexFile, StandardCharsets.UTF_8)) {
                     props.load(r);
                 }
             }
-            props.setProperty(sessionId + ".created", TIMESTAMP_FMT.format(Instant.now()));
-            props.setProperty(sessionId + ".server", serverUrl != null ? serverUrl : "local");
-            props.setProperty(sessionId + ".agent", agentName != null ? agentName : "unknown");
-            try (Writer w = new FileWriter(indexFile.toFile(), StandardCharsets.UTF_8)) {
-                props.store(w, "Kompile chat conversation index");
+            mutator.accept(props);
+            Path temp = Files.createTempFile(parent, ".index-", ".tmp");
+            try {
+                try (Writer w = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                    props.store(w, "Kompile chat conversation index");
+                }
+                try {
+                    Files.move(temp, indexFile, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temp, indexFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
             }
-        } catch (IOException e) {
-            // Best effort
         }
     }
 
@@ -442,12 +756,13 @@ public class ChatHistory {
         String line;
         boolean foundUserPromptHeader = false;
         while ((line = reader.readLine()) != null) {
-            if (line.startsWith("## User Prompt")) {
+            String contentLine = line.startsWith("> ") ? line.substring(2) : line;
+            if (contentLine.startsWith("## User Prompt")) {
                 foundUserPromptHeader = true;
                 continue;
             }
             if (foundUserPromptHeader) {
-                String trimmed = line.trim();
+                String trimmed = contentLine.trim();
                 // Skip blank lines right after the header
                 if (trimmed.isEmpty()) continue;
                 // Stop at the next section header or end marker
@@ -466,6 +781,9 @@ public class ChatHistory {
         return transcriptFile;
     }
 
+    private record TranscriptFile(File file, long lastModified) {
+    }
+
     public static record Turn(String role, String content, com.fasterxml.jackson.databind.node.ArrayNode rawContentBlocks) {
         /** Convenience constructor for plain-text turns (no structured blocks). */
         public Turn(String role, String content) {
@@ -479,10 +797,18 @@ public class ChatHistory {
             String started,
             String agent,
             long lastModified,
-            List<String> harvestedSourceIds
+            List<String> harvestedSourceIds,
+            String workingDirectory
     ) {
-        public ConversationSummary(String sessionId, String title, String started, String agent, long lastModified) {
-            this(sessionId, title, started, agent, lastModified, List.of());
+        public ConversationSummary(
+                String sessionId, String title, String started, String agent, long lastModified) {
+            this(sessionId, title, started, agent, lastModified, List.of(), null);
+        }
+
+        public ConversationSummary(
+                String sessionId, String title, String started, String agent, long lastModified,
+                List<String> harvestedSourceIds) {
+            this(sessionId, title, started, agent, lastModified, harvestedSourceIds, null);
         }
     }
 }

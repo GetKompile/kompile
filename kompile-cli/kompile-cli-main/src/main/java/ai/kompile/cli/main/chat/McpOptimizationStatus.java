@@ -93,9 +93,7 @@ public class McpOptimizationStatus {
     public McpOptimizationStatus(String baseUrl, ObjectMapper objectMapper) {
         this.baseUrl = normalizeBaseUrl(baseUrl);
         this.objectMapper = objectMapper;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3))
-                .build();
+        this.httpClient = ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(Duration.ofSeconds(3));
         // Local/direct mode always has client-side compression active
         this.localCompressionActive = (this.baseUrl == null);
     }

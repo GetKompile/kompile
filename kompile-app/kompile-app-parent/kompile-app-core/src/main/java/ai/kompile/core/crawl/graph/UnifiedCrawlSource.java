@@ -71,6 +71,9 @@ public class UnifiedCrawlSource {
     @Builder.Default
     private Map<String, Object> properties = new HashMap<>();
 
+    /** Explicit ingest pipeline override; takes precedence over request route rules/defaults. */
+    private String pipelineId;
+
     /**
      * Optional override for the document loader to use for this source
      * (null = auto-detect from content type / global config).
@@ -82,4 +85,14 @@ public class UnifiedCrawlSource {
      * (null = use pipeline or global default).
      */
     private String chunkerName;
+
+    /** Optional source-local size override, in the selected chunker's units. */
+    private Integer chunkSize;
+
+    /** Optional source-local overlap override, in the selected chunker's units. */
+    private Integer chunkOverlap;
+
+    /** Additional source-local chunker options; highest-precedence production overrides. */
+    @Builder.Default
+    private Map<String, Object> chunkerOptions = new HashMap<>();
 }

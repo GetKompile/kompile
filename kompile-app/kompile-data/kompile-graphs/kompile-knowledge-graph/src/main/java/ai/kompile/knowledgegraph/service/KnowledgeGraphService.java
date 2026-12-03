@@ -16,19 +16,91 @@
 package ai.kompile.knowledgegraph.service;
 
 import ai.kompile.core.graphrag.maintenance.model.GraphPruneResult;
+import ai.kompile.core.kgembedding.KGEmbeddingAlgorithm;
 import ai.kompile.knowledgegraph.domain.*;
+import ai.kompile.knowledgegraph.generation.GraphGeneration;
+import ai.kompile.knowledgegraph.generation.GraphGenerationJournal;
+import org.nd4j.linalg.api.ndarray.INDArray;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Queue;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Service interface for knowledge graph operations.
  */
 public interface KnowledgeGraphService {
+
+    /**
+     * Versioned, backend-neutral archive state carried inside node/edge metadata during restores.
+     * Matrix stores retain it privately so first-class domain fields can be reconstructed on reads;
+     * exporters remove it from the public metadata bag to prevent recursive archive growth.
+     */
+    String NODE_RESTORE_STATE_KEY = "kompile.restore.node.v1";
+    String EDGE_RESTORE_STATE_KEY = "kompile.restore.edge.v1";
+
+    // ── Atomic fact-sheet graph generations ─────────────────────────────────
+
+    default boolean supportsGraphGenerations() { return false; }
+
+    default GraphGeneration.Ref beginFactSheetGeneration(long factSheetId, String generationId) {
+        throw new UnsupportedOperationException("Graph generations are not supported");
+    }
+
+    default GraphGeneration.Ref beginFactSheetGeneration(
+            long factSheetId, String generationId, String ownerJobId) {
+        return beginFactSheetGeneration(factSheetId, generationId);
+    }
+
+    default GraphGeneration.Validation validateFactSheetGeneration(GraphGeneration.Ref generation) {
+        throw new UnsupportedOperationException("Graph generations are not supported");
+    }
+
+    default GraphGeneration.Activation activateFactSheetGeneration(GraphGeneration.Ref generation) {
+        throw new UnsupportedOperationException("Graph generations are not supported");
+    }
+
+    default GraphGeneration.Activation activateFactSheetGeneration(
+            GraphGeneration.Ref generation, String operationId) {
+        return activateFactSheetGeneration(generation);
+    }
+
+    default void abortFactSheetGeneration(GraphGeneration.Ref generation) {
+        throw new UnsupportedOperationException("Graph generations are not supported");
+    }
+
+    default void abortFactSheetGeneration(GraphGeneration.Ref generation, String failure) {
+        abortFactSheetGeneration(generation);
+    }
+
+    default GraphGeneration.Activation rollbackFactSheetGeneration(
+            long factSheetId, long expectedRevision) {
+        throw new UnsupportedOperationException("Graph generations are not supported");
+    }
+
+    default GraphGeneration.Activation rollbackFactSheetGeneration(
+            long factSheetId, long expectedRevision, String operationId) {
+        return rollbackFactSheetGeneration(factSheetId, expectedRevision);
+    }
+
+    default Optional<GraphGenerationJournal.Entry> getFactSheetGenerationStatus(long factSheetId) {
+        return Optional.empty();
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // NODE MANAGEMENT
@@ -82,6 +154,39 @@ public interface KnowledgeGraphService {
     }
 
     /**
+     * Specification for one snippet node to create via {@link #createSnippetNodesBatch}.
+     *
+     * <p>Carries the parent-document identity ({@code parentExternalId} + {@code parentFactSheetId})
+     * rather than the full {@link GraphNode} object so the batch payload stays minimal over RPC.</p>
+     */
+    record SnippetSpec(String parentExternalId, Long parentFactSheetId,
+                       String snippetId, String content, int chunkIndex) {}
+
+    /**
+     * Create many SNIPPET nodes in one call, returning them in the same order as {@code specs}.
+     *
+     * <p>The default implementation loops the existing {@link #createSnippetNode} overload,
+     * reconstructing a minimal parent {@link GraphNode} from the spec fields — so all existing
+     * implementors stay correct without change. Stores that can batch (the matrix/vector store)
+     * override this for a single batched write per fact-sheet group.</p>
+     */
+    default List<GraphNode> createSnippetNodesBatch(List<SnippetSpec> specs) {
+        if (specs == null || specs.isEmpty()) {
+            return List.of();
+        }
+        List<GraphNode> created = new ArrayList<>(specs.size());
+        for (SnippetSpec s : specs) {
+            GraphNode parentNode = GraphNode.builder()
+                    .nodeId("doc_" + s.parentExternalId())
+                    .externalId(s.parentExternalId())
+                    .factSheetId(s.parentFactSheetId())
+                    .build();
+            created.add(createSnippetNode(parentNode, s.snippetId(), s.content(), s.chunkIndex()));
+        }
+        return created;
+    }
+
+    /**
      * Create a table/sheet node under a parent document node.
      *
      * @param parentNodeId Parent document node UUID
@@ -104,8 +209,8 @@ public interface KnowledgeGraphService {
         GraphNode parent = parentOpt.get();
 
         // Enrich metadata with table-specific fields
-        Map<String, Object> tableMeta = metadata != null ? new java.util.LinkedHashMap<>(metadata)
-                                                         : new java.util.LinkedHashMap<>();
+        Map<String, Object> tableMeta = metadata != null ? new LinkedHashMap<>(metadata)
+                                                         : new LinkedHashMap<>();
         tableMeta.put("rowCount", rowCount);
         tableMeta.put("columnCount", columnCount);
         if (headers != null && !headers.isEmpty()) {
@@ -160,6 +265,34 @@ public interface KnowledgeGraphService {
     }
 
     /**
+     * Specification for one node to create via {@link #createNodesBatch}.
+     */
+    record NodeSpec(NodeLevel nodeType, String externalId, String title,
+                    String description, Map<String, Object> metadata) {}
+
+    /**
+     * Create many nodes in one call, scoped to a fact sheet, returning the created nodes
+     * in the same order as {@code specs}.
+     *
+     * <p>The default implementation loops over {@link #createNode}, so every existing
+     * implementor keeps working unchanged. Stores that can write in bulk (the matrix/vector
+     * store) override this to collapse N per-node persistence calls into a single batched
+     * write — the per-node path otherwise dominates structural-graph construction (one Lucene
+     * add per spreadsheet cell/formula node, ~thousands per crawl).</p>
+     */
+    default List<GraphNode> createNodesBatch(List<NodeSpec> specs, Long factSheetId) {
+        if (specs == null || specs.isEmpty()) {
+            return List.of();
+        }
+        List<GraphNode> created = new ArrayList<>(specs.size());
+        for (NodeSpec s : specs) {
+            created.add(createNode(s.nodeType(), s.externalId(), s.title(),
+                    s.description(), s.metadata(), factSheetId));
+        }
+        return created;
+    }
+
+    /**
      * Get a node by its UUID
      */
     Optional<GraphNode> getNode(String nodeId);
@@ -171,10 +304,41 @@ public interface KnowledgeGraphService {
 
     /**
      * Get a node by external ID and type, scoped to a fact sheet.
-     * Default implementation delegates to the non-scoped overload.
+     * A null scope delegates to the non-scoped overload; non-null uses the exact fact-sheet lookup.
      */
     default Optional<GraphNode> getNodeByExternalId(String externalId, NodeLevel nodeType, Long factSheetId) {
-        return getNodeByExternalId(externalId, nodeType);
+        return factSheetId == null
+                ? getNodeByExternalId(externalId, nodeType)
+                : getNodeByExternalIdInFactSheet(externalId, nodeType, factSheetId);
+    }
+
+    /**
+     * One external-id lookup row for {@link #getNodesByExternalIds(List)}. A {@code null}
+     * factSheetId means the unscoped lookup.
+     */
+    record ExternalNodeLookup(String externalId, NodeLevel nodeType, Long factSheetId) {
+    }
+
+    /**
+     * Batch-resolve nodes by external id. Rows that resolve to nothing are omitted (the result
+     * order follows the input order of the rows that DID resolve). Implementations backed by a
+     * remote store should override this with a single round-trip.
+     */
+    default List<GraphNode> getNodesByExternalIds(List<ExternalNodeLookup> lookups) {
+        if (lookups == null || lookups.isEmpty()) {
+            return List.of();
+        }
+        List<GraphNode> result = new ArrayList<>(lookups.size());
+        for (ExternalNodeLookup lookup : lookups) {
+            if (lookup == null || lookup.externalId() == null) {
+                continue;
+            }
+            (lookup.factSheetId() != null
+                    ? getNodeByExternalId(lookup.externalId(), lookup.nodeType(), lookup.factSheetId())
+                    : getNodeByExternalId(lookup.externalId(), lookup.nodeType()))
+                    .ifPresent(result::add);
+        }
+        return result;
     }
 
     /**
@@ -198,11 +362,32 @@ public interface KnowledgeGraphService {
     List<GraphNode> getAllSources();
 
     /**
+     * Enumerate the distinct fact-sheet IDs that have graph data, derived from the
+     * {@linkplain #getAllSources() source roots}. Store-agnostic: works on whichever backend is
+     * active (JPA, matrix/vector, or the change-tracking decorator) because it goes through
+     * {@code getAllSources()}. Fact sheets with no SOURCE node (e.g. only manually-added entities)
+     * are not enumerated — acceptable for scheduled maintenance, which acts on crawled structure.
+     */
+    default Set<Long> findFactSheetIds() {
+        return getAllSources().stream()
+                .map(GraphNode::getFactSheetId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * Ordered fact-sheet enumeration for callers that mine or hydrate every available graph.
+     */
+    default List<Long> getFactSheetIdsWithGraphs() {
+        return findFactSheetIds().stream().sorted().toList();
+    }
+
+    /**
      * Get all nodes across all types, up to the given limit.
      * Default implementation combines results from every NodeLevel.
      */
     default List<GraphNode> getAllNodes(int limit) {
-        java.util.List<GraphNode> result = new java.util.ArrayList<>();
+        List<GraphNode> result = new ArrayList<>();
         for (NodeLevel level : NodeLevel.values()) {
             List<GraphNode> byType = getNodesByType(level, limit);
             result.addAll(byType);
@@ -235,6 +420,18 @@ public interface KnowledgeGraphService {
      */
     GraphEdge createEdge(String sourceNodeId, String targetNodeId, EdgeType edgeType,
                           Double weight, String description);
+
+    /**
+     * Create an edge carrying a semantic {@code relationType} (e.g. "WORKS_AT", "FEEDS_INTO") in
+     * addition to the structural {@link EdgeType}. The default ignores {@code relationType} (delegating
+     * to {@link #createEdge(String, String, EdgeType, Double, String)}); implementations that support
+     * it override this — the matrix store persists it as the adjacency key, JPA as a column — so it
+     * round-trips on read and is available for ontology relationship-conformance.
+     */
+    default GraphEdge createEdge(String sourceNodeId, String targetNodeId, EdgeType edgeType,
+                                 String relationType, Double weight, String description) {
+        return createEdge(sourceNodeId, targetNodeId, edgeType, weight, description);
+    }
 
     /**
      * Get an edge by its UUID
@@ -277,7 +474,7 @@ public interface KnowledgeGraphService {
     /**
      * Delete multiple edges in a single batch operation
      */
-    default void deleteEdgesBulk(java.util.List<String> edgeIds) {
+    default void deleteEdgesBulk(List<String> edgeIds) {
         if (edgeIds != null) {
             edgeIds.forEach(this::deleteEdge);
         }
@@ -291,8 +488,66 @@ public interface KnowledgeGraphService {
                                               String label, String description,
                                               String metaJson, EdgeProvenance provenance,
                                               Long factSheetId) {
-        return createEdge(sourceNodeId, targetNodeId, edgeType, weight,
+        // Route the semantic relation label through createEdge's relationType so it is persisted
+        // (matrix: as the adjacency key; JPA: as the relation_type column) instead of dropped.
+        return createEdge(sourceNodeId, targetNodeId, edgeType, label, weight,
                 description != null ? description : label);
+    }
+
+    /**
+     * Specification for one edge to create via {@link #createEdgesBatch}.
+     *
+     * <p>The batch method performs server-side idempotency. Implementations with typed relation
+     * storage should distinguish structural type, semantic label, and fact-sheet scope so parallel
+     * relations between the same endpoints survive archive restore.</p>
+     */
+    record EdgeSpec(
+            String sourceNodeId,
+            String targetNodeId,
+            EdgeType edgeType,
+            Double weight,
+            String description,
+            String label,
+            String metaJson,
+            EdgeProvenance provenance,
+            Long factSheetId) {
+
+        /** Backward-compatible minimal edge specification. */
+        public EdgeSpec(String sourceNodeId, String targetNodeId, EdgeType edgeType,
+                        Double weight, String description) {
+            this(sourceNodeId, targetNodeId, edgeType, weight, description,
+                    null, null, null, null);
+        }
+    }
+
+    /**
+     * Create many edges in one call, skipping pairs that already have an edge between them.
+     *
+     * <p>The default implementation loops existing {@link #edgeExists(String, String)} +
+     * {@link #createEdge(String, String, EdgeType, Double, String)} so every existing implementor
+     * is correct without change. Stores that can batch (the matrix/vector store) override this to
+     * collapse N per-edge round-trips into a single batched write — the per-edge path otherwise
+     * dominates post-extraction normalisation (one RPC per duplicate edge redirect).</p>
+     *
+     * @param specs list of edges to create
+     * @return number of edges actually created (existing edges are not double-counted)
+     */
+    default int createEdgesBatch(List<EdgeSpec> specs) {
+        if (specs == null || specs.isEmpty()) return 0;
+        int created = 0;
+        for (EdgeSpec s : specs) {
+            try {
+                if (!edgeExists(s.sourceNodeId(), s.targetNodeId(),
+                        s.edgeType(), s.label(), s.factSheetId())) {
+                    createEdgeWithMetadata(
+                            s.sourceNodeId(), s.targetNodeId(), s.edgeType(), s.weight(),
+                            s.label(), s.description(), s.metaJson(), s.provenance(),
+                            s.factSheetId());
+                    created++;
+                }
+            } catch (Exception e) { /* best-effort — skip failures */ }
+        }
+        return created;
     }
 
     /**
@@ -303,9 +558,9 @@ public interface KnowledgeGraphService {
                                    String sourcePath, String fileName,
                                    String contentPreview, Map<String, Object> docMeta,
                                    Long factSheetId) {
-        Map<String, Object> sourceMeta = docMeta == null ? Map.of() : new java.util.HashMap<>(docMeta);
+        Map<String, Object> sourceMeta = docMeta == null ? Map.of() : new HashMap<>(docMeta);
         GraphNode sourceNode = createOrUpdateSourceNode(sourceExternalId, jobId, sourceType, sourcePath, sourceMeta);
-        Map<String, Object> documentMeta = docMeta == null ? Map.of() : new java.util.HashMap<>(docMeta);
+        Map<String, Object> documentMeta = docMeta == null ? Map.of() : new HashMap<>(docMeta);
         if (contentPreview != null) documentMeta.put("contentPreview", contentPreview);
         return createDocumentNode(sourceNode, sourcePath, fileName != null ? fileName : sourcePath, documentMeta);
     }
@@ -356,9 +611,9 @@ public interface KnowledgeGraphService {
         }
 
         // BFS with parent tracking
-        java.util.Map<String, String> parentMap = new java.util.LinkedHashMap<>();
-        java.util.Queue<String> queue = new java.util.ArrayDeque<>();
-        java.util.Set<String> visited = new java.util.HashSet<>();
+        Map<String, String> parentMap = new LinkedHashMap<>();
+        Queue<String> queue = new ArrayDeque<>();
+        Set<String> visited = new HashSet<>();
 
         queue.add(fromNodeId);
         visited.add(fromNodeId);
@@ -379,7 +634,7 @@ public interface KnowledgeGraphService {
                     parentMap.put(neighbor, current);
                     if (neighbor.equals(toNodeId)) {
                         // Reconstruct path
-                        java.util.LinkedList<GraphNode> path = new java.util.LinkedList<>();
+                        LinkedList<GraphNode> path = new LinkedList<>();
                         String step = toNodeId;
                         while (step != null) {
                             getNode(step).ifPresent(path::addFirst);
@@ -429,9 +684,50 @@ public interface KnowledgeGraphService {
     List<GraphNode> getNodesByTypeInFactSheet(Long factSheetId, NodeLevel type);
 
     /**
+     * Count ENTITY nodes scoped to a fact sheet without materialising the full list.
+     * The default implementation loads and counts; matrix stores override with a streaming count.
+     */
+    default long countEntityNodesInFactSheet(Long factSheetId) {
+        return getNodesByTypeInFactSheet(factSheetId, NodeLevel.ENTITY).size();
+    }
+
+    /**
+     * Return a bounded page of ENTITY nodes for a fact sheet.
+     * Used by {@code GraphCompactionService} to load entity nodes in bounded chunks
+     * so the full list is never materialised all at once during ENTITY_RESOLUTION.
+     *
+     * <p>The default implementation loads the full list and subLists; matrix stores
+     * override with an efficient streaming skip+limit to avoid full materialisation.</p>
+     *
+     * @param factSheetId fact sheet to scope to (must not be null)
+     * @param offset      zero-based start index
+     * @param pageSize    maximum number of nodes to return
+     */
+    default List<GraphNode> getEntityNodesInFactSheetPage(Long factSheetId, int offset, int pageSize) {
+        List<GraphNode> all = getNodesByTypeInFactSheet(factSheetId, NodeLevel.ENTITY);
+        int start = Math.min(offset, all.size());
+        int end   = Math.min(offset + pageSize, all.size());
+        return new ArrayList<>(all.subList(start, end));
+    }
+
+    /**
      * Get all nodes belonging to a fact sheet.
      */
     List<GraphNode> getNodesInFactSheet(Long factSheetId);
+
+    /** A bounded page whose cursor is opaque to callers except for pass-through. */
+    record GraphPage<T>(List<T> items, int nextCursor, boolean hasMore) {
+        public GraphPage {
+            items = items == null ? List.of() : List.copyOf(items);
+        }
+    }
+
+    default GraphPage<GraphNode> getNodesInFactSheetPage(Long factSheetId, int cursor, int pageSize) {
+        List<GraphNode> all = getNodesInFactSheet(factSheetId);
+        int start = Math.min(cursor, all.size());
+        int end = Math.min(start + pageSize, all.size());
+        return new GraphPage<>(all.subList(start, end), end, end < all.size());
+    }
 
     /**
      * Get all source nodes belonging to a fact sheet.
@@ -466,6 +762,13 @@ public interface KnowledgeGraphService {
      * Get all edges belonging to a fact sheet.
      */
     List<GraphEdge> getEdgesInFactSheet(Long factSheetId);
+
+    default GraphPage<GraphEdge> getEdgesInFactSheetPage(Long factSheetId, int cursor, int pageSize) {
+        List<GraphEdge> all = getEdgesInFactSheet(factSheetId);
+        int start = Math.min(cursor, all.size());
+        int end = Math.min(start + pageSize, all.size());
+        return new GraphPage<>(all.subList(start, end), end, end < all.size());
+    }
 
     /**
      * Get edges of a specific type within a fact sheet.
@@ -530,6 +833,216 @@ public interface KnowledgeGraphService {
     List<GraphNode> getNodesWithEntity(String entityName);
 
     // ═══════════════════════════════════════════════════════════════════════════
+    // NODE EMBEDDINGS (store-agnostic portability)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Export the embeddings the live store holds for a fact sheet's nodes, keyed by nodeId.
+     *
+     * <p>Store-agnostic seam for callers that need the vectors held by the
+     * @Primary store, rather than only the JPA {@code kgEmbedding} column:
+     * the matrix/vector store returns its per-node vectors (the text embeddings used for
+     * similarity search); a JPA-backed store may return its KGE columns. Only nodes that
+     * have an embedding are included. Returned arrays are caller-owned and should be closed
+     * after use. Default: empty (store has none / not supported).</p>
+     *
+     * @param factSheetId fact-sheet scope; {@code null} means all nodes
+     * @return map of nodeId → embedding (never {@code null})
+     */
+    default Map<String, INDArray> exportNodeEmbeddings(Long factSheetId) {
+        return Map.of();
+    }
+
+    /**
+     * Bulk-apply node embeddings (keyed by nodeId) to the live store — used on project
+     * rehydrate to reattach a cloned graph's embeddings instead of recomputing them. The
+     * matrix/vector store additionally re-indexes them so similarity search is warm after a
+     * clone. Embeddings for unknown nodeIds are skipped. Default: no-op (returns 0).
+     *
+     * @param embeddingsByNodeId map of nodeId → embedding to apply
+     * @return number of node embeddings actually applied
+     */
+    default int applyNodeEmbeddings(Map<String, INDArray> embeddingsByNodeId) {
+        return 0;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // GENERAL NODE BATCH UPDATE
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * One node update. Metadata is merged with the existing metadata rather than replacing it.
+     */
+    record NodeUpdate(String nodeId, String title, String description,
+                      Map<String, Object> additionalMetadata) {
+        public NodeUpdate {
+            additionalMetadata = additionalMetadata == null
+                    ? null
+                    : Map.copyOf(additionalMetadata);
+        }
+
+        /** Compatibility name used by graph post-processing code and JSON-facing callers. */
+        public Map<String, Object> metadata() {
+            return additionalMetadata;
+        }
+    }
+
+    /**
+     * Apply node updates in a store-neutral batch contract.
+     * Stores with native batching may override this method.
+     */
+    default int updateNodesBatch(List<NodeUpdate> updates) {
+        if (updates == null || updates.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (NodeUpdate update : updates) {
+            if (update == null || update.nodeId() == null) {
+                continue;
+            }
+            try {
+                Map<String, Object> merged = null;
+                if (update.additionalMetadata() != null) {
+                    Optional<GraphNode> existing = getNode(update.nodeId());
+                    if (existing.isEmpty()) {
+                        continue;
+                    }
+                    merged = new HashMap<>(existing.get().getMetadata());
+                    merged.putAll(update.additionalMetadata());
+                }
+                updateNode(update.nodeId(), update.title(), update.description(), merged);
+                count++;
+            } catch (Exception ignored) {
+                // Best-effort default; transactional stores can provide an atomic override.
+            }
+        }
+        return count;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // KGE METADATA BATCH UPDATE (write KGE keys without triggering sentence re-embed)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * A (nodeId, additionalMetadata) pair for {@link #updateNodeKgeMetadataBatch}.
+     *
+     * <p>The {@code additionalMetadata} map contains only the keys to MERGE into the node's
+     * existing metadata (e.g. {@code kgeEmbedding}, {@code kgeAlgorithm}, {@code kgeVersion}).
+     * Existing metadata keys NOT present in {@code additionalMetadata} are preserved.</p>
+     */
+    record NodeMetadataUpdate(String nodeId, Map<String, Object> additionalMetadata) {}
+
+    /**
+     * Blocks until all pending async embedding tasks (dispatched by {@link VectorStore#add})
+     * have completed and their documents are committed to the store.
+     *
+     * <p>Call this before {@link #updateNodeKgeMetadataBatch} to ensure sentence embeddings
+     * dispatched during graph construction are visible in the adjacency-matrix cache, so the
+     * subsequent metadata-only updates can reuse the cached vectors without re-embedding.
+     * The default is a no-op; the matrix-store implementation delegates to
+     * {@link ai.kompile.core.embeddings.VectorStore#awaitPendingEmbeddings()}.</p>
+     */
+    default void awaitPendingEmbeddings() {}
+
+    /**
+     * Write KGE structural-embedding metadata (kgeEmbedding, kgeAlgorithm, kgeVersion) for
+     * many nodes in a single call WITHOUT triggering sentence re-embeds.
+     *
+     * <p>Each update MERGES its {@code additionalMetadata} keys into the node's existing
+     * metadata — existing keys not present in the update are preserved.  This is the correct
+     * write path for {@link ai.kompile.knowledgegraph.embedding.adapter.MatrixKgEmbeddingGraphAdapter#storeEmbeddings}
+     * so that storing 5 903 KGE vectors does not enqueue 5 903 sentence re-embeds in the
+     * graph subprocess's async-embed pool (the root cause of the post-KGE OOM).</p>
+     *
+     * <p>The default implementation loops {@link #getNode} + metadata-merge + {@link #updateNode}
+     * (with null title/description to avoid re-embedding) so every existing implementor stays
+     * correct.  The matrix/vector store overrides this to do all merges in one batched server-side
+     * call — a single subprocess RPC instead of 5 903.</p>
+     *
+     * @param updates list of (nodeId, additionalMetadata) pairs
+     * @return number of nodes actually updated (nodes not found are skipped)
+     */
+    default int updateNodeKgeMetadataBatch(List<NodeMetadataUpdate> updates) {
+        if (updates == null || updates.isEmpty()) return 0;
+        int count = 0;
+        for (NodeMetadataUpdate u : updates) {
+            try {
+                Optional<GraphNode> nodeOpt = getNode(u.nodeId());
+                if (nodeOpt.isEmpty()) continue;
+                GraphNode node = nodeOpt.get();
+                // Merge: preserve existing metadata, overwrite only the new KGE keys
+                Map<String, Object> merged = node.getMetadata() != null
+                        ? new HashMap<>(node.getMetadata()) : new HashMap<>();
+                merged.putAll(u.additionalMetadata());
+                // Null title+description → MatrixKnowledgeGraphService takes the
+                // no-re-embed (updateNodeMetadata) code path
+                updateNode(u.nodeId(), null, null, merged);
+                count++;
+            } catch (Exception e) { /* best-effort — skip failures */ }
+        }
+        return count;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // KG EMBEDDING STORAGE (TransE/RotatE — structural KGE on nodes and edges)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Store a structural KGE (TransE/RotatE) embedding for a node.
+     * The embedding is keyed by {@code nodeId} (UUID string) and associated metadata
+     * (algorithm, training version, timestamp) are stored alongside.
+     *
+     * <p>Default: no-op (store does not support KGE persistence).</p>
+     */
+    default void storeNodeKgEmbedding(String nodeId, INDArray embedding,
+                                       ai.kompile.core.kgembedding.KGEmbeddingAlgorithm algorithm,
+                                       Long version, java.time.Instant updatedAt) {}
+
+    /**
+     * Retrieve the structural KGE embedding for a node, or {@code null} if none is stored.
+     * Default: {@code null}.
+     */
+    default INDArray getNodeKgEmbedding(String nodeId) { return null; }
+
+    /**
+     * Return nodeIds (UUIDs) of all nodes in a fact sheet that have a stored KGE embedding.
+     * Default: empty list.
+     */
+    default List<GraphNode> findNodesWithKgEmbedding(Long factSheetId) {
+        return List.of();
+    }
+
+    /**
+     * Store a structural KGE relation embedding for an edge type.
+     * Relation embeddings are type-shared (one per EdgeType name) and stored per fact sheet.
+     * Default: no-op.
+     */
+    default void storeEdgeTypeKgEmbedding(String edgeTypeName, INDArray embedding,
+                                           ai.kompile.core.kgembedding.KGEmbeddingAlgorithm algorithm,
+                                           Long version, Long factSheetId) {}
+
+    /**
+     * Return all stored edge-type KGE embeddings for a fact sheet as a map
+     * from EdgeType name → embedding. Default: empty map.
+     */
+    default Map<String, INDArray> getEdgeTypeKgEmbeddings(Long factSheetId) {
+        return Map.of();
+    }
+
+    /**
+     * Return the algorithm used for the stored node KGE embeddings in a fact sheet,
+     * or {@code null} if none. Default: {@code null}.
+     */
+    default ai.kompile.core.kgembedding.KGEmbeddingAlgorithm getStoredKgAlgorithm(Long factSheetId) {
+        return null;
+    }
+
+    /**
+     * Clear all KGE embeddings (node and edge) for a fact sheet. Default: no-op.
+     */
+    default void clearKgEmbeddings(Long factSheetId) {}
+
+    // ═══════════════════════════════════════════════════════════════════════════
     // COUNT / STATISTICS
     // ═══════════════════════════════════════════════════════════════════════════
 
@@ -563,25 +1076,45 @@ public interface KnowledgeGraphService {
     // ═══════════════════════════════════════════════════════════════════════════
 
     /**
-     * Return the node UUIDs (nodeId strings) of ENTITY nodes within the given fact
-     * sheet that have degree 0 — i.e. no edges connect them to any other node —
-     * and have not already been marked stale.
-     *
-     * <p>The default implementation iterates all nodes in the fact sheet and
-     * checks {@link #getEdgesForNode}; stores that maintain edge indices may
-     * override this for efficiency.</p>
+     * Node levels treated as orphan-eligible when {@link #findOrphanNodeIds(Long)} is called
+     * without an explicit set. Kept to the ENTITY layer so the existing auto-prune policy
+     * (OrphanPruner) is unchanged; broader maintenance/health scans pass an explicit level set.
+     */
+    Set<NodeLevel> DEFAULT_ORPHAN_LEVELS = Set.of(NodeLevel.ENTITY);
+
+    /**
+     * Return the nodeId strings of degree-0 ENTITY nodes (no edges connect them) within the
+     * given fact sheet that are not already stale. Delegates to
+     * {@link #findOrphanNodeIds(Long, java.util.Set)} with {@link #DEFAULT_ORPHAN_LEVELS}.
      *
      * @param factSheetId the fact sheet to scan
      * @return list of orphan node UUIDs (never {@code null})
      */
     default List<String> findOrphanNodeIds(Long factSheetId) {
+        return findOrphanNodeIds(factSheetId, DEFAULT_ORPHAN_LEVELS);
+    }
+
+    /**
+     * Return the nodeId strings of degree-0 nodes (no edges connect them) within the given
+     * fact sheet whose {@link NodeLevel} is in {@code levels} and that are not already stale.
+     *
+     * <p>The default implementation iterates all nodes in the fact sheet and checks
+     * {@link #getEdgesForNode}; stores that maintain edge indices override this for efficiency.
+     * Every backend (JPA <em>and</em> the matrix/vector store) MUST honor the level set.</p>
+     *
+     * @param factSheetId the fact sheet to scan
+     * @param levels      node levels to consider; {@code null}/empty falls back to {@link #DEFAULT_ORPHAN_LEVELS}
+     * @return list of orphan node UUIDs (never {@code null})
+     */
+    default List<String> findOrphanNodeIds(Long factSheetId, Set<NodeLevel> levels) {
+        Set<NodeLevel> wanted =
+                (levels == null || levels.isEmpty()) ? DEFAULT_ORPHAN_LEVELS : levels;
         return getNodesInFactSheet(factSheetId).stream()
-                .filter(n -> n.getNodeType() != null
-                        && "ENTITY".equals(n.getNodeType().name()))
+                .filter(n -> n.getNodeType() != null && wanted.contains(n.getNodeType()))
                 .filter(n -> !Boolean.TRUE.equals(n.getStale()))
                 .filter(n -> getEdgesForNode(n.getNodeId()).isEmpty())
                 .map(ai.kompile.knowledgegraph.domain.GraphNode::getNodeId)
-                .collect(java.util.stream.Collectors.toList());
+                .collect(Collectors.toList());
     }
 
     /**
@@ -598,7 +1131,7 @@ public interface KnowledgeGraphService {
                 .filter(n -> !Boolean.TRUE.equals(n.getStale()))
                 .filter(n -> n.getConfidence() != null && n.getConfidence() < minConfidence)
                 .map(ai.kompile.knowledgegraph.domain.GraphNode::getNodeId)
-                .collect(java.util.stream.Collectors.toList());
+                .collect(Collectors.toList());
     }
 
     /**
@@ -615,7 +1148,7 @@ public interface KnowledgeGraphService {
                 .filter(e -> !Boolean.TRUE.equals(e.getStale()))
                 .filter(e -> e.getConfidence() != null && e.getConfidence() < minConfidence)
                 .map(ai.kompile.knowledgegraph.domain.GraphEdge::getEdgeId)
-                .collect(java.util.stream.Collectors.toList());
+                .collect(Collectors.toList());
     }
 
     /**
@@ -640,7 +1173,7 @@ public interface KnowledgeGraphService {
         return getEdgesInFactSheet(factSheetId).stream()
                 .filter(e -> !Boolean.TRUE.equals(e.getStale()))
                 .map(ai.kompile.knowledgegraph.domain.GraphEdge::getEdgeId)
-                .collect(java.util.stream.Collectors.toList());
+                .collect(Collectors.toList());
     }
 
     /**
@@ -673,7 +1206,7 @@ public interface KnowledgeGraphService {
         if (nodeIds == null || nodeIds.isEmpty()) {
             return GraphPruneResult.empty(dryRun);
         }
-        List<String> ids = new java.util.ArrayList<>(nodeIds);
+        List<String> ids = new ArrayList<>(nodeIds);
         if (dryRun) {
             return GraphPruneResult.ofSoftDelete(ids, true);
         }
@@ -682,7 +1215,7 @@ public interface KnowledgeGraphService {
             for (String nodeId : ids) {
                 try {
                     updateNode(nodeId, null, null,
-                            java.util.Map.of("_stale", true,
+                            Map.of("_stale", true,
                                     "_staleAt", java.time.LocalDateTime.now().toString()));
                 } catch (Exception ignored) { /* best-effort */ }
             }
@@ -697,6 +1230,15 @@ public interface KnowledgeGraphService {
             }
             return new GraphPruneResult(ids, deleted, deleted, false);
         }
+    }
+
+    /** Fact-sheet-scoped node pruning for deterministic IDs that may exist in multiple graphs. */
+    default GraphPruneResult pruneNodes(Collection<String> nodeIds,
+                                        boolean softDelete,
+                                        Duration grace,
+                                        boolean dryRun,
+                                        Long factSheetId) {
+        return pruneNodes(nodeIds, softDelete, grace, dryRun);
     }
 
     /**
@@ -719,7 +1261,7 @@ public interface KnowledgeGraphService {
         if (edgeIds == null || edgeIds.isEmpty()) {
             return GraphPruneResult.empty(dryRun);
         }
-        List<String> ids = new java.util.ArrayList<>(edgeIds);
+        List<String> ids = new ArrayList<>(edgeIds);
         if (dryRun) {
             return GraphPruneResult.ofSoftDelete(ids, true);
         }
@@ -793,8 +1335,8 @@ public interface KnowledgeGraphService {
         return updateNode(node.getNodeId(), node.getTitle(),
                 node.getDescription(),
                 node.getMetadataJson() != null
-                        ? java.util.Map.of("_raw", node.getMetadataJson())
-                        : java.util.Map.of());
+                        ? Map.of("_raw", node.getMetadataJson())
+                        : Map.of());
     }
 
     /**
@@ -826,7 +1368,7 @@ public interface KnowledgeGraphService {
         if (type == null) return raw;
         return raw.stream()
                 .filter(n -> n.getNodeType() == type)
-                .collect(java.util.stream.Collectors.toList());
+                .collect(Collectors.toList());
     }
 
     /**
@@ -845,11 +1387,11 @@ public interface KnowledgeGraphService {
     default List<GraphEdge> getStrongEdgesByTypeInFactSheet(Long factSheetId, EdgeType edgeType,
                                                              Double minWeight, int limit) {
         List<GraphEdge> all = getEdgesByTypeInFactSheet(factSheetId, edgeType);
-        java.util.stream.Stream<GraphEdge> stream = all.stream();
+        Stream<GraphEdge> stream = all.stream();
         if (minWeight != null) {
             stream = stream.filter(e -> e.getWeight() != null && e.getWeight() >= minWeight);
         }
-        return stream.limit(limit).collect(java.util.stream.Collectors.toList());
+        return stream.limit(limit).collect(Collectors.toList());
     }
 
     /**
@@ -859,11 +1401,11 @@ public interface KnowledgeGraphService {
      */
     default List<GraphEdge> getStrongEdgesByType(EdgeType edgeType, Double minWeight, int limit) {
         List<GraphEdge> all = searchEdges(null, edgeType, limit * 2);
-        java.util.stream.Stream<GraphEdge> stream = all.stream();
+        Stream<GraphEdge> stream = all.stream();
         if (minWeight != null) {
             stream = stream.filter(e -> e.getWeight() != null && e.getWeight() >= minWeight);
         }
-        return stream.limit(limit).collect(java.util.stream.Collectors.toList());
+        return stream.limit(limit).collect(Collectors.toList());
     }
 
     /**
@@ -912,4 +1454,74 @@ public interface KnowledgeGraphService {
     default Map<String, Object> getTemporalBounds() {
         return Map.of();
     }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // LEVEL-OF-DETAIL (LOD) ENDPOINTS — bounded graph views for large graphs
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Level-of-detail: return a bounded visualization of the top-K nodes by centrality, plus the
+     * induced subgraph edges between them. Ideal as the initial "seed" view for the Sigma.js
+     * visualizer on large graphs. The default falls back to a maxNodes-capped standard
+     * visualization; matrix stores override with a real centrality-ranked selection.
+     *
+     * @param factSheetId optional fact-sheet scope (null = all graphs)
+     * @param k           maximum number of nodes to return
+     * @param metric      "pagerank" (default), "degree", or "betweenness"
+     * @return viz-shape map: nodes / edges / links / statistics
+     *         (statistics.totalAvailableNodes = full node count so the UI can show "K of N")
+     */
+    default Map<String, Object> getTopKVisualizationData(Long factSheetId, int k, String metric) {
+        return getVisualizationData(null, 2, k);
+    }
+
+    /**
+     * Level-of-detail: 1-hop neighborhood expand for a single node. Returns the seed node plus its
+     * immediate neighbors over outgoing and incoming edges (capped at maxNeighbors, sorted by edge
+     * weight desc) and all connecting edges, in the standard viz shape. Reads the first graph that
+     * holds the node; {@link #expandNeighborhoodVisualization(String, int, List, Long)} reads one
+     * fact sheet's graph.
+     *
+     * @param nodeId       the seed node id
+     * @param maxNeighbors cap on returned neighbors (sorted by edge weight desc)
+     * @param edgeTypes    optional edge-type filter (null/empty = all types)
+     * @return viz-shape map: nodes / edges / links / statistics
+     */
+    default Map<String, Object> expandNeighborhoodVisualization(String nodeId, int maxNeighbors,
+                                                                  List<String> edgeTypes) {
+        return expandNeighborhoodVisualization(nodeId, maxNeighbors, edgeTypes, null);
+    }
+
+    /**
+     * {@link #expandNeighborhoodVisualization(String, int, List)} within one fact sheet's graph. The
+     * same node id can live in several sheets, so a caller showing one sheet passes it. The default
+     * returns an empty result; matrix stores override with a direct adjacency-list expansion (no
+     * full-graph scan).
+     *
+     * @param factSheetId the fact sheet whose graph to read, or null for the first graph holding the node
+     */
+    default Map<String, Object> expandNeighborhoodVisualization(String nodeId, int maxNeighbors,
+                                                                  List<String> edgeTypes, Long factSheetId) {
+        return Map.of("nodes", List.of(), "edges", List.of(), "links", List.of(),
+                "statistics", Map.of("totalAvailableNodes", 0));
+    }
+
+    /**
+     * Batch-update arbitrary metadata on existing edges without touching their topology.
+     * Used by GNN/link-prediction overlays to attach scores post-hoc.
+     *
+     * @param updates list of edge-id + metadata pairs
+     * @return count of edges successfully updated
+     */
+    default int updateEdgeMetadataBatch(List<EdgeMetadataUpdate> updates) {
+        return 0;
+    }
+
+    /**
+     * Payload for {@link #updateEdgeMetadataBatch}: identifies an edge and carries the
+     * key/value metadata to merge into it. The {@code edgeId} format is
+     * {@code sourceNodeId::targetNodeId::edgeType}, which matches the compound id produced
+     * by the matrix store.
+     */
+    record EdgeMetadataUpdate(String edgeId, Map<String, Object> additionalMetadata) {}
 }

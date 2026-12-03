@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.utils.StringUtils;
 import com.fasterxml.jackson.annotation.JsonCreator;
@@ -27,9 +28,11 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -51,6 +54,7 @@ public class MessageQueue {
 
         public enum QueuedMessageStatus {
             PENDING,
+            EDITING,
             SENDING_NOW,
             FAILED
         }
@@ -113,6 +117,28 @@ public class MessageQueue {
     private final String sessionId;
     private final Path queueFile;
     private final ObjectMapper objectMapper;
+    private volatile Runnable changeListener;
+    private volatile String saveFailure = "";
+
+    /**
+     * Installs the owning view's invalidation callback. It must only schedule a
+     * redraw, not paint synchronously: mutations hold the queue monitor.
+     */
+    public void setChangeListener(Runnable listener) {
+        this.changeListener = listener;
+    }
+
+    private void notifyChange() {
+        Runnable listener = changeListener;
+        if (listener == null) return;
+        try {
+            listener.run();
+        } catch (RuntimeException e) {
+            // A disposed/failed view must not turn a successful dequeue into a
+            // failed dispatch or restore input that has already been sent.
+            System.err.println("Warning: Failed to refresh message queue: " + e.getMessage());
+        }
+    }
 
     /**
      * Creates a new MessageQueue for the given session.
@@ -131,13 +157,28 @@ public class MessageQueue {
      * Adds a message to the end of the queue.
      *
      * @param content the message content
-     * @return the queued message
+     * @return the queued message, or null when identical content is already queued
      */
-    public QueuedMessage enqueue(String content) {
+    public synchronized QueuedMessage enqueue(String content) {
+        if (containsContent(content)) return null;
         QueuedMessage message = new QueuedMessage(content);
         queue.add(message);
         saveQueue();
         return message;
+    }
+
+    private boolean containsContent(String content) {
+        return queue.stream().anyMatch(message -> Objects.equals(message.getContent(), content));
+    }
+
+    /** Restore a previously claimed message to the head without changing its identity or order. */
+    public synchronized void requeueFirst(QueuedMessage message) {
+        if (message == null || queue.contains(message)) return;
+        // A duplicate may arrive while this entry is claimed. The original
+        // claim owns the head position and identity when dispatch rolls back.
+        queue.removeIf(queued -> Objects.equals(queued.getContent(), message.getContent()));
+        queue.add(0, message);
+        saveQueue();
     }
 
     /**
@@ -146,7 +187,7 @@ public class MessageQueue {
      * @param id the message ID
      * @return true if removed, false if not found
      */
-    public boolean remove(String id) {
+    public synchronized boolean remove(String id) {
         boolean removed = queue.removeIf(msg -> msg.getId().equals(id));
         if (removed) {
             saveQueue();
@@ -156,26 +197,96 @@ public class MessageQueue {
 
     /**
      * Replaces the content of a queued message while preserving its ID and status.
+     * If another entry already has that content, silently removes the edited duplicate.
      *
      * @param id the message ID
      * @param content the new message content
      * @return true if updated, false if not found
      */
-    public boolean update(String id, String content) {
+    public synchronized boolean update(String id, String content) {
         if (id == null || content == null) return false;
         for (int i = 0; i < queue.size(); i++) {
             QueuedMessage existing = queue.get(i);
             if (existing.getId().equals(id)) {
+                if (queue.stream().anyMatch(message -> !message.getId().equals(id)
+                        && Objects.equals(message.getContent(), content))) {
+                    queue.remove(i);
+                    saveQueue();
+                    return true;
+                }
+                QueuedMessage.QueuedMessageStatus nextStatus =
+                        existing.getStatus() == QueuedMessage.QueuedMessageStatus.EDITING
+                                ? QueuedMessage.QueuedMessageStatus.PENDING
+                                : existing.getStatus();
                 QueuedMessage replacement = new QueuedMessage(
                         existing.getId(),
                         content,
                         existing.getCreatedAt(),
                         Instant.now(),
-                        existing.getStatus());
+                        nextStatus);
                 queue.set(i, replacement);
                 saveQueue();
                 return true;
             }
+        }
+        return false;
+    }
+
+    /**
+     * Marks one queued message as being edited without removing it from the
+     * visible queue. Only one edit lease may be active at a time.
+     */
+    public synchronized boolean beginEdit(String id) {
+        if (id == null || id.isBlank()) return false;
+        for (QueuedMessage message : queue) {
+            if (message.getStatus() == QueuedMessage.QueuedMessageStatus.EDITING) {
+                return message.getId().equals(id);
+            }
+        }
+        return replaceStatus(id, QueuedMessage.QueuedMessageStatus.EDITING);
+    }
+
+    /** Return an abandoned edit lease to the normal pending state. */
+    public synchronized boolean cancelEdit(String id) {
+        QueuedMessage message = get(id);
+        if (message == null
+                || message.getStatus() != QueuedMessage.QueuedMessageStatus.EDITING) {
+            return false;
+        }
+        return replaceStatus(id, QueuedMessage.QueuedMessageStatus.PENDING);
+    }
+
+    /**
+     * Moves a queued message to a zero-based position while preserving its ID,
+     * timestamps, content, and status.
+     */
+    public synchronized boolean move(String id, int targetIndex) {
+        if (id == null || id.isBlank() || queue.isEmpty()) return false;
+        int sourceIndex = -1;
+        for (int i = 0; i < queue.size(); i++) {
+            if (queue.get(i).getId().equals(id)) {
+                sourceIndex = i;
+                break;
+            }
+        }
+        if (sourceIndex < 0) return false;
+        int destination = Math.max(0, Math.min(targetIndex, queue.size() - 1));
+        if (sourceIndex == destination) return true;
+        QueuedMessage message = queue.remove(sourceIndex);
+        queue.add(destination, message);
+        saveQueue();
+        return true;
+    }
+
+    private boolean replaceStatus(String id, QueuedMessage.QueuedMessageStatus status) {
+        for (int i = 0; i < queue.size(); i++) {
+            QueuedMessage existing = queue.get(i);
+            if (!existing.getId().equals(id)) continue;
+            queue.set(i, new QueuedMessage(
+                    existing.getId(), existing.getContent(), existing.getCreatedAt(),
+                    Instant.now(), status));
+            notifyChange();
+            return true;
         }
         return false;
     }
@@ -216,8 +327,11 @@ public class MessageQueue {
      *
      * @return the first message, or null if queue is empty
      */
-    public QueuedMessage dequeue() {
+    public synchronized QueuedMessage dequeue() {
         if (queue.isEmpty()) {
+            return null;
+        }
+        if (queue.get(0).getStatus() == QueuedMessage.QueuedMessageStatus.EDITING) {
             return null;
         }
         QueuedMessage message = queue.remove(0);
@@ -225,10 +339,26 @@ public class MessageQueue {
         return message;
     }
 
+    /** Atomically claims a specific non-editing message for dispatch. */
+    public synchronized QueuedMessage takeForSend(String id) {
+        if (id == null || id.isBlank()) return null;
+        for (int i = 0; i < queue.size(); i++) {
+            QueuedMessage message = queue.get(i);
+            if (!message.getId().equals(id)) continue;
+            if (message.getStatus() == QueuedMessage.QueuedMessageStatus.EDITING) {
+                return null;
+            }
+            queue.remove(i);
+            saveQueue();
+            return message;
+        }
+        return null;
+    }
+
     /**
      * Clears all messages from the queue.
      */
-    public void clear() {
+    public synchronized void clear() {
         queue.clear();
         saveQueue();
     }
@@ -256,10 +386,45 @@ public class MessageQueue {
      */
     private void saveQueue() {
         try {
+            writeQueue();
+        } finally {
+            // The live queue changed even if persistence failed. In particular,
+            // dequeue/takeForSend must not wait for later output to invalidate its preview.
+            notifyChange();
+        }
+    }
+
+    /** Why the queue is not on disk right now; empty when it is. */
+    public String saveFailure() {
+        return saveFailure;
+    }
+
+    /**
+     * Write the queue again if the last write failed.
+     *
+     * @return whether the queue as it stands is on disk, so a chat that ends now loses nothing
+     */
+    public synchronized boolean ensureSaved() {
+        if (!saveFailure.isEmpty()) writeQueue();
+        return saveFailure.isEmpty();
+    }
+
+    /** Written beside the file and moved over it, so a crash mid-write cannot truncate the queue. */
+    private void writeQueue() {
+        try {
             String json = objectMapper.writeValueAsString(queue);
-            Files.writeString(queueFile, json);
+            Path target = queueFile.toAbsolutePath();
+            Path temp = Files.createTempFile(target.getParent(), "." + target.getFileName(), ".tmp");
+            try {
+                Files.writeString(temp, json);
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+            saveFailure = "";
         } catch (IOException e) {
-            // Silently fail - queue is in-memory primary
+            // The queue still works from memory; whoever needs it durable asks ensureSaved().
+            saveFailure = e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
             System.err.println("Warning: Failed to save message queue: " + e.getMessage());
         }
     }
@@ -274,7 +439,18 @@ public class MessageQueue {
         try {
             String json = Files.readString(queueFile);
             List<QueuedMessage> loaded = objectMapper.readValue(json, new TypeReference<List<QueuedMessage>>() {});
-            queue.addAll(loaded);
+            for (QueuedMessage message : loaded) {
+                if (containsContent(message.getContent())) continue;
+                // EDITING is an in-memory lease. A process exit must never leave
+                // a persisted queue permanently blocked on its next launch.
+                if (message.getStatus() == QueuedMessage.QueuedMessageStatus.EDITING) {
+                    queue.add(new QueuedMessage(
+                            message.getId(), message.getContent(), message.getCreatedAt(),
+                            message.getUpdatedAt(), QueuedMessage.QueuedMessageStatus.PENDING));
+                } else {
+                    queue.add(message);
+                }
+            }
         } catch (IOException e) {
             System.err.println("Warning: Failed to load message queue: " + e.getMessage());
         }
@@ -296,8 +472,8 @@ public class MessageQueue {
             try {
                 Files.createDirectories(queuesDir);
             } catch (IOException e) {
-                // Fall back to temp directory
-                queuesDir = Path.of(System.getProperty("java.io.tmpdir"), "kompile-queues");
+                // Fall back to Kompile's tmp, never the system temp directory
+                queuesDir = SessionTmpPaths.kompileTmpRoot().resolve("queues");
                 try {
                     Files.createDirectories(queuesDir);
                 } catch (IOException ex) {

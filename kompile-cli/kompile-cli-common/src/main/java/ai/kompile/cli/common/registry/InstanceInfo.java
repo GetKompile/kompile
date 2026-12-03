@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.common.registry;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -30,14 +31,24 @@ import java.time.Instant;
 @Builder
 @NoArgsConstructor
 @AllArgsConstructor
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class InstanceInfo {
     private String name;
-    private String type;  // "app", "staging", "agent"
+    private String type;  // "app", "chat", "chat-harness", "staging", "agent"
     private int port;
     private long pid;
     private String jarPath;
     private String projectDir;
     private Instant startedAt;
+    /** Canonical path of the Kompile home directory this instance is operating against. */
+    private String kompileHome;
+    /** Persistent UUID of the Kompile home directory (from {@code <home>/peer/home-id}). */
+    private String homeId;
+
+    public InstanceInfo(String name, String type, int port, long pid, String jarPath,
+                        String projectDir, Instant startedAt) {
+        this(name, type, port, pid, jarPath, projectDir, startedAt, null, null);
+    }
 
     public String getUrl() {
         return "http://localhost:" + port;

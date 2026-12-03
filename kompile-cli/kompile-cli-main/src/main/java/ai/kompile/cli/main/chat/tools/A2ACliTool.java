@@ -78,9 +78,7 @@ public class A2ACliTool implements CliTool {
 
     public A2ACliTool() {
         this.mapper = JsonUtils.standardMapper();
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = KompileBackendClient.sharedHttpClient();
         this.configPath = Path.of(System.getProperty("user.home"),
                 ".kompile", "config", "a2a-agents.json");
     }
@@ -148,6 +146,9 @@ public class A2ACliTool implements CliTool {
 
     @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
+        if (context.isSupervisedChild()) {
+            return ToolResult.error(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.message(TOOL_ID));
+        }
         String action = params.path("action").asText("");
 
         return switch (action) {

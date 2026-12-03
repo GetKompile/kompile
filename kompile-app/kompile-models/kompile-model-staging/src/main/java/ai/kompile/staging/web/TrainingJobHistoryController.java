@@ -37,7 +37,6 @@ import java.util.Map;
 @ConditionalOnProperty(name = "kompile.staging.app.enabled", havingValue = "true")
 @RestController
 @RequestMapping("/api/training/history")
-@CrossOrigin(origins = "*")
 public class TrainingJobHistoryController {
 
     private static final Logger log = LoggerFactory.getLogger(TrainingJobHistoryController.class);
@@ -69,6 +68,16 @@ public class TrainingJobHistoryController {
     @GetMapping("/{taskId}")
     public ResponseEntity<TrainingJobHistory> getJob(@PathVariable String taskId) {
         return historyService.getJob(taskId)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    /**
+     * Get the deploy/export artifact manifest emitted by a completed training job.
+     */
+    @GetMapping("/{taskId}/artifact")
+    public ResponseEntity<Map<String, Object>> getJobArtifactManifest(@PathVariable String taskId) {
+        return historyService.getArtifactManifest(taskId)
                 .map(ResponseEntity::ok)
                 .orElse(ResponseEntity.notFound().build());
     }

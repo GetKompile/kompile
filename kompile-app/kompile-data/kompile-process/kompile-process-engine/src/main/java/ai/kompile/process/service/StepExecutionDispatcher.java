@@ -61,6 +61,16 @@ public interface StepExecutionDispatcher {
     Map<String, Object> executeScript(String language, String scriptBody, Map<String, Object> runData);
 
     /**
+     * Runs or resumes a conversational agent session. The result should include a conversationId
+     * and may include structured values that subsequent SCRIPT steps consume.
+     */
+    default Map<String, Object> executeAgentSession(String agentSpecId, String promptTemplate,
+                                                    String conversationId,
+                                                    Map<String, Object> context) {
+        throw new UnsupportedOperationException("Agent session execution is not supported by this dispatcher");
+    }
+
+    /**
      * Converts an Excel spreadsheet's formulas to code via LLM without executing.
      * Returns the generated code as an artifact for review/editing.
      *
@@ -136,6 +146,54 @@ public interface StepExecutionDispatcher {
                                                            Map<String, Object> facts,
                                                            String worksheetName) {
         throw new UnsupportedOperationException("Drools decision table execution is not supported by this dispatcher");
+    }
+
+    // ─── Native reasoning dispatch (replaces Drools for new nodes) ──────────────
+
+    /**
+     * Executes a native FOL/PSL rule program as a workflow step (replaces DROOLS_RULE).
+     *
+     * @param ruleScript  PSL-style rule text (one rule per line: {@code weight: Body -> Head ^2})
+     * @param facts       named facts / observed atoms derived from run data
+     * @param agendaGroup optional rule subset hint (currently informational)
+     * @param maxFirings  optional cap on PSL MAP iterations
+     * @return map of inferred atom values plus {@code _rulesFired}, {@code _converged}, {@code _inferredFacts}
+     */
+    default Map<String, Object> executeFolRules(String ruleScript,
+                                                Map<String, Object> facts,
+                                                String agendaGroup,
+                                                Integer maxFirings) {
+        throw new UnsupportedOperationException("FOL rule execution is not supported by this dispatcher");
+    }
+
+    /**
+     * Executes a native PSL full-inference program as a workflow step (replaces DROOLS_INFERENCE).
+     * Runs the crisp Datalog fixpoint first, then PSL MAP inference.
+     *
+     * @param ruleScript  PSL-style rule text
+     * @param facts       named facts derived from run data
+     * @return map of inferred atom values plus {@code _rulesFired}, {@code _converged}, {@code _inferredFacts}
+     */
+    default Map<String, Object> executePslRules(String ruleScript,
+                                                Map<String, Object> facts) {
+        throw new UnsupportedOperationException("PSL rule execution is not supported by this dispatcher");
+    }
+
+    /**
+     * Executes a CSV tabular decision table via the native TableDecisionCompiler → PSL pipeline
+     * (replaces DROOLS_DECISION_TABLE).
+     *
+     * @param tableScript CSV decision table (first row = header with optional :CONDITION/:CONCLUSION role suffixes)
+     * @param hitPolicy   hit policy: FIRST (default), ALL, PRIORITY
+     * @param weight      optional base soft-truth weight (default 2.0)
+     * @param facts       named facts / observed atoms derived from run data
+     * @return map of inferred atom values plus {@code _rulesFired}, {@code _converged}, {@code _inferredFacts}
+     */
+    default Map<String, Object> executeTabularRule(String tableScript,
+                                                   String hitPolicy,
+                                                   Double weight,
+                                                   Map<String, Object> facts) {
+        throw new UnsupportedOperationException("Tabular rule execution is not supported by this dispatcher");
     }
 
     /**

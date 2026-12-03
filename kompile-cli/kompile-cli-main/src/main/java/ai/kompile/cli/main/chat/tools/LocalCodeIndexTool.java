@@ -17,23 +17,30 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.tools.grounding.CodeGraphLearningRunner;
 import ai.kompile.cli.main.codeindex.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * MCP-compatible CLI tool for local code indexing. Works entirely offline —
@@ -47,32 +54,28 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class LocalCodeIndexTool implements CliTool {
 
-    // ── DB caching ─────────────────────────────────────────────────────────
-    // Cache IndexDatabase per project_id across calls to avoid open/close overhead.
-    private static final ConcurrentHashMap<String, IndexDatabase> DB_CACHE = new ConcurrentHashMap<>();
-
-    /**
-     * Get or open a cached IndexDatabase for the given project.
-     */
-    static IndexDatabase getCachedDb(String projectId) throws java.sql.SQLException {
+    /** Open an operation-owned reader; callers must close it, never share JDBC connections. */
+    static IndexDatabase openReader(String projectId) throws SQLException {
         Path indexDir = LocalCodeIndexer.getIndexDir(projectId);
         if (!Files.exists(indexDir.resolve("index.db"))) return null;
-        return DB_CACHE.computeIfAbsent(projectId, k -> {
-            try {
-                return IndexDatabase.open(indexDir);
-            } catch (java.sql.SQLException e) {
-                throw new RuntimeException(e);
-            }
-        });
+        return IndexDatabase.openReadOnly(indexDir);
     }
 
-    /**
-     * Close all cached database connections. Called on shutdown.
-     */
-    public static void closeAll() {
-        DB_CACHE.values().forEach(IndexDatabase::close);
-        DB_CACHE.clear();
-    }
+    /** Compatibility shutdown hook: readers now close at the end of each operation. */
+    public static void closeAll() {}
+
+    // ── Project resolution + freshness ─────────────────────────────────────
+    // Actions that keep their own directory-derived project_id defaults.
+    private static final Set<String> PROJECT_RESOLUTION_EXEMPT =
+            Set.of("index_status", "list", "modules");
+
+    // Read actions preceded by a throttled incremental refresh of the index.
+    // 'health' and 'stats' stay unrefreshed on purpose — they REPORT staleness.
+    private static final Set<String> REFRESHABLE_ACTIONS = Set.of(
+            "search", "ranked_search", "blended_search", "signatures", "impact",
+            "routing", "spath", "find", "replace", "usages", "pagerank", "clones",
+            "cochanges", "unused_exports", "callers", "implementors", "trace",
+            "spring_resolve", "debug_trace", "changed_context");
 
     // ── Token budget ───────────────────────────────────────────────────────
     private static final int DEFAULT_MAX_TOKENS = 0; // 0 = unlimited
@@ -101,7 +104,11 @@ public class LocalCodeIndexTool implements CliTool {
     @Override
     public String description() {
         return "Index and search a codebase locally. Extracts code entities (classes, methods, functions) " +
-                "with incremental indexing. Actions: index, search, ranked_search (multi-signal relevance), " +
+                "with incremental indexing; indexes stay fresh automatically via per-project background " +
+                "watchers and refresh passes. " +
+                "Actions: index (background job by default; waits briefly, then returns a job handle), " +
+                "index_status (background jobs + maintenance state), repair (synchronous SQLite check and in-place FTS repair), " +
+                "search, ranked_search (multi-signal relevance), " +
                 "blended_search (auto-selects strategy: spath for symbols, ranked for names, compressed for broad), " +
                 "signatures (token-compressed file views), impact (blast radius analysis), " +
                 "health (index quality score), routing (file complexity tiers), " +
@@ -129,7 +136,11 @@ public class LocalCodeIndexTool implements CliTool {
 
         ObjectNode action = props.putObject("action");
         action.put("type", "string");
-        action.put("description", "Action: 'index' (index a directory), 'search' (find entities), " +
+        action.put("description", "Action: 'index' (index a directory — runs as a background job by default, " +
+                "waits briefly then returns a job handle), " +
+                "'index_status' (background index jobs + per-project maintenance state), " +
+                "'repair' (synchronous integrity check and in-place FTS repair; never replaces a live database), " +
+                "'search' (find entities), " +
                 "'ranked_search' (multi-signal relevance ranking with intent detection and graph boost), " +
                 "'signatures' (extract compact signatures per file — 70-95% token reduction), " +
                 "'impact' (BFS blast radius — who is affected if this file changes), " +
@@ -147,6 +158,25 @@ public class LocalCodeIndexTool implements CliTool {
                 "'implementors' (find all implementations of an interface), " +
                 "'trace' (BFS call chain traversal — outgoing or incoming), " +
                 "'spring_resolve' (resolve Spring DI bean wiring for an interface)");
+        action.putArray("enum")
+                .add("index").add("index_status").add("repair").add("search").add("ranked_search").add("blended_search")
+                .add("signatures").add("impact").add("health").add("routing")
+                .add("spath").add("find").add("replace").add("usages")
+                .add("pagerank").add("clones").add("cochanges").add("unused_exports")
+                .add("stats").add("list").add("callers").add("implementors")
+                .add("trace").add("spring_resolve").add("debug_trace")
+                .add("changed_context").add("modules");
+
+        ObjectNode background = props.putObject("background");
+        background.put("type", "boolean");
+        background.put("description", "For action='index': run as a background job (default true). " +
+                "The call waits up to wait_seconds for completion, then returns a job handle; " +
+                "poll with action='index_status'. Set false to force fully synchronous indexing.");
+
+        ObjectNode waitSeconds = props.putObject("wait_seconds");
+        waitSeconds.put("type", "integer");
+        waitSeconds.put("description", "For action='index' with background=true: seconds to wait " +
+                "for the job before returning a handle (default 10, 0 = return immediately, max 120).");
 
         ObjectNode directory = props.putObject("directory");
         directory.put("type", "string");
@@ -154,7 +184,14 @@ public class LocalCodeIndexTool implements CliTool {
 
         ObjectNode projectId = props.putObject("project_id");
         projectId.put("type", "string");
-        projectId.put("description", "Project identifier (default: directory name)");
+        projectId.put("description", "Project identifier (default: auto-resolved — nearest " +
+                ".kompile/registration.json, then deepest indexed root containing the cwd, " +
+                "then the cwd directory name)");
+
+        ObjectNode autoRefresh = props.putObject("auto_refresh");
+        autoRefresh.put("type", "boolean");
+        autoRefresh.put("description", "Incrementally re-index changed files before read " +
+                "actions (default: true; throttled to once per 30s per project)");
 
         ObjectNode query = props.putObject("query");
         query.put("type", "string");
@@ -169,7 +206,7 @@ public class LocalCodeIndexTool implements CliTool {
 
         ObjectNode maxResults = props.putObject("max_results");
         maxResults.put("type", "integer");
-        maxResults.put("description", "Maximum results to return (default: 20)");
+        maxResults.put("description", "Maximum results to return (default: 20; also caps changed files rendered by changed_context)");
 
         ObjectNode include = props.putObject("include_patterns");
         include.put("type", "string");
@@ -227,7 +264,7 @@ public class LocalCodeIndexTool implements CliTool {
 
         ObjectNode maxDepth = props.putObject("max_depth");
         maxDepth.put("type", "integer");
-        maxDepth.put("description", "Maximum BFS depth for impact analysis (default: 0 = unlimited). Used with action='impact'. Also used with action='trace' (default: 5).");
+        maxDepth.put("description", "Maximum BFS depth for impact (default: 0 = unlimited), trace (default: 5), and changed_context (default: 2).");
 
         ObjectNode direction = props.putObject("direction");
         direction.put("type", "string");
@@ -250,22 +287,57 @@ public class LocalCodeIndexTool implements CliTool {
     public String permissionKey() { return "local_code_index"; }
 
     @Override
+    public String compactHint() {
+        return "Code index - use BEFORE grep: action=blended_search|callers|implementors query=<name>; " +
+                "impact file_paths=<f>. action=index runs in background. project_id auto-resolves from cwd.";
+    }
+
+    @Override
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         context.checkPermission(permissionKey(), "Index/search code locally");
 
         String action = params.path("action").asText("index");
         String cwd = context.getWorkingDirectory().toAbsolutePath().toString();
         int maxTokens = params.path("max_tokens").asInt(DEFAULT_MAX_TOKENS);
-        java.io.PrintStream progress = ProgressPrintStream.from(context);
+        PrintStream progress = ProgressPrintStream.from(context);
 
         try {
             LocalCodeIndexer indexer = new LocalCodeIndexer();
 
-            ai.kompile.cli.main.codeindex.CodeSearchEngine engine =
-                    new ai.kompile.cli.main.codeindex.CodeSearchEngine(indexer);
+            CodeSearchEngine engine =
+                    new CodeSearchEngine(indexer);
+
+            // Resolve project_id once for project-bound actions (order: see
+            // ProjectIdResolver) and stash it back into the params so the per-action
+            // fallbacks below see an explicit value. 'index' resolves from its
+            // 'directory'; 'index_status'/'list'/'modules' keep their own defaults.
+            ProjectIdResolver.Resolution resolution = null;
+            if (params instanceof ObjectNode mutableParams
+                    && !PROJECT_RESOLUTION_EXEMPT.contains(action)) {
+                Path resolutionDirectory = context.getWorkingDirectory();
+                if ("index".equals(action)) {
+                    String directory = params.path("directory").asText("");
+                    if (!directory.isBlank()) resolutionDirectory = Path.of(directory).toAbsolutePath();
+                }
+                resolution = ProjectIdResolver.resolve(
+                        params.path("project_id").asText(""), resolutionDirectory);
+                mutableParams.put("project_id", resolution.projectId());
+            }
+
+            // Self-heal: background index maintenance (watcher + incremental
+            // passes) keeps the project fresh; reads only briefly join any
+            // in-flight work so they still see their own writes.
+            String refreshNote = null;
+            if (resolution != null && REFRESHABLE_ACTIONS.contains(action)
+                    && params.path("auto_refresh").asBoolean(true)) {
+                refreshNote = BackgroundIndexService.getInstance()
+                        .prepareForRead(indexer, resolution.projectId(), context.getWorkingDirectory());
+            }
 
             ToolResult result = switch (action) {
                 case "index" -> doIndex(indexer, params, cwd, progress);
+                case "index_status" -> doIndexStatus(params);
+                case "repair" -> doRepair(params);
                 case "search" -> doSearch(indexer, params, cwd);
                 case "ranked_search" -> doRankedSearch(params, cwd);
                 case "blended_search" -> doBlendedSearch(params, cwd);
@@ -291,20 +363,40 @@ public class LocalCodeIndexTool implements CliTool {
                 case "changed_context" -> doChangedContext(params, cwd);
                 case "modules" -> doModules(params, cwd);
                 default -> ToolResult.error("Unknown action: " + action +
-                        ". Use 'index', 'search', 'ranked_search', 'blended_search', 'signatures', " +
+                        ". Use 'index', 'index_status', 'repair', 'search', 'ranked_search', 'blended_search', 'signatures', " +
                         "'impact', 'health', 'routing', 'spath', 'find', 'replace', 'usages', " +
                         "'pagerank', 'clones', 'cochanges', 'unused_exports', 'stats', 'list', " +
                         "'callers', 'implementors', 'trace', 'spring_resolve', " +
                         "'debug_trace', 'changed_context', or 'modules'.");
             };
 
-            // Apply token budget truncation if requested
-            if (maxTokens > 0 && result != null && !result.isError()) {
-                String text = result.getOutput();
-                String truncated = truncateToTokenBudget(text, maxTokens);
-                if (!truncated.equals(text)) {
-                    return ToolResult.success(result.getTitle(), truncated, result.getMetadata());
+            // Apply token budget truncation + resolution/freshness annotations + live index state
+            String effectiveProjectId = resolution != null
+                    ? resolution.projectId() : params.path("project_id").asText("");
+            BackgroundIndexService.getInstance().noteIndexUsed(context.getWorkingDirectory(), effectiveProjectId);
+            CodeIndexState indexState = BackgroundIndexService.getInstance().stateForProject(
+                    effectiveProjectId, context.getWorkingDirectory());
+            if (result != null) {
+                Map<String, Object> mergedMeta = new LinkedHashMap<>(result.getMetadata());
+                mergedMeta.putAll(indexState.metadataMap());
+                if (!result.isError()) {
+                    String text = result.getOutput();
+                    if (maxTokens > 0) {
+                        text = truncateToTokenBudget(text, maxTokens);
+                    }
+                    StringBuilder suffix = new StringBuilder();
+                    if (refreshNote != null) {
+                        suffix.append('\n').append(refreshNote);
+                    }
+                    if (resolution != null && resolution.autoResolved()
+                            && !"cwd-name".equals(resolution.source())) {
+                        suffix.append("\n[project_id '").append(resolution.projectId())
+                                .append("' auto-resolved via ").append(resolution.source()).append(']');
+                    }
+                    return ToolResult.success(result.getTitle(),
+                            suffix.length() > 0 ? text + suffix : text, mergedMeta);
                 }
+                return new ToolResult(result.getTitle(), result.getOutput(), mergedMeta, true);
             }
             return result;
         } catch (Exception e) {
@@ -312,7 +404,7 @@ public class LocalCodeIndexTool implements CliTool {
         }
     }
 
-    private ToolResult doIndex(LocalCodeIndexer indexer, JsonNode params, String cwd, java.io.PrintStream progress) throws Exception {
+    private ToolResult doIndex(LocalCodeIndexer indexer, JsonNode params, String cwd, PrintStream progress) throws Exception {
         String dir = params.path("directory").asText("");
         if (dir.isEmpty()) dir = cwd;
         Path dirPath = Path.of(dir).toAbsolutePath();
@@ -320,21 +412,110 @@ public class LocalCodeIndexTool implements CliTool {
         String projectId = params.path("project_id").asText("");
         if (projectId.isEmpty()) projectId = dirPath.getFileName().toString();
 
+        String redirectLine = "";
+        Path indexRoot = ProjectIdResolver.indexRoot(projectId, dirPath);
+        if (!indexRoot.equals(dirPath)) {
+            redirectLine = "- **Indexed the project root**: " + dirPath + " is part of project '"
+                    + projectId + "', whose index covers " + indexRoot + "\n";
+            dirPath = indexRoot;
+            dir = indexRoot.toString();
+        }
+
         String includes = params.path("include_patterns").asText(null);
         String excludes = params.path("exclude_patterns").asText(null);
         boolean forceReindex = params.path("force_reindex").asBoolean(false);
 
-        LocalCodeIndexer.IndexResult result = indexer.index(dirPath, projectId,
-                includes, excludes, forceReindex, progress);
+        BackgroundIndexService service = BackgroundIndexService.getInstance();
+        if (LocalCodeIndexer.isRemoved(projectId)) {
+            BackgroundIndexService.IndexJob active = service.activeJob(projectId);
+            if (active != null && !active.isDone()) {
+                return ToolResult.error("The removed project's old index job is still finishing; retry explicit indexing after it exits.");
+            }
+            LocalCodeKGraphPublisher.prepareExplicitIndex(dirPath, projectId);
+        }
+        boolean background = params.path("background").asBoolean(true) && service.enabled();
+
+        if (!background) {
+            LocalCodeIndexer.IndexResult result = indexer.index(dirPath, projectId,
+                    includes, excludes, forceReindex, progress);
+            LocalCodeKGraphPublisher.ProjectionResult projection =
+                    LocalCodeKGraphPublisher.publish(dirPath, projectId, includes, excludes);
+            CodeGraphLearningRunner.ConfiguredResult learning = projection.published()
+                    ? new CodeGraphLearningRunner().runConfigured(
+                            dirPath, projection.graphPath(), CodeGraphReasoningConfig.TRIGGER_BUILD)
+                    : null;
+            return renderIndexResult(dir, result, projection, redirectLine, learning);
+        }
+
+        // Background job with a bounded sync grace window: small/incremental
+        // passes complete inline; big first-time builds return immediately
+        // with a job handle instead of blocking the tool call.
+        long waitSeconds = Math.max(0, Math.min(120, params.path("wait_seconds").asLong(10)));
+        BackgroundIndexService.IndexJob job = service.submitIndexJob(
+                dirPath, projectId, includes, excludes, forceReindex);
+        if (waitSeconds > 0 && service.awaitJob(job, waitSeconds * 1000)) {
+            if (job.status() == BackgroundIndexService.JobStatus.FAILED) {
+                return ToolResult.error("Index job " + job.id() + " failed: " + job.error());
+            }
+            String projectionLine = job.projection() == null
+                    ? "- **KGraph projection**: scheduled on the local background projection lane\n"
+                    : "";
+            return renderIndexResult(dir, job.result(), job.projection(),
+                    "- **Mode**: background index job " + job.id() + " (completed in "
+                            + job.runtimeMillis() + " ms)\n" + redirectLine + projectionLine,
+                    job.learning());
+        }
 
         StringBuilder sb = new StringBuilder();
+        sb.append("Index job started in background\n\n");
+        sb.append("- **Job**: ").append(job.id()).append(" (").append(job.status().name().toLowerCase()).append(")\n");
+        sb.append("- **Project**: ").append(projectId).append("\n");
+        sb.append("- **Root**: ").append(dirPath).append("\n");
+        sb.append(redirectLine);
+        if (!job.progressLine().isEmpty()) {
+            sb.append("- **Progress**: ").append(job.progressLine()).append("\n");
+        }
+        sb.append("\nPoll with: local_code_index action='index_status' project_id='")
+                .append(projectId).append("'. ");
+        sb.append("Searches during the build see the index as it fills; ")
+                .append("the local KGraph projection follows independently and cannot block index/search jobs.");
+        return ToolResult.success("code_index: " + dir + " (background)", sb.toString(),
+                Map.of("projectId", projectId, "jobId", job.id(),
+                        "status", job.status().name()));
+    }
+
+    private ToolResult renderIndexResult(String dir, LocalCodeIndexer.IndexResult result,
+                                         LocalCodeKGraphPublisher.ProjectionResult projection,
+                                         String modeLine,
+                                         CodeGraphLearningRunner.ConfiguredResult learning) {
+        StringBuilder sb = new StringBuilder();
         sb.append("Codebase indexed locally (incremental)\n\n");
+        if (modeLine != null) sb.append(modeLine);
         sb.append("- **Project**: ").append(result.projectId()).append("\n");
         sb.append("- **Root**: ").append(result.rootPath()).append("\n");
         sb.append("- **Files (total)**: ").append(result.filesProcessed()).append("\n");
         sb.append("- **Files (skipped)**: ").append(result.filesSkipped()).append("\n");
         sb.append("- **Files (deleted)**: ").append(result.filesDeleted()).append("\n");
         sb.append("- **Entities found**: ").append(result.entitiesFound()).append("\n");
+        boolean published = projection != null && projection.published();
+        if (projection != null && !published) {
+            sb.append("- **KGraph**: not published — ").append(projection.skippedReason()).append("\n");
+        }
+        if (published) {
+            sb.append("- **Knowledge base**: ").append(projection.knowledgeBaseId()).append("\n");
+            sb.append("- **KGraph**: ").append(projection.graphPath()).append("\n");
+            sb.append("- **Graph entities**: ").append(projection.graphEntities()).append("\n");
+            sb.append("- **Graph relations**: ").append(projection.graphRelations()).append("\n");
+            if (learning != null) {
+                sb.append("- **Code graph learning**: ").append(learning.status()).append("\n");
+                if (learning.error() != null) {
+                    sb.append("  - Learning failed without invalidating the structural index: ")
+                            .append(learning.error()).append("\n");
+                }
+            } else {
+                sb.append("- **Code graph learning**: pending config check on background lane\n");
+            }
+        }
         if (result.errors() > 0) {
             sb.append("- **Errors**: ").append(result.errors()).append("\n");
         }
@@ -345,10 +526,106 @@ public class LocalCodeIndexTool implements CliTool {
         }
         sb.append("\nSearch with: local_code_index action='search' query='...' project_id='")
                 .append(result.projectId()).append("'");
+        if (published) {
+            sb.append("\nGraph search with: graph_search query='...' knowledgeBase='")
+                    .append(projection.knowledgeBaseId()).append("' code_project_id='")
+                    .append(result.projectId()).append("'");
+            sb.append("\nGraph reasoning with: graph_reasoning_query operation='SEARCH' question='...' knowledgeBase='")
+                    .append(projection.knowledgeBaseId()).append("'");
+        }
 
-        return ToolResult.success("code_index: " + dir, sb.toString(),
-                Map.of("projectId", result.projectId(), "filesProcessed", result.filesProcessed(),
-                        "entitiesFound", result.entitiesFound(), "filesSkipped", result.filesSkipped()));
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("projectId", result.projectId());
+        metadata.put("filesProcessed", result.filesProcessed());
+        metadata.put("entitiesFound", result.entitiesFound());
+        metadata.put("filesSkipped", result.filesSkipped());
+        if (projection != null && !published) {
+            metadata.put("kgraphSkipped", projection.skippedReason());
+        }
+        if (published) {
+            metadata.put("knowledgeBase", projection.knowledgeBaseId());
+            metadata.put("graphPath", projection.graphPath().toString());
+            metadata.put("graphEntities", projection.graphEntities());
+            metadata.put("graphRelations", projection.graphRelations());
+            if (learning != null) {
+                metadata.put("learningStatus", learning.status());
+                if (learning.error() != null) metadata.put("learningError", learning.error());
+            }
+        }
+        return ToolResult.success("code_index: " + dir, sb.toString(), metadata);
+    }
+
+    private ToolResult doRepair(JsonNode params) throws IOException {
+        String projectId = params.path("project_id").asText();
+        var result = ai.kompile.cli.main.codeindex.IndexMaintenance.repair(projectId);
+        String next = result.reindexRequired()
+                ? "\nRun local_code_index action=index with force_reindex=true to restore entities and relations from source."
+                : "";
+        return ToolResult.success("code index repair: " + projectId, result.summary() + next,
+                Map.of("status", result.status(), "reindexRequired", result.reindexRequired()));
+    }
+
+    private ToolResult doIndexStatus(JsonNode params) {
+        String projectId = params.path("project_id").asText("");
+        BackgroundIndexService service = BackgroundIndexService.getInstance();
+        List<BackgroundIndexService.IndexJob> jobs =
+                service.jobs(projectId.isEmpty() ? null : projectId);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("Background index status");
+        if (!projectId.isEmpty()) sb.append(" for: ").append(projectId);
+        sb.append("\n\n");
+
+        if (!projectId.isEmpty()) {
+            String line = service.statusLine(projectId);
+            if (line != null) sb.append("- **Maintenance**: ").append(line).append("\n\n");
+            else sb.append("- **Database**: ").append(ai.kompile.cli.main.codeindex.IndexMaintenance.status(projectId)).append("\n\n");
+        }
+
+        if (jobs.isEmpty()) {
+            sb.append("No background index jobs in this session.");
+            if (!service.enabled()) {
+                sb.append(" (background indexing disabled via KOMPILE_CODE_INDEX_BACKGROUND)");
+            }
+            return ToolResult.success("index_status", sb.toString(), Map.of("jobCount", 0));
+        }
+
+        for (BackgroundIndexService.IndexJob job : jobs) {
+            sb.append("- **").append(job.id()).append("** ").append(job.projectId())
+                    .append(" — ").append(job.status().name().toLowerCase());
+            if (job.isDone()) {
+                sb.append(" in ").append(job.runtimeMillis()).append(" ms");
+            } else if (job.runtimeMillis() > 0) {
+                sb.append(" for ").append(job.runtimeMillis()).append(" ms");
+            }
+            LocalCodeIndexer.IndexResult result = job.result();
+            if (result != null) {
+                sb.append(" (").append(result.filesProcessed()).append(" files, ")
+                        .append(result.entitiesFound()).append(" entities)");
+                if (job.projection() != null && !job.projection().published()) {
+                    sb.append(" — KGraph not published (").append(job.projection().skippedReason()).append(')');
+                } else if (job.projection() != null) {
+                    sb.append(" — KGraph ").append(job.projection().graphPath());
+                    if (job.learning() != null) {
+                        sb.append(" — learning ").append(job.learning().status().toLowerCase());
+                        if (job.learning().error() != null) {
+                            sb.append(" (").append(job.learning().error()).append(')');
+                        }
+                    } else {
+                        sb.append(" — learning pending config check");
+                    }
+                } else if (job.isDone()) {
+                    sb.append(" — KGraph projection pending on local background lane");
+                }
+            }
+            if (job.error() != null) {
+                sb.append(" — ").append(job.error());
+            } else if (result == null && !job.progressLine().isEmpty()) {
+                sb.append(" — ").append(job.progressLine());
+            }
+            sb.append("\n");
+        }
+        return ToolResult.success("index_status", sb.toString(), Map.of("jobCount", jobs.size()));
     }
 
     private ToolResult doSearch(LocalCodeIndexer indexer, JsonNode params, String cwd) throws Exception {
@@ -360,6 +637,18 @@ public class LocalCodeIndexTool implements CliTool {
             projectId = Path.of(cwd).getFileName().toString();
         }
 
+        CodeIndexState preState = BackgroundIndexService.getInstance()
+                .stateForProject(projectId, Path.of(cwd));
+        if (preState.phase() == CodeIndexState.Phase.INDEXING) {
+            return ToolResult.error("Code index is still building in the background ("
+                    + preState.compactBadge() + ") for project '" + projectId
+                    + "'. Use grep/glob/read until indexing finishes.");
+        }
+        if (preState.phase() == CodeIndexState.Phase.UNINDEXED) {
+            return ToolResult.error("Project '" + projectId + "' is not indexed yet. "
+                    + "Use grep/glob/read, or run action='index' from the repository root.");
+        }
+
         String entityType = params.path("entity_type").asText("");
         int maxResults = params.path("max_results").asInt(20);
 
@@ -368,7 +657,7 @@ public class LocalCodeIndexTool implements CliTool {
 
         if (results.isEmpty()) {
             return ToolResult.success("No results found for: " + query +
-                    " (project: " + projectId + "). Run action='index' first if you haven't indexed.");
+                    " (project: " + projectId + ").");
         }
 
         StringBuilder sb = new StringBuilder();
@@ -440,9 +729,9 @@ public class LocalCodeIndexTool implements CliTool {
 
         int maxResults = params.path("max_results").asInt(50);
 
-        ai.kompile.cli.main.codeindex.SpathResolver resolver =
-                new ai.kompile.cli.main.codeindex.SpathResolver(projectId);
-        ai.kompile.cli.main.codeindex.SpathResolver.SpathResult result =
+        SpathResolver resolver =
+                new SpathResolver(projectId);
+        SpathResolver.SpathResult result =
                 resolver.resolve(query, maxResults);
 
         if (result.matches().isEmpty()) {
@@ -462,7 +751,7 @@ public class LocalCodeIndexTool implements CliTool {
         sb.append("\n").append(result.totalMatches()).append(" match(es)\n\n");
 
         int idx = 0;
-        for (ai.kompile.cli.main.codeindex.SpathResolver.SpathMatch match : result.matches()) {
+        for (SpathResolver.SpathMatch match : result.matches()) {
             idx++;
             String type = match.entityType().toLowerCase();
             sb.append(idx).append(". [").append(type).append("] **").append(match.name()).append("**");
@@ -513,6 +802,10 @@ public class LocalCodeIndexTool implements CliTool {
         sb.append("- **Entities found**: ").append(stats.getOrDefault("entitiesFound", "?")).append("\n");
         sb.append("- **Errors**: ").append(stats.getOrDefault("errors", 0)).append("\n");
         sb.append("- **Indexed at**: ").append(stats.getOrDefault("indexedAt", "?")).append("\n");
+        String maintenance = BackgroundIndexService.getInstance().statusLine(projectId);
+        if (maintenance != null) {
+            sb.append("- **Background maintenance**: ").append(maintenance).append("\n");
+        }
 
         @SuppressWarnings("unchecked")
         Map<String, Object> langCounts = (Map<String, Object>) stats.get("languageCounts");
@@ -536,8 +829,13 @@ public class LocalCodeIndexTool implements CliTool {
         StringBuilder sb = new StringBuilder();
         sb.append("Locally indexed projects (").append(projects.size()).append("):\n\n");
 
+        BackgroundIndexService service = BackgroundIndexService.getInstance();
         for (Map<String, Object> meta : projects) {
-            sb.append("- **").append(meta.getOrDefault("projectId", "?")).append("**\n");
+            String pid = String.valueOf(meta.getOrDefault("projectId", "?"));
+            sb.append("- **").append(pid).append("**");
+            if (service.isWatching(pid)) sb.append(" _(watching)_");
+            else if (service.activeJob(pid) != null) sb.append(" _(indexing in background)_");
+            sb.append("\n");
             sb.append("  Path: ").append(meta.getOrDefault("rootPath", "?")).append("\n");
             sb.append("  Files: ").append(meta.getOrDefault("filesProcessed", "?"))
                     .append(" | Entities: ").append(meta.getOrDefault("entitiesFound", "?")).append("\n");
@@ -759,7 +1057,7 @@ public class LocalCodeIndexTool implements CliTool {
     // Find in files
     // -----------------------------------------------------------------------
 
-    private ToolResult doFind(ai.kompile.cli.main.codeindex.CodeSearchEngine engine,
+    private ToolResult doFind(CodeSearchEngine engine,
                               JsonNode params, String cwd) throws Exception {
         String query = params.path("query").asText("");
         if (query.isEmpty()) return ToolResult.error("'query' is required for find");
@@ -767,8 +1065,8 @@ public class LocalCodeIndexTool implements CliTool {
         String projectId = params.path("project_id").asText("");
         if (projectId.isEmpty()) projectId = Path.of(cwd).getFileName().toString();
 
-        ai.kompile.cli.main.codeindex.CodeSearchEngine.FindOptions opts =
-                ai.kompile.cli.main.codeindex.CodeSearchEngine.FindOptions.defaults()
+        CodeSearchEngine.FindOptions opts =
+                CodeSearchEngine.FindOptions.defaults()
                         .withRegex(params.path("regex").asBoolean(false))
                         .withCaseSensitive(params.path("case_sensitive").asBoolean(true))
                         .withWholeWord(params.path("whole_word").asBoolean(false))
@@ -776,7 +1074,7 @@ public class LocalCodeIndexTool implements CliTool {
                         .withContextLines(params.path("context_lines").asInt(2))
                         .withMaxResults(params.path("max_results").asInt(200));
 
-        ai.kompile.cli.main.codeindex.CodeSearchEngine.FindResult result =
+        CodeSearchEngine.FindResult result =
                 engine.findInFiles(projectId, query, opts);
 
         if (result.matches().isEmpty()) {
@@ -790,7 +1088,7 @@ public class LocalCodeIndexTool implements CliTool {
         sb.append("\n\n");
 
         String lastFile = null;
-        for (ai.kompile.cli.main.codeindex.CodeSearchEngine.FileMatch match : result.matches()) {
+        for (CodeSearchEngine.FileMatch match : result.matches()) {
             if (!match.filePath().equals(lastFile)) {
                 if (lastFile != null) sb.append("\n");
                 sb.append("**").append(match.filePath()).append("**\n");
@@ -814,8 +1112,8 @@ public class LocalCodeIndexTool implements CliTool {
     // Find and replace
     // -----------------------------------------------------------------------
 
-    private ToolResult doReplace(ai.kompile.cli.main.codeindex.CodeSearchEngine engine,
-                                  JsonNode params, String cwd, java.io.PrintStream progress) throws Exception {
+    private ToolResult doReplace(CodeSearchEngine engine,
+                                  JsonNode params, String cwd, PrintStream progress) throws Exception {
         String query = params.path("query").asText("");
         if (query.isEmpty()) return ToolResult.error("'query' is required for replace");
 
@@ -827,14 +1125,14 @@ public class LocalCodeIndexTool implements CliTool {
 
         boolean dryRun = params.path("dry_run").asBoolean(true);
 
-        ai.kompile.cli.main.codeindex.CodeSearchEngine.FindOptions opts =
-                ai.kompile.cli.main.codeindex.CodeSearchEngine.FindOptions.defaults()
+        CodeSearchEngine.FindOptions opts =
+                CodeSearchEngine.FindOptions.defaults()
                         .withRegex(params.path("regex").asBoolean(false))
                         .withCaseSensitive(params.path("case_sensitive").asBoolean(true))
                         .withWholeWord(params.path("whole_word").asBoolean(false))
                         .withFilePattern(params.path("file_pattern").asText(null));
 
-        ai.kompile.cli.main.codeindex.CodeSearchEngine.ReplaceResult result =
+        CodeSearchEngine.ReplaceResult result =
                 engine.findAndReplace(projectId, query, replacement, opts, dryRun, progress);
 
         if (result.replacements().isEmpty()) {
@@ -847,7 +1145,7 @@ public class LocalCodeIndexTool implements CliTool {
                 .append(result.filesModified()).append(" file(s)\n\n");
 
         String lastFile = null;
-        for (ai.kompile.cli.main.codeindex.CodeSearchEngine.Replacement r : result.replacements()) {
+        for (CodeSearchEngine.Replacement r : result.replacements()) {
             if (!r.filePath().equals(lastFile)) {
                 if (lastFile != null) sb.append("\n");
                 sb.append("**").append(r.filePath()).append("**\n");
@@ -871,7 +1169,7 @@ public class LocalCodeIndexTool implements CliTool {
     // Find usages
     // -----------------------------------------------------------------------
 
-    private ToolResult doUsages(ai.kompile.cli.main.codeindex.CodeSearchEngine engine,
+    private ToolResult doUsages(CodeSearchEngine engine,
                                  JsonNode params, String cwd) throws Exception {
         String symbolName = params.path("symbol_name").asText(params.path("query").asText(""));
         if (symbolName.isEmpty()) return ToolResult.error("'symbol_name' (or 'query') is required for usages");
@@ -882,7 +1180,7 @@ public class LocalCodeIndexTool implements CliTool {
         String entityType = params.path("entity_type").asText("");
         int maxResults = params.path("max_results").asInt(100);
 
-        ai.kompile.cli.main.codeindex.CodeSearchEngine.UsagesResult result =
+        CodeSearchEngine.UsagesResult result =
                 engine.findUsages(projectId, symbolName,
                         entityType.isEmpty() ? null : entityType, maxResults);
 
@@ -909,7 +1207,7 @@ public class LocalCodeIndexTool implements CliTool {
         }
 
         String lastFile = null;
-        for (ai.kompile.cli.main.codeindex.CodeSearchEngine.Usage usage : result.usages()) {
+        for (CodeSearchEngine.Usage usage : result.usages()) {
             if (!usage.filePath().equals(lastFile)) {
                 if (lastFile != null) sb.append("\n");
                 sb.append("**").append(usage.filePath()).append("**\n");
@@ -997,8 +1295,8 @@ public class LocalCodeIndexTool implements CliTool {
         // If a specific file is requested, get clones for that file
         if (!filePath.isEmpty()) {
             List<CloneDetector.ClonePair> clones = CloneDetector.getClonesForFile(indexDir, filePath.trim());
-            if (clones.isEmpty()) {
-                // Run detection first, then retry
+            if (clones.isEmpty() && !CloneDetector.hasData(indexDir)) {
+                // Nothing detected yet: run detection once, then retry
                 CloneDetector.detect(indexDir, Path.of(cwd), 0.8);
                 clones = CloneDetector.getClonesForFile(indexDir, filePath.trim());
             }
@@ -1032,7 +1330,7 @@ public class LocalCodeIndexTool implements CliTool {
 
         // Default: show existing results (run detection if none exist)
         List<CloneDetector.ClonePair> clones = CloneDetector.getClones(indexDir, limit);
-        if (clones.isEmpty()) {
+        if (clones.isEmpty() && !CloneDetector.hasData(indexDir)) {
             CloneDetector.CloneReport report = CloneDetector.detect(indexDir, Path.of(cwd), 0.8);
             clones = CloneDetector.getClones(indexDir, limit);
             List<CloneDetector.FragmentCluster> fragments = CloneDetector.getFragments(indexDir, limit);
@@ -1160,7 +1458,7 @@ public class LocalCodeIndexTool implements CliTool {
             return ToolResult.error("No index found for project '" + projectId + "'. Run action='index' first.");
         }
 
-        try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+        try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
             List<Map<String, Object>> callers = db.getCallers(query, maxResults);
 
             if (callers.isEmpty()) {
@@ -1194,7 +1492,7 @@ public class LocalCodeIndexTool implements CliTool {
 
             return ToolResult.success("callers: " + query, sb.toString(),
                     Map.of("query", query, "callerCount", callers.size()));
-        } catch (java.sql.SQLException e) {
+        } catch (SQLException e) {
             return ToolResult.error("Database error: " + e.getMessage());
         }
     }
@@ -1217,7 +1515,7 @@ public class LocalCodeIndexTool implements CliTool {
             return ToolResult.error("No index found for project '" + projectId + "'. Run action='index' first.");
         }
 
-        try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+        try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
             List<Map<String, Object>> impls = db.getImplementors(query, maxResults);
 
             if (impls.isEmpty()) {
@@ -1252,7 +1550,7 @@ public class LocalCodeIndexTool implements CliTool {
 
             return ToolResult.success("implementors: " + query, sb.toString(),
                     Map.of("query", query, "count", impls.size()));
-        } catch (java.sql.SQLException e) {
+        } catch (SQLException e) {
             return ToolResult.error("Database error: " + e.getMessage());
         }
     }
@@ -1276,7 +1574,7 @@ public class LocalCodeIndexTool implements CliTool {
             return ToolResult.error("No index found for project '" + projectId + "'. Run action='index' first.");
         }
 
-        try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+        try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
             Map<String, Object> chain = db.getCallChain(query, maxDepth, direction);
 
             @SuppressWarnings("unchecked")
@@ -1330,7 +1628,7 @@ public class LocalCodeIndexTool implements CliTool {
                     Map.of("query", query, "direction", direction,
                             "totalNodes", chain.get("totalNodes"),
                             "totalEdges", chain.get("totalEdges")));
-        } catch (java.sql.SQLException e) {
+        } catch (SQLException e) {
             return ToolResult.error("Database error: " + e.getMessage());
         }
     }
@@ -1352,7 +1650,7 @@ public class LocalCodeIndexTool implements CliTool {
             return ToolResult.error("No index found for project '" + projectId + "'. Run action='index' first.");
         }
 
-        try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+        try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
             Map<String, Object> resolution = db.resolveSpringBean(query);
 
             @SuppressWarnings("unchecked")
@@ -1426,7 +1724,7 @@ public class LocalCodeIndexTool implements CliTool {
                     Map.of("query", query, "strategy", strategy,
                             "implementorCount", implementors.size(),
                             "componentCount", springComponents.size()));
-        } catch (java.sql.SQLException e) {
+        } catch (SQLException e) {
             return ToolResult.error("Database error: " + e.getMessage());
         }
     }
@@ -1440,8 +1738,7 @@ public class LocalCodeIndexTool implements CliTool {
      * Returns a warning string to prepend, or null if everything is fresh.
      */
     private String checkStaleness(String projectId, List<Map<String, Object>> results, String cwd) {
-        try {
-            IndexDatabase db = getCachedDb(projectId);
+        try (IndexDatabase db = openReader(projectId)) {
             if (db == null) return null;
 
             Set<String> resultFiles = new LinkedHashSet<>();
@@ -1489,7 +1786,7 @@ public class LocalCodeIndexTool implements CliTool {
             return ToolResult.error("No index found for project '" + projectId + "'. Run action='index' first.");
         }
 
-        try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+        try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
             StringBuilder sb = new StringBuilder();
             sb.append("# Debug Trace: **").append(query).append("**\n\n");
 
@@ -1614,7 +1911,7 @@ public class LocalCodeIndexTool implements CliTool {
                     Map.of("query", query, "callerCount", callers.size(),
                             "chainNodes", chain.get("totalNodes"),
                             "chainEdges", chain.get("totalEdges")));
-        } catch (java.sql.SQLException e) {
+        } catch (SQLException e) {
             return ToolResult.error("Database error: " + e.getMessage());
         }
     }
@@ -1641,7 +1938,7 @@ public class LocalCodeIndexTool implements CliTool {
                     "No uncommitted changes detected (compared to " + gitRef + ").");
         }
 
-        try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+        try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
             StringBuilder sb = new StringBuilder();
             sb.append("# Changed Context (").append(changedFiles.size()).append(" files changed vs ")
                     .append(gitRef).append(")\n\n");
@@ -1650,11 +1947,13 @@ public class LocalCodeIndexTool implements CliTool {
             Map<String, List<Map<String, Object>>> entitiesByFile =
                     db.getEntitiesForFiles(changedFiles, 20);
 
-            int totalEntities = 0;
+            int totalEntities = entitiesByFile.values().stream().mapToInt(List::size).sum();
             sb.append("## Changed Files & Entities\n\n");
+            int renderLimit = Math.max(1, params.path("max_results").asInt(20));
+            int renderedFiles = 0;
             for (String file : changedFiles) {
+                if (renderedFiles++ >= renderLimit) break;
                 List<Map<String, Object>> entities = entitiesByFile.getOrDefault(file, List.of());
-                totalEntities += entities.size();
                 sb.append("### ").append(file);
                 if (entities.isEmpty()) {
                     sb.append(" _(not in index)_\n");
@@ -1669,15 +1968,24 @@ public class LocalCodeIndexTool implements CliTool {
                 }
                 sb.append("\n");
             }
+            if (changedFiles.size() > renderLimit) {
+                sb.append("_... ").append(changedFiles.size() - renderLimit)
+                        .append(" additional changed files omitted from rendering; all remain included in blast-radius analysis._\n\n");
+            }
 
             // Impact analysis across all changed files
             List<String> indexedChanged = new ArrayList<>(entitiesByFile.keySet());
             if (!indexedChanged.isEmpty()) {
                 try {
-                    ImpactAnalyzer.ImpactReport impact =
-                            ImpactAnalyzer.analyzeFiles(indexedChanged, indexDir, 0);
+                    int maxDepth = params.has("max_depth")
+                            ? Math.max(0, params.path("max_depth").asInt(2)) : 2;
+                    ImpactAnalyzer.AggregateImpact impact =
+                            ImpactAnalyzer.analyzeFilesAggregate(indexedChanged, indexDir, maxDepth);
 
                     sb.append("## Blast Radius\n");
+                    sb.append("- **Traversal depth**: ")
+                            .append(maxDepth == 0 ? "unlimited (safety-capped at 20)" : maxDepth)
+                            .append("\n");
                     sb.append("- **Total unique files impacted**: ").append(impact.totalUniqueImpact()).append("\n");
                     if (!impact.allAffectedTests().isEmpty()) {
                         sb.append("- **Affected tests** (").append(impact.allAffectedTests().size()).append("): ");
@@ -1725,9 +2033,10 @@ public class LocalCodeIndexTool implements CliTool {
 
             return ToolResult.success("changed_context: " + changedFiles.size() + " files", sb.toString(),
                     Map.of("changedFiles", changedFiles.size(),
+                            "renderedFiles", Math.min(changedFiles.size(), renderLimit),
                             "totalEntities", totalEntities,
                             "gitRef", gitRef));
-        } catch (java.sql.SQLException e) {
+        } catch (SQLException e) {
             return ToolResult.error("Database error: " + e.getMessage());
         }
     }
@@ -1738,54 +2047,15 @@ public class LocalCodeIndexTool implements CliTool {
     private Set<String> getGitChangedFiles(String cwd, String gitRef) {
         Set<String> changed = new LinkedHashSet<>();
         try {
-            // Staged + unstaged changes
+            // diff against the ref already includes staged and unstaged changes.
             ProcessBuilder pb = new ProcessBuilder("git", "diff", "--name-only", gitRef);
-            pb.directory(new java.io.File(cwd));
-            pb.redirectErrorStream(true);
-            Process proc = pb.start();
-
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    line = line.trim();
-                    if (!line.isEmpty()) changed.add(line);
-                }
+            pb.directory(new File(cwd));
+            for (String line : GitCommandOutput.readLines(pb, 30_000)) {
+                line = line.trim();
+                if (!line.isEmpty()) changed.add(line);
             }
-            if (!proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
-                proc.destroyForcibly();
-            }
-
-            // Also include untracked files
-            ProcessBuilder pb2 = new ProcessBuilder("git", "diff", "--name-only", "--cached", gitRef);
-            pb2.directory(new java.io.File(cwd));
-            pb2.redirectErrorStream(true);
-            Process proc2 = pb2.start();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc2.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    line = line.trim();
-                    if (!line.isEmpty()) changed.add(line);
-                }
-            }
-            if (!proc2.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
-                proc2.destroyForcibly();
-            }
-
-            // Unstaged modifications (not yet added)
-            ProcessBuilder pb3 = new ProcessBuilder("git", "diff", "--name-only");
-            pb3.directory(new java.io.File(cwd));
-            pb3.redirectErrorStream(true);
-            Process proc3 = pb3.start();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc3.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    line = line.trim();
-                    if (!line.isEmpty()) changed.add(line);
-                }
-            }
-            if (!proc3.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
-                proc3.destroyForcibly();
-            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } catch (Exception e) {
             // Git not available or not a git repo — return empty
         }
@@ -1803,18 +2073,35 @@ public class LocalCodeIndexTool implements CliTool {
         String query = params.path("query").asText("");
         Path projectRoot = Path.of(cwd);
 
-        // Find all pom.xml files
+        // Find all pom.xml files. Use walkFileTree (not Files.walk) so excluded build/data
+        // directories prune the SUBTREE — a filtered Files.walk still descends into them, which
+        // on a large repo means walking gigabytes of git-ignored model builds to find poms.
         List<Path> pomFiles = new ArrayList<>();
-        try (java.util.stream.Stream<Path> walkStream = Files.walk(projectRoot, 10)) {
-            walkStream
-                    .filter(p -> p.getFileName().toString().equals("pom.xml"))
-                    .filter(p -> {
-                        String rel = projectRoot.relativize(p).toString();
-                        return !rel.contains("target/") && !rel.contains("node_modules/")
-                                && !rel.contains(".git/");
-                    })
-                    .forEach(pomFiles::add);
-        }
+        SearchExclusions.GitignoreDirFilter pomGitFilter = SearchExclusions.loadGitignoreDirFilter(projectRoot);
+        Files.walkFileTree(projectRoot, EnumSet.noneOf(FileVisitOption.class), 10,
+                new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) {
+                if (d.equals(projectRoot)) return FileVisitResult.CONTINUE;
+                String name = d.getFileName() != null ? d.getFileName().toString() : "";
+                if (SearchExclusions.isExcludedDir(name)
+                        || pomGitFilter.isIgnoredDir(projectRoot.relativize(d).toString(), name)) {
+                    return FileVisitResult.SKIP_SUBTREE;
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path f, BasicFileAttributes attrs) {
+                if (f.getFileName().toString().equals("pom.xml")) pomFiles.add(f);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path f, IOException exc) {
+                return FileVisitResult.CONTINUE;
+            }
+        });
 
         if (pomFiles.isEmpty()) {
             return ToolResult.success("modules",
@@ -1909,7 +2196,7 @@ public class LocalCodeIndexTool implements CliTool {
         // If code index exists, show entity summary
         Path indexDir = LocalCodeIndexer.getIndexDir(projectId);
         if (Files.exists(indexDir.resolve("index.db"))) {
-            try (IndexDatabase db = IndexDatabase.open(indexDir)) {
+            try (IndexDatabase db = IndexDatabase.openReadOnly(indexDir)) {
                 int totalEntities = db.getEntityCount();
                 int totalFiles = db.getFileCount();
                 Map<String, Integer> langCounts = db.getLanguageCounts();

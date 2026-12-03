@@ -27,10 +27,10 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Manages dynamic tool loading for MCP servers to reduce tool descriptor bloat.
  *
- * <p>Instead of sending all 33+ tools in every {@code tools/list} response (~7000 tokens),
+ * <p>Instead of sending every registered tool in each {@code tools/list} response,
  * tools are organized into groups:
  * <ul>
- *   <li><b>Core tools</b> — always listed (read, write, edit, grep, glob, bash, list)</li>
+ *   <li><b>Core tools</b> — a small set for ordinary project work</li>
  *   <li><b>Extended groups</b> — listed only after activation via the {@code activate_tools}
  *       meta-tool</li>
  * </ul>
@@ -51,44 +51,86 @@ public class DynamicToolManager {
      * are NOT registered at all to avoid duplicating the host agent's native tools.
      * This core set covers the kompile-specific tools that are always active.
      */
-    private static final Set<String> CORE_TOOLS = Set.of(
-            "read", "write", "edit", "grep", "glob", "bash", "list",
-            "fetch_result", "activate_tools",
-            "patch", "explore", "memory", "transcript_search",
-            "conversation_import", "code_search", "code_graph", "local_code_index"
-    );
+    private static final List<String> CORE_TOOL_ORDER = List.of(
+            "read", "file_context", "write", "edit", "grep", "glob", "list", "bash",
+            "memory", "fetch_result", "fetch_result_batch", "poll", "mcp_tool_search", "mcp_tool_call",
+            "activate_tools", "exit_plan_mode", "progress");
+    private static final Set<String> CORE_TOOLS =
+            Collections.unmodifiableSet(new LinkedHashSet<>(CORE_TOOL_ORDER));
 
     /** Tool group definitions: group name → set of tool IDs. */
     private static final Map<String, ToolGroup> GROUPS = new LinkedHashMap<>();
 
     static {
-        GROUPS.put("search", new ToolGroup("search",
-                "Unified code search (indexing, graph, impact, signatures) and knowledge search (documents, graph, memory)",
-                Set.of("code_search", "search", "tool_call_catalog")));
+        GROUPS.put("files", new ToolGroup("files",
+                "Batch file reads, searches, edits, patches, and file activity",
+                Set.of("read_batch", "edit_batch", "edit_patch", "patch", "draft", "draft_batch", "grep_batch",
+                        "explore", "file_activity", "file_note")));
+
+        GROUPS.put("code", new ToolGroup("code",
+                "Semantic code search, indexes, dependency graphs, language-server queries, and edit history",
+                Set.of("code_search", "code_graph", "local_code_index", "lsp", "diff_index",
+                        "graph_search", "graph_reasoning_query")));
 
         GROUPS.put("workflow", new ToolGroup("workflow",
-                "Todo lists, memory, config archives, test milestones",
-                Set.of("todowrite", "todoread", "memory", "config_archive", "test_milestone")));
+                "Todo tracking, hooks, onboarding/harness setup, project/enforcer/policy-audit configuration, archives, side panels, and ambient capture",
+                Set.of("todowrite", "todoread", "todo_apply_batch", "onboarding", "harness_manager", "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
+                        "config_archive", "side_panel", "dictation", "ambient_garden", "incident")));
 
-        GROUPS.put("network", new ToolGroup("network",
-                "Web fetch, web search",
-                Set.of("webfetch", "websearch")));
+        GROUPS.put("web", new ToolGroup("web",
+                "Web search, page retrieval, and interactive browsing",
+                Set.of("webfetch", "websearch", "browser")));
 
-        GROUPS.put("delegation", new ToolGroup("delegation",
-                "Task delegation, multi-task, quorum task, role/skill management",
-                Set.of("task", "quorum_task", "multi_task", "role_manager", "skill_manager")));
-
-        GROUPS.put("knowledge", new ToolGroup("knowledge",
-                "Transcript search, conversation import, resume",
-                Set.of("transcript_search", "conversation_import", "resume")));
+        GROUPS.put("integrations", new ToolGroup("integrations",
+                "Provider login, channel delivery, harness detection/install, onboarding, unified harness sources (peers + blob stores), encrypted CLI peer sync, federated search, and agent messaging",
+                Set.of("channel", "peer", "sources", "blob_store", "harness_manager", "onboarding")));
 
         GROUPS.put("process", new ToolGroup("process",
-                "Background process management, edit coordination",
-                Set.of("process", "edit_coordinator")));
+                "Background processes, subprocess memory watchdog, result polling, server control, process mining, and agent coordination",
+                Set.of("process", "process_log", "subprocess_watchdog", "poll", "server_mode", "process_mining",
+                        "edit_coordinator", "sessions")));
 
-        GROUPS.put("advanced", new ToolGroup("advanced",
-                "Performance harness, patch tool",
-                Set.of("performance_harness", "patch")));
+        GROUPS.put("delegation", new ToolGroup("delegation",
+                "Subagents, parallel/quorum tasks, their live transcripts, roles, and skills",
+                Set.of("task", "multi_task", "quorum_task", "subagent_resume", "task_transcript", "resolve_model", "role_manager", "skill_manager")));
+
+        GROUPS.put("history", new ToolGroup("history",
+                "Conversation search, import/resume, unified transcript sources, prior tool-call lookup, and judge/tool/test/crawl/graph insights",
+                Set.of("transcript_search", "conversation_import", "sources", "blob_store", "resume", "tool_call_catalog",
+                        "insights")));
+
+        GROUPS.put("memory", new ToolGroup("memory",
+                "Persistent memory plus unified memory sources, semantic, RAG, and knowledge-base search",
+                Set.of("memory", "sources", "incident", "semantic_memory", "rag_search", "knowledge_search")));
+
+        GROUPS.put("crawl", new ToolGroup("crawl",
+                "Build and maintain pipelines, then run and inspect folder-local model-backed crawls",
+                Set.of("crawl_discover", "model_runtime", "pipeline", "crawl_documents", "crawl_source",
+                        "crawl_control", "crawl_result", "knowledge_status", "insights")));
+
+        GROUPS.put("graph_query", new ToolGroup("graph_query",
+                "Search and reason over the knowledge graph without mutating it",
+                Set.of("knowledge_graph", "graph_search", "graph_reason", "graph_reasoning_query",
+                        "ask_graph_query", "ask_graph_verify", "ask_graph_explain",
+                        "ask_graph_explain_fused", "ask_graph_synthesize", "ask_graph_claim", "insights")));
+
+        GROUPS.put("graph_analysis", new ToolGroup("graph_analysis",
+                "Graph aggregation, embeddings, centrality, simulation, forecasting, PSL, and Bayesian analysis",
+                Set.of("graph_aggregate", "graph_bayes", "graph_centrality", "graph_embeddings",
+                        "graph_forecast", "graph_psl", "graph_simulate", "ask_graph_mebn")));
+
+        GROUPS.put("graph_write", new ToolGroup("graph_write",
+                "Assert, retract, subscribe, import, or export graph state",
+                Set.of("ask_graph_assert", "ask_graph_retract", "ask_graph_subscribe",
+                        "graph_import", "graph_export")));
+
+        GROUPS.put("evaluation", new ToolGroup("evaluation",
+                "Test milestones and their trends, performance harnesses, and agent evaluation",
+                Set.of("test_milestone", "insights", "performance_harness", "eval")));
+
+        GROUPS.put("other", new ToolGroup("other",
+                "Everything else: garbage collection of Kompile home stores (gc) and miscellany",
+                Set.of("gc")));
 
         // Custom tools loaded from ~/.kompile/tools/ and .kompile/tools/ — inactive by default.
         // Group is populated dynamically at startup; tool IDs follow the "custom_<name>" convention.
@@ -106,10 +148,38 @@ public class DynamicToolManager {
     private boolean dynamicMode = true;
 
     /**
+     * A worker's preload set: when present it replaces {@link #CORE_TOOL_ORDER} as the
+     * always-listed base, so the dispatcher's choice (plus {@code activate_tools}, the
+     * loader for everything else) is all the worker starts with. Null = the core set.
+     */
+    private volatile Set<String> pinnedTools;
+
+    /** Pin the always-listed base to {@code toolIds} plus {@code activate_tools}; null restores the core set. */
+    public void pinTools(Collection<String> toolIds) {
+        if (toolIds == null) {
+            pinnedTools = null;
+            return;
+        }
+        Set<String> pinned = new LinkedHashSet<>(toolIds);
+        pinned.add("activate_tools");
+        pinnedTools = Collections.unmodifiableSet(pinned);
+    }
+
+    /** The pinned preload base, or null when the core set applies. */
+    public Set<String> pinnedTools() {
+        return pinnedTools;
+    }
+
+    /**
      * Register a tool with the manager.
      */
     public void register(String id, String description, JsonNode schema) {
         allTools.put(id, new ToolInfo(id, description, schema));
+    }
+
+    /** Remove a tool from the live catalog. */
+    public void unregister(String id) {
+        allTools.remove(id);
     }
 
     /**
@@ -131,26 +201,26 @@ public class DynamicToolManager {
             return allTools.keySet();
         }
 
-        Set<String> active = new LinkedHashSet<>(CORE_TOOLS);
-
-        // Add tools from activated groups
-        for (String groupName : activatedGroups) {
-            ToolGroup group = GROUPS.get(groupName);
-            if (group != null) {
-                active.addAll(group.toolIds);
-            }
-        }
-
-        // Also include any tools not in any group (ungrouped tools are always active)
-        Set<String> groupedTools = new HashSet<>();
-        for (ToolGroup group : GROUPS.values()) {
-            groupedTools.addAll(group.toolIds);
-        }
-        for (String id : allTools.keySet()) {
-            if (!groupedTools.contains(id) && !CORE_TOOLS.contains(id)) {
-                // Ungrouped and not core — include it
+        Set<String> active = new LinkedHashSet<>();
+        Collection<String> base = pinnedTools != null ? pinnedTools : CORE_TOOL_ORDER;
+        for (String id : base) {
+            if (allTools.containsKey(id)) {
                 active.add(id);
             }
+        }
+
+        // Add tools from activated groups (intersected with actually registered tools)
+        for (Map.Entry<String, ToolGroup> entry : GROUPS.entrySet()) {
+            if (activatedGroups.contains(entry.getKey())) {
+                entry.getValue().toolIds.stream()
+                        .filter(allTools::containsKey)
+                        .sorted()
+                        .forEach(active::add);
+            }
+        }
+
+        if (activatedGroups.contains("other")) {
+            active.addAll(ungroupedToolIds());
         }
 
         return active;
@@ -163,12 +233,16 @@ public class DynamicToolManager {
      * @return list of tool IDs that were added, or empty if group unknown
      */
     public List<String> activateGroup(String groupName) {
+        if ("other".equals(groupName)) {
+            activatedGroups.add(groupName);
+            return new ArrayList<>(ungroupedToolIds());
+        }
         ToolGroup group = GROUPS.get(groupName);
         if (group == null) return List.of();
 
         activatedGroups.add(groupName);
         List<String> added = new ArrayList<>();
-        for (String toolId : group.toolIds) {
+        for (String toolId : group.toolIds.stream().sorted().toList()) {
             if (allTools.containsKey(toolId)) {
                 added.add(toolId);
             }
@@ -184,7 +258,141 @@ public class DynamicToolManager {
         for (String groupName : GROUPS.keySet()) {
             added.addAll(activateGroup(groupName));
         }
+        added.addAll(activateGroup("other"));
         return added;
+    }
+
+    // ── Activation loop tracking ─────────────────────────────────────────────
+
+    /**
+     * Activation attempts per session: sessionId → (group → count). The group key uses the
+     * canonical name, with {@code "all"} for activate-all attempts. Bounds the harness state
+     * that backs the activate_tools loop guard; sessions are transcript-scoped and tiny.
+     */
+    private final Map<String, Map<String, Integer>> activationCounts = new ConcurrentHashMap<>();
+
+    private static final int MAX_TRACKED_SESSIONS = 1024;
+
+    /** Outcome of an activation attempt against a specific group. */
+    public enum ActivationStatus {
+        /** The group was inactive and is now active; {@code added} lists newly visible tools. */
+        ACTIVATED,
+        /** The group was already active (host-seeded or previously activated); no state changed. */
+        ALREADY_ACTIVE,
+        /** The group is known but registers no tools in this session; no state changed. */
+        NO_TOOLS_IN_SESSION,
+        /** The group name is not one of the known groups. */
+        UNKNOWN
+    }
+
+    /**
+     * Rich activation outcome. Distinguishing ALREADY_ACTIVE from ACTIVATED is what lets the
+     * activate_tools meta-tool answer honestly instead of re-announcing tools that were
+     * already visible — the false progress report that drove activation loops.
+     */
+    public record ActivationResult(ActivationStatus status, String groupName, List<String> added) {}
+
+    public boolean isGroupKnown(String groupName) {
+        return "other".equals(groupName) || GROUPS.containsKey(groupName);
+    }
+
+    public boolean isGroupActive(String groupName) {
+        return activatedGroups.contains(groupName);
+    }
+
+    /**
+     * Activate a group and report whether anything actually changed. Marks the group active as
+     * a side effect, exactly like {@link #activateGroup(String)}.
+     *
+     * <p>When dynamic mode is off (MCP stdio), every registered tool is already listed, so
+     * activation never changes the visible surface and is reported as {@link
+     * ActivationStatus#ALREADY_ACTIVE} instead of a false "Activated N tools" progress report.
+     */
+    public ActivationResult activateGroupWithStatus(String groupName) {
+        if (!isGroupKnown(groupName)) {
+            return new ActivationResult(ActivationStatus.UNKNOWN, groupName, List.of());
+        }
+        boolean wasActive = activatedGroups.contains(groupName);
+        List<String> added = activateGroup(groupName);
+        if (wasActive || !dynamicMode) {
+            return new ActivationResult(ActivationStatus.ALREADY_ACTIVE, groupName, List.of());
+        }
+        if (added.isEmpty()) {
+            return new ActivationResult(ActivationStatus.NO_TOOLS_IN_SESSION, groupName, List.of());
+        }
+        return new ActivationResult(ActivationStatus.ACTIVATED, groupName, added);
+    }
+
+    /**
+     * Activate every group and report whether anything actually changed.
+     *
+     * <p>When dynamic mode is off, the full catalog is always visible; this reports
+     * {@link ActivationStatus#ALREADY_ACTIVE} instead of a false progress report.
+     */
+    public ActivationResult activateAllWithStatus() {
+        if (!dynamicMode) {
+            activateAll();
+            return new ActivationResult(ActivationStatus.ALREADY_ACTIVE, "all", List.of());
+        }
+        boolean anyInactive = GROUPS.keySet().stream().anyMatch(g -> !activatedGroups.contains(g))
+                || !activatedGroups.contains("other");
+        List<String> added = activateAll();
+        if (!anyInactive) {
+            return new ActivationResult(ActivationStatus.ALREADY_ACTIVE, "all", List.of());
+        }
+        List<String> visible = new ArrayList<>(getActiveToolIds());
+        List<String> newlyAdded = added.stream().filter(visible::contains).toList();
+        if (newlyAdded.isEmpty()) {
+            return new ActivationResult(ActivationStatus.NO_TOOLS_IN_SESSION, "all", List.of());
+        }
+        return new ActivationResult(ActivationStatus.ACTIVATED, "all", newlyAdded);
+    }
+
+    /**
+     * Record one activation attempt for this session and return the session's new total
+     * activation count (across all groups). Called by the activate_tools meta-tool so the
+     * harness can block endless repeated activations.
+     */
+    public int recordActivation(String sessionId, String groupName) {
+        if (activationCounts.size() > MAX_TRACKED_SESSIONS) {
+            activationCounts.clear();
+        }
+        var counts = activationCounts.computeIfAbsent(
+                sessionId == null ? "(anonymous)" : sessionId, k -> new ConcurrentHashMap<>());
+        counts.merge(groupName == null || groupName.isBlank() ? "(unknown)" : groupName, 1, Integer::sum);
+        return counts.values().stream().mapToInt(Integer::intValue).sum();
+    }
+
+    /** How many times this session has already activated the given group. */
+    public int activationCount(String sessionId, String groupName) {
+        var counts = activationCounts.get(sessionId == null ? "(anonymous)" : sessionId);
+        return counts == null ? 0 : counts.getOrDefault(groupName, 0);
+    }
+
+    /** Total activation attempts made by this session across all groups. */
+    public int totalActivations(String sessionId) {
+        var counts = activationCounts.get(sessionId == null ? "(anonymous)" : sessionId);
+        return counts == null ? 0 : counts.values().stream().mapToInt(Integer::intValue).sum();
+    }
+
+    /** Sessions whose activation budget is spent; further activate calls are hard-blocked. */
+    private final Set<String> frozenActivationSessions = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Freeze all activation for this session. Called once the activate_tools meta-tool has
+     * sent its explicit stop instruction; afterwards the harness blocks the calls instead of
+     * trusting the model to obey.
+     */
+    public void freezeActivations(String sessionId) {
+        if (frozenActivationSessions.size() > MAX_TRACKED_SESSIONS) {
+            frozenActivationSessions.clear();
+        }
+        frozenActivationSessions.add(sessionId == null ? "(anonymous)" : sessionId);
+    }
+
+    /** True once this session ignored the activation stop instruction. */
+    public boolean isActivationFrozen(String sessionId) {
+        return frozenActivationSessions.contains(sessionId == null ? "(anonymous)" : sessionId);
     }
 
     /**
@@ -192,9 +400,10 @@ public class DynamicToolManager {
      */
     public String describeAvailableGroups() {
         StringBuilder sb = new StringBuilder();
-        sb.append("Available tool groups:\n\n");
+        sb.append("Tool groups:\n");
         boolean anyAvailable = false;
 
+        List<String> unavailableRuntimeGroups = new ArrayList<>();
         for (Map.Entry<String, ToolGroup> entry : GROUPS.entrySet()) {
             String name = entry.getKey();
             ToolGroup group = entry.getValue();
@@ -203,9 +412,14 @@ public class DynamicToolManager {
             // Count how many tools in this group are actually registered
             long registered = group.toolIds.stream()
                     .filter(allTools::containsKey).count();
-            if (registered == 0) continue;
+            if (registered == 0) {
+                if (ai.kompile.cli.main.extensions.OptionalToolAvailability.OPTIONAL_RUNTIME_GROUPS.contains(name)) {
+                    unavailableRuntimeGroups.add(name);
+                }
+                continue;
+            }
 
-            sb.append("- **").append(name).append("**");
+            sb.append("- ").append(name);
             if (activated) {
                 sb.append(" [active]");
             } else {
@@ -214,12 +428,31 @@ public class DynamicToolManager {
             sb.append(": ").append(group.description);
             sb.append(" (").append(registered).append(" tools)\n");
         }
+        Set<String> other = ungroupedToolIds();
+        if (!other.isEmpty()) {
+            boolean activated = activatedGroups.contains("other");
+            sb.append("- other");
+            if (activated) {
+                sb.append(" [active]");
+            } else {
+                anyAvailable = true;
+            }
+            sb.append(": Newly registered or uncategorized tools (")
+                    .append(other.size()).append(" tools)\n");
+        }
+
+        if (!unavailableRuntimeGroups.isEmpty()) {
+            sb.append("\nInactive optional runtime groups (require ")
+                    .append(ai.kompile.cli.main.extensions.OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT)
+                    .append(" or --url <server-url>): ")
+                    .append(String.join(", ", unavailableRuntimeGroups)).append("\n");
+        }
 
         if (!anyAvailable) {
             sb.append("\nAll groups are already activated.\n");
         } else {
-            sb.append("\nUse activate_tools with group name to enable. ");
-            sb.append("Use 'all' to activate everything.\n");
+            sb.append("\nCall activate_tools with action=activate and one group name. ");
+            sb.append("Activated tools appear on the next model step.\n");
         }
 
         return sb.toString();
@@ -229,15 +462,23 @@ public class DynamicToolManager {
      * Describe the tools in a specific group.
      */
     public String describeGroup(String groupName) {
+        if ("other".equals(groupName)) {
+            return describeTools(groupName,
+                    "Newly registered or uncategorized tools", ungroupedToolIds());
+        }
         ToolGroup group = GROUPS.get(groupName);
         if (group == null) {
             return "Unknown group: " + groupName + ". " + describeAvailableGroups();
         }
 
+        return describeTools(groupName, group.description, group.toolIds);
+    }
+
+    private String describeTools(String groupName, String description, Collection<String> toolIds) {
         StringBuilder sb = new StringBuilder();
-        sb.append("Group '").append(groupName).append("': ").append(group.description).append("\n\n");
+        sb.append("Group '").append(groupName).append("': ").append(description).append("\n\n");
         sb.append("Tools:\n");
-        for (String toolId : group.toolIds) {
+        for (String toolId : toolIds.stream().sorted().toList()) {
             ToolInfo info = allTools.get(toolId);
             if (info != null) {
                 String shortDesc = info.description.length() > 80
@@ -249,6 +490,34 @@ public class DynamicToolManager {
         boolean activated = activatedGroups.contains(groupName);
         sb.append("\nStatus: ").append(activated ? "active" : "inactive").append("\n");
         return sb.toString();
+    }
+
+    /** Registered group names suitable for an enum in the activation tool schema. */
+    public List<String> availableGroupNames() {
+        List<String> names = new ArrayList<>();
+        for (Map.Entry<String, ToolGroup> entry : GROUPS.entrySet()) {
+            if (entry.getValue().toolIds.stream().anyMatch(allTools::containsKey)) {
+                names.add(entry.getKey());
+            }
+        }
+        if (!ungroupedToolIds().isEmpty()) {
+            names.add("other");
+        }
+        return names;
+    }
+
+    private Set<String> ungroupedToolIds() {
+        Set<String> grouped = new HashSet<>(CORE_TOOLS);
+        for (ToolGroup group : GROUPS.values()) {
+            grouped.addAll(group.toolIds);
+        }
+        Set<String> ungrouped = new LinkedHashSet<>();
+        for (String id : allTools.keySet()) {
+            if (!grouped.contains(id)) {
+                ungrouped.add(id);
+            }
+        }
+        return ungrouped;
     }
 
     /**

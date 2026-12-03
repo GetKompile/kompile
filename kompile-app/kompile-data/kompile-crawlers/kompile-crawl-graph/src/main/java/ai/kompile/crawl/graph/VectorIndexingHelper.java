@@ -17,6 +17,7 @@
 package ai.kompile.crawl.graph;
 
 import ai.kompile.core.crawl.graph.BatchRetryPolicy;
+import ai.kompile.core.crawl.graph.CrawlJobScoped;
 import ai.kompile.core.crawl.graph.DynamicBatchSizer;
 import ai.kompile.core.crawl.graph.ResourceGovernorAdapter;
 import ai.kompile.core.crawl.graph.UnifiedCrawlJob;
@@ -24,6 +25,8 @@ import ai.kompile.core.crawl.graph.VectorIndexConfig;
 import ai.kompile.core.embeddings.EmbeddingModel;
 import ai.kompile.core.embeddings.VectorStore;
 import ai.kompile.core.graphrag.GraphConstants;
+import ai.kompile.core.language.LanguageMetadata;
+import ai.kompile.core.language.LanguageSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -36,6 +39,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -55,7 +59,7 @@ class VectorIndexingHelper {
     private static final int MIN_EMBEDDING_BATCH_SIZE = 4;
 
     @Autowired(required = false)
-    private VectorStore vectorStore;
+    VectorStore vectorStore;
 
     @Autowired(required = false)
     private List<EmbeddingModel> embeddingModels;
@@ -78,6 +82,9 @@ class VectorIndexingHelper {
     /** Live resource signal (CPU/RAM/heap/native/GPU-VRAM). Null on CPU-only/test contexts. */
     @Autowired(required = false)
     private ResourceGovernorAdapter resourceGovernor;
+
+    /** Original store path captured before the first crawl-specific switch. Guarded by this instance. */
+    private String defaultVectorStorePath;
 
     // ------------------------------------------------------------------
     // Configurable fields — kept in sync with the orchestrator via package-private setter
@@ -114,15 +121,29 @@ class VectorIndexingHelper {
     // Main entry point
     // ------------------------------------------------------------------
 
-    void indexDocuments(List<Document> documents,
-                        VectorIndexConfig config,
-                        UnifiedCrawlJob job) {
+    synchronized void indexDocuments(List<Document> documents,
+                                     VectorIndexConfig config,
+                                     UnifiedCrawlJob job) {
         try {
             updateProgress(job, "EMBEDDING", "Preparing vector indexing", documents.size() + " chunk(s)");
-            // Switch to target collection if specified
-            if (config.getCollectionName() != null && !config.getCollectionName().isBlank()) {
-                vectorStore.switchIndexPath(config.getCollectionName());
+
+            String currentIndexPath = currentVectorStorePath();
+            if (defaultVectorStorePath == null && currentIndexPath != null) {
+                defaultVectorStorePath = currentIndexPath;
             }
+            String effectiveCollection = resolveEffectiveCollectionName(config, job, defaultVectorStorePath);
+            switchToEffectiveCollection(effectiveCollection, currentIndexPath);
+
+            EmbeddingModel embeddingModel = primaryEmbeddingModel();
+            List<Document> indexableDocuments = filterDocumentsByEmbeddingLanguage(documents, embeddingModel, job);
+            if (indexableDocuments.isEmpty()) {
+                updateProgress(job, "EMBEDDING", "No language-compatible chunks to index",
+                        documents.size() + " chunk(s) skipped");
+                pipelineStepTracker.completePipelineStep(job, "VECTOR_INDEXING", 0,
+                        "No language-compatible chunks to index");
+                return;
+            }
+            documents = indexableDocuments;
 
             int batchSize = resolveEmbeddingBatchSize(config, job);
             int totalBatches = (int) Math.ceil(documents.size() / (double) batchSize);
@@ -149,6 +170,14 @@ class VectorIndexingHelper {
             int pendingBatchNumber = 0;
             long pendingBatchStartNs = 0;
 
+            // Hard backstop: a poison batch POSITION must never block the crawl forever. The retry
+            // policy dead-letters by batchKey, but pipelined async store-timeouts can be attributed
+            // to a different batch's key, splitting the count so no key reaches maxRetries. This
+            // counts consecutive failures at the SAME start index and force-dead-letters past the
+            // cap, guaranteeing the loop always advances. Configurable; default 8.
+            int lastFailedStartIndex = -1;
+            int failuresAtSameStartIndex = 0;
+            final int sameIndexFailureCap = Integer.getInteger("kompile.embedding.maxBatchPositionFailures", 8);
             try {
             for (int i = 0; i < documents.size();) {
                 if (isCancelled(job)) return;
@@ -164,9 +193,9 @@ class VectorIndexingHelper {
                 int end = Math.min(i + adaptiveBatchSize, documents.size());
                 List<Document> batch = new ArrayList<>(documents.subList(i, end));
                 int batchNumber = job.getVectorBatchesCompleted().get() + 1;
-                String batchLabel = "Embedding/indexing batch " + batchNumber + "/" + totalBatches;
+                String batchLabel = formatVectorBatchLabel("Embedding/indexing batch", batchNumber, totalBatches);
                 job.getCurrentBatchSize().set(batch.size());
-                job.getCurrentBatchStep().set("EMBEDDING_BATCH " + batchNumber + "/" + totalBatches);
+                job.getCurrentBatchStep().set(formatVectorBatchLabel("EMBEDDING_BATCH", batchNumber, totalBatches));
                 updateProgress(job, "EMBEDDING",
                         batchLabel,
                         batch.size() + " chunk(s), effectiveBatchSize=" + adaptiveBatchSize);
@@ -196,6 +225,11 @@ class VectorIndexingHelper {
                     pendingBatchNumber = batchNumber;
                     pendingBatchStartNs = batchStartNs;
                 } catch (Exception e) {
+                    if (isCancelled(job)) {
+                        log.info("[Job {}] Vector indexing acknowledged cancellation before retry handling",
+                                job.getJobId());
+                        return;
+                    }
                     // Embedding failed — collect any pending store first
                     if (pendingStore != null) {
                         try {
@@ -217,12 +251,36 @@ class VectorIndexingHelper {
                         embeddingSizer.publishStats(job);
                     }
                     String errorDetail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                    // Track consecutive failures at this position for the hard backstop. Log the FIRST
+                    // failure at a new position WITH its full stack so the real root cause (e.g. which
+                    // ND4J op throws UnsupportedOperationException) is captured, not just the type.
+                    if (i == lastFailedStartIndex) {
+                        failuresAtSameStartIndex++;
+                    } else {
+                        lastFailedStartIndex = i;
+                        failuresAtSameStartIndex = 1;
+                        log.warn("[Job {}] Vector batch {}/{} first failure at index {} (size {}): {}",
+                                job.getJobId(), batchNumber, totalBatches, i, adaptiveBatchSize, errorDetail, e);
+                    }
+                    boolean forceDeadLetter = failuresAtSameStartIndex > sameIndexFailureCap;
                     // Evaluate retry policy before giving up
                     // batchKey = i (the stable start index of this batch); local embedding model has
                     // no backend chain, so no fallback selector.
                     BatchRetryPolicy.RetryDecision<Document> retryDecision = vectorRetryPolicy.evaluateFailure(
                             i, batch, adaptiveBatchSize, errorDetail, null, null, job);
-                    switch (retryDecision.getAction()) {
+                    // Backstop overrides the policy: if this position has failed too many times
+                    // (e.g. cross-batch store-timeout attribution prevented a clean dead-letter),
+                    // force a dead-letter so the loop advances and the crawl never blocks forever.
+                    BatchRetryPolicy.RetryAction action = forceDeadLetter
+                            ? BatchRetryPolicy.RetryAction.DEAD_LETTER
+                            : retryDecision.getAction();
+                    if (forceDeadLetter) {
+                        log.error("[Job {}] Vector batch {}/{} FORCE-dead-lettered after {} failures at index {} "
+                                + "(backstop cap {}) — skipping to keep the crawl progressing. Last error: {}",
+                                job.getJobId(), batchNumber, totalBatches, failuresAtSameStartIndex, i,
+                                sameIndexFailureCap, errorDetail);
+                    }
+                    switch (action) {
                         case RETRY_SAME_BACKEND: {
                             log.warn("[Job {}] Vector batch {}/{} failed ({}), retrying with batch size {} after {}ms backoff",
                                     job.getJobId(), batchNumber, totalBatches, errorDetail,
@@ -280,7 +338,7 @@ class VectorIndexingHelper {
                         pendingBatchStartNs, embeddingSizer, vectorRetryPolicy, job);
             }
             } finally {
-                storeExec.shutdownNow();
+                shutdownStoreExecutor(storeExec, pendingStore, job);
             }
 
             job.getCurrentBatchStep().set("COMMITTING");
@@ -298,6 +356,10 @@ class VectorIndexingHelper {
                     job.getDocumentsIndexed().get() + " chunk(s) indexed");
             log.info("Indexed {} documents to vector store", job.getDocumentsIndexed().get());
         } catch (Exception e) {
+            if (isCancelled(job)) {
+                log.info("[Job {}] Vector indexing stopped after cancellation", job.getJobId());
+                return;
+            }
             String errorDetail = e.getMessage() != null ? e.getMessage()
                     : e.getClass().getSimpleName() + " at " + (e.getStackTrace().length > 0 ? e.getStackTrace()[0] : "unknown");
             log.error("Vector indexing failed: {}", errorDetail, e);
@@ -393,11 +455,24 @@ class VectorIndexingHelper {
                                    UnifiedCrawlJob job) {
         int indexed;
         try {
-            indexed = storeFuture.get(300, TimeUnit.SECONDS);
-        } catch (TimeoutException te) {
-            storeFuture.cancel(true);
-            throw new IllegalStateException("Vector store write timed out for batch " + batchNumber
-                    + "/" + totalBatches + " (" + batch.size() + " docs)", te);
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(300);
+            while (true) {
+                if (isCancelled(job)) {
+                    storeFuture.cancel(true);
+                    throw new CancellationException("Crawl cancelled while waiting for vector store batch "
+                            + batchNumber + "/" + totalBatches);
+                }
+                try {
+                    indexed = storeFuture.get(1, TimeUnit.SECONDS);
+                    break;
+                } catch (TimeoutException pollTimeout) {
+                    if (System.nanoTime() >= deadlineNanos) {
+                        storeFuture.cancel(true);
+                        throw new IllegalStateException("Vector store write timed out for batch " + batchNumber
+                                + "/" + totalBatches + " (" + batch.size() + " docs)", pollTimeout);
+                    }
+                }
+            }
         } catch (ExecutionException ee) {
             Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
             throw new IllegalStateException("Vector store write failed for batch " + batchNumber
@@ -406,7 +481,7 @@ class VectorIndexingHelper {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted waiting for vector store write", ie);
         }
-        String batchLabel = "Vector indexed in batch " + batchNumber + "/" + totalBatches;
+        String batchLabel = formatVectorBatchLabel("Vector indexed in batch", batchNumber, totalBatches);
         String failMsg = indexed < batch.size()
                 ? "Vector store accepted " + indexed + "/" + batch.size() + " document(s) for this batch"
                 : null;
@@ -423,7 +498,11 @@ class VectorIndexingHelper {
         markBatchVectorIndexedInCrossIndex(batch, indexed);
         job.getChunksEmbedded().addAndGet(indexed);
         job.getDocumentsIndexed().addAndGet(indexed);
-        job.getVectorBatchesCompleted().incrementAndGet();
+        job.getVectorBatchesCompleted().updateAndGet(current -> {
+            int next = current + 1;
+            int total = job.getVectorBatchesTotal().get();
+            return total > 0 ? Math.min(next, total) : next;
+        });
         if (embeddingSizer != null) {
             long elapsedMs = (System.nanoTime() - batchStartNs) / 1_000_000L;
             memoryMonitor.updateMemorySnapshot(job);
@@ -431,10 +510,55 @@ class VectorIndexingHelper {
                     embeddingPressure(job));
             embeddingSizer.publishStats(job);
         }
-        String indexedLabel = "Indexed vector batch " + batchNumber + "/" + totalBatches;
+        String indexedLabel = formatVectorBatchLabel("Indexed vector batch", batchNumber, totalBatches);
         pipelineStepTracker.incrementPipelineStep(job, "VECTOR_INDEXING", indexed, 1, indexedLabel);
         updateProgress(job, "INDEXING", indexedLabel, indexed + " chunk(s)");
         batch.clear();
+    }
+
+    List<Document> filterDocumentsByEmbeddingLanguage(List<Document> documents,
+                                                       EmbeddingModel embeddingModel,
+                                                       UnifiedCrawlJob job) {
+        if (documents == null || documents.isEmpty() || embeddingModel == null) {
+            return documents == null ? List.of() : documents;
+        }
+        List<String> supportedLanguages = embeddingModel.getSupportedLanguages();
+        if (LanguageSupport.isUniversal(supportedLanguages)) {
+            return documents;
+        }
+
+        List<Document> supported = new ArrayList<>(documents.size());
+        Map<String, Integer> skippedByLanguage = new LinkedHashMap<>();
+        for (Document document : documents) {
+            String language = LanguageMetadata.canonicalLanguage(document.getMetadata());
+            if (embeddingModel.supportsLanguage(language)) {
+                supported.add(document);
+                continue;
+            }
+
+            String normalized = LanguageSupport.normalizeLanguageCode(language);
+            skippedByLanguage.merge(normalized != null ? normalized : LanguageSupport.UNDETERMINED_LANGUAGE, 1, Integer::sum);
+            document.getMetadata().put("embeddingSkipped", true);
+            document.getMetadata().put("embeddingSkipReason", "unsupported_language");
+            document.getMetadata().put("embeddingSupportedLanguages", String.join(",", supportedLanguages));
+            documentTracker.recordDocumentVectorProgress(job, document, "SKIPPED", 0, 0,
+                    "Embedding skipped: unsupported language",
+                    "language=" + normalized + ", supported=" + supportedLanguages, true);
+        }
+
+        int skipped = documents.size() - supported.size();
+        if (skipped > 0) {
+            String detail = "skipped=" + skipped
+                    + ", indexed=" + supported.size()
+                    + ", model=" + embeddingModel.getModelIdentifier()
+                    + ", supported=" + supportedLanguages
+                    + ", languages=" + skippedByLanguage;
+            log.warn("[Job {}] Skipped {} chunk(s) because embedding model {} supports {} but detected languages were {}",
+                    job.getJobId(), skipped, embeddingModel.getModelIdentifier(), supportedLanguages, skippedByLanguage);
+            documentTracker.recordEvent(job, "EMBEDDING", "WARN",
+                    "Skipped unsupported-language chunks", detail);
+        }
+        return supported;
     }
 
     String indexableDocumentText(Document document) {
@@ -461,6 +585,16 @@ class VectorIndexingHelper {
             magnitude += (double) value * value;
         }
         return Double.isFinite(magnitude) && magnitude > 1e-18;
+    }
+
+    static String formatVectorBatchLabel(String prefix, int batchNumber, int totalBatches) {
+        int safeBatch = Math.max(1, batchNumber);
+        if (totalBatches <= 0) {
+            return prefix + " " + safeBatch;
+        }
+        int displayBatch = Math.min(safeBatch, totalBatches);
+        String label = prefix + " " + displayBatch + "/" + totalBatches;
+        return safeBatch > totalBatches ? label + " (retry split)" : label;
     }
 
     int resolveEmbeddingBatchSize(VectorIndexConfig config, UnifiedCrawlJob job) {
@@ -509,6 +643,23 @@ class VectorIndexingHelper {
         return configuredBatchSize;
     }
 
+    /**
+     * Bind every {@link CrawlJobScoped} embedding model to {@code jobId} (or clear with null) so the
+     * embedding subprocess's events are attributed to the owning crawl even when embedding runs on
+     * executor threads that don't carry the {@code AgentCallContext} thread-local. Set regardless of
+     * init state so the binding is in place before the model warms up.
+     */
+    void setActiveCrawlJobId(String jobId) {
+        if (embeddingModels == null) {
+            return;
+        }
+        for (EmbeddingModel model : embeddingModels) {
+            if (model instanceof CrawlJobScoped scoped) {
+                scoped.setActiveCrawlJobId(jobId);
+            }
+        }
+    }
+
     EmbeddingModel primaryEmbeddingModel() {
         if (embeddingModels == null || embeddingModels.isEmpty()) {
             return null;
@@ -523,6 +674,22 @@ class VectorIndexingHelper {
             }
         }
         return embeddingModels.get(0);
+    }
+
+    EmbeddingModel embeddingModel(String modelId) {
+        if (modelId == null || modelId.isBlank() || embeddingModels == null) {
+            return null;
+        }
+        for (EmbeddingModel model : embeddingModels) {
+            try {
+                if (model != null && modelId.equals(model.getModelIdentifier())) {
+                    return model;
+                }
+            } catch (Exception ignored) {
+                // A broken optional model must not prevent resolving another registered model.
+            }
+        }
+        return null;
     }
 
     boolean isEmbeddingModelReady(EmbeddingModel embeddingModel) {
@@ -548,7 +715,13 @@ class VectorIndexingHelper {
         }
 
         try {
-            log.info("Embedding model is not initialized; running readiness probe before vector indexing");
+            log.info("Embedding model is not initialized; requesting startup/recovery before vector indexing");
+            if (!embeddingModel.initializeIfNeeded()) {
+                log.warn("Embedding model startup/recovery did not reach ready state: {}",
+                        embeddingModelNotReadyReason(embeddingModel));
+                return false;
+            }
+            log.info("Embedding model startup/recovery succeeded; running readiness probe");
             readinessProbe = embeddingModel.embedBatch(List.of("kompile embedding readiness probe"));
             boolean ready = readinessProbe != null
                     && readinessProbe.size() == 1
@@ -644,12 +817,75 @@ class VectorIndexingHelper {
     // Private helpers
     // ------------------------------------------------------------------
 
-    private boolean isCancelled(UnifiedCrawlJob job) {
-        if (job.getStatus().get() == UnifiedCrawlJob.Status.CANCELLED) {
-            job.setCompletedAt(Instant.now());
-            return true;
+    void shutdownStoreExecutor(ExecutorService storeExec,
+                               Future<?> pendingStore,
+                               UnifiedCrawlJob job) {
+        if (pendingStore != null && !pendingStore.isDone()) {
+            pendingStore.cancel(true);
         }
-        return false;
+        storeExec.shutdownNow();
+
+        boolean interrupted = false;
+        while (!storeExec.isTerminated()) {
+            try {
+                if (!storeExec.awaitTermination(1, TimeUnit.SECONDS)) {
+                    log.debug("[Job {}] Waiting for vector-store worker to quiesce",
+                            job != null ? job.getJobId() : "unknown");
+                    storeExec.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                interrupted = true;
+                storeExec.shutdownNow();
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private boolean isCancelled(UnifiedCrawlJob job) {
+        return job != null && job.isCancellationRequested();
+    }
+
+    void switchToEffectiveCollection(String effectiveCollection, String currentIndexPath) {
+        if (effectiveCollection == null || effectiveCollection.equals(currentIndexPath)) {
+            return;
+        }
+        if (!vectorStore.switchIndexPath(effectiveCollection)) {
+            throw new IllegalStateException(
+                    "Vector store could not switch to crawl collection '" + effectiveCollection + "'");
+        }
+    }
+
+    private String currentVectorStorePath() {
+        try {
+            return normalizeIndexPath(vectorStore.getIndexPath());
+        } catch (RuntimeException pathFailure) {
+            log.warn("Could not read the current vector-store path: {}", pathFailure.getMessage());
+            return null;
+        }
+    }
+
+    static String resolveEffectiveCollectionName(VectorIndexConfig config,
+                                                  UnifiedCrawlJob job,
+                                                  String defaultPath) {
+        String configured = config != null ? normalizeIndexPath(config.getCollectionName()) : null;
+        if (configured != null) {
+            return configured;
+        }
+        Long factSheetId = job != null && job.getRequest() != null
+                ? job.getRequest().getFactSheetId() : null;
+        if (factSheetId != null) {
+            return "fact-sheet-" + factSheetId;
+        }
+        return normalizeIndexPath(defaultPath);
+    }
+
+    private static String normalizeIndexPath(String value) {
+        if (value == null || value.isBlank() || "N/A".equalsIgnoreCase(value.trim())) {
+            return null;
+        }
+        return value.trim();
     }
 
     private Long jobFactSheetId(UnifiedCrawlJob job) {

@@ -1,0 +1,127 @@
+/*
+ * Copyright 2025 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+package ai.kompile.cli.main.chat.config;
+
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.sync.PeerModelClient;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Provider-specific model-list routes.
+ *
+ * <p>Each descriptor binds one of these strategies explicitly. The endpoint
+ * knowledge therefore stays reviewable per provider instead of growing a
+ * central "try every common URL" switch.</p>
+ */
+final class ProviderModelDiscoveryStrategies {
+    private ProviderModelDiscoveryStrategies() {
+    }
+
+    static ModelDiscovery.Strategy openAi() {
+        return ProviderModelCatalogs.strategy("openai");
+    }
+
+    static ModelDiscovery.Strategy openAiCodex() {
+        return CodexAppServerModelDiscovery::discover;
+    }
+
+    static ModelDiscovery.Strategy kompileLocal() {
+        return context -> {
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.UNAVAILABLE,
+                        "Local model serving is unavailable (local runtime not installed). "
+                                + "Run `kompile install local-runtime` (or pull `runtime` from a peer) "
+                                + "to enable local models, or use `kompile-peer` / a remote provider.",
+                        List.of("local:kompile-local"));
+            }
+            List<LiveModelDiscovery.Model> models = KompileLocalModels.discover();
+            if (models.isEmpty()) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.SUCCESS_EMPTY,
+                        "No installed Kompile chat models found yet — choose Download from "
+                                + "HuggingFace or a local path below",
+                        List.of("local:kompile-local"));
+            }
+            return ModelDiscovery.Result.success(models, List.of("local:kompile-local"));
+        };
+    }
+
+    static ModelDiscovery.Strategy kompilePeer() {
+        return context -> {
+            ObjectNode discovered = PeerModelClient.discoverAllPeerModels(
+                    KompileHome.homeDirectory().toPath().toAbsolutePath().normalize());
+            List<LiveModelDiscovery.Model> models = new ArrayList<>();
+            for (JsonNode m : discovered.path("models")) {
+                String qid = m.path("qualifiedId").asText("").trim();
+                if (!qid.isEmpty()) {
+                    models.add(new LiveModelDiscovery.Model(qid, List.of()));
+                }
+            }
+            if (models.isEmpty()) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.SUCCESS_EMPTY,
+                        "No paired peers are currently exposing local models. "
+                                + "Start a peer listener with `kompile peer listen --allow-models --yes` on a host with local-runtime.",
+                        List.of("peer:kompile-peer"));
+            }
+            return ModelDiscovery.Result.success(models, List.of("peer:kompile-peer"));
+        };
+    }
+
+    static ModelDiscovery.Strategy anthropic() {
+        return ProviderModelCatalogs.strategy("anthropic");
+    }
+
+    static ModelDiscovery.Strategy gemini() {
+        return ProviderModelCatalogs.strategy("gemini");
+    }
+
+    static ModelDiscovery.Strategy openRouter() {
+        return ProviderModelCatalogs.strategy("openrouter");
+    }
+
+    static ModelDiscovery.Strategy xai() {
+        return ProviderModelCatalogs.strategy("xai");
+    }
+
+    static ModelDiscovery.Strategy zai() {
+        return ProviderModelCatalogs.strategy("zai");
+    }
+
+    static ModelDiscovery.Strategy githubCopilot() {
+        return ProviderModelCatalogs.strategy("github-copilot");
+    }
+
+    static ModelDiscovery.Strategy radius() {
+        return ProviderModelCatalogs.strategy("radius");
+    }
+
+    static ModelDiscovery.Strategy deepSeek() {
+        return ProviderModelCatalogs.strategy("deepseek");
+    }
+
+    static ModelDiscovery.Strategy groq() {
+        return ProviderModelCatalogs.strategy("groq");
+    }
+
+    static ModelDiscovery.Strategy qwen() {
+        return ProviderModelCatalogs.strategy("qwen");
+    }
+
+    static ModelDiscovery.Strategy fireworks() {
+        return ProviderModelCatalogs.strategy("fireworks");
+    }
+
+    static ModelDiscovery.Strategy together() {
+        return ProviderModelCatalogs.strategy("together");
+    }
+}

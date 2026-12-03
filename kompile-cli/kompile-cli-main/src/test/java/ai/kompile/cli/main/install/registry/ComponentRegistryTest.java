@@ -1,6 +1,13 @@
 package ai.kompile.cli.main.install.registry;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -48,12 +55,92 @@ public class ComponentRegistryTest {
     }
 
     @Test
+    public void testResolveInstallBaseDirHonorsSystemProperty() {
+        String prev = System.getProperty("kompile.install.dir");
+        try {
+            System.setProperty("kompile.install.dir", "/opt/kompile-test-install");
+            assertEquals("/opt/kompile-test-install",
+                    ComponentRegistry.resolveInstallBaseDir().getPath());
+        } finally {
+            if (prev == null) {
+                System.clearProperty("kompile.install.dir");
+            } else {
+                System.setProperty("kompile.install.dir", prev);
+            }
+        }
+        // Without the property, falls back to env or ~/.kompile — never null.
+        assertNotNull(ComponentRegistry.resolveInstallBaseDir());
+    }
+
+    @Test
+    public void testResolveInstallBaseDirHonorsSideLoadedDistribution(@TempDir Path tempDir) {
+        Path installDir = tempDir.resolve("explicit-install");
+        Path distDir = tempDir.resolve("side-loaded-dist");
+        Properties properties = new Properties();
+        properties.setProperty("kompile.dist.home", distDir.toString());
+
+        assertEquals(distDir.toFile(), ComponentRegistry.resolveInstallBaseDir(
+                properties, Map.of(), null, tempDir.resolve("home").toFile()));
+
+        properties.setProperty("kompile.install.dir", installDir.toString());
+        assertEquals(installDir.toFile(), ComponentRegistry.resolveInstallBaseDir(
+                properties, Map.of("KOMPILE_INSTALL_DIR", tempDir.resolve("env-install").toString(),
+                                "KOMPILE_DIST_HOME", tempDir.resolve("env-dist").toString()),
+                null, tempDir.resolve("home").toFile()));
+    }
+
+    @Test
+    public void testResolveInstallBaseDirInfersNativeDistribution(@TempDir Path tempDir) throws Exception {
+        Path binDir = Files.createDirectories(tempDir.resolve("dist/bin"));
+        Files.createDirectories(tempDir.resolve("dist/lib"));
+        Path cli = Files.createFile(binDir.resolve("kompile"));
+
+        assertEquals(tempDir.resolve("dist").toFile(), ComponentRegistry.resolveInstallBaseDir(
+                new Properties(), Map.of(), cli, tempDir.resolve("home").toFile()));
+        assertNull(ComponentRegistry.inferDistributionHome(tempDir.resolve("not-bin/kompile")));
+    }
+
+    @Test
+    public void testDistributionAliasesResolveAllProjectPersonas(@TempDir Path tempDir) throws Exception {
+        Path binDir = Files.createDirectories(tempDir.resolve("bin"));
+        Files.createDirectories(tempDir.resolve("lib"));
+        for (String binary : new String[]{"kompile-server", "kompile-chat", "kompile-crawl-manager"}) {
+            File executable = Files.createFile(binDir.resolve(binary)).toFile();
+            assertTrue(executable.setExecutable(true), "Could not mark test binary executable: " + executable);
+        }
+
+        ComponentRegistry registry = new ComponentRegistry();
+        registry.setInstallBaseDir(tempDir.toFile());
+        assertEquals("kompile-server", registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_MAIN).getName());
+        assertEquals("kompile-chat", registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CHAT).getName());
+        assertEquals("kompile-crawl-manager",
+                registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER).getName());
+    }
+
+    @Test
     public void testComponentLookup() {
         ComponentRegistry registry = new ComponentRegistry();
         assertTrue(registry.getComponent(ComponentRegistry.KOMPILE_APP_MAIN).isPresent());
         assertTrue(registry.getComponent(ComponentRegistry.KOMPILE_MODEL_STAGING).isPresent());
+        assertTrue(registry.getComponent(ComponentRegistry.KOMPILE_GRAPH_SERVICE).isPresent());
         assertTrue(registry.getComponent(ComponentRegistry.KOMPILE_CLI).isPresent());
         assertFalse(registry.getComponent("nonexistent").isPresent());
+    }
+
+    @Test
+    public void testGraphServiceLifecycleMetadata() {
+        ComponentRegistry.ComponentDescriptor graph = new ComponentRegistry()
+                .getComponent(ComponentRegistry.KOMPILE_GRAPH_SERVICE)
+                .orElseThrow();
+
+        assertEquals(8095, graph.getDefaultPort().orElseThrow());
+        assertEquals("graph", graph.getType());
+        assertEquals("kompile-graph-service", graph.getArtifactId());
+        assertEquals("exec", graph.getArtifactClassifier().orElseThrow());
+        assertEquals("ai.kompile.graph.service.GraphServiceApplication", graph.getMainClass().orElseThrow());
+        assertTrue(new ComponentRegistry().resolveDownloadUrl(
+                ComponentRegistry.KOMPILE_GRAPH_SERVICE,
+                ComponentRegistry.ReleaseSource.MAVEN).endsWith("-exec.jar"));
     }
 
     @Test
@@ -76,14 +163,14 @@ public class ComponentRegistryTest {
                 "kompile-test-registry-" + System.nanoTime());
         registry.setInstallBaseDir(tempDir);
 
-        // Create a fake exec JAR in the version directory
+        // Create a fake exec JAR (PK header + EOCD so the integrity probe accepts it)
         String version = registry.getVersion();
         java.io.File installDir = new java.io.File(tempDir,
                 "components/kompile-model-staging/" + version);
         installDir.mkdirs();
         java.io.File execJar = new java.io.File(installDir,
                 "kompile-model-staging-" + version + "-exec.jar");
-        execJar.createNewFile();
+        writeMinimalZip(execJar);
 
         java.io.File found = registry.findInstalledJar(ComponentRegistry.KOMPILE_MODEL_STAGING);
         assertNotNull(found, "Should find the exec JAR");
@@ -112,10 +199,10 @@ public class ComponentRegistryTest {
         // Create both canonical and exec JARs
         java.io.File canonicalJar = new java.io.File(installDir,
                 "kompile-model-staging-" + version + ".jar");
-        canonicalJar.createNewFile();
+        writeMinimalZip(canonicalJar);
         java.io.File execJar = new java.io.File(installDir,
                 "kompile-model-staging-" + version + "-exec.jar");
-        execJar.createNewFile();
+        writeMinimalZip(execJar);
 
         java.io.File found = registry.findInstalledJar(ComponentRegistry.KOMPILE_MODEL_STAGING);
         assertNotNull(found, "Should find a JAR");
@@ -128,5 +215,65 @@ public class ComponentRegistryTest {
         installDir.getParentFile().delete();
         new java.io.File(tempDir, "components").delete();
         tempDir.delete();
+    }
+
+    /** Empty file = corrupt, PK-prefixed text = foreign payload (usable), zip = usable. */
+    @Test
+    public void testFindInstalledJarSkipsTruncatedAndEmptyJars() throws Exception {
+        ComponentRegistry registry = new ComponentRegistry();
+        java.io.File tempDir = new java.io.File(System.getProperty("java.io.tmpdir"),
+                "kompile-test-registry-" + System.nanoTime());
+        registry.setInstallBaseDir(tempDir);
+
+        String version = registry.getVersion();
+        java.io.File installDir = new java.io.File(tempDir,
+                "components/kompile-model-staging/" + version);
+        installDir.mkdirs();
+
+        java.io.File empty = new java.io.File(installDir,
+                "kompile-model-staging-" + version + ".jar");
+        empty.createNewFile();
+        java.io.File truncated = new java.io.File(installDir,
+                "kompile-model-staging-" + version + "-exec.jar");
+        writeTruncatedZip(truncated);
+
+        assertNull(registry.findInstalledJar(ComponentRegistry.KOMPILE_MODEL_STAGING),
+                "Empty and truncated zips must not count as installed");
+        assertEquals(2, registry.corruptJarCandidates(ComponentRegistry.KOMPILE_MODEL_STAGING).size(),
+                "Both candidates should be reported as corrupt");
+
+        // Writing a valid jar alongside must make resolution succeed again.
+        java.io.File valid = new java.io.File(installDir,
+                "kompile-model-staging-" + version + "-fallback.jar");
+        writeMinimalZip(valid);
+        assertNotNull(registry.findInstalledJar(ComponentRegistry.KOMPILE_MODEL_STAGING));
+        assertEquals(valid.getName(), registry.findInstalledJar(ComponentRegistry.KOMPILE_MODEL_STAGING).getName());
+
+        empty.delete();
+        truncated.delete();
+        valid.delete();
+        installDir.delete();
+        installDir.getParentFile().delete();
+        new java.io.File(tempDir, "components").delete();
+        tempDir.delete();
+    }
+
+    private static void writeMinimalZip(java.io.File target) throws Exception {
+        // Local header (PK\003\004) + central directory + EOCD (PK\005\006), no entries.
+        byte[] local = {0x50, 0x4B, 0x03, 0x04, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        byte[] eocd = {0x50, 0x4B, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+            out.write(local);
+            out.write(eocd);
+        }
+    }
+
+    private static void writeTruncatedZip(java.io.File target) throws Exception {
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+            out.write(new byte[]{0x50, 0x4B, 0x03, 0x04});
+            out.write(new byte[4096]);
+        }
     }
 }

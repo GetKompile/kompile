@@ -1,0 +1,4790 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *   distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef } from '@angular/core';
+import { ActivatedRoute, Router } from '@angular/router';
+import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
+import { HttpClient } from '@angular/common/http';
+import { MatDialog } from '@angular/material/dialog';
+import { MatSnackBar } from '@angular/material/snack-bar';
+import { Subject, Subscription, fromEvent, firstValueFrom } from 'rxjs';
+import { throttleTime, takeUntil, filter } from 'rxjs/operators';
+import { ConfirmDialogComponent, ConfirmDialogData } from '@shared/components/confirm-dialog/confirm-dialog.component';
+import { CommandConfigDialogComponent, CommandConfigDialogData } from '../command-config-dialog/command-config-dialog.component';
+import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
+import { ChatModelSelectorComponent } from '../chat-model-selector/chat-model-selector.component';
+import { isCostCommand } from '../cost-report/cost-report.component';
+import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
+import { groupHarnessProcesses, HarnessProcessGroup, HarnessProcessView, harnessAgentIdentity, harnessAgentUsage, harnessAgentDetails, isHarnessAgent } from './harness-processes';
+import { ChatHostContext, ChatHostEvent, ChatHostEventDetail, snapshotChatHostContext } from './chat-host-context';
+import { progressReportPosted } from './progress-report-notice';
+export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
+
+// Services
+import { isHarnessBackendMode } from '@shared/services/config.service';
+import { ConversationalRagService } from '@shared/services/conversational-rag.service';
+import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, WorkflowTeam } from '@shared/services/local-agent-chat.service';
+import { AgentService, HarnessSlashSubcommand } from '@shared/services/agent.service';
+import { ChatStorageService } from '@shared/services/chat-storage.service';
+import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
+import { CliTranscriptService, CliSessionSummary, CliTranscriptDetail, CliSourceInfo, ChatSyncStatus } from '@shared/services/cli-transcript.service';
+import { FolderService } from '@shared/services/folder.service';
+import { ModelContextService } from '@shared/services/model-context.service';
+import { WebSocketService } from '@shared/services/websocket.service';
+import { SystemPromptService } from '@shared/services/system-prompt.service';
+import { SystemPrompt } from '@shared/models/system-prompt.models';
+import { MarkdownRendererService, MessageSegment, ToolCallView, ToolPresentationRegistration } from '@shared/services/markdown-renderer.service';
+import { MonitorEvent } from '@shared/models/monitor-models';
+
+// Models
+import {
+  ConversationalRagOptions,
+  ProductDisplayTurn,
+  ToolPresentation,
+  RetrievedDocument,
+  Citation,
+  SearchType,
+  DEFAULT_RAG_OPTIONS,
+  RerankerConfig,
+  RerankerType,
+  DEFAULT_RERANKER_CONFIG,
+  RERANKER_TYPES,
+  RerankerTypeInfo,
+  AgentProvider,
+  ApiAgentConfigRequest,
+  LocalAgentSession,
+  CommandMessageMetadata,
+  CommandEventData,
+  CommandOutcome,
+  RagServiceStatus,
+  ChatFolder,
+  ActiveModelContext,
+  MessageAttachment,
+  ToolUseEvent,
+  TokenMetrics
+} from '@shared/models/api-models';
+import { ReasoningTrailDto } from '@shared/services/kb-grounding.service';
+
+// Unit conversions and display scales.
+const MILLISECONDS_PER_SECOND = 1_000;
+const SECONDS_PER_MINUTE = 60;
+const MINUTES_PER_HOUR = 60;
+const HOURS_PER_DAY = 24;
+const MILLISECONDS_PER_DAY = MILLISECONDS_PER_SECOND * SECONDS_PER_MINUTE * MINUTES_PER_HOUR * HOURS_PER_DAY;
+const DAYS_PER_WEEK = 7;
+const THOUSAND = 1_000;
+const MILLION = 1_000_000;
+const BYTES_PER_MIB = 1024 * 1024;
+
+// UI timing (milliseconds). Keep unrelated timings separate even when values match.
+const COPY_FEEDBACK_DURATION_MS = 2_000;
+const SOURCE_HIGHLIGHT_DURATION_MS = 2_000;
+const SYNC_POLL_INTERVAL_MS = 2_000;
+const SYNC_COMPLETE_DURATION_MS = 5_000;
+const SCROLL_THROTTLE_MS = 100;
+const INITIAL_VIEWPORT_CHECK_DELAY_MS = 100;
+const FOLLOW_UP_VIEWPORT_CHECK_DELAY_MS = 500;
+const STREAMING_UPDATE_INTERVAL_MS = 300;
+const SESSION_NAME_FOCUS_DELAY_MS = 50;
+const INFO_SNACKBAR_DURATION_MS = 3_000;
+const ERROR_SNACKBAR_DURATION_MS = 4_000;
+const IMPORT_ERROR_SNACKBAR_DURATION_MS = 5_000;
+
+// Chat defaults and limits.
+const DEFAULT_API_AGENT_TEMPERATURE = 0.7;
+const DEFAULT_API_AGENT_MAX_TOKENS = 4_096;
+const DEFAULT_TIMEOUT_SECONDS = 5 * SECONDS_PER_MINUTE;
+const ESTIMATED_CHARS_PER_TOKEN = 4;
+const DEFAULT_COMPACT_TRIGGER_RATIO = 0.8;
+const VIEWPORT_FILL_TOLERANCE_PX = 50;
+const SESSION_PREVIEW_MAX_CHARS = 50;
+const MAX_RENDER_CACHE_ENTRIES = 500;
+const MAX_ATTACHMENTS_PER_TURN = 8;
+const MAX_ATTACHMENT_MIB = 5;
+const MAX_TOTAL_ATTACHMENT_MIB = 20;
+const MAX_ATTACHMENT_BYTES = MAX_ATTACHMENT_MIB * BYTES_PER_MIB;
+const MAX_TOTAL_ATTACHMENT_BYTES = MAX_TOTAL_ATTACHMENT_MIB * BYTES_PER_MIB;
+
+// Unified message interface
+interface UnifiedMessage extends CommandMessageMetadata {
+  id: string;                      // Client-side ID for React-style tracking
+  dbId?: number;                   // Database ID for backend operations (0 or undefined = not saved)
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  timestamp: Date;
+  isStreaming?: boolean;
+  error?: boolean;
+
+  // System-message flavor: monitor wake-ups keep their "Monitor" label, compaction
+  // notices render as an in-flow divider banner instead of a chat bubble.
+  kind?: 'monitor' | 'compaction' | 'notice';
+  compaction?: {
+    tokensBefore: number;
+    tokensAfter: number;
+    contextWindow: number;
+    model?: string;
+    summary?: string;
+    usedFallback?: boolean;
+  };
+
+  // RAG-specific fields
+  documents?: RetrievedDocument[];
+  documentsExpanded?: boolean;
+  metrics?: {
+    totalMs: number;
+    retrievalMs: number;
+    generationMs: number;
+    documentsRetrieved: number;
+  };
+  ragMetrics?: {
+    retrievalMs: number;
+    documentsRetrieved: number;
+  };
+  queryInfo?: {
+    originalQuery: string;
+    rewrittenQuery: string;
+    wasRewritten: boolean;
+    intent?: string;
+    expanded?: boolean;
+  };
+
+  // Agent-specific fields
+  agent?: AgentProvider;
+  sources?: any[];
+  _sourcesExpanded?: boolean;
+  reasoningTrails?: ReasoningTrailDto[];
+  /** Kompile harness tool calls in run order; each renders as the CLI's row where it ran. */
+  toolUses?: ToolUseEvent[];
+  latencyMs?: number;
+  tokenCount?: number;
+  attachments?: MessageAttachment[];
+  /** True when the user cancelled streaming before the response completed */
+  stopped?: boolean;
+  tokenMetrics?: TokenMetrics;
+}
+
+// Session for persistence
+interface ChatSession {
+  id: string;
+  name: string;
+  autoTitle?: boolean;
+  titleManuallySet?: boolean;
+  messages: UnifiedMessage[];
+  createdAt: string;
+  updatedAt: string;
+  archived?: boolean;
+  agentName?: string;
+  conversationId?: string; // For RAG conversation tracking
+  source?: string; // Source badge: kompile, claude-code, opencode, codex, qwen
+  synced?: boolean; // True if loaded from backend (not localStorage)
+  messageCount?: number; // Message count from backend (avoids loading full messages)
+  harnessRunStartIndex?: number; // replay replaces only this run's messages
+}
+
+@Component({
+  standalone: false,
+  selector: 'app-unified-chat',
+  templateUrl: './unified-chat.component.html',
+  styleUrls: ['./unified-chat.component.css', './unified-chat.component.scss'],
+  changeDetection: ChangeDetectionStrategy.OnPush
+})
+export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, AfterViewChecked, AfterViewInit {
+  @Input() workingDirectory?: string;
+  @Input() workspaceChat?: { id: string; name: string };
+  /** Angular template owned by the host. Markdown never supplies templates/components. */
+  @Input() toolPresentationTemplate?: TemplateRef<{ $implicit: ToolPresentation; toolCall?: ToolCallView }>;
+  private presentationRegistrations: readonly ToolPresentationRegistration[] = [];
+  @Input() set toolPresentationRegistrations(value: readonly ToolPresentationRegistration[]) {
+    this.presentationRegistrations = value || [];
+    this.segmentCache.clear(); this.toolCallViews = new WeakMap();
+  }
+  private mounted = false;
+  private managedContext?: ChatHostContext;
+  /** Fixed for this view's lifetime. A host must remount to select a different chat. */
+  @Input() set hostContext(value: ChatHostContext | undefined) {
+    const snapshot = value === undefined ? undefined : snapshotChatHostContext(value);
+    if (this.mounted && JSON.stringify(snapshot) !== JSON.stringify(this.managedContext)) {
+      throw new Error('ChatHostContext cannot change while mounted; remount the chat view');
+    }
+    if (JSON.stringify(snapshot) !== JSON.stringify(this.managedContext)) {
+      this.segmentCache.clear(); this.toolCallViews = new WeakMap();
+    }
+    this.managedContext = snapshot;
+  }
+  get hostContext(): ChatHostContext | undefined { return this.managedContext; }
+  get managedEmbedding(): boolean { return !!this.managedContext; }
+  private get sessionChat(): { readonly id: string; readonly name: string } | undefined {
+    return this.hostContext?.chat || this.workspaceChat;
+  }
+  @Output() hostEvent = new EventEmitter<ChatHostEvent>();
+  private hostRunId?: string;
+  // Replay can repeat terminal cards. Bound the view-local dedupe ledger; host event IDs remain stable.
+  private readonly hostEventKeys = new Set<string>();
+
+  private pinHostAgent(): void {
+    const context = this.hostContext;
+    if (!context) return;
+    // Only the name is a request selector. Availability/capabilities are enforced by the server,
+    // not discovered through the generic persona/provider catalog in a managed product.
+    this.selectedAgent = { name: context.agentName, displayName: context.agentName,
+      agentType: 'HARNESS', command: '', skipPermissionsFlag: '', skipPermissions: false,
+      args: [], environment: {}, available: true, isDefault: false, description: '' };
+    this.agents = [this.selectedAgent];
+    this.skipPermissions = false;
+  }
+
+  private emitHostEvent(detail: ChatHostEventDetail): void {
+    const context = this.hostContext;
+    if (!context || this.harnessViewDestroyed || this.currentSession?.id !== context.chat.id) return;
+    const key = detail.type === 'tool' ? `tool:${detail.runId}:${detail.callId}` : JSON.stringify(detail);
+    if (detail.type !== 'readiness' && this.hostEventKeys.has(key)) return;
+    if (detail.type !== 'readiness') this.hostEventKeys.add(key);
+    if (this.hostEventKeys.size > 1024) this.hostEventKeys.delete(this.hostEventKeys.values().next().value!);
+    this.hostEvent.emit({ ...detail, productId: context.productId, sessionId: context.chat.id,
+      agentName: context.agentName });
+  }
+
+  private observeHostRun(): void {
+    if (!this.managedEmbedding) return;
+    const bookmark = this.reconnectBookmark;
+    if (bookmark?.runId) {
+      this.hostRunId = bookmark.runId;
+      this.emitHostEvent({ type: 'run', runId: bookmark.runId, status: 'attached' });
+    }
+  }
+
+  /** Call ids already announced, so card updates and the final message never repeat a notice. */
+  private readonly announcedProgressReports = new Set<string>();
+
+  /**
+   * A progress report the agent posts mid-run is announced as it lands; View puts
+   * /progress-reports in the input instead of sending it, so a running turn is not interrupted.
+   */
+  private announceProgressReports(calls: ToolUseEvent[]): void {
+    if (this.managedEmbedding) return;
+    for (const call of calls) {
+      if (!call.callId || this.announcedProgressReports.has(call.callId)) continue;
+      const label = progressReportPosted(call);
+      if (label === null) continue;
+      this.announcedProgressReports.add(call.callId);
+      if (this.announcedProgressReports.size > 256) {
+        this.announcedProgressReports.delete(this.announcedProgressReports.values().next().value!);
+      }
+      this.snackBar.open(`Progress report posted: ${label}`, 'View', { duration: INFO_SNACKBAR_DURATION_MS })
+        .onAction().subscribe(() => this.selectSlashCommand('/progress-reports'));
+    }
+  }
+
+  private emitHostToolCompletions(calls: ToolUseEvent[]): void {
+    if (!this.managedEmbedding) return;
+    this.observeHostRun();
+    if (!this.hostRunId) return;
+    for (const call of calls) {
+      if (call.status !== 'completed' || !call.callId || typeof call.ok !== 'boolean') continue;
+      this.emitHostEvent({ type: 'tool', runId: this.hostRunId, callId: call.callId,
+        toolName: call.toolName || call.tool, status: 'completed', ok: call.ok });
+    }
+  }
+  @Output() workspaceNewChat = new EventEmitter<void>();
+  @Output() cliAuthRequested = new EventEmitter<string>();
+  @Input() viewActive = true;
+  private readonly sessionConfigOpener = () => this.openCommandConfig();
+
+  /** Re-run live model catalog discovery (for example after completing `kompile auth login`). */
+  refreshModelCatalog(): void {
+    this.modelSelector?.refreshModels();
+  }
+
+  /** Open the CLI-backed Provider Accounts & Sign-In dialog and refresh models if credentials changed. */
+  openCliAuth(provider?: string): void {
+    if (!this.dialog) {
+      this.cliAuthRequested.emit(provider || '');
+      return;
+    }
+    this.dialog.open<CliAuthDialogComponent, { provider?: string }, CliAuthDialogResult>(CliAuthDialogComponent, {
+      data: { provider: provider?.trim() || undefined },
+      width: '760px',
+      maxWidth: '95vw'
+    }).afterClosed().subscribe(result => {
+      if (result?.changed) {
+        this.refreshModelCatalog();
+      }
+    });
+  }
+
+  ngOnChanges(): void {
+    if (this.viewActive) this.registerSessionConfigOpener();
+    else this.unregisterSessionConfigOpener();
+  }
+
+  private get sessionStorageKey(): string {
+    return this.sessionChat ? 'unified_chat_workspace:' + this.sessionChat.id : 'unified_chat_sessions';
+  }
+
+  @ViewChild('conversationArea') private conversationArea!: ElementRef;
+  @ViewChild(ChatModelSelectorComponent) private modelSelector?: ChatModelSelectorComponent;
+
+  // Destroy subject for cleanup
+  private destroy$ = new Subject<void>();
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // VIEWPORT-BASED LOADING (from campaign-builder)
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  // Large message threshold - messages above this are handled specially
+  readonly LARGE_MESSAGE_THRESHOLD = 3000; // Characters
+
+  // Maximum characters to keep in DOM
+  readonly MAX_DOM_CHARS = 50000;
+
+  // Preload threshold - start loading when within this many pixels of edge
+  readonly PRELOAD_THRESHOLD = 400;
+
+  // Loading state indicators
+  isLoadingMore = false;
+  hasMoreAbove = false;
+  hasMoreBelow = false;
+
+  // Track scroll state
+  private lastScrollTop = 0;
+  private scrollDirection: 'up' | 'down' | 'none' = 'none';
+
+  // Change detection optimization
+  private isDetached = false;
+  private streamingUpdateInterval: any = null;
+
+  // Expose Object for template use
+  Object = Object;
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // CORE STATE
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  // Messages and sessions
+  messages: UnifiedMessage[] = [];
+  sessions: ChatSession[] = [];
+  currentSession: ChatSession | null = null;
+
+  // Input. A workspace chat keeps its unsent text across a reload; sending clears it.
+  private composerText = '';
+  get userInput(): string { return this.composerText; }
+  set userInput(value: string) {
+    this.composerText = value;
+    if (this.managedEmbedding || !this.sessionChat) return;
+    try {
+      if (value) localStorage.setItem(this.draftKey, value);
+      else localStorage.removeItem(this.draftKey);
+    } catch { /* Storage full or blocked: the composer still works, the draft just is not kept. */ }
+  }
+  private get draftKey(): string { return 'unified_chat_draft:' + this.sessionChat?.id; }
+  isLoading: boolean = false;
+  isStreaming: boolean = false;
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // UI STATE
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  showSettings: boolean = false;
+  /** Armed between a modal /clear dispatch and its CLI resolution. */
+  clearOutcomeArmed: boolean = false;
+  showHistorySidebar: boolean = true;
+  chatSearchQuery: string = '';
+  editingSessionId: string | null = null;
+  editingSessionName: string = '';
+  showArchivedChats: boolean = false;
+
+  // Scroll
+  private shouldScrollToBottom: boolean = false;
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // RAG CONFIGURATION
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  serviceAvailable: boolean = false;
+  serviceName: string = '';
+  currentConversationId: string | null = null;
+
+  searchType: SearchType = 'hybrid';
+  semanticK: number = DEFAULT_RAG_OPTIONS.semanticK || 5;
+  keywordK: number = DEFAULT_RAG_OPTIONS.keywordK || 5;
+  similarityThreshold: number = DEFAULT_RAG_OPTIONS.similarityThreshold || 0.5;
+  maxHistoryMessages: number = DEFAULT_RAG_OPTIONS.maxHistoryMessages || 10;
+  useToolCalling: boolean = DEFAULT_RAG_OPTIONS.useToolCalling || false;
+  enableQueryProcessing: boolean = DEFAULT_RAG_OPTIONS.enableQueryProcessing || true;
+  systemPrompt: string = '';
+  useStreaming: boolean = true;
+
+  // System prompt picker state
+  availableSystemPrompts: SystemPrompt[] = [];
+  activeSystemPrompt: SystemPrompt | null = null;
+  systemPromptMode: 'active' | 'custom' = 'active';
+  showPromptContent: boolean = false;
+
+  // Reranking
+  rerankerTypes: RerankerTypeInfo[] = RERANKER_TYPES;
+  rerankerEnabled: boolean = DEFAULT_RERANKER_CONFIG.enabled;
+  rerankerType: RerankerType = DEFAULT_RERANKER_CONFIG.type;
+  rerankerFbDocs: number = DEFAULT_RERANKER_CONFIG.fbDocs;
+  rerankerFbTerms: number = DEFAULT_RERANKER_CONFIG.fbTerms;
+  rerankerTopK: number = DEFAULT_RERANKER_CONFIG.topK || -1;
+  // RM3 parameters
+  rerankerOriginalQueryWeight: number = DEFAULT_RERANKER_CONFIG.originalQueryWeight;
+  rerankerFilterTerms: boolean = DEFAULT_RERANKER_CONFIG.filterTerms;
+  rerankerOutputQuery: boolean = DEFAULT_RERANKER_CONFIG.outputQuery || false;
+  // BM25-PRF parameters
+  rerankerK1: number = DEFAULT_RERANKER_CONFIG.k1;
+  rerankerB: number = DEFAULT_RERANKER_CONFIG.b;
+  rerankerNewTermWeight: number = DEFAULT_RERANKER_CONFIG.newTermWeight;
+  // Rocchio parameters
+  rerankerAlpha: number = DEFAULT_RERANKER_CONFIG.alpha;
+  rerankerBeta: number = DEFAULT_RERANKER_CONFIG.beta;
+  rerankerGamma: number = DEFAULT_RERANKER_CONFIG.gamma;
+  rerankerUseNegative: boolean = DEFAULT_RERANKER_CONFIG.useNegative;
+  // Axiom parameters
+  rerankerR: number = DEFAULT_RERANKER_CONFIG.r || 20;
+  rerankerN: number = DEFAULT_RERANKER_CONFIG.n || 30;
+  rerankerAxiomBeta: number = DEFAULT_RERANKER_CONFIG.axiomBeta || 0.4;
+  rerankerDeterministic: boolean = DEFAULT_RERANKER_CONFIG.deterministic || true;
+  rerankerSeed: number = DEFAULT_RERANKER_CONFIG.seed || 42;
+  // Cross-encoder parameters
+  rerankerCrossEncoderModel: string = DEFAULT_RERANKER_CONFIG.crossEncoderModel || '';
+  crossEncoderModels: string[] = [];
+  showAdvancedRerankerSettings: boolean = false;
+
+  // Display toggles
+  showDocuments: boolean = true;
+  showMetrics: boolean = true;
+  showQueryInfo: boolean = false;
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // AGENT CONFIGURATION
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  agents: AgentProvider[] = [];
+  selectedAgent: AgentProvider | null = null;
+  // The browser does not advertise a permission toggle: CLI defaults are not a security boundary.
+  skipPermissions: boolean = false;
+  agentsLoading: boolean = false;
+  agentsError: string | null = null;
+
+  // Context budget of the selected agent's model (staging metadata for local models,
+  // model catalogs otherwise) — drives the usage indicator and auto-compaction.
+  contextBudget: ContextBudget | null = null;
+  isCompacting: boolean = false;
+
+  // API Agent configuration UI state
+  showApiAgentConfig: boolean = false;
+  apiAgentName: string = '';
+  apiAgentDisplayName: string = '';
+  apiAgentEndpointUrl: string = '';
+  apiAgentApiKey: string = '';
+  apiAgentModelName: string = '';
+  apiAgentTemperature: number = DEFAULT_API_AGENT_TEMPERATURE;
+  apiAgentMaxTokens: number = DEFAULT_API_AGENT_MAX_TOKENS;
+  apiAgentTestResult: string = '';
+  apiAgentTestLoading: boolean = false;
+  apiAgentSaving: boolean = false;
+  editingApiAgentName: string | null = null;
+
+  // RAG settings (augments agent prompts with document context)
+  ragEnabled: boolean = false;
+  ragMaxResults: number = 5;
+  ragThreshold: number = 0.0;
+
+  // Graph RAG settings (knowledge graph-based retrieval)
+  graphRagEnabled: boolean = false;
+  graphRagSearchType: string = 'LOCAL';
+  graphRagMaxResults: number = 5;
+
+  // Timeout settings (0 = server-owned five-minute safety default)
+  timeoutSeconds: number = DEFAULT_TIMEOUT_SECONDS;
+  timeoutOptions: { label: string; value: number }[] = [
+    { label: 'Default safety limit (5 minutes)', value: 0 },
+    { label: '1 minute', value: SECONDS_PER_MINUTE },
+    { label: '2 minutes', value: 2 * SECONDS_PER_MINUTE },
+    { label: '5 minutes', value: DEFAULT_TIMEOUT_SECONDS },
+    { label: '10 minutes', value: 10 * SECONDS_PER_MINUTE },
+    { label: '15 minutes', value: 15 * SECONDS_PER_MINUTE },
+    { label: '30 minutes', value: 30 * SECONDS_PER_MINUTE }
+  ];
+
+  // Agent session for chat
+  private agentSession: LocalAgentSession | null = null;
+
+  // Attachment state
+  pendingAttachments: MessageAttachment[] = [];
+  isDragOver: boolean = false;
+  agentSupportsVision: boolean = false;
+  /** The CLI loader's image types (ChatAttachmentLoader.IMAGE_MIME_TYPES) and their extensions. */
+  private static readonly IMAGE_EXTENSIONS = new Map<string, string>([
+    ['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/gif', 'gif'], ['image/webp', 'webp']]);
+
+  // Active Model Context state
+  activeModelContext: ActiveModelContext | null = null;
+  modelContextLoading: boolean = false;
+  embeddingSwitchLoading: boolean = false;
+  showModelSwitchDropdown: boolean = false;
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // FOLDER CONFIGURATION
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  folders: ChatFolder[] = [];
+  selectedFolder: ChatFolder | null = null;
+  showFolderSidebar: boolean = false;
+  foldersLoading: boolean = false;
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // CLI TRANSCRIPT INTEGRATION
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  sidebarTab: 'app' | 'cli' = 'app';
+  cliSessions: CliSessionSummary[] = [];
+  cliSourceFilter: string = 'all';
+  cliSources: { [source: string]: CliSourceInfo } = {};
+  cliLoading: boolean = false;
+  cliImporting: string | null = null; // sessionId being imported
+  cliPreview: CliTranscriptDetail | null = null;
+  cliPreviewLoading: boolean = false;
+
+  // Unified sidebar: synced sessions from backend
+  syncedSessions: ChatSession[] = [];
+  sourceFilter: string = 'all'; // Filter for unified sidebar
+  syncedSessionsLoading: boolean = false;
+  chatSyncStatus: ChatSyncStatus | null = null;
+  showSyncComplete: boolean = false;
+  private syncPollTimer: any = null;
+
+  // ── Synced-session grouping (Task 3) ──────────────────────────────────────
+  /** Which sources have their synced-session section expanded in the sidebar */
+  syncedGroupExpanded: { [source: string]: boolean } = {};
+  /** How many sessions to show per source before "Show more" */
+  private readonly SYNCED_PAGE_SIZE = 50;
+  /** Current page per source (0-indexed; each page adds SYNCED_PAGE_SIZE items) */
+  syncedGroupPage: { [source: string]: number } = {};
+
+  /** All distinct source keys present in syncedSessions (excluding app-only sessions) */
+  getSyncedSources(): string[] {
+    const sources = new Set<string>();
+    for (const s of this.syncedSessions) {
+      if (s.source) sources.add(s.source);
+    }
+    return Array.from(sources).sort();
+  }
+
+  /** Sessions for one source, filtered by search query, limited to current page */
+  getSyncedSessionsForSource(source: string): ChatSession[] {
+    const page = this.syncedGroupPage[source] ?? 0;
+    const limit = (page + 1) * this.SYNCED_PAGE_SIZE;
+    const query = this.chatSearchQuery.trim().toLowerCase();
+    return this.syncedSessions
+      .filter(s => s.source === source &&
+        (!query || (s.name || '').toLowerCase().includes(query)))
+      .slice(0, limit);
+  }
+
+  /** Total number of sessions for a source (after search filter) */
+  getSyncedSourceTotal(source: string): number {
+    const query = this.chatSearchQuery.trim().toLowerCase();
+    return this.syncedSessions.filter(s => s.source === source &&
+      (!query || (s.name || '').toLowerCase().includes(query))).length;
+  }
+
+  /** True when there are more sessions to load in this source's group */
+  hasSyncedMore(source: string): boolean {
+    const page = this.syncedGroupPage[source] ?? 0;
+    return this.getSyncedSourceTotal(source) > (page + 1) * this.SYNCED_PAGE_SIZE;
+  }
+
+  /** Load next page of sessions for a source */
+  showMoreSynced(source: string): void {
+    this.syncedGroupPage[source] = (this.syncedGroupPage[source] ?? 0) + 1;
+    this.cdr.markForCheck();
+  }
+
+  toggleSyncedGroup(source: string): void {
+    this.syncedGroupExpanded[source] = !this.syncedGroupExpanded[source];
+    this.cdr.markForCheck();
+  }
+
+  isSyncedGroupExpanded(source: string): boolean {
+    return !!this.syncedGroupExpanded[source];
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // SUBSCRIPTIONS
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  private subscriptions: Subscription[] = [];
+  private streamingSubscription: Subscription | null = null;
+  private activeStreamingSubs: Subscription[] = [];
+
+  // Monitor wake-up subscription (re-bound whenever currentSession changes)
+  private monitorSubscription: Subscription | null = null;
+  private monitorSubscribedSessionId: string | null = null;
+
+  // Action UI state
+  copiedIndex: number | null = null;
+  isProcessing: boolean = false;
+
+  constructor(
+    private ragService: ConversationalRagService,
+    private agentChatService: LocalAgentChatService,
+    private agentService: AgentService,
+    private storageService: ChatStorageService,
+    private chatHistoryService: ChatHistoryService,
+    private cliTranscriptService: CliTranscriptService,
+    private folderService: FolderService,
+    private modelContextService: ModelContextService,
+    private webSocketService: WebSocketService,
+    private systemPromptService: SystemPromptService,
+    private markdownRenderer: MarkdownRendererService,
+    private http: HttpClient,
+    private cdr: ChangeDetectorRef,
+    private ngZone: NgZone,
+    private sanitizer: DomSanitizer,
+    private dialog: MatDialog,
+    private snackBar: MatSnackBar,
+    private router: Router,
+    /** Present under the real router; spec constructions pass null. */
+    @Optional() @Inject(ActivatedRoute) private route: ActivatedRoute | null
+  ) {}
+
+  /**
+   * Delegated click handler for dynamically-injected content inside [innerHTML]
+   * bindings — covers source-ref links and code-copy buttons.
+   *
+   * Code-copy button: the renderer injects a <button class="code-copy-btn"
+   * data-code="..."> element with no inline onclick (onclick is stripped by
+   * DOMPurify). Clicks bubble up here via event delegation, avoiding the need
+   * for inline handlers that would be indistinguishable from LLM-supplied ones.
+   */
+  @HostListener('click', ['$event'])
+  onContentClick(event: Event): void {
+    const target = event.target as HTMLElement;
+
+    // Delegated: code-copy button inside rendered markdown
+    const copyBtn = target.closest('.code-copy-btn') as HTMLElement | null;
+    if (copyBtn) {
+      event.preventDefault();
+      const encoded = copyBtn.getAttribute('data-code');
+      if (encoded !== null) {
+        const text = decodeURIComponent(encoded);
+        navigator.clipboard.writeText(text).then(() => {
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => { copyBtn.textContent = 'Copy'; }, COPY_FEEDBACK_DURATION_MS);
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    // Delegated: source-ref link inside rendered markdown
+    if (target.classList.contains('source-ref-link')) {
+      event.preventDefault();
+      const messageId = target.getAttribute('data-message-id');
+      const sourceIndex = parseInt(target.getAttribute('data-source-index') || '0', 10);
+
+      // Find the message and scroll to source
+      const message = this.messages.find(m => m.id === messageId);
+      if (message) {
+        this.scrollToSource(message, sourceIndex);
+      }
+    }
+  }
+
+  ngOnInit(): void {
+    this.mounted = true;
+    if (this.managedEmbedding) {
+      this.pinHostAgent();
+      this.showHistorySidebar = false;
+      this.ragEnabled = false;
+      this.graphRagEnabled = false;
+      this.loadSessions();
+      const reloads = this.agentChatService.getTranscriptReloads?.();
+      if (reloads) this.subscriptions.push(reloads.subscribe(sessionId => this.reloadAfterRun(sessionId)));
+      return;
+    }
+    this.registerSessionConfigOpener();
+    this.loadSessions();
+    this.loadAgents();
+    if (!isHarnessBackendMode()) {
+      this.checkRagServiceStatus();
+      this.loadFolders();
+      this.initModelContext();
+      this.loadSystemPrompts();
+    } else {
+      this.serviceAvailable = false;
+      this.ragEnabled = false;
+      this.graphRagEnabled = false;
+    }
+
+    // Subscribe to agent updates
+    this.subscriptions.push(
+      this.agentService.agents$.subscribe(agents => {
+        this.agents = agents;
+        this.cdr.markForCheck();
+      })
+    );
+
+    // Subscribe to folder updates
+    this.subscriptions.push(
+      this.folderService.folders$.subscribe(folders => {
+        this.folders = folders;
+        this.cdr.markForCheck();
+      })
+    );
+
+    // Subscribe to selected folder changes
+    this.subscriptions.push(
+      this.folderService.selectedFolder$.subscribe(folder => {
+        this.selectedFolder = folder;
+        this.cdr.markForCheck();
+      })
+    );
+
+    // A resumed, resynced or expired run ended: the CLI transcript holds what the live view missed.
+    const reloads = this.agentChatService.getTranscriptReloads?.();
+    if (reloads) this.subscriptions.push(reloads.subscribe(sessionId => this.reloadAfterRun(sessionId)));
+
+    // Server-side auto-compaction (the backend compacted the history it was sent):
+    // surface it as the same in-flow divider banner as a client-initiated compact.
+    this.subscriptions.push(
+      this.agentChatService.getCompaction().subscribe(event => {
+        this.addCompactionNotice({
+          tokensBefore: event.tokensBefore || 0,
+          tokensAfter: event.tokensAfter || 0,
+          contextWindow: event.contextWindow || 0,
+          model: event.model,
+          summary: event.summary,
+          usedFallback: event.usedFallback
+        });
+      })
+    );
+  }
+
+  ngOnDestroy(): void {
+    this.harnessViewDestroyed = true;
+    this.unregisterSessionConfigOpener();
+    this.detachRunView();
+    this.subscriptions.forEach(sub => sub.unsubscribe());
+    if (this.streamingSubscription) {
+      this.streamingSubscription.unsubscribe();
+    }
+    this.teardownMonitorSubscription();
+    this.stopSyncPolling();
+    this.destroy$.next();
+    this.destroy$.complete();
+
+    // Clean up streaming interval
+    if (this.streamingUpdateInterval) {
+      clearInterval(this.streamingUpdateInterval);
+    }
+
+    // Ensure change detection is reattached
+    if (this.isDetached) {
+      this.cdr.reattach();
+    }
+  }
+
+  ngAfterViewInit(): void {
+    // Set up scroll listener for auto-loading older messages
+    this.setupScrollListener();
+  }
+
+  /**
+   * Ensure we are subscribed to /topic/monitor/{sessionId} for the currently
+   * active chat session. Called after every session switch. When a monitor
+   * fires (watched task completes, schedule triggers) we render a system-role
+   * message inline in the chat so the user sees the wake-up without needing
+   * to refresh.
+   */
+  private updateMonitorSubscription(): void {
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
+    const sessionId = this.transcriptReadOnly ? null : this.currentSession?.id ?? null;
+    if (sessionId === this.monitorSubscribedSessionId) {
+      return;
+    }
+    this.teardownMonitorSubscription();
+    if (!sessionId) {
+      return;
+    }
+    this.webSocketService.connect();
+    this.monitorSubscribedSessionId = sessionId;
+    this.monitorSubscription = this.webSocketService.subscribeToMonitor(sessionId)
+      .subscribe((event: MonitorEvent) => {
+        this.handleMonitorEvent(event);
+      });
+  }
+
+  private teardownMonitorSubscription(): void {
+    if (this.monitorSubscription) {
+      this.monitorSubscription.unsubscribe();
+      this.monitorSubscription = null;
+    }
+    if (this.monitorSubscribedSessionId) {
+      this.webSocketService.unsubscribeFromMonitor(this.monitorSubscribedSessionId);
+      this.monitorSubscribedSessionId = null;
+    }
+  }
+
+  private handleMonitorEvent(event: MonitorEvent): void {
+    const prefix = event.success ? '🔔' : '⚠️';
+    const body = event.payload ? `${event.message}\n\n${event.payload}` : event.message;
+    const systemMsg: UnifiedMessage = {
+      id: 'monitor-' + event.monitorId + '-' + Date.now(),
+      role: 'system',
+      kind: 'monitor',
+      content: `${prefix} **${event.title}**\n\n${body}`,
+      timestamp: event.firedAt ? new Date(event.firedAt) : new Date()
+    };
+    this.messages.push(systemMsg);
+    if (this.currentSession) {
+      this.currentSession.messages = [...this.messages];
+      this.currentSession.updatedAt = new Date().toISOString();
+      this.saveSessions();
+    }
+    this.shouldScrollToBottom = true;
+    this.cdr.markForCheck();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // SCROLL MANAGEMENT (from campaign-builder)
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Set up scroll listener for loading older messages when scrolling to top.
+   * Runs outside Angular zone to prevent change detection on every scroll.
+   */
+  private setupScrollListener(): void {
+    if (!this.conversationArea) return;
+
+    // Run outside Angular zone to prevent change detection on every scroll
+    this.ngZone.runOutsideAngular(() => {
+      fromEvent(this.conversationArea.nativeElement, 'scroll')
+        .pipe(
+          throttleTime(SCROLL_THROTTLE_MS), // Check frequently for responsive scrolling
+          takeUntil(this.destroy$)
+        )
+        .subscribe(() => {
+          this.checkAndLoadOlderMessages();
+        });
+    });
+
+    // Also check immediately and after a short delay in case we start at top
+    setTimeout(() => this.checkAndLoadOlderMessages(), INITIAL_VIEWPORT_CHECK_DELAY_MS);
+    setTimeout(() => this.checkAndLoadOlderMessages(), FOLLOW_UP_VIEWPORT_CHECK_DELAY_MS);
+  }
+
+  /**
+   * Check if we should load older messages and do so if needed.
+   */
+  private checkAndLoadOlderMessages(): void {
+    if (!this.conversationArea) return;
+
+    const el = this.conversationArea.nativeElement;
+    const scrollTop = el.scrollTop;
+    const scrollHeight = el.scrollHeight;
+    const clientHeight = el.clientHeight;
+
+    // Track scroll direction
+    if (scrollTop < this.lastScrollTop) {
+      this.scrollDirection = 'up';
+    } else if (scrollTop > this.lastScrollTop) {
+      this.scrollDirection = 'down';
+    }
+    this.lastScrollTop = scrollTop;
+
+    // Load more older messages when near the top
+    const nearTop = scrollTop < this.PRELOAD_THRESHOLD;
+    const contentDoesntFillViewport = scrollHeight <= clientHeight + VIEWPORT_FILL_TOLERANCE_PX;
+
+    if ((nearTop || contentDoesntFillViewport) && this.hasMoreAbove && !this.isLoadingMore) {
+      this.ngZone.run(() => {
+        this.loadOlderMessages();
+      });
+    }
+  }
+
+  /**
+   * Load older messages and prepend them to the display buffer.
+   * Maintains scroll position so user doesn't jump around.
+   */
+  private loadOlderMessages(): void {
+    // Placeholder for loading older messages from backend
+    // This would typically call a service method to fetch paginated messages
+    // For now, we just mark that we're not loading and there's nothing more above
+    this.isLoadingMore = false;
+    this.hasMoreAbove = false;
+    this.cdr.markForCheck();
+  }
+
+  /**
+   * Check if a message is considered "large" based on content length.
+   */
+  isLargeMessage(message: UnifiedMessage): boolean {
+    return message.content.length > this.LARGE_MESSAGE_THRESHOLD;
+  }
+
+  ngAfterViewChecked(): void {
+    if (this.shouldScrollToBottom) {
+      this.scrollToBottom();
+      this.shouldScrollToBottom = false;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // SESSION MANAGEMENT
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  private loadSessions(): void {
+    if (this.managedEmbedding) {
+      this.sessions = [];
+      this.syncedSessions = [];
+      this.refreshWorkspaceTranscript();
+      return;
+    }
+    const stored = localStorage.getItem(this.sessionStorageKey);
+    if (stored) {
+      try {
+        this.sessions = JSON.parse(stored);
+      } catch (e) {
+        this.sessions = [];
+      }
+    }
+
+    if (this.sessionChat) {
+      this.showHistorySidebar = false;
+      try {
+        if (!this.composerText) this.composerText = localStorage.getItem(this.draftKey) || '';
+      } catch { /* Storage blocked: start with an empty composer. */ }
+      this.refreshWorkspaceTranscript();
+      return;
+    }
+    // Also load synced sessions from backend (full server only)
+    if (!isHarnessBackendMode()) {
+      this.loadSyncedSessions();
+    }
+  }
+
+  private workspaceTranscriptLoading = false;
+  private workspaceTranscriptFailed = false;
+
+  /** The CLI transcript owns workspace history; browser storage only supplies UI metadata. */
+  refreshWorkspaceTranscript(): void {
+    if (!this.sessionChat || !this.agentWorkingDirectory() || this.lifecycleBusy || this.harnessViewDestroyed) return;
+    const chat = this.sessionChat;
+    const revision = this.invalidateLifecycle();
+    const sameSession = this.currentSession?.id === chat.id;
+    const cached = this.sessions.find(session => session.id === chat.id);
+    const session: ChatSession = {
+      ...cached,
+      id: chat.id,
+      name: this.managedEmbedding ? chat.name : cached?.name || chat.name,
+      ...(this.hostContext ? { agentName: this.hostContext.agentName, titleManuallySet: true } : {}),
+      messages: [],
+      createdAt: cached?.createdAt || new Date().toISOString(),
+      updatedAt: cached?.updatedAt || new Date().toISOString(),
+      source: 'kompile',
+      synced: false
+    };
+    this.resetHarnessDisplay();
+    this.currentSession = session;
+    this.sessions = [session, ...this.sessions.filter(item => item.id !== chat.id)];
+    this.messages = [];
+    this.currentConversationId = session.conversationId || null;
+    this.agentSession = null;
+    if (!sameSession) this.pendingAttachments = [];
+    this.workspaceTranscriptLoading = true;
+    this.workspaceTranscriptFailed = false;
+    this.updateMonitorSubscription();
+    this.cdr.markForCheck();
+    const failed = () => {
+      this.workspaceTranscriptLoading = false;
+      this.workspaceTranscriptFailed = true;
+      this.snackBar.open('Failed to load CLI transcript. Open the chat again to retry.', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+      this.cdr.markForCheck();
+    };
+    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[] }>(
+      `${this.agentChatService.backendUrl}/agents/chat/${this.managedEmbedding ? 'product' : 'workspace'}/transcript`,
+      { params: { workingDirectory: this.agentWorkingDirectory()!, sessionId: chat.id } }
+    ).pipe(takeUntil(this.destroy$)).subscribe({
+      next: transcript => {
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
+        // A workspace entry already carries the canonical identity (including legacy web- IDs).
+        if (transcript.sessionId !== chat.id) { failed(); return; }
+        this.workspaceTranscriptLoading = false;
+        this.messages = transcript.turns.map(turn => ({
+          id: this.generateId(),
+          role: turn.role.toLowerCase() === 'user' ? 'user' as const
+            : turn.role.toLowerCase() === 'assistant' ? 'assistant' as const : 'system' as const,
+          content: turn.content,
+          ...(this.hostContext ? { toolUses: projectProductToolPresentations(turn,
+            { sessionId: this.hostContext.chat.id, registrations: this.presentationRegistrations }) } : {}),
+          timestamp: new Date()
+        }));
+        session.messages = [...this.messages];
+        session.messageCount = this.messages.length;
+        this.saveSessions();
+        this.shouldScrollToBottom = true;
+        this.cdr.markForCheck();
+        this.emitHostEvent({ type: 'session', status: 'ready' });
+        if (!this.harnessViewDestroyed) this.resumeSavedRun();
+      },
+      error: () => {
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
+        failed();
+      }
+    });
+  }
+
+  loadSyncedSessions(): void {
+    if (this.managedEmbedding) return;
+    this.syncedSessionsLoading = true;
+    this.chatHistoryService.getSessions().subscribe({
+      next: (backendSessions) => {
+        this.syncedSessions = backendSessions
+          .filter(s => s.source) // Only sessions with a source (synced from CLI)
+          .map(s => ({
+            id: s.sessionId,
+            name: s.title?.trim() || this.fallbackSessionTitle(),
+            messages: [],
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            source: s.source,
+            synced: true,
+            messageCount: s.messageCount
+          }));
+        this.syncedSessionsLoading = false;
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.syncedSessions = [];
+        this.syncedSessionsLoading = false;
+        this.cdr.markForCheck();
+      }
+    });
+
+    // Also check current sync status
+    this.pollSyncStatus();
+  }
+
+  triggerChatSync(): void {
+    this.cliTranscriptService.triggerSync().subscribe({
+      next: (result) => {
+        if (result.triggered) {
+          this.startSyncPolling();
+        } else {
+          // Already running, just start polling to show progress
+          this.startSyncPolling();
+        }
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        // Fallback: just refresh
+        this.loadSyncedSessions();
+      }
+    });
+  }
+
+  private startSyncPolling(): void {
+    if (this.syncPollTimer) return;
+    this.pollSyncStatus();
+    this.syncPollTimer = setInterval(() => this.pollSyncStatus(), SYNC_POLL_INTERVAL_MS);
+  }
+
+  private stopSyncPolling(): void {
+    if (this.syncPollTimer) {
+      clearInterval(this.syncPollTimer);
+      this.syncPollTimer = null;
+    }
+  }
+
+  private pollSyncStatus(): void {
+    this.cliTranscriptService.getSyncStatus().subscribe({
+      next: (status) => {
+        const wasRunning = this.chatSyncStatus?.running;
+        this.chatSyncStatus = status;
+
+        if (status.running && !this.syncPollTimer) {
+          // Sync is running (e.g. initial startup sync), start polling
+          this.startSyncPolling();
+        }
+
+        if (wasRunning && !status.running) {
+          // Sync just finished — refresh the session list and show completion
+          this.stopSyncPolling();
+          this.loadSyncedSessionsQuiet();
+          this.showSyncComplete = true;
+          setTimeout(() => {
+            this.showSyncComplete = false;
+            this.cdr.markForCheck();
+          }, SYNC_COMPLETE_DURATION_MS);
+        }
+
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.stopSyncPolling();
+      }
+    });
+  }
+
+  private loadSyncedSessionsQuiet(): void {
+    this.chatHistoryService.getSessions().subscribe({
+      next: (backendSessions) => {
+        this.syncedSessions = backendSessions
+          .filter(s => s.source)
+          .map(s => ({
+            id: s.sessionId,
+            name: s.title?.trim() || this.fallbackSessionTitle(),
+            messages: [],
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            source: s.source,
+            synced: true,
+            messageCount: s.messageCount
+          }));
+        this.cdr.markForCheck();
+      },
+      error: () => {}
+    });
+  }
+
+  /**
+   * Map an agentName (from cli-agents.json) to the corresponding source filter value
+   * used for synced CLI transcript sessions.
+   */
+  private agentNameToSource(agentName: string | undefined): string | undefined {
+    if (!agentName) return undefined;
+    const map: { [key: string]: string } = {
+      'claude-cli': 'claude-code',
+      'codex-cli': 'codex',
+      'opencode-cli': 'opencode',
+      'gemini-cli': 'gemini',
+      'pi-cli': 'pi',
+      'kompile': 'kompile'
+    };
+    return map[agentName] || agentName;
+  }
+
+  /**
+   * Returns only app-created (non-synced) sessions for the flat sidebar list.
+   * Synced sessions are now rendered in per-source grouped sections.
+   */
+  getLocalSessions(): ChatSession[] {
+    const query = this.chatSearchQuery.trim().toLowerCase();
+    let local = this.sessions.filter(s => s.messages && s.messages.length > 0 && !s.synced);
+
+    // Source filter
+    if (this.sourceFilter && this.sourceFilter !== 'all') {
+      if (this.sourceFilter === 'app') {
+        local = local.filter(s => !s.source && !s.agentName);
+      } else {
+        local = local.filter(s =>
+          s.source === this.sourceFilter ||
+          this.agentNameToSource(s.agentName) === this.sourceFilter
+        );
+      }
+    }
+
+    if (!this.showArchivedChats) {
+      local = local.filter(s => !s.archived);
+    }
+
+    if (query) {
+      local = local.filter(s =>
+        (s.name || '').toLowerCase().includes(query) ||
+        s.messages.some(m => m.content.toLowerCase().includes(query))
+      );
+    }
+
+    if (this.currentSession) {
+      local = local.filter(s => s.id !== this.currentSession!.id);
+    }
+
+    return local.sort((a, b) =>
+      new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  }
+
+  getAllSessions(): ChatSession[] {
+    // Merge local sessions (with messages) with synced sessions
+    let local = this.sessions.filter(s => s.messages && s.messages.length > 0);
+
+    // Deduplicate synced shells against local sessions: a synced entry matching a
+    // local session by id, or by normalized title + source, is the same conversation
+    // seen through two channels — the local copy wins (it has full message content).
+    // Local sessions without a source never collapse against sourced synced entries.
+    const localIds = new Set(local.map(s => s.id));
+    const localKeys = new Set(local.map(s => this.sessionDedupKey(s)).filter(k => k !== null));
+    const synced = this.syncedSessions.filter(s => {
+      if (localIds.has(s.id)) return false;
+      const key = this.sessionDedupKey(s);
+      return key === null || !localKeys.has(key);
+    });
+
+    let all = [...local, ...synced];
+
+    // Source filter — match both synced session source AND local session agentName
+    if (this.sourceFilter && this.sourceFilter !== 'all') {
+      if (this.sourceFilter === 'app') {
+        all = all.filter(s => !s.source && !s.agentName);
+      } else {
+        all = all.filter(s =>
+          s.source === this.sourceFilter ||
+          this.agentNameToSource(s.agentName) === this.sourceFilter
+        );
+      }
+    }
+
+    // Archived filter
+    if (!this.showArchivedChats) {
+      all = all.filter(s => !s.archived);
+    }
+
+    // Search filter
+    if (this.chatSearchQuery.trim()) {
+      const query = this.chatSearchQuery.toLowerCase();
+      all = all.filter(s =>
+        (s.name || '').toLowerCase().includes(query) ||
+        (s.messages && s.messages.some(m => m.content.toLowerCase().includes(query)))
+      );
+    }
+
+    // Exclude current session
+    if (this.currentSession) {
+      all = all.filter(s => s.id !== this.currentSession!.id);
+    }
+
+    // Sort by updatedAt descending
+    all.sort((a, b) => {
+      const dateA = new Date(a.updatedAt).getTime();
+      const dateB = new Date(b.updatedAt).getTime();
+      return dateB - dateA;
+    });
+
+    return all;
+  }
+
+  /**
+   * Identity key for cross-channel session dedup: normalized title + source.
+   * Null when the session has no source — app-created chats without provenance
+   * must never collapse against a sourced synced session that shares a title.
+   */
+  private sessionDedupKey(session: ChatSession): string | null {
+    const source = session.source || this.agentNameToSource(session.agentName);
+    if (!source) return null;
+    return (session.name || '').trim().toLowerCase() + '|' + source;
+  }
+
+  sessionMatchesSourceFilter(session: ChatSession): boolean {
+    if (this.sourceFilter === 'all') return true;
+    if (this.sourceFilter === 'app') return !session.source && !session.agentName;
+    return session.source === this.sourceFilter ||
+      this.agentNameToSource(session.agentName) === this.sourceFilter;
+  }
+
+  onSourceFilterChange(source: string): void {
+    this.sourceFilter = source;
+    this.cdr.markForCheck();
+  }
+
+  private lifecycleRevision = 0;
+  private discoveringRun = false;
+  private transcriptAfterAbsence = false;
+
+  get lifecycleBusy(): boolean {
+    return this.isStreaming || this.isLoading || this.isCompacting || this.harnessControlPending || this.workspaceTranscriptLoading || this.discoveringRun;
+  }
+
+  get transcriptReadOnly(): boolean {
+    return this.currentSession?.synced === true;
+  }
+
+  private invalidateLifecycle(): number {
+    return this.lifecycleRevision = (this.lifecycleRevision || 0) + 1;
+  }
+
+  private lifecycleIsCurrent(revision: number): boolean {
+    return revision === this.lifecycleRevision && !this.lifecycleBusy && !this.harnessViewDestroyed;
+  }
+
+  /** Stream/control callbacks are expected while busy, unlike idle session-switch callbacks. */
+  private streamIsCurrent(revision: number): boolean {
+    return revision === this.lifecycleRevision && !this.harnessViewDestroyed;
+  }
+
+  continueAsNewConversation(): void {
+    if (this.lifecycleBusy || this.sessionChat || !this.transcriptReadOnly) return;
+    // Copy text, not database IDs, tool state, attachments or a native session identity.
+    const context = this.messages.filter(m => !m.commandOnly && (m.role === 'user' || m.role === 'assistant'))
+      .map(m => ({ id: this.generateId(), role: m.role, content: m.content, timestamp: new Date(m.timestamp) }));
+    this.newChat();
+    this.messages = context;
+    this.updateCurrentSession();
+  }
+
+  loadSyncedSession(session: ChatSession): void {
+    if (this.managedEmbedding) return;
+    if (this.lifecycleBusy) return;
+    if (!session.synced) {
+      this.loadSession(session);
+      return;
+    }
+
+    const revision = this.invalidateLifecycle();
+    // Imported transcript IDs are read-only, not browser harness identities.
+    this.chatHistoryService.getSessionMessages(session.id).subscribe({
+      next: (msgs) => {
+        if (!this.lifecycleIsCurrent(revision)) return;
+        this.resetHarnessDisplay();
+        const messages: UnifiedMessage[] = msgs.map(m => ({
+          id: 'synced-' + (m.id || Math.random().toString(36).substring(2)),
+          dbId: m.id,
+          role: m.role === 'USER' ? 'user' as const : m.role === 'ASSISTANT' ? 'assistant' as const : 'system' as const,
+          content: m.content,
+          timestamp: new Date(m.createdAt || Date.now())
+        }));
+
+        session.messages = messages;
+        this.currentSession = session;
+        this.messages = messages;
+        this.currentConversationId = session.conversationId || null;
+        this.agentSession = null;
+        this.pendingAttachments = [];
+        this.shouldScrollToBottom = true;
+        this.updateMonitorSubscription();
+        this.cdr.markForCheck();
+      },
+      error: (err) => {
+        if (!this.lifecycleIsCurrent(revision)) return;
+        console.error('Failed to load synced session:', err);
+        this.snackBar.open('Failed to load session', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+      }
+    });
+  }
+
+  private saveSessions(): void {
+    if (this.managedEmbedding) return; // The host and CLI own identity/history; never share the generic browser list.
+    // Attachment payloads stay in this page's memory: base64 images soon exhaust the
+    // storage quota, and a failed write must never stop a message from sending.
+    try {
+      if (this.sessionChat && this.currentSession)
+        localStorage.setItem(this.sessionStorageKey + ':active', this.currentSession.id);
+      localStorage.setItem(this.sessionStorageKey, JSON.stringify(this.sessions,
+        (key, value) => key === 'attachments' && Array.isArray(value)
+          ? value.map((attachment: MessageAttachment) => ({
+              ...attachment, base64Data: undefined, previewUrl: undefined, textContent: undefined }))
+          : value));
+    } catch (err) {
+      console.warn('Could not persist chat sessions:', err);
+    }
+  }
+
+  newChat(): void {
+    if (this.managedEmbedding) return;
+    if (this.lifecycleBusy) return; // one live transport owns this view
+    if (this.sessionChat) {
+      // The folder manager registers the new identity; this pane keeps its existing transcript.
+      this.workspaceNewChat.emit();
+      return;
+    }
+    this.invalidateLifecycle();
+    this.resetHarnessDisplay();
+    this.queuedMessages = []; // a fresh conversation drops locally parked follow-ups
+    const session: ChatSession = {
+      id: this.generateSessionId(),
+      name: 'New Chat',
+      messages: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      agentName: this.selectedAgent?.name
+    };
+
+    this.sessions.unshift(session);
+    this.currentSession = session;
+    this.messages = [];
+    this.currentConversationId = null;
+    this.agentSession = null; // Reset agent session for new chat
+    this.pendingAttachments = [];
+    this.saveSessions();
+    this.updateMonitorSubscription();
+    this.cdr.detectChanges();
+  }
+
+  loadSession(session: ChatSession): void {
+    if (this.managedEmbedding) return;
+    if (this.lifecycleBusy) return; // never forward controls/input into another session
+    if (session.synced) { this.loadSyncedSession(session); return; }
+    this.invalidateLifecycle();
+    this.resetHarnessDisplay();
+    this.currentSession = session;
+    if (this.sessionChat) this.saveSessions();
+    this.messages = [...session.messages];
+    this.currentConversationId = session.conversationId || null;
+    this.pendingAttachments = [];
+
+    if (session.agentName) {
+      this.selectedAgent = this.agents.find(a => a.name === session.agentName) || null;
+      this.refreshContextBudget();
+    }
+
+    // Reset agent session when loading a different session
+    this.agentSession = null;
+    this.shouldScrollToBottom = true;
+    this.updateMonitorSubscription();
+    this.resumeSavedRun();
+  }
+
+  deleteSession(session: ChatSession): void {
+    if (this.lifecycleBusy || session.synced) return;
+    const revision = this.invalidateLifecycle();
+    const dialogData: ConfirmDialogData = {
+      title: 'Delete Session',
+      message: `Are you sure you want to delete "${session.name}"?`,
+      confirmText: 'Delete',
+      confirmColor: 'warn',
+      icon: 'delete'
+    };
+
+    this.dialog.open(ConfirmDialogComponent, { data: dialogData })
+      .afterClosed()
+      .pipe(filter(confirmed => confirmed === true))
+      .subscribe(() => {
+        if (!this.lifecycleIsCurrent(revision)) return;
+        this.invalidateLifecycle();
+        this.sessions = this.sessions.filter(s => s.id !== session.id);
+        if (this.currentSession?.id === session.id) {
+          this.currentSession = null;
+          this.messages = [];
+          this.currentConversationId = null;
+          this.agentSession = null;
+          this.pendingAttachments = [];
+          this.updateMonitorSubscription();
+        }
+        this.saveSessions();
+        this.cdr.detectChanges();
+      });
+  }
+
+  archiveSession(session: ChatSession): void {
+    session.archived = !session.archived;
+    session.updatedAt = new Date().toISOString();
+    this.saveSessions();
+  }
+
+  /**
+   * Add a chat session to a folder.
+   * Uses the session ID to associate with the folder via the backend.
+   */
+  addSessionToFolder(session: ChatSession, folder: ChatFolder): void {
+    this.folderService.associateSession(folder.folderId, session.id).subscribe({
+      next: () => {
+        // Refresh folders to update session counts
+        this.loadFolders();
+        this.cdr.markForCheck();
+      },
+      error: (err) => {
+        console.error('Failed to add session to folder:', err);
+        this.snackBar.open('Failed to add to folder', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+      }
+    });
+  }
+
+  /**
+   * Remove a chat session from its current folder.
+   */
+  removeSessionFromFolder(session: ChatSession, folder: ChatFolder): void {
+    this.folderService.disassociateSession(folder.folderId, session.id).subscribe({
+      next: () => {
+        // Refresh folders to update session counts
+        this.loadFolders();
+        this.cdr.markForCheck();
+      },
+      error: (err) => {
+        console.error('Failed to remove session from folder:', err);
+        this.snackBar.open('Failed to remove from folder', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+      }
+    });
+  }
+
+  startEditSessionName(session: ChatSession): void {
+    this.editingSessionId = session.id;
+    this.editingSessionName = session.name;
+    setTimeout(() => {
+      const input = document.querySelector('.chat-name-input') as HTMLInputElement;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    }, SESSION_NAME_FOCUS_DELAY_MS);
+  }
+
+  saveSessionName(session: ChatSession): void {
+    if (this.editingSessionName.trim()) {
+      session.name = this.editingSessionName.trim();
+      session.titleManuallySet = true;
+      session.autoTitle = false;
+      session.updatedAt = new Date().toISOString();
+      this.saveSessions();
+    }
+    this.cancelEditSessionName();
+  }
+
+  cancelEditSessionName(): void {
+    this.editingSessionId = null;
+    this.editingSessionName = '';
+    this.cdr.markForCheck();
+  }
+
+  getFilteredSessions(): ChatSession[] {
+    let filtered = this.sessions.filter(s => s.messages.length > 0);
+
+    if (!this.showArchivedChats) {
+      filtered = filtered.filter(s => !s.archived);
+    }
+
+    if (this.chatSearchQuery.trim()) {
+      const query = this.chatSearchQuery.toLowerCase();
+      filtered = filtered.filter(s =>
+        s.name.toLowerCase().includes(query) ||
+        s.messages.some(m => m.content.toLowerCase().includes(query))
+      );
+    }
+
+    return filtered.sort((a, b) =>
+      new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  }
+
+  getSessionPreview(session: ChatSession): string {
+    const firstUserMsg = session.messages.find(m => m.role === 'user');
+    if (!firstUserMsg) return '';
+    const content = firstUserMsg.content;
+    const ellipsis = '...';
+    return content.length > SESSION_PREVIEW_MAX_CHARS
+      ? content.substring(0, SESSION_PREVIEW_MAX_CHARS - ellipsis.length) + ellipsis
+      : content;
+  }
+
+  formatSessionDate(dateString: string): string {
+    const date = new Date(dateString);
+    const now = new Date();
+    const diffMs = now.getTime() - date.getTime();
+    const diffDays = Math.floor(diffMs / MILLISECONDS_PER_DAY);
+
+    if (diffDays === 0) {
+      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } else if (diffDays === 1) {
+      return 'Yesterday';
+    } else if (diffDays < DAYS_PER_WEEK) {
+      return `${diffDays}d ago`;
+    } else {
+      return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // MESSAGING
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  trackHarnessEntry(_index: number, entry: { id: string }): string { return entry.id; }
+  get harnessConnectionMessage(): string { return this.agentChatService.connectionMessage || ''; }
+  get reconnectBookmark() {
+    const saved = this.currentSession ? this.agentChatService.getReconnectBookmark?.(this.currentSession.id) : null;
+    if (this.managedEmbedding && saved && (saved.browserSessionId !== this.hostContext!.chat.id
+        || saved.agent?.name !== this.hostContext!.agentName)) return null;
+    return saved;
+  }
+  reconnectCurrentRun(): void {
+    const saved = this.reconnectBookmark;
+    if (!saved || this.lifecycleBusy) return;
+    if (this.managedEmbedding) this.pinHostAgent();
+    else this.selectedAgent = this.agents.find(agent => agent.name === saved.agent.name) || saved.agent;
+    this.observeHostRun();
+    void this.sendAgentMessage('', undefined, true);
+  }
+  /** Navigation detaches this view, never the server's work, including browser back/forward cache. */
+  @HostListener('window:pagehide')
+  detachRunView(): void {
+    if (this.isStreaming || this.isLoading || this.discoveringRun || this.agentChatService.isCurrentlyStreaming?.()) {
+      this.transcriptAfterAbsence = true;
+      this.invalidateLifecycle();
+    }
+    this.discoveringRun = false; // A cached page may return before the old lookup finishes.
+    this.harnessControlPending = false;
+    this.unsubscribeStreamingSubs();
+    this.agentChatService.detachStreaming?.();
+    this.isStreaming = false;
+    this.isLoading = false;
+    if (this.streamingUpdateInterval) {
+      clearInterval(this.streamingUpdateInterval);
+      this.streamingUpdateInterval = null;
+    }
+    if (this.isDetached) {
+      this.cdr.reattach();
+      this.isDetached = false;
+    }
+  }
+
+  /** A run saved by a page that slept or reloaded reconnects by itself; reconnecting never restarts work. */
+  @HostListener('window:pageshow')
+  @HostListener('window:online')
+  @HostListener('document:visibilitychange')
+  resumeSavedRun(): void {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (this.harnessViewDestroyed || this.isStreaming || this.lifecycleBusy || this.transcriptReadOnly) return;
+    if (this.reconnectBookmark) { this.transcriptAfterAbsence = false; this.reconnectCurrentRun(); return; }
+    if (this.transcriptAfterAbsence && this.sessionChat) {
+      this.transcriptAfterAbsence = false;
+      this.refreshWorkspaceTranscript();
+      return;
+    }
+    if (this.currentSession && typeof this.agentChatService.discoverRun === 'function') void this.discoverCurrentRun();
+  }
+
+  private async discoverCurrentRun(): Promise<void> {
+    const session = this.currentSession;
+    if (!session) return;
+    const revision = this.lifecycleRevision;
+    this.discoveringRun = true;
+    this.emitHostEvent({ type: 'readiness', status: 'busy' });
+    try {
+      const saved = await this.agentChatService.discoverRun(session.id, this.agentWorkingDirectory());
+      if (this.harnessViewDestroyed || revision !== this.lifecycleRevision || this.currentSession !== session) return;
+      this.discoveringRun = false;
+      if (saved) {
+        // Repeated inputs such as “continue” are not identities. Use this run's recorded boundary.
+        session.harnessRunStartIndex = Math.min(this.messages.length,
+          saved.messageStartIndex ?? session.harnessRunStartIndex ?? this.messages.length);
+        this.reconnectCurrentRun();
+      } else {
+        this.emitHostEvent({ type: 'readiness', status: 'idle' });
+      }
+    } catch (error) {
+      if (!this.harnessViewDestroyed && revision === this.lifecycleRevision)
+        this.harnessControlMessage = error instanceof Error ? error.message : 'Could not check ongoing chat activity';
+    } finally {
+      // An old lookup must not clear the busy flag of a lookup started after pagehide/pageshow.
+      if (revision === this.lifecycleRevision) this.discoveringRun = false;
+      if (!this.harnessViewDestroyed) this.cdr.markForCheck();
+    }
+  }
+  private reloadAfterRun(sessionId: string): void {
+    // After the terminal handlers have released the streaming state.
+    setTimeout(() => {
+      if (this.harnessViewDestroyed || this.currentSession?.id !== sessionId || this.lifecycleBusy) return;
+      if (this.sessionChat?.id === sessionId) { this.refreshWorkspaceTranscript(); return; }
+      this.messages.push({ id: this.generateId(), role: 'system', kind: 'notice', timestamp: new Date(),
+        content: 'Some live output was missed while this page was away; the full reply is in the CLI transcript.' });
+      this.updateCurrentSession();
+      this.cdr.markForCheck();
+    });
+  }
+  async stopSavedRun(): Promise<void> {
+    if (!this.currentSession || this.lifecycleBusy) return;
+    try { await this.agentChatService.stopReconnectRun(this.currentSession.id); }
+    catch (error) { this.harnessControlMessage = error instanceof Error ? error.message : 'Stop failed'; }
+    this.cdr.detectChanges();
+  }
+  get harnessActivity() { return this.agentChatService.harnessActivity; }
+  get activityIndicator(): ChatActivity {
+    return chatActivity({ streaming: this.isStreaming, loading: this.isLoading || this.discoveringRun, compacting: this.isCompacting,
+      transcriptLoading: this.workspaceTranscriptLoading, harness: this.harnessActivity,
+      message: this.messages[this.messages.length - 1] });
+  }
+  sessionActivity(sessionId: string): ChatActivity {
+    return this.currentSession?.id === sessionId ? this.activityIndicator : IDLE_CHAT_ACTIVITY;
+  }
+  get liveControlsReady(): boolean { return this.isStreaming && !!this.agentChatService.liveControlsReady; }
+  get liveInputHistory(): string[] { return this.agentChatService.liveInputHistory || []; }
+  harnessControlPending = false;
+  harnessControlMessage = '';
+  /** Each process log the user opened, by process id, as Enter opens a row of the CLI activity pane. */
+  processLogs: Partial<Record<string, string>> = Object.create(null);
+  private processGroupsFor: { activity: HarnessActivity | null; groups: HarnessProcessGroup[]; summary: string } =
+    { activity: null, groups: [], summary: '' };
+  /** The process list laid out as the CLI's /processes panel, rebuilt only when a new snapshot arrives. */
+  get processGroups(): HarnessProcessGroup[] { return this.processView().groups; }
+  /** Process counts for the panel heading, as the terminal status bar counts them. */
+  get processSummary(): string { return this.processView().summary; }
+  private processView(): { groups: HarnessProcessGroup[]; summary: string } {
+    const activity = this.harnessActivity ?? null;
+    if (this.processGroupsFor.activity !== activity) {
+      const groups = groupHarnessProcesses(activity?.processes ?? []);
+      const count = (key: HarnessProcessGroup['key']) => groups.find(group => group.key === key)?.entries.length ?? 0;
+      const parts = [count('running') && `${count('running')} running`, count('watchers') && `${count('watchers')} watching`,
+        count('recent') && `${count('recent')} finished`].filter(Boolean);
+      this.processGroupsFor = { activity, groups, summary: parts.join(' · ') };
+    }
+    return this.processGroupsFor;
+  }
+  readonly harnessAgentIdentity = harnessAgentIdentity;
+  readonly harnessAgentUsage = harnessAgentUsage;
+  readonly harnessAgentDetails = harnessAgentDetails;
+  readonly isHarnessAgent = isHarnessAgent;
+  trackTranscriptBlock(_index: number, block: { key: string }): string { return block.key; }
+  trackTranscriptSection(_index: number, section: { id: string }): string { return section.id; }
+  /** Reuse the main transcript's sanitized markdown and bounded cache for child prose only. */
+  renderHarnessMarkdown(id: string, content: string): SafeHtml {
+    return this.getRenderedMarkdown({ id: `harness:${id}`, content } as UnifiedMessage);
+  }
+  trackProcessGroup(_index: number, group: HarnessProcessGroup): string { return group.key; }
+  trackProcessView(_index: number, view: HarnessProcessView): string { return view.id; }
+  /** The CLI activity pane's Delete on a process row: stop it, when this run may. */
+  handleProcessKey(event: KeyboardEvent, view: HarnessProcessView): void {
+    if (event.key !== 'Delete' || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (!this.liveControlsReady || view.process.state !== 'RUNNING' || view.process.killable === false) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void this.sendHarnessControl('process_kill', view.id);
+  }
+  /** The last /command the live harness answered (/processes, /jobs, …), shown until dismissed. */
+  liveCommandOutput: { command: string; text: string; ok: boolean } | null = null;
+  /**
+   * Messages typed while streaming without live controls, and built-in commands the live run
+   * defers; sent when the run completes.
+   */
+  queuedMessages: string[] = [];
+
+  /**
+   * The single queue entry shown above the input: the most recent message
+   * waiting to be delivered — either already accepted by the harness queue
+   * (live controls) or locally parked (no live controls). Older entries stay
+   * manageable in the Session Configuration → Queue section.
+   */
+  get latestQueued(): { text: string; source: 'harness' | 'local' } | null {
+    const harness = this.liveInputHistory;
+    const local = this.queuedMessages;
+    if (harness.length === 0 && local.length === 0) return null;
+    const harnessText = harness.length ? harness[harness.length - 1] : null;
+    const localText = local.length ? local[local.length - 1] : null;
+    // Prefer whichever was queued most recently; the harness history and the
+    // local park fill from the same composer, so their tails are comparable.
+    return harnessText !== null && (localText === null || harness.length >= local.length)
+      ? { text: harnessText, source: 'harness' }
+      : { text: localText!, source: 'local' };
+  }
+  subagentInputs: Partial<Record<string, string>> = Object.create(null);
+  private harnessViewDestroyed = false;
+
+  private resetHarnessDisplay(): void {
+    this.agentChatService.harnessActivity = null;
+    this.agentChatService.liveInputHistory = [];
+    this.harnessControlMessage = '';
+    this.processLogs = Object.create(null);
+    this.liveCommandOutput = null;
+    this.subagentInputs = Object.create(null);
+    this.workflowApprovalMessage = '';
+    this.vendorUsage = null;
+    this.vendorUsageLoading = false;
+  }
+
+  /** The id the harness keys this chat's session by; sendAgentMessage sends the same one. */
+  private harnessSessionKey(): string | undefined {
+    return this.currentSession?.id || this.agentSession?.id;
+  }
+  /** The session the insights drawer reads, keyed as the harness keys this chat. */
+  get insightsSessionId(): string | undefined {
+    return this.harnessSessionKey();
+  }
+  /** The workflow team the displayed session was started with, or null when it has none. */
+  get workflowTeam(): WorkflowTeam | null {
+    return this.agentChatService.getWorkflowTeam?.(this.harnessSessionKey()) ?? null;
+  }
+  get workflowRoutes(): { purpose: string; target: string }[] {
+    return Object.entries(this.workflowTeam?.routing || {}).map(([purpose, target]) => ({ purpose, target }));
+  }
+  /** The team's gates in the order they block, as the terminal team summary lists them. */
+  get workflowGates(): { label: string; name: string; approved: boolean }[] {
+    const gates = this.workflowTeam?.gates;
+    if (!gates) return [];
+    return [
+      { label: 'Implementation begins after', name: gates.implementationRequires },
+      { label: 'Workflow completes after', name: gates.completionRequires }
+    ].filter((gate): gate is { label: string; name: string } => !!gate.name)
+      .map(gate => ({ ...gate, approved: gates.approved.includes(gate.name) }));
+  }
+  get workflowGatesAwaiting(): number { return this.workflowGates.filter(gate => !gate.approved).length; }
+  trackWorkflowRoute(_index: number, route: { purpose: string }): string { return route.purpose; }
+  trackWorkflowGate(_index: number, gate: { label: string }): string { return gate.label; }
+  workflowApprovalPending = false;
+  workflowApprovalMessage = '';
+
+  /**
+   * Approves a gate of the displayed session's workflow team, as /workflow approve does in the
+   * terminal: the live run takes it at once, and between runs it is recorded for the next run.
+   */
+  async approveWorkflowGate(gate?: string): Promise<void> {
+    const sessionId = this.harnessSessionKey();
+    if (!sessionId || this.workflowApprovalPending) return;
+    this.workflowApprovalPending = true;
+    this.workflowApprovalMessage = 'Approving gate…';
+    let message: string;
+    try {
+      message = (await this.agentChatService.approveWorkflowGate(sessionId, gate, this.agentWorkingDirectory())).message;
+    } catch (error) {
+      message = error instanceof Error ? error.message : 'Gate approval failed';
+    }
+    this.workflowApprovalPending = false;
+    // An answer for a session this view no longer shows is not this session's status.
+    this.workflowApprovalMessage = this.harnessSessionKey() === sessionId ? message : '';
+    if (!this.harnessViewDestroyed) this.cdr.detectChanges();
+  }
+
+  handleSubagentKey(event: KeyboardEvent, id: string, composer: boolean): void {
+    if (event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    const child = this.harnessActivity?.subagents?.find(entry => entry.id === id);
+    if (!this.liveControlsReady || !child) return;
+    if (composer && event.key === 'Enter' && child.canSend && this.subagentInputs[id]?.trim()) {
+      event.preventDefault();
+      event.stopPropagation();
+      void this.sendHarnessControl('subagent_input', id, this.subagentInputs[id]);
+    } else if (!composer && event.key === 'Delete' && child.canCancel) {
+      event.preventDefault();
+      event.stopPropagation();
+      void this.sendHarnessControl('subagent_cancel', id);
+    }
+  }
+
+  async sendHarnessControl(action: HarnessControlAction, targetId?: string, text?: string): Promise<void> {
+    if (this.managedEmbedding && (action === 'command' || action === 'input')) {
+      this.harnessControlMessage = action === 'input'
+        ? 'Wait for the current response to finish or stop it before sending another message.'
+        : 'Commands are managed by the host application.';
+      return;
+    }
+    const revision = this.lifecycleRevision;
+    if (!this.liveControlsReady || this.harnessControlPending) return;
+    this.harnessControlPending = true;
+    this.harnessControlMessage = 'Sending control…';
+    try {
+      const reply = await this.agentChatService.sendHarnessControl(action, targetId, text);
+      if (!this.streamIsCurrent(revision)) return;
+      this.harnessControlMessage = reply.message;
+      if (action === 'process_output' && targetId && reply.output !== undefined) this.processLogs[targetId] = reply.output;
+      if (action === 'command' && text !== undefined) this.applyCommandReply(text, reply);
+      if (action === 'input' && reply.ok && this.userInput === text) this.userInput = '';
+      if (action === 'subagent_input' && reply.ok && targetId && this.subagentInputs[targetId] === text)
+        this.subagentInputs[targetId] = '';
+    } catch (error) {
+      if (!this.streamIsCurrent(revision)) return;
+      if (error instanceof HarnessRunClosedError && text !== undefined && (action === 'input' || action === 'command')) {
+        // The run finished before it took the message: send it as the next run, as if typed after it.
+        this.queueUntilRunEnds(text);
+      } else {
+        this.harnessControlMessage = error instanceof Error ? error.message : 'Control failed';
+      }
+    } finally {
+      if (this.streamIsCurrent(revision)) this.harnessControlPending = false;
+      if (!this.harnessViewDestroyed) this.cdr.detectChanges();
+    }
+  }
+
+  /**
+   * A /command typed during a live run, handled as the CLI REPL handles it: a command the live
+   * harness answers prints its text, one that resolves to model input joins the turn queue, and
+   * a built-in that changes session state waits here and sends when the run finishes.
+   */
+  private applyCommandReply(command: string, reply: HarnessControlReply): void {
+    if (reply.deferred) {
+      this.queuedMessages.push(command);
+    } else if (!reply.queued) {
+      this.liveCommandOutput = { command: command.trim(), text: reply.message, ok: reply.ok };
+      this.harnessControlMessage = '';
+      // The Usage panel mirrors this live reply so it does not keep spinning.
+      if (command.trim().startsWith('/usage')) {
+        this.vendorUsage = { command: '/usage', text: reply.message, ok: reply.ok };
+        this.vendorUsageLoading = false;
+      }
+    }
+    // A failed command stays in the composer so it can be corrected.
+    if ((reply.ok || reply.deferred) && this.userInput === command) this.userInput = '';
+  }
+
+  @HostListener('document:keydown', ['$event'])
+  handleHarnessHotkey(event: KeyboardEvent): void {
+    if (this.viewActive === false) return;
+    if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.metaKey) return;
+    // Do not capture keystrokes inside dialogs or steal Ctrl+C text selection/copy.
+    if ((event.target as HTMLElement | null)?.closest?.('[role="dialog"], .cdk-overlay-pane')) return;
+    if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === 'b' && this.liveControlsReady) {
+      event.preventDefault();
+      if (this.harnessActivity?.backgroundable) void this.sendHarnessControl('background');
+      else this.harnessControlMessage = 'No blocking subagent invocation to background';
+    } else if (event.key === 'Escape' && !event.ctrlKey && !event.shiftKey && this.isStreaming) {
+      event.preventDefault();
+      this.cancelStreaming();
+    }
+  }
+
+  /** Send the displayed (most recent) queued message now. */
+  sendLatestQueuedNow(): void {
+    if (this.isStreaming || this.isLoading || !this.latestQueued) return;
+    if (this.latestQueued.source === 'harness') {
+      // Harness-queued messages were already accepted by the live run's input
+      // queue; there is nothing to re-send from the browser.
+      this.harnessControlMessage = 'That message is already in the harness queue; the live run consumes it at the next turn boundary.';
+      return;
+    }
+    this.sendQueuedNow(this.queuedMessages.length - 1);
+  }
+
+  /** Drop the displayed (most recent) queued message. */
+  removeLatestQueued(): void {
+    const latest = this.latestQueued;
+    if (!latest) return;
+    if (latest.source === 'harness') {
+      // Removing a harness-accepted message would desync the CLI queue file;
+      // route through the dialog's queue editor which resolves via the CLI.
+      this.openCommandConfig();
+      return;
+    }
+    this.removeQueued(this.queuedMessages.length - 1);
+  }
+
+  /** Send one locally queued message now (button on the queued chip). */
+  sendQueuedNow(index: number): void {
+    if (this.isStreaming || this.isLoading || index < 0 || index >= this.queuedMessages.length) return;
+    const content = this.queuedMessages.splice(index, 1)[0];
+    this.userInput = content;
+    this.sendMessage();
+  }
+
+  /** Drop a locally queued message. */
+  removeQueued(index: number): void {
+    if (index < 0 || index >= this.queuedMessages.length) return;
+    this.queuedMessages.splice(index, 1);
+    this.cdr.detectChanges();
+  }
+
+  /** Parks a message until the current run ends; a run that already ended sends it now. */
+  private queueUntilRunEnds(text: string): void {
+    if (this.managedEmbedding) return;
+    const waiting = this.isStreaming || this.isLoading;
+    this.queuedMessages.push(text);
+    if (this.userInput === text) this.userInput = '';
+    this.harnessControlMessage = waiting ? 'Message queued; it sends when the current run finishes.' : '';
+    if (!this.harnessViewDestroyed) this.cdr.detectChanges();
+    if (!waiting) this.flushQueuedMessages();
+  }
+
+  /** Send locally queued follow-ups in order after a run completes. */
+  private flushQueuedMessages(): void {
+    if (this.managedEmbedding || this.queuedMessages.length === 0 || this.isStreaming || this.isLoading) return;
+    const next = this.queuedMessages.shift()!;
+    this.userInput = next;
+    this.cdr.detectChanges();
+    this.sendMessage();
+    // Remaining queue entries flush on each subsequent completion.
+  }
+
+  sendMessage(): void {
+    if (this.managedEmbedding) {
+      if (this.currentSession?.id !== this.hostContext!.chat.id) return;
+      if (this.isStreaming) {
+        this.harnessControlMessage = 'Wait for the current response to finish or stop it before sending another message.';
+        return;
+      }
+      this.pinHostAgent();
+      // Managed products do not expose the general CLI command surface. The server remains authoritative.
+      if (this.userInput.trimStart().startsWith('/')) {
+        this.harnessControlMessage = 'Commands are managed by the host application.';
+        return;
+      }
+    }
+    if (!this.userInput.trim() || this.isLoading || this.isCompacting || this.transcriptReadOnly
+        || this.workspaceTranscriptLoading || this.workspaceTranscriptFailed || this.discoveringRun) return;
+    if (this.isStreaming) {
+      if (this.liveControlsReady) {
+        // Live run: a /command goes to the harness as typed in the CLI; other text joins the
+        // CLI's input queue for the next turn boundary.
+        const text = this.userInput;
+        void this.sendHarnessControl(text.trimStart().startsWith('/') ? 'command' : 'input', undefined, text);
+      } else {
+        // No live controls (queued, reconnecting or finishing run): park the message
+        // locally and send it when the stream completes. Typing stays possible.
+        this.queueUntilRunEnds(this.userInput);
+      }
+      return;
+    }
+
+    if (this.reconnectBookmark) {
+      this.harnessControlMessage = 'Reconnect or stop the saved run before starting another.';
+      return;
+    }
+    const content = this.userInput;
+    this.userInput = '';
+
+    // Capture and clear pending attachments
+    const attachments = this.pendingAttachments.length > 0 ? [...this.pendingAttachments] : undefined;
+    this.pendingAttachments = [];
+
+    // Create session if needed
+    if (!this.currentSession) {
+      this.newChat();
+    }
+
+    // Add user message
+    const userMessage: UnifiedMessage = {
+      id: this.generateId(),
+      role: 'user',
+      content: content,
+      timestamp: new Date(),
+      attachments: attachments
+    };
+
+    this.messages.push(userMessage);
+    this.updateCurrentSession();
+    this.shouldScrollToBottom = true;
+    this.cdr.detectChanges();
+
+    // Send to agent (with optional RAG augmentation)
+    this.sendAgentMessage(content, attachments);
+  }
+
+  private async sendAgentMessage(content: string, attachments?: MessageAttachment[], reconnect = false): Promise<void> {
+    if (!this.selectedAgent || this.transcriptReadOnly || this.lifecycleBusy || this.workspaceTranscriptFailed) return;
+    const saved = reconnect ? this.reconnectBookmark : null;
+    if (!reconnect && this.reconnectBookmark) {
+      this.harnessControlMessage = 'Reconnect or stop the saved run before starting another.';
+      return;
+    }
+    if (reconnect && !saved) return;
+    const runStartIndex = reconnect
+      ? (saved?.messageStartIndex ?? this.currentSession?.harnessRunStartIndex ?? this.messages.length)
+      : Math.max(0, this.messages.length - 1);
+    if (this.currentSession) this.currentSession.harnessRunStartIndex = runStartIndex;
+    if (saved) this.agentSession = saved.seed;
+    if (this.managedEmbedding) {
+      this.pinHostAgent();
+      if (!reconnect) this.hostRunId = undefined;
+    }
+
+    const revision = this.invalidateLifecycle();
+    this.isStreaming = true;
+
+    // Create a session for agent chat if needed
+    if (!this.agentSession) {
+      this.agentSession = this.agentChatService.createSession(
+        this.currentSession?.name || 'Chat',
+        this.selectedAgent
+      );
+      // The visible last user message is the current turn; the service appends it
+      // itself and excludes that pair when building history. Never duplicate it.
+      this.agentSession.messages = this.messages.slice(0, -1)
+        .filter(m => !m.commandOnly && (m.role === 'user' || m.role === 'assistant'))
+        .map(m => ({ id: m.id, sessionId: this.agentSession!.id,
+          role: m.role === 'user' ? 'USER' as const : 'ASSISTANT' as const,
+          content: m.content, timestamp: new Date(m.timestamp).toISOString(), streaming: false }));
+    }
+
+    // Model-aware auto-compaction: shrink the wire history BEFORE this turn when it
+    // approaches the input budget of what we're chatting with (staging window for
+    // local models, catalog window for CLI/API models). Threshold-checked
+    // synchronously so the send path only yields when a compaction round-trip is
+    // actually needed.
+    if (!reconnect && this.needsCompactionBeforeSend()) {
+      await this.compactContext(false);
+    }
+    if (revision !== this.lifecycleRevision || !this.isStreaming || this.harnessViewDestroyed) return;
+
+    const startTime = Date.now();
+
+    // Detach change detection during streaming for performance (campaign-builder pattern)
+    this.cdr.detach();
+    this.isDetached = true;
+
+    // Set up interval to update UI during streaming
+    this.streamingUpdateInterval = setInterval(() => {
+      if (this.isStreaming) {
+        this.cdr.detectChanges();
+      }
+    }, STREAMING_UPDATE_INTERVAL_MS);
+
+    // Clean up any stale streaming subs from a previous run
+    this.unsubscribeStreamingSubs();
+
+    const liveMessagesSub = this.agentChatService.getLiveMessages?.().subscribe(messages => {
+      if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
+      if (this.managedEmbedding) this.emitHostToolCompletions(messages.flatMap(message => message.toolUses || []));
+      this.messages = this.messages.slice(0, runStartIndex).concat(messages.map(msg => ({
+        ...msg, role: msg.role === 'USER' ? 'user' as const : msg.role === 'SYSTEM' ? 'system' as const : 'assistant' as const,
+        timestamp: new Date(msg.timestamp), isStreaming: msg.streaming,
+        kind: msg.role === 'SYSTEM' ? 'notice' as const : undefined
+      })));
+      this.updateCurrentSession();
+      this.shouldScrollToBottom = true;
+    });
+
+    // Subscribe to streaming content updates
+    const contentSub = this.agentChatService.getStreamingContent().subscribe((content: string) => {
+      if (!this.streamIsCurrent(revision)) return;
+      this.observeHostRun();
+      // Update the last assistant message
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
+        lastMsg.content = content;
+        this.shouldScrollToBottom = true;
+      }
+    });
+
+    // Harness tool calls: the streaming answer's cards, updated as each call starts and completes.
+    const toolCallsSub = this.agentChatService.getToolCalls?.().subscribe(calls => {
+      if (!this.streamIsCurrent(revision)) return;
+      this.emitHostToolCompletions(calls);
+      this.announceProgressReports(calls);
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
+        lastMsg.toolUses = calls;
+        this.shouldScrollToBottom = true;
+      }
+    });
+
+    // Metadata only: title requests never appear as assistant messages or token stats.
+    const titleSub = this.agentChatService.getSessionTitle?.().subscribe(event => {
+      if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
+      this.applyGeneratedSessionTitle(event);
+    });
+
+    // Subscribe to chat stats (token metrics)
+    const statsSub = this.agentChatService.getChatStats().subscribe((stats) => {
+      if (!this.streamIsCurrent(revision)) return;
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && stats.tokenMetrics) {
+        lastMsg.tokenMetrics = stats.tokenMetrics;
+      }
+    });
+
+    const completeSub = this.agentChatService.getStreamingComplete().subscribe((msg) => {
+      if (!this.streamIsCurrent(revision)) return;
+      this.emitHostToolCompletions(msg.toolUses || []);
+      this.announceProgressReports(msg.toolUses || []);
+      if (this.hostRunId) this.emitHostEvent({ type: 'run', runId: this.hostRunId,
+        status: msg.stopped ? 'cancelled' : 'completed' });
+      // Update last message with final content
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant') {
+        lastMsg.content = msg.content;
+        lastMsg.role = msg.role === 'SYSTEM' ? 'system' : 'assistant';
+        lastMsg.commandOnly = msg.commandOnly;
+        lastMsg.commandOutcome = msg.commandOutcome;
+        if (msg.role === 'SYSTEM') {
+          lastMsg.kind = 'notice';
+          lastMsg.agent = undefined;
+          lastMsg.tokenMetrics = undefined;
+          lastMsg.tokenCount = undefined;
+        }
+        if (msg.commandOnly) {
+          const input = this.messages[this.messages.length - 2];
+          if (input?.role === 'user') {
+            input.commandOnly = true;
+            input.commandOutcome = msg.commandOutcome;
+          }
+        }
+        // A persisted /model selection means the CLI now runs this browser
+        // session on the given model — refresh the existing header label.
+        if (msg.commandOutcome?.data?.state?.model) {
+          this.applySessionModel(msg.commandOutcome.data.state.model);
+        }
+        // A command-only /usage turn feeds the Usage panel even while this view
+        // was not the sender (e.g. typed in the composer).
+        this.trackUsageOutcomes();
+        // An armed /clear hand-off: the CLI resolved the command, the browser
+        // starts the fresh conversation. The outcome turn is discarded with the
+        // transcript, so there is nothing else to render.
+        if (this.clearOutcomeArmed && msg.commandOutcome?.data?.menu === 'clear') {
+          this.clearOutcomeArmed = false;
+          this.isStreaming = false;
+          this.cdr.detectChanges();
+          this.dialog?.closeAll();
+          this.newChat();
+          return;
+        }
+        lastMsg.isStreaming = false;
+        lastMsg.stopped = msg.stopped;
+        lastMsg.latencyMs = msg.latencyMs || (Date.now() - startTime);
+        lastMsg.sources = msg.sources;
+        if (msg.reasoningTrails && msg.reasoningTrails.length > 0) {
+          lastMsg.reasoningTrails = msg.reasoningTrails;
+        }
+        if (msg.toolUses?.length) {
+          lastMsg.toolUses = msg.toolUses;
+        }
+        if (msg.role !== 'SYSTEM' && msg.tokenMetrics) {
+          lastMsg.tokenMetrics = msg.tokenMetrics;
+        }
+        if (msg.ragMetrics) {
+          lastMsg.ragMetrics = msg.ragMetrics;
+        }
+        if (msg.queryInfo) {
+          lastMsg.queryInfo = msg.queryInfo;
+        }
+      }
+      this.isStreaming = false;
+
+      // Clean up and reattach change detection
+      this.cleanupStreaming();
+
+      this.updateCurrentSession();
+      this.unsubscribeStreamingSubs();
+
+      // /config and /provider: the terminal's route picker is the Session configuration dialog.
+      if (msg.commandOutcome?.data?.menu === 'session-config' && !msg.stopped) this.openCommandConfig();
+      // /auth [provider]: open the Provider Accounts & Sign-In dialog directly.
+      if (msg.commandOutcome?.data?.menu === 'auth' && !msg.stopped) this.openCliAuth(msg.commandOutcome.data.provider);
+      // /title <text> is a rename typed in the chat: it wins over generated titles, as a chat-list rename does.
+      const renamed = msg.commandOutcome;
+      if (renamed?.command === '/title' && renamed.status === 'COMPLETED' && renamed.data?.renamed
+          && typeof renamed.data.title === 'string') this.applyTitleCommand(renamed.data.title);
+
+      // An explicit Stop, including one replayed from another view, must not launch queued work.
+      if (!msg.stopped) this.flushQueuedMessages();
+    });
+
+    const errorSub = this.agentChatService.getStreamingError().subscribe((errorMsg: string) => {
+      if (!this.streamIsCurrent(revision)) return;
+      if (this.hostRunId) this.emitHostEvent({ type: 'stream', runId: this.hostRunId, status: 'error' });
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
+        lastMsg.error = true;
+        lastMsg.content = (lastMsg.content ? lastMsg.content + '\n\n' : '') + (errorMsg || 'Agent request failed');
+        lastMsg.isStreaming = false;
+      } else {
+        this.messages.push({ id: this.generateId(), role: 'system', kind: 'notice',
+          content: errorMsg || 'Agent request failed', timestamp: new Date(), error: true });
+      }
+      this.updateCurrentSession();
+      this.isStreaming = false;
+
+      // Clean up and reattach change detection
+      this.cleanupStreaming();
+
+      this.unsubscribeStreamingSubs();
+      // Failure/transport loss alone is not idle. Ask the server instead of unlocking domain reads speculatively.
+      if (this.managedEmbedding && !this.reconnectBookmark
+          && typeof this.agentChatService.discoverRun === 'function') void this.discoverCurrentRun();
+    });
+
+    // Store subs so cancelStreaming() can clean them up
+    this.activeStreamingSubs = [contentSub, completeSub, errorSub, statsSub];
+    if (titleSub) this.activeStreamingSubs.push(titleSub);
+    if (liveMessagesSub) this.activeStreamingSubs.push(liveMessagesSub);
+    if (toolCallsSub) this.activeStreamingSubs.push(toolCallsSub);
+
+    // Add placeholder assistant message
+    const assistantMessage: UnifiedMessage = {
+      id: this.generateId(),
+      role: 'assistant',
+      content: '',
+      timestamp: new Date(),
+      isStreaming: true,
+      agent: this.selectedAgent
+    };
+    if (!reconnect) this.messages.push(assistantMessage);
+    this.updateCurrentSession();
+
+    // Send the message using LocalAgentChatService
+    try {
+      if (reconnect && this.currentSession) {
+        await this.agentChatService.resumeRun(this.currentSession.id);
+        this.agentSession = null; // rebuild wire history from the replayed visible turns next time
+      } else {
+        const pending = this.agentChatService.sendMessage(
+          this.agentSession,
+          content,
+          this.selectedAgent,
+          this.managedEmbedding ? {
+            managedProduct: true,
+            sessionId: this.hostContext!.chat.id,
+            workingDirectory: this.hostContext!.workingDirectory,
+            includeHistory: false,
+            messageStartIndex: runStartIndex,
+            attachments
+          } : {
+            sessionId: this.currentSession?.id || this.agentSession.id,
+            skipPermissions: this.skipPermissions,
+            workingDirectory: this.agentWorkingDirectory(),
+            // Canonical workspace sessions resume in the CLI; never inject a browser history copy.
+            includeHistory: this.sessionChat?.id === this.currentSession?.id ? false : undefined,
+            enableMemory: true,
+            systemPromptOverride: this.systemPrompt.trim() || undefined,
+            enableRag: this.ragEnabled,
+            ragMaxResults: this.ragMaxResults,
+            ragSimilarityThreshold: this.ragThreshold,
+            enableGraphRag: this.graphRagEnabled,
+            graphRagMaxResults: this.graphRagMaxResults,
+            graphRagSearchType: this.graphRagSearchType,
+            graphRagConversationId: this.currentSession?.conversationId || this.currentSession?.id,
+            folderId: this.selectedFolder?.folderId,
+            timeoutSeconds: this.timeoutSeconds,
+            messageStartIndex: runStartIndex,
+            attachments: attachments
+          }
+        );
+        // The service publishes the request's canonical run identity synchronously, before awaiting SSE.
+        this.observeHostRun();
+        await pending;
+      }
+    } catch (error: unknown) {
+      if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
+      assistantMessage.error = true;
+      assistantMessage.content = error instanceof Error ? error.message : 'Agent request failed';
+      assistantMessage.isStreaming = false;
+      this.isStreaming = false;
+
+      // Clean up and reattach change detection
+      this.cleanupStreaming();
+      this.unsubscribeStreamingSubs();
+    }
+  }
+
+  /**
+   * Clean up streaming state and reattach change detection.
+   * Called when streaming completes, errors, or is cancelled.
+   */
+  private unsubscribeStreamingSubs(): void {
+    for (const sub of this.activeStreamingSubs) {
+      sub.unsubscribe();
+    }
+    this.activeStreamingSubs = [];
+  }
+
+  private cleanupStreaming(): void {
+    // Clear streaming interval
+    if (this.streamingUpdateInterval) {
+      clearInterval(this.streamingUpdateInterval);
+      this.streamingUpdateInterval = null;
+    }
+
+    // Reattach change detection
+    if (this.isDetached) {
+      this.cdr.reattach();
+      this.isDetached = false;
+    }
+
+    // Force final update
+    this.cdr.detectChanges();
+  }
+
+  private handleError(errorMessage: string): void {
+    const errorMsg: UnifiedMessage = {
+      id: this.generateId(),
+      role: 'assistant',
+      content: errorMessage,
+      timestamp: new Date(),
+      error: true
+    };
+    this.messages.push(errorMsg);
+    this.updateCurrentSession();
+    this.shouldScrollToBottom = true;
+  }
+
+  /**
+   * Retry an errored assistant message by re-sending the preceding user message.
+   * Removes all messages from the errored message onwards, then re-sends.
+   */
+  retryMessage(messageIndex: number): void {
+    if (this.lifecycleBusy || this.transcriptReadOnly) return;
+    // A network error can leave work running. Retry must reattach, not trim history and resubmit it.
+    if (this.reconnectBookmark) { this.reconnectCurrentRun(); return; }
+
+    // Find the preceding user message
+    let userIdx = messageIndex - 1;
+    while (userIdx >= 0 && this.messages[userIdx].role !== 'user') {
+      userIdx--;
+    }
+    if (userIdx < 0) {
+      this.snackBar.open('No user message to retry', 'Dismiss', { duration: INFO_SNACKBAR_DURATION_MS });
+      return;
+    }
+
+    const userContent = this.messages[userIdx].content;
+    // Remove the errored message (and anything after it, e.g. partial assistant)
+    this.messages = this.messages.slice(0, messageIndex);
+    this.updateCurrentSession();
+
+    // Re-send
+    this.sendAgentMessage(userContent);
+  }
+
+  /**
+   * Sanitize a raw session title that may contain HTML tags, markdown syntax,
+   * or CLI noise (e.g. "<permissions instructions> File…", "______").
+   * Rules applied in order:
+   *  1. Strip HTML tags.
+   *  2. Remove markdown formatting characters (**, __, ~~, #, `, [](), ![]()).
+   *  3. Collapse whitespace/underscore/dash-only runs.
+   *  4. Preserve the full text and fallback to "Chat — {short date}" when result is empty.
+   */
+  sanitizeSessionTitle(raw: string): string {
+    if (!raw) return this.fallbackSessionTitle();
+
+    // 1. Strip HTML tags
+    let title = raw.replace(/<[^>]*>/g, ' ');
+    // 2. Remove markdown syntax characters
+    title = title
+      .replace(/!\[.*?\]\(.*?\)/g, '')   // image links
+      .replace(/\[.*?\]\(.*?\)/g, '')    // links
+      .replace(/```[\s\S]*?```/g, '')    // code fences
+      .replace(/`[^`]*`/g, '')           // inline code
+      .replace(/[*_~#>]+/g, ' ');        // bold/italic/heading/blockquote markers
+    // 3. Collapse whitespace, underscore-only and dash-only runs
+    title = title.replace(/[\s_-]+/g, ' ').trim();
+    // Keep the full title; every title surface wraps instead of truncating it.
+    // Fallback
+    return title.length > 0 ? title : this.fallbackSessionTitle();
+  }
+
+  /** The current chat's full title; the heading renders it capped, with the full text on hover. */
+  activeChatTitle(): string {
+    return this.sessionChat?.name || this.currentSession?.name || 'New Chat';
+  }
+
+  /** Caps the heading so a long title cannot crowd out the conversation; the stored name is untouched. */
+  activeChatTitleShown(): string {
+    const title = this.activeChatTitle();
+    return title.length > UnifiedChatComponent.TITLE_SHOWN_CHARS
+      ? title.slice(0, UnifiedChatComponent.TITLE_SHOWN_CHARS).trimEnd() + '…'
+      : title;
+  }
+
+  private static readonly TITLE_SHOWN_CHARS = 80;
+
+  private fallbackSessionTitle(): string {
+    const d = new Date();
+    return `Chat — ${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+  }
+
+  private applyTitleCommand(title: string): void {
+    const session = this.currentSession;
+    if (this.managedEmbedding || !session || !title.trim()) return;
+    session.name = title.trim();
+    session.titleManuallySet = true;
+    session.autoTitle = false;
+    session.updatedAt = new Date().toISOString();
+    if (this.agentSession) this.agentSession.name = session.name;
+    this.saveSessions();
+    this.cdr.markForCheck();
+  }
+
+  private applyGeneratedSessionTitle(event: { sessionId: string; title: string }): void {
+    if (this.managedEmbedding) return;
+    const session = this.currentSession;
+    if (!session || event.sessionId !== session.id || session.titleManuallySet
+        || (!session.autoTitle && session.name !== 'New Chat') || !event.title.trim()) return;
+    session.name = event.title.trim();
+    session.autoTitle = true;
+    if (this.agentSession) this.agentSession.name = session.name;
+    this.saveSessions();
+    this.cdr.markForCheck();
+  }
+
+  private updateCurrentSession(): void {
+    if (this.transcriptReadOnly) return;
+    if (this.currentSession) {
+      this.currentSession.messages = [...this.messages];
+      this.currentSession.updatedAt = new Date().toISOString();
+
+      // Auto-name session based on first user message
+      if (!this.currentSession.titleManuallySet && this.currentSession.name === 'New Chat' && this.messages.length > 0) {
+        const firstUserMsg = this.messages.find(m => m.role === 'user');
+        if (firstUserMsg) {
+          this.currentSession.name = this.sanitizeSessionTitle(firstUserMsg.content);
+          this.currentSession.autoTitle = true;
+        }
+      }
+
+      this.saveSessions();
+    }
+  }
+
+  cancelStreaming(): void {
+    this.invalidateLifecycle();
+    this.harnessControlPending = false;
+    console.log('[UnifiedChat] Cancel streaming requested');
+
+    // Cancel via the service (this aborts fetch and kills backend process)
+    this.agentChatService.cancelStreaming();
+
+    if (this.streamingSubscription) {
+      this.streamingSubscription.unsubscribe();
+      this.streamingSubscription = null;
+    }
+
+    // Unsubscribe the per-stream content/complete/error/stats subs
+    this.unsubscribeStreamingSubs();
+
+    this.isStreaming = false;
+    this.isLoading = false;
+
+    // Mark the last message as stopped — do NOT mutate .content
+    // (the template renders a small badge outside the markdown area instead)
+    if (this.messages.length > 0) {
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg.isStreaming) {
+        lastMsg.isStreaming = false;
+        lastMsg.stopped = true;
+        // Strip any trailing "[Stopped]" the service may have appended so the
+        // content stays clean; the template renders the badge separately.
+        lastMsg.content = lastMsg.content.replace(/\s*\[Stopped\]\s*$/, '').trimEnd();
+      }
+    }
+
+    // Update session with stopped message
+    this.updateCurrentSession();
+
+    // Clean up and reattach change detection
+    this.cleanupStreaming();
+  }
+
+  clearConversation(): void {
+    if (this.managedEmbedding) return;
+    if (this.lifecycleBusy) return;
+    const revision = this.invalidateLifecycle();
+
+    const dialogData: ConfirmDialogData = {
+      title: 'Start fresh',
+      message: 'Start a new conversation? This conversation will be preserved in recent conversations.',
+      confirmText: 'Start fresh',
+      icon: 'add'
+    };
+
+    this.dialog.open(ConfirmDialogComponent, { data: dialogData })
+      .afterClosed()
+      .pipe(filter(confirmed => confirmed === true))
+      .subscribe(() => {
+        if (!this.lifecycleIsCurrent(revision)) return;
+        this.newChat();
+      });
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // SYSTEM PROMPTS
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  loadSystemPrompts(): void {
+    this.systemPromptService.listPrompts().subscribe({
+      next: (prompts) => {
+        this.availableSystemPrompts = prompts;
+        const active = prompts.find(p => p.isActive);
+        if (active) {
+          this.activeSystemPrompt = active;
+          if (this.systemPromptMode === 'active') {
+            this.systemPrompt = active.content;
+          }
+        }
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.availableSystemPrompts = [];
+      }
+    });
+  }
+
+  onSystemPromptSelect(promptId: string): void {
+    if (promptId === '__custom__') {
+      this.systemPromptMode = 'custom';
+      this.systemPrompt = '';
+      this.activeSystemPrompt = null;
+      this.showPromptContent = true;
+      return;
+    }
+    if (promptId === '__none__') {
+      this.systemPromptMode = 'active';
+      this.systemPrompt = '';
+      this.activeSystemPrompt = null;
+      this.showPromptContent = false;
+      return;
+    }
+    const selected = this.availableSystemPrompts.find(p => p.id === promptId);
+    if (selected) {
+      this.systemPromptMode = 'active';
+      this.activeSystemPrompt = selected;
+      this.systemPrompt = selected.content;
+      this.showPromptContent = true;
+    }
+  }
+
+  onActivateSystemPrompt(): void {
+    if (!this.activeSystemPrompt) return;
+    this.systemPromptService.activatePrompt(this.activeSystemPrompt.id).subscribe({
+      next: (activated) => {
+        this.availableSystemPrompts.forEach(p => {
+          p.isActive = p.id === activated.id;
+        });
+        this.activeSystemPrompt = activated;
+        this.cdr.markForCheck();
+      },
+      error: () => {}
+    });
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // RAG SERVICE
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  private checkRagServiceStatus(): void {
+    this.ragService.getStatus().subscribe({
+      next: (status: RagServiceStatus) => {
+        this.serviceAvailable = status.available;
+        this.serviceName = status.service || '';
+      },
+      error: () => {
+        this.serviceAvailable = false;
+      }
+    });
+  }
+
+  private buildRagOptions(): ConversationalRagOptions {
+    // Use the service's buildOptions helper for consistent options construction
+    return this.ragService.buildOptions(
+      this.searchType,
+      this.semanticK,
+      this.keywordK,
+      this.similarityThreshold,
+      this.maxHistoryMessages,
+      this.useToolCalling,
+      this.enableQueryProcessing,
+      this.systemPrompt.trim() || undefined,
+      this.rerankerEnabled ? this.buildRerankerConfig() : undefined
+    );
+  }
+
+  private buildRerankerConfig(): RerankerConfig {
+    return {
+      enabled: this.rerankerEnabled,
+      type: this.rerankerType,
+      fbDocs: this.rerankerFbDocs,
+      fbTerms: this.rerankerFbTerms,
+      topK: this.rerankerTopK,
+      // RM3 parameters
+      originalQueryWeight: this.rerankerOriginalQueryWeight,
+      filterTerms: this.rerankerFilterTerms,
+      outputQuery: this.rerankerOutputQuery,
+      // BM25-PRF parameters
+      k1: this.rerankerK1,
+      b: this.rerankerB,
+      newTermWeight: this.rerankerNewTermWeight,
+      // Rocchio parameters
+      alpha: this.rerankerAlpha,
+      beta: this.rerankerBeta,
+      gamma: this.rerankerGamma,
+      useNegative: this.rerankerUseNegative,
+      // Axiom parameters
+      r: this.rerankerR,
+      n: this.rerankerN,
+      axiomBeta: this.rerankerAxiomBeta,
+      deterministic: this.rerankerDeterministic,
+      seed: this.rerankerSeed,
+      // Cross-encoder parameters
+      crossEncoderModel: this.rerankerCrossEncoderModel
+    };
+  }
+
+  /**
+   * Get the icon for a reranker type.
+   */
+  getRerankerIcon(type: RerankerType): string {
+    const icons: { [key: string]: string } = {
+      'none': 'block',
+      'rm3': 'auto_fix_high',
+      'bm25prf': 'trending_up',
+      'rocchio': 'scatter_plot',
+      'axiom': 'hub',
+      'score_ties': 'swap_vert',
+      'cross_encoder': 'psychology',
+      'rrf': 'merge_type',
+      'normalize': 'straighten',
+      'mmr': 'diversity_3'
+    };
+    return icons[type] || 'sort';
+  }
+
+  /**
+   * Get the description for the current reranker type.
+   */
+  getRerankerDescription(): string {
+    const type = this.rerankerTypes.find(t => t.id === this.rerankerType);
+    return type?.description || '';
+  }
+
+  /**
+   * Check if the current reranker type needs common parameters.
+   */
+  needsCommonParams(): boolean {
+    return ['rm3', 'bm25prf', 'rocchio', 'axiom'].includes(this.rerankerType);
+  }
+
+  /**
+   * Check if the current reranker type is RM3.
+   */
+  isRm3(): boolean {
+    return this.rerankerType === 'rm3';
+  }
+
+  /**
+   * Check if the current reranker type is BM25-PRF.
+   */
+  isBm25Prf(): boolean {
+    return this.rerankerType === 'bm25prf';
+  }
+
+  /**
+   * Check if the current reranker type is Rocchio.
+   */
+  isRocchio(): boolean {
+    return this.rerankerType === 'rocchio';
+  }
+
+  /**
+   * Check if the current reranker type is Axiom.
+   */
+  isAxiom(): boolean {
+    return this.rerankerType === 'axiom';
+  }
+
+  /**
+   * Check if the current reranker type is Cross-Encoder.
+   */
+  isCrossEncoder(): boolean {
+    return this.rerankerType === 'cross_encoder';
+  }
+
+  /**
+   * Check if the current reranker type is RRF.
+   */
+  isRrf(): boolean {
+    return this.rerankerType === 'rrf';
+  }
+
+  /**
+   * Check if the current reranker type is Normalize.
+   */
+  isNormalize(): boolean {
+    return this.rerankerType === 'normalize';
+  }
+
+  /**
+   * Check if the current reranker type is MMR.
+   */
+  isMmr(): boolean {
+    return this.rerankerType === 'mmr';
+  }
+
+  getTotalK(): number {
+    if (this.searchType === 'hybrid') {
+      return this.semanticK + this.keywordK;
+    } else if (this.searchType === 'semantic') {
+      return this.semanticK;
+    } else {
+      return this.keywordK;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // AGENT SERVICE
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  private loadAgents(): void {
+    this.agentsLoading = true;
+    this.agentsError = null;
+    this.cdr.markForCheck();
+    this.agentService.getChatHarnessAgents(false, this.agentWorkingDirectory(), this.sessionChat?.id).subscribe({
+      next: (agents: AgentProvider[]) => {
+        this.ngZone.run(() => {
+          this.agents = agents;
+          this.agentsLoading = false;
+
+          // Preserve the session's harness persona, then fall back to the configured default.
+          const sessionAgent = this.currentSession?.agentName;
+          this.selectedAgent = (sessionAgent
+            ? agents.find((a: AgentProvider) => a.name === sessionAgent && a.available)
+            : undefined)
+            || agents.find((a: AgentProvider) => a.isDefault && a.available)
+            || agents.find((a: AgentProvider) => a.available)
+            || null;
+          if (this.selectedAgent) {
+            this.loadAgentCapabilities(this.selectedAgent);
+          }
+          this.refreshContextBudget();
+          // Deep link from the Connections page: open the CLI Session
+          // Configuration dialog once a persona is selected.
+          if (this.selectedAgent && window.location.search.includes('openCliConfig=1')) {
+            window.history.replaceState(null, '', window.location.pathname);
+            this.openCommandConfig();
+          }
+          this.cdr.detectChanges();
+        });
+      },
+      error: (err: Error) => {
+        this.ngZone.run(() => {
+          this.agentsLoading = false;
+          this.agentsError = err.message || 'Failed to load Kompile chat harness';
+          this.agents = [];
+          this.selectedAgent = null;
+          this.refreshContextBudget();
+          this.cdr.detectChanges();
+        });
+      }
+    });
+  }
+
+  /**
+   * Refresh the authoritative kompile-cli-main harness persona and role catalog.
+   */
+  refreshAgents(): void {
+    if (this.managedEmbedding) { this.pinHostAgent(); return; }
+    this.agentsLoading = true;
+    this.agentsError = null;
+    this.cdr.markForCheck();
+    this.agentService.refreshChatHarnessAgents(this.agentWorkingDirectory(), this.sessionChat?.id).subscribe({
+      next: (agents: AgentProvider[]) => {
+        this.ngZone.run(() => {
+          this.agents = agents;
+          this.agentsLoading = false;
+
+          const preferredAgent = this.selectedAgent?.name || this.currentSession?.agentName;
+          const stillAvailable = preferredAgent
+            ? agents.find((a: AgentProvider) => a.name === preferredAgent && a.available)
+            : undefined;
+          this.selectedAgent = stillAvailable
+            || agents.find((a: AgentProvider) => a.isDefault && a.available)
+            || agents.find((a: AgentProvider) => a.available)
+            || null;
+          if (this.selectedAgent) {
+            this.loadAgentCapabilities(this.selectedAgent);
+          }
+          this.refreshContextBudget();
+          this.cdr.detectChanges();
+        });
+      },
+      error: (err: Error) => {
+        this.ngZone.run(() => {
+          this.agentsLoading = false;
+          this.agentsError = err.message || 'Failed to load Kompile chat harness';
+          this.agents = [];
+          this.selectedAgent = null;
+          this.refreshContextBudget();
+          this.cdr.detectChanges();
+        });
+      }
+    });
+  }
+
+  selectAgent(agent: AgentProvider): void {
+    if (this.managedEmbedding) return;
+    this.selectedAgent = agent;
+    this.skipPermissions = agent.skipPermissions;
+    if (this.currentSession) {
+      this.currentSession.agentName = agent.name;
+      this.saveSessions();
+    }
+    this.loadAgentCapabilities(agent);
+    this.refreshContextBudget();
+    this.cdr.detectChanges();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // CONTEXT BUDGET & COMPACTION
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Fetch the context budget of the selected agent's model. The backend picks the
+   * authoritative source per lane: live staging metadata for local models
+   * (kompile-local / local-staging), the model catalogs for CLI/API agents.
+   */
+  private refreshContextBudget(): void {
+    const agent = this.selectedAgent;
+    if (!agent) {
+      this.contextBudget = null;
+      return;
+    }
+    this.agentChatService.getContextBudget(agent.name, this.agentWorkingDirectory()).subscribe({
+      next: budget => {
+        this.contextBudget = budget;
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.contextBudget = null;
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  /** ~Tokens the next request's history will carry (chars/4 over the wire session). */
+  get estimatedContextTokens(): number {
+    const msgs = this.agentSession?.messages ?? [];
+    let chars = 0;
+    for (const m of msgs) {
+      if (!m.commandOnly) chars += (m.content || '').length;
+    }
+    return Math.round(chars / ESTIMATED_CHARS_PER_TOKEN);
+  }
+
+  /** Context usage as a percentage of the model's input budget, or null when unknown. */
+  get contextUsagePercent(): number | null {
+    if (!this.contextBudget || this.contextBudget.inputBudgetTokens <= 0) {
+      return null;
+    }
+    return Math.min(100,
+      Math.round(this.estimatedContextTokens * 100 / this.contextBudget.inputBudgetTokens));
+  }
+
+  /**
+   * Synchronous threshold check for pre-send auto-compaction: true when the wire
+   * history approaches the model's input budget and should be compacted before
+   * the next request.
+   */
+  private needsCompactionBeforeSend(): boolean {
+    const budget = this.contextBudget;
+    if (!this.selectedAgent || !this.agentSession || !budget) return false;
+    if (budget.source === 'kompile-cli-main') return false;
+    const trigger = budget.inputBudgetTokens * (budget.compactTriggerRatio || DEFAULT_COMPACT_TRIGGER_RATIO);
+    return this.estimatedContextTokens > trigger;
+  }
+
+  /**
+   * Compact the conversation: the backend summarizes older messages through the same
+   * lane this chat talks to and returns the compacted history. The visible transcript
+   * stays intact — only what is SENT to the model shrinks.
+   */
+  async compactContext(manual: boolean = true): Promise<void> {
+    if (this.transcriptReadOnly || (manual && this.lifecycleBusy)) return;
+    const agent = this.selectedAgent;
+    const session = this.agentSession;
+    if (!agent || this.isCompacting) return;
+    if (this.contextBudget?.source === 'kompile-cli-main') {
+      if (manual) {
+        this.addSystemNotice('Context compaction is managed automatically by the Kompile CLI harness.');
+      }
+      return;
+    }
+    if (!session || session.messages.length === 0) {
+      if (manual) {
+        this.addSystemNotice('Nothing to compact yet — send a few messages first.');
+      }
+      return;
+    }
+
+    const history = session.messages
+      .filter(m => !m.commandOnly && (m.role === 'USER' || m.role === 'ASSISTANT') && (m.content || '').trim().length > 0)
+      .map(m => ({ role: m.role, content: m.content }));
+    if (history.length === 0) {
+      if (manual) {
+        this.addSystemNotice('Nothing to compact yet — send a few messages first.');
+      }
+      return;
+    }
+
+    this.isCompacting = true;
+    this.cdr.markForCheck();
+    try {
+      const result = await firstValueFrom(this.agentChatService.compactChat(agent.name, history));
+      if (result?.compacted && result.compactedHistory && result.compactedHistory.length > 0) {
+        this.applyCompactedHistory(session, result);
+        this.addCompactionNotice({
+          tokensBefore: result.tokensBefore || 0,
+          tokensAfter: result.tokensAfter || 0,
+          contextWindow: result.contextWindow || 0,
+          model: result.model || agent.name,
+          summary: result.summary,
+          usedFallback: result.usedFallback
+        });
+      } else if (manual) {
+        this.addSystemNotice('Nothing to compact — the conversation already fits the context window.');
+      }
+    } catch (error: unknown) {
+      if (manual) {
+        this.addSystemNotice('⚠️ Compaction failed: '
+          + (error instanceof Error ? error.message : 'backend unavailable'));
+      }
+    } finally {
+      this.isCompacting = false;
+      this.cdr.markForCheck();
+    }
+  }
+
+  /** Adopt the compacted history as the wire session the next requests are built from. */
+  private applyCompactedHistory(session: LocalAgentSession, result: CompactChatResponse): void {
+    session.messages = (result.compactedHistory || []).map(entry => ({
+      id: this.generateId(),
+      sessionId: session.id,
+      role: (entry.role || 'ASSISTANT').toUpperCase() === 'USER' ? 'USER' as const : 'ASSISTANT' as const,
+      content: entry.content,
+      timestamp: new Date().toISOString(),
+      streaming: false
+    }));
+  }
+
+  /** Push an informational system message into the visible transcript. */
+  private addSystemNotice(content: string): void {
+    this.messages.push({
+      id: this.generateId(),
+      role: 'system',
+      kind: 'notice',
+      content,
+      timestamp: new Date()
+    });
+    this.updateCurrentSession();
+    this.shouldScrollToBottom = true;
+    this.cdr.markForCheck();
+  }
+
+  /**
+   * Push a compaction divider into the transcript. Rendered as a full-width in-flow
+   * banner (not a chat bubble) with the token math and an expandable "summary sent to
+   * the model" — the visible indication that compaction happened at this point.
+   */
+  private addCompactionNotice(info: NonNullable<UnifiedMessage['compaction']>): void {
+    this.messages.push({
+      id: this.generateId(),
+      role: 'system',
+      kind: 'compaction',
+      compaction: info,
+      // Plain-text fallback for copy/export and older renderers.
+      content: `Context compacted: ~${this.formatTokenCount(info.tokensBefore)} → `
+        + `~${this.formatTokenCount(info.tokensAfter)} tokens`
+        + (info.model ? ` (${info.model})` : ''),
+      timestamp: new Date()
+    });
+    this.updateCurrentSession();
+    this.shouldScrollToBottom = true;
+    this.cdr.markForCheck();
+  }
+
+  private loadAgentCapabilities(agent: AgentProvider): void {
+    if (agent.agentType === 'HARNESS') {
+      this.agentSupportsVision = agent.supportsVision === true;
+      this.cdr.markForCheck();
+      return;
+    }
+    if (agent.agentType !== 'API') {
+      // CLI agents (claude, codex) handle vision natively via passthrough
+      this.agentSupportsVision = true;
+      this.cdr.markForCheck();
+      return;
+    }
+    this.http.get<any>(`${this.modelContextService.backendUrl}/agents/api-config/${encodeURIComponent(agent.name)}/capabilities`)
+      .subscribe({
+        next: (caps) => {
+          this.agentSupportsVision = caps.supportsVision === true;
+          this.cdr.markForCheck();
+        },
+        error: () => {
+          this.agentSupportsVision = false;
+          this.cdr.markForCheck();
+        }
+      });
+  }
+
+  onSkipPermissionsChange(): void {
+    if (this.selectedAgent) {
+      if (this.selectedAgent.agentType === 'HARNESS') {
+        this.selectedAgent.skipPermissions = this.skipPermissions;
+        this.saveSessions();
+        return;
+      }
+      this.agentService.updateSkipPermissions(this.selectedAgent.name, this.skipPermissions)
+        .subscribe({
+          next: () => {
+            if (this.selectedAgent) {
+              this.selectedAgent.skipPermissions = this.skipPermissions;
+            }
+          },
+          error: (err: any) => {
+        console.error('Failed to persist skipPermissions:', err);
+        this.snackBar.open('Failed to save permission setting', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+      }
+        });
+    }
+  }
+
+  getAgentIcon(agentName: string): string {
+    const icons: { [key: string]: string } = {
+      'claude': '🤖',
+      'claude-cli': '🤖',
+      'codex': '💻',
+      'codex-cli': '💻',
+      'gemini': '✨',
+      'gemini-cli': '✨',
+      'coder': '🛠️',
+      'crawler': '🕸️',
+      'planner': '🧭'
+    };
+    // For API agents, use a different icon
+    const agent = this.agents.find(a => a.name === agentName);
+    if (agent?.agentType === 'API') {
+      return '🌐';
+    }
+    return icons[agentName] || '🔧';
+  }
+
+  getAvailableAgentCount(): number {
+    return this.agents.filter(a => a.available).length;
+  }
+
+  isApiAgent(agent: AgentProvider | null): boolean {
+    return agent?.agentType === 'API';
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // API AGENT CONFIGURATION
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  toggleApiAgentConfig(): void {
+    this.showApiAgentConfig = !this.showApiAgentConfig;
+    if (!this.showApiAgentConfig) {
+      this.resetApiAgentForm();
+    }
+    this.cdr.detectChanges();
+  }
+
+  resetApiAgentForm(): void {
+    this.apiAgentName = '';
+    this.apiAgentDisplayName = '';
+    this.apiAgentEndpointUrl = '';
+    this.apiAgentApiKey = '';
+    this.apiAgentModelName = '';
+    this.apiAgentTemperature = DEFAULT_API_AGENT_TEMPERATURE;
+    this.apiAgentMaxTokens = DEFAULT_API_AGENT_MAX_TOKENS;
+    this.apiAgentTestResult = '';
+    this.editingApiAgentName = null;
+  }
+
+  editApiAgent(agent: AgentProvider): void {
+    this.showApiAgentConfig = true;
+    this.editingApiAgentName = agent.name;
+    this.apiAgentName = agent.name;
+    this.apiAgentDisplayName = agent.displayName;
+    this.apiAgentEndpointUrl = agent.endpointUrl || '';
+    this.apiAgentApiKey = ''; // Don't show masked key
+    this.apiAgentModelName = agent.modelName || '';
+    this.apiAgentTemperature = agent.temperature ?? DEFAULT_API_AGENT_TEMPERATURE;
+    this.apiAgentMaxTokens = agent.maxTokens ?? DEFAULT_API_AGENT_MAX_TOKENS;
+    this.apiAgentTestResult = '';
+    this.cdr.markForCheck();
+  }
+
+  saveApiAgent(): void {
+    if (!this.apiAgentName || !this.apiAgentEndpointUrl || !this.apiAgentModelName) {
+      this.apiAgentTestResult = 'Name, endpoint URL, and model name are required.';
+      this.cdr.markForCheck();
+      return;
+    }
+
+    this.apiAgentSaving = true;
+    const config: ApiAgentConfigRequest = {
+      name: this.apiAgentName,
+      displayName: this.apiAgentDisplayName || this.apiAgentName,
+      endpointUrl: this.apiAgentEndpointUrl,
+      apiKey: this.apiAgentApiKey || undefined,
+      modelName: this.apiAgentModelName,
+      temperature: this.apiAgentTemperature,
+      maxTokens: this.apiAgentMaxTokens
+    };
+
+    const obs = this.editingApiAgentName
+      ? this.agentService.updateApiAgentConfig(this.editingApiAgentName, config)
+      : this.agentService.addApiAgentConfig(config);
+
+    obs.subscribe({
+      next: (result: any) => {
+        this.apiAgentSaving = false;
+        this.apiAgentTestResult = result.message || 'Saved successfully';
+        this.resetApiAgentForm();
+        this.showApiAgentConfig = false;
+        this.refreshAgents();
+        this.cdr.markForCheck();
+      },
+      error: (err: any) => {
+        this.apiAgentSaving = false;
+        this.apiAgentTestResult = 'Error: ' + (err.error?.error || err.message || 'Failed to save');
+        this.snackBar.open('Failed to save API agent', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  deleteApiAgent(agent: AgentProvider): void {
+    if (!confirm(`Remove API agent "${agent.displayName}"?`)) return;
+
+    this.agentService.deleteApiAgentConfig(agent.name).subscribe({
+      next: () => {
+        if (this.selectedAgent?.name === agent.name) {
+          this.selectedAgent = null;
+        }
+        this.refreshAgents();
+      },
+      error: (err: any) => {
+        console.error('Failed to delete API agent:', err);
+      }
+    });
+  }
+
+  testApiEndpoint(): void {
+    if (!this.apiAgentEndpointUrl) {
+      this.apiAgentTestResult = 'Enter an endpoint URL first.';
+      this.cdr.markForCheck();
+      return;
+    }
+
+    this.apiAgentTestLoading = true;
+    this.apiAgentTestResult = 'Testing...';
+    this.cdr.markForCheck();
+
+    this.agentService.testApiEndpoint({
+      endpointUrl: this.apiAgentEndpointUrl,
+      apiKey: this.apiAgentApiKey || undefined
+    }).subscribe({
+      next: (result: any) => {
+        this.apiAgentTestLoading = false;
+        if (result.reachable) {
+          const models = result.models ? result.models.slice(0, 5).join(', ') : '';
+          this.apiAgentTestResult = 'Connected! ' + (models ? 'Models: ' + models : '');
+        } else {
+          this.apiAgentTestResult = 'Failed: ' + (result.error || 'Endpoint not reachable');
+        }
+        this.cdr.markForCheck();
+      },
+      error: (err: any) => {
+        this.apiAgentTestLoading = false;
+        this.apiAgentTestResult = 'Error: ' + (err.message || 'Connection failed');
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // FOLDER SERVICE
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  private loadFolders(): void {
+    this.foldersLoading = true;
+    this.cdr.markForCheck();
+
+    this.folderService.getFolders().subscribe({
+      next: (folders) => {
+        this.folders = folders;
+        this.foldersLoading = false;
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.foldersLoading = false;
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  toggleFolderSidebar(): void {
+    if (this.managedEmbedding) return;
+    this.showFolderSidebar = !this.showFolderSidebar;
+    this.cdr.detectChanges();
+  }
+
+  onFolderSelected(folder: ChatFolder | null): void {
+    if (this.managedEmbedding) return;
+    this.selectedFolder = folder;
+    this.folderService.selectFolder(folder);
+    this.cdr.markForCheck();
+  }
+
+  clearFolderSelection(): void {
+    if (this.managedEmbedding) return;
+    this.selectedFolder = null;
+    this.folderService.clearSelection();
+    this.cdr.markForCheck();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // CLI TRANSCRIPT INTEGRATION
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  switchSidebarTab(tab: 'app' | 'cli'): void {
+    this.sidebarTab = tab;
+    if (tab === 'cli' && this.cliSessions.length === 0) {
+      this.loadCliSessions();
+      this.loadCliSources();
+    }
+    this.cdr.markForCheck();
+  }
+
+  loadCliSources(): void {
+    this.cliTranscriptService.discoverSources().subscribe({
+      next: (sources) => {
+        this.cliSources = sources;
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.cliSources = {};
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  loadCliSessions(): void {
+    this.cliLoading = true;
+    this.cdr.markForCheck();
+
+    this.cliTranscriptService.listSessions(this.cliSourceFilter).subscribe({
+      next: (sessions) => {
+        this.cliSessions = sessions;
+        this.cliLoading = false;
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.cliSessions = [];
+        this.cliLoading = false;
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  onCliSourceFilterChange(source: string): void {
+    this.cliSourceFilter = source;
+    this.loadCliSessions();
+  }
+
+  previewCliSession(session: CliSessionSummary): void {
+    this.cliPreviewLoading = true;
+    this.cliPreview = null;
+    this.cdr.markForCheck();
+
+    this.cliTranscriptService.getTranscript(session.sessionId, session.source).subscribe({
+      next: (detail) => {
+        this.cliPreview = detail;
+        this.cliPreviewLoading = false;
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.cliPreviewLoading = false;
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  importCliSession(session: CliSessionSummary): void {
+    this.cliImporting = session.sessionId;
+    this.cdr.markForCheck();
+
+    this.cliTranscriptService.importTranscript(session.sessionId, session.source).subscribe({
+      next: (imported) => {
+        this.cliImporting = null;
+        // Load the imported session into the main chat
+        this.loadCliSessions(); // Refresh CLI list
+        // Switch to app tab to see the imported session
+        this.sidebarTab = 'app';
+        this.loadSessions();
+        this.cdr.markForCheck();
+      },
+      error: (err) => {
+        this.cliImporting = null;
+        const errorMsg = err?.error?.error || 'Import failed';
+        console.error('CLI import failed:', errorMsg);
+        this.snackBar.open('Import failed: ' + errorMsg, 'Dismiss', { duration: IMPORT_ERROR_SNACKBAR_DURATION_MS });
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  loadCliTranscriptIntoChat(detail: CliTranscriptDetail): void {
+    if (this.lifecycleBusy) return;
+    // Create a new session from the CLI transcript
+    this.newChat();
+    if (this.currentSession) {
+      this.currentSession.name = detail.title || 'Imported: ' + detail.source;
+    }
+
+    // Load turns as messages
+    for (const turn of detail.turns) {
+      const msg: UnifiedMessage = {
+        id: 'cli-' + Math.random().toString(36).substring(2),
+        role: turn.role === 'user' ? 'user' : 'assistant',
+        content: turn.content,
+        timestamp: new Date()
+      };
+      this.messages.push(msg);
+    }
+
+    this.sidebarTab = 'app';
+    this.shouldScrollToBottom = true;
+    this.cdr.markForCheck();
+  }
+
+  exportCurrentSession(): void {
+    if (!this.currentSession) return;
+
+    // Try to find a backend session ID. If the current session is stored in the backend, use that.
+    // Otherwise, we need to save it first.
+    const sessionId = this.currentSession.id;
+
+    // Save current messages to backend first, then export
+    this.chatHistoryService.createSession(this.currentSession.name || 'Exported Chat').subscribe({
+      next: (created) => {
+        // The export API has no command metadata; omit command-only entries so
+        // reimporting this transcript cannot turn command text into model context.
+        const addMessages = this.messages.filter(msg => !msg.commandOnly).map(msg =>
+          this.chatHistoryService.addMessage(created.sessionId, {
+            role: msg.role === 'user' ? 'USER' : msg.role === 'assistant' ? 'ASSISTANT' : 'SYSTEM',
+            content: msg.content
+          }).toPromise()
+        );
+
+        Promise.all(addMessages).then(() => {
+          // Now export
+          this.cliTranscriptService.exportSession(created.sessionId).subscribe({
+            next: (result) => {
+              console.log('Exported to:', result.transcriptPath);
+              this.cdr.markForCheck();
+            },
+            error: (err) => {
+              console.error('Export failed:', err);
+            }
+          });
+        });
+      },
+      error: (err) => {
+        console.error('Failed to save session for export:', err);
+      }
+    });
+  }
+
+  getEffectiveSource(session: ChatSession): string | undefined {
+    return session.source || this.agentNameToSource(session.agentName);
+  }
+
+  getSourceDisplayName(source: string): string {
+    switch (source) {
+      case 'kompile': return 'Kompile';
+      case 'claude-code': return 'Claude';
+      case 'opencode': return 'OpenCode';
+      case 'codex': return 'Codex';
+      case 'qwen': return 'Qwen';
+      case 'gemini': return 'Gemini';
+      case 'pi': return 'Pi';
+      default: return source;
+    }
+  }
+
+  getSourceColor(source: string): string {
+    switch (source) {
+      case 'kompile': return '#4CAF50';
+      case 'claude-code': return '#D97706';
+      case 'opencode': return '#2196F3';
+      case 'codex': return '#9C27B0';
+      case 'qwen': return '#F44336';
+      case 'gemini': return '#1A73E8';
+      case 'pi': return '#FF6F00';
+      default: return '#757575';
+    }
+  }
+
+  formatCliDate(timestamp: number): string {
+    if (!timestamp) return '';
+    const date = new Date(timestamp);
+    const now = new Date();
+    const diffMs = now.getTime() - date.getTime();
+    const diffDays = Math.floor(diffMs / MILLISECONDS_PER_DAY);
+
+    if (diffDays === 0) return 'Today';
+    if (diffDays === 1) return 'Yesterday';
+    if (diffDays < DAYS_PER_WEEK) return diffDays + 'd ago';
+    return date.toLocaleDateString();
+  }
+
+  closeCliPreview(): void {
+    this.cliPreview = null;
+    this.cdr.markForCheck();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // ATTACHMENT HANDLING
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  @ViewChild('fileInput') private fileInput!: ElementRef<HTMLInputElement>;
+
+  onAttachClick(): void {
+    this.fileInput?.nativeElement?.click();
+  }
+
+  onFileSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    if (input.files) {
+      this.processFiles(Array.from(input.files));
+      input.value = ''; // reset so same file can be re-selected
+    }
+  }
+
+  onDragOver(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    this.isDragOver = true;
+  }
+
+  onDragLeave(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    this.isDragOver = false;
+  }
+
+  onDrop(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    this.isDragOver = false;
+    if (event.dataTransfer?.files) {
+      this.processFiles(Array.from(event.dataTransfer.files));
+    }
+  }
+
+  onPaste(event: ClipboardEvent): void {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind === 'file') {
+        const file = items[i].getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length > 0) {
+      this.processFiles(files);
+    }
+  }
+
+  private processFiles(files: File[]): void {
+    let reservedCount = this.pendingAttachments.length;
+    let reservedBytes = this.pendingAttachments.reduce(
+      (total, attachment) => total + (attachment.size || 0), 0);
+
+    for (const file of files) {
+      if (reservedCount >= MAX_ATTACHMENTS_PER_TURN) {
+        this.snackBar.open(`A chat turn may include at most ${MAX_ATTACHMENTS_PER_TURN} attachments`, 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+        break;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        this.snackBar.open(`${file.name} exceeds the ${MAX_ATTACHMENT_MIB} MiB attachment limit`, 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+        continue;
+      }
+      if (reservedBytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+        this.snackBar.open(`Attachments exceed the ${MAX_TOTAL_ATTACHMENT_MIB} MiB total limit`, 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+        break;
+      }
+
+      const lowerName = file.name.toLowerCase();
+      // The CLI's attachment loader decides every route's types by extension: its four image
+      // types go as images, an SVG is XML text, and any other image is refused.
+      const imageExtension = UnifiedChatComponent.IMAGE_EXTENSIONS.get(file.type);
+      const isImage = imageExtension !== undefined;
+      const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
+      const isText = file.type.startsWith('text/') || file.type === 'image/svg+xml' ||
+        /\.(txt|md|markdown|json|jsonl|csv|tsv|xml|svg|ya?ml|log|properties|ini|java|kt|py|ts|tsx|js|jsx|html|css|scss|sql|sh|c|cc|cpp|cu|cuh|h|hpp|rs|go|toml|gradle)$/i.test(lowerName);
+      if (!isImage && !isText && file.type.startsWith('image/')) {
+        this.snackBar.open(
+          `${file.name} is not a supported image type (attach PNG, JPEG, GIF or WebP)`,
+          'Dismiss',
+          { duration: ERROR_SNACKBAR_DURATION_MS });
+        continue;
+      }
+      if (!isImage && !isPdf && !isText) {
+        this.snackBar.open(
+          `${file.name} is not a supported image, PDF, or text file`,
+          'Dismiss',
+          { duration: ERROR_SNACKBAR_DURATION_MS });
+        continue;
+      }
+      if (isImage && !this.agentSupportsVision) {
+        this.snackBar.open(
+          'The active CLI provider does not accept image attachments',
+          'Dismiss',
+          { duration: ERROR_SNACKBAR_DURATION_MS });
+        continue;
+      }
+
+      reservedCount++;
+      reservedBytes += file.size;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const attachment: MessageAttachment = {
+          // A pasted or dragged image can arrive without its extension, which would make
+          // the CLI send it as an opaque file.
+          filename: isImage && !/\.(png|jpe?g|gif|webp)$/i.test(file.name)
+            ? `${file.name}.${imageExtension}` : file.name,
+          mimeType: file.type || 'application/octet-stream',
+          isImage,
+          size: file.size
+        };
+        if (isImage || isPdf) {
+          const dataUrl = reader.result as string;
+          attachment.base64Data = dataUrl.split(',')[1];
+          if (isImage) attachment.previewUrl = dataUrl;
+        } else {
+          attachment.textContent = reader.result as string;
+        }
+        this.pendingAttachments.push(attachment);
+        this.cdr.markForCheck();
+      };
+      reader.onerror = () => {
+        this.snackBar.open(`Could not read ${file.name}`, 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+      };
+      if (isImage || isPdf) {
+        reader.readAsDataURL(file);
+      } else {
+        reader.readAsText(file);
+      }
+    }
+  }
+
+  removeAttachment(index: number): void {
+    this.pendingAttachments.splice(index, 1);
+    this.cdr.markForCheck();
+  }
+
+  hasImageAttachments(): boolean {
+    return this.pendingAttachments.some(a => a.isImage);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // UI HELPERS
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  toggleSettings(): void {
+    if (this.managedEmbedding) return;
+    this.showSettings = !this.showSettings;
+    this.cdr.detectChanges();
+  }
+
+  toggleHistorySidebar(): void {
+    this.showHistorySidebar = !this.showHistorySidebar;
+    this.cdr.detectChanges();
+  }
+
+  toggleShowArchived(): void {
+    this.showArchivedChats = !this.showArchivedChats;
+    this.cdr.detectChanges();
+  }
+
+  toggleDocuments(message: UnifiedMessage): void {
+    message.documentsExpanded = !message.documentsExpanded;
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Build a Citation from a RetrievedDocument when doc.citation is absent.
+   * Maps sourceId/pageNumber/chunkIndex/metadata onto the Citation shape.
+   */
+  toCitation(doc: RetrievedDocument): Citation {
+    return {
+      sourceId: doc.sourceId,
+      pageNumber: doc.pageNumber,
+      chunkIndex: doc.chunkIndex,
+      ...(doc.metadata ? { provenance: doc.metadata } : {})
+    };
+  }
+
+  toggleQueryInfo(message: UnifiedMessage): void {
+    if (message.queryInfo) {
+      message.queryInfo.expanded = !message.queryInfo.expanded;
+    }
+  }
+
+  toggleSources(message: UnifiedMessage): void {
+    message._sourcesExpanded = !message._sourcesExpanded;
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Navigate to a source document (opens in document manager or new tab)
+   * @param source The source object with document information
+   */
+  navigateToSource(source: any): void {
+    if (source?.documentId) {
+      // Emit event to parent for document navigation or open in new tab
+      const url = `/api/documents/${source.documentId}`;
+      window.open(url, '_blank');
+    } else if (source?.sourceUrl) {
+      window.open(source.sourceUrl, '_blank');
+    } else if (source?.sourceName) {
+      // Search for document by name as fallback
+      console.log('Navigate to source:', source.sourceName);
+    }
+    this.cdr.markForCheck();
+  }
+
+  /**
+   * Scroll to a specific source in the expanded sources section
+   * @param message The message containing sources
+   * @param sourceIndex The index of the source to scroll to
+   */
+  scrollToSource(message: UnifiedMessage, sourceIndex: number): void {
+    // First expand sources if collapsed
+    if (!message._sourcesExpanded) {
+      message._sourcesExpanded = true;
+      this.cdr.markForCheck();
+    }
+
+    // Highlight the source briefly
+    if (message.sources && message.sources[sourceIndex]) {
+      message.sources[sourceIndex]._highlighted = true;
+      this.cdr.markForCheck();
+
+      // Remove highlight after animation
+      setTimeout(() => {
+        if (message.sources && message.sources[sourceIndex]) {
+          message.sources[sourceIndex]._highlighted = false;
+          this.cdr.markForCheck();
+        }
+      }, SOURCE_HIGHLIGHT_DURATION_MS);
+    }
+  }
+
+  /**
+   * Check if message content contains source references like [1], [2]
+   * @param content The message content
+   * @returns True if content has source references
+   */
+  hasSourceReferences(content: string): boolean {
+    return /\[\d+\]/.test(content);
+  }
+
+  /**
+   * Get source reference indices from message content
+   * @param content The message content
+   * @returns Array of source indices found in content
+   */
+  getSourceIndices(content: string): number[] {
+    const matches = content.match(/\[(\d+)\]/g) || [];
+    return [...new Set(matches.map(m => parseInt(m.replace(/[\[\]]/g, ''), 10)))];
+  }
+
+  /**
+   * Copy source content to clipboard
+   * @param source The source to copy
+   * @param event Click event to stop propagation
+   */
+  copySourceContent(source: any, event: Event): void {
+    event.stopPropagation();
+    const content = source.content || source.preview || '';
+    const sourceName = source.sourceName || 'Source';
+    const fullText = `Source: ${sourceName}\n\n${content}`;
+
+    navigator.clipboard.writeText(fullText).then(() => {
+      source._copied = true;
+      this.cdr.markForCheck();
+      setTimeout(() => {
+        source._copied = false;
+        this.cdr.markForCheck();
+      }, COPY_FEEDBACK_DURATION_MS);
+    }).catch(err => {
+      console.error('Failed to copy source:', err);
+    });
+  }
+
+  /**
+   * Open source in knowledge graph view, navigating to /knowledge-graph with the node
+   * highlighted.  nodeId takes priority; falls back to documentId as a graph node lookup key.
+   * @param source The source to view in graph
+   */
+  viewSourceInGraph(source: any): void {
+    const nodeId = source?.nodeId || source?.documentId;
+    if (nodeId) {
+      this.router.navigate(['/knowledge-graph'], { queryParams: { nodeId } });
+    }
+  }
+
+  /**
+   * Transform message content to include clickable source reference links
+   * Converts [1], [2], etc. into clickable spans that highlight the corresponding source
+   * @param message The message containing content and sources
+   * @returns SafeHtml with clickable source references
+   */
+  getContentWithSourceLinks(message: UnifiedMessage): SafeHtml {
+    if (!message.sources || message.sources.length === 0 || !message.content) {
+      return this.getRenderedMarkdown(message);
+    }
+
+    // Render markdown first, then inject source reference links
+    let content = this.markdownRenderer.renderMarkdown(message.content);
+
+    // Replace [n] patterns with clickable links (1-indexed)
+    content = content.replace(/\[(\d+)\]/g, (match, num) => {
+      const index = parseInt(num, 10) - 1; // Convert to 0-indexed
+      if (index >= 0 && index < message.sources!.length) {
+        const source = message.sources![index];
+        const tooltip = source.sourceName || `Source ${index + 1}`;
+        return `<span class="source-ref-link" data-message-id="${message.id}" data-source-index="${index}" title="${this.escapeHtml(tooltip)}">[${num}]</span>`;
+      }
+      return match; // Return unchanged if index is out of bounds
+    });
+
+    return this.markdownRenderer.sanitizeAndTrust(content);
+  }
+
+  /**
+   * Escape HTML special characters to prevent XSS
+   * @param text The text to escape
+   * @returns Escaped text safe for innerHTML
+   */
+  private escapeHtml(text: string): string {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  /**
+   * Check if message has source references that can be linked
+   * @param message The message to check
+   * @returns True if message has both content with [n] references and sources
+   */
+  hasLinkableSourceRefs(message: UnifiedMessage): boolean {
+    if (!message.content || !message.sources || message.sources.length === 0) {
+      return false;
+    }
+    return /\[\d+\]/.test(message.content);
+  }
+
+  /**
+   * Check if message content contains tool use blocks or thinking tags from CLI transcripts.
+   */
+  hasToolBlocks(message: UnifiedMessage): boolean {
+    if (!message.content) return false;
+    return /\[tool:[^\]]+\]/.test(message.content) || /<thinking>/.test(message.content);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // MARKDOWN RENDERING
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  // Keep only the latest content per message, including during streaming.
+  private renderedMarkdownCache = new Map<string, { content: string; html: SafeHtml }>();
+  private segmentCache = new Map<string, { content: string; isStreaming: boolean; toolUses?: ToolUseEvent[]; segments: MessageSegment[] }>();
+
+  getRenderedMarkdown(message: UnifiedMessage): SafeHtml {
+    const content = message.content || '';
+    const cached = this.renderedMarkdownCache.get(message.id);
+    // Plain markdown rendering does not depend on stream state.
+    if (cached?.content === content) return cached.html;
+    const html = this.markdownRenderer.renderMarkdownSafe(content);
+    this.cacheLatest(this.renderedMarkdownCache, message.id, { content, html });
+    return html;
+  }
+
+  getMessageSegments(message: UnifiedMessage): MessageSegment[] {
+    const content = message.content || '';
+    const isStreaming = !!message.isStreaming;
+    // Only harness calls carry a status; other lanes echo their calls into the answer text.
+    const calls = message.toolUses?.some(call => call.status) ? message.toolUses : undefined;
+    const cached = this.segmentCache.get(message.id);
+    if (cached?.content === content && cached.isStreaming === isStreaming && cached.toolUses === calls) {
+      return cached.segments;
+    }
+
+    const segments = calls ? this.interleaveToolCalls(content, calls, isStreaming)
+      : this.markdownRenderer.parseMessageSegments(content, isStreaming);
+    // Appending a chunk need not re-render earlier text/thinking blocks. Reuse
+    // their SafeHtml too, so Angular does not replace unchanged innerHTML nodes.
+    segments.forEach((segment, index) => {
+      const previous = cached?.segments[index];
+      if (previous?.type === segment.type && previous.content === segment.content) {
+        segment.renderedContent = previous.renderedContent;
+      }
+    });
+    this.renderSegments(segments);
+    this.cacheLatest(this.segmentCache, message.id, { content, isStreaming, toolUses: calls, segments });
+    return segments;
+  }
+
+  /**
+   * The answer with each harness tool call's card at the point in the text where it ran, as the
+   * CLI prints the call's row between the text before and after it. Offsets count answer text
+   * only, so a leading reasoning block stays above every card.
+   */
+  private interleaveToolCalls(content: string, calls: ToolUseEvent[], isStreaming: boolean): MessageSegment[] {
+    let answerStart = 0;
+    if (content.startsWith('<thinking>')) {
+      const close = content.indexOf('</thinking>');
+      answerStart = close < 0 ? content.length : close + '</thinking>'.length;
+      if (content.startsWith('\n\n', answerStart)) answerStart += 2;
+    }
+    const answer = content.substring(answerStart);
+    const segments = this.markdownRenderer.parseMessageSegments(content.substring(0, answerStart), isStreaming);
+    let cursor = 0;
+    const unique: ToolUseEvent[] = [];
+    const positions = new Map<string, number>();
+    for (const call of calls) {
+      const previous = call.callId ? positions.get(call.callId) : undefined;
+      if (previous === undefined) {
+        if (call.callId) positions.set(call.callId, unique.length);
+        unique.push(call);
+      } else if (call.status === 'completed') {
+        unique[previous] = { ...call, textOffset: unique[previous].textOffset ?? call.textOffset };
+      }
+    }
+    unique.map((call, index) => ({ call, index, at: Math.min(Math.max(call.textOffset ?? answer.length, 0), answer.length) }))
+      .sort((a, b) => a.at - b.at || a.index - b.index)
+      .forEach(({ call, at }) => {
+        segments.push(...this.markdownRenderer.parseMessageSegments(answer.substring(cursor, at), false));
+        segments.push({ type: 'tool_call', content: '', toolCall: this.toolCallView(call, isStreaming) });
+        cursor = at;
+      });
+    segments.push(...this.markdownRenderer.parseMessageSegments(answer.substring(cursor), isStreaming));
+    return segments;
+  }
+
+  /** Tool call views by event: a completed call's highlighted sections render once. */
+  private toolCallViews = new WeakMap<ToolUseEvent, ToolCallView>();
+
+  private toolCallView(call: ToolUseEvent, isStreaming: boolean): ToolCallView {
+    const cached = this.toolCallViews.get(call);
+    // A call still open when its run stops renders as stopped, not running.
+    if (cached && (cached.state === 'running') === (call.status !== 'completed' && isStreaming)) return cached;
+    const view = this.markdownRenderer.renderToolCall(call, isStreaming, this.hostContext
+      ? { sessionId: this.hostContext.chat.id, registrations: this.presentationRegistrations } : undefined);
+    this.toolCallViews.set(call, view);
+    return view;
+  }
+
+  private cacheLatest<T>(cache: Map<string, T>, id: string, value: T): void {
+    cache.delete(id);
+    cache.set(id, value);
+    if (cache.size > MAX_RENDER_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+
+  // Segment positions/types stay stable as a stream grows. Content is not an
+  // identity: using it would recreate the view on every token.
+  trackBySegment(index: number, segment: MessageSegment): string {
+    return `${index}:${segment.type}`;
+  }
+
+  /**
+   * Pre-render text/thinking segments to sanitized HTML once and store the
+   * result on the segment. The chat re-renders frequently (a 2s sync poll plus
+   * streaming updates); running marked + highlight.js for every segment on
+   * every change-detection pass was the main cause of multi-second chat loads.
+   */
+  private renderSegments(segments: MessageSegment[]): void {
+    for (const segment of segments) {
+      if (segment.renderedContent === undefined &&
+          (segment.type === 'text' || segment.type === 'thinking')) {
+        segment.renderedContent = this.markdownRenderer.renderMarkdownSafe(segment.content);
+      }
+    }
+  }
+
+  /**
+   * trackBy for the message list. Without a stable identity Angular tears down
+   * and rebuilds every message row (and its rendered markdown) whenever the
+   * `messages` array is reassigned, e.g. on session load.
+   */
+  trackByMessageId(_index: number, message: UnifiedMessage): string {
+    return message.id;
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // CLI command selection (Session Configuration modal in the settings sidebar)
+  // ═════════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Menu selection sends the raw CLI form through the SAME sendMessage path —
+   * no separate command channel, no client-side parsing. The CLI re-resolves,
+   * validates, and persists the id; the outcome streams to the modal bus.
+   */
+  selectModel(modelId: string): void {
+    if (this.transcriptReadOnly || this.lifecycleBusy) return;
+    // Header selection must not consume an unfinished composer draft or its files.
+    const draft = this.userInput;
+    const attachments = this.pendingAttachments;
+    this.pendingAttachments = [];
+    this.selectCliCommand('/model', modelId);
+    this.userInput = draft;
+    this.pendingAttachments = attachments;
+  }
+
+  selectThinking(value: string): void {
+    if (this.transcriptReadOnly || this.lifecycleBusy) return;
+    const draft = this.userInput;
+    const attachments = this.pendingAttachments;
+    this.pendingAttachments = [];
+    this.selectCliCommand('/thinking', value || 'default');
+    this.userInput = draft;
+    this.pendingAttachments = attachments;
+  }
+
+  get modelSelectorOutcome(): CommandOutcome | null {
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const outcome = this.messages[i].commandOutcome;
+      if (outcome && (outcome.data?.menu === 'model' || outcome.data?.menu === 'thinking'
+        || ['/model', '/thinking'].includes(outcome.command?.split(/\s+/)[0] || ''))) return outcome;
+    }
+    return null;
+  }
+
+  /**
+   * Role selection sends the raw CLI form through the same path as /model:
+   * the CLI re-resolves against its role roster, validates, and persists the
+   * choice durably for this session id + working directory.
+   */
+  selectRole(roleName: string): void {
+    this.selectCliCommand('/role', roleName);
+  }
+
+  /**
+   * Fast-mode toggle sends the raw CLI form; the CLI validates eligibility
+   * against the same provider capability table and persists the toggle.
+   */
+  toggleFastMode(enabled: boolean): void {
+    this.selectCliCommand('/fast', enabled ? 'on' : 'off');
+  }
+
+  /**
+   * Ultracode toggle sends the raw CLI form; the CLI gates it on the Claude
+   * Code route and persists the toggle the same way as /fast.
+   */
+  toggleUltracode(enabled: boolean): void {
+    this.selectCliCommand('/ultracode', enabled ? 'on' : 'off');
+  }
+
+  /** Shared guard + send path for every CLI menu selection (model/role/fast/ultracode). */
+  private selectCliCommand(command: string, argument: string): void {
+    if (!argument || this.isStreaming || this.isLoading) return;
+    this.userInput = command + ' ' + argument;
+    this.sendMessage();
+  }
+
+  /**
+   * Vendor account usage, requested through the same CLI /usage command the
+   * terminal runs. It never enters the composer: the draft and attachments stay
+   * exactly as the user left them.
+   */
+  vendorUsage: { command: string; text: string; ok: boolean } | null = null;
+  vendorUsageLoading = false;
+
+  showVendorUsage(): void {
+    if (this.vendorUsageLoading || this.transcriptReadOnly || this.lifecycleBusy && !this.isStreaming) return;
+    const revision = this.lifecycleRevision;
+    this.vendorUsageLoading = true;
+    this.vendorUsage = null;
+    // Send untouched, so the CLI resolves the current account and reports its
+    // own errors. The draft is restored afterwards for a failed lookup only
+    // when sendMessage() left it behind.
+    const draft = this.userInput;
+    const attachments = this.pendingAttachments;
+    this.pendingAttachments = [];
+    this.userInput = '/usage';
+    try {
+      this.sendMessage();
+    } finally {
+      this.pendingAttachments = attachments;
+      this.userInput = draft;
+    }
+    if (this.liveControlsReady && this.isStreaming) return; // reply arrives via applyCommandReply
+    // Between runs /usage resolves as a command-only turn.
+    const poll = window.setInterval(() => {
+      if (this.harnessViewDestroyed || revision !== this.lifecycleRevision) { window.clearInterval(poll); this.vendorUsageLoading = false; this.cdr.markForCheck(); return; }
+      const outcome = this.latestUsageOutcome();
+      if (outcome) {
+        window.clearInterval(poll);
+        this.vendorUsage = { command: '/usage', text: outcome.text ?? '', ok: outcome.ok };
+        this.vendorUsageLoading = false;
+      }
+      this.cdr.markForCheck();
+    }, 150);
+    window.setTimeout(() => {
+      if (this.vendorUsageLoading && this.vendorUsage === null) {
+        this.vendorUsage = { command: '/usage', text: 'Vendor usage lookup did not return in time. Try again.', ok: false };
+        this.vendorUsageLoading = false;
+        this.cdr.markForCheck();
+      }
+    }, 15000);
+  }
+
+  /** Latest persisted /usage outcome for this conversation; only this session's is shown. */
+  private latestUsageOutcome(): CommandOutcome | null {
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const outcome = this.messages[i].commandOutcome;
+      if (outcome && (outcome.command === '/usage' || outcome.command?.split(/\s+/)[0] === '/usage')) return outcome;
+    }
+    return null;
+  }
+
+  readonly isCostCommand = isCostCommand;
+
+  /** A CLI /cost outcome shown in the transcript: rendered as a report, not as raw system text. */
+  isCostReport(message: UnifiedMessage): boolean {
+    return message.role === 'system' && isCostCommand(message.commandOutcome?.command);
+  }
+
+  /** Keep the visible panel in step with a second /usage typed in the composer. */
+  private trackUsageOutcomes(): void {
+    const outcome = this.latestUsageOutcome();
+    if (outcome && (!this.vendorUsage || this.vendorUsage.text !== outcome.text)) {
+      this.vendorUsage = { command: '/usage', text: outcome.text ?? '', ok: outcome.ok };
+      if (this.vendorUsageLoading) { this.vendorUsageLoading = false; }
+    }
+  }
+
+  /** Welcome action focuses the model dropdown above the conversation. */
+  openWelcomeModelPicker(): void {
+    this.modelSelector?.focus();
+  }
+
+  /**
+   * Reflect an applied CLI /model selection in the existing current-model
+   * display (the header context-usage tooltip shows the budget's model).
+   * Window/token numbers stay as last fetched until the next budget refresh.
+   */
+  private applySessionModel(model: string): void {
+    if (!model || !this.contextBudget || this.contextBudget.model === model) return;
+    this.contextBudget = { ...this.contextBudget, model };
+    this.cdr.markForCheck();
+  }
+
+  /**
+   * Latest menu snapshots per CLI menu kind, from the most recent command
+   * outcome carrying that payload. Seeds the command-config modal. Scope
+   * defaults to session when the CLI payload omits it.
+   */
+  private latestMenu(kind: 'model' | 'thinking' | 'role' | 'fast' | 'ultracode' | 'reminders' | 'loops' | 'queue' | 'continue' | 'judge',
+                     scope?: 'project'): CommandEventData | null {
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const data = this.messages[i].commandOutcome?.data;
+      if (data?.menu !== kind) continue;
+      if (scope === 'project' ? data.scope === 'project' : data.scope !== 'project') return data;
+    }
+    return null;
+  }
+
+  /**
+   * Open the session configuration modal. View-state reads only — safe to open
+   * mid-stream; the dialog's own busy() guard freezes actions while a turn runs.
+   */
+  openCommandConfig(): void {
+    if (this.managedEmbedding) return; // This generic dialog allows role/tool/workspace changes.
+    if (!this.selectedAgent) return;
+    const data: CommandConfigDialogData = {
+      modelMenu: this.latestMenu('model'),
+      roleMenu: this.latestMenu('role'),
+      fastMenu: this.latestMenu('fast'),
+      ultracodeMenu: this.latestMenu('ultracode'),
+      reminders: this.latestMenu('reminders'),
+      remindersGlobal: this.latestMenu('reminders', 'project'),
+      loops: this.latestMenu('loops'),
+      loopsGlobal: this.latestMenu('loops', 'project'),
+      queue: this.latestMenu('queue'),
+      continueMenu: this.latestMenu('continue'),
+      judgeMenu: this.latestMenu('judge'),
+      sessionId: this.currentSession?.id,
+      workingDirectory: this.agentWorkingDirectory(),
+      busy: () => this.isStreaming || this.isLoading || this.lifecycleBusy || this.transcriptReadOnly || this.isCompacting,
+      liveSession: () => this.liveControlsReady,
+      dispatch: (commandLine: string) => {
+        this.userInput = commandLine;
+        this.sendMessage();
+      },
+      selectRole: (roleName: string) => this.selectRole(roleName),
+      toggleFastMode: (enabled: boolean) => this.toggleFastMode(enabled),
+      toggleUltracode: (enabled: boolean) => this.toggleUltracode(enabled),
+      clearConversation: () => this.performConversationClear(),
+      routeUpdated: () => this.modelSelector?.refreshModels()
+    };
+    this.dialog.open(CommandConfigDialogComponent, {
+      width: '560px',
+      autoFocus: 'first-tabbable',
+      data
+    });
+  }
+
+  /** Working directory passed to chat requests (project-scoped CLI state). */
+  private agentWorkingDirectory(): string | undefined {
+    return this.hostContext?.workingDirectory || this.workingDirectory;
+  }
+  /**
+   * Header gear hook (app.component): the gear opens this dialog in place so the
+   * stream is never torn down by clicking away.
+   */
+  private registerSessionConfigOpener(): void {
+    if (this.managedEmbedding) return;
+    if (this.viewActive !== false) (window as any).__kompileOpenSessionConfig = this.sessionConfigOpener;
+  }
+
+  private unregisterSessionConfigOpener(): void {
+    if ((window as any).__kompileOpenSessionConfig === this.sessionConfigOpener)
+      delete (window as any).__kompileOpenSessionConfig;
+  }
+
+  /**
+   * Browser-side /clear hand-off: the CLI resolved the command; the browser
+   * starts a fresh chat (new session id → clean durable state on the CLI side,
+   * while queue and reminders persist by design).
+   */
+  private performConversationClear(): void {
+    this.clearOutcomeArmed = true;
+  }
+
+  // Web-supported builtins from ChatCommandCatalog, not an execution allowlist. Unknown commands and skills
+  // still go through sendMessage unchanged; the CLI owns validation and dispatch. Descriptions are the CLI's
+  // ChatCompleter text, so a command reads the same in both front ends.
+  readonly slashCommands = [
+    { command: '/help', description: 'Show help message' },
+    { command: '/usage', description: 'Show vendor account credits, usage windows and reset times' },
+    { command: '/cost', description: 'Model requests and dollar cost (or quota windows), drillable by subagents/main and agent/model/vendor/account (default 24h)' },
+    { command: '/model', description: 'Switch or show model' },
+    { command: '/role', description: 'Show or assign role' },
+    { command: '/fast', description: 'Toggle premium fast mode (supported models only)' },
+    { command: '/ultracode', description: 'Toggle Claude Code ultracode workflows (Claude Code route only)' },
+    { command: '/skills', description: 'List available skills' }
+  ];
+  // Process commands: the live harness answers them mid-run (WebHarnessControls.command); between runs the CLI
+  // answers from the processes this session's runs recorded and those other sessions share (WebCommandResolver).
+  readonly liveSlashCommands = [
+    { command: '/processes', description: 'Show processes & subagents' },
+    { command: '/activity', description: 'Show local work or the live project-agent dashboard' },
+    { command: '/process-output', description: 'View process output' },
+    { command: '/process-status', description: 'Show process or watcher status' },
+    { command: '/process-kill', description: 'Kill a running process' },
+    { command: '/process-monitors', description: 'List or cancel process monitors' },
+    { command: '/jobs', description: 'List background jobs' },
+    { command: '/jobs-remove', description: 'Remove a background job' },
+    { command: '/jobs-clear', description: 'Clear all jobs' }
+  ];
+  // Task, progress and subagent reports: web-supported in ChatCommandCatalog and answered from the CLI's own
+  // stores between runs. Autocomplete only (not welcome chips); descriptions are ChatCompleter's. Used, with the
+  // two lists above, only when the harness capabilities carry no command catalog (an older CLI).
+  readonly reportSlashCommands = [
+    { command: '/todos', description: 'Show todo list' },
+    { command: '/todos-ongoing', description: 'Show pending + in-progress tasks' },
+    { command: '/todos-completed', description: 'Show completed tasks' },
+    { command: '/todos-canceled', description: 'Show cancelled tasks' },
+    { command: '/progress-reports', description: 'Show the last n agent progress reports (default 1)' },
+    { command: '/progress-reports-subagents', description: 'Show the last n subagent progress reports (default 1)' },
+    { command: '/dashboard-tasks', description: 'Task counts, the task list and the subagent runs this chat launched' },
+    { command: '/subagents', description: 'Saved durable child conversations: saved, show <id>, resume <JSON>' },
+    { command: '/subagent-config', description: 'Configure subagent concurrency, model bans and failover' },
+    { command: '/subagent-breakdown', description: "Where a subagent's tokens came from: startup, skills, tool loads, results" },
+    { command: '/process-logs', description: 'Browse, tail, page, search, or grep managed process & runtime logs' },
+    { command: '/test-milestones', description: 'Recent session test milestones (auto capture + agent records)' }
+  ];
+  slashMenuOpen = false;
+  slashSelectedIndex = 0;
+
+  get slashSuggestions(): Array<{ command: string; description: string; subcommands?: HarnessSlashSubcommand[]; isSubcommand?: boolean; parentCommand?: string }> {
+    if (this.managedEmbedding || !this.slashMenuOpen || this.isLoading || !this.selectedAgent
+        || (this.isStreaming && !this.liveControlsReady)) return [];
+    if (/^\/[a-z-]*$/i.test(this.userInput)) {
+      const prefix = this.userInput.toLowerCase();
+      return this.slashMenuItems.filter(item => item.command.startsWith(prefix));
+    }
+    const subMatch = /^\/([a-z][a-z-]*)\s+([^\s]*)$/i.exec(this.userInput);
+    if (!subMatch) return [];
+    const cmdName = '/' + subMatch[1].toLowerCase();
+    const argPrefix = subMatch[2].toLowerCase();
+    const parent = this.slashMenuItems.find(item => item.command === cmdName);
+    if (!parent?.subcommands?.length) return [];
+    return parent.subcommands
+      .filter(sub => sub.name.toLowerCase().startsWith(argPrefix))
+      .map(sub => ({
+        command: `${parent.command} ${sub.name}`,
+        description: sub.description,
+        isSubcommand: true,
+        parentCommand: parent.command
+      }));
+  }
+
+  /** Parent command name when the slash modal is currently showing subcommands (e.g. '/sources'). */
+  get slashSubcommandParent(): string | null {
+    const first = this.slashSuggestions[0];
+    return first?.isSubcommand ? (first.parentCommand ?? null) : null;
+  }
+
+  /**
+   * Every command the menu offers: the CLI's catalog from the harness capabilities (live controls first,
+   * since they answer mid-run), else the built-in lists.
+   */
+  get slashMenuItems(): Array<{ command: string; description: string; subcommands?: HarnessSlashSubcommand[] }> {
+    const catalog = this.agentService.harnessCommands ?? [];
+    if (!catalog.length) return [...this.liveSlashCommands, ...this.slashCommands, ...this.reportSlashCommands];
+    return [...catalog.filter(item => item.live), ...catalog.filter(item => !item.live)]
+      .map(item => ({
+        command: item.command,
+        description: item.description,
+        ...(item.subcommands?.length ? { subcommands: item.subcommands } : {})
+      }));
+  }
+
+  dismissSlashMenu(): void {
+    this.slashMenuOpen = false;
+    this.cdr.markForCheck();
+  }
+
+  selectSlashCommand(command: string): void {
+    if (this.managedEmbedding) return;
+    this.userInput = command + ' ';
+    this.dismissSlashMenu();
+  }
+
+  openSubcommands(command: string, event?: Event): void {
+    event?.stopPropagation();
+    if (this.managedEmbedding) return;
+    this.userInput = command + ' ';
+    this.slashMenuOpen = true;
+    this.slashSelectedIndex = 0;
+    this.cdr.markForCheck();
+  }
+
+  handleKeydown(event: KeyboardEvent): void {
+    if (event.isComposing || event.repeat) return;
+    const suggestions = this.slashSuggestions;
+    if (suggestions.length && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.dismissSlashMenu();
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        this.slashSelectedIndex = (this.slashSelectedIndex
+          + (event.key === 'ArrowDown' ? 1 : -1) + suggestions.length) % suggestions.length;
+        this.cdr.detectChanges();
+        const input = event.target as HTMLElement | null;
+        input?.parentElement?.querySelector('[role="option"][aria-selected="true"]')
+          ?.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        const selected = suggestions[this.slashSelectedIndex];
+        if (event.key === 'Tab' && !selected.isSubcommand && selected.subcommands?.length) {
+          this.openSubcommands(selected.command);
+        } else {
+          this.selectSlashCommand(selected.command);
+        }
+        return;
+      }
+    }
+    if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      this.sendMessage();
+    } else if (event.key === 'Escape' && this.isStreaming) {
+      event.preventDefault();
+      this.cancelStreaming();
+    }
+  }
+
+  onUserInputChange(value: string): void {
+    this.userInput = value;
+    this.slashMenuOpen = true;
+    this.slashSelectedIndex = 0;
+    this.cdr.markForCheck();
+  }
+
+  private scrollToBottom(): void {
+    try {
+      if (this.conversationArea?.nativeElement) {
+        const element = this.conversationArea.nativeElement;
+        element.scrollTop = element.scrollHeight;
+      }
+    } catch (err) {
+      // Ignore scroll errors
+    }
+  }
+
+  private generateSessionId(): string {
+    // randomUUID requires a secure context; getRandomValues also works on plain-HTTP hosts.
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  private generateId(): string {
+    return Date.now().toString(36) + Math.random().toString(36).substring(2);
+  }
+
+  isMeasuredMetric(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  }
+
+  formatDuration(ms?: number | null): string {
+    if (!this.isMeasuredMetric(ms)) return 'Unknown';
+    if (ms < MILLISECONDS_PER_SECOND) return `${ms}ms`;
+    return `${(ms / MILLISECONDS_PER_SECOND).toFixed(1)}s`;
+  }
+
+  getSessionTokenUsage(): { totalInput: number; totalOutput: number; totalTokens: number } {
+    let totalInput = 0;
+    let totalOutput = 0;
+    for (const msg of this.messages) {
+      if (msg.tokenMetrics) {
+        totalInput += msg.tokenMetrics.inputTokens || 0;
+        totalOutput += msg.tokenMetrics.outputTokens || 0;
+      }
+    }
+    return { totalInput, totalOutput, totalTokens: totalInput + totalOutput };
+  }
+
+  formatTokenCount(count: number): string {
+    if (count >= MILLION) return `${(count / MILLION).toFixed(1)}M`;
+    if (count >= THOUSAND) return `${(count / THOUSAND).toFixed(1)}k`;
+    return count.toString();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // MESSAGE ACTIONS (Backend-Driven Pattern)
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // All actions use message IDs to fetch full content from backend when available.
+  // This ensures actions operate on complete content even if display is truncated.
+
+  /**
+   * Copy message content to clipboard.
+   * If dbId is available, fetches full content from backend first.
+   *
+   * @param content Rendered content (fallback if no dbId or fetch fails)
+   * @param index Message index for UI feedback
+   * @param dbId Optional database message ID for fetching full content
+   */
+  copyMessage(content: string, index: number, dbId?: number): void {
+    if (dbId && dbId > 0) {
+      this.chatHistoryService.getMessageContent(dbId).subscribe({
+        next: (fullContent) => this.copyToClipboard(fullContent, index),
+        error: () => this.copyToClipboard(content, index) // Fallback
+      });
+    } else {
+      this.copyToClipboard(content, index);
+    }
+  }
+
+  /** Public alias so the template can call it directly (e.g. tool-use copy button) */
+  copyToClipboardPublic(content: string, index: number): void {
+    this.copyToClipboard(content, index);
+  }
+
+  private copyToClipboard(content: string, index: number): void {
+    navigator.clipboard.writeText(content).then(() => {
+      this.copiedIndex = index;
+      setTimeout(() => this.copiedIndex = null, COPY_FEEDBACK_DURATION_MS);
+    }).catch(err => {
+      console.error('Failed to copy:', err);
+    });
+  }
+
+  /**
+   * Fork conversation from a specific message.
+   * Creates a new session with all messages up to and including the fork point.
+   *
+   * @param messageIndex Index of message to fork from
+   */
+  forkFromMessage(messageIndex: number): void {
+    if (this.lifecycleBusy || this.sessionChat || this.transcriptReadOnly) return;
+    const revision = this.invalidateLifecycle();
+    const message = this.messages[messageIndex];
+
+    // Validate message has been saved
+    if (!message.dbId || message.dbId === 0) {
+      console.warn('Cannot fork: message not yet saved to database');
+      // Fallback: use local messages
+      this.createForkFromLocalMessages(messageIndex);
+      return;
+    }
+
+    if (!this.currentSession) {
+      console.warn('Cannot fork: no active session');
+      return;
+    }
+
+    // Fetch full messages from backend up to fork point
+    this.chatHistoryService.getMessagesUntil(this.currentSession.id, message.dbId).subscribe({
+      next: (fullMessages) => {
+        if (!this.lifecycleIsCurrent(revision)) return;
+        this.createForkFromBackendMessages(fullMessages);
+      },
+      error: (err) => {
+        console.error('Failed to fetch messages for fork:', err);
+        if (!this.lifecycleIsCurrent(revision)) return;
+        // Fallback to local messages
+        this.createForkFromLocalMessages(messageIndex);
+      }
+    });
+  }
+
+  private createForkFromBackendMessages(backendMessages: ChatMessageDto[]): void {
+    this.invalidateLifecycle();
+    // Create new session with messages from backend
+    const forkSession: ChatSession = {
+      id: this.generateSessionId(),
+      name: `Fork: ${this.currentSession?.name || 'Chat'}`,
+      messages: backendMessages.map(msg => ({
+        id: this.generateId(),
+        dbId: msg.id,
+        role: msg.role.toLowerCase() as 'user' | 'assistant' | 'system',
+        content: msg.content,
+        timestamp: msg.createdAt ? new Date(msg.createdAt) : new Date()
+      })),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      agentName: this.currentSession?.agentName
+    };
+
+    this.sessions.unshift(forkSession);
+    this.currentSession = forkSession;
+    this.messages = [...forkSession.messages];
+    this.agentSession = null; // Reset agent session for forked chat
+    this.saveSessions();
+    this.shouldScrollToBottom = true;
+    this.updateMonitorSubscription();
+  }
+
+  private createForkFromLocalMessages(messageIndex: number): void {
+    this.invalidateLifecycle();
+    // Fork using local messages up to the specified index
+    const forkedMessages = this.messages.slice(0, messageIndex + 1).map(msg => ({
+      ...msg,
+      id: this.generateId() // Generate new client IDs
+    }));
+
+    const forkSession: ChatSession = {
+      id: this.generateSessionId(),
+      name: `Fork: ${this.currentSession?.name || 'Chat'}`,
+      messages: forkedMessages,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      agentName: this.currentSession?.agentName
+    };
+
+    this.sessions.unshift(forkSession);
+    this.currentSession = forkSession;
+    this.messages = [...forkedMessages];
+    this.agentSession = null;
+    this.saveSessions();
+    this.shouldScrollToBottom = true;
+    this.updateMonitorSubscription();
+  }
+
+  /**
+   * Regenerate a message (send the preceding user message again).
+   * Creates a new assistant response.
+   *
+   * @param messageIndex Index of assistant message to regenerate
+   */
+  regenerateMessage(messageIndex: number): void {
+    if (this.lifecycleBusy || this.transcriptReadOnly) return;
+    const message = this.messages[messageIndex];
+
+    if (message.role !== 'assistant') {
+      console.warn('Can only regenerate assistant messages');
+      return;
+    }
+
+    // Find the preceding user message
+    let userMessageIndex = messageIndex - 1;
+    while (userMessageIndex >= 0 && this.messages[userMessageIndex].role !== 'user') {
+      userMessageIndex--;
+    }
+
+    if (userMessageIndex < 0) {
+      console.warn('No user message found to regenerate from');
+      return;
+    }
+
+    const userMessage = this.messages[userMessageIndex];
+
+    // Remove messages from the regeneration point onwards
+    this.messages = this.messages.slice(0, messageIndex);
+    this.updateCurrentSession();
+
+    // Resend the user message to get a new response
+    this.sendAgentMessage(userMessage.content);
+  }
+
+  /**
+   * Edit and resend a user message.
+   * Removes subsequent messages and creates a new conversation branch.
+   *
+   * @param messageIndex Index of user message to edit
+   * @param newContent New content for the message
+   */
+  editMessage(messageIndex: number, newContent: string): void {
+    if (this.lifecycleBusy || this.transcriptReadOnly) return;
+    newContent = newContent.trim();
+    const message = this.messages[messageIndex];
+
+    if (message.role !== 'user') {
+      console.warn('Can only edit user messages');
+      return;
+    }
+
+    if (!newContent.trim()) {
+      console.warn('Cannot set empty content');
+      return;
+    }
+
+    // Remove messages from this point onwards
+    this.messages = this.messages.slice(0, messageIndex);
+
+    // Add edited message
+    const editedMessage: UnifiedMessage = {
+      id: this.generateId(),
+      role: 'user',
+      content: newContent,
+      timestamp: new Date()
+    };
+
+    this.messages.push(editedMessage);
+    this.updateCurrentSession();
+    this.shouldScrollToBottom = true;
+
+    // Send to get new response
+    this.sendAgentMessage(newContent);
+  }
+
+  /**
+   * Export message content (download as text file).
+   * If dbId is available, fetches full content from backend first.
+   *
+   * @param content Rendered content (fallback if no dbId or fetch fails)
+   * @param dbId Optional database message ID for fetching full content
+   */
+  exportMessage(content: string, dbId?: number): void {
+    if (dbId && dbId > 0) {
+      this.chatHistoryService.getMessageContent(dbId).subscribe({
+        next: (fullContent) => this.downloadAsTextFile(fullContent),
+        error: () => this.downloadAsTextFile(content) // Fallback
+      });
+    } else {
+      this.downloadAsTextFile(content);
+    }
+  }
+
+  private downloadAsTextFile(content: string): void {
+    const blob = new Blob([content], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `message-${new Date().toISOString().slice(0, 19).replace(/[:]/g, '-')}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════════
+  // ACTIVE MODEL CONTEXT
+  // ═══════════════════════════════════════════════════════════════════════════════
+
+  private initModelContext(): void {
+    this.subscriptions.push(
+      this.modelContextService.context$.subscribe(ctx => {
+        this.activeModelContext = ctx;
+        this.cdr.markForCheck();
+      })
+    );
+    this.subscriptions.push(
+      this.modelContextService.loading$.subscribe(loading => {
+        this.modelContextLoading = loading;
+        this.cdr.markForCheck();
+      })
+    );
+    this.modelContextService.refresh();
+  }
+
+  refreshModelContext(): void {
+    this.modelContextService.refresh();
+  }
+
+  switchEmbeddingModel(modelId: string): void {
+    if (!modelId || this.embeddingSwitchLoading) return;
+    if (modelId === this.activeModelContext?.embedding?.modelId) {
+      this.showModelSwitchDropdown = false;
+      return;
+    }
+    this.embeddingSwitchLoading = true;
+    this.showModelSwitchDropdown = false;
+
+    // Use the existing /api/models/embedding/switch/{modelId} endpoint
+    const url = `${this.modelContextService.backendUrl}/models/embedding/switch/${encodeURIComponent(modelId)}`;
+    this.http.post(url, {}).subscribe({
+      next: () => {
+        this.embeddingSwitchLoading = false;
+        this.modelContextService.refresh();
+        this.cdr.markForCheck();
+      },
+      error: (err: any) => {
+        console.error('Failed to switch embedding model:', err);
+        this.embeddingSwitchLoading = false;
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  openStagingModelCard(modelId: string): void {
+    const url = this.modelContextService.getStagingModelCardUrl(modelId);
+    if (url) {
+      window.open(url, '_blank');
+    }
+  }
+
+  openStagingApp(): void {
+    const ctx = this.activeModelContext;
+    if (ctx?.staging?.uiUrl) {
+      window.open(ctx.staging.uiUrl, '_blank');
+    }
+  }
+
+  toggleModelSwitchDropdown(): void {
+    this.showModelSwitchDropdown = !this.showModelSwitchDropdown;
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Export entire conversation as a text file.
+   */
+  exportConversation(): void {
+    if (this.messages.length === 0) {
+      console.warn('No messages to export');
+      return;
+    }
+
+    const content = this.messages.map(msg => {
+      const role = msg.role.charAt(0).toUpperCase() + msg.role.slice(1);
+      const timestamp = msg.timestamp.toLocaleString();
+      return `[${timestamp}] ${role}:\n${msg.content}\n`;
+    }).join('\n---\n\n');
+
+    const filename = `${this.currentSession?.name || 'conversation'}-${new Date().toISOString().slice(0, 10)}.txt`;
+
+    const blob = new Blob([content], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  /**
+   * Check if a message has been saved to the database.
+   */
+  isMessageSaved(message: UnifiedMessage): boolean {
+    return !!(message.dbId && message.dbId > 0);
+  }
+}

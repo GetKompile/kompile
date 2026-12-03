@@ -15,14 +15,21 @@
  */
 package ai.kompile.project;
 
+import ai.kompile.cli.common.util.GitRunner;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.core.type.TypeReference;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -33,7 +40,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -42,6 +56,21 @@ public class KompileProjectStore {
     public static final String METADATA_DIR = ".kompile";
     public static final String PROJECT_METADATA_DIR = ".kompile/project";
     public static final String OPEN_STATE_FILE = ".kompile/project/open.json";
+    /**
+     * The files a manifest save writes (see {@code saveManifestLocked}), and the only ones
+     * auto-commit may stage: the manifest can sit at the root of a code repository, where
+     * every other change is the user's work in progress.
+     */
+    static final List<String> PROJECT_STATE_FILES = List.of(
+            MANIFEST_FILE,
+            "data/models/project-models.json",
+            "data/models/registry.json",
+            "data/pipelines/project-pipelines.json",
+            "data/markdown/project-markdown.json",
+            "data/crawls/project-crawls.json",
+            "data/input_documents/project-sources.json",
+            "data/prompt-templates/project-prompts.json");
+    private static final Map<Path, ReentrantLock> MANIFEST_LOCKS = new ConcurrentHashMap<>();
 
     private final ObjectMapper mapper;
 
@@ -52,16 +81,23 @@ public class KompileProjectStore {
     public KompileProjectManifest init(Path root, KompileProjectInitRequest request) {
         Path normalizedRoot = normalizeRoot(root);
         KompileProjectInitRequest req = request == null ? new KompileProjectInitRequest() : request;
+        KompileProjectManifest manifest;
         try {
             Files.createDirectories(normalizedRoot);
+            manifest = manifestPath(normalizedRoot).toFile().isFile()
+                    ? load(normalizedRoot)
+                    : new KompileProjectManifest();
+            // Refuse before writing anything, so a refused init leaves no project tree or .gitignore behind.
+            requireRegistrableCodingProjects(normalizedRoot, manifest, req.getCodingProjects());
             ensureStandardDirectories(normalizedRoot);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to create project directories under " + normalizedRoot + ": " + e.getMessage(), e);
         }
+        // Write the canonical .gitignore unconditionally so the project has a
+        // consistent ignore policy even before (or without) a git repository.
+        // ensureGitRepository's later call is a no-op once the file exists.
+        writeGitignore(normalizedRoot);
 
-        KompileProjectManifest manifest = manifestPath(normalizedRoot).toFile().isFile()
-                ? load(normalizedRoot)
-                : new KompileProjectManifest();
         Instant now = Instant.now();
         if (manifest.getProjectId() == null || manifest.getProjectId().isBlank()) {
             manifest.setProjectId(UUID.randomUUID().toString());
@@ -86,7 +122,6 @@ public class KompileProjectStore {
         if (req.isIncludeStandardComponents()) {
             upsertStandardComponents(manifest);
             upsertStandardScripts(manifest);
-            upsertStandardWorkflows(manifest);
         }
         for (KompileProjectComponent component : req.getComponents()) {
             upsertComponent(manifest, component);
@@ -103,10 +138,20 @@ public class KompileProjectStore {
         for (KompileProjectCrawlProfile crawlProfile : req.getCrawlProfiles()) {
             upsertCrawlProfile(manifest, crawlProfile);
         }
+        if (req.isIncludeStandardComponents()) {
+            upsertStandardWorkflows(manifest);
+        }
         for (KompileProjectWorkflow workflow : req.getWorkflows()) {
             upsertWorkflow(manifest, workflow);
         }
         for (KompileCodingProject cp : req.getCodingProjects()) {
+            if (cp != null && trimToNull(cp.getRootPath()) != null) {
+                Path sourceRoot = codingRoot(normalizedRoot, cp.getRootPath());
+                if (otherActiveOwner(normalizedRoot, manifest, codingProjectId(cp, sourceRoot), sourceRoot).isPresent()) {
+                    // Re-initialising keeps the checkout's existing registration instead of forking it under a second id.
+                    continue;
+                }
+            }
             upsertCodingProject(normalizedRoot, manifest, cp);
         }
 
@@ -149,13 +194,136 @@ public class KompileProjectStore {
         }
     }
 
+    /**
+     * Bring generated project lifecycle files forward after application personas are split into
+     * separate processes. Only generator-owned manifest entries and byte-for-byte legacy generated
+     * scripts are changed; custom workflows and edited scripts remain untouched.
+     */
+    public KompileProjectManifest ensureStandardServiceLifecycle(Path root) {
+        Path normalizedRoot = normalizeRoot(root);
+        KompileProjectManifest manifest = load(normalizedRoot);
+        boolean hasGeneratedLifecycle = manifest.getScripts().stream()
+                .anyMatch(script -> script.isGenerated() && isStandardServiceScript(script.getId()))
+                || findWorkflow(manifest, "start-services")
+                .map(KompileProjectWorkflow::isGenerated)
+                .orElse(false);
+        if (!hasGeneratedLifecycle) {
+            return manifest;
+        }
+
+        try {
+            writeStandardLifecycleScriptFiles(normalizedRoot);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to upgrade service lifecycle scripts under "
+                    + normalizedRoot + ": " + e.getMessage(), e);
+        }
+
+        boolean changed = false;
+        KompileProjectManifest standards = new KompileProjectManifest();
+        upsertStandardScripts(standards);
+        for (KompileProjectScript standard : standards.getScripts()) {
+            if (findScript(manifest, standard.getId()).isEmpty()) {
+                upsertScript(manifest, standard);
+                changed = true;
+            }
+        }
+
+        KompileProjectWorkflow standardStart = standardStartWorkflow();
+        Optional<KompileProjectWorkflow> existingStart = findWorkflow(manifest, "start-services");
+        if (existingStart.isEmpty()) {
+            upsertWorkflow(manifest, standardStart);
+            changed = true;
+        } else if (existingStart.get().isGenerated()
+                && !isCurrentStandardStartWorkflow(existingStart.get())) {
+            upsertWorkflow(manifest, standardStart);
+            changed = true;
+        }
+
+        if (changed) {
+            save(normalizedRoot, manifest);
+        }
+        return manifest;
+    }
+
+    private boolean isStandardServiceScript(String id) {
+        return Set.of("start-all", "stop-all", "start-staging", "start-serving", "start-app",
+                "start-chat", "start-crawl-manager").contains(id);
+    }
+
+    private boolean isCurrentStandardStartWorkflow(KompileProjectWorkflow workflow) {
+        List<String> refs = workflow.getSteps().stream()
+                .filter(step -> "SCRIPT".equalsIgnoreCase(step.getType()))
+                .map(KompileProjectWorkflowStep::getRef)
+                .toList();
+        return refs.equals(List.of("start-staging", "start-serving", "start-app", "start-chat",
+                "start-crawl-manager"));
+    }
+
     public void save(Path root, KompileProjectManifest manifest) {
         Path normalizedRoot = normalizeRoot(root);
+        withManifestLock(normalizedRoot, () -> {
+            saveManifestLocked(normalizedRoot, manifest);
+            return null;
+        });
+        autoCommitIfEnabled(normalizedRoot, manifest);
+    }
+
+    public KompileProjectManifest updateManifest(Path root, Consumer<KompileProjectManifest> update) {
+        Path normalizedRoot = normalizeRoot(root);
+        KompileProjectManifest manifest = withManifestLock(normalizedRoot, () -> {
+            KompileProjectManifest current = load(normalizedRoot);
+            update.accept(current);
+            saveManifestLocked(normalizedRoot, current);
+            return current;
+        });
+        autoCommitIfEnabled(normalizedRoot, manifest);
+        return manifest;
+    }
+
+    /**
+     * Removes a model from the manifest and its entry from {@code data/models/registry.json}. The registry
+     * sync keeps entries the manifest no longer projects, so saving alone would leave the model staged.
+     */
+    public KompileProjectManifest removeModel(Path root, String modelRef) {
+        Path normalizedRoot = normalizeRoot(root);
+        KompileProjectManifest manifest = withManifestLock(normalizedRoot, () -> {
+            KompileProjectManifest current = load(normalizedRoot);
+            KompileProjectModel model = findModel(current, modelRef)
+                    .orElseThrow(() -> new IllegalArgumentException("No project model '" + modelRef + "'."));
+            current.getModels().remove(model);
+            saveManifestLocked(normalizedRoot, current);
+            String registryKey = stagingRegistryKey(model);
+            boolean stillProjected = current.getModels().stream()
+                    .anyMatch(other -> Objects.equals(stagingRegistryKey(other), registryKey));
+            if (registryKey != null && !stillProjected) {
+                removeStagingRegistryEntry(normalizedRoot.resolve("data/models/registry.json"), registryKey);
+            }
+            return current;
+        });
+        autoCommitIfEnabled(normalizedRoot, manifest);
+        return manifest;
+    }
+
+    private void saveManifestLocked(Path normalizedRoot, KompileProjectManifest manifest) {
         Path manifestPath = manifestPath(normalizedRoot);
         try {
             Files.createDirectories(normalizedRoot);
+            if (Files.isRegularFile(manifestPath)) {
+                mergeConcurrentGraphState(load(normalizedRoot), manifest);
+            }
             manifest.setUpdatedAt(Instant.now());
-            mapper.writeValue(manifestPath.toFile(), manifest);
+            Path temporary = Files.createTempFile(normalizedRoot, ".kompile-project-", ".tmp");
+            try {
+                mapper.writeValue(temporary.toFile(), manifest);
+                try {
+                    Files.move(temporary, manifestPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temporary, manifestPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
             syncProjectRegistries(normalizedRoot, manifest);
             syncMarkdownCatalogQuietly(normalizedRoot);
             syncCrawlCatalogQuietly(normalizedRoot);
@@ -164,25 +332,131 @@ public class KompileProjectStore {
         } catch (IOException e) {
             throw new IllegalStateException("Failed to write " + manifestPath + ": " + e.getMessage(), e);
         }
-        autoCommitIfEnabled(normalizedRoot, manifest);
+    }
+
+    private void mergeConcurrentGraphState(KompileProjectManifest current,
+                                           KompileProjectManifest update) {
+        if (current == null || update == null) return;
+        for (KompileCodingProject existing : current.getCodingProjects()) {
+            KompileCodingProject incoming = update.getCodingProjects().stream()
+                    .filter(candidate -> Objects.equals(candidate.getId(), existing.getId())
+                            || Objects.equals(candidate.getCodeProjectId(), existing.getCodeProjectId()))
+                    .findFirst().orElse(null);
+            if (incoming == null) {
+                update.getCodingProjects().add(existing);
+                continue;
+            }
+            Map<String, String> metadata = new LinkedHashMap<>(existing.getMetadata());
+            metadata.putAll(incoming.getMetadata());
+            incoming.setMetadata(metadata);
+            if (incoming.getFactSheetId() == null) incoming.setFactSheetId(existing.getFactSheetId());
+        }
+        for (KompileProjectCrawlProfile existing : current.getCrawlProfiles()) {
+            KompileProjectCrawlProfile incoming = update.getCrawlProfiles().stream()
+                    .filter(candidate -> Objects.equals(candidate.getId(), existing.getId()))
+                    .findFirst().orElse(null);
+            if (incoming == null) {
+                update.getCrawlProfiles().add(existing);
+                continue;
+            }
+            Map<String, String> metadata = new LinkedHashMap<>(existing.getMetadata());
+            metadata.putAll(incoming.getMetadata());
+            incoming.setMetadata(metadata);
+        }
+    }
+
+    private <T> T withManifestLock(Path root, ManifestOperation<T> operation) {
+        Path manifestPath = manifestPath(root).toAbsolutePath().normalize();
+        ReentrantLock processLock = MANIFEST_LOCKS.computeIfAbsent(manifestPath,
+                ignored -> new ReentrantLock());
+        processLock.lock();
+        try {
+            Files.createDirectories(root.resolve(METADATA_DIR));
+            Path lockPath = root.resolve(METADATA_DIR).resolve("project-manifest.lock");
+            try (FileChannel channel = FileChannel.open(lockPath,
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 FileLock ignored = channel.lock()) {
+                return operation.run();
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to lock project manifest: " + e.getMessage(), e);
+        } finally {
+            processLock.unlock();
+        }
+    }
+
+    @FunctionalInterface
+    private interface ManifestOperation<T> {
+        T run();
     }
 
     /**
-     * If the project has a git repo and autoCommit is enabled, commit all changes.
-     * This runs after every save so that manifest, registry, and catalog changes
-     * are automatically committed without requiring an explicit {@code project commit}.
+     * If the project has a git repo and autoCommit is enabled, commit the manifest, registry,
+     * and catalog files the save just wrote, so they are versioned without an explicit
+     * {@code project commit}. Nothing else in the working tree is staged or committed.
      */
     private void autoCommitIfEnabled(Path root, KompileProjectManifest manifest) {
         KompileProjectRepository repo = manifest.getRepository();
         if (!repo.isAutoCommit()) return;
         if (!Files.isDirectory(root.resolve(".git"))) return;
         try {
-            KompileProjectGitResult status = runProcess(root, true, "git", "status", "--porcelain");
-            if (status.getOutput() == null || status.getOutput().isBlank()) return;
-            gitCommitAll(root, "Auto-commit: update project state");
+            commitProjectState(root, "Auto-commit: update project state");
         } catch (Exception e) {
             // Auto-commit is best-effort — don't fail the save
         }
+    }
+
+    /**
+     * Commits the {@link #PROJECT_STATE_FILES} that changed. The commit names its paths, so
+     * git takes only those (--only): whatever the user has staged stays staged and out of it.
+     */
+    KompileProjectGitResult commitProjectState(Path root, String message) {
+        List<String> present = PROJECT_STATE_FILES.stream()
+                .filter(file -> Files.isRegularFile(root.resolve(file)))
+                .toList();
+        if (present.isEmpty()) {
+            return new KompileProjectGitResult(0, "No changes to commit.");
+        }
+        // -uall lists untracked files one by one; ignored ones are not listed, so a project
+        // that ignores data/ never gets its registries force-added.
+        KompileProjectGitResult status = runProcess(root, false, gitWithPaths(
+                List.of("status", "--porcelain", "-z", "--untracked-files=all", "--"), present));
+        Set<String> listed = porcelainPaths(status.getOutput());
+        List<String> changed = present.stream().filter(listed::contains).toList();
+        if (changed.isEmpty()) {
+            return new KompileProjectGitResult(0, "No changes to commit.");
+        }
+        runProcess(root, false, gitWithPaths(List.of("add", "--"), changed));
+        return runProcess(root, false, gitWithPaths(List.of(
+                "-c", "user.name=Kompile",
+                "-c", "user.email=kompile@local",
+                "commit", "--only", "-m", message, "--"), changed));
+    }
+
+    private static String[] gitWithPaths(List<String> arguments, List<String> paths) {
+        List<String> command = new ArrayList<>();
+        command.add("git");
+        command.addAll(arguments);
+        command.addAll(paths);
+        return command.toArray(String[]::new);
+    }
+
+    /** Paths named by {@code git status --porcelain -z}; a rename's or copy's source is skipped. */
+    static Set<String> porcelainPaths(String output) {
+        Set<String> paths = new LinkedHashSet<>();
+        if (output == null) return paths;
+        String[] entries = output.split("\0");
+        for (int i = 0; i < entries.length; i++) {
+            String entry = entries[i];
+            if (entry.length() < 4) continue;
+            paths.add(entry.substring(3));
+            char staged = entry.charAt(0);
+            char unstaged = entry.charAt(1);
+            if (staged == 'R' || staged == 'C' || unstaged == 'R' || unstaged == 'C') {
+                i++;
+            }
+        }
+        return paths;
     }
 
     private void syncMarkdownCatalogQuietly(Path root) {
@@ -281,35 +555,26 @@ public class KompileProjectStore {
 
     public KompileProjectManifest addComponent(Path root, KompileProjectComponent component) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        upsertComponent(manifest, component);
-        save(normalizedRoot, manifest);
+        KompileProjectManifest manifest = updateManifest(normalizedRoot,
+                current -> upsertComponent(current, component));
         createComponentDirectory(normalizedRoot, component);
         return manifest;
     }
 
     public KompileProjectManifest registerCodingProject(Path root, KompileCodingProject codingProject) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        upsertCodingProject(normalizedRoot, manifest, codingProject);
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot,
+                manifest -> upsertCodingProject(normalizedRoot, manifest, codingProject));
     }
 
     public KompileProjectManifest registerModel(Path root, KompileProjectModel model) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        upsertModel(manifest, model);
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> upsertModel(manifest, model));
     }
 
     public KompileProjectManifest registerPipeline(Path root, KompileProjectPipeline pipeline) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        upsertPipeline(manifest, pipeline);
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> upsertPipeline(manifest, pipeline));
     }
 
     public KompileProjectManifest syncProjectRegistries(Path root) {
@@ -393,7 +658,7 @@ public class KompileProjectStore {
                     String body = entry.getBody() == null ? "" : entry.getBody().toLowerCase(Locale.ROOT);
                     return title.contains(lowerQuery) || tags.contains(lowerQuery) || body.contains(lowerQuery);
                 })
-                .collect(java.util.stream.Collectors.toList());
+                .collect(Collectors.toList());
     }
 
     /**
@@ -830,53 +1095,38 @@ public class KompileProjectStore {
 
     public KompileProjectManifest registerScript(Path root, KompileProjectScript script) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        upsertScript(manifest, script);
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> upsertScript(manifest, script));
     }
 
     public KompileProjectManifest registerCrawlProfile(Path root, KompileProjectCrawlProfile crawlProfile) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        upsertCrawlProfile(manifest, crawlProfile);
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> upsertCrawlProfile(manifest, crawlProfile));
     }
 
     public KompileProjectManifest registerWorkflow(Path root, KompileProjectWorkflow workflow) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        upsertWorkflow(manifest, workflow);
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> upsertWorkflow(manifest, workflow));
     }
 
     public KompileProjectManifest setProjectTags(Path root, Collection<String> tags) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        manifest.setTags(normalizeTags(tags));
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> manifest.setTags(normalizeTags(tags)));
     }
 
     public KompileProjectManifest setComponentTags(Path root, String componentId, Collection<String> tags) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        KompileProjectComponent component = findComponent(manifest, componentId)
-                .orElseThrow(() -> new IllegalArgumentException("Unknown project component: " + componentId));
-        component.setTags(normalizeTags(tags));
-        component.setUpdatedAt(Instant.now());
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> {
+            KompileProjectComponent component = findComponent(manifest, componentId)
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            "Unknown project component: " + componentId));
+            component.setTags(normalizeTags(tags));
+            component.setUpdatedAt(Instant.now());
+        });
     }
 
     public KompileProjectManifest setLifecycle(Path root, KompileProjectLifecycleState lifecycle) {
         Path normalizedRoot = normalizeRoot(root);
-        KompileProjectManifest manifest = load(normalizedRoot);
-        manifest.setLifecycle(lifecycle);
-        save(normalizedRoot, manifest);
-        return manifest;
+        return updateManifest(normalizedRoot, manifest -> manifest.setLifecycle(lifecycle));
     }
 
     public Path cloneRepository(String remoteUrl, Path targetDir, String branch, boolean gitXetEnabled) {
@@ -945,7 +1195,7 @@ public class KompileProjectStore {
     }
 
     public boolean isGitXetAvailable() {
-        return ai.kompile.cli.common.util.GitRunner.isGitXetAvailable();
+        return GitRunner.isGitXetAvailable();
     }
 
     public Path manifestPath(Path root) {
@@ -1083,7 +1333,10 @@ public class KompileProjectStore {
 
     private void writeGitignore(Path root) {
         Path gitignore = root.resolve(".gitignore");
-        if (Files.exists(gitignore)) return;
+        if (Files.exists(gitignore)) {
+            ensureGitignoreRule(gitignore, "config/channel-admin.token");
+            return;
+        }
         String content = """
                 # Build output
                 target/
@@ -1103,11 +1356,23 @@ public class KompileProjectStore {
                 # Staging server binaries
                 staging/
 
+                # Per-project config is versioned, EXCEPT files that hold secrets.
+                # Keep API keys / tokens out of git; reference them via env placeholders.
+                config/secrets/
+                config/*.secret.json
+                config/oauth-settings.json
+                config/oauth-encryption.key
+                config/channel-admin.token
+                .env*
+                !.env.example
+
                 # Crash dumps
                 hs_err_pid*.log
                 hotspot_pid*.log
                 *.hprof
                 *.heapdump
+                compute_sanitizer_*.log
+                replay_pid*.log
 
                 # Lucene write locks (created at runtime)
                 **/write.lock
@@ -1134,6 +1399,24 @@ public class KompileProjectStore {
         }
     }
 
+    private static void ensureGitignoreRule(Path gitignore, String rule) {
+        try {
+            String existing = Files.readString(gitignore, StandardCharsets.UTF_8);
+            boolean present = existing.lines().map(String::trim).anyMatch(rule::equals);
+            if (present) {
+                return;
+            }
+            String prefix = existing.isEmpty() || existing.endsWith("\n") ? "" : System.lineSeparator();
+            Files.writeString(
+                    gitignore,
+                    prefix + "# Kompile runtime credentials\n" + rule + "\n",
+                    StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to update .gitignore: " + e.getMessage(), e);
+        }
+    }
+
     private void writeGitattributes(Path root, boolean xetEnabled) {
         Path gitattributes = root.resolve(".gitattributes");
         if (Files.exists(gitattributes)) return;
@@ -1152,9 +1435,21 @@ public class KompileProjectStore {
             sb.append("*.gguf filter=xet diff=xet merge=xet -text\n");
             sb.append("*.fb filter=xet diff=xet merge=xet -text\n");
             sb.append("*.zip filter=xet diff=xet merge=xet -text\n");
+            sb.append("*.tar.gz filter=xet diff=xet merge=xet -text\n");
+            sb.append("*.tgz filter=xet diff=xet merge=xet -text\n");
             sb.append("\n");
             sb.append("# Index files (tracked via git-xet)\n");
             sb.append("data/indices/** filter=xet diff=xet merge=xet -text\n");
+            sb.append("\n");
+            sb.append("# Knowledge-graph embedding sidecars (binary; tracked via git-xet)\n");
+            sb.append("data/graph/embeddings/** filter=xet diff=xet merge=xet -text\n");
+            sb.append("\n");
+            sb.append("# Model store, built artifacts, and native-image distributions\n");
+            sb.append("# (large binaries — including kompile-app-main native dists bundling\n");
+            sb.append("# vendor backend dependencies — are streamed/deduplicated via git-xet)\n");
+            sb.append("data/models/** filter=xet diff=xet merge=xet -text\n");
+            sb.append("data/artifacts/** filter=xet diff=xet merge=xet -text\n");
+            sb.append("data/distributions/** filter=xet diff=xet merge=xet -text\n");
         } else {
             // Without xet, mark large binary files so git doesn't try to diff them
             sb.append("# Model files (binary, no diff)\n");
@@ -1165,9 +1460,19 @@ public class KompileProjectStore {
             sb.append("*.pth binary\n");
             sb.append("*.gguf binary\n");
             sb.append("*.fb binary\n");
+            sb.append("*.tar.gz binary\n");
+            sb.append("*.tgz binary\n");
             sb.append("\n");
             sb.append("# Index files (binary, no diff)\n");
             sb.append("data/indices/** binary\n");
+            sb.append("\n");
+            sb.append("# Knowledge-graph embedding sidecars (binary, no diff)\n");
+            sb.append("data/graph/embeddings/** binary\n");
+            sb.append("\n");
+            sb.append("# Model store, built artifacts, and native-image distributions\n");
+            sb.append("data/models/** binary\n");
+            sb.append("data/artifacts/** binary\n");
+            sb.append("data/distributions/** binary\n");
         }
         try {
             Files.writeString(gitattributes, sb.toString(), StandardCharsets.UTF_8);
@@ -1176,21 +1481,56 @@ public class KompileProjectStore {
         }
     }
 
+    /**
+     * The complete, authoritative set of project directories. This is the single
+     * source of truth for the project layout: every directory that is registered as
+     * a component in {@link #upsertStandardComponents} or read/written by a catalog
+     * method below must appear here so that a freshly initialized project has a
+     * consistent, complete on-disk structure regardless of which init entry point
+     * created it (CLI {@code project init}, {@code init-project}, clone, or the API).
+     *
+     * <p>Paths are relative to the project root. Durable (versioned) directories and
+     * the app-runtime working directories are both created here; the latter are kept
+     * out of version control by {@link #writeGitignore}.</p>
+     */
+    static final List<String> STANDARD_DIRECTORIES = List.of(
+            // ── Durable, versioned knowledge & metadata ──
+            "data/markdown",
+            "data/models",
+            "data/models/.staging",
+            "data/pipelines",
+            "data/input_documents",
+            "data/input_documents/uploads",
+            "data/sources",
+            "data/chats",
+            "data/code-projects",
+            "data/crawls",
+            "data/workflows",
+            "data/prompt-templates",
+            "data/fact-sheets",
+            "data/note-sync",
+            "data/indexed-documents",
+            "data/graph",
+            "data/graph/embeddings",
+            "data/artifacts",
+            "data/distributions",
+            "data/indices",
+            "data/shared_files",
+            "config",
+            "scripts",
+            // ── App-runtime working directories (gitignored, created for parity) ──
+            "data/tool-definitions",
+            "data/folders",
+            "data/mcp-bridges",
+            "data/mcp-servers",
+            "data/logs",
+            "data/pids"
+    );
+
     private void ensureStandardDirectories(Path root) throws IOException {
-        Files.createDirectories(root.resolve("data/markdown"));
-        Files.createDirectories(root.resolve("data/models"));
-        Files.createDirectories(root.resolve("data/models/.staging"));
-        Files.createDirectories(root.resolve("data/pipelines"));
-        Files.createDirectories(root.resolve("data/input_documents"));
-        Files.createDirectories(root.resolve("data/sources"));
-        Files.createDirectories(root.resolve("data/chats"));
-        Files.createDirectories(root.resolve("data/code-projects"));
-        Files.createDirectories(root.resolve("data/crawls"));
-        Files.createDirectories(root.resolve("data/workflows"));
-        Files.createDirectories(root.resolve("data/artifacts"));
-        Files.createDirectories(root.resolve("data/indices"));
-        Files.createDirectories(root.resolve("data/prompt-templates"));
-        Files.createDirectories(root.resolve("scripts"));
+        for (String dir : STANDARD_DIRECTORIES) {
+            Files.createDirectories(root.resolve(dir));
+        }
         ensureProjectMetadataDirectoryInternal(root);
         writeStandardLifecycleScriptFiles(root);
     }
@@ -1244,6 +1584,24 @@ public class KompileProjectStore {
         upsertComponent(manifest, component("indices", KompileProjectComponentType.CONFIG, "Search indices",
                 "data/indices", "Lucene keyword and vector (HNSW) indices. Tracked via git-xet for large binary storage.",
                 KompileProjectStorageBackend.GIT_XET, List.of("indices", "vector", "search", "lucene")));
+        upsertComponent(manifest, component("indexed-documents", KompileProjectComponentType.DATASET, "Indexed documents",
+                "data/indexed-documents", "Registry of documents that have been parsed, embedded, and indexed.",
+                KompileProjectStorageBackend.GIT, List.of("documents", "indexing", "rag")));
+        upsertComponent(manifest, component("graph", KompileProjectComponentType.DATASET, "Knowledge graphs",
+                "data/graph", "Serialized knowledge graph nodes/edges (portable JSON, one file per fact sheet) plus "
+                        + "embedding sidecars under data/graph/embeddings. Rehydrated into the runtime store on "
+                        + "project open so the graph survives a git clone.",
+                KompileProjectStorageBackend.GIT, List.of("graph", "knowledge-graph", "portability", "versioning")));
+        upsertComponent(manifest, component("config", KompileProjectComponentType.CONFIG, "Project configuration",
+                "config", "Per-project Kompile JSON configuration (index, pipeline, LLM, graph extraction). Secrets are gitignored.",
+                KompileProjectStorageBackend.GIT, List.of("config", "settings", "versioning")));
+        upsertComponent(manifest, component("artifacts", KompileProjectComponentType.ARTIFACT, "Build artifacts",
+                "data/artifacts", "Built JARs and other large build outputs. Tracked via git-xet for large binary storage.",
+                KompileProjectStorageBackend.GIT_XET, List.of("artifacts", "build", "git-xet")));
+        upsertComponent(manifest, component("distributions", KompileProjectComponentType.DISTRIBUTION, "Native distributions",
+                "data/distributions", "Native-image distributions of kompile-app-main (bundling vendor backend dependencies). "
+                        + "Tracked via git-xet so large binaries are versioned without bloating git history.",
+                KompileProjectStorageBackend.GIT_XET, List.of("distributions", "native-image", "release", "git-xet")));
     }
 
     private void ensureProjectMetadataDirectoryInternal(Path root) throws IOException {
@@ -1276,15 +1634,46 @@ public class KompileProjectStore {
     }
 
     private void writeStandardLifecycleScriptFiles(Path root) throws IOException {
-        writeExecutableIfMissing(root.resolve("scripts/start-all.sh"), """
+        String startAll = """
                 #!/usr/bin/env bash
                 set -euo pipefail
                 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
                 "$ROOT/scripts/start-staging.sh"
                 "$ROOT/scripts/start-serving.sh"
                 "$ROOT/scripts/start-app.sh"
-                """);
-        writeExecutableIfMissing(root.resolve("scripts/stop-all.sh"), """
+                "$ROOT/scripts/start-chat.sh"
+                "$ROOT/scripts/start-crawl-manager.sh"
+                """;
+        Path startAllPath = root.resolve("scripts/start-all.sh");
+        writeExecutableIfMissing(startAllPath, startAll);
+        upgradeExecutableIfContentMatches(startAllPath, """
+                #!/usr/bin/env bash
+                set -euo pipefail
+                ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+                "$ROOT/scripts/start-staging.sh"
+                "$ROOT/scripts/start-serving.sh"
+                "$ROOT/scripts/start-app.sh"
+                """, startAll);
+
+        String stopAll = """
+                #!/usr/bin/env bash
+                set -euo pipefail
+                ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+                PID_DIR="$ROOT/.kompile/state/pids"
+                for service in chat crawl-manager app serving staging; do
+                  pid_file="$PID_DIR/$service.pid"
+                  if [ -f "$pid_file" ]; then
+                    pid="$(cat "$pid_file")"
+                    if kill -0 "$pid" >/dev/null 2>&1; then
+                      kill "$pid"
+                    fi
+                    rm -f "$pid_file"
+                  fi
+                done
+                """;
+        Path stopAllPath = root.resolve("scripts/stop-all.sh");
+        writeExecutableIfMissing(stopAllPath, stopAll);
+        upgradeExecutableIfContentMatches(stopAllPath, """
                 #!/usr/bin/env bash
                 set -euo pipefail
                 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -1299,19 +1688,48 @@ public class KompileProjectStore {
                     rm -f "$pid_file"
                   fi
                 done
-                """);
-        writeExecutableIfMissing(root.resolve("scripts/start-staging.sh"), serviceScript("staging",
-                "KOMPILE_STAGING_COMMAND",
-                "Set KOMPILE_STAGING_COMMAND to start model staging for this project."));
-        writeExecutableIfMissing(root.resolve("scripts/start-serving.sh"), serviceScript("serving",
-                "KOMPILE_SERVING_COMMAND",
-                "Set KOMPILE_SERVING_COMMAND to start model serving for this project."));
-        writeExecutableIfMissing(root.resolve("scripts/start-app.sh"), serviceScript("app",
-                "KOMPILE_APP_COMMAND",
-                "Set KOMPILE_APP_COMMAND to start the Kompile app for this project."));
+                """, stopAll);
+
+        writeServiceScript(root, "staging", "KOMPILE_STAGING_COMMAND",
+                "Set KOMPILE_STAGING_COMMAND to start model staging for this project.",
+                "kompile project serve --staging-only", "kompile manage start staging");
+        writeServiceScript(root, "serving", "KOMPILE_SERVING_COMMAND",
+                "Set KOMPILE_SERVING_COMMAND to start model serving for this project.",
+                "kompile project serve --serving-only", "kompile manage start serving");
+        writeServiceScript(root, "app", "KOMPILE_APP_COMMAND",
+                "Set KOMPILE_APP_COMMAND to start the Kompile app for this project.",
+                "kompile project serve --app-only", "kompile project service start");
+        // The end-user personas are separate processes: the admin console does not mount
+        // /api/agents/chat or /api/unified-crawl, so a project that starts only start-app.sh can
+        // serve its admin API but cannot chat or ingest.
+        writeServiceScript(root, "chat", "KOMPILE_CHAT_COMMAND",
+                "Set KOMPILE_CHAT_COMMAND to start the Kompile chat app for this project.",
+                "kompile project serve --chat-only", null);
+        writeServiceScript(root, "crawl-manager", "KOMPILE_CRAWL_MANAGER_COMMAND",
+                "Set KOMPILE_CRAWL_MANAGER_COMMAND to start the Kompile crawl manager for this project.",
+                "kompile project serve --crawl-manager-only", null);
     }
 
-    private String serviceScript(String service, String commandVariable, String missingMessage) {
+    private void writeServiceScript(Path root, String service, String commandVariable,
+                                    String missingMessage, String cliFallback,
+                                    String legacyCliFallback) throws IOException {
+        Path path = root.resolve("scripts/start-" + service + ".sh");
+        String content = serviceScript(service, commandVariable, missingMessage, cliFallback);
+        writeExecutableIfMissing(path, content);
+        if (legacyCliFallback != null) {
+            upgradeExecutableIfContentMatches(path,
+                    serviceScript(service, commandVariable, missingMessage, legacyCliFallback), content);
+        }
+    }
+
+    /**
+     * Build a lifecycle start script. Prefers an explicit {@code commandVariable} env override; when
+     * unset it falls back to {@code cliFallback} (a kompile CLI command run from the project root,
+     * which discovers the installed component) so the script works out of the box instead of erroring
+     * on a missing env var. Only if neither the override nor the {@code kompile} CLI is available does
+     * it print {@code missingMessage} and exit.
+     */
+    private String serviceScript(String service, String commandVariable, String missingMessage, String cliFallback) {
         return """
                 #!/usr/bin/env bash
                 set -euo pipefail
@@ -1321,13 +1739,20 @@ public class KompileProjectStore {
                 mkdir -p "$LOG_DIR" "$PID_DIR"
                 COMMAND="${%s:-}"
                 if [ -z "$COMMAND" ]; then
-                  echo "%s" >&2
-                  exit 2
+                  # No explicit command set — fall back to the kompile CLI (discovers the installed component).
+                  if command -v kompile >/dev/null 2>&1; then
+                    cd "$ROOT"
+                    COMMAND="%s"
+                  else
+                    echo "%s" >&2
+                    echo "  (or install the kompile CLI so this script can auto-discover and start it)" >&2
+                    exit 2
+                  fi
                 fi
                 nohup bash -lc "$COMMAND" > "$LOG_DIR/%s.log" 2>&1 &
                 echo $! > "$PID_DIR/%s.pid"
                 echo "Started %s with PID $(cat "$PID_DIR/%s.pid")"
-                """.formatted(commandVariable, missingMessage, service, service, service, service);
+                """.formatted(commandVariable, cliFallback, missingMessage, service, service, service, service);
     }
 
     private void writeExecutableIfMissing(Path script, String content) throws IOException {
@@ -1339,16 +1764,34 @@ public class KompileProjectStore {
         script.toFile().setExecutable(true, false);
     }
 
+    private void upgradeExecutableIfContentMatches(Path script, String legacyContent,
+                                                   String currentContent) throws IOException {
+        if (!Files.isRegularFile(script)
+                || !Files.readString(script, StandardCharsets.UTF_8).equals(legacyContent)) {
+            return;
+        }
+        Files.writeString(script, currentContent, StandardCharsets.UTF_8);
+        script.toFile().setExecutable(true, false);
+    }
+
     private void upsertStandardScripts(KompileProjectManifest manifest) {
         upsertScript(manifest, script("start-all", "Start all services", "scripts/start-all.sh",
-                "./scripts/start-all.sh", ".", "start", "Start staging, serving, and the main application.",
+                "./scripts/start-all.sh", ".", "start",
+                "Start staging, serving, the admin console, chat, and the crawl manager.",
                 List.of("lifecycle", "start", "services")));
         upsertScript(manifest, script("stop-all", "Stop all services", "scripts/stop-all.sh",
                 "./scripts/stop-all.sh", ".", "stop", "Stop project services and clean service PIDs.",
                 List.of("lifecycle", "stop", "services")));
         upsertScript(manifest, script("start-app", "Start app", "scripts/start-app.sh",
-                "./scripts/start-app.sh", ".", "start", "Start the main Kompile application.",
-                List.of("lifecycle", "app")));
+                "./scripts/start-app.sh", ".", "start", "Start the Kompile admin console.",
+                List.of("lifecycle", "app", "admin")));
+        upsertScript(manifest, script("start-chat", "Start chat", "scripts/start-chat.sh",
+                "./scripts/start-chat.sh", ".", "start", "Start the Kompile chat app.",
+                List.of("lifecycle", "chat")));
+        upsertScript(manifest, script("start-crawl-manager", "Start crawl manager",
+                "scripts/start-crawl-manager.sh", "./scripts/start-crawl-manager.sh", ".", "start",
+                "Start the Kompile crawl manager (crawl, ingest, indexing).",
+                List.of("lifecycle", "crawl", "ingest")));
         upsertScript(manifest, script("start-staging", "Start staging", "scripts/start-staging.sh",
                 "./scripts/start-staging.sh", ".", "start", "Start the model staging service.",
                 List.of("lifecycle", "staging", "models")));
@@ -1374,15 +1817,25 @@ public class KompileProjectStore {
         return script;
     }
 
-    private void upsertStandardWorkflows(KompileProjectManifest manifest) {
+    private KompileProjectWorkflow standardStartWorkflow() {
         KompileProjectWorkflow start = workflow("start-services", "Start services", "start",
-                "Start staging, serving, and the main application.", List.of("workflow", "lifecycle", "start"));
+                "Start staging, serving, the admin console, chat, and the crawl manager.",
+                List.of("workflow", "lifecycle", "start"));
+        // Chat and the crawl manager come after the admin console because they are separate
+        // processes on their own ports — the crawl manager is what serves /api/unified-crawl, so
+        // the auto-ingest workflow below has nothing to talk to without it.
         start.setSteps(List.of(
                 workflowStep("start-staging", "Start staging", "SCRIPT", "start-staging"),
                 workflowStep("start-serving", "Start serving", "SCRIPT", "start-serving"),
-                workflowStep("start-app", "Start app", "SCRIPT", "start-app")
+                workflowStep("start-app", "Start app", "SCRIPT", "start-app"),
+                workflowStep("start-chat", "Start chat", "SCRIPT", "start-chat"),
+                workflowStep("start-crawl-manager", "Start crawl manager", "SCRIPT", "start-crawl-manager")
         ));
-        upsertWorkflow(manifest, start);
+        return start;
+    }
+
+    private void upsertStandardWorkflows(KompileProjectManifest manifest) {
+        upsertWorkflow(manifest, standardStartWorkflow());
 
         KompileProjectWorkflow stop = workflow("stop-services", "Stop services", "stop",
                 "Stop all project services.", List.of("workflow", "lifecycle", "stop"));
@@ -1393,12 +1846,26 @@ public class KompileProjectStore {
                 "Wait for services, crawl all profiles, and optionally commit results.",
                 List.of("workflow", "automation", "crawl", "ingest"));
         KompileProjectWorkflowStep healthStep = workflowStep(
-                "wait-for-app", "Wait for app", "HEALTH_CHECK", null);
-        healthStep.setUrl("${appUrl}/actuator/health");
+                "wait-for-crawl-manager", "Wait for crawl manager", "HEALTH_CHECK", null);
+        // Wait for the process that serves the NEXT step, not for "any kompile service".
+        // /api/unified-crawl lives on the crawl manager, so ${appUrl} resolves to :8082 here;
+        // the untargeted probe would pass as soon as the admin console answered on :8080 and the
+        // crawl would then POST into a connection refused. A pinned --url/--port still wins, so
+        // an all-in-one deployment behaves as before.
+        //
+        // Do NOT use "${appUrl}/actuator/health": generated kompile apps do not ship Spring Boot
+        // Actuator, so it 404s. /api/unified-crawl/jobs/active is the crawl manager's own
+        // always-present read endpoint — the same one the CLI polls while a crawl runs.
+        healthStep.setUrl("${appUrl}/api/unified-crawl/jobs/active");
         healthStep.setExpectedStatus(200);
         healthStep.setTimeoutSeconds(120);
+        String crawlRef = manifest.getCrawlProfiles().stream()
+                .map(KompileProjectCrawlProfile::getId)
+                .filter(id -> id != null && !id.isBlank())
+                .findFirst()
+                .orElse("auto-ingest");
         KompileProjectWorkflowStep crawlStep = workflowStep(
-                "run-crawl", "Run crawl", "CRAWL", null);
+                "run-crawl", "Run crawl", "CRAWL", crawlRef);
         autoIngest.setSteps(List.of(healthStep, crawlStep));
         upsertWorkflow(manifest, autoIngest);
     }
@@ -1644,10 +2111,12 @@ public class KompileProjectStore {
             throw new IllegalArgumentException("Coding project rootPath is required");
         }
 
-        Path sourceRoot = Path.of(codingProject.getRootPath()).toAbsolutePath().normalize();
-        String id = firstNonBlank(codingProject.getId(), codingProject.getCodeProjectId(), codingProject.getName(),
-                sourceRoot.getFileName() != null ? sourceRoot.getFileName().toString() : null);
-        id = slug(id);
+        Path sourceRoot = codingRoot(root, codingProject.getRootPath());
+        String id = codingProjectId(codingProject, sourceRoot);
+        Optional<KompileCodingProject> existing = findCodingProject(manifest, id);
+        if (existing.isEmpty() || !sameCodingRoot(root, existing.get().getRootPath(), sourceRoot)) {
+            requireRegistrableCodingRoot(root, manifest, id, sourceRoot);
+        }
         codingProject.setId(id);
         codingProject.setCodeProjectId(firstNonBlank(codingProject.getCodeProjectId(), id));
         codingProject.setName(firstNonBlank(codingProject.getName(), id));
@@ -1667,7 +2136,6 @@ public class KompileProjectStore {
 
         ensureCodingProjectContext(root, codingProject);
 
-        Optional<KompileCodingProject> existing = findCodingProject(manifest, id);
         if (existing.isPresent()) {
             int index = manifest.getCodingProjects().indexOf(existing.get());
             manifest.getCodingProjects().set(index, codingProject);
@@ -1675,6 +2143,104 @@ public class KompileProjectStore {
             manifest.getCodingProjects().add(codingProject);
         }
         manifest.getCodingProjects().sort(Comparator.comparing(KompileCodingProject::getId));
+    }
+
+    private String codingProjectId(KompileCodingProject codingProject, Path sourceRoot) {
+        return slug(firstNonBlank(codingProject.getId(), codingProject.getCodeProjectId(), codingProject.getName(),
+                sourceRoot.getFileName() != null ? sourceRoot.getFileName().toString() : null));
+    }
+
+    /** A relative coding-project root names a directory inside the project, not one under the JVM's cwd. */
+    private static Path codingRoot(Path projectRoot, String configuredRoot) {
+        Path configured = Path.of(configuredRoot.trim());
+        return (configured.isAbsolute() ? configured : projectRoot.resolve(configured)).toAbsolutePath().normalize();
+    }
+
+    private static Path canonicalDirectory(Path path) {
+        try {
+            return path.toRealPath();
+        } catch (IOException | RuntimeException unavailable) {
+            return path.toAbsolutePath().normalize();
+        }
+    }
+
+    private boolean sameCodingRoot(Path projectRoot, String configuredRoot, Path sourceRoot) {
+        if (trimToNull(configuredRoot) == null) return false;
+        try {
+            return canonicalDirectory(codingRoot(projectRoot, configuredRoot)).equals(canonicalDirectory(sourceRoot));
+        } catch (RuntimeException invalidRoot) {
+            return false;
+        }
+    }
+
+    /**
+     * Another ACTIVE registration that already owns {@code sourceRoot}. Two ids over one checkout split it
+     * across two code indexes and knowledge bases, so a root has exactly one owner.
+     */
+    private Optional<KompileCodingProject> otherActiveOwner(Path projectRoot, KompileProjectManifest manifest,
+                                                            String id, Path sourceRoot) {
+        Path wanted = canonicalDirectory(sourceRoot);
+        for (KompileCodingProject other : manifest.getCodingProjects()) {
+            if (other == null || id.equals(other.getId()) || id.equals(other.getCodeProjectId())
+                    || other.getLifecycle() != KompileProjectLifecycleState.ACTIVE
+                    || trimToNull(other.getRootPath()) == null) {
+                continue;
+            }
+            try {
+                if (canonicalDirectory(codingRoot(projectRoot, other.getRootPath())).equals(wanted)) {
+                    return Optional.of(other);
+                }
+            } catch (RuntimeException invalidRoot) {
+                // An unparseable root owns nothing.
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** The refusals init's coding-project loop would hit, checked without writing; owned roots are skipped there too. */
+    private void requireRegistrableCodingProjects(Path projectRoot, KompileProjectManifest manifest,
+                                                  List<KompileCodingProject> codingProjects) {
+        for (KompileCodingProject codingProject : codingProjects) {
+            if (codingProject == null) {
+                continue;
+            }
+            if (trimToNull(codingProject.getRootPath()) == null) {
+                throw new IllegalArgumentException("Coding project rootPath is required");
+            }
+            Path sourceRoot = codingRoot(projectRoot, codingProject.getRootPath());
+            String id = codingProjectId(codingProject, sourceRoot);
+            if (otherActiveOwner(projectRoot, manifest, id, sourceRoot).isPresent()) {
+                continue;
+            }
+            Optional<KompileCodingProject> existing = findCodingProject(manifest, id);
+            if (existing.isEmpty() || !sameCodingRoot(projectRoot, existing.get().getRootPath(), sourceRoot)) {
+                requireRegistrableCodingRoot(projectRoot, manifest, id, sourceRoot);
+            }
+        }
+    }
+
+    /**
+     * A new or moved registration must name an existing directory that is not the user's home (or one of
+     * its parents) and that no other active registration owns. Entries whose root is unchanged stay
+     * updatable even when stale, so they can still be archived or repaired.
+     */
+    private void requireRegistrableCodingRoot(Path projectRoot, KompileProjectManifest manifest,
+                                              String id, Path sourceRoot) {
+        if (!Files.isDirectory(sourceRoot)) {
+            throw new IllegalArgumentException("Coding project root is not an existing directory: " + sourceRoot);
+        }
+        String home = trimToNull(System.getProperty("user.home"));
+        if (home != null && Path.of(home).isAbsolute()
+                && canonicalDirectory(Path.of(home)).startsWith(canonicalDirectory(sourceRoot))) {
+            throw new IllegalArgumentException("Refusing to register the home directory or one of its parents "
+                    + "as a coding project root: " + sourceRoot);
+        }
+        Optional<KompileCodingProject> owner = otherActiveOwner(projectRoot, manifest, id, sourceRoot);
+        if (owner.isPresent()) {
+            throw new IllegalArgumentException("Directory " + sourceRoot + " is already registered as coding project '"
+                    + firstNonBlank(owner.get().getCodeProjectId(), owner.get().getId())
+                    + "'; use that id, or remove that registration first");
+        }
     }
 
     private Optional<KompileCodingProject> findCodingProject(KompileProjectManifest manifest, String codingProjectId) {
@@ -1875,7 +2441,8 @@ public class KompileProjectStore {
             modelSnapshot.put("stagingRegistryPath", "data/models/registry.json");
             modelSnapshot.put("models", manifest.getModels());
             mapper.writeValue(modelsRegistry.toFile(), modelSnapshot);
-            mapper.writeValue(stagingRegistry.toFile(), stagingRegistrySnapshot(manifest));
+            writeStagingRegistryAtomically(
+                    stagingRegistry, stagingRegistrySnapshot(root, manifest));
 
             Map<String, Object> pipelineSnapshot = new LinkedHashMap<>();
             pipelineSnapshot.put("schemaVersion", manifest.getSchemaVersion());
@@ -1888,7 +2455,80 @@ public class KompileProjectStore {
         }
     }
 
-    private Map<String, Object> stagingRegistrySnapshot(KompileProjectManifest manifest) {
+    @SuppressWarnings("unchecked")
+    private void writeStagingRegistryAtomically(
+            Path registryPath, Map<String, Object> snapshot) throws IOException {
+        Path lockPath = registryPath.getParent().resolve(".registry.lock");
+        try (FileChannel channel = FileChannel.open(
+                lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            Map<String, Object> merged = new LinkedHashMap<>(snapshot);
+            Map<String, Object> projectedModels = new LinkedHashMap<>(
+                    (Map<String, Object>) snapshot.getOrDefault("models", Map.of()));
+            if (Files.isRegularFile(registryPath)) {
+                Map<String, Object> current = mapper.readValue(
+                        registryPath.toFile(), new TypeReference<Map<String, Object>>() { });
+                Object currentModels = current.get("models");
+                if (currentModels instanceof Map<?, ?> existing) {
+                    Map<String, Object> preserved = new LinkedHashMap<>();
+                    existing.forEach((key, value) -> preserved.put(String.valueOf(key), value));
+                    preserved.putAll(projectedModels);
+                    projectedModels = preserved;
+                }
+            }
+            merged.put("models", projectedModels);
+            Path temp = Files.createTempFile(registryPath.getParent(), "registry-project-", ".tmp");
+            try {
+                mapper.writeValue(temp.toFile(), merged);
+                try {
+                    Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void removeStagingRegistryEntry(Path registryPath, String registryKey) {
+        if (!Files.isRegularFile(registryPath)) {
+            return;
+        }
+        Path lockPath = registryPath.getParent().resolve(".registry.lock");
+        try (FileChannel channel = FileChannel.open(
+                lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            Map<String, Object> current = mapper.readValue(
+                    registryPath.toFile(), new TypeReference<Map<String, Object>>() { });
+            if (!(current.get("models") instanceof Map<?, ?> models) || !models.containsKey(registryKey)) {
+                return;
+            }
+            ((Map<String, Object>) models).remove(registryKey);
+            Path temp = Files.createTempFile(registryPath.getParent(), "registry-project-", ".tmp");
+            try {
+                mapper.writeValue(temp.toFile(), current);
+                try {
+                    Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to update " + registryPath + ": " + e.getMessage(), e);
+        }
+    }
+
+    private String stagingRegistryKey(KompileProjectModel model) {
+        return firstNonBlank(model.getRegistryModelId(), model.getModelId(), model.getId());
+    }
+
+    private Map<String, Object> stagingRegistrySnapshot(Path root, KompileProjectManifest manifest) {
         Map<String, Object> registry = new LinkedHashMap<>();
         registry.put("version", "1.0");
         registry.put("updated_at", registryTimestamp(manifest));
@@ -1896,7 +2536,7 @@ public class KompileProjectStore {
         for (KompileProjectModel model : manifest.getModels()) {
             String modelId = firstNonBlank(model.getRegistryModelId(), model.getModelId(), model.getId());
             if (modelId != null) {
-                models.put(modelId, stagingRegistryEntry(manifest, model, modelId));
+                models.put(modelId, stagingRegistryEntry(root, manifest, model, modelId));
             }
         }
         registry.put("models", models);
@@ -1904,7 +2544,8 @@ public class KompileProjectStore {
         return registry;
     }
 
-    private Map<String, Object> stagingRegistryEntry(KompileProjectManifest manifest,
+    private Map<String, Object> stagingRegistryEntry(Path root,
+                                                    KompileProjectManifest manifest,
                                                     KompileProjectModel model,
                                                     String modelId) {
         Map<String, Object> entry = new LinkedHashMap<>();
@@ -1916,12 +2557,159 @@ public class KompileProjectStore {
         entry.put("vocab_file", firstNonBlank(metadataValue(model, "registry.vocabFile"),
                 metadataValue(model, "vocab.file"), "vocab.txt"));
         putIfNotBlank(entry, "checksum", metadataValue(model, "registry.checksum"));
-        entry.put("status", model.getLifecycle() == KompileProjectLifecycleState.ACTIVE ? "active" : "deprecated");
+        entry.put("status", stagingRegistryStatus(root, model, modelId, modelFile));
         entry.put("promoted_at", model.getUpdatedAt() == null
                 ? registryTimestamp(manifest)
                 : model.getUpdatedAt().toString());
         entry.put("metadata", stagingModelMetadata(model));
+        Map<String, Object> tokenizer = stagingTokenizerConfig(model);
+        if (!tokenizer.isEmpty()) {
+            entry.put("tokenizer", tokenizer);
+        }
         return entry;
+    }
+
+    private Map<String, Object> stagingTokenizerConfig(KompileProjectModel model) {
+        Map<String, Object> tokenizer = new LinkedHashMap<>();
+        putBooleanMetadata(tokenizer, "do_lower_case", model, "registry.tokenizerDoLowerCase");
+        putBooleanMetadata(tokenizer, "strip_accents", model, "registry.tokenizerStripAccents");
+        putBooleanMetadata(tokenizer, "add_special_tokens", model, "registry.tokenizerAddSpecialTokens");
+        putBooleanMetadata(tokenizer, "truncation", model, "registry.tokenizerTruncation");
+        putIfNotBlank(tokenizer, "padding", metadataValue(model, "registry.tokenizerPadding"));
+        String maxLength = metadataValue(model, "registry.tokenizerMaxLength");
+        if (maxLength != null) {
+            try {
+                tokenizer.put("max_length", Integer.parseInt(maxLength));
+            } catch (NumberFormatException ignored) {
+                // Omit malformed optional metadata instead of publishing a bad runtime contract.
+            }
+        }
+        return tokenizer;
+    }
+
+    private void putBooleanMetadata(
+            Map<String, Object> target, String outputKey,
+            KompileProjectModel model, String metadataKey) {
+        String value = metadataValue(model, metadataKey);
+        if (value != null && ("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))) {
+            target.put(outputKey, Boolean.parseBoolean(value));
+        }
+    }
+
+    private String stagingRegistryStatus(Path root, KompileProjectModel model,
+                                         String modelId, String modelFile) {
+        boolean materialized = hasMaterializedModelArtifact(root, model, modelId, modelFile);
+        return stagingRegistryStatus(model.getLifecycle(), materialized);
+    }
+
+    /**
+     * Maps project lifecycle and local artifact state onto the staging registry's supported status
+     * vocabulary without advertising paused/draft models as usable.
+     */
+    public static String stagingRegistryStatus(KompileProjectLifecycleState lifecycle,
+                                               boolean materialized) {
+        KompileProjectLifecycleState effectiveLifecycle = lifecycle == null
+                ? KompileProjectLifecycleState.ACTIVE
+                : lifecycle;
+        return switch (effectiveLifecycle) {
+            case ACTIVE -> materialized ? "active" : "staged";
+            case DRAFT, PAUSED -> "staged";
+            case ARCHIVED, DEPRECATED -> "deprecated";
+        };
+    }
+
+    private boolean hasMaterializedModelArtifact(Path root, KompileProjectModel model,
+                                                 String modelId, String modelFile) {
+        String artifactStage = metadataValue(model, "artifact.stage");
+        String runtimeReady = metadataValue(model, "runtime.ready");
+        if ("SOURCE".equalsIgnoreCase(artifactStage)
+                || "false".equalsIgnoreCase(runtimeReady)) {
+            return false;
+        }
+        Path modelsRoot = root.resolve("data/models").toAbsolutePath().normalize();
+        Path modelDir = modelsRoot.resolve(stagingModelPath(model, modelId, modelFile)).normalize();
+        if (!modelDir.startsWith(modelsRoot)) {
+            return false;
+        }
+        return hasCompleteModelArtifact(modelDir, modelFile);
+    }
+
+    /**
+     * Returns whether the configured model file, or its complete zero-based SDNB shard set, has
+     * materialized beneath the supplied model directory. Shards must share the configured file's
+     * basename; unrelated or stale shard groups never activate a registry entry.
+     */
+    public static boolean hasCompleteModelArtifact(Path modelDirectory, String modelFile) {
+        if (modelDirectory == null || modelFile == null || modelFile.isBlank()) {
+            return false;
+        }
+        Path modelDir = modelDirectory.toAbsolutePath().normalize();
+        Path artifact = modelDir.resolve(modelFile).normalize();
+        if (!artifact.startsWith(modelDir)) {
+            return false;
+        }
+        if (isNonEmptyRegularFile(artifact)) {
+            return true;
+        }
+        Path shardDirectory = artifact.getParent();
+        if (shardDirectory == null || !Files.isDirectory(shardDirectory)) {
+            return false;
+        }
+        String artifactName = artifact.getFileName().toString();
+        int extensionIndex = artifactName.lastIndexOf('.');
+        String expectedBase = extensionIndex > 0
+                ? artifactName.substring(0, extensionIndex)
+                : artifactName;
+        Pattern shardPattern = Pattern.compile(Pattern.quote(expectedBase)
+                + "\\.shard([0-9]+)-of-([0-9]+)\\.sdnb");
+        Set<Integer> indices = new LinkedHashSet<>();
+        Integer expectedTotal = null;
+        try (Stream<Path> files = Files.list(shardDirectory)) {
+            for (Path file : files.toList()) {
+                if (!isNonEmptyRegularFile(file)) {
+                    continue;
+                }
+                Matcher matcher = shardPattern.matcher(file.getFileName().toString());
+                if (!matcher.matches()) {
+                    continue;
+                }
+                int index;
+                int total;
+                try {
+                    index = Integer.parseInt(matcher.group(1));
+                    total = Integer.parseInt(matcher.group(2));
+                } catch (NumberFormatException ignored) {
+                    return false;
+                }
+                if (total <= 0 || index < 0 || index >= total) {
+                    return false;
+                }
+                if (expectedTotal != null && expectedTotal != total) {
+                    return false;
+                }
+                expectedTotal = total;
+                indices.add(index);
+            }
+        } catch (IOException ignored) {
+            return false;
+        }
+        if (expectedTotal == null || indices.size() != expectedTotal) {
+            return false;
+        }
+        for (int index = 0; index < expectedTotal; index++) {
+            if (!indices.contains(index)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isNonEmptyRegularFile(Path path) {
+        try {
+            return Files.isRegularFile(path) && Files.size(path) > 0;
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     private Map<String, Object> stagingModelMetadata(KompileProjectModel model) {
@@ -1936,6 +2724,37 @@ public class KompileProjectStore {
         putIfNotBlank(metadata, "version", model.getVersion());
         putIfNotBlank(metadata, "description", metadataValue(model, "description"));
         putIfNotBlank(metadata, "original_format", metadataValue(model, "registry.originalFormat"));
+        putIfNotBlank(metadata, "embedding_dim", firstNonBlank(
+                metadataValue(model, "registry.embeddingDim"),
+                metadataValue(model, "embedding_dim")));
+        putIfNotBlank(metadata, "max_sequence_length", firstNonBlank(
+                metadataValue(model, "registry.maxSequenceLength"),
+                metadataValue(model, "max_sequence_length")));
+        putIfNotBlank(metadata, "encoder_type", firstNonBlank(
+                metadataValue(model, "registry.encoderType"),
+                metadataValue(model, "encoder_type")));
+        putIfNotBlank(metadata, "pooling_strategy", firstNonBlank(
+                metadataValue(model, "registry.poolingStrategy"),
+                metadataValue(model, "pooling_strategy")));
+        String inputPrefix = rawMetadataValue(model, "registry.inputPrefix");
+        if (inputPrefix == null) {
+            inputPrefix = rawMetadataValue(model, "input_prefix");
+        }
+        if (inputPrefix != null && !inputPrefix.isEmpty()) {
+            metadata.put("input_prefix", inputPrefix);
+        }
+        String normalizeOutput = firstNonBlank(
+                metadataValue(model, "registry.normalizeOutput"),
+                metadataValue(model, "normalize_output"));
+        if (normalizeOutput != null) {
+            metadata.put("normalize_output", Boolean.parseBoolean(normalizeOutput));
+        }
+        List<String> supportedLanguages = splitCsv(firstNonBlank(
+                metadataValue(model, "registry.supportedLanguages"),
+                metadataValue(model, "supported_languages")));
+        if (!supportedLanguages.isEmpty()) {
+            metadata.put("supported_languages", supportedLanguages);
+        }
         putIfNotBlank(metadata, "installed_from", "project");
         putIfNotBlank(metadata, "staging_registry_version", "1.0");
         List<String> components = splitCsv(firstNonBlank(metadataValue(model, "registry.components"),
@@ -2008,6 +2827,10 @@ public class KompileProjectStore {
 
     private String metadataValue(KompileProjectModel model, String key) {
         return model.getMetadata() == null ? null : trimToNull(model.getMetadata().get(key));
+    }
+
+    private String rawMetadataValue(KompileProjectModel model, String key) {
+        return model.getMetadata() == null ? null : model.getMetadata().get(key);
     }
 
     private void putIfNotBlank(Map<String, Object> target, String key, String value) {
@@ -2232,7 +3055,7 @@ public class KompileProjectStore {
         ProcessBuilder builder = new ProcessBuilder(command);
         builder.directory(directory.toAbsolutePath().normalize().toFile());
         builder.redirectErrorStream(true);
-        ai.kompile.cli.common.util.GitRunner.augmentPath(builder);
+        GitRunner.augmentPath(builder);
         try {
             Process process = builder.start();
             String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);

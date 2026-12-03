@@ -1,0 +1,473 @@
+/*!
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *   distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* src/styles.scss */
+@use '@angular/material' as mat;
+
+/* ==========================================================================
+   Premium Design Token System
+   ========================================================================== */
+
+:root {
+  /* 
+   * Color Palette - Premium Dark/Light Hybrid Capable
+   * Using HSL for easy variations
+   */
+  --primary-hue: 220;   /* Deep Blue */
+  --secondary-hue: 260; /* Royal Purple */
+  --accent-hue: 330;    /* Vibrant Pink/Magenta */
+  --success-hue: 150;   /* Emerald */
+  --warning-hue: 40;    /* Amber */
+  --error-hue: 0;       /* Crimson */
+
+  /* Semantic Colors */
+  --color-primary: hsl(var(--primary-hue), 90%, 55%);
+  --color-primary-dark: hsl(var(--primary-hue), 90%, 35%);
+  --color-primary-light: hsl(var(--primary-hue), 90%, 95%);
+  
+  --color-secondary: hsl(var(--secondary-hue), 80%, 60%);
+  --color-accent: hsl(var(--accent-hue), 90%, 60%);
+
+  /* Backgrounds & Surfaces */
+  --bg-body: #f8f9fa;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #ffffff;
+  --bg-header: #ffffff;
+  
+  /* Text Colors */
+  --text-primary: #1a1f36;
+  --text-secondary: #697386;
+  --text-tertiary: #8792a2;
+  --text-inverse: #ffffff;
+
+  /* Borders & Dividers */
+  --border-color: #e3e8ee;
+  --border-focus: var(--color-primary);
+
+  /* Shadows (Premium Depth) */
+  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+  --shadow-xl: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+
+  /* Typography */
+  --font-family-base: 'Inter', 'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --font-family-monospace: 'JetBrains Mono', 'Source Code Pro', 'Fira Code', monospace;
+  
+  --font-size-xs: 0.75rem;
+  --font-size-sm: 0.875rem;
+  --font-size-base: 1rem;
+  --font-size-lg: 1.125rem;
+  --font-size-xl: 1.25rem;
+  --font-size-2xl: 1.5rem;
+  --font-size-3xl: 1.875rem;
+
+  /* Spacing */
+  --spacing-1: 0.25rem;
+  --spacing-2: 0.5rem;
+  --spacing-3: 0.75rem;
+  --spacing-4: 1rem;
+  --spacing-6: 1.5rem;
+  --spacing-8: 2rem;
+  --spacing-12: 3rem;
+
+  /* Border Radius */
+  --radius-sm: 0.25rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+  --radius-full: 9999px;
+
+  /* Transitions */
+  --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+  --transition-normal: 300ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* ==========================================================================
+     Status / Pill Token System — light-theme defaults
+     Use these in components instead of hardcoded hex so dark mode flips
+     ========================================================================== */
+
+  /* Success (green) */
+  --status-success-bg: #e8f5e9;
+  --status-success-border: #a5d6a7;
+  --status-success-text: #2e7d32;
+  --status-success-icon: #4caf50;
+  --status-success-accent: #4caf50;
+
+  /* Warning (amber/orange) */
+  --status-warning-bg: #fff3e0;
+  --status-warning-border: #ffcc80;
+  --status-warning-text: #e65100;
+  --status-warning-icon: #ff9800;
+  --status-warning-accent: #ff9800;
+
+  /* Error (red) */
+  --status-error-bg: #ffebee;
+  --status-error-border: #ef9a9a;
+  --status-error-text: #c62828;
+  --status-error-icon: #f44336;
+  --status-error-accent: #f44336;
+
+  /* Info / primary-tinted (blue) */
+  --status-info-bg: #e3f2fd;
+  --status-info-border: #90caf9;
+  --status-info-text: #1565c0;
+  --status-info-icon: #1976d2;
+  --status-info-accent: #1976d2;
+
+  /* Neutral / optional (grey) */
+  --status-neutral-bg: rgba(0, 0, 0, 0.04);
+  --status-neutral-border: #bdbdbd;
+  --status-neutral-text: #616161;
+  --status-neutral-icon: #9e9e9e;
+  --status-neutral-accent: #9e9e9e;
+
+  /* Connecting (blue, softer) */
+  --status-connecting-bg: #e3f2fd;
+  --status-connecting-border: #90caf9;
+  --status-connecting-text: #1565c0;
+}
+
+/* ==========================================================================
+   Dark Theme Token Overrides
+   --------------------------------------------------------------------------
+   Activated by ThemeService toggling `body.dark-theme` (see services/theme.service.ts).
+   Every component that consumes the design tokens (var(--bg-*), var(--text-*),
+   var(--border-color), …) adapts automatically — no per-component dark CSS needed.
+   Components should therefore reference these tokens instead of hardcoding colors.
+   ========================================================================== */
+
+body.dark-theme {
+  /* Backgrounds & Surfaces — elevation increases with lightness on dark */
+  --bg-body: #0f1216;
+  --bg-surface: #1a1e26;
+  --bg-surface-elevated: #232834;
+  --bg-header: #14181f;
+
+  /* Text Colors */
+  --text-primary: #e7e9ee;
+  --text-secondary: #a6aebc;
+  --text-tertiary: #79828f;
+
+  /* Borders & Dividers */
+  --border-color: #2b313c;
+
+  /* Accents — nudge lightness up so they stay legible on dark surfaces */
+  --color-primary: hsl(var(--primary-hue), 90%, 64%);
+  --color-primary-dark: hsl(var(--primary-hue), 90%, 48%);
+  --color-primary-light: hsl(var(--primary-hue), 45%, 22%);
+  --color-secondary: hsl(var(--secondary-hue), 75%, 68%);
+  --color-accent: hsl(var(--accent-hue), 85%, 66%);
+
+  /* Shadows — deeper to read against dark backgrounds */
+  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.55), 0 2px 4px -1px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.6), 0 4px 6px -2px rgba(0, 0, 0, 0.45);
+  --shadow-xl: 0 20px 25px -5px rgba(0, 0, 0, 0.65), 0 10px 10px -5px rgba(0, 0, 0, 0.5);
+
+  /* Status / Pill Token Overrides — dark mode */
+  --status-success-bg: rgba(76, 175, 80, 0.15);
+  --status-success-border: rgba(76, 175, 80, 0.4);
+  --status-success-text: #81c784;
+  --status-success-icon: #66bb6a;
+  --status-success-accent: #66bb6a;
+
+  --status-warning-bg: rgba(255, 152, 0, 0.15);
+  --status-warning-border: rgba(255, 152, 0, 0.4);
+  --status-warning-text: #ffb74d;
+  --status-warning-icon: #ffa726;
+  --status-warning-accent: #ffa726;
+
+  --status-error-bg: rgba(244, 67, 54, 0.15);
+  --status-error-border: rgba(244, 67, 54, 0.4);
+  --status-error-text: #ef9a9a;
+  --status-error-icon: #ef5350;
+  --status-error-accent: #ef5350;
+
+  --status-info-bg: rgba(25, 118, 210, 0.18);
+  --status-info-border: rgba(25, 118, 210, 0.4);
+  --status-info-text: #90caf9;
+  --status-info-icon: #42a5f5;
+  --status-info-accent: #42a5f5;
+
+  --status-neutral-bg: rgba(255, 255, 255, 0.06);
+  --status-neutral-border: rgba(255, 255, 255, 0.15);
+  --status-neutral-text: #9e9e9e;
+  --status-neutral-icon: #757575;
+  --status-neutral-accent: #757575;
+
+  --status-connecting-bg: rgba(25, 118, 210, 0.15);
+  --status-connecting-border: rgba(25, 118, 210, 0.35);
+  --status-connecting-text: #90caf9;
+}
+
+/* ==========================================================================
+   Angular Material Dark Colors
+   --------------------------------------------------------------------------
+   The app ships the prebuilt indigo-pink (M2) LIGHT Material theme via angular.json.
+   Here we emit ONLY the dark color styles (not structural/typography, which the prebuilt
+   already provides) scoped under body.dark-theme, so Material components — cards, tabs,
+   menus, form fields, tables, buttons — follow the in-app theme toggle. The nested
+   selectors gain a `body.dark-theme` prefix, so they override the global light colors
+   whenever dark mode is active.
+   ========================================================================== */
+
+$kompile-m2-dark-theme: mat.m2-define-dark-theme((
+  color: (
+    primary: mat.m2-define-palette(mat.$m2-indigo-palette),
+    accent: mat.m2-define-palette(mat.$m2-pink-palette, A200, A100, A400),
+    warn: mat.m2-define-palette(mat.$m2-red-palette),
+  ),
+));
+
+body.dark-theme {
+  @include mat.all-component-colors($kompile-m2-dark-theme);
+}
+
+/* ==========================================================================
+   Global Resets & Base Styles
+   ========================================================================== */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-family-base);
+  background-color: var(--bg-body);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  line-height: 1.5;
+}
+
+/* Typography Enhancements */
+h1, h2, h3, h4, h5, h6 {
+  margin-top: 0;
+  color: var(--text-primary);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+/* Code Elements */
+code, pre, kbd, samp, .code, .monospace {
+  font-family: var(--font-family-monospace) !important;
+}
+
+/* Form Elements */
+textarea, input {
+  font-family: inherit;
+}
+
+/* Code-specific textarea styling */
+textarea.code-input,
+textarea[class*="code"],
+textarea[class*="json"],
+textarea[class*="yaml"],
+textarea[class*="config"] {
+  font-family: var(--font-family-monospace) !important;
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
+
+/* ==========================================================================
+   Utility Classes
+   ========================================================================== */
+
+/* Layout */
+.container {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 0 var(--spacing-4);
+}
+
+.flex { display: flex; }
+.flex-col { flex-direction: column; }
+.items-center { align-items: center; }
+.justify-between { justify-content: space-between; }
+.gap-2 { gap: var(--spacing-2); }
+.gap-4 { gap: var(--spacing-4); }
+
+/* Visibility */
+.hidden { display: none !important; }
+
+/* Snackbar Overrides (Modern Look) */
+.snackbar-success {
+  --mdc-snackbar-container-color: hsl(var(--success-hue), 80%, 40%) !important;
+  --mdc-snackbar-supporting-text-color: #ffffff !important;
+}
+
+.snackbar-error {
+  --mdc-snackbar-container-color: hsl(var(--error-hue), 80%, 55%) !important;
+  --mdc-snackbar-supporting-text-color: #ffffff !important;
+}
+
+/* Modern File Upload - Global Overrides if needed */
+.drop-zone {
+  border: 2px dashed var(--border-color);
+  background: var(--bg-surface);
+  transition: all var(--transition-normal);
+}
+
+.drop-zone.drop-zone-active {
+  border-color: var(--color-primary);
+  background: var(--color-primary-light);
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+body.dark-theme ::-webkit-scrollbar-thumb {
+  background: #3a4150;
+}
+
+body.dark-theme ::-webkit-scrollbar-thumb:hover {
+  background: #4b5364;
+}
+
+/* ==========================================================================
+   Source Viewer Dialog Global Styles
+   ========================================================================== */
+
+/* Dialog panel class - must be global because MatDialog renders outside component scope */
+.source-viewer-dialog-panel {
+  .mat-mdc-dialog-container {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .mat-mdc-dialog-surface {
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+}
+
+/* Ensure the dialog has proper sizing */
+.source-viewer-dialog-panel .mat-mdc-dialog-container .mdc-dialog__surface {
+  max-height: 90vh;
+  overflow: hidden;
+}
+
+/* ==========================================================================
+   Responsive containment and overlay safety
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  max-width: 100%;
+}
+
+app-root {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+router-outlet + * {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+img,
+video,
+svg {
+  max-width: 100%;
+}
+
+pre,
+code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 768px) {
+  .cdk-overlay-pane.mat-mdc-dialog-panel {
+    width: calc(100vw - 16px) !important;
+    min-width: 0 !important;
+    max-width: calc(100vw - 16px) !important;
+  }
+
+  .mat-mdc-dialog-container,
+  .mat-mdc-dialog-surface,
+  [class*='dialog-container'] {
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
+
+  .mat-mdc-dialog-surface {
+    max-height: calc(100dvh - 16px);
+  }
+
+  .mat-mdc-dialog-content,
+  mat-dialog-content,
+  [mat-dialog-content],
+  [class*='dialog-content'] {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    max-height: calc(100dvh - 144px);
+    overflow: auto;
+  }
+
+  .mat-mdc-form-field,
+  mat-form-field {
+    min-width: 0 !important;
+    max-width: 100%;
+  }
+
+  .mat-button-toggle-group {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+  }
+
+  [class*='table-container'],
+  [class*='table-wrapper'] {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}

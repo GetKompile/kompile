@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.agent;
 
+import ai.kompile.cli.agent.spin.SpinCommand;
 import picocli.CommandLine;
 
 import java.util.concurrent.Callable;
@@ -24,9 +25,16 @@ import java.util.concurrent.Callable;
         subcommands = {
                 AgentWorkflowCommand.class,
                 AgentTaskCommand.class,
-                AgentChannelCommand.class,
+                AgentDefaultsCommand.class,
                 AgentSessionCommand.class,
                 AgentChatCommand.class,
+                AgentBundleValidateCommand.class,
+                AgentBundleInspectCommand.class,
+                AgentBundlePackCommand.class,
+                AgentBundleRunCommand.class,
+                AgentBundleToolsCommand.class,
+                AgentBundleServeCommand.class,
+                SpinCommand.class,
                 AgentMonitorCommand.class,
                 AgentLogsCommand.class,
                 SubprocessLogsCommand.class,
@@ -37,7 +45,7 @@ import java.util.concurrent.Callable;
         },
         mixinStandardHelpOptions = true,
         usageHelpAutoWidth = true,
-        description = "Agent and workflow management: workflow, task, channel, session, chat, monitor, logs, subprocess-logs, chat-import, process, process-discovery, rules.")
+        description = "Agent and workflow management: spins, packaged agents, workflow, task, defaults, session, chat, monitor, logs, chat import, process discovery, and rules. Channel credentials are managed by `kompile auth channel`.")
 public class AgentCliMain implements Callable<Integer> {
 
     @Override
@@ -48,6 +56,7 @@ public class AgentCliMain implements Callable<Integer> {
     }
 
     public static void main(String... args) {
+        ai.kompile.cli.common.KompileHome.normalizeUserHomeProperty();
         int exitCode = new CommandLine(new AgentCliMain()).execute(args);
         System.exit(exitCode);
     }

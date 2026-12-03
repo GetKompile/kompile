@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "provider": "openai",
+  "metadataSource": "DOCUMENTED_FALLBACK",
+  "source": {
+    "label": "OpenAI reasoning effort guide",
+    "url": "https://platform.openai.com/docs/guides/reasoning",
+    "verifiedAt": "2026-08-20",
+    "notice": "DOCUMENTED_FALLBACK — live provider capability metadata always takes precedence; this resource is used only when the selected model has no live thinking metadata."
+  },
+  "fastMode": {
+    "metadataSource": "DOCUMENTED_FALLBACK",
+    "source": {
+      "url": "https://developers.openai.com/api/docs/guides/fast-mode",
+      "verifiedAt": "2026-09-06",
+      "notice": "Higher per-token cost; model, account, region and capacity determine availability. OpenAI may fall back to standard processing."
+    },
+    "onRequest": {"service_tier": "priority"},
+    "offRequest": {"service_tier": "default"}
+  },
+  "structuredOutput": {
+    "metadataSource": "DOCUMENTED_FALLBACK",
+    "source": {
+      "url": "https://platform.openai.com/docs/guides/structured-outputs",
+      "verifiedAt": "2026-09-17",
+      "notice": "json_schema response_format is a documented transport capability on the chat-completions surface; model-level support still varies."
+    },
+    "jsonSchema": true
+  },
+  "profiles": [
+    {
+      "modelPatterns": [
+        "^gpt-6-astra(?:$|[-.].*)"
+      ],
+      "defaultValue": "medium",
+      "mandatory": false,
+      "options": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra high"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ]
+    },
+    {
+      "modelPatterns": [
+        "^gpt-6(?:\\.\\d+)?-sol(?:$|[-.].*)"
+      ],
+      "defaultValue": "medium",
+      "mandatory": false,
+      "options": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra high"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ]
+    },
+    {
+      "modelPatterns": [
+        "^gpt-5\\.6(?:$|[-.].*)"
+      ],
+      "defaultValue": "medium",
+      "mandatory": false,
+      "options": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra high"
+        },
+        {
+          "value": "max",
+          "label": "Max"
+        }
+      ]
+    },
+    {
+      "modelPatterns": [
+        "^gpt-5(?:$|[-.].*)"
+      ],
+      "defaultValue": "medium",
+      "mandatory": false,
+      "options": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra high"
+        }
+      ]
+    },
+    {
+      "modelPatterns": [
+        "^o[1-9](?:$|[-.].*)"
+      ],
+      "defaultValue": "medium",
+      "mandatory": false,
+      "options": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        }
+      ]
+    }
+  ]
+}

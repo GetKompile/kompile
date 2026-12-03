@@ -25,6 +25,7 @@ import java.io.*;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 
@@ -47,6 +48,12 @@ public class ApplicationPropertiesGenerator {
 
     /**
      * Generate application.properties file in the project's src/main/resources directory.
+     *
+     * <p>Generated projects depend on app-main, which ships a
+     * {@code KompileBootstrapEnvironmentPostProcessor} that supplies all framework defaults at
+     * startup. No active properties are needed here; all kompile config is managed JSON under
+     * {@code config/*.json}. The file is written as a comment-only stub so the path exists and
+     * tooling does not complain about a missing resource.
      */
     public void generate(File projectDir) throws IOException {
         File resourcesDir = new File(projectDir, "src/main/resources");
@@ -54,21 +61,11 @@ public class ApplicationPropertiesGenerator {
             throw new IOException("Could not create resources directory: " + resourcesDir.getAbsolutePath());
         }
         File appPropsFile = new File(resourcesDir, "application.properties");
-        ModuleSelection modules = config.getModules();
 
         try (FileWriter writer = new FileWriter(appPropsFile)) {
-            writeHeader(writer);
-
-            if (modules.has("vectorstore-pgvector")) {
-                writeDatabaseConfiguration(writer);
-                writeSchemaManagementConfiguration(writer);
-            }
-
-            writeAutoConfigurationExclusions(writer);
-            writeProviderEnablementFlags(writer);
-            writeStructuralConfiguration(writer);
-            writeModelCacheConfiguration(writer);
-            writeConfigurationTemplate(writer);
+            writer.write("# Intentionally empty.\n");
+            writer.write("# Framework bootstrap is supplied by app-main's KompileBootstrapEnvironmentPostProcessor;\n");
+            writer.write("# all kompile config is managed JSON under config/*.json.\n");
         }
         System.out.println("Generated application.properties: " + appPropsFile.getAbsolutePath());
     }
@@ -76,7 +73,7 @@ public class ApplicationPropertiesGenerator {
     private void writeHeader(FileWriter writer) throws IOException {
         writer.write("# Generated application.properties\n");
         writer.write("# Project: " + config.getConfigName() + "\n");
-        writer.write("# Generated on: " + new java.util.Date() + "\n");
+        writer.write("# Generated on: " + new Date() + "\n");
         writer.write("# Configured providers: " + getProviderSummary() + "\n\n");
 
         writer.write("# Logging\n");
@@ -126,6 +123,11 @@ public class ApplicationPropertiesGenerator {
     private void writeAutoConfigurationExclusions(FileWriter writer) throws IOException {
         writer.write("# Hibernate: disable ByteBuddy bytecode provider (kompile-app excludes it for native-image compat)\n");
         writer.write("spring.jpa.properties.hibernate.bytecode.provider=none\n\n");
+        // With the full module set, some beans are defined by both a @Service class and an
+        // auto-configuration @Bean (e.g. agentTaskService from kclaw + AgentTaskService). Allow
+        // overriding so the generated app boots instead of failing with BeanDefinitionOverrideException.
+        writer.write("# Allow auto-config beans to override same-named @Service beans (multi-module assembly)\n");
+        writer.write("spring.main.allow-bean-definition-overriding=true\n\n");
         writer.write("# Auto-configuration exclusions: prevent ambiguous bean errors\n");
         writer.write("spring.autoconfigure.exclude=\\\n");
         writer.write("    org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration,\\\n");
@@ -151,6 +153,41 @@ public class ApplicationPropertiesGenerator {
         writer.write("# Vector Stores\n");
         writer.write("spring.ai.vectorstore.pgvector.enabled=" + modules.has("vectorstore-pgvector") + "\n");
         writer.write("spring.ai.vectorstore.chroma.enabled=" + modules.has("vectorstore-chroma") + "\n\n");
+    }
+
+    /**
+     * Turn ON the graph / RAG feature set that kompile-app ships OFF by default. Without this a
+     * generated app boots but graph extraction, graph-RAG reasoning, query transformation,
+     * evaluation, guardrails and the filter chain are all silently dark (their
+     * {@code @ConditionalOnProperty} beans never register). We enable the graph-dependent flags
+     * only when a graph module is on the classpath, and the self-contained RAG middleware
+     * unconditionally (those properties are inert if their module is absent).
+     */
+    private void writeFeatureEnablementFlags(FileWriter writer) throws IOException {
+        ModuleSelection modules = config.getModules();
+        boolean hasGraph = modules.has("knowledge-graph") || modules.has("crawl-graph")
+                || modules.has("graph-algorithms");
+
+        writer.write("# =============================================================================\n");
+        writer.write("# FEATURE ENABLEMENT (kompile-app defaults these OFF; the generator turns the\n");
+        writer.write("# graph/RAG feature set ON so a generated app is fully functional out of the box)\n");
+        writer.write("# =============================================================================\n");
+
+        if (hasGraph) {
+            writer.write("# Graph extraction during indexing/crawl + graph-RAG reasoning in the ReAct agent.\n");
+            writer.write("kompile.graph.extraction.enabled=true\n");
+            writer.write("kompile.react.graph-rag-enabled=true\n");
+        }
+
+        writer.write("# RAG middleware (off by default in kompile-app; enabled here for a complete experience).\n");
+        writer.write("kompile.query-transform.enabled=true\n");
+        writer.write("kompile.evaluation.enabled=true\n");
+        writer.write("kompile.guardrails.enabled=true\n");
+        writer.write("kompile.filterchain.enabled=true\n");
+        if (modules.has("kvcache")) {
+            writer.write("kompile.kvcache.enabled=true\n");
+        }
+        writer.write("\n");
     }
 
     private void writeStructuralConfiguration(FileWriter writer) throws IOException {

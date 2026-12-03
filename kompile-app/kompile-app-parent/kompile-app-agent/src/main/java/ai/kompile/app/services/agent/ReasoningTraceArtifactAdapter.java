@@ -1,0 +1,115 @@
+/*
+ * Copyright 2025 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package ai.kompile.app.services.agent;
+
+import ai.kompile.graph.reasoning.unified.UnifiedGraph;
+import ai.kompile.knowledgegraph.unified.UnifiedGraphArtifactContributor;
+import ai.kompile.knowledgegraph.unified.UnifiedGraphArtifactImporter;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import lombok.extern.slf4j.Slf4j;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Bundles the in-JVM reasoning trace buffer ({@link ReasoningTraceStore}) inside a
+ * {@code .kgraph} artifact so that traces produced during an agent turn travel with the
+ * graph on snapshot/export.
+ *
+ * <h3>Export (contribute)</h3>
+ * <p>Takes a non-destructive {@link ReasoningTraceStore#snapshot(Long)} of the retained trace DTOs
+ * of the exported scope — a fact sheet's own traces, or every trace for the global graph — and
+ * serialises them as a JSON array stored under the {@value #ARTIFACT_NAME} artifact key.
+ * The buffer is <em>not</em> cleared — the normal {@link ReasoningTraceStore#drainSince} call
+ * path used by {@code AgentChatService} after each turn is unaffected.</p>
+ *
+ * <h3>Import (restore)</h3>
+ * <p>The artifact stays in the imported graph but is not pushed back into the
+ * {@link ReasoningTraceStore} buffer: that buffer is append-only and bounded, so activating
+ * historical traces could not be rolled back exactly.</p>
+ *
+ * <h3>Dependency direction</h3>
+ * <p>This class lives in {@code kompile-app-agent} which already depends on
+ * {@code kompile-knowledge-graph} (for {@link UnifiedGraphArtifactContributor}/
+ * {@link UnifiedGraphArtifactImporter} and the bridge SPI).  No cyclic dependency is
+ * introduced.</p>
+ */
+@Component
+@Slf4j
+public class ReasoningTraceArtifactAdapter
+        implements UnifiedGraphArtifactContributor, UnifiedGraphArtifactImporter {
+
+    /** Artifact entry name used inside the {@code .kgraph} ZIP. */
+    public static final String ARTIFACT_NAME = "reasoning/traces.json";
+
+    private final ReasoningTraceStore traceStore;
+    private final ObjectMapper objectMapper;
+
+    @Autowired
+    public ReasoningTraceArtifactAdapter(ReasoningTraceStore traceStore, ObjectMapper objectMapper) {
+        this.traceStore  = traceStore;
+        this.objectMapper = objectMapper;
+    }
+
+    // ── Export ───────────────────────────────────────────────────────────────────
+
+    @Override
+    public void contribute(Long factSheetId, UnifiedGraph graph) {
+        if (graph == null || traceStore == null) {
+            return;
+        }
+        // Take a non-destructive snapshot of this scope's retained entries; the normal
+        // drainSince() path used by AgentChatService is unaffected.
+        List<Map<String, Object>> traces = traceStore.snapshot(factSheetId);
+        if (traces.isEmpty()) {
+            return;
+        }
+        try {
+            byte[] bytes = objectMapper.writeValueAsBytes(traces);
+            graph.putArtifact(ARTIFACT_NAME, bytes);
+            log.debug("ReasoningTraceArtifactAdapter: bundled {} trace(s) for factSheet={} ({} bytes)",
+                    traces.size(), factSheetId, bytes.length);
+        } catch (Exception e) {
+            throw new IllegalStateException(
+                    "Could not serialize reasoning traces for factSheet=" + factSheetId, e);
+        }
+    }
+
+    // ── Import ───────────────────────────────────────────────────────────────────
+
+    @Override
+    public int importArtifacts(Long factSheetId, UnifiedGraph graph) {
+        // Historical UI trace DTOs remain portable but are not activated into the global bounded
+        // runtime buffer. Activation would be append-only and cannot be rolled back exactly.
+        return 0;
+    }
+
+    @Override
+    public boolean supportsExactRollback() {
+        return true;
+    }
+
+    @Override
+    public Set<String> managedArtifactPrefixes() {
+        return Set.of(ARTIFACT_NAME);
+    }
+}

@@ -21,6 +21,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.stream.Stream;
@@ -30,7 +31,10 @@ import java.util.stream.Stream;
  *
  * <h3>Search locations (in order, later overrides earlier):</h3>
  * <ol>
+ *   <li>{@code <install>/lib/skills/} — bundled first-party defaults</li>
+ *   <li>User provider skill directories — compatibility imports</li>
  *   <li>{@code ~/.kompile/skills/} — user-scoped skills</li>
+ *   <li>Project provider skill directories — compatibility imports</li>
  *   <li>{@code .kompile/skills/} — project-scoped skills (relative to working directory)</li>
  * </ol>
  *
@@ -41,7 +45,6 @@ import java.util.stream.Stream;
  * description: Deploy the current branch to staging
  * category: devops
  * tools: bash, read, grep, glob
- * max_steps: 30
  * model: default
  * ---
  * Deploy the current branch to staging. {{args}}
@@ -53,6 +56,7 @@ import java.util.stream.Stream;
 public class CustomSkillLoader {
 
     private static final Logger log = LoggerFactory.getLogger(CustomSkillLoader.class);
+    private static final long MAX_SKILL_BYTES = 1_048_576L;
 
     private final Path workingDirectory;
 
@@ -69,28 +73,74 @@ public class CustomSkillLoader {
     public Map<String, SkillConfig> loadAll() {
         Map<String, SkillConfig> skills = new LinkedHashMap<>();
 
-        // 1. User-scoped: ~/.kompile/skills/
-        Path userDir = KompileHome.homeDirectory().toPath().resolve("skills");
-        loadFromDirectory(userDir, skills);
+        // Ship defaults with the product, independently of any vendor installation.
+        // Explicit user/project definitions below retain override precedence.
+        loadFromDirectory(KompileHome.installDirectory().toPath().resolve("lib/skills"), skills, true);
 
-        // 2. Project-scoped: .kompile/skills/ (relative to working directory)
+        // Provider-shared skills are available to normal Kompile chat too. Explicit
+        // Kompile definitions load later and retain override precedence.
+        Path userHome = Path.of(System.getProperty("user.home"));
+        Map<String, SkillConfig> providerSkills = new LinkedHashMap<>();
+        for (Path providerDir : List.of(
+                userHome.resolve(".claude/skills"),
+                userHome.resolve(".codex/skills"),
+                userHome.resolve(".agents/skills"),
+                userHome.resolve(".gemini/skills"),
+                userHome.resolve(".config/opencode/skills"),
+                userHome.resolve(".qwen/skills"))) {
+            loadFromDirectory(providerDir, providerSkills, false);
+        }
+        skills.putAll(providerSkills);
+
+        // User-scoped Kompile skills override provider-shared definitions.
+        Path userDir = KompileHome.homeDirectory().toPath().resolve("skills");
+        loadFromDirectory(userDir, skills, true);
+
+        // Project provider skills override user definitions, while collisions between
+        // providers keep the first deterministic definition.
+        Map<String, SkillConfig> projectProviderSkills = new LinkedHashMap<>();
+        for (String provider : List.of(".claude", ".codex", ".agents", ".gemini", ".opencode", ".qwen")) {
+            loadFromDirectory(workingDirectory.resolve(provider).resolve("skills"),
+                    projectProviderSkills, false);
+        }
+        skills.putAll(projectProviderSkills);
+
+        // Project-scoped Kompile skills have the highest precedence.
         Path projectDir = workingDirectory.resolve(".kompile").resolve("skills");
-        loadFromDirectory(projectDir, skills);
+        loadFromDirectory(projectDir, skills, true);
 
         return skills;
     }
 
-    private void loadFromDirectory(Path dir, Map<String, SkillConfig> skills) {
-        if (!Files.isDirectory(dir)) return;
+    private void loadFromDirectory(Path dir, Map<String, SkillConfig> skills, boolean overwrite) {
+        if (SkillPathPolicy.hasSymlinkComponent(dir)
+                || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return;
+        Path normalizedDir = dir.toAbsolutePath().normalize();
 
         try (Stream<Path> stream = Files.list(dir)) {
-            stream.filter(p -> p.toString().endsWith(".md"))
+            stream.map(path -> Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
+                            ? path.resolve("SKILL.md") : path)
+                    .map(path -> path.toAbsolutePath().normalize())
+                    .filter(path -> path.startsWith(normalizedDir))
+                    .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                    .filter(p -> p.toString().endsWith(".md"))
                     .sorted()
                     .forEach(file -> {
                         try {
                             SkillConfig skill = parseSkillFile(file);
-                            if (skill != null) {
-                                skills.put(skill.getName(), skill);
+                            if (skill == null || !SkillRegistry.isValidName(skill.getName())) {
+                                log.warn("Skipping skill with invalid name from {}", file);
+                            } else if (!SkillRegistry.isInvokableName(skill.getName())) {
+                                log.warn("Skipping skill '{}' from {}: /{} is a built-in chat command",
+                                        skill.getName(), file, skill.getName());
+                            } else {
+                                String key = skill.getName().toLowerCase(Locale.ROOT);
+                                if (overwrite) {
+                                    skills.put(key, skill);
+                                } else if (skills.putIfAbsent(key, skill) != null) {
+                                    log.debug("Ignoring duplicate provider skill '{}' from {}",
+                                            skill.getName(), file);
+                                }
                             }
                         } catch (Exception e) {
                             log.warn("Failed to load skill from {}: {}", file, e.getMessage(), e);
@@ -105,7 +155,17 @@ public class CustomSkillLoader {
      * Parse a single skill definition file.
      */
     public SkillConfig parseSkillFile(Path file) throws IOException {
-        String content = Files.readString(file);
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Skill must be a regular non-symlink file: " + file);
+        }
+        if (Files.size(file) > MAX_SKILL_BYTES) {
+            throw new IOException("Skill exceeds " + MAX_SKILL_BYTES + " bytes: " + file);
+        }
+        String content;
+        try (var input = Files.newInputStream(file, StandardOpenOption.READ,
+                LinkOption.NOFOLLOW_LINKS)) {
+            content = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
 
         // Split frontmatter from body
         if (!content.startsWith("---")) {
@@ -139,7 +199,6 @@ public class CustomSkillLoader {
         String description = fields.getOrDefault("description", "Custom skill: " + name);
         String category = fields.getOrDefault("category", "custom");
         String modelHint = fields.getOrDefault("model", null);
-        int maxSteps = parseIntOrDefault(fields.get("max_steps"), 0);
 
         // Parse tools
         Set<String> allowedTools = null;
@@ -162,7 +221,6 @@ public class CustomSkillLoader {
                 .promptTemplate(body)
                 .category(category)
                 .modelHint(modelHint)
-                .maxSteps(maxSteps)
                 .allowedTools(allowedTools)
                 .builtIn(false)
                 .build();
@@ -181,12 +239,4 @@ public class CustomSkillLoader {
         return fields;
     }
 
-    private int parseIntOrDefault(String value, int defaultValue) {
-        if (value == null || value.isBlank()) return defaultValue;
-        try {
-            return Integer.parseInt(value.trim());
-        } catch (NumberFormatException e) {
-            return defaultValue;
-        }
-    }
 }

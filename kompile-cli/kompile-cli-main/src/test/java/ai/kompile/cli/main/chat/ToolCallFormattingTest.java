@@ -295,6 +295,29 @@ class ToolCallFormattingTest {
             String result = TerminalRenderer.prettifyToolInput("memory", input, 80);
             assertEquals("user_preferences", result);
         }
+
+        @Test
+        void processToolShouldShowOperationAndTarget() {
+            String input = "{\"action\":\"output\",\"process_id\":\"proc-042\",\"tail_lines\":200}";
+            String result = TerminalRenderer.prettifyToolInput("process", input, 80);
+            assertEquals("output · proc-042", result);
+        }
+
+        @Test
+        void batchToolsShouldShowCountsInsteadOfDumpingJson() {
+            String input = "{\"queries\":[{\"pattern\":\"one\"},{\"pattern\":\"two\"}]}";
+            assertEquals("queries=2", TerminalRenderer.prettifyToolInput("grep_batch", input, 80));
+        }
+
+        @Test
+        void fallbackRedactsSecretsAndCollapsesLargePayloads() {
+            String input = "{\"action\":\"run\",\"api_key\":\"do-not-print\",\"prompt\":\"large body\"}";
+            String result = TerminalRenderer.prettifyToolInput("custom_tool", input, 120);
+            assertTrue(result.contains("api_key=[redacted]"));
+            assertTrue(result.contains("prompt=10 chars"));
+            assertFalse(result.contains("do-not-print"));
+            assertFalse(result.contains("large body"));
+        }
     }
 
     // ===================================================================
@@ -468,6 +491,96 @@ class ToolCallFormattingTest {
             String output = renderer.renderToolCallComplete("read", result);
             assertTrue(output.contains("Permission denied"), "Error details should be shown");
         }
+
+        @Test
+        void completionRetainsAttemptedActionAndShowsContent() {
+            ToolResult result = ToolResult.success("AGENTS.md", "file contents",
+                    Map.of("totalLines", 252));
+            String output = renderer.renderToolCallComplete("read",
+                    "{\"file_path\":\"AGENTS.md\",\"limit\":250}", result);
+            assertTrue(output.contains("Read"));
+            assertTrue(output.contains("AGENTS.md"));
+            assertTrue(output.contains("totalLines=252"));
+            assertTrue(output.contains("↳ content:"), "Read completion should expose its content");
+            assertTrue(output.contains("file contents"), "Read completion should expose the returned content");
+            assertTrue(output.contains("\n"), "Detailed completion should retain multiline content");
+        }
+
+        @Test
+        void editCompletionShowsReplacementDiff() {
+            ToolResult result = ToolResult.success("Applied edit", "updated");
+            String input = "{\"file_path\":\"src/Foo.java\",\"old_string\":\"old line\","
+                    + "\"new_string\":\"new line\"}";
+
+            String output = renderer.renderToolCallComplete("edit", input, result);
+
+            assertTrue(output.contains("↳ diff:"), "Edit completion should expose a diff section");
+            assertTrue(output.contains("- old line"), "Deleted edit text should be visible");
+            assertTrue(output.contains("+ new line"), "Added edit text should be visible");
+            assertTrue(output.contains("↳ result:"), "Edit completion should retain the tool result");
+        }
+
+        @Test
+        void patchCompletionShowsHighlightedUnifiedDiff() {
+            ToolResult result = ToolResult.success("Applied patch", "updated");
+            String input = "{\"file_path\":\"src/Foo.java\",\"patch\":\"@@ -1 +1 @@\\n-old\\n+new\"}";
+
+            String output = new TerminalRenderer(true).renderToolCallComplete("patch", input, result);
+
+            assertTrue(output.contains("@@ -1 +1 @@"), "Patch hunk should be visible");
+            assertTrue(output.contains("-old"), "Patch deletion should be visible");
+            assertTrue(output.contains("+new"), "Patch addition should be visible");
+            assertTrue(output.contains("\033[31m-old"), "Patch deletions should be red when ANSI is enabled");
+            assertTrue(output.contains("\033[32m+new"), "Patch additions should be green when ANSI is enabled");
+        }
+
+        @Test
+        void writeCompletionShowsWrittenContent() {
+            ToolResult result = ToolResult.success("Created file", "created");
+            String input = "{\"file_path\":\"src/New.java\",\"content\":\"public class New {}\\n\"}";
+
+            String output = renderer.renderToolCallComplete("write", input, result);
+
+            assertTrue(output.contains("↳ content:"), "Write completion should expose written content");
+            assertTrue(output.contains("public class New {}"), "Written content should be visible");
+        }
+
+        /**
+         * Regression: grep results embed their source path per line and the INPUT
+         * names no file, so each output line must be styled through per-line
+         * filename inference (not a single input-derived language hint).
+         */
+        @Test
+        void grepCompletionHighlightsEmbeddedFilenameLines() {
+            String output = new TerminalRenderer(true).renderToolCallComplete("grep",
+                    "{\"pattern\":\"class Foo\"}",
+                    ToolResult.success("grep", "src/App.java:42:public class Foo {"));
+
+            assertTrue(output.contains("↳ content:"), "Grep completion should expose its output");
+            assertTrue(output.contains("\033[1;34mpublic\033[0m"),
+                    "Grep match line should be keyword-styled via its embedded filename: " + output);
+            // ANSI-disabled renderers keep the same content plain.
+            assertTrue(renderer.renderToolCallComplete("grep", "{\"pattern\":\"class Foo\"}",
+                    ToolResult.success("grep", "src/App.java:42:public class Foo {"))
+                    .contains("public class Foo {"), "Content must survive when ANSI is disabled");
+        }
+
+        /** grep_batch output wraps grep bodies under "== [n] /pattern/" headers; same per-line styling. */
+        @Test
+        void grepBatchCompletionHighlightsEmbeddedFilenameLines() {
+            String batchOutput = "1/1 queries succeeded\n\n"
+                    + "== [1] /class Foo/ in src\n"
+                    + "src/App.java:42:public class Foo {";
+            String output = new TerminalRenderer(true).renderToolCallComplete("grep_batch",
+                    "{\"queries\":[{\"pattern\":\"class Foo\"}]}",
+                    ToolResult.success("grep_batch", batchOutput));
+
+            assertTrue(output.contains("↳ content:"), "grep_batch completion should expose its output");
+            assertTrue(output.contains("\033[1;34mpublic\033[0m"),
+                    "grep_batch match line should be keyword-styled via its embedded filename: " + output);
+            assertTrue(output.contains("== [1] /class Foo/ in src"),
+                    "Section header should remain visible (and unstyled): " + output);
+        }
     }
 
     // ===================================================================
@@ -512,6 +625,101 @@ class ToolCallFormattingTest {
         void successToolCall_shouldShowCheckmark() {
             String output = renderer.renderSubagentToolCall("read", false);
             assertTrue(output.contains("Read"));
+        }
+
+        @Test
+        void completedToolCall_shouldShowMultilineResultDetails() {
+            ToolResult result = ToolResult.success(
+                    "AGENTS.md", "line one\nline two", Map.of("totalLines", 2));
+
+            String output = renderer.renderSubagentToolCall(
+                    "read", "{\"file_path\":\"AGENTS.md\"}", result);
+
+            assertTrue(output.contains("Read"));
+            assertTrue(output.contains("↳ output:"));
+            assertTrue(output.contains("line one"));
+            assertTrue(output.contains("line two"));
+            assertTrue(output.contains("totalLines=2"));
+            assertTrue(output.contains("\n"));
+        }
+
+        /**
+         * Regression: subagent tool output used to print raw and unstyled while
+         * the main transcript path styled the same payloads. File-naming inputs
+         * (read over a .java file) must keyword-style their body, and grep-style
+         * outputs must style through per-line filename inference.
+         */
+        @Test
+        void completedToolCall_highlightsReadOutputByInputFile() {
+            String output = new TerminalRenderer(true).renderSubagentToolCall(
+                    "read", "{\"file_path\":\"src/App.java\"}",
+                    ToolResult.success("src/App.java", "public class Foo {"));
+
+            assertTrue(output.contains("↳ output:"), "output body must remain visible: " + output);
+            assertTrue(output.contains("\033[1;34mpublic\033[0m"),
+                    "subagent read body should be keyword-styled via the input path: " + output);
+        }
+
+        @Test
+        void completedToolCall_highlightsGrepOutputPerEmbeddedLine() {
+            String output = new TerminalRenderer(true).renderSubagentToolCall(
+                    "grep", "{\"pattern\":\"class Foo\"}",
+                    ToolResult.success("src/App.java:42:public class Foo {"));
+
+            assertTrue(output.contains("\033[1;34mpublic\033[0m"),
+                    "subagent grep body should be styled via the embedded filename: " + output);
+        }
+
+        @Test
+        void completedToolCall_cudaReadOutputHighlightsCudaQualifiers() {
+            String output = new TerminalRenderer(true).renderSubagentToolCall(
+                    "read", "{\"file_path\":\"src/kernels.cu\"}",
+                    ToolResult.success("src/kernels.cu", "__global__ void k(float* x) {"));
+
+            assertTrue(output.contains("\033[1;34m__global__\033[0m"),
+                    "CUDA execution-space qualifier should be keyword-styled: " + output);
+            assertTrue(output.contains("\033[36mvoid\033[0m"),
+                    "C types should stay type-styled: " + output);
+        }
+
+        @Test
+        void completedToolCall_shouldBoundLargeResultDetails() {
+            String output = renderer.renderSubagentToolCall(
+                    "read", "{\"file_path\":\"large.txt\"}",
+                    ToolResult.success("large.txt", "x".repeat(8_001)));
+
+            assertTrue(output.contains("tool output truncated at 8000 chars"));
+            assertFalse(output.contains("x".repeat(8_001)));
+        }
+
+        @Test
+        void editDiff_shouldColorRemovedAndAddedLines() {
+            TerminalRenderer ansiRenderer = new TerminalRenderer(true);
+            String input = "{\"file_path\":\"src/Main.java\","
+                    + "\"old_string\":\"old line\\nkeep\","
+                    + "\"new_string\":\"new line\\nkeep\"}";
+
+            String output = ansiRenderer.renderSubagentToolCall(
+                    "edit", input, ToolResult.success("Main.java", "Applied edit"));
+
+            String esc = String.valueOf((char) 27);
+            assertTrue(output.contains(esc + "[31m- old line" + esc + "[0m"));
+            assertTrue(output.contains(esc + "[32m+ new line" + esc + "[0m"));
+        }
+
+        @Test
+        void patchDiff_shouldColorUnifiedRemovedAndAddedLines() {
+            TerminalRenderer ansiRenderer = new TerminalRenderer(true);
+            String input = "{\"patch\":\"*** Begin Patch\\n"
+                    + "*** Update File: src/Main.java\\n@@\\n"
+                    + "-old line\\n+new line\\n*** End Patch\"}";
+
+            String output = ansiRenderer.renderSubagentToolCall(
+                    "patch", input, ToolResult.success("patch", "Patch applied"));
+
+            String esc = String.valueOf((char) 27);
+            assertTrue(output.contains(esc + "[31m-old line" + esc + "[0m"));
+            assertTrue(output.contains(esc + "[32m+new line" + esc + "[0m"));
         }
 
         @Test
@@ -692,24 +900,11 @@ class ToolCallFormattingTest {
     class MiscRendering {
 
         @Test
-        void renderAgentTurnStart_shouldShowStepCounter() {
-            String output = renderer.renderAgentTurnStart(3, 10);
-            assertTrue(output.contains("step 3/10"));
-        }
-
-        @Test
         void renderCompactionNotice_shouldShowTokenCounts() {
             String output = renderer.renderCompactionNotice(50000, 20000);
             assertTrue(output.contains("50000"));
             assertTrue(output.contains("20000"));
             assertTrue(output.contains("context compacted"));
-        }
-
-        @Test
-        void renderMaxStepsWarning_shouldShowLimit() {
-            String output = renderer.renderMaxStepsWarning(25);
-            assertTrue(output.contains("25"));
-            assertTrue(output.contains("maximum steps"));
         }
 
         @Test

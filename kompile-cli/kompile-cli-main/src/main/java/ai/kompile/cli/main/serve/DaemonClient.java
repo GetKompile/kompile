@@ -17,7 +17,11 @@
 package ai.kompile.cli.main.serve;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.CliProcessLauncher;
 import ai.kompile.cli.main.chat.enforcer.EnforcerRuntimePolicy;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.*;
 import java.net.StandardProtocolFamily;
@@ -27,7 +31,13 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Client-side connector to the kompile daemon Unix domain socket.
@@ -40,6 +50,8 @@ import java.util.concurrent.TimeUnit;
  * </ol>
  */
 public class DaemonClient implements Closeable {
+
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
 
     private final SocketChannel channel;
     private final BufferedReader reader;
@@ -59,6 +71,12 @@ public class DaemonClient implements Closeable {
      * @return connected client, or null if daemon is not running
      */
     public static DaemonClient connect(String type, Path workDir) {
+        return connect(type, workDir, null, null);
+    }
+
+    /** Connect while forwarding an MCP profile and its resolved tool allowlist. */
+    public static DaemonClient connect(String type, Path workDir, String profile,
+                                       Collection<String> allowedTools) {
         Path socketPath = KompileHome.daemonSocketFile().toPath();
         if (!Files.exists(socketPath)) return null;
 
@@ -73,24 +91,49 @@ public class DaemonClient implements Closeable {
                     Channels.newOutputStream(channel), StandardCharsets.UTF_8);
 
             // Send protocol header
-            StringBuilder headerBuilder = new StringBuilder();
-            headerBuilder.append("{\"type\":\"").append(type).append("\",\"workDir\":\"")
-                    .append(escapeJson(workDir.toAbsolutePath().toString())).append("\"");
-            String active = System.getenv(EnforcerRuntimePolicy.ENV_ACTIVE);
-            String policyFile = System.getenv(EnforcerRuntimePolicy.ENV_POLICY_FILE);
-            if (Boolean.parseBoolean(active) && policyFile != null && !policyFile.isBlank()) {
-                headerBuilder.append(",\"enforcerPolicyFile\":\"")
-                        .append(escapeJson(policyFile)).append("\"");
-            }
-            headerBuilder.append("}\n");
-            String header = headerBuilder.toString();
-            writer.write(header);
+            writer.write(protocolHeader(type, workDir, profile, allowedTools));
             writer.flush();
 
             return new DaemonClient(channel, reader, writer);
         } catch (IOException e) {
             // Daemon socket exists but not responding — stale
             return null;
+        }
+    }
+
+    static String protocolHeader(String type, Path workDir, String profile,
+                                 Collection<String> allowedTools) {
+        ObjectNode header = MAPPER.createObjectNode();
+        header.put("type", type);
+        header.put("workDir", workDir.toAbsolutePath().toString());
+        header.put("hookRunning", "1".equals(System.getenv("KOMPILE_HOOK_RUNNING")));
+        if (profile != null && !profile.isBlank()) {
+            header.put("profile", profile.trim());
+        }
+        if (allowedTools != null) {
+            TreeSet<String> sortedTools = new TreeSet<>();
+            for (String tool : allowedTools) {
+                if (tool != null && !tool.isBlank()) sortedTools.add(tool.trim());
+            }
+            var array = header.putArray("allowedTools");
+            sortedTools.forEach(array::add);
+        }
+        String active = System.getenv(EnforcerRuntimePolicy.ENV_ACTIVE);
+        String policyFile = System.getenv(EnforcerRuntimePolicy.ENV_POLICY_FILE);
+        if (Boolean.parseBoolean(active) && policyFile != null && !policyFile.isBlank()) {
+            header.put("enforcerPolicyFile", policyFile);
+        }
+        // A subagent's depth must survive the daemon boundary: McpSocketSession runs
+        // in the shared daemon's JVM, whose env is the daemon's, not this client's.
+        String depth = System.getenv(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.DEPTH_ENV);
+        if (depth != null && !depth.isBlank()) {
+            header.put(ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.DEPTH_ENV, depth.trim());
+        }
+
+        try {
+            return MAPPER.writeValueAsString(header) + "\n";
+        } catch (IOException impossible) {
+            throw new IllegalStateException("Unable to serialize daemon protocol header", impossible);
         }
     }
 
@@ -103,8 +146,14 @@ public class DaemonClient implements Closeable {
      * @return connected client, or null if daemon could not be started
      */
     public static DaemonClient ensureDaemon(String type, Path workDir) {
+        return ensureDaemon(type, workDir, null, null);
+    }
+
+    /** Connect/start a daemon while preserving the caller's resolved MCP profile. */
+    public static DaemonClient ensureDaemon(String type, Path workDir, String profile,
+                                            Collection<String> allowedTools) {
         // Try existing daemon first
-        DaemonClient client = connect(type, workDir);
+        DaemonClient client = connect(type, workDir, profile, allowedTools);
         if (client != null) return client;
 
         // No daemon running — start one in the background
@@ -117,7 +166,7 @@ public class DaemonClient implements Closeable {
                 Thread.currentThread().interrupt();
                 return null;
             }
-            client = connect(type, workDir);
+            client = connect(type, workDir, profile, allowedTools);
             if (client != null) return client;
         }
 
@@ -140,20 +189,11 @@ public class DaemonClient implements Closeable {
         runtimeDir.mkdirs();
 
         try {
-            String currentCommand = ProcessHandle.current().info().command().orElse("java");
-            ProcessBuilder pb;
-
-            if (!currentCommand.toLowerCase().contains("java")) {
-                // Native image — re-exec ourselves
-                pb = new ProcessBuilder(currentCommand, "serve",
-                        "--idle-timeout", "30");
-            } else {
-                // JVM — need classpath
-                String classPath = System.getProperty("java.class.path");
-                pb = new ProcessBuilder(currentCommand, "-cp", classPath,
-                        "ai.kompile.cli.main.MainCommand", "serve",
-                        "--idle-timeout", "30");
-            }
+            List<String> command = CliProcessLauncher.commandFor(List.of(
+                    "serve", "--idle-timeout", "30"));
+            ProcessBuilder pb = new ProcessBuilder(command);
+            // Recursion suppression belongs to a connection, never a shared daemon lifetime.
+            pb.environment().remove("KOMPILE_HOOK_RUNNING");
 
             pb.redirectOutput(ProcessBuilder.Redirect.appendTo(
                     new File(runtimeDir, "daemon.log")));
@@ -222,7 +262,7 @@ public class DaemonClient implements Closeable {
                     ProcessHandle.of(Long.parseLong(pid)).ifPresentOrElse(
                             ph -> {
                                 ph.info().startInstant().ifPresent(start -> {
-                                    long uptimeSec = java.time.Duration.between(start, java.time.Instant.now()).getSeconds();
+                                    long uptimeSec = Duration.between(start, Instant.now()).getSeconds();
                                     long hours = uptimeSec / 3600;
                                     long mins = (uptimeSec % 3600) / 60;
                                     sb.append(" (uptime: ");
@@ -297,8 +337,8 @@ public class DaemonClient implements Closeable {
         // Track whether daemon sent at least one response.
         // If the daemon dies before responding, we must throw so the caller
         // can fall back to in-process mode instead of silently producing no output.
-        java.util.concurrent.atomic.AtomicBoolean receivedAny = new java.util.concurrent.atomic.AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicBoolean daemonClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicBoolean receivedAny = new AtomicBoolean(false);
+        AtomicBoolean daemonClosed = new AtomicBoolean(false);
 
         // daemon→stdout in a background thread
         Thread outPump = new Thread(() -> {
@@ -354,7 +394,4 @@ public class DaemonClient implements Closeable {
         }
     }
 
-    private static String escapeJson(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
-    }
 }

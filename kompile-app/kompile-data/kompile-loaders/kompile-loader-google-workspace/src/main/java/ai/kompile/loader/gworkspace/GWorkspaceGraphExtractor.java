@@ -21,10 +21,15 @@ import ai.kompile.core.graphrag.GraphConstants;
 import ai.kompile.core.graphrag.format.GraphExtractionSchema;
 import static ai.kompile.core.graphrag.GraphConstants.*;
 import ai.kompile.core.graphrag.format.GraphExtractionSchema.*;
+import ai.kompile.core.graphrag.model.Entity;
+import ai.kompile.core.graphrag.model.Graph;
+import ai.kompile.core.graphrag.model.Relationship;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.ai.document.Document;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -195,25 +200,16 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
     @Override
     public ExtractionResult extractBatch(List<Document> docs) {
         Map<String, ExtractedEntity> mergedEntities = new LinkedHashMap<>();
-        List<ExtractedRelation> allRelations = new ArrayList<>();
+        Map<String, ExtractedRelation> mergedRelations = new LinkedHashMap<>();
 
         for (Document doc : docs) {
-            ExtractionResult result = extract(doc);
-            for (ExtractedEntity entity : result.entities()) {
-                addEntity(mergedEntities, entity);
-            }
-            allRelations.addAll(result.relations());
+            ai.kompile.core.graphrag.ExtractorUtils.mergeResult(
+                    mergedEntities, mergedRelations, extract(doc));
         }
-
-        // Deduplicate relations
-        Set<String> seen = new HashSet<>();
-        List<ExtractedRelation> uniqueRelations = allRelations.stream()
-                .filter(r -> seen.add(r.source() + "|" + r.target() + "|" + r.type()))
-                .collect(Collectors.toCollection(ArrayList::new));
 
         return ExtractionResult.of(
                 new ArrayList<>(mergedEntities.values()),
-                uniqueRelations,
+                new ArrayList<>(mergedRelations.values()),
                 ExtractionMetadata.forChunk(null, null, "gworkspace-rule-extractor")
         );
     }
@@ -801,7 +797,7 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
                     if (email == null) continue;
 
                     addPersonEntity(entities, email, name);
-                    Map<String, String> sharedRelProps = new java.util.LinkedHashMap<>(fileRelProps);
+                    Map<String, String> sharedRelProps = new LinkedHashMap<>(fileRelProps);
                     if (role != null) sharedRelProps.put("role", role);
                     relations.add(new ExtractedRelation(
                             entityId("drive:" + fileId),
@@ -1112,11 +1108,11 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
         Object tableGraphObj = meta.get(META_TABLE_GRAPH);
         if (tableGraphObj instanceof String tableGraphJson && !((String) tableGraphObj).isBlank()) {
             try {
-                com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-                ai.kompile.core.graphrag.model.Graph cellGraph = mapper.readValue(tableGraphJson,
-                        ai.kompile.core.graphrag.model.Graph.class);
+                ObjectMapper mapper = new ObjectMapper();
+                Graph cellGraph = mapper.readValue(tableGraphJson,
+                        Graph.class);
                 if (cellGraph.getEntities() != null) {
-                    for (ai.kompile.core.graphrag.model.Entity e : cellGraph.getEntities()) {
+                    for (Entity e : cellGraph.getEntities()) {
                         if (e == null || e.getId() == null || e.getTitle() == null || e.getType() == null) {
                             log.debug("Skipping table graph entity with null id/title/type: {}", e);
                             continue;
@@ -1134,7 +1130,7 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
                     }
                 }
                 if (cellGraph.getRelationships() != null) {
-                    for (ai.kompile.core.graphrag.model.Relationship r : cellGraph.getRelationships()) {
+                    for (Relationship r : cellGraph.getRelationships()) {
                         if (r == null || r.getSource() == null || r.getTarget() == null || r.getType() == null) {
                             log.debug("Skipping table graph relationship with null source/target/type: {}", r);
                             continue;
@@ -1419,7 +1415,7 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
         Object recurrenceObj = meta.get("gworkspace.calendar.recurrence");
         if (recurrenceObj instanceof List<?> recList && !recList.isEmpty()) {
             eventProps.put("recurrence", recList.stream()
-                    .map(Object::toString).collect(java.util.stream.Collectors.joining(";")));
+                    .map(Object::toString).collect(Collectors.joining(";")));
         }
 
         addEntity(entities, new ExtractedEntity(
@@ -1645,7 +1641,7 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
     // ========== Person entity helpers ==========
 
     private void addPersonEntity(Map<String, ExtractedEntity> entities, String email, String name) {
-        if (email == null) return;
+        if (email == null || email.isBlank()) return;
         email = email.toLowerCase().trim();
 
         List<String> aliases = new ArrayList<>();
@@ -1666,7 +1662,13 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
     }
 
     private static String personEntityId(String email) {
-        return entityId("person:" + (email != null ? email.toLowerCase().trim() : "unknown"));
+        // Null/blank email → no stable person identity. Return null so the caller's relation target is
+        // null (dropped at persist) rather than pointing at a shared "person:unknown" node that
+        // dangles (addPersonEntity creates no such node) and conflates every unidentifiable sender.
+        if (email == null || email.isBlank()) {
+            return null;
+        }
+        return entityId("person:" + email.toLowerCase().trim());
     }
 
     // ========== Email parsing helpers ==========
@@ -1773,49 +1775,11 @@ public class GWorkspaceGraphExtractor implements DocumentGraphExtractor {
     // ========== Common utilities ==========
 
     private static String entityId(String key) {
-        return UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        return UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     private void addEntity(Map<String, ExtractedEntity> index, ExtractedEntity entity) {
-        ExtractedEntity existing = index.get(entity.id());
-        if (existing == null) {
-            index.put(entity.id(), entity);
-            return;
-        }
-
-        // Merge: union aliases, keep higher confidence, prefer real name over ID
-        Set<String> aliases = new LinkedHashSet<>();
-        if (existing.aliases() != null) aliases.addAll(existing.aliases());
-        if (entity.aliases() != null) aliases.addAll(entity.aliases());
-
-        String name = existing.name();
-        // Prefer a real name over a generic label
-        if (name.startsWith("Message ") || name.startsWith("Thread ") || name.startsWith("Event ")
-                || name.contains("@") || name.matches("[a-f0-9-]+")) {
-            if (!entity.name().startsWith("Message ") && !entity.name().startsWith("Thread ")
-                    && !entity.name().startsWith("Event ") && !entity.name().matches("[a-f0-9-]+")) {
-                name = entity.name();
-            }
-        }
-
-        double confidence = Math.max(
-                existing.confidence() != null ? existing.confidence() : 0,
-                entity.confidence() != null ? entity.confidence() : 0
-        );
-
-        String description = existing.description();
-        if ((description == null || description.length() < 20) && entity.description() != null) {
-            description = entity.description();
-        }
-
-        Map<String, String> props = new LinkedHashMap<>();
-        if (existing.properties() != null) props.putAll(existing.properties());
-        if (entity.properties() != null) props.putAll(entity.properties());
-
-        index.put(entity.id(), new ExtractedEntity(
-                entity.id(), name, existing.type(),
-                new ArrayList<>(aliases), description, confidence, props
-        ));
+        ai.kompile.core.graphrag.ExtractorUtils.addEntity(index, entity);
     }
 
     private static String str(Object obj) {

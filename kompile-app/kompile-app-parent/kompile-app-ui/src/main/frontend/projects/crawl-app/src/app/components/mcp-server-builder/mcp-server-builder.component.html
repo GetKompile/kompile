@@ -1,0 +1,245 @@
+<!--
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *   distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ * limitations under the License.
+ -->
+
+<div class="mcp-server-builder">
+  <div class="header">
+    <h2>MCP Server Builder</h2>
+    <p class="subtitle">Create and manage custom Model Context Protocol servers</p>
+  </div>
+
+  <mat-tab-group [(selectedIndex)]="activeTab" class="main-tabs">
+    <!-- Servers Tab -->
+    <mat-tab label="Servers">
+      <div class="tab-content">
+        <div class="toolbar">
+          <button mat-raised-button color="primary" (click)="createServer()">
+            <mat-icon>add</mat-icon> New Server
+          </button>
+          <button mat-button (click)="openImportDialog()">
+            <mat-icon>upload</mat-icon> Import
+          </button>
+          <button mat-button (click)="loadServers()">
+            <mat-icon>refresh</mat-icon> Refresh
+          </button>
+        </div>
+
+        <div class="server-list" *ngIf="!isLoading">
+          <mat-card *ngFor="let server of servers" class="server-card" [class.selected]="selectedServer?.id === server.id">
+            <mat-card-header>
+              <mat-icon mat-card-avatar [style.color]="getStatusColor(server.status)">{{ getStatusIcon(server.status) }}</mat-icon>
+              <mat-card-title>{{ server.name }}</mat-card-title>
+              <mat-card-subtitle>
+                {{ server.transportType }} | Port {{ server.port }} | v{{ server.version }}
+              </mat-card-subtitle>
+            </mat-card-header>
+
+            <mat-card-content>
+              <p *ngIf="server.description">{{ server.description }}</p>
+              <div class="stats">
+                <span class="stat"><mat-icon>build</mat-icon> {{ server.tools.length || 0 }} tools</span>
+                <span class="stat"><mat-icon>storage</mat-icon> {{ server.resources.length || 0 }} resources</span>
+                <span class="stat"><mat-icon>chat</mat-icon> {{ server.prompts.length || 0 }} prompts</span>
+              </div>
+            </mat-card-content>
+
+            <mat-card-actions>
+              <button mat-button (click)="selectServer(server)">
+                <mat-icon>settings</mat-icon> Configure
+              </button>
+              <button mat-button (click)="editServer(server)">
+                <mat-icon>edit</mat-icon> Edit
+              </button>
+              <button mat-button *ngIf="server.status === 'STOPPED'" (click)="startServer(server)" color="primary">
+                <mat-icon>play_arrow</mat-icon> Start
+              </button>
+              <button mat-button *ngIf="server.status === 'RUNNING'" (click)="stopServer(server)" color="warn">
+                <mat-icon>stop</mat-icon> Stop
+              </button>
+              <button mat-button *ngIf="server.status === 'RUNNING'" (click)="restartServer(server)">
+                <mat-icon>refresh</mat-icon> Restart
+              </button>
+              <button mat-icon-button [matMenuTriggerFor]="serverMenu">
+                <mat-icon>more_vert</mat-icon>
+              </button>
+              <mat-menu #serverMenu="matMenu">
+                <button mat-menu-item (click)="exportServer(server)">
+                  <mat-icon>download</mat-icon> Export
+                </button>
+                <button mat-menu-item (click)="deleteServer(server)" class="delete-action">
+                  <mat-icon>delete</mat-icon> Delete
+                </button>
+              </mat-menu>
+            </mat-card-actions>
+          </mat-card>
+
+          <div *ngIf="servers.length === 0" class="empty-state">
+            <mat-icon>dns</mat-icon>
+            <p>No MCP servers configured yet.</p>
+            <button mat-raised-button color="primary" (click)="createServer()">Create Your First Server</button>
+          </div>
+        </div>
+
+        <mat-spinner *ngIf="isLoading" diameter="40"></mat-spinner>
+      </div>
+    </mat-tab>
+
+    <!-- Tools Tab -->
+    <mat-tab label="Tools" [disabled]="!selectedServer">
+      <div class="tab-content" *ngIf="selectedServer">
+        <div class="toolbar">
+          <span class="context-info">Server: <strong>{{ selectedServer.name }}</strong></span>
+          <button mat-raised-button color="primary" (click)="createTool()">
+            <mat-icon>add</mat-icon> New Tool
+          </button>
+        </div>
+
+        <div class="item-list">
+          <mat-card *ngFor="let tool of selectedServer.tools" class="item-card">
+            <mat-card-header>
+              <mat-icon mat-card-avatar>build</mat-icon>
+              <mat-card-title>{{ tool.name }}</mat-card-title>
+              <mat-card-subtitle>{{ tool.implementationType }}</mat-card-subtitle>
+            </mat-card-header>
+
+            <mat-card-content>
+              <p>{{ tool.description }}</p>
+              <div class="params" *ngIf="tool.parameters?.length">
+                <span class="label">Parameters:</span>
+                <mat-chip-listbox>
+                  <mat-chip *ngFor="let param of tool.parameters">
+                    {{ param.name }}: {{ param.type }}
+                    <span *ngIf="param.required" class="required">*</span>
+                  </mat-chip>
+                </mat-chip-listbox>
+              </div>
+            </mat-card-content>
+
+            <mat-card-actions>
+              <mat-slide-toggle [(ngModel)]="tool.enabled" [ngModelOptions]="{standalone: true}" (change)="saveTool()">Enabled</mat-slide-toggle>
+              <button mat-button (click)="editTool(tool)">
+                <mat-icon>edit</mat-icon> Edit
+              </button>
+              <button mat-button color="warn" (click)="deleteTool(tool)">
+                <mat-icon>delete</mat-icon> Delete
+              </button>
+            </mat-card-actions>
+          </mat-card>
+
+          <div *ngIf="selectedServer.tools?.length === 0" class="empty-state">
+            <mat-icon>build</mat-icon>
+            <p>No tools configured for this server.</p>
+            <button mat-raised-button color="primary" (click)="createTool()">Add Tool</button>
+          </div>
+        </div>
+      </div>
+    </mat-tab>
+
+    <!-- Resources Tab -->
+    <mat-tab label="Resources" [disabled]="!selectedServer">
+      <div class="tab-content" *ngIf="selectedServer">
+        <div class="toolbar">
+          <span class="context-info">Server: <strong>{{ selectedServer.name }}</strong></span>
+          <button mat-raised-button color="primary" (click)="createResource()">
+            <mat-icon>add</mat-icon> New Resource
+          </button>
+        </div>
+
+        <div class="item-list">
+          <mat-card *ngFor="let resource of selectedServer.resources" class="item-card">
+            <mat-card-header>
+              <mat-icon mat-card-avatar>storage</mat-icon>
+              <mat-card-title>{{ resource.name }}</mat-card-title>
+              <mat-card-subtitle>{{ resource.resourceType }} | {{ resource.mimeType }}</mat-card-subtitle>
+            </mat-card-header>
+
+            <mat-card-content>
+              <p class="uri"><strong>URI:</strong> {{ resource.uri }}</p>
+              <p *ngIf="resource.description">{{ resource.description }}</p>
+            </mat-card-content>
+
+            <mat-card-actions>
+              <mat-slide-toggle [(ngModel)]="resource.enabled" [ngModelOptions]="{standalone: true}" (change)="saveResource()">Enabled</mat-slide-toggle>
+              <button mat-button (click)="editResource(resource)">
+                <mat-icon>edit</mat-icon> Edit
+              </button>
+              <button mat-button color="warn" (click)="deleteResource(resource)">
+                <mat-icon>delete</mat-icon> Delete
+              </button>
+            </mat-card-actions>
+          </mat-card>
+
+          <div *ngIf="selectedServer.resources?.length === 0" class="empty-state">
+            <mat-icon>storage</mat-icon>
+            <p>No resources configured for this server.</p>
+            <button mat-raised-button color="primary" (click)="createResource()">Add Resource</button>
+          </div>
+        </div>
+      </div>
+    </mat-tab>
+
+    <!-- Prompts Tab -->
+    <mat-tab label="Prompts" [disabled]="!selectedServer">
+      <div class="tab-content" *ngIf="selectedServer">
+        <div class="toolbar">
+          <span class="context-info">Server: <strong>{{ selectedServer.name }}</strong></span>
+          <button mat-raised-button color="primary" (click)="createPrompt()">
+            <mat-icon>add</mat-icon> New Prompt
+          </button>
+        </div>
+
+        <div class="item-list">
+          <mat-card *ngFor="let prompt of selectedServer.prompts" class="item-card">
+            <mat-card-header>
+              <mat-icon mat-card-avatar>chat</mat-icon>
+              <mat-card-title>{{ prompt.name }}</mat-card-title>
+              <mat-card-subtitle>{{ prompt.messages.length || 0 }} messages, {{ prompt.arguments.length || 0 }} arguments</mat-card-subtitle>
+            </mat-card-header>
+
+            <mat-card-content>
+              <p *ngIf="prompt.description">{{ prompt.description }}</p>
+              <div class="args" *ngIf="prompt.arguments?.length">
+                <span class="label">Arguments:</span>
+                <mat-chip-listbox>
+                  <mat-chip *ngFor="let arg of prompt.arguments">
+                    {{ arg.name }}
+                    <span *ngIf="arg.required" class="required">*</span>
+                  </mat-chip>
+                </mat-chip-listbox>
+              </div>
+            </mat-card-content>
+
+            <mat-card-actions>
+              <mat-slide-toggle [(ngModel)]="prompt.enabled" [ngModelOptions]="{standalone: true}" (change)="savePrompt()">Enabled</mat-slide-toggle>
+              <button mat-button (click)="editPrompt(prompt)">
+                <mat-icon>edit</mat-icon> Edit
+              </button>
+              <button mat-button color="warn" (click)="deletePrompt(prompt)">
+                <mat-icon>delete</mat-icon> Delete
+              </button>
+            </mat-card-actions>
+          </mat-card>
+
+          <div *ngIf="selectedServer.prompts?.length === 0" class="empty-state">
+            <mat-icon>chat</mat-icon>
+            <p>No prompts configured for this server.</p>
+            <button mat-raised-button color="primary" (click)="createPrompt()">Add Prompt</button>
+          </div>
+        </div>
+      </div>
+    </mat-tab>
+  </mat-tab-group>
+
+</div>

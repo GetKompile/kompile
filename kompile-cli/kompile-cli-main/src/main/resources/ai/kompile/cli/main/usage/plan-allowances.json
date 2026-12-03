@@ -1,0 +1,39 @@
+{
+  "version": "2026-11-24",
+  "_comment": "How each plan vendor counts a request against its allowance, from the vendors' own docs. ~/.kompile/config/plan-allowances.json (same schema) overrides any key here; its \"plans\" names the plan a vendor's keys are on (\"opencode-go\": \"go-plus\"), or one key's (\"opencode-go:key-…\"), when the vendor's quota reading does not say.",
+  "plans": {},
+  "vendors": {
+    "zai": {
+      "source": "https://docs.z.ai/devpack/overview#credit-calculation",
+      "unit": "credits",
+      "formula": "credits = (input x input + cached input x cacheRead + output x output) / divisor, x offPeak outside the peak hours",
+      "divisor": 10000,
+      "offPeak": 0.5,
+      "peak": { "offset": "+08:00", "days": [1, 2, 3, 4, 5], "fromHour": 14, "toHour": 18 },
+      "models": {
+        "glm-5.4": { "input": 4.6, "cacheRead": 1.1, "output": 16 },
+        "glm-5.3": { "input": 6.9, "cacheRead": 1.7, "output": 24 },
+        "glm-5.3-flash": { "input": 2.3, "cacheRead": 0.56, "output": 8 }
+      },
+      "windows": {
+        "PT5H": { "lite": 2000, "pro": 12000, "max": 28000 },
+        "P7D": { "lite": 10000, "pro": 60000, "max": 140000 }
+      },
+      "_starts": "How each window runs: fixed = from the reading's reset back; first-use = opens at the first request, lasts its length; sliding = the length before any moment. Z.AI: 'credit quota resets 5 hours after consumption'.",
+      "starts": { "PT5H": "sliding", "P7D": "fixed" }
+    },
+    "opencode-go": {
+      "source": "https://opencode.ai/docs/go/#usage-limits",
+      "unit": "usd",
+      "formula": "share of the monthly allowance = dollars at Go token prices / the model's monthly limit on the plan; a window holds fraction x the monthly allowance",
+      "catalog": "https://opencode.ai/inference/go/v1/models",
+      "windows": {
+        "PT5H": 0.2,
+        "P7D": 0.5,
+        "P1M": 1.0
+      },
+      "_starts": "OpenCode Go: 'The window starts when you first use your allowance and lasts five hours'; weekly resets Monday 00:00 UTC; monthly with the paid period.",
+      "starts": { "PT5H": "first-use", "P7D": "fixed", "P1M": "fixed" }
+    }
+  }
+}

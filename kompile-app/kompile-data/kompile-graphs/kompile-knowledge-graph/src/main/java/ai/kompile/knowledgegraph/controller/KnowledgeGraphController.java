@@ -17,6 +17,7 @@ package ai.kompile.knowledgegraph.controller;
 
 import ai.kompile.knowledgegraph.domain.*;
 import ai.kompile.knowledgegraph.service.*;
+import java.util.stream.Collectors;
 import ai.kompile.knowledgegraph.service.GraphBuildingService.BuildConfig;
 import ai.kompile.knowledgegraph.service.GraphBuildingService.BuildStatus;
 import ai.kompile.knowledgegraph.service.SourceLinkingService.LinkingConfig;
@@ -30,6 +31,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -97,6 +100,76 @@ public class KnowledgeGraphController {
             .orElse(ResponseEntity.notFound().build());
     }
 
+    /**
+     * Provenance view of a node: structural lineage (the source it traces to, timestamps) plus
+     * the reserved provenance metadata keys (source document/chunk, crawl run, extraction model).
+     * Store-agnostic — reads {@code getMetadata()}, so it works for both the JPA and matrix stores.
+     */
+    @GetMapping("/nodes/{nodeId}/provenance")
+    public ResponseEntity<Map<String, Object>> getNodeProvenance(@PathVariable("nodeId") String nodeId) {
+        return graphService.getNode(nodeId)
+            .map(node -> ResponseEntity.ok(GraphProvenanceKeys.describe(node)))
+            .orElse(ResponseEntity.notFound().build());
+    }
+
+    /**
+     * Delete all nodes whose provenance matches a crawl run or source document — for purging the
+     * facts a bad crawl produced, or a superseded source. Scope with {@code factSheetId};
+     * {@code dryRun=true} previews the match count without deleting. (Re-extraction = delete here,
+     * then re-ingest via the normal crawl/upload path.)
+     */
+    @DeleteMapping("/provenance")
+    public ResponseEntity<Map<String, Object>> deleteByProvenance(
+            @RequestParam(name = "crawlRunId", required = false) String crawlRunId,
+            @RequestParam(name = "sourceDocumentId", required = false) String sourceDocumentId,
+            @RequestParam(name = "factSheetId", required = false) Long factSheetId,
+            @RequestParam(name = "dryRun", defaultValue = "false") boolean dryRun) {
+
+        String key;
+        String value;
+        if (crawlRunId != null && !crawlRunId.isBlank()) {
+            key = GraphProvenanceKeys.CRAWL_RUN_ID;
+            value = crawlRunId;
+        } else if (sourceDocumentId != null && !sourceDocumentId.isBlank()) {
+            key = GraphProvenanceKeys.SOURCE_DOCUMENT_ID;
+            value = sourceDocumentId;
+        } else {
+            return ResponseEntity.badRequest().body(
+                    Map.<String, Object>of("error", "crawlRunId or sourceDocumentId is required"));
+        }
+
+        List<String> matches = findNodeIdsByProvenance(key, value, factSheetId);
+        if (!dryRun) {
+            matches.forEach(graphService::deleteNode);
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("key", key);
+        body.put("value", value);
+        body.put("matched", matches.size());
+        body.put("deleted", dryRun ? 0 : matches.size());
+        body.put("dryRun", dryRun);
+        return ResponseEntity.ok(body);
+    }
+
+    private List<String> findNodeIdsByProvenance(String key, String value, Long factSheetId) {
+        List<GraphNode> candidates = new ArrayList<>();
+        if (factSheetId != null) {
+            candidates.addAll(graphService.getNodesInFactSheet(factSheetId));
+        } else {
+            for (NodeLevel level : NodeLevel.values()) {
+                candidates.addAll(graphService.getNodesByType(level));
+            }
+        }
+        List<String> ids = new ArrayList<>();
+        for (GraphNode n : candidates) {
+            Map<String, Object> meta = n.getMetadata();
+            if (meta != null && value.equals(meta.get(key))) {
+                ids.add(n.getNodeId());
+            }
+        }
+        return ids;
+    }
+
     @GetMapping("/nodes/{nodeId}/children")
     public ResponseEntity<List<GraphNode>> getNodeChildren(@PathVariable("nodeId") String nodeId) {
         return ResponseEntity.ok(graphService.getChildren(nodeId));
@@ -124,7 +197,8 @@ public class KnowledgeGraphController {
             request.externalId(),
             request.title(),
             request.description(),
-            request.metadata()
+            request.metadata(),
+            request.factSheetId()
         );
         return ResponseEntity.ok(node);
     }
@@ -226,13 +300,16 @@ public class KnowledgeGraphController {
     // ═══════════════════════════════════════════════════════════════════════════
 
     @GetMapping("/weights")
-    public ResponseEntity<List<SourceWeight>> listWeights(
+    public ResponseEntity<List<SourceWeightView>> listWeights(
             @RequestParam(required = false, name = "sourceId") String sourceId) {
         if (sourceId != null) {
-            return ResponseEntity.ok(weightingService.getAllWeightsForSource(sourceId));
+            // All configured weights for a specific source (may be multiple topic-scoped rows)
+            List<SourceWeightView> views = weightingService.getAllWeightsForSource(sourceId)
+                    .stream().map(SourceWeightView::from).collect(Collectors.toList());
+            return ResponseEntity.ok(views);
         }
-        // Return all topic weights
-        return ResponseEntity.ok(List.of());
+        // All SOURCE nodes with their current effective weights (configured or default)
+        return ResponseEntity.ok(weightingService.listAllSourcesWithWeights());
     }
 
     @GetMapping("/weights/{sourceId}")
@@ -312,13 +389,60 @@ public class KnowledgeGraphController {
     public ResponseEntity<Map<String, Object>> getVisualizationData(
             @RequestParam(required = false, name = "rootNodeId") String rootNodeId,
             @RequestParam(defaultValue = "2", name = "depth") int depth,
-            @RequestParam(defaultValue = "100", name = "maxNodes") int maxNodes,
+            @RequestParam(defaultValue = "0", name = "maxNodes") int maxNodes,
             @RequestParam(required = false, name = "from") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime from,
             @RequestParam(required = false, name = "to") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime to) {
+        // maxNodes <= 0 means unlimited — never silently cap the graph.
         if (from != null && to != null) {
             return ResponseEntity.ok(graphService.getVisualizationDataInTimeRange(from, to, maxNodes));
         }
         return ResponseEntity.ok(graphService.getVisualizationData(rootNodeId, depth, maxNodes));
+    }
+
+    /**
+     * LOD endpoint 1 — Top-K-by-centrality visualization.
+     *
+     * <p>Returns a bounded visualization seeded by the top-K graph nodes ranked by the requested
+     * centrality metric, plus the induced subgraph edges between them. Designed as the initial
+     * "seed" view for the Sigma.js/WebGL visualizer on large graphs where dumping every node
+     * is prohibitively expensive. {@code statistics.totalAvailableNodes} carries the full graph
+     * node count so the UI can show "showing K of N".</p>
+     *
+     * @param k           maximum nodes to return (default 200, capped at 5000)
+     * @param metric      centrality metric: "pagerank" (default) | "degree" | "betweenness"
+     * @param factSheetId optional fact-sheet scope; omit to query across all graphs
+     */
+    @GetMapping("/visualization/top-k")
+    public ResponseEntity<Map<String, Object>> getTopKVisualization(
+            @RequestParam(defaultValue = "200", name = "k") int k,
+            @RequestParam(defaultValue = "pagerank", name = "metric") String metric,
+            @RequestParam(required = false, name = "factSheetId") Long factSheetId) {
+        k = Math.min(Math.max(k, 1), 5000);
+        return ResponseEntity.ok(graphService.getTopKVisualizationData(factSheetId, k, metric));
+    }
+
+    /**
+     * LOD endpoint 2 — 1-hop neighborhood expand.
+     *
+     * <p>Returns the seed node plus its immediate neighbors over outgoing and incoming edges
+     * (capped at {@code maxNeighbors}, sorted by edge weight desc) and all connecting edges in the
+     * standard viz shape. Used by the Sigma.js visualizer to progressively expand the graph on
+     * node-click without triggering a full-graph dump.</p>
+     *
+     * @param nodeId       the node to expand
+     * @param maxNeighbors cap on returned neighbors (default 50, capped at 500)
+     * @param edgeTypes    optional comma-separated edge-type filter (omit = all types)
+     * @param factSheetId  optional fact-sheet scope; omit to read the first graph holding the node
+     */
+    @GetMapping("/nodes/{nodeId}/expand")
+    public ResponseEntity<Map<String, Object>> expandNeighborhood(
+            @PathVariable("nodeId") String nodeId,
+            @RequestParam(defaultValue = "50", name = "maxNeighbors") int maxNeighbors,
+            @RequestParam(required = false, name = "edgeTypes") List<String> edgeTypes,
+            @RequestParam(required = false, name = "factSheetId") Long factSheetId) {
+        maxNeighbors = Math.min(Math.max(maxNeighbors, 1), 500);
+        return ResponseEntity.ok(graphService.expandNeighborhoodVisualization(
+                nodeId, maxNeighbors, edgeTypes, factSheetId));
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -575,7 +699,8 @@ public class KnowledgeGraphController {
         String externalId,
         String title,
         String description,
-        Map<String, Object> metadata
+        Map<String, Object> metadata,
+        Long factSheetId
     ) {}
 
     public record UpdateNodeRequest(

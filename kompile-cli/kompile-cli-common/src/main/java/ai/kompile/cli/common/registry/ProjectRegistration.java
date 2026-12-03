@@ -91,8 +91,8 @@ public class ProjectRegistration {
         // Global: ~/.kompile/registrations/<projectId>.json
         if (projectId != null) {
             try {
-                Path globalDir = Path.of(System.getProperty("user.home"),
-                        ".kompile", "registrations");
+                Path globalDir = ai.kompile.cli.common.KompileHome.homeDirectory().toPath()
+                        .resolve("registrations");
                 Files.createDirectories(globalDir);
                 MAPPER.writerWithDefaultPrettyPrinter()
                         .writeValue(globalDir.resolve(projectId + ".json").toFile(), this);
@@ -121,8 +121,8 @@ public class ProjectRegistration {
      * Returns null if no registration exists.
      */
     public static ProjectRegistration loadByProjectId(String projectId) {
-        Path file = Path.of(System.getProperty("user.home"),
-                ".kompile", "registrations", projectId + ".json");
+        Path file = ai.kompile.cli.common.KompileHome.homeDirectory().toPath()
+                .resolve("registrations").resolve(projectId + ".json");
         if (!Files.exists(file)) return null;
         try {
             return MAPPER.readValue(file.toFile(), ProjectRegistration.class);

@@ -32,15 +32,29 @@ import lombok.NoArgsConstructor;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class KompileProjectNoteSyncConnection {
     private Long id;
+    /** Stable, machine-independent identifier used to bind credentials after import. */
+    private String bindingId;
     private String provider;
     private String factSheetName;
     private String externalScope;
     private String direction;
     private boolean enabled;
+    private String pollCron;
+    private String webhookId;
+    private String obsidianApiUrl;
     private String repositoryUrl;
     private String gitBranch;
+    private String gitUsername;
+    private String authMode;
+    private String authStatus;
+    private String authStatusMessage;
+    private String authLastCheckedAt;
+    private boolean autoCommit;
+    private boolean remoteSyncEnabled;
     private String lastSyncAt;
     private String lastSyncStatus;
+    private String lastSyncError;
+    private String credentialBinding;
     private String createdAt;
     private String updatedAt;
 }

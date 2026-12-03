@@ -23,7 +23,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Method;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -95,6 +94,33 @@ class ApiAgentChatExecutorTest {
         // Content should be a flat string
         assertTrue(userMsg.get("content").isTextual());
         assertEquals("Hello world", userMsg.get("content").asText());
+    }
+
+    @Test
+    void buildRequestUsesRealSystemMessageForProjectContext() throws Exception {
+        AgentProvider agent = buildAgent("gpt-4o");
+        AgentChatRequest request = new AgentChatRequest();
+        request.setMessage("Hello world");
+        request.setSystemPromptOverride("PROJECT_CONTEXT_MARKER");
+
+        String json = invokeBuildOpenAiRequest(agent, request, "Hello world");
+        JsonNode messages = mapper.readTree(json).get("messages");
+
+        assertEquals("system", messages.get(0).get("role").asText());
+        assertEquals("PROJECT_CONTEXT_MARKER", messages.get(0).get("content").asText());
+        assertEquals("user", messages.get(messages.size() - 1).get("role").asText());
+    }
+
+    @Test
+    void oversizedFixedContextIsRejectedBeforeRequest() throws Exception {
+        executor.contextBudgetService = new ChatContextBudgetService(
+                new ModelCapabilityService(null), null);
+        AgentChatRequest request = new AgentChatRequest();
+        request.setMessage("hello");
+        request.setSystemPromptOverride("x".repeat(1_000_000));
+
+        assertThrows(IllegalStateException.class,
+                () -> invokeBuildOpenAiRequest(buildAgent("gpt-4o"), request, "hello"));
     }
 
     @Test
@@ -189,12 +215,9 @@ class ApiAgentChatExecutorTest {
     }
 
     /**
-     * Invoke the private buildOpenAiRequest method via reflection.
+     * Build the OpenAI-compatible request body the executor would send.
      */
-    private String invokeBuildOpenAiRequest(AgentProvider agent, AgentChatRequest request, String prompt) throws Exception {
-        Method method = ApiAgentChatExecutor.class.getDeclaredMethod(
-                "buildOpenAiRequest", AgentProvider.class, AgentChatRequest.class, String.class);
-        method.setAccessible(true);
-        return (String) method.invoke(executor, agent, request, prompt);
+    private String invokeBuildOpenAiRequest(AgentProvider agent, AgentChatRequest request, String prompt) {
+        return executor.buildOpenAiRequest(agent, request, prompt);
     }
 }

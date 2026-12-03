@@ -27,8 +27,11 @@ import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
+import java.time.LocalDate;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -55,6 +58,10 @@ class ExcelFormulaGraphExtractorTest {
             assertEquals(1, formulas.size());
             assertEquals("Data!C1", formulas.get(0).getCellReference());
             assertEquals("A1+B1", formulas.get(0).getFormula());
+            assertEquals("NUMERIC", formulas.get(0).getEvaluatedCellType());
+            assertEquals(30.0, formulas.get(0).getEvaluatedNumericValue(), 1.0e-9);
+            assertEquals(30.0, (Double) formulas.get(0).getRawValue(), 1.0e-9);
+            assertEquals(10.0, (Double) graph.getCells().get("Data!A1").getRawValue(), 1.0e-9);
 
             // Should have dependencies: C1 -> A1, C1 -> B1
             List<FormulaDependency> deps = graph.getDependencies();
@@ -66,6 +73,26 @@ class ExcelFormulaGraphExtractorTest {
                     .collect(Collectors.toList());
             assertTrue(referencedCells.contains("Data!A1"));
             assertTrue(referencedCells.contains("Data!B1"));
+        }
+    }
+
+    @Test
+    void capturesRawNumericValueAndNumberFormat() throws Exception {
+        try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+            Sheet sheet = workbook.createSheet("Metrics");
+            Cell cell = sheet.createRow(0).createCell(0);
+            cell.setCellValue(0.25);
+            CellStyle style = workbook.createCellStyle();
+            style.setDataFormat(workbook.createDataFormat().getFormat("0.0%"));
+            cell.setCellStyle(style);
+
+            SpreadsheetGraph graph =
+                    new ExcelFormulaGraphExtractor(workbook).extract(workbook, "metrics.xlsx");
+            CellNode captured = graph.getCells().get("Metrics!A1");
+
+            assertEquals(0.25, (Double) captured.getRawValue(), 1.0e-9);
+            assertEquals("0.0%", captured.getNumberFormat());
+            assertNotNull(captured.getDataFormatIndex());
         }
     }
 
@@ -179,6 +206,10 @@ class ExcelFormulaGraphExtractorTest {
                     .collect(Collectors.toList());
             assertEquals(1, formulaEntities.size());
             assertTrue(formulaEntities.get(0).getDescription().contains("A1+B1"));
+            assertEquals(30.0,
+                    ((Number) formulaEntities.get(0).getMetadata()
+                            .get("evaluatedNumericValue")).doubleValue(),
+                    1.0e-9);
 
             // Verify relationships include DEPENDS_ON
             List<Relationship> dependsOn = coreGraph.getRelationships().stream()
@@ -290,6 +321,76 @@ class ExcelFormulaGraphExtractorTest {
             List<CellNode> d1Deps = graph.getDependenciesOf("Chain!D1");
             assertEquals(1, d1Deps.size());
             assertEquals("Chain!C1", d1Deps.get(0).getCellReference());
+        }
+    }
+
+    @Test
+    void dateFormattedNumericCellDisplaysIsoDate() throws Throwable {
+        forEachTimeZone(() -> {
+            try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+                Sheet sheet = workbook.createSheet("Dates");
+                Cell cell = sheet.createRow(0).createCell(0);
+                cell.setCellValue(LocalDate.of(2026, 9, 28));
+                CellStyle style = workbook.createCellStyle();
+                style.setDataFormat(workbook.createDataFormat().getFormat("yyyy-mm-dd"));
+                cell.setCellStyle(style);
+
+                SpreadsheetGraph graph =
+                        new ExcelFormulaGraphExtractor(workbook).extract(workbook, "dates.xlsx");
+                CellNode node = graph.getCells().get("Dates!A1");
+
+                assertEquals("DATE", node.getCellType());
+                assertEquals("2026-09-28", node.getDisplayValue());
+            }
+        });
+    }
+
+    @Test
+    void dateFormattedFormulaResultDisplaysIsoDate() throws Throwable {
+        forEachTimeZone(() -> {
+            try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+                Sheet sheet = workbook.createSheet("Dates");
+                CellStyle dateStyle = workbook.createCellStyle();
+                dateStyle.setDataFormat(workbook.createDataFormat().getFormat("yyyy-mm-dd"));
+
+                Row row = sheet.createRow(0);
+                Cell a1 = row.createCell(0);
+                a1.setCellValue(LocalDate.of(2026, 9, 28));
+                a1.setCellStyle(dateStyle);
+
+                // C1 = A1 + 1, also date-formatted: must display as the next day's ISO date,
+                // not a raw serial number or a Date.toString() rendering.
+                Cell c1 = row.createCell(2);
+                c1.setCellFormula("A1+1");
+                c1.setCellStyle(dateStyle);
+
+                SpreadsheetGraph graph =
+                        new ExcelFormulaGraphExtractor(workbook).extract(workbook, "dates.xlsx");
+
+                List<CellNode> formulas = graph.getFormulaCells();
+                assertEquals(1, formulas.size());
+                // Formula cells always report cellType "FORMULA" (that's how getFormulaCells()
+                // finds them); the resolved date lives in evaluatedCellType/displayValue, mirroring
+                // cachedFormulaEvaluation's NUMERIC case which never relabels the evaluation type.
+                assertEquals("FORMULA", formulas.get(0).getCellType());
+                assertEquals("NUMERIC", formulas.get(0).getEvaluatedCellType());
+                assertEquals("2026-09-29", formulas.get(0).getDisplayValue());
+            }
+        });
+    }
+
+    // ── Helpers ────────────────────────────────────────────────────────────────
+
+    /** Runs {@code action} once per non-UTC zone, restoring the JVM default afterward. */
+    private static void forEachTimeZone(Executable action) throws Throwable {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            for (String zone : new String[] {"Asia/Tokyo", "America/Los_Angeles"}) {
+                TimeZone.setDefault(TimeZone.getTimeZone(zone));
+                action.execute();
+            }
+        } finally {
+            TimeZone.setDefault(original);
         }
     }
 }

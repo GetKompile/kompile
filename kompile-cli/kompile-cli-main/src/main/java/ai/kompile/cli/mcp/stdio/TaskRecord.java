@@ -88,6 +88,11 @@ public class TaskRecord {
     @Builder.Default
     private long pid = -1;
 
+    /** Supervising CLI process for detached logical work that must not expose/kill its shared child. */
+    @JsonProperty("ownerPid")
+    @Builder.Default
+    private long ownerPid = -1;
+
     @JsonProperty("exitCode")
     @Builder.Default
     private int exitCode = -1;
@@ -107,17 +112,29 @@ public class TaskRecord {
     @JsonProperty("outputPath")
     private String outputPath;
 
+    /** The child's conversation transcript, when it keeps one apart from its live output. */
+    @JsonProperty("transcriptPath")
+    private String transcriptPath;
+
     @JsonProperty("resultSummary")
     private String resultSummary;
 
     @JsonProperty("sessionId")
     private String sessionId;
 
+    /** The chat session that launched this subagent run, so the chat's dashboards find its children. */
+    @JsonProperty("parentSessionId")
+    private String parentSessionId;
+
     @JsonProperty("workDir")
     private String workDir;
 
     @JsonProperty("description")
     private String description;
+
+    /** E1/E6: the child's usage snapshot (input/cache/output/context/budget keys) as JSON, updated live. */
+    @JsonProperty("usageSnapshot")
+    private String usageSnapshot;
 
     // ── Manual no-arg constructor (sets dynamic defaults that @Builder.Default cannot) ──
 
@@ -126,6 +143,7 @@ public class TaskRecord {
         this.lastActivity = this.createdAt;
         this.status = Status.PENDING;
         this.pid = -1;
+        this.ownerPid = -1;
         this.exitCode = -1;
         this.childTaskIds = new ArrayList<>();
     }

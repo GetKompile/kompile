@@ -22,6 +22,7 @@ import ai.kompile.pipelines.framework.api.PipelineStepRunner;
 import ai.kompile.pipelines.framework.api.PipelineStepRunnerFactory;
 import ai.kompile.pipelines.framework.api.StepConfig;
 import ai.kompile.pipelines.framework.api.context.Context;
+import ai.kompile.pipelines.framework.api.context.PipelineProgressListener;
 import ai.kompile.pipelines.framework.api.data.Data;
 import ai.kompile.pipelines.framework.api.data.DataFactory;
 import ai.kompile.pipelines.framework.api.data.PipelineDataConstants;
@@ -283,6 +284,8 @@ public class GraphPipelineExecutor extends BasePipelineExecutor {
                 graphChangedStateInIteration = true;
                 String stepContextName = (currentStepConfig.runnerClassName() != null ? currentStepConfig.runnerClassName() : stepIdToRun);
                 Context stepContext = currentPipelineContext.child(stepContextName + "-turn-" + iterations + "-" + System.nanoTime());
+                currentPipelineContext.get(PipelineProgressListener.CONTEXT_KEY, PipelineProgressListener.class)
+                        .ifPresent(listener -> stepContext.put(PipelineProgressListener.CONTEXT_KEY, listener));
 
                 Data stepInput = prepareStepInput(standardNodeToRun, completedStepOutputs, executionId);
 
@@ -410,6 +413,8 @@ public class GraphPipelineExecutor extends BasePipelineExecutor {
             // Execute body step
             Context iterContext = pipelineContext.child(
                     loopConfig.getName() + "-loop-iter-" + iteration + "-" + System.nanoTime());
+            pipelineContext.get(PipelineProgressListener.CONTEXT_KEY, PipelineProgressListener.class)
+                    .ifPresent(listener -> iterContext.put(PipelineProgressListener.CONTEXT_KEY, listener));
             Data iterOutput;
             try {
                 iterOutput = bodyRunner.exec(loopState, iterContext);
@@ -516,12 +521,20 @@ public class GraphPipelineExecutor extends BasePipelineExecutor {
         }
 
         if (inputDataBindings.isEmpty()) {
-            if (inputNodeIds.size() == 1) {
-                String sourceNodeId = inputNodeIds.get(0);
-                String effectiveSourceNodeId = sourceNodeId.equals(graphPipeline.getInputNodeName()) ? PIPELINE_INPUT_ID : sourceNodeId;
+            /*
+             * A standard node with one predecessor receives that predecessor's
+             * data unchanged. For multiple predecessors, merge the upstream
+             * records in declaration order. This is the default handoff contract
+             * exposed by the MCP pipeline tool; inputDataBindings remains
+             * available when a step needs explicit slot-to-output selection.
+             */
+            for (String sourceNodeId : inputNodeIds) {
+                String effectiveSourceNodeId = sourceNodeId.equals(graphPipeline.getInputNodeName())
+                        ? PIPELINE_INPUT_ID
+                        : sourceNodeId;
                 Data sourceData = completedStepOutputs.get(effectiveSourceNodeId);
                 if (sourceData != null) {
-                    return sourceData.dup();
+                    stepInput.merge(sourceData);
                 }
             }
             return stepInput;

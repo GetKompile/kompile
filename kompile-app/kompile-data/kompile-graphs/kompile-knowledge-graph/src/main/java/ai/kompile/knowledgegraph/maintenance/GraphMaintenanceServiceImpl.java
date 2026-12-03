@@ -15,6 +15,8 @@
  */
 package ai.kompile.knowledgegraph.maintenance;
 
+import ai.kompile.core.graphrag.conformance.GraphConformanceChecker;
+import ai.kompile.core.graphrag.conformance.GraphConformanceSummary;
 import ai.kompile.core.graphrag.maintenance.GraphMaintenanceService;
 import ai.kompile.core.graphrag.maintenance.model.ConfidencePrunePolicy;
 import ai.kompile.core.graphrag.maintenance.model.ComponentPrunePolicy;
@@ -29,7 +31,11 @@ import ai.kompile.core.graphrag.maintenance.model.ProvenanceCheck;
 import ai.kompile.core.graphrag.maintenance.model.ReResolutionConfig;
 import ai.kompile.core.graphrag.maintenance.model.TaskReport;
 import ai.kompile.core.graphrag.maintenance.model.TtlPolicy;
+import ai.kompile.knowledgegraph.domain.NodeLevel;
+import ai.kompile.knowledgegraph.resolution.GraphCompactionService;
+import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
@@ -37,6 +43,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -52,6 +59,14 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
 
     private static final int MAX_HISTORY = 50;
 
+    /** Node levels scanned for orphan health — everything structural except SOURCE roots and freeform CUSTOM. */
+    private static final Set<NodeLevel> HEALTH_ORPHAN_LEVELS = Set.of(
+            NodeLevel.ENTITY, NodeLevel.DOCUMENT, NodeLevel.SNIPPET,
+            NodeLevel.TABLE, NodeLevel.ATTACHMENT, NodeLevel.IDENTIFIER);
+
+    /** Confidence below which a node/edge is reported (not pruned) as low-confidence by STATS_REFRESH. */
+    private static final double LOW_CONFIDENCE_REPORT_THRESHOLD = 0.5;
+
     private final TtlSweepExecutor ttlSweepExecutor;
     private final OrphanPruner orphanPruner;
     private final ConfidencePruner confidencePruner;
@@ -59,6 +74,10 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
     private final ContradictionDetector contradictionDetector;
     private final ProvenanceValidator provenanceValidator;
     private final SnapshotManager snapshotManager;
+    private final KnowledgeGraphService knowledgeGraphService;
+    private final GraphCompactionService graphCompactionService;
+    /** Optional ontology conformance SPI — present only when app-main (the implementor) is on the classpath. */
+    private final ObjectProvider<GraphConformanceChecker> conformanceCheckerProvider;
 
     /** Bounded list of recent reports, newest first. */
     private final List<MaintenanceReport> history = new CopyOnWriteArrayList<>();
@@ -69,7 +88,10 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
                                        ComponentPruner componentPruner,
                                        ContradictionDetector contradictionDetector,
                                        ProvenanceValidator provenanceValidator,
-                                       SnapshotManager snapshotManager) {
+                                       SnapshotManager snapshotManager,
+                                       KnowledgeGraphService knowledgeGraphService,
+                                       GraphCompactionService graphCompactionService,
+                                       ObjectProvider<GraphConformanceChecker> conformanceCheckerProvider) {
         this.ttlSweepExecutor = ttlSweepExecutor;
         this.orphanPruner = orphanPruner;
         this.confidencePruner = confidencePruner;
@@ -77,6 +99,9 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
         this.contradictionDetector = contradictionDetector;
         this.provenanceValidator = provenanceValidator;
         this.snapshotManager = snapshotManager;
+        this.knowledgeGraphService = knowledgeGraphService;
+        this.graphCompactionService = graphCompactionService;
+        this.conformanceCheckerProvider = conformanceCheckerProvider;
     }
 
     // ── Pruning ──────────────────────────────────────────────────────────────
@@ -146,13 +171,34 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
     }
 
     @Override
+    public MaintenanceReport resolveContradictionsByEdgeSelection(Long factSheetId,
+                                                                   List<String> staleEdgeIds,
+                                                                   boolean dryRun) {
+        log.info("resolveContradictionsByEdgeSelection factSheet={}, edgeCount={}, dryRun={}",
+                factSheetId, staleEdgeIds != null ? staleEdgeIds.size() : 0, dryRun);
+        Instant start = Instant.now();
+        if (!dryRun && staleEdgeIds != null && !staleEdgeIds.isEmpty()) {
+            staleEdgeIds.forEach(knowledgeGraphService::deleteEdge);
+        }
+        int affected = (!dryRun && staleEdgeIds != null) ? staleEdgeIds.size() : 0;
+        TaskReport taskReport = new TaskReport(MaintenanceTask.CONTRADICTION_DETECT,
+                staleEdgeIds != null ? staleEdgeIds.size() : 0, affected, 0,
+                List.of(), Duration.between(start, Instant.now()));
+        MaintenanceReport report = singleTaskReport(factSheetId, start, dryRun, taskReport);
+        addToHistory(report);
+        return report;
+    }
+
+    @Override
     public MaintenanceReport reResolveEntities(Long factSheetId, ReResolutionConfig config, boolean dryRun) {
-        log.warn("reResolveEntities not yet implemented for factSheet={}", factSheetId);
-        Instant now = Instant.now();
-        TaskReport placeholder = new TaskReport(
-                MaintenanceTask.ENTITY_RE_RESOLUTION, 0, 0, 0,
-                List.of("Entity re-resolution not yet implemented"), Duration.ZERO);
-        MaintenanceReport report = singleTaskReport(factSheetId, now, dryRun, placeholder);
+        ReResolutionConfig cfg = config != null ? config : ReResolutionConfig.defaults();
+        // Only mutate when the caller asked to merge AND this is not a dry run.
+        boolean merge = cfg.mergeOnMatch() && !dryRun;
+        log.info("reResolveEntities factSheet={}, threshold={}, merge={} (dryRun={})",
+                factSheetId, cfg.similarityThreshold(), merge, dryRun);
+        Instant start = Instant.now();
+        TaskReport taskReport = reResolve(factSheetId, cfg.similarityThreshold(), merge);
+        MaintenanceReport report = singleTaskReport(factSheetId, start, dryRun, taskReport);
         addToHistory(report);
         return report;
     }
@@ -160,6 +206,16 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
     @Override
     public List<ProvenanceCheck> validateProvenance(Long factSheetId) {
         return provenanceValidator.validate(factSheetId);
+    }
+
+    @Override
+    public GraphConformanceSummary checkOntologyConformance(Long factSheetId) {
+        GraphConformanceChecker checker = conformanceCheckerProvider.getIfAvailable();
+        if (checker == null) {
+            log.debug("No GraphConformanceChecker wired; skipping ontology conformance for factSheet={}", factSheetId);
+            return GraphConformanceSummary.notBound(factSheetId);
+        }
+        return checker.checkFactSheet(factSheetId);
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -171,17 +227,33 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
 
     @Override
     public MaintenanceReport restoreSnapshot(String snapshotId) {
-        log.warn("Snapshot restore not yet implemented for snapshotId={}", snapshotId);
-        Instant now = Instant.now();
-        TaskReport placeholder = new TaskReport(
-                MaintenanceTask.STATS_REFRESH, 0, 0, 0,
-                List.of("Snapshot restore not yet implemented for snapshotId=" + snapshotId),
-                Duration.ZERO);
-        MaintenanceReport report = new MaintenanceReport(
-                UUID.randomUUID().toString(), null, now, now, false,
-                Map.of(MaintenanceTask.STATS_REFRESH, placeholder), null, null);
-        addToHistory(report);
-        return report;
+        Instant start = Instant.now();
+        try {
+            GraphSnapshot restored = snapshotManager.restoreSnapshot(snapshotId);
+            Instant end = Instant.now();
+            int entities = restored != null ? restored.entityCount() : 0;
+            int relationships = restored != null ? restored.relationshipCount() : 0;
+            Long factSheetId = restored != null ? restored.factSheetId() : null;
+            TaskReport task = new TaskReport(
+                    MaintenanceTask.STATS_REFRESH, entities + relationships, entities + relationships, 0,
+                    List.of(), Duration.between(start, end));
+            MaintenanceReport report = new MaintenanceReport(
+                    UUID.randomUUID().toString(), factSheetId, start, end, false,
+                    Map.of(MaintenanceTask.STATS_REFRESH, task), null, restored);
+            addToHistory(report);
+            return report;
+        } catch (Exception e) {
+            Instant end = Instant.now();
+            log.warn("Snapshot restore failed for snapshotId={}: {}", snapshotId, e.getMessage());
+            TaskReport task = new TaskReport(
+                    MaintenanceTask.STATS_REFRESH, 0, 0, 0,
+                    List.of("Snapshot restore failed: " + e.getMessage()), Duration.between(start, end));
+            MaintenanceReport report = new MaintenanceReport(
+                    UUID.randomUUID().toString(), null, start, end, false,
+                    Map.of(MaintenanceTask.STATS_REFRESH, task), null, null);
+            addToHistory(report);
+            return report;
+        }
     }
 
     @Override
@@ -273,9 +345,64 @@ public class GraphMaintenanceServiceImpl implements GraphMaintenanceService {
                 yield new TaskReport(task, checks.size(), invalid, checks.size() - invalid,
                         List.of(), Duration.ZERO);
             }
-            case ENTITY_RE_RESOLUTION, STATS_REFRESH, COMMUNITY_REBUILD ->
-                new TaskReport(task, 0, 0, 0, List.of("Not yet implemented"), Duration.ZERO);
+            case ENTITY_RE_RESOLUTION ->
+                reResolve(factSheetId, ReResolutionConfig.defaults().similarityThreshold(), !dryRun);
+            case STATS_REFRESH ->
+                computeStatsRefresh(factSheetId);
+            case COMMUNITY_REBUILD ->
+                new TaskReport(task, 0, 0, 0, List.of("COMMUNITY_REBUILD not yet implemented"), Duration.ZERO);
         };
+    }
+
+    /**
+     * Recomputes a graph-health snapshot for the fact sheet (active node count, orphan nodes,
+     * low-confidence nodes/edges) through the store-agnostic {@link KnowledgeGraphService}, so it
+     * reflects whichever backend is active (the matrix/vector store in production). Read-only:
+     * {@code itemsAffected} reports the number of quality issues found, never a mutation count.
+     */
+    private TaskReport computeStatsRefresh(Long factSheetId) {
+        Instant start = Instant.now();
+        long activeNodes = knowledgeGraphService.countActiveNodes(factSheetId);
+        int orphans = knowledgeGraphService.findOrphanNodeIds(factSheetId, HEALTH_ORPHAN_LEVELS).size();
+        int lowConfNodes = knowledgeGraphService
+                .findLowConfidenceNodeIds(factSheetId, LOW_CONFIDENCE_REPORT_THRESHOLD).size();
+        int lowConfEdges = knowledgeGraphService
+                .findLowConfidenceEdgeIds(factSheetId, LOW_CONFIDENCE_REPORT_THRESHOLD).size();
+        int issues = orphans + lowConfNodes + lowConfEdges;
+        List<String> summary = List.of(
+                "activeNodes=" + activeNodes,
+                "orphanNodes=" + orphans,
+                "lowConfidenceNodes(<" + LOW_CONFIDENCE_REPORT_THRESHOLD + ")=" + lowConfNodes,
+                "lowConfidenceEdges(<" + LOW_CONFIDENCE_REPORT_THRESHOLD + ")=" + lowConfEdges);
+        log.info("STATS_REFRESH factSheet={}: {}", factSheetId, summary);
+        return new TaskReport(MaintenanceTask.STATS_REFRESH,
+                (int) Math.min(activeNodes, Integer.MAX_VALUE), issues, 0,
+                summary, Duration.between(start, Instant.now()));
+    }
+
+    /**
+     * Re-runs entity resolution (graph compaction) for the fact sheet via {@link GraphCompactionService},
+     * which operates on the active backend. When {@code merge} is false it previews candidate pairs without
+     * mutating; otherwise it compacts and reports merge deltas.
+     */
+    private TaskReport reResolve(Long factSheetId, double similarityThreshold, boolean merge) {
+        Instant start = Instant.now();
+        if (!merge) {
+            int candidates = graphCompactionService.previewCandidates(
+                    factSheetId, GraphCompactionService.CompactionConfig.previewOnly(similarityThreshold)).size();
+            return new TaskReport(MaintenanceTask.ENTITY_RE_RESOLUTION, candidates, 0, candidates,
+                    List.of("preview: " + candidates + " merge candidate(s) at threshold " + similarityThreshold),
+                    Duration.between(start, Instant.now()));
+        }
+        GraphCompactionService.CompactionResult result = graphCompactionService.compact(
+                factSheetId, GraphCompactionService.CompactionConfig.withThreshold(similarityThreshold));
+        return new TaskReport(MaintenanceTask.ENTITY_RE_RESOLUTION,
+                result.originalEntityCount(), result.entitiesMerged(),
+                Math.max(0, result.originalEntityCount() - result.entitiesMerged()),
+                List.of("entitiesMerged=" + result.entitiesMerged(),
+                        "edgesRedirected=" + result.edgesRedirected(),
+                        "finalEntityCount=" + result.finalEntityCount()),
+                Duration.between(start, Instant.now()));
     }
 
     /**

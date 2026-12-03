@@ -17,94 +17,80 @@
 package ai.kompile.cli.main.chat.tui;
 
 /**
- * Fallback decoder for unknown agents.
- * <p>
- * Makes minimal assumptions: the entire screen is content, and only
- * basic terminal queries (DSR, DA1) are answered. This is safe for
- * any agent since it doesn't inject protocol responses that could
- * be misinterpreted (e.g. Kitty keyboard).
+ * Fallback decoder for unknown agent CLIs — used whenever no named decoder matches.
+ *
+ * <h2>Design rationale</h2>
+ * <p>This decoder extends {@link AbstractTuiDecoder} rather than implementing
+ * {@link AgentTuiDecoder} directly so that the full base-class prompt machinery
+ * ({@link #isAwaitingUserInput}, {@link #extractPromptText}, {@link #selectedOptionDigit},
+ * box-border stripping, live-region scoping, and the blocking-notice scanner) works
+ * without any agent-specific knowledge.
+ *
+ * <h2>altScreenIsDialog — default kept as {@code true}</h2>
+ * <p>The base class default {@link #altScreenIsDialog()} returns {@code true}, meaning
+ * that when an unknown agent enters the alternate screen Kompile treats it as a transient
+ * full-screen dialog (picker, confirmation, etc.) and mirrors it rather than trying to
+ * decode its content. This is the safest policy for an unknown app: most CLIs only enter
+ * the alternate screen briefly for a picker or modal; decoding that content without knowing
+ * the chrome layout would strip real options. No override is needed here.
+ *
+ * <h2>Live-region scoping</h2>
+ * <p>Generic agents have no known done-markers, so {@link #liveRegionStartRow} uses the
+ * base default (return 0 = full-screen scan). This means that if an answered question
+ * happens to stay on screen above the current prompt, it could transiently re-assert
+ * {@link #isAwaitingUserInput}. This is an inherent limitation of having no agent-specific
+ * markers; it is documented here rather than worked around with heuristics that could
+ * cause false negatives on real prompts.
+ *
+ * <h2>Chrome filtering</h2>
+ * <p>Because we have no knowledge of any particular agent's layout, {@link #isChrome}
+ * only drops rows that are clearly structural chrome in any CLI context: pure decorative
+ * separator/border rows are already handled by the shared
+ * {@link AbstractTuiDecoder#isSeparatorOrBorder} and
+ * {@link AbstractTuiDecoder#containsMostlyDecorative} filters in
+ * {@link AbstractTuiDecoder#isResponseRow}. The {@code isChrome} override here is a
+ * minimal safety net, returning {@code false} for essentially everything — letting the
+ * base structural filters make the call — so legitimate content is not silently dropped.
+ *
+ * <h2>Query policy</h2>
+ * <p>Uses {@link QueryPolicy#CONSERVATIVE} (DSR/DA1/window/OSC only — no Kitty keyboard,
+ * no XTVERSION) because the unknown agent's behaviour when receiving those responses is
+ * unpredictable.
  */
-public class GenericDecoder implements AgentTuiDecoder {
+public class GenericDecoder extends AbstractTuiDecoder {
 
     @Override
     public String agentName() {
         return "generic";
     }
 
+    /**
+     * For an unknown agent we make minimal assumptions about chrome layout.
+     * The shared structural filters in {@link AbstractTuiDecoder#isResponseRow}
+     * (separator detection, decorative-character ratio, block-art detection, progress
+     * spinner detection) already suppress the most common chrome patterns. This override
+     * only adds truly agent-agnostic exclusions that do not risk dropping real content.
+     *
+     * <p>Rows that are NOT filtered here (intentionally): numbered menus, y/n prompts,
+     * "Press Enter to continue" lines, question lines ending with '?'. Those must flow
+     * through to the prompt-detection machinery in {@link #isAwaitingUserInput} and
+     * {@link #extractPromptText}.
+     */
     @Override
-    public int[] contentRowRange(int totalRows) {
-        // No chrome knowledge — treat the entire screen as content.
-        return new int[]{0, Math.max(0, totalRows - 1)};
+    protected boolean isChrome(String row) {
+        // No agent-specific chrome patterns are known for the generic decoder.
+        // All structural filtering is handled by the shared filters in AbstractTuiDecoder
+        // (isSeparatorOrBorder, containsMostlyDecorative, isProgressLine, etc.).
+        return false;
     }
 
+    /**
+     * Conservative: DSR/DA/window/OSC only — no Kitty keyboard, no XTVERSION.
+     * Safe for any unknown agent because it avoids injecting responses that could
+     * be misinterpreted (e.g. Kitty keyboard protocol on an agent that doesn't expect it).
+     */
     @Override
-    public String extractContent(VirtualTerminal vt) {
-        int[] range = contentRowRange(vt.getRows());
-        StringBuilder sb = new StringBuilder();
-        for (int r = range[0]; r <= range[1]; r++) {
-            String row = vt.getRow(r).trim();
-            if (row.isEmpty()) continue;
-            if (sb.length() > 0) sb.append('\n');
-            sb.append(row);
-        }
-        return sb.toString();
-    }
-
-    @Override
-    public String buildResponses(String rawChunk, VirtualTerminal vt) {
-        if (rawChunk == null || rawChunk.isEmpty()) return "";
-        StringBuilder response = new StringBuilder();
-
-        // DSR: cursor position report — almost every TUI needs this
-        if (rawChunk.contains("\033[6n")) {
-            response.append("\033[")
-                    .append(clamp(vt.getCursorRow() + 1, 1, vt.getRows()))
-                    .append(';')
-                    .append(clamp(vt.getCursorCol() + 1, 1, vt.getCols()))
-                    .append('R');
-        }
-        // DSR: terminal status OK
-        if (rawChunk.contains("\033[5n")) {
-            response.append("\033[0n");
-        }
-        // Primary device attributes — report as VT220
-        if (rawChunk.contains("\033[c") || rawChunk.contains("\033[0c")) {
-            response.append("\033[?62;22c");
-        }
-        // Secondary device attributes
-        if (rawChunk.contains("\033[>c") || rawChunk.contains("\033[>0c")) {
-            response.append("\033[>0;0;0c");
-        }
-        // Window size reports
-        if (rawChunk.contains("\033[18t")) {
-            response.append("\033[8;").append(vt.getRows()).append(';').append(vt.getCols()).append('t');
-        }
-        if (rawChunk.contains("\033[14t")) {
-            response.append("\033[4;").append(vt.getRows() * 16).append(';').append(vt.getCols() * 8).append('t');
-        }
-        if (rawChunk.contains("\033[16t")) {
-            response.append("\033[6;16;8t");
-        }
-        // OSC color queries. Keep Kitty keyboard unanswered for safety.
-        if (containsOsc(rawChunk, "10")) {
-            response.append("\033]10;rgb:eeee/eeee/eeee\033\\");
-        }
-        if (containsOsc(rawChunk, "11")) {
-            response.append("\033]11;rgb:0000/0000/0000\033\\");
-        }
-        if (containsOsc(rawChunk, "12")) {
-            response.append("\033]12;rgb:eeee/eeee/eeee\033\\");
-        }
-
-        return response.toString();
-    }
-
-    private boolean containsOsc(String data, String code) {
-        String prefix = "\033]" + code + ";?";
-        return data.contains(prefix + "\007") || data.contains(prefix + "\033\\");
-    }
-
-    private int clamp(int val, int min, int max) {
-        return Math.max(min, Math.min(max, val));
+    public QueryPolicy queryPolicy() {
+        return QueryPolicy.CONSERVATIVE;
     }
 }

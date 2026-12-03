@@ -1,0 +1,20 @@
+[
+  {
+    "name": "ai.kompile.app.subprocess.SubprocessArgs",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "ai.kompile.app.subprocess.VectorPopulationSubprocessArgs",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  },
+  {
+    "name": "ai.kompile.app.subprocess.model.ModelInitSubprocessArgs",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true
+  }
+]

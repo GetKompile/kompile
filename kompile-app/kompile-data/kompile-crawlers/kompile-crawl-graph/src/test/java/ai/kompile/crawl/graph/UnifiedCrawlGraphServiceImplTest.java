@@ -18,9 +18,11 @@ package ai.kompile.crawl.graph;
 
 import ai.kompile.app.core.chunking.TextChunker;
 import ai.kompile.core.crawl.graph.*;
+import ai.kompile.core.crawl.graph.archive.CrawlStepArchiveService;
 import ai.kompile.core.embeddings.EmbeddingModel;
 import ai.kompile.core.embeddings.VectorStore;
 import ai.kompile.core.graphrag.GraphConstructor;
+import ai.kompile.core.graphrag.conformance.OntologyAutoProvisioner;
 import ai.kompile.core.graphrag.format.GraphExtractionSchema;
 import ai.kompile.core.graphrag.format.GraphExtractionValidator;
 import ai.kompile.core.graphrag.model.Entity;
@@ -30,12 +32,13 @@ import ai.kompile.core.graphrag.model.schema.GraphSchema;
 import ai.kompile.core.graphrag.model.schema.SchemaEnforcementMode;
 import ai.kompile.core.loaders.DocumentLoader;
 import ai.kompile.core.loaders.DocumentSourceDescriptor;
+import ai.kompile.knowledgegraph.generation.GraphGeneration;
+import ai.kompile.core.llm.StructuredChatLanguageModel;
 import ai.kompile.core.llm.chat.LLMChat;
 import ai.kompile.core.retrievers.RetrievedDoc;
 import ai.kompile.core.crawler.*;
 import ai.kompile.crawler.CrawlerService;
 import ai.kompile.knowledgegraph.domain.*;
-import ai.kompile.knowledgegraph.repository.EntityMentionRepository;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import org.junit.jupiter.api.*;
 import org.mockito.*;
@@ -49,11 +52,15 @@ import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.FilterType;
+import org.springframework.context.event.EventListener;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -87,6 +94,14 @@ class UnifiedCrawlGraphServiceImplTest {
         @Bean DocumentLoader emailLoader() { return org.mockito.Mockito.mock(DocumentLoader.class); }
         @Bean TextChunker tableAwareChunker() { return org.mockito.Mockito.mock(TextChunker.class); }
         @Bean TextChunker htmlChunker() { return org.mockito.Mockito.mock(TextChunker.class); }
+        @Bean CrawlProgressEventCollector crawlProgressEventCollector() { return new CrawlProgressEventCollector(); }
+    }
+
+    /** Captures published {@link CrawlProgressEvent}s so tests can assert the SSE pipeline is actually fed. */
+    static class CrawlProgressEventCollector {
+        final List<CrawlProgressEvent> events = new CopyOnWriteArrayList<>();
+        @EventListener
+        void onCrawlProgressEvent(CrawlProgressEvent event) { events.add(event); }
     }
 
     @Autowired private UnifiedCrawlGraphServiceImpl service;
@@ -96,9 +111,14 @@ class UnifiedCrawlGraphServiceImplTest {
     @MockBean private VectorStore vectorStore;
     @MockBean private EmbeddingModel embeddingModel;
     @MockBean private LLMChat llmChat;
+    @MockBean private StructuredChatLanguageModel structuredChatLanguageModel;
     @MockBean private KnowledgeGraphService knowledgeGraphService;
-    @MockBean private EntityMentionRepository entityMentionRepository;
     @MockBean private CrossDocumentRelationCallback crossDocumentRelationCallback;
+    @MockBean private CrawlStepArchiveService crawlStepArchiveService;
+    @MockBean private GraphExtractionCheckpointStore graphExtractionCheckpointStore;
+    @MockBean private EntityPartitionCrawlService entityPartitionCrawlService;
+    @MockBean private OntologyAutoProvisioner ontologyAutoProvisioner;
+    @Autowired private CrawlProgressEventCollector crawlProgressEventCollector;
     @Autowired private DocumentLoader fileLoader;
     @Autowired private DocumentLoader emailLoader;
     @Autowired private TextChunker tableAwareChunker;
@@ -114,6 +134,7 @@ class UnifiedCrawlGraphServiceImplTest {
     void setUp() throws Exception {
         // Remove terminal jobs from prior tests so tests that count getAllJobs() get a clean slate
         if (service != null) service.cleanupJobs();
+        if (crawlProgressEventCollector != null) crawlProgressEventCollector.events.clear();
 
         // Reset graphConstructor from any prior test
         if (orchestrator != null) orchestrator.graphConstructor = null;
@@ -124,18 +145,48 @@ class UnifiedCrawlGraphServiceImplTest {
         cfg.graphExtractionBatchSize = 10;
         cfg.graphExtractionParallelism = 1;
         cfg.backgroundGraphThreads = 1;
+        // Keep baseline at 1 chunk-per-prompt so all per-doc behavioral tests remain deterministic;
+        // regression tests that specifically test chunksPerPrompt>1 override this value themselves.
+        cfg.graphExtractionChunksPerPrompt = 1;
         doReturn(cfg).when(runtimeConfigManager).refreshRuntimeConfig();
 
         // Reset all mocks so stubs from prior tests don't bleed through
-        reset(crawlerService, vectorStore, embeddingModel, llmChat, knowledgeGraphService,
-              entityMentionRepository, fileLoader, emailLoader, tableAwareChunker, htmlChunker,
-              crossDocumentRelationCallback);
+        reset(crawlerService, vectorStore, embeddingModel, llmChat, structuredChatLanguageModel,
+              knowledgeGraphService,
+              fileLoader, emailLoader, tableAwareChunker, htmlChunker,
+              crossDocumentRelationCallback, graphExtractionCheckpointStore,
+              ontologyAutoProvisioner);
+        when(graphExtractionCheckpointStore.completedChunkKeys(any(), any())).thenReturn(Set.of());
+
+        // Corpus ontology induction is a mandatory structured-tool phase. Keep this service-level
+        // fixture domain-neutral by returning an explicit empty vocabulary for either type pass;
+        // individual schema tests exercise proposal, consolidation, repair, and validation behavior.
+        when(structuredChatLanguageModel.generateChat(
+                any(StructuredChatLanguageModel.Request.class), anyInt()))
+                .thenAnswer(invocation -> {
+                    StructuredChatLanguageModel.Request request = invocation.getArgument(0);
+                    String toolName = request.tools().get(0).name();
+                    String resultKey = CorpusSchemaUnifier.NODE_TYPE_TOOL_NAME.equals(toolName)
+                            ? "nodeTypes"
+                            : "relationshipTypes";
+                    return new StructuredChatLanguageModel.Response(
+                            "<empty-type-vocabulary>", "",
+                            List.of(new StructuredChatLanguageModel.ToolCall(
+                                    "schema-empty", toolName, Map.of(resultKey, List.of()))),
+                            List.of());
+                });
 
         // Re-create LLM chain mocks
         requestSpec = mock(LLMChat.ChatClientRequestSpec.class);
         callResponseSpec = mock(LLMChat.CallResponseSpec.class);
-        when(llmChat.prompt(anyString())).thenReturn(requestSpec);
+        when(llmChat.prompt(anyString())).thenAnswer(invocation -> {
+            String prompt = invocation.getArgument(0);
+            return isCorpusSchemaPrompt(prompt) ? emptyCorpusSchemaResponse() : requestSpec;
+        });
         when(requestSpec.call()).thenReturn(callResponseSpec);
+        when(callResponseSpec.content()).thenReturn(buildExtractionJson(
+                List.of(entity("default-entity", "Default Entity", "CONCEPT", "Default graph extraction", 0.9)),
+                List.of()));
 
         // Stub crawlerService to advertise support for WEB_CRAWL and similar source types
         when(crawlerService.hasCrawlerForSourceType(DocumentSourceDescriptor.SourceType.WEB_CRAWL)).thenReturn(true);
@@ -187,6 +238,7 @@ class UnifiedCrawlGraphServiceImplTest {
             List<?> docs = invocation.getArgument(0);
             return docs.size();
         });
+        when(vectorStore.switchIndexPath(anyString())).thenReturn(true);
 
         // KnowledgeGraphService mocks
         // Use doReturn().when() for abstract methods to avoid Mockito matcher issues.
@@ -216,12 +268,37 @@ class UnifiedCrawlGraphServiceImplTest {
         doReturn(GraphNode.builder().nodeId("table-1").nodeType(NodeLevel.TABLE).build())
                 .when(knowledgeGraphService).createTableNode(anyString(), anyString(), anyString(),
                         anyInt(), anyInt(), any(), any(), any());
-        when(entityMentionRepository.findByNodeAndEntityNameAndFactSheet(
-                any(GraphNode.class), anyString(), nullable(Long.class))).thenReturn(Optional.empty());
-        when(entityMentionRepository.save(any(EntityMention.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        // Batch node/snippet creation: delegate to the per-node stubs via the default method body.
+        // This lets tests stub individual createNode() calls and still have createNodesBatch()
+        // honour them, so existing verify(createNode(...)) assertions remain valid.
+        doCallRealMethod().when(knowledgeGraphService).createNodesBatch(anyList(), any());
+        doCallRealMethod().when(knowledgeGraphService).createSnippetNodesBatch(anyList());
 
         // CrossDocumentRelationCallback — reset to default neutral stub
         when(crossDocumentRelationCallback.extractRelationsFromGraphNodes(any())).thenReturn(0);
+    }
+
+    private static boolean isCorpusSchemaPrompt(String prompt) {
+        return prompt != null
+                && (prompt.contains(CorpusSchemaUnifier.NODE_TYPE_TOOL_NAME)
+                || prompt.contains(CorpusSchemaUnifier.RELATIONSHIP_TYPE_TOOL_NAME)
+                || prompt.contains(CorpusSchemaUnifier.TOPIC_BINDING_TOOL_NAME));
+    }
+
+    private static LLMChat.ChatClientRequestSpec emptyCorpusSchemaResponse() {
+        LLMChat.CallResponseSpec response = mock(LLMChat.CallResponseSpec.class);
+        when(response.content()).thenReturn(
+                "{\"nodeTypes\":[],\"relationshipTypes\":[],\"patterns\":[]}");
+        LLMChat.ChatClientRequestSpec request = mock(LLMChat.ChatClientRequestSpec.class);
+        when(request.call()).thenReturn(response);
+        return request;
+    }
+
+    private static String extractionPrompt(ArgumentCaptor<String> captor) {
+        return captor.getAllValues().stream()
+                .filter(prompt -> !isCorpusSchemaPrompt(prompt))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No graph extraction prompt was submitted"));
     }
 
     @AfterEach
@@ -276,6 +353,57 @@ class UnifiedCrawlGraphServiceImplTest {
         assertEquals(5, job.getGraphChunksProcessed().get());
     }
 
+    @Test
+    @DisplayName("Deterministic graph preparation seeds the in-run LLM graph")
+    void deterministicGraphPreparationSeedsInRunGraph() {
+        Entity sender = new Entity();
+        sender.setId("person-sarah");
+        sender.setTitle("Sarah Chen");
+        sender.setType("PERSON");
+        sender.setDescription("Email sender");
+        sender.setConfidence(1.0);
+        Relationship sentBy = new Relationship();
+        sentBy.setSource("person-sarah");
+        sentBy.setTarget("email-1");
+        sentBy.setType("SENT_BY");
+        sentBy.setDescription("Sarah sent the email");
+        sentBy.setConfidence(1.0);
+        Graph persisted = Graph.builder()
+                .id("fact-sheet:42:live")
+                .factSheetId(42L)
+                .entities(new ArrayList<>(List.of(sender)))
+                .relationships(new ArrayList<>(List.of(sentBy)))
+                .build();
+        UnifiedCrawlJob job = UnifiedCrawlJob.builder()
+                .jobId("job-seeded")
+                .request(UnifiedCrawlRequest.builder().factSheetId(42L).sources(List.of()).build())
+                .build();
+
+        Graph seeded = UnifiedCrawlGraphServiceImpl.initializeUnifiedGraph(job, persisted);
+
+        assertSame(persisted, seeded);
+        assertEquals("job-seeded", seeded.getId());
+        assertEquals("fact-sheet:42:live", seeded.getParentGraphId());
+        assertEquals(List.of("person-sarah"), seeded.getEntities().stream()
+                .map(Entity::getId).toList());
+        assertEquals("SENT_BY", seeded.getRelationships().get(0).getType());
+        assertNotNull(seeded.getCommunities());
+    }
+
+    @Test
+    @DisplayName("An absent deterministic graph still yields initialized mutable context")
+    void absentDeterministicGraphStillYieldsInitializedContext() {
+        UnifiedCrawlJob job = UnifiedCrawlJob.builder().jobId("job-empty-seed")
+                .request(UnifiedCrawlRequest.builder().sources(List.of()).build()).build();
+
+        Graph seeded = UnifiedCrawlGraphServiceImpl.initializeUnifiedGraph(job, null);
+
+        assertEquals("job-empty-seed", seeded.getId());
+        assertNotNull(seeded.getEntities());
+        assertNotNull(seeded.getRelationships());
+        assertNotNull(seeded.getCommunities());
+    }
+
     // ──────────────────────────────────────────────────────────────────
     // 1. SINGLE SOURCE + DIFFERENT ENTITY COMBINATIONS
     // ──────────────────────────────────────────────────────────────────
@@ -301,8 +429,8 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("person-org test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityTypes(List.of("PERSON", "ORGANIZATION"))
+                        .relationshipTypes(List.of("WORKS_AT"))
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
@@ -345,7 +473,6 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("tech test")
                 .sources(List.of(fileSource("tech-docs", "/data/tech")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityTypes(List.of("TECHNOLOGY", "CONCEPT"))
                         .relationshipTypes(List.of("ORCHESTRATES", "ENABLES", "DEPENDS_ON"))
                         .build())
@@ -380,7 +507,10 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("mixed types test")
                 .sources(List.of(fileSource("research", "/data/research")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder()
+                        .entityTypes(List.of("PERSON", "LOCATION", "TECHNOLOGY"))
+                        .relationshipTypes(List.of("LOCATED_IN", "USES"))
+                        .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -427,7 +557,8 @@ class UnifiedCrawlGraphServiceImplTest {
                         emailSource("emails", "imap://mail.example.com")
                 ))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
+                        .entityTypes(List.of("PERSON", "ORGANIZATION"))
+                        .relationshipTypes(List.of("WORKS_AT"))
                         .entityResolution(true)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -467,7 +598,6 @@ class UnifiedCrawlGraphServiceImplTest {
                         emailSource("emails", "imap://mail.example.com")
                 ))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityResolution(false)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -501,7 +631,8 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("confidence filter test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
+                        .entityTypes(List.of("PERSON"))
+                        .relationshipTypes(List.of("KNOWS"))
                         .minConfidence(0.8)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -534,7 +665,6 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("zero threshold")
                 .sources(List.of(fileSource("docs", "/data/docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .minConfidence(0.0)
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -563,7 +693,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("both enabled")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder()
                         .enabled(true)
                         .collectionName("test-collection")
@@ -594,7 +724,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("surface before vector")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(true).build())
                 .build());
 
@@ -623,7 +753,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("pending bge-m3 embedding")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(true).build())
                 .build());
 
@@ -639,8 +769,8 @@ class UnifiedCrawlGraphServiceImplTest {
     }
 
     @Test
-    @DisplayName("Graph extraction disabled, vector indexing enabled (crawl + index only)")
-    void graphDisabled_vectorEnabled() throws Exception {
+    @DisplayName("Graph extraction remains mandatory when vector indexing is enabled")
+    void graphMandatory_vectorEnabled() throws Exception {
         when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
                 new Document("Some doc content", Map.of()),
                 new Document("Another doc", Map.of())
@@ -649,7 +779,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("index only")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(true).build())
                 .build());
 
@@ -658,14 +788,13 @@ class UnifiedCrawlGraphServiceImplTest {
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         assertEquals(2, job.getDocumentsLoaded().get());
         assertEquals(2, job.getDocumentsIndexed().get());
-        assertEquals(0, job.getEntitiesExtracted().get());
-        // LLM should NOT have been called
-        verify(llmChat, never()).prompt(anyString());
+        assertTrue(job.getEntitiesExtracted().get() > 0);
+        verify(llmChat, atLeastOnce()).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
     }
 
     @Test
-    @DisplayName("Both graph and vector disabled (crawl/load only)")
-    void graphDisabled_vectorDisabled() throws Exception {
+    @DisplayName("Graph extraction remains mandatory when vector indexing is disabled")
+    void graphMandatory_vectorDisabled() throws Exception {
         when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
                 new Document("Content", Map.of())
         ));
@@ -673,7 +802,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("crawl only")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -681,10 +810,119 @@ class UnifiedCrawlGraphServiceImplTest {
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         assertEquals(1, job.getDocumentsLoaded().get());
-        assertEquals(0, job.getEntitiesExtracted().get());
+        assertTrue(job.getEntitiesExtracted().get() > 0);
         assertEquals(0, job.getDocumentsIndexed().get());
-        verify(llmChat, never()).prompt(anyString());
+        verify(llmChat, atLeastOnce()).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
         verify(vectorStore, never()).add(anyList());
+    }
+
+    @Test
+    @DisplayName("Replacement crawl keeps active graph and atomically activates hidden generation")
+    void clearGraphBeforeRunClearsGraphExtractionCheckpoints() throws Exception {
+        CrawlRuntimeConfigManager.CrawlRuntimeConfig cfg = CrawlRuntimeConfigManager.CrawlRuntimeConfig.defaults();
+        cfg.retainResultGraph = true;
+        cfg.graphExtractionBatchSize = 10;
+        cfg.graphExtractionParallelism = 1;
+        cfg.backgroundGraphThreads = 1;
+        cfg.graphExtractionChunksPerPrompt = 1;
+        cfg.crawlClearGraphBeforeRun = true;
+        doReturn(cfg).when(runtimeConfigManager).refreshRuntimeConfig();
+
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
+                new Document("Content", Map.of("source_path", "/data/docs"))
+        ));
+        GraphGeneration.Ref generation = new GraphGeneration.Ref(
+                42L, "factsheet_42", "factsheet_42~gen~replacement", "replacement",
+                "factsheet_42", 0L);
+        when(knowledgeGraphService.supportsGraphGenerations()).thenReturn(true);
+        when(knowledgeGraphService.beginFactSheetGeneration(eq(42L), anyString(), anyString()))
+                .thenReturn(generation);
+        when(knowledgeGraphService.validateFactSheetGeneration(generation))
+                .thenReturn(new GraphGeneration.Validation(true, 1, 0, List.of()));
+        when(knowledgeGraphService.activateFactSheetGeneration(eq(generation), anyString()))
+                .thenThrow(new RuntimeException("response lost"))
+                .thenReturn(new GraphGeneration.Activation(
+                        "factsheet_42", generation.physicalGraphId(), "factsheet_42", 1L, Instant.now()));
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+                .name("clear checkpoint crawl")
+                .factSheetId(42L)
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .graphExtraction(GraphExtractionConfig.builder().build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+
+        awaitCompletion(job);
+
+        assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
+        InOrder lifecycle = inOrder(knowledgeGraphService, graphExtractionCheckpointStore);
+        lifecycle.verify(knowledgeGraphService)
+                .beginFactSheetGeneration(eq(42L), anyString(), eq(job.getJobId()));
+        lifecycle.verify(graphExtractionCheckpointStore).clearFactSheet(42L);
+        lifecycle.verify(knowledgeGraphService).validateFactSheetGeneration(generation);
+        lifecycle.verify(knowledgeGraphService, times(2))
+                .activateFactSheetGeneration(eq(generation), eq(job.getJobId() + ":activate"));
+        verify(knowledgeGraphService, never()).deleteByFactSheetId(42L);
+        assertNotNull(job.getGraphActivation());
+        assertEquals("ACTIVE", job.getGraphGeneration().state());
+        verify(llmChat, atLeastOnce()).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
+    }
+
+    @Test
+    @DisplayName("Replacement crawl failure aborts hidden generation without deleting active graph")
+    void replacementFailureAbortsHiddenGeneration() throws Exception {
+        CrawlRuntimeConfigManager.CrawlRuntimeConfig cfg = CrawlRuntimeConfigManager.CrawlRuntimeConfig.defaults();
+        cfg.retainResultGraph = true;
+        cfg.crawlClearGraphBeforeRun = true;
+        doReturn(cfg).when(runtimeConfigManager).refreshRuntimeConfig();
+        GraphGeneration.Ref generation = new GraphGeneration.Ref(
+                42L, "factsheet_42", "factsheet_42~gen~replacement", "replacement",
+                "factsheet_42", 0L);
+        when(knowledgeGraphService.supportsGraphGenerations()).thenReturn(true);
+        when(knowledgeGraphService.beginFactSheetGeneration(eq(42L), anyString(), anyString()))
+                .thenReturn(generation);
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any()))
+                .thenThrow(new IllegalStateException("source unavailable"));
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+                .name("failed replacement")
+                .factSheetId(42L)
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .graphExtraction(GraphExtractionConfig.builder().build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+
+        awaitCompletion(job);
+
+        assertEquals(UnifiedCrawlJob.Status.FAILED, job.getStatus().get());
+        verify(knowledgeGraphService).abortFactSheetGeneration(eq(generation), contains("source"));
+        verify(knowledgeGraphService, never()).activateFactSheetGeneration(any(), anyString());
+        verify(knowledgeGraphService, never()).deleteByFactSheetId(42L);
+        assertEquals("ABORTED", job.getGraphGeneration().state());
+    }
+
+    @Test
+    @DisplayName("Distributed replacement fails before generation or graph mutation")
+    void distributedReplacementFailsClosed() throws Exception {
+        CrawlRuntimeConfigManager.CrawlRuntimeConfig cfg = CrawlRuntimeConfigManager.CrawlRuntimeConfig.defaults();
+        cfg.crawlClearGraphBeforeRun = true;
+        doReturn(cfg).when(runtimeConfigManager).refreshRuntimeConfig();
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+                .name("distributed replacement")
+                .factSheetId(42L)
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .distribution(UnifiedCrawlRequest.DistributionConfig.builder().workerCount(2).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+
+        awaitCompletion(job);
+
+        assertEquals(UnifiedCrawlJob.Status.FAILED, job.getStatus().get());
+        verify(knowledgeGraphService, never())
+                .beginFactSheetGeneration(anyLong(), anyString(), anyString());
+        verify(knowledgeGraphService, never()).deleteByFactSheetId(anyLong());
     }
 
     // ──────────────────────────────────────────────────────────────────
@@ -708,7 +946,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("markdown fence test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -733,7 +971,10 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("raw json test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder()
+                        .entityTypes(List.of("PERSON", "LOCATION"))
+                        .relationshipTypes(List.of("LOCATED_IN"))
+                        .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -757,7 +998,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("invalid json test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -783,7 +1024,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("null response test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -791,6 +1032,76 @@ class UnifiedCrawlGraphServiceImplTest {
         // Null/blank LLM response exhausts all retries → GRAPH_EXTRACTION FAILED → job FAILED
         assertEquals(UnifiedCrawlJob.Status.FAILED, job.getStatus().get());
         assertEquals(0, job.getEntitiesExtracted().get());
+    }
+
+    @Test
+    @DisplayName("Failed graph extraction is archived once by the orchestrator, not double-archived by the failure checkpoint")
+    void failedGraphExtraction_archivedOnceForResume() throws Exception {
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
+                new Document("Some text the LLM will fail to extract", Map.of())
+        ));
+        // LLM never returns valid JSON → all in-phase retries exhausted → failed chunks archived, job FAILED.
+        when(callResponseSpec.content()).thenReturn("I cannot extract entities from this text.");
+        when(crawlStepArchiveService.archive(any(), anyString(), anyList(), any()))
+                .thenReturn("/tmp/checkpoints/crawl-x");
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+                .name("failure checkpoint test")
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .graphExtraction(GraphExtractionConfig.builder().build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+
+        awaitCompletion(job);
+
+        assertEquals(UnifiedCrawlJob.Status.FAILED, job.getStatus().get());
+
+        // The graph-extraction orchestrator archives the precise failed chunks for resume. The failure
+        // checkpoint must defer to it and NOT archive GRAPH_EXTRACTION again (which would duplicate the
+        // write and clobber the failed-subset with the full chunk set).
+        verify(crawlStepArchiveService, times(1)).archive(any(), eq("GRAPH_EXTRACTION"), anyList(), any());
+        // Nothing else is resumable here: no graph was produced (0 entities) and vector indexing was off.
+        verify(crawlStepArchiveService, never()).archive(any(), eq("VECTOR_INDEXING"), anyList(), any());
+        verify(crawlStepArchiveService, never()).archive(any(), eq("ENTITY_RESOLUTION"), anyList(), any());
+        verify(crawlStepArchiveService, never()).archive(any(), eq("EDGE_COMPUTATION"), anyList(), any());
+
+        // The failed crawl also feeds the SSE pipeline with a terminal ERROR event.
+        assertTrue(crawlProgressEventCollector.events.stream()
+                        .anyMatch(e -> job.getJobId().equals(e.getJobId())
+                                && e.getEventType() == CrawlProgressEvent.EventType.ERROR),
+                "A failed crawl must publish a terminal ERROR CrawlProgressEvent");
+    }
+
+    @Test
+    @DisplayName("Crawl publishes live CrawlProgressEvents (revives the SSE pipeline)")
+    void crawl_publishesProgressEventsForSse() throws Exception {
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
+                new Document("Alice works at Acme.", Map.of())
+        ));
+        when(callResponseSpec.content()).thenReturn(buildExtractionJson(
+                List.of(entity("e1", "Alice", "PERSON", "Person", 0.9)), List.of()));
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+                .name("sse events test")
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .graphExtraction(GraphExtractionConfig.builder().build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+
+        awaitCompletion(job);
+
+        assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
+
+        // The previously-dead SSE pipeline is now fed: live progress + a terminal COMPLETED event,
+        // each carrying a ProgressSnapshot (per-step state + rolling LLM transcript) for streaming.
+        List<CrawlProgressEvent> mine = crawlProgressEventCollector.events.stream()
+                .filter(e -> job.getJobId().equals(e.getJobId()))
+                .toList();
+        assertFalse(mine.isEmpty(), "Crawl must publish CrawlProgressEvents for the SSE stream");
+        assertTrue(mine.stream().anyMatch(e -> e.getEventType() == CrawlProgressEvent.EventType.COMPLETED),
+                "A terminal COMPLETED event must be published");
+        assertTrue(mine.stream().anyMatch(e -> e.getProgressSnapshot() instanceof UnifiedCrawlJob.ProgressSnapshot),
+                "Events must carry a ProgressSnapshot for per-step + transcript streaming");
     }
 
     // ──────────────────────────────────────────────────────────────────
@@ -808,26 +1119,92 @@ class UnifiedCrawlGraphServiceImplTest {
     }
 
     @Test
-    @DisplayName("Cancel active job returns true, cancel finished job returns false")
+    @DisplayName("Invalid step IDs fail before model probing, events, or queue registration")
+    void startJob_invalidStepSelectionFailsBeforeSideEffects() throws Exception {
+        clearInvocations(runtimeConfigManager, crawlerService, fileLoader, llmChat,
+                vectorStore, embeddingModel);
+        int jobsBefore = service.getAllJobs().size();
+
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () ->
+                service.startJob(UnifiedCrawlRequest.builder()
+                        .name("invalid-step")
+                        .sources(List.of(fileSource("docs", "/data/docs")))
+                        .enabledSteps(List.of("   "))
+                        .build()));
+
+        assertThrows(IllegalArgumentException.class, () ->
+                service.startJob(UnifiedCrawlRequest.builder()
+                        .name("unknown-step")
+                        .sources(List.of(fileSource("docs", "/data/docs")))
+                        .enabledSteps(List.of("NOT_A_STEP"))
+                        .build()));
+        assertThrows(IllegalArgumentException.class, () ->
+                service.startJob(UnifiedCrawlRequest.builder()
+                        .name("null-step")
+                        .sources(List.of(fileSource("docs", "/data/docs")))
+                        .archivedSteps(Collections.singletonList(null))
+                        .build()));
+
+        assertTrue(error.getMessage().contains("<blank>"));
+        assertEquals(jobsBefore, service.getAllJobs().size());
+        assertTrue(crawlProgressEventCollector.events.isEmpty());
+        verify(runtimeConfigManager, never()).refreshRuntimeConfig();
+        verify(crawlerService, never()).hasCrawlerForSourceType(any());
+        verify(fileLoader, never()).load(any(DocumentSourceDescriptor.class), any());
+        verify(llmChat, never()).prompt(anyString());
+        verifyNoInteractions(vectorStore, embeddingModel);
+    }
+
+    @Test
+    @DisplayName("Cancellation is terminal only after the running worker quiesces")
     void cancelJob_lifecycle() throws Exception {
-        when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
-                new Document("Content", Map.of())
-        ));
-        when(callResponseSpec.content()).thenReturn("no json");
+        CountDownLatch loaderEntered = new CountDownLatch(1);
+        CountDownLatch releaseLoader = new CountDownLatch(1);
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenAnswer(invocation -> {
+            loaderEntered.countDown();
+            releaseLoader.await(5, TimeUnit.SECONDS);
+            return List.of();
+        });
 
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("cancel test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
+        assertTrue(loaderEntered.await(3, TimeUnit.SECONDS), "Job should be inside the loader");
+        assertTrue(service.cancelJob(job.getJobId()));
+        assertEquals(UnifiedCrawlJob.Status.CANCELLING, job.getStatus().get());
+        assertNull(job.getCompletedAt(), "Cancellation request is not worker completion");
+        assertTrue(service.getActiveJobs().stream()
+                .anyMatch(active -> active.getJobId().equals(job.getJobId())));
+        assertEquals(0, service.cleanupJobs(), "Cleanup must not evict an owned running worker");
+        assertTrue(service.getJob(job.getJobId()).isPresent());
+
+        releaseLoader.countDown();
         awaitCompletion(job);
 
-        // Already completed — cancel should fail
-        assertFalse(service.cancelJob(job.getJobId()));
-        // Non-existent job
+        assertEquals(UnifiedCrawlJob.Status.CANCELLED, job.getStatus().get());
+        assertNotNull(job.getCompletedAt());
+        assertFalse(service.cancelJob(job.getJobId()), "Terminal cancellation is idempotent");
         assertFalse(service.cancelJob("nonexistent-id"));
+    }
+
+    @Test
+    @DisplayName("Standalone service rejects an unresolved explicit fact-sheet name")
+    void startJob_rejectsUnresolvedFactSheetName() {
+        UnifiedCrawlRequest request = UnifiedCrawlRequest.builder()
+                .name("unresolved scope")
+                .factSheetName("Planning typo")
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build();
+
+        IllegalArgumentException error = assertThrows(
+                IllegalArgumentException.class, () -> service.startJob(request));
+
+        assertTrue(error.getMessage().contains("must resolve to a concrete ID"));
     }
 
     @Test
@@ -840,7 +1217,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("cleanup test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -871,7 +1248,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("active test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -909,7 +1286,7 @@ class UnifiedCrawlGraphServiceImplTest {
                         fileSource("good", "/data/good"),
                         fileSource("bad", "/data/bad")
                 ))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -926,16 +1303,16 @@ class UnifiedCrawlGraphServiceImplTest {
     }
 
     @Test
-    @DisplayName("LLM throws exception — counted as error but job continues")
+    @DisplayName("LLM exception recovered by the outer in-phase retry is not permanent")
     void llmThrows_jobContinues() throws Exception {
         when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
                 new Document("Doc 1", Map.of()),
                 new Document("Doc 2", Map.of())
         ));
 
-        // maxValidationRetries=2 means 3 attempts per chunk (0,1,2).
-        // To make doc 1 permanently fail we must exhaust all 3 retry slots with throws,
-        // then doc 2 gets a valid response on its first attempt.
+        // maxValidationRetries=2 means 3 attempts per chunk (0,1,2). Doc 1 exhausts those
+        // validation-level attempts, doc 2 succeeds, and then the separate per-chunk retry
+        // recovers doc 1 from Mockito's repeated final valid response.
         String validJson = buildExtractionJson(
                 List.of(entity("e1", "Result", "CONCEPT", "From doc 2", 0.9)),
                 List.of()
@@ -949,19 +1326,17 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("llm error test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        assertTrue(job.getErrorCount().get() >= 1, "Doc 1 failed all retries → errorCount must be >= 1");
-        // Doc 2 extracted 1 entity on the main pass; doc 1 failed the main pass but was recovered
-        // by the per-chunk in-phase retry (extractGraphChunksIndividually) → at least 1 entity total.
-        // When doc 1 recovers on retry, it also extracts 1 entity → total >= 2 including both docs.
-        assertTrue(job.getEntitiesExtracted().get() >= 1,
-                "At least 1 entity must be extracted (from doc 2, possibly more from retried doc 1)");
+        assertEquals(0, job.getErrorCount().get(),
+                "an in-phase recovery must not leave a permanent job error");
+        assertTrue(job.getEntitiesExtracted().get() >= 2,
+                "both the main-pass document and the recovered document must be extracted");
     }
 
     @Test
@@ -981,7 +1356,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("blank docs test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -989,7 +1364,7 @@ class UnifiedCrawlGraphServiceImplTest {
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         // Only 1 call to LLM (2 blank docs skipped)
-        verify(llmChat, times(1)).prompt(anyString());
+        verify(llmChat, times(1)).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
         assertEquals(1, job.getEntitiesExtracted().get());
     }
 
@@ -1010,6 +1385,38 @@ class UnifiedCrawlGraphServiceImplTest {
         assertTrue(types.stream().anyMatch(t -> "WEB_CRAWL".equals(t.type()) && t.available()));
         // EMAIL available because emailLoader supports it
         assertTrue(types.stream().anyMatch(t -> "EMAIL".equals(t.type()) && t.available()));
+        // S3 is described but not falsely marked available when the live crawler registry lacks it.
+        assertTrue(types.stream().anyMatch(t -> "S3".equals(t.type()) && !t.available()));
+        UnifiedCrawlService.AvailableSourceType gmail = types.stream()
+                .filter(t -> "GMAIL".equals(t.type())).findFirst().orElseThrow();
+        assertTrue(gmail.optionalProperties().contains("accessToken"));
+        assertTrue(gmail.optionalProperties().contains("gmailQuery"));
+        assertFalse(gmail.optionalProperties().contains("oauthToken"));
+        assertFalse(gmail.optionalProperties().contains("query"));
+        UnifiedCrawlService.AvailableSourceType discord = types.stream()
+                .filter(t -> "DISCORD".equals(t.type())).findFirst().orElseThrow();
+        assertTrue(discord.requiredProperties().contains("botToken"));
+        assertTrue(discord.optionalProperties().contains("channelIds"));
+        assertFalse(discord.optionalProperties().contains("channels"));
+        UnifiedCrawlService.AvailableSourceType s3 = types.stream()
+                .filter(t -> "S3".equals(t.type())).findFirst().orElseThrow();
+        assertTrue(s3.requiredProperties().containsAll(List.of("accessKey", "secretKey")));
+        UnifiedCrawlService.AvailableSourceType jira = types.stream()
+                .filter(t -> "JIRA".equals(t.type())).findFirst().orElseThrow();
+        assertTrue(jira.requiredProperties().contains("pathOrUrl"));
+        assertTrue(jira.optionalProperties().containsAll(
+                List.of("projectKey", "jql", "apiToken", "maxIssues")));
+        UnifiedCrawlService.AvailableSourceType reddit = types.stream()
+                .filter(t -> "REDDIT".equals(t.type())).findFirst().orElseThrow();
+        assertTrue(reddit.requiredProperties().contains("pathOrUrl"));
+        assertTrue(reddit.optionalProperties().containsAll(
+                List.of("sortType", "timePeriod", "postLimit", "commentDepth")));
+        UnifiedCrawlService.AvailableSourceType notion = types.stream()
+                .filter(t -> "NOTION".equals(t.type())).findFirst().orElseThrow();
+        assertTrue(notion.requiredProperties().contains("pathOrUrl"));
+        assertTrue(notion.optionalProperties().containsAll(
+                List.of("apiToken", "pageIds", "databaseIds", "maxPages", "maxBlockDepth",
+                        "maxBlocks", "maxApiRequests")));
     }
 
     // ──────────────────────────────────────────────────────────────────
@@ -1032,7 +1439,10 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("snapshot test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder()
+                        .entityTypes(List.of("PERSON", "ORGANIZATION"))
+                        .relationshipTypes(List.of("WORKS_AT"))
+                        .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(true).build())
                 .build());
 
@@ -1095,7 +1505,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("constructor delegation test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1108,7 +1518,7 @@ class UnifiedCrawlGraphServiceImplTest {
         // GraphConstructor was called, NOT the inline LLM path
         verify(graphConstructor).constructGraphFromDocs(anyList(), any(), any(), anyBoolean(), anyBoolean(), any());
         // LLM should not be called directly for extraction (only configure is called)
-        verify(llmChat, never()).prompt(anyString());
+        verify(llmChat, never()).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
     }
 
     @Test
@@ -1130,7 +1540,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("llm fallback test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1139,7 +1549,7 @@ class UnifiedCrawlGraphServiceImplTest {
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         assertEquals(1, job.getEntitiesExtracted().get());
         // LLM was called directly
-        verify(llmChat).prompt(anyString());
+        verify(llmChat).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
     }
 
     @Test
@@ -1151,23 +1561,26 @@ class UnifiedCrawlGraphServiceImplTest {
                 new Document("id-2", "Second document text", Map.of("source", "test"))
         ));
 
-        Graph emptyGraph = new Graph();
-        emptyGraph.setEntities(new ArrayList<>());
-        emptyGraph.setRelationships(new ArrayList<>());
-        emptyGraph.setCommunities(new ArrayList<>());
-
         // Capture a snapshot copy of the docs list before it is cleared by the pipeline
         List<List<RetrievedDoc>> capturedBatches = new ArrayList<>();
         doAnswer(inv -> {
             List<RetrievedDoc> docs = inv.getArgument(0);
             capturedBatches.add(new ArrayList<>(docs)); // snapshot before clear
-            return emptyGraph;
+            Graph graph = new Graph();
+            Entity entity = new Entity();
+            entity.setId("conversion-entity");
+            entity.setTitle("Converted Entity");
+            entity.setType("CONCEPT");
+            graph.setEntities(new ArrayList<>(List.of(entity)));
+            graph.setRelationships(new ArrayList<>());
+            graph.setCommunities(new ArrayList<>());
+            return graph;
         }).when(graphConstructor).constructGraphFromDocs(anyList(), any(), any(), anyBoolean(), anyBoolean(), any());
 
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("conversion test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1194,15 +1607,20 @@ class UnifiedCrawlGraphServiceImplTest {
                 new Document("Some text about people and orgs.", Map.of())
         ));
 
-        Graph emptyGraph = new Graph();
-        emptyGraph.setEntities(new ArrayList<>());
-        emptyGraph.setRelationships(new ArrayList<>());
-        emptyGraph.setCommunities(new ArrayList<>());
-
         // Stub the persistence-aware overload and capture schema/mode from it
         ArgumentCaptor<GraphSchema> schemaCaptor = ArgumentCaptor.forClass(GraphSchema.class);
         ArgumentCaptor<SchemaEnforcementMode> modeCaptor = ArgumentCaptor.forClass(SchemaEnforcementMode.class);
-        doAnswer(inv -> emptyGraph)
+        doAnswer(inv -> {
+            Graph graph = new Graph();
+            Entity entity = new Entity();
+            entity.setId("schema-entity");
+            entity.setTitle("Schema Entity");
+            entity.setType("CONCEPT");
+            graph.setEntities(new ArrayList<>(List.of(entity)));
+            graph.setRelationships(new ArrayList<>());
+            graph.setCommunities(new ArrayList<>());
+            return graph;
+        })
                 .when(graphConstructor).constructGraphFromDocs(anyList(), schemaCaptor.capture(), modeCaptor.capture(),
                         anyBoolean(), anyBoolean(), any());
 
@@ -1210,7 +1628,6 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("schema test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityTypes(List.of("PERSON", "ORGANIZATION"))
                         .relationshipTypes(List.of("WORKS_AT", "MANAGES"))
                         .schemaMode(SchemaEnforcementMode.STRICT)
@@ -1223,7 +1640,9 @@ class UnifiedCrawlGraphServiceImplTest {
         // Verify schema was built and passed
         GraphSchema capturedSchema = schemaCaptor.getValue();
         assertNotNull(capturedSchema);
-        assertEquals(2, capturedSchema.getNodeTypes().size());
+        assertTrue(capturedSchema.getAllNodeLabels().containsAll(
+                ai.kompile.core.graphrag.model.schema.SchemaHierarchyVocabulary
+                        .BASE_ENTITY_TYPES));
         assertEquals(2, capturedSchema.getRelationshipTypes().size());
         assertTrue(capturedSchema.getNodeTypes().stream()
                 .anyMatch(nt -> "PERSON".equals(nt.getLabel())));
@@ -1264,7 +1683,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("batching test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1308,7 +1727,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("blank skip test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1328,19 +1747,22 @@ class UnifiedCrawlGraphServiceImplTest {
                 new Document("Some content", Map.of())
         ));
 
-        Graph emptyGraph = new Graph();
-        emptyGraph.setEntities(new ArrayList<>());
-        emptyGraph.setRelationships(new ArrayList<>());
-        emptyGraph.setCommunities(new ArrayList<>());
+        Graph graph = new Graph();
+        Entity entity = new Entity();
+        entity.setId("configured-before-use-entity");
+        entity.setTitle("Configured Entity");
+        entity.setType("CONCEPT");
+        graph.setEntities(new ArrayList<>(List.of(entity)));
+        graph.setRelationships(new ArrayList<>());
+        graph.setCommunities(new ArrayList<>());
         // Use the persistence-aware overload that production calls
-        doReturn(emptyGraph).when(graphConstructor).constructGraphFromDocs(
+        doReturn(graph).when(graphConstructor).constructGraphFromDocs(
                 anyList(), any(), any(), anyBoolean(), anyBoolean(), any());
 
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("config test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .llmProvider("openai")
                         .modelName("gpt-4o")
                         .temperature(0.2)
@@ -1400,7 +1822,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("batch failure test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1415,21 +1837,26 @@ class UnifiedCrawlGraphServiceImplTest {
     }
 
     @Test
-    @DisplayName("GraphConstructor schema is null when no entity/relationship types configured")
-    void graphConstructor_nullSchemaWhenNoTypes() throws Exception {
+    @DisplayName("GraphConstructor receives an explicit frozen empty schema when induction finds no types")
+    void graphConstructor_explicitEmptySchemaWhenInductionFindsNoTypes() throws Exception {
         enableGraphConstructor();
         when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
-                new Document("Some text", Map.of())
+                new Document("Schema null check document", Map.of())
         ));
-
-        Graph emptyGraph = new Graph();
-        emptyGraph.setEntities(new ArrayList<>());
-        emptyGraph.setRelationships(new ArrayList<>());
-        emptyGraph.setCommunities(new ArrayList<>());
 
         // Stub the persistence-aware overload and capture schema from it
         ArgumentCaptor<GraphSchema> schemaCaptor = ArgumentCaptor.forClass(GraphSchema.class);
-        doAnswer(inv -> emptyGraph)
+        doAnswer(inv -> {
+            Graph graph = new Graph();
+            Entity entity = new Entity();
+            entity.setId("null-schema-entity");
+            entity.setTitle("Null Schema Entity");
+            entity.setType("CONCEPT");
+            graph.setEntities(new ArrayList<>(List.of(entity)));
+            graph.setRelationships(new ArrayList<>());
+            graph.setCommunities(new ArrayList<>());
+            return graph;
+        })
                 .when(graphConstructor).constructGraphFromDocs(anyList(), schemaCaptor.capture(), any(),
                         anyBoolean(), anyBoolean(), any());
 
@@ -1437,7 +1864,6 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("null schema test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         // No entityTypes or relationshipTypes
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
@@ -1445,26 +1871,37 @@ class UnifiedCrawlGraphServiceImplTest {
 
         awaitCompletion(job);
 
-        // Schema should be null when no types are configured
-        assertNull(schemaCaptor.getValue());
+        // Null would re-enable ontology mutation during extraction. A completed type prepass must
+        // freeze even an empty vocabulary explicitly.
+        assertNotNull(schemaCaptor.getValue());
+        assertTrue(schemaCaptor.getValue().getAllNodeLabels().containsAll(
+                ai.kompile.core.graphrag.model.schema.SchemaHierarchyVocabulary
+                        .BASE_ENTITY_TYPES));
+        assertTrue(schemaCaptor.getValue().getAllRelationshipTypes().isEmpty());
+        assertNotNull(schemaCaptor.getValue().getRelationshipTypes());
     }
 
     @Test
-    @DisplayName("Default enforcement mode is LENIENT when schemaMode not set")
-    void graphConstructor_defaultLenientMode() throws Exception {
+    @DisplayName("A corpus-derived frozen schema forces strict extraction enforcement")
+    void graphConstructor_frozenSchemaForcesStrictMode() throws Exception {
         enableGraphConstructor();
         when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
                 new Document("Some text", Map.of())
         ));
 
-        Graph emptyGraph = new Graph();
-        emptyGraph.setEntities(new ArrayList<>());
-        emptyGraph.setRelationships(new ArrayList<>());
-        emptyGraph.setCommunities(new ArrayList<>());
-
         // Stub the persistence-aware overload and capture mode from it
         ArgumentCaptor<SchemaEnforcementMode> modeCaptor = ArgumentCaptor.forClass(SchemaEnforcementMode.class);
-        doAnswer(inv -> emptyGraph)
+        doAnswer(inv -> {
+            Graph graph = new Graph();
+            Entity entity = new Entity();
+            entity.setId("default-mode-entity");
+            entity.setTitle("Default Mode Entity");
+            entity.setType("CONCEPT");
+            graph.setEntities(new ArrayList<>(List.of(entity)));
+            graph.setRelationships(new ArrayList<>());
+            graph.setCommunities(new ArrayList<>());
+            return graph;
+        })
                 .when(graphConstructor).constructGraphFromDocs(anyList(), any(), modeCaptor.capture(),
                         anyBoolean(), anyBoolean(), any());
 
@@ -1472,15 +1909,14 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("default mode test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
-                        // schemaMode not set → defaults to LENIENT
+                        // No configured mode; the completed prepass still freezes the vocabulary.
                         .build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
-        assertEquals(SchemaEnforcementMode.LENIENT, modeCaptor.getValue());
+        assertEquals(SchemaEnforcementMode.STRICT, modeCaptor.getValue());
     }
 
     // ──────────────────────────────────────────────────────────────────
@@ -1505,7 +1941,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("control chars test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1513,8 +1949,8 @@ class UnifiedCrawlGraphServiceImplTest {
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         // LLM was called with normalized text (no null bytes or raw control chars)
-        verify(llmChat).prompt(promptCaptor.capture());
-        String promptReceived = promptCaptor.getValue();
+        verify(llmChat, atLeastOnce()).prompt(promptCaptor.capture());
+        String promptReceived = extractionPrompt(promptCaptor);
         assertFalse(promptReceived.contains("\u0000"), "Null bytes should be stripped");
         assertFalse(promptReceived.contains("\u0001"), "Control chars should be stripped");
         // Tabs are converted to spaces, CRLF to LF — neither raw tab nor \r should remain
@@ -1539,15 +1975,15 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("vlm structure test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        verify(llmChat).prompt(promptCaptor.capture());
-        String promptReceived = promptCaptor.getValue();
+        verify(llmChat, atLeastOnce()).prompt(promptCaptor.capture());
+        String promptReceived = extractionPrompt(promptCaptor);
         // VLM normalizeStructuredText should preserve [Table 1] marker and markdown pipes
         assertTrue(promptReceived.contains("[Table 1]") || promptReceived.contains("Table 1"),
                 "VLM table markers should be preserved in structured text normalization");
@@ -1572,15 +2008,15 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("page header test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        verify(llmChat).prompt(promptCaptor.capture());
-        String promptReceived = promptCaptor.getValue();
+        verify(llmChat, atLeastOnce()).prompt(promptCaptor.capture());
+        String promptReceived = extractionPrompt(promptCaptor);
         // Page header "Page 1" and "1 of 5" should be stripped by normalizeText
         assertFalse(promptReceived.contains("\nPage 1\n"), "Page headers should be stripped");
         assertFalse(promptReceived.contains("\n1 of 5\n"), "Page number patterns should be stripped");
@@ -1606,7 +2042,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("blank after conversion test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1614,7 +2050,7 @@ class UnifiedCrawlGraphServiceImplTest {
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         // Only the valid doc should reach the LLM — blank doc discarded in convertDocumentText
-        verify(llmChat, times(1)).prompt(anyString());
+        verify(llmChat, times(1)).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
         assertEquals(1, job.getEntitiesExtracted().get());
     }
 
@@ -1639,7 +2075,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("image chart filter test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1647,7 +2083,7 @@ class UnifiedCrawlGraphServiceImplTest {
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         // Image and chart docs filtered — LLM called only once for the plain text doc
-        verify(llmChat, times(1)).prompt(anyString());
+        verify(llmChat, times(1)).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
     }
 
     @Test
@@ -1673,7 +2109,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("table full content test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(true).build())
                 .build());
 
@@ -1707,7 +2143,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("vlm passthrough test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1715,7 +2151,7 @@ class UnifiedCrawlGraphServiceImplTest {
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         // VLM document should pass through — LLM called once for it
-        verify(llmChat, times(1)).prompt(anyString());
+        verify(llmChat, times(1)).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
         assertEquals(1, job.getEntitiesExtracted().get());
     }
 
@@ -1737,17 +2173,16 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("register docs test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        // addDocument called once per unique source_path
-        verify(knowledgeGraphService, times(2)).addDocument(
-                anyString(), anyString(), anyString(),
-                anyString(), anyString(), anyString(), any(), any());
+        // DOCUMENT nodes are registered once per unique source_path through the batched node path.
+        verify(knowledgeGraphService, times(2)).createNode(
+                eq(NodeLevel.DOCUMENT), anyString(), anyString(), anyString(), anyMap(), any());
     }
 
     // ──────────────────────────────────────────────────────────────────
@@ -1774,7 +2209,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("email extraction test")
                 .sources(List.of(fileSource("emails", "/data/emails")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1787,10 +2222,10 @@ class UnifiedCrawlGraphServiceImplTest {
                 nodeLevelCaptor.capture(), nodeExternalIdCaptor.capture(),
                 anyString(), anyString(), anyMap(), any());
 
-        // All created nodes should be ENTITY level
+        // Routing creates SOURCE/DOCUMENT nodes first; email extraction must still create ENTITY nodes.
         assertTrue(nodeLevelCaptor.getAllValues().stream()
-                        .allMatch(nl -> nl == NodeLevel.ENTITY),
-                "Email extraction should only create ENTITY-level nodes");
+                        .anyMatch(nl -> nl == NodeLevel.ENTITY),
+                "Email extraction should create ENTITY-level nodes");
 
         // Edges created for SENT_BY and SENT_TO (via createEdgeWithMetadata)
         verify(knowledgeGraphService, atLeast(2)).createEdgeWithMetadata(
@@ -1814,7 +2249,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("gmail namespace test")
                 .sources(List.of(fileSource("emails", "/data/emails")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1851,7 +2286,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("attachment nodes test")
                 .sources(List.of(fileSource("emails", "/data/emails")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1889,21 +2324,23 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("no email metadata test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        // No email-related createNode or createEdgeWithMetadata calls (only addDocument from routing)
-        // Verify both 5-arg and 6-arg overloads since production code calls the 6-arg
-        verify(knowledgeGraphService, never()).createNode(
-                eq(NodeLevel.ENTITY), anyString(), anyString(), anyString(), anyMap());
-        verify(knowledgeGraphService, never()).createNode(
-                eq(NodeLevel.ENTITY), anyString(), anyString(), anyString(), anyMap(), any());
+        // Mandatory LLM graph extraction may create ordinary entity nodes. This test only
+        // verifies that email-specific extraction does not run without email metadata.
         verify(knowledgeGraphService, never()).createEdgeWithMetadata(
-                anyString(), anyString(), any(EdgeType.class), anyDouble(), anyString(),
+                anyString(), anyString(), any(EdgeType.class), anyDouble(), eq("SENT_BY"),
+                anyString(), any(), any(EdgeProvenance.class), any());
+        verify(knowledgeGraphService, never()).createEdgeWithMetadata(
+                anyString(), anyString(), any(EdgeType.class), anyDouble(), eq("SENT_TO"),
+                anyString(), any(), any(EdgeProvenance.class), any());
+        verify(knowledgeGraphService, never()).createEdgeWithMetadata(
+                anyString(), anyString(), any(EdgeType.class), anyDouble(), eq("HAS_ATTACHMENT"),
                 anyString(), any(), any(EdgeProvenance.class), any());
     }
 
@@ -1925,7 +2362,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("vlm chunker test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1950,7 +2387,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("html chunker test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -1995,7 +2432,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("chunker splits test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(true).build())
                 .build());
 
@@ -2064,8 +2501,8 @@ class UnifiedCrawlGraphServiceImplTest {
                 .name("full pipeline email test")
                 .sources(List.of(fileSource("emails", "/data/emails")))
                 .graphExtraction(GraphExtractionConfig.builder()
-                        .enabled(true)
                         .entityTypes(List.of("PERSON", "DOCUMENT"))
+                        .relationshipTypes(List.of("AUTHORED"))
                         .build())
                 .vectorIndex(VectorIndexConfig.builder()
                         .enabled(true)
@@ -2081,14 +2518,11 @@ class UnifiedCrawlGraphServiceImplTest {
 
         // ── Phase 2: Text conversion ran (text was normalized) ──
         // Verified by the fact that LLM received a prompt (non-blank text survived)
-        verify(llmChat).prompt(anyString());
+        verify(llmChat).prompt(argThat((String prompt) -> !isCorpusSchemaPrompt(prompt)));
 
         // ── Phase 3: Document node registered (source_path present) ──
-        // addDocument may be called twice: once in registerDocumentNodes and once in
-        // applyEmailGraphExtraction when the mock returns empty for getNodeByExternalId
-        verify(knowledgeGraphService, atLeast(1)).addDocument(
-                anyString(), anyString(), anyString(),
-                anyString(), anyString(), anyString(), any(), any());
+        verify(knowledgeGraphService, atLeast(1)).createNode(
+                eq(NodeLevel.DOCUMENT), anyString(), anyString(), anyString(), anyMap(), any());
 
         // ── Phase 4: LLM + email graph extraction created entity nodes ──
         // LLM extraction creates entity nodes (Q3 Report + Alice); EmailGraphExtractor adds the
@@ -2194,7 +2628,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("formula-graph-test")
                 .sources(List.of(fileSource("excel", "/data/budget.xlsx")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2212,29 +2646,38 @@ class UnifiedCrawlGraphServiceImplTest {
         verify(knowledgeGraphService).createNode(eq(NodeLevel.ENTITY), eq("cell:Sheet1!B1"),
                 eq("Sheet1!B1"), eq("100"), anyMap(), any());
 
-        // Verify CONTAINS edge: DOCUMENT → SHEET (via createEdgeWithMetadata)
-        verify(knowledgeGraphService).createEdgeWithMetadata(eq("doc-budget"), eq("sheet-node-1"),
-                eq(EdgeType.CONTAINS), eq(1.0), eq("CONTAINS"), contains("sheet"),
-                any(), eq(EdgeProvenance.EXTRACTED), any());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<KnowledgeGraphService.EdgeSpec>> edgeBatchCaptor =
+                ArgumentCaptor.forClass((Class) List.class);
+        verify(knowledgeGraphService, atLeastOnce()).createEdgesBatch(edgeBatchCaptor.capture());
+        List<KnowledgeGraphService.EdgeSpec> formulaEdges = edgeBatchCaptor.getAllValues().stream()
+                .flatMap(Collection::stream)
+                .filter(edge -> edge.metaJson() != null && edge.metaJson().contains("\"extractionMethod\":\"formulaGraph\""))
+                .toList();
 
-        // Verify CONTAINS edges: SHEET → CELL (cells linked to their sheet)
-        verify(knowledgeGraphService).createEdgeWithMetadata(eq("sheet-node-1"), eq("cell-a1"),
-                eq(EdgeType.CONTAINS), eq(1.0), eq("CONTAINS"), anyString(),
-                any(), eq(EdgeProvenance.EXTRACTED), any());
+        assertTrue(formulaEdges.stream().anyMatch(edge ->
+                        edge.sourceNodeId().equals("doc-budget")
+                                && edge.targetNodeId().equals("sheet-node-1")
+                                && edge.edgeType() == EdgeType.CONTAINS),
+                "Formula batch should contain DOCUMENT → SHEET");
+        assertTrue(formulaEdges.stream().anyMatch(edge ->
+                        edge.sourceNodeId().equals("sheet-node-1")
+                                && edge.targetNodeId().equals("cell-a1")
+                                && edge.edgeType() == EdgeType.CONTAINS),
+                "Formula batch should contain SHEET → CELL");
+        assertTrue(formulaEdges.stream().anyMatch(edge ->
+                        edge.sourceNodeId().equals("cell-a1")
+                                && edge.targetNodeId().equals("cell-b1")
+                                && "DEPENDS_ON".equals(edge.label())),
+                "Formula batch should contain A1 → B1 dependency");
+        assertTrue(formulaEdges.stream().anyMatch(edge ->
+                        edge.sourceNodeId().equals("cell-a1")
+                                && edge.targetNodeId().equals("cell-c1")
+                                && "DEPENDS_ON".equals(edge.label())),
+                "Formula batch should contain A1 → C1 dependency");
 
-        // Verify DEPENDS_ON edges between cells (via createEdgeWithMetadata)
-        verify(knowledgeGraphService).createEdgeWithMetadata(eq("cell-a1"), eq("cell-b1"),
-                eq(EdgeType.USER_DEFINED), eq(1.0), eq("DEPENDS_ON"), anyString(),
-                any(), eq(EdgeProvenance.EXTRACTED), any());
-        verify(knowledgeGraphService).createEdgeWithMetadata(eq("cell-a1"), eq("cell-c1"),
-                eq(EdgeType.USER_DEFINED), eq(1.0), eq("DEPENDS_ON"), anyString(),
-                any(), eq(EdgeProvenance.EXTRACTED), any());
-
-        ArgumentCaptor<String> metadataCaptor = ArgumentCaptor.forClass(String.class);
-        verify(knowledgeGraphService, atLeast(4)).createEdgeWithMetadata(
-                anyString(), anyString(), any(EdgeType.class), anyDouble(), anyString(), anyString(),
-                metadataCaptor.capture(), eq(EdgeProvenance.EXTRACTED), any());
-        List<String> metadataJson = metadataCaptor.getAllValues().stream()
+        List<String> metadataJson = formulaEdges.stream()
+                .map(KnowledgeGraphService.EdgeSpec::metaJson)
                 .filter(Objects::nonNull)
                 .toList();
         assertFalse(metadataJson.isEmpty(), "Crawler graph edges should persist semantic metadata");
@@ -2262,7 +2705,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("formula-skip-test")
                 .sources(List.of(fileSource("excel", "/data/empty.xlsx")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2326,21 +2769,27 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("cross-sheet-test")
                 .sources(List.of(fileSource("excel", "/data/finance.xlsx")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
-        // Verify cross-sheet dependency edge created (via createEdgeWithMetadata)
-        verify(knowledgeGraphService).createEdgeWithMetadata(anyString(), anyString(),
-                eq(EdgeType.USER_DEFINED), eq(1.0), eq("CROSS_SHEET_DEPENDS_ON"), anyString(),
-                any(), eq(EdgeProvenance.EXTRACTED), any());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<KnowledgeGraphService.EdgeSpec>> edgeBatchCaptor =
+                ArgumentCaptor.forClass((Class) List.class);
+        verify(knowledgeGraphService, atLeastOnce()).createEdgesBatch(edgeBatchCaptor.capture());
+        assertTrue(edgeBatchCaptor.getAllValues().stream()
+                        .flatMap(Collection::stream)
+                        .anyMatch(edge -> edge.edgeType() == EdgeType.USER_DEFINED
+                                && "CROSS_SHEET_DEPENDS_ON".equals(edge.label())),
+                "Formula batch should contain the cross-sheet dependency");
 
-        // Verify two SHEET nodes and two CELL nodes (6-param overload)
+        // Verify formula graph created the expected SHEET and CELL nodes; mandatory
+        // LLM graph extraction may add additional ENTITY nodes.
         verify(knowledgeGraphService, times(2)).createNode(eq(NodeLevel.TABLE), anyString(),
                 anyString(), anyString(), anyMap(), any());
-        verify(knowledgeGraphService, times(2)).createNode(eq(NodeLevel.ENTITY), anyString(),
+        verify(knowledgeGraphService, atLeast(2)).createNode(eq(NodeLevel.ENTITY), anyString(),
                 anyString(), anyString(), anyMap(), any());
     }
 
@@ -2349,13 +2798,26 @@ class UnifiedCrawlGraphServiceImplTest {
     // ──────────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("Cross-document callback is invoked during crawl when both callback and KG service present")
+    @DisplayName("Cross-document callback runs only after deterministic email graph facts are visible")
     void crossDocumentCallback_invokedWhenPresent() throws Exception {
-        // Configure the @MockBean to return 3 relations (already reset in setUp to return 0)
-        when(crossDocumentRelationCallback.extractRelationsFromGraphNodes(any())).thenReturn(3);
+        java.util.concurrent.atomic.AtomicBoolean deterministicEntityVisible =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(crossDocumentRelationCallback.extractRelationsFromGraphNodes(any())).thenAnswer(invocation -> {
+            deterministicEntityVisible.set(Mockito.mockingDetails(knowledgeGraphService).getInvocations().stream()
+                    .filter(call -> "createNode".equals(call.getMethod().getName()))
+                    .anyMatch(call -> call.getArguments().length > 0
+                            && call.getArgument(0) == NodeLevel.ENTITY));
+            return 3;
+        });
 
+        Map<String, Object> emailMetadata = new HashMap<>();
+        emailMetadata.put("email.from", "Alice <alice@corp.com>");
+        emailMetadata.put("email.to", "Bob <bob@corp.com>");
+        emailMetadata.put("email.subject", "Acme update");
+        emailMetadata.put("source_path", "email:acme-update");
+        emailMetadata.put("source_type", "EMAIL");
         when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
-                new Document("Alice works at Acme Corp.", Map.of())
+                new Document("Alice sent Bob an Acme update.", emailMetadata)
         ));
 
         String llmResponse = buildExtractionJson(
@@ -2367,13 +2829,15 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("cross-doc-callback test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         verify(crossDocumentRelationCallback).extractRelationsFromGraphNodes(any());
+        assertTrue(deterministicEntityVisible.get(),
+                "Cross-document inference must observe source-native email entities before it runs");
     }
 
     @Test
@@ -2394,7 +2858,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("no-callback test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2424,7 +2888,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("callback-failure test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2473,7 +2937,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("vlm-tableGraph-test")
                 .sources(List.of(fileSource("docs", "/data/scan.pdf")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2513,7 +2977,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("vlm-formulaGraph-test")
                 .sources(List.of(fileSource("docs", "/data/vlm-excel.xlsx")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2558,17 +3022,18 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("slide-tableGraph-test")
                 .sources(List.of(fileSource("docs", "/data/deck.pptx")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        // Verify TABLE node promoted (createTableNode called for slide table)
-        verify(knowledgeGraphService).createTableNode(anyString(), anyString(), anyString(),
+        // Single-owner dedup: when a tableGraph is present, persistGraphJson owns the TABLE node and
+        // promote (createTableNode) is NOT called — so one table never yields two TABLE nodes.
+        verify(knowledgeGraphService, never()).createTableNode(anyString(), anyString(), anyString(),
                 anyInt(), anyInt(), any(), any(), any());
-        // Verify tableGraph JSON persisted as graph nodes (6-param overload)
+        // TABLE node is created from the tableGraph via persistGraphJson (6-param overload)
         verify(knowledgeGraphService).createNode(eq(NodeLevel.TABLE),
                 eq("tbl:slide/table:SlideTable"), anyString(), anyString(), anyMap(), any());
     }
@@ -2599,7 +3064,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("slide-formulaGraph-test")
                 .sources(List.of(fileSource("docs", "/data/charts.pptx")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2653,17 +3118,18 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("spreadsheet-full-test")
                 .sources(List.of(fileSource("excel", "/data/revenue.xlsx")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        // Verify TABLE promotion
-        verify(knowledgeGraphService).createTableNode(anyString(), anyString(), anyString(),
+        // Single-owner dedup: tableGraph present → persistGraphJson owns the TABLE node; promote
+        // (createTableNode) is NOT called, so the table is never duplicated.
+        verify(knowledgeGraphService, never()).createTableNode(anyString(), anyString(), anyString(),
                 anyInt(), anyInt(), any(), any(), any());
-        // Verify both tableGraph and formulaGraph entity nodes created
+        // Both tableGraph and formulaGraph entity nodes created:
         // TABLE from tableGraph + SHEET from formulaGraph = at least 2 TABLE-level creates
         verify(knowledgeGraphService, atLeast(2)).createNode(eq(NodeLevel.TABLE), anyString(),
                 anyString(), anyString(), anyMap(), any());
@@ -2695,16 +3161,17 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("snippet-test")
                 .sources(List.of(fileSource("docs", "/data/report.pdf")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
         awaitCompletion(job);
 
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
-        // Verify createSnippetNode called for each chunk
-        verify(knowledgeGraphService, atLeast(1)).createSnippetNode(
-                eq(docNode), anyString(), anyString(), anyInt());
+        // Snippet creation now goes through createSnippetNodesBatch (batched write per fact-sheet).
+        // Verify at least one batch call was made with non-empty specs — this proves snippet nodes
+        // are registered for chunked documents that have a source_path.
+        verify(knowledgeGraphService, atLeast(1)).createSnippetNodesBatch(argThat(list -> !list.isEmpty()));
     }
 
     @Test
@@ -2718,7 +3185,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("snippet-no-source-test")
                 .sources(List.of(fileSource("docs", "/data/docs")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2744,7 +3211,7 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
                 .name("snippet-orphan-test")
                 .sources(List.of(fileSource("docs", "/data/orphan.txt")))
-                .graphExtraction(GraphExtractionConfig.builder().enabled(false).build())
+                .graphExtraction(GraphExtractionConfig.builder().build())
                 .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
                 .build());
 
@@ -2955,6 +3422,10 @@ class UnifiedCrawlGraphServiceImplTest {
             List.of()
         );
         when(llmChat.prompt(anyString())).thenAnswer(inv -> {
+            String prompt = inv.getArgument(0);
+            if (isCorpusSchemaPrompt(prompt)) {
+                return emptyCorpusSchemaResponse();
+            }
             int call = callCount.incrementAndGet();
             LLMChat.CallResponseSpec resp = mock(LLMChat.CallResponseSpec.class);
             when(resp.content()).thenReturn(call == 1 ? "not valid json at all" : validJson);
@@ -2965,13 +3436,53 @@ class UnifiedCrawlGraphServiceImplTest {
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
             .name("transient-retry-test")
             .sources(List.of(fileSource("docs", "/data/docs")))
-            .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+            .graphExtraction(GraphExtractionConfig.builder().build())
             .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
             .build());
         awaitCompletion(job);
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         assertEquals(1, job.getEntitiesExtracted().get(),
             "Per-chunk retry should recover after first invalid JSON response");
+    }
+
+    @Test
+    @DisplayName("Truncated graph JSON is retried in phase and can recover")
+    void truncatedGraphJsonRecoversOnValidationRetry() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger callCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
+            new Document("Doc about Alice at Google.", Map.of())
+        ));
+        String validJson = buildExtractionJson(
+            List.of(entity("e1", "Alice", "PERSON", "Person", 0.9)),
+            List.of()
+        );
+        when(llmChat.prompt(anyString())).thenAnswer(inv -> {
+            String prompt = inv.getArgument(0);
+            if (isCorpusSchemaPrompt(prompt)) {
+                return emptyCorpusSchemaResponse();
+            }
+            int call = callCount.incrementAndGet();
+            LLMChat.CallResponseSpec resp = mock(LLMChat.CallResponseSpec.class);
+            when(resp.content()).thenReturn(call == 1
+                    ? "{\"entities\":[{\"id\":\"e1\""
+                    : validJson);
+            LLMChat.ChatClientRequestSpec spec = mock(LLMChat.ChatClientRequestSpec.class);
+            when(spec.call()).thenReturn(resp);
+            return spec;
+        });
+
+        UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
+            .name("truncated-json-retry-test")
+            .sources(List.of(fileSource("docs", "/data/docs")))
+            .graphExtraction(GraphExtractionConfig.builder().build())
+            .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+            .build());
+
+        awaitCompletion(job);
+
+        assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
+        assertEquals(2, callCount.get(), "Malformed JSON should consume one validation retry");
+        assertEquals(1, job.getEntitiesExtracted().get());
     }
 
     @Test
@@ -2983,6 +3494,10 @@ class UnifiedCrawlGraphServiceImplTest {
         // Always returns invalid JSON — exhausts all maxValidationRetries (default=2 → 3 attempts).
         // After all retries: errorCount=1, entitiesExtracted=0 → GRAPH_EXTRACTION FAILED → job FAILED.
         when(llmChat.prompt(anyString())).thenAnswer(inv -> {
+            String prompt = inv.getArgument(0);
+            if (isCorpusSchemaPrompt(prompt)) {
+                return emptyCorpusSchemaResponse();
+            }
             LLMChat.CallResponseSpec resp = mock(LLMChat.CallResponseSpec.class);
             when(resp.content()).thenReturn("this is not valid json");
             LLMChat.ChatClientRequestSpec spec = mock(LLMChat.ChatClientRequestSpec.class);
@@ -2991,8 +3506,9 @@ class UnifiedCrawlGraphServiceImplTest {
         });
         UnifiedCrawlJob job = service.startJob(UnifiedCrawlRequest.builder()
             .name("persistent-failure-test")
+            .factSheetId(77L)
             .sources(List.of(fileSource("docs", "/data/docs")))
-            .graphExtraction(GraphExtractionConfig.builder().enabled(true).build())
+            .graphExtraction(GraphExtractionConfig.builder().build())
             .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
             .build());
         awaitCompletion(job);
@@ -3001,6 +3517,130 @@ class UnifiedCrawlGraphServiceImplTest {
         assertEquals(0, job.getEntitiesExtracted().get(),
             "Persistent failure on all retries should extract zero entities");
         assertTrue(job.getErrorCount().get() >= 1, "Error count must reflect the chunk failure");
+        ArgumentCaptor<GraphSchema> frozenSchema = ArgumentCaptor.forClass(GraphSchema.class);
+        verify(ontologyAutoProvisioner).provisionOntology(eq(77L), frozenSchema.capture());
+        assertNotNull(frozenSchema.getValue());
+        assertTrue(frozenSchema.getValue().getAllNodeLabels().contains("PERSON"),
+                "zero-yield extraction must still persist the baseline/frozen ontology schema");
+    }
+
+    @Test
+    @DisplayName("Explicit retry inherits the original job's frozen corpus schema before queueing")
+    void explicitRetryInheritsFrozenSchemaBeforeQueueing() throws Exception {
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenReturn(List.of(
+                new Document("Retry schema document.", Map.of("source_path", "retry-me"))));
+        UnifiedCrawlJob original = service.startJob(UnifiedCrawlRequest.builder()
+                .name("schema retry source")
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .graphExtraction(GraphExtractionConfig.builder().build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                .build());
+        awaitCompletion(original);
+        assertNotNull(original.getFrozenGraphSchema());
+        original.getDocumentProgress().put("retry-me", UnifiedCrawlJob.DocumentProgress.builder()
+                .documentKey("retry-me")
+                .phase("GRAPH_EXTRACTION")
+                .status("FAILED")
+                .build());
+
+        UnifiedCrawlJob retry = service.retryJob(
+                original.getJobId(), "GRAPH_EXTRACTION", List.of("retry-me")).orElseThrow();
+
+        assertEquals(original.getFrozenGraphSchema().getAllNodeLabels(),
+                retry.getFrozenGraphSchema().getAllNodeLabels());
+        assertEquals(original.getFrozenGraphSchema().getAllRelationshipTypes(),
+                retry.getFrozenGraphSchema().getAllRelationshipTypes());
+        awaitCompletion(retry);
+    }
+
+    @Test
+    @DisplayName("Selective retry excludes successful documents before graph and vector side effects")
+    void selectiveRetryFiltersSuccessfulDocumentsBeforeDownstreamStages() throws Exception {
+        Document failedDocument = new Document("same title", Map.of("source_path", "/docs/failed.md"));
+        Document successfulDocument = new Document("same title", Map.of("source_path", "/docs/success.md"));
+        when(fileLoader.load(any(DocumentSourceDescriptor.class), any()))
+                .thenReturn(List.of(failedDocument, successfulDocument));
+
+        UnifiedCrawlJob original = service.startJob(UnifiedCrawlRequest.builder()
+                .name("selective-retry-source")
+                .sources(List.of(fileSource("docs", "/data/docs")))
+                .graphExtraction(GraphExtractionConfig.builder().build())
+                .vectorIndex(VectorIndexConfig.builder().enabled(true)
+                        .collectionName("selective-retry")
+                        .build())
+                .build());
+        awaitCompletion(original);
+        original.getDocumentProgress().put("/docs/failed.md", UnifiedCrawlJob.DocumentProgress.builder()
+                .documentKey("/docs/failed.md")
+                .phase("GRAPH_EXTRACTION")
+                .status("FAILED")
+                .build());
+
+        List<Document> indexedDocuments = new ArrayList<>();
+        clearInvocations(vectorStore, llmChat, knowledgeGraphService);
+        // Vector indexing clears each mutable batch after the store call; snapshot the argument before
+        // that cleanup so this assertion observes the documents actually consumed by the vector store.
+        doAnswer(invocation -> {
+            List<Document> batch = invocation.getArgument(0);
+            indexedDocuments.addAll(new ArrayList<>(batch));
+            return batch.size();
+        }).when(vectorStore).addWithFloatArrayEmbeddings(anyList(), any(float[][].class));
+
+        UnifiedCrawlJob retry = service.retryJob(
+                original.getJobId(), "GRAPH_EXTRACTION", List.of("/docs/failed.md")).orElseThrow();
+        awaitCompletion(retry);
+
+        assertEquals(UnifiedCrawlJob.Status.COMPLETED, retry.getStatus().get());
+        assertEquals("COMPLETED", retry.getDocumentProgress().get("/docs/failed.md").getStatus());
+        assertEquals(1, indexedDocuments.size());
+        Document indexed = indexedDocuments.get(0);
+        assertEquals("/docs/failed.md", indexed.getMetadata().get("source_path"));
+
+        ArgumentCaptor<String> graphDocumentSources = ArgumentCaptor.forClass(String.class);
+        verify(knowledgeGraphService, atLeastOnce()).getNodeByExternalId(
+                graphDocumentSources.capture(), eq(NodeLevel.DOCUMENT), any());
+        assertFalse(graphDocumentSources.getAllValues().isEmpty());
+        assertTrue(graphDocumentSources.getAllValues().stream()
+                .allMatch("/docs/failed.md"::equals));
+        assertFalse(retry.getDocumentProgress().containsKey("/docs/success.md"));
+    }
+
+    @Test
+    @DisplayName("Archived enrichment provisions the rehydrated frozen schema before hydration")
+    void archivedEnrichmentProvisionsRehydratedFrozenSchema() {
+        GraphSchema frozen = new GraphSchema(
+                List.of(new ai.kompile.core.graphrag.model.schema.NodeType(
+                        "ARCHIVED_DOMAIN_TYPE", "Archived", null, "CONCEPT")),
+                List.of(), List.of());
+        when(crawlStepArchiveService.loadSnapshot("archived-schema-job")).thenReturn(
+                new CrawlStepArchiveService.ArchivedJobSnapshot(
+                        "archived-schema-job", "Archived schema", 88L,
+                        List.of("ENRICHMENT"), Map.of(), frozen));
+        when(crawlStepArchiveService.load("archived-schema-job", "ENRICHMENT")).thenReturn(
+                new CrawlStepArchiveService.ArchivedStepData(List.of(), "null"));
+
+        int processed = service.resumeArchivedStep("archived-schema-job", "ENRICHMENT");
+
+        assertTrue(processed >= 0, "archived enrichment completed");
+        ArgumentCaptor<GraphSchema> restored = ArgumentCaptor.forClass(GraphSchema.class);
+        verify(ontologyAutoProvisioner).provisionOntology(eq(88L), restored.capture());
+        assertTrue(restored.getValue().getAllNodeLabels().contains("ARCHIVED_DOMAIN_TYPE"));
+    }
+
+    @Test
+    @DisplayName("Archived enrichment preserves deriveOntology=false")
+    void archivedEnrichmentHonorsDisabledOntologyDerivation() {
+        GraphSchema frozen = ai.kompile.core.graphrag.model.schema.SchemaHierarchyVocabulary.baselineSchema();
+        when(crawlStepArchiveService.loadSnapshot("archived-no-ontology")).thenReturn(
+                new CrawlStepArchiveService.ArchivedJobSnapshot(
+                        "archived-no-ontology", "Archived without ontology", 89L,
+                        List.of("ENRICHMENT"), Map.of(), frozen, false));
+        when(crawlStepArchiveService.load("archived-no-ontology", "ENRICHMENT")).thenReturn(
+                new CrawlStepArchiveService.ArchivedStepData(List.of(), "null"));
+
+        service.resumeArchivedStep("archived-no-ontology", "ENRICHMENT");
+
+        verifyNoInteractions(ontologyAutoProvisioner);
     }
 
     private static void awaitCompletion(UnifiedCrawlJob job) throws InterruptedException {

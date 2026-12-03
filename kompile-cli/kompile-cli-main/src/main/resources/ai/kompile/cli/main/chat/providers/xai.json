@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "provider": "xai",
+  "metadataSource": "DOCUMENTED_FALLBACK",
+  "source": {
+    "label": "xAI reasoning effort guide",
+    "url": "https://docs.x.ai/docs/guides/reasoning",
+    "verifiedAt": "2026-08-20",
+    "notice": "DOCUMENTED_FALLBACK — live provider capability metadata always takes precedence; this resource is used only when the selected model has no live thinking metadata."
+  },
+  "fastMode": {
+    "metadataSource": "DOCUMENTED_FALLBACK",
+    "source": {
+      "url": "https://docs.x.ai/developers/rest-api-reference/inference/chat-completions",
+      "verifiedAt": "2026-10-14",
+      "notice": "Requests xAI priority/fast processing at higher cost: fast deployment where configured, otherwise higher scheduling priority. Model support and entitlement are validated by the provider."
+    },
+    "onRequest": {"service_tier": "priority"},
+    "offRequest": {"service_tier": "default"}
+  },
+  "structuredOutput": {
+    "metadataSource": "DOCUMENTED_FALLBACK",
+    "source": {
+      "url": "https://docs.x.ai/docs/api-reference#schema",
+      "verifiedAt": "2026-09-17",
+      "notice": "xAI documents structured outputs via response_format json_schema on the chat-completions surface."
+    },
+    "jsonSchema": true
+  },
+  "profiles": [
+    {
+      "modelPatterns": [
+        "^grok-4\\.6(?:$|[-.].*)",
+        "^grok-4\\.20-multi-agent(?:$|[-.].*)"
+      ],
+      "defaultValue": "high",
+      "mandatory": true,
+      "options": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        },
+        {
+          "value": "xhigh",
+          "label": "Extra high"
+        }
+      ]
+    },
+    {
+      "modelPatterns": [
+        "^grok-4\\.5(?:$|[-.].*)"
+      ],
+      "defaultValue": "high",
+      "mandatory": true,
+      "options": [
+        {
+          "value": "low",
+          "label": "Low"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "high",
+          "label": "High"
+        }
+      ]
+    }
+  ]
+}

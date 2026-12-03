@@ -15,6 +15,7 @@
  */
 package ai.kompile.cli.main.project;
 
+import ai.kompile.cli.common.util.LfsPointerFiles;
 import ai.kompile.project.KompileProjectLifecycleState;
 import ai.kompile.project.KompileProjectManifest;
 import ai.kompile.project.KompileProjectModel;
@@ -39,13 +40,14 @@ import java.util.concurrent.Callable;
 
 import static ai.kompile.cli.main.project.ProjectCommandUtils.firstNonBlank;
 import static ai.kompile.cli.main.project.ProjectCommandUtils.jsonString;
+import static ai.kompile.cli.main.project.ProjectCommandUtils.requireExistingProjectRoot;
 import static ai.kompile.cli.main.project.ProjectCommandUtils.resolveProjectRoot;
 import static ai.kompile.cli.main.project.ProjectPrintUtils.printModels;
 import static ai.kompile.cli.main.project.ProjectPrintUtils.printPipelines;
 
 /**
  * Picocli subcommand group for model and pipeline management.
- * Contains ListModels, AddModel, CloneModel, ListPipelines, AddPipeline subcommands.
+ * Contains ListModels, AddModel, RemoveModel, CloneModel, ListPipelines, AddPipeline subcommands.
  */
 @Command(name = "model",
         mixinStandardHelpOptions = true,
@@ -53,6 +55,7 @@ import static ai.kompile.cli.main.project.ProjectPrintUtils.printPipelines;
         subcommands = {
                 ProjectModelCommand.ListModels.class,
                 ProjectModelCommand.AddModel.class,
+                ProjectModelCommand.RemoveModel.class,
                 ProjectModelCommand.CloneModel.class,
                 ProjectModelCommand.ListPipelines.class,
                 ProjectModelCommand.AddPipeline.class
@@ -74,7 +77,7 @@ public class ProjectModelCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             KompileProjectStore store = new KompileProjectStore();
-            KompileProjectManifest manifest = store.load(resolveProjectRoot(store, root));
+            KompileProjectManifest manifest = store.load(requireExistingProjectRoot(store, root));
             printModels(manifest);
             return 0;
         }
@@ -131,11 +134,11 @@ public class ProjectModelCommand implements Callable<Integer> {
         @Option(names = "--artifact", description = "Local artifact file to copy into data/models/<path>/ as the model file.")
         private File artifact;
 
-        @Option(names = "--placeholder", description = "Create a tiny CPU placeholder model artifact for smoke/no-op serving.")
-        private boolean placeholder;
-
         @Option(names = "--description", description = "Model description recorded in project and staging metadata.")
         private String description;
+
+        @Option(names = "--supported-languages", description = "Comma-separated BCP-47 language tags this model supports, or * for multilingual/any.")
+        private String supportedLanguages;
 
         @Option(names = "--staging", negatable = true, defaultValue = "true",
                 description = "Update data/models/registry.json for model-staging.")
@@ -151,11 +154,11 @@ public class ProjectModelCommand implements Callable<Integer> {
         @Override
         public Integer call() throws IOException {
             KompileProjectStore store = new KompileProjectStore();
-            Path projectRoot = resolveProjectRoot(store, root);
+            Path projectRoot = requireExistingProjectRoot(store, root);
             String type = normalizeRegistryType(firstNonBlank(registryType, registryTypeForRole(role)));
             String resolvedPath = firstNonBlank(path, defaultRegistryPath(type, modelId));
             String resolvedModelFile = firstNonBlank(modelFile,
-                    artifact == null ? defaultModelFile(type, modelId, placeholder) : artifact.toPath().getFileName().toString());
+                    artifact == null ? defaultModelFile(type, modelId) : artifact.toPath().getFileName().toString());
             String resolvedVocabFile = firstNonBlank(vocabFile, defaultVocabFile(type));
             KompileProjectModel model = new KompileProjectModel();
             model.setId(id);
@@ -176,6 +179,9 @@ public class ProjectModelCommand implements Callable<Integer> {
             if (description != null) {
                 model.getMetadata().put("description", description);
             }
+            if (supportedLanguages != null && !supportedLanguages.isBlank()) {
+                model.getMetadata().put("registry.supportedLanguages", supportedLanguages.trim());
+            }
             if (required != null) {
                 model.setRequired(required);
             }
@@ -183,12 +189,51 @@ public class ProjectModelCommand implements Callable<Integer> {
             KompileProjectManifest manifest = store.registerModel(projectRoot, model);
             KompileProjectModel registered = store.findModel(manifest, firstNonBlank(id, modelId))
                     .orElseGet(() -> store.findModel(manifest, modelId).orElse(model));
-            materializeModelArtifact(projectRoot, registered, artifact, placeholder);
+            materializeModelArtifact(projectRoot, registered, artifact);
             if (updateStagingRegistry == null || updateStagingRegistry) {
                 writeStagingRegistry(projectRoot, manifest);
             }
             printModels(manifest);
             return 0;
+        }
+    }
+
+    @Command(name = "model-remove", mixinStandardHelpOptions = true,
+            description = "Remove a project model from the manifest and data/models/registry.json; "
+                    + "model files are left in place.")
+    public static class RemoveModel implements Callable<Integer> {
+        @Option(names = {"--root", "-r"}, description = "Project root. Defaults to current directory.", defaultValue = ".")
+        private File root;
+
+        @Parameters(index = "0", description = "Project model ID, model ID, or registry ID.")
+        private String modelId;
+
+        @Override
+        public Integer call() throws IOException {
+            KompileProjectStore store = new KompileProjectStore();
+            Path projectRoot = requireExistingProjectRoot(store, root);
+            KompileProjectManifest current = store.load(projectRoot);
+            KompileProjectModel model = store.findModel(current, modelId).orElse(null);
+            if (model == null) {
+                System.err.println("No project model '" + modelId + "'.");
+                return 1;
+            }
+            List<String> users = current.getPipelines().stream()
+                    .filter(pipeline -> pipeline.getModelRefs().stream().anyMatch(ref -> refersTo(model, ref)))
+                    .map(pipeline -> firstNonBlank(pipeline.getId(), pipeline.getPipelineId()))
+                    .toList();
+            if (!users.isEmpty()) {
+                System.err.println("Model '" + modelId + "' is used by pipeline(s) " + String.join(", ", users)
+                        + "; remove it from them first.");
+                return 1;
+            }
+            printModels(store.removeModel(projectRoot, modelId));
+            return 0;
+        }
+
+        private static boolean refersTo(KompileProjectModel model, String ref) {
+            return ref != null && (ref.equals(model.getId()) || ref.equals(model.getModelId())
+                    || ref.equals(model.getRegistryModelId()));
         }
     }
 
@@ -219,7 +264,7 @@ public class ProjectModelCommand implements Callable<Integer> {
         @Override
         public Integer call() throws Exception {
             KompileProjectStore store = new KompileProjectStore();
-            Path projectRoot = resolveProjectRoot(store, root);
+            Path projectRoot = requireExistingProjectRoot(store, root);
 
             // Resolve clone URL
             String cloneUrl = repo.startsWith("http") || repo.startsWith("git@")
@@ -263,6 +308,13 @@ public class ProjectModelCommand implements Callable<Integer> {
                 return exitCode;
             }
 
+            // A shallow clone without lfs/xet filters leaves ASCII pointer stubs
+            // where the weights belong; catch that now with an actionable message.
+            String pointerProblem = LfsPointerFiles.describeProblem(targetDir);
+            if (pointerProblem != null) {
+                System.err.println("Warning: " + pointerProblem);
+            }
+
             if (useXet) {
                 ProcessBuilder xetPb = new ProcessBuilder("git", "xet", "install")
                         .inheritIO().directory(targetDir.toFile());
@@ -283,7 +335,7 @@ public class ProjectModelCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             KompileProjectStore store = new KompileProjectStore();
-            KompileProjectManifest manifest = store.load(resolveProjectRoot(store, root));
+            KompileProjectManifest manifest = store.load(requireExistingProjectRoot(store, root));
             printPipelines(manifest);
             return 0;
         }
@@ -329,7 +381,7 @@ public class ProjectModelCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             KompileProjectStore store = new KompileProjectStore();
-            Path projectRoot = resolveProjectRoot(store, root);
+            Path projectRoot = requireExistingProjectRoot(store, root);
             KompileProjectPipeline pipeline = new KompileProjectPipeline();
             pipeline.setId(id);
             pipeline.setPipelineId(pipelineId);
@@ -371,7 +423,7 @@ public class ProjectModelCommand implements Callable<Integer> {
             json.append("\n    ")
                     .append(jsonString(firstNonBlank(model.getRegistryModelId(), model.getModelId(), model.getId())))
                     .append(" : ")
-                    .append(stagingModelEntryJson(model));
+                    .append(stagingModelEntryJson(projectRoot, model));
             first = false;
         }
         if (!first) {
@@ -383,17 +435,20 @@ public class ProjectModelCommand implements Callable<Integer> {
         Files.writeString(registryPath, json.toString(), StandardCharsets.UTF_8);
     }
 
-    static String stagingModelEntryJson(KompileProjectModel model) {
+    static String stagingModelEntryJson(Path projectRoot, KompileProjectModel model) {
         String type = registryType(model);
         String modelId = firstNonBlank(model.getRegistryModelId(), model.getModelId(), model.getId());
-        String modelFile = metadataValue(model, "registry.modelFile", defaultModelFile(type, modelId, false));
+        String modelFile = metadataValue(model, "registry.modelFile", defaultModelFile(type, modelId));
         String vocabFile = metadataValue(model, "registry.vocabFile", defaultVocabFile(type));
         String framework = metadataValue(model, "registry.framework", defaultFramework(type));
         String modelType = metadataValue(model, "registry.modelType", defaultMetadataModelType(type));
         String description = metadataValue(model, "description", null);
+        String supportedLanguages = metadataValue(model, "registry.supportedLanguages", null);
         String source = firstNonBlank(model.getSource(), "project");
         String sourceRepository = model.getSourceRepository();
-        String status = model.getLifecycle() == KompileProjectLifecycleState.ACTIVE ? "active" : "staged";
+        Path modelDirectory = projectModelDirectory(projectRoot, model);
+        boolean materialized = KompileProjectStore.hasCompleteModelArtifact(modelDirectory, modelFile);
+        String status = KompileProjectStore.stagingRegistryStatus(model.getLifecycle(), materialized);
         String version = model.getVersion();
 
         return "{"
@@ -411,6 +466,7 @@ public class ProjectModelCommand implements Callable<Integer> {
                 + "\"description\":" + jsonString(description) + ","
                 + "\"source_origin\":" + jsonString(source) + ","
                 + "\"source_repository\":" + jsonString(sourceRepository)
+                + supportedLanguagesMetadataJson(supportedLanguages)
                 + "},"
                 + "\"tokenizer\":{"
                 + "\"do_lower_case\":true,"
@@ -424,44 +480,23 @@ public class ProjectModelCommand implements Callable<Integer> {
     }
 
     static void materializeModelArtifact(Path projectRoot, KompileProjectModel model,
-                                          File artifact, boolean placeholder) throws IOException {
-        if (artifact == null && !placeholder) {
+                                          File artifact) throws IOException {
+        if (artifact == null) {
             return;
         }
         Path modelDir = projectModelDirectory(projectRoot, model);
         Files.createDirectories(modelDir);
         String modelFile = metadataValue(model, "registry.modelFile",
-                defaultModelFile(registryType(model), model.getModelId(), placeholder));
+                defaultModelFile(registryType(model), model.getModelId()));
         Path modelPath = modelDir.resolve(modelFile).normalize();
         if (!modelPath.startsWith(modelDir)) {
             throw new IllegalArgumentException("Model file escapes project model directory: " + modelFile);
         }
-        if (artifact != null) {
-            Path source = artifact.toPath().toAbsolutePath().normalize();
-            if (!Files.isRegularFile(source)) {
-                throw new IllegalArgumentException("Model artifact does not exist: " + source);
-            }
-            Files.copy(source, modelPath, StandardCopyOption.REPLACE_EXISTING);
-        } else {
-            Files.writeString(modelPath, "KOMPILE_CPU_PLACEHOLDER_MODEL\n"
-                    + "model_id=" + firstNonBlank(model.getModelId(), model.getId(), "model") + "\n"
-                    + "backend=" + metadataValue(model, "registry.backend", "cpu") + "\n"
-                    + "parameters=0\n", StandardCharsets.UTF_8);
+        Path source = artifact.toPath().toAbsolutePath().normalize();
+        if (!Files.isRegularFile(source)) {
+            throw new IllegalArgumentException("Model artifact does not exist: " + source);
         }
-
-        String vocabFile = metadataValue(model, "registry.vocabFile", defaultVocabFile(registryType(model)));
-        Path vocabPath = modelDir.resolve(vocabFile).normalize();
-        if (!vocabPath.startsWith(modelDir)) {
-            throw new IllegalArgumentException("Vocab file escapes project model directory: " + vocabFile);
-        }
-        if (placeholder && !Files.exists(vocabPath)) {
-            if (vocabFile.endsWith(".json")) {
-                Files.writeString(vocabPath, "{\"type\":\"placeholder\",\"tokens\":[\"<pad>\",\"<unk>\"]}\n",
-                        StandardCharsets.UTF_8);
-            } else {
-                Files.writeString(vocabPath, "[PAD]\n[UNK]\nhello\nworld\n", StandardCharsets.UTF_8);
-            }
-        }
+        Files.copy(source, modelPath, StandardCopyOption.REPLACE_EXISTING);
     }
 
     // ==================== Registry type helpers ====================
@@ -478,6 +513,26 @@ public class ProjectModelCommand implements Callable<Integer> {
             }
         }
         return fallback;
+    }
+
+    static String supportedLanguagesMetadataJson(String supportedLanguages) {
+        if (firstNonBlank(supportedLanguages) == null) {
+            return "";
+        }
+        StringBuilder json = new StringBuilder(",\"supported_languages\":[");
+        boolean first = true;
+        for (String part : supportedLanguages.split(",")) {
+            String language = part.trim();
+            if (language.isEmpty()) {
+                continue;
+            }
+            if (!first) {
+                json.append(',');
+            }
+            json.append(jsonString(language));
+            first = false;
+        }
+        return first ? "" : json.append(']').toString();
     }
 
     static String registryTypeForRole(String role) {
@@ -517,9 +572,9 @@ public class ProjectModelCommand implements Callable<Integer> {
         };
     }
 
-    static String defaultModelFile(String type, String modelId, boolean placeholder) {
+    static String defaultModelFile(String type, String modelId) {
         return switch (normalizeRegistryType(type)) {
-            case "llm_ggml" -> placeholder ? firstNonBlank(modelId, "model") + ".gguf" : "model.gguf";
+            case "llm_ggml" -> "model.gguf";
             case "vlm_pipeline" -> "pipeline.json";
             default -> "model.sdz";
         };

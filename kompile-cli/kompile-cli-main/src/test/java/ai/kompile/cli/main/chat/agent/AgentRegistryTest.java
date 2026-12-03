@@ -1,7 +1,12 @@
 package ai.kompile.cli.main.chat.agent;
 
+import ai.kompile.cli.main.chat.tools.ExitPlanModeTool;
+import ai.kompile.cli.main.chat.tools.ToolRegistry;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 
 import java.util.Collection;
 import java.util.List;
@@ -9,6 +14,8 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// Subagent runs record their lineage under the user home when the work dir has no .kompile.
+@TemporaryUserHome
 class AgentRegistryTest {
 
     private AgentRegistry registry;
@@ -25,6 +32,7 @@ class AgentRegistryTest {
     @Test
     void testDefaultAgentsRegistered() {
         assertNotNull(registry.get("coder"));
+        assertNotNull(registry.get("crawler"));
         assertNotNull(registry.get("planner"));
         assertNotNull(registry.get("general"));
         assertNotNull(registry.get("explore-quick"));
@@ -59,6 +67,39 @@ class AgentRegistryTest {
         AgentConfig coder = registry.get("coder");
         assertNotNull(coder.getSystemPrompt());
         assertFalse(coder.getSystemPrompt().isEmpty());
+    }
+
+    // ========================================================================
+    // Crawler agent
+    // ========================================================================
+
+    @Test
+    void testCrawlerAgentOwnsIncrementalKnowledgeBaseLifecycle() {
+        AgentConfig crawler = registry.get("crawler");
+
+        assertAll(
+                () -> assertTrue(crawler.getEnabledTools().contains("crawl_discover")),
+                () -> assertTrue(crawler.getEnabledTools().contains("crawl_documents")),
+                () -> assertTrue(crawler.getEnabledTools().contains("crawl_source")),
+                () -> assertTrue(crawler.getEnabledTools().contains("crawl_control")),
+                () -> assertTrue(crawler.getEnabledTools().contains("local_code_index")),
+                () -> assertTrue(crawler.getEnabledTools().contains("code_graph")),
+                () -> assertTrue(crawler.getEnabledTools().contains("knowledge_graph")),
+                () -> assertTrue(crawler.getEnabledTools().contains("graph_embeddings")),
+                () -> assertTrue(crawler.getEnabledTools().contains("graph_reason")),
+                () -> assertTrue(crawler.getEnabledTools().contains("graph_reasoning_query")),
+                () -> assertTrue(crawler.getEnabledTools().contains("graph_import")),
+                () -> assertTrue(crawler.getEnabledTools().contains("graph_export")),
+                () -> assertTrue(crawler.getEnabledTools().contains("graph_search")),
+                () -> assertTrue(crawler.getEnabledTools().contains("graph_centrality")),
+                () -> assertTrue(crawler.getEnabledTools().contains("ask_graph_assert")),
+                () -> assertTrue(crawler.getEnabledTools().contains("ask_graph_retract")),
+                () -> assertTrue(crawler.getEnabledTools().contains("ask_graph_query")));
+        assertTrue(crawler.getSystemPrompt().contains("incremental"));
+        assertTrue(crawler.getSystemPrompt().contains("code_graph"));
+        assertTrue(crawler.getSystemPrompt().contains("TransE/RotatE"));
+        assertTrue(crawler.getSystemPrompt().contains("learned models"));
+        assertTrue(crawler.getSystemPrompt().contains(".kgraph"));
     }
 
     // ========================================================================
@@ -154,6 +195,24 @@ class AgentRegistryTest {
         assertTrue(registry.isSubagentDelegationHealthy());
     }
 
+    @Test
+    void directSubagentUsesProviderNeutralNonBlankToolDefinitions() {
+        ObjectMapper mapper = new ObjectMapper();
+        ToolRegistry tools = new ToolRegistry(mapper);
+        tools.register(new ExitPlanModeTool());
+        DirectSubagentRunner runner = new DirectSubagentRunner(null, mapper, tools, null, null);
+
+        ArrayNode definitions = runner.directToolDefinitionsFor(AgentConfig.builder("explore-quick")
+                .enabledTools(Set.of("*"))
+                .build());
+
+        assertEquals(1, definitions.size());
+        assertEquals("exit_plan_mode", definitions.path(0).path("name").asText());
+        assertFalse(definitions.path(0).path("name").asText().isBlank());
+        assertTrue(definitions.path(0).has("inputSchema"));
+        assertFalse(definitions.path(0).has("function"));
+    }
+
     // ========================================================================
     // Custom agent registration
     // ========================================================================
@@ -196,16 +255,12 @@ class AgentRegistryTest {
     void testExploreQuickHasFastModelHint() {
         AgentConfig quick = registry.get("explore-quick");
         assertEquals("fast", quick.getModelHint());
-        assertTrue(quick.getMaxSteps() <= 10,
-                "Quick explorer should have low max steps");
     }
 
     @Test
     void testExploreDeepHasDefaultModelHint() {
         AgentConfig deep = registry.get("explore-deep");
         assertEquals("default", deep.getModelHint());
-        assertTrue(deep.getMaxSteps() >= 20,
-                "Deep explorer should have higher max steps");
     }
 
     @Test

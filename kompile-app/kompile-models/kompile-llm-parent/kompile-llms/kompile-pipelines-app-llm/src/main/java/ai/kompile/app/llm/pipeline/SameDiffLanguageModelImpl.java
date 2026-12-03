@@ -16,6 +16,7 @@
 package ai.kompile.app.llm.pipeline;
 
 import ai.kompile.core.llm.LanguageModel;
+import ai.kompile.core.llm.StructuredChatLanguageModel;
 import ai.kompile.pipelines.framework.api.context.Context;
 import ai.kompile.pipelines.framework.api.context.Metrics;
 import ai.kompile.pipelines.framework.api.context.Profiler;
@@ -27,10 +28,22 @@ import ai.kompile.pipelines.steps.samediff.llm.SameDiffLanguageModelStepRunner;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
+import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults;
+import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults.GenerationMode;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.ModelFamily;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
+import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.eclipse.deeplearning4j.vlm.model.VisionLanguageModel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
-import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.metadata.ChatGenerationMetadata;
@@ -43,16 +56,37 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 
+import jakarta.annotation.PreDestroy;
+import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
+import java.nio.file.DirectoryStream;
+import java.util.Base64;
+import javax.imageio.ImageIO;
+import org.nd4j.autodiff.samediff.serde.ModelSizeInfo;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.ggml.GGMLModelImport;
+import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.convert.GGMLToSameDiffConverter;
+import org.nd4j.ggml.format.GGUFReader;
+import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.factory.Nd4j;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -60,9 +94,12 @@ import java.util.concurrent.TimeUnit;
 /**
  * In-process SameDiff-backed {@link LanguageModel} and {@link ChatModel} implementation.
  *
- * <p>Runs inference directly using {@link SameDiffLanguageModelStepRunner}. This class
- * is used <b>only in the serving subprocess</b> (port 8091) where the actual model
- * is loaded. It is never used in app-main or model-staging.</p>
+ * <p>Runs Hugging Face-tokenized models through DL4J's lifecycle-aware
+ * {@link GenerationPipeline}. The pipeline owns the SameDiff model, KV cache,
+ * recurrent state, and DSP plan. Legacy WordPiece configurations retain the
+ * pipeline-step runner for compatibility. This class is used <b>only in the
+ * serving subprocess</b> (port 8091) where the actual model is loaded. It is
+ * never used in app-main or model-staging.</p>
  *
  * <p>Model lifecycle (load/unload) and observability (DSP phase, Triton stats) are
  * exposed as public methods consumed by {@link LlmObservabilityService} and
@@ -73,18 +110,26 @@ import java.util.concurrent.TimeUnit;
  */
 @Service
 @ConditionalOnProperty(name = "kompile.llm.direct-serving.enabled", havingValue = "true", matchIfMissing = false)
-public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
+public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatLanguageModel, ChatModel {
 
     private static final Logger logger = LoggerFactory.getLogger(SameDiffLanguageModelImpl.class);
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+    private static final int CONTINUATION_CHUNK_TOKENS_DEFAULT = 384;
 
     private final Object loadLock = new Object();
-    private volatile LoadedModel loaded; // null until first successful load
+    private final ExecutorService modelExecutionLane;
+    private final ModelDeviceContext modelDeviceContext;
+    private volatile Thread modelExecutionThread;
+    private volatile Integer modelExecutionDevice;
+    private volatile long modelDeviceRestorations;
+    volatile LoadedModel loaded; // null until first successful load
     private volatile boolean loading;
     private volatile String loadingModelId;
     private volatile long loadStartedAtMs = -1;
     private volatile String loadingPhase;
     private volatile String dspPlanPhase;
+    private volatile java.util.concurrent.atomic.AtomicInteger inflightGenerationCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private volatile int dspFrozenCount = -1;
     private volatile String dspPlanReport;
     private volatile Map<String, Object> dspCompilationStats;
@@ -95,8 +140,22 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
     public SameDiffLanguageModelImpl(
             Optional<Metrics> metricsOpt,
             Optional<Profiler> profilerOpt) {
+        this(metricsOpt, profilerOpt, new Nd4jModelDeviceContext());
+    }
+
+    SameDiffLanguageModelImpl(
+            Optional<Metrics> metricsOpt,
+            Optional<Profiler> profilerOpt,
+            ModelDeviceContext modelDeviceContext) {
         this.metrics = metricsOpt.orElse(null);
         this.profiler = profilerOpt.orElse(NoOpProfiler.INSTANCE);
+        this.modelDeviceContext = Objects.requireNonNull(modelDeviceContext, "modelDeviceContext");
+        this.modelExecutionLane = Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "samediff-model-execution");
+            thread.setDaemon(true);
+            this.modelExecutionThread = thread;
+            return thread;
+        });
         logger.info("SameDiffLanguageModelImpl initialized (direct mode). " +
                 "Use POST /api/llm/load to load a model.");
     }
@@ -105,13 +164,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
 
     @Override
     public ChatResponse call(Prompt prompt) {
-        LoadedModel current = this.loaded;
-        if (current == null) {
-            throw new IllegalStateException(
-                    "No SameDiff language model loaded. POST /api/llm/load first.");
-        }
         String composedPrompt = extractPromptText(prompt);
-        return execDirect(current, composedPrompt);
+        return executeModelOperation(() ->
+                execDirect(requireLoadedModel(), composedPrompt));
     }
 
     @Override
@@ -123,52 +178,363 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
 
     @Override
     public String generateResponse(String userQuery, List<String> context) {
-        ChatResponse response = generateResponseWithPotentialToolCalls(userQuery, context);
+        return textualResponse(generateResponseWithPotentialToolCalls(userQuery, context));
+    }
+
+    /**
+     * Generate with a request-scoped output-token budget without reloading or replacing the model.
+     */
+    public String generateResponse(String userQuery, List<String> context, int maxNewTokens) {
+        if (maxNewTokens <= 0) {
+            throw new IllegalArgumentException("maxNewTokens must be positive");
+        }
+        String prompt = composePrompt(userQuery, context);
+        return textualResponse(executeModelOperation(() ->
+                execDirect(requireLoadedModel(), prompt, maxNewTokens)));
+    }
+
+    private static String textualResponse(ChatResponse response) {
         if (response != null && response.getResult() != null
                 && response.getResult().getOutput() != null) {
-            return response.getResult().getOutput().getText();
+            String text = response.getResult().getOutput().getText();
+            if (text != null && !text.isBlank()) {
+                return text;
+            }
         }
-        return "";
+        throw new IllegalStateException("SameDiff language model did not produce a textual response");
     }
 
     @Override
     public ChatResponse generateResponseWithPotentialToolCalls(String userQuery, List<String> context) {
-        LoadedModel current = this.loaded;
-        if (current == null) {
-            throw new IllegalStateException(
-                    "No SameDiff language model loaded. POST /api/llm/load first.");
-        }
         String prompt = composePrompt(userQuery, context);
-        return execDirect(current, prompt);
+        return executeModelOperation(() ->
+                execDirect(requireLoadedModel(), prompt));
+    }
+
+    /**
+     * Generate through the model-owned chat template with role-preserving
+     * history and native structured tool-call parsing.
+     */
+    public ChatGenerationResult generateChat(ChatTemplate.Request request) {
+        return executeModelOperation(() ->
+                generateChat(requireLoadedModel(), request, null));
+    }
+
+    public ChatGenerationResult generateChat(ChatTemplate.Request request, int maxNewTokens) {
+        if (maxNewTokens <= 0) {
+            throw new IllegalArgumentException("maxNewTokens must be positive");
+        }
+        return executeModelOperation(() ->
+                generateChat(requireLoadedModel(), request, maxNewTokens));
+    }
+
+    /**
+     * Portable crawl/serving adapter for the SameDiff model-owned chat template. No prompt
+     * serialization or raw-text tool parsing occurs outside samediff-llm.
+     *
+     * <p>A served vision-language package takes every turn, with or without images, through its
+     * own chat template. A text model rejects images with
+     * {@link StructuredChatLanguageModel.ImageInputUnsupportedException} instead of dropping
+     * them.</p>
+     */
+    @Override
+    public StructuredChatLanguageModel.Response generateChat(
+            StructuredChatLanguageModel.Request request, int maxNewTokens) {
+        Objects.requireNonNull(request, "request");
+        if (maxNewTokens <= 0) {
+            throw new IllegalArgumentException("maxNewTokens must be positive");
+        }
+        return executeModelOperation(() -> {
+            LoadedModel current = requireLoadedModel();
+            if (current.backend instanceof VisionLanguageBackend vision) {
+                return generateVisionChat(current, vision, request, maxNewTokens);
+            }
+            if (request.hasImages()) {
+                throw new StructuredChatLanguageModel.ImageInputUnsupportedException(
+                        "Loaded local model '" + current.modelId + "' is text-only. Serve a"
+                                + " vision-language model package (vision encoder, decoder and"
+                                + " tokenizer.json in one directory, e.g. SmolVLM) or switch to a"
+                                + " vision-capable provider (/model). Images are rejected, not dropped.");
+            }
+            return generateTextChat(current, request, maxNewTokens);
+        });
+    }
+
+    private StructuredChatLanguageModel.Response generateTextChat(
+            LoadedModel current, StructuredChatLanguageModel.Request request, int maxNewTokens) {
+        List<ChatTemplate.Message> messages = new ArrayList<>();
+        for (StructuredChatLanguageModel.Message message : request.messages()) {
+            messages.add(new ChatTemplate.Message(message.role(), message.content()));
+        }
+        List<ChatTemplate.Tool> tools = new ArrayList<>();
+        for (StructuredChatLanguageModel.Tool tool : request.tools()) {
+            tools.add(ChatTemplate.Tool.function(
+                    tool.name(), tool.description(), tool.parameters()));
+        }
+        ChatTemplate.Request nativeRequest = ChatTemplate.Request.builder()
+                .messages(messages)
+                .tools(tools)
+                .addGenerationPrompt(request.addGenerationPrompt())
+                // Model-owned format wins: the loaded pipeline's chat template decides which
+                // tool shape it can render; the wire value is only a fallback for legacy
+                // request paths that carry no resolved model configuration.
+                .toolDefinitionFormat(resolveToolDefinitionFormat(request))
+                .toolCallFormat(switch (request.toolCallFormat()) {
+                    case MODEL -> null;
+                    case NATIVE -> ChatTemplate.ToolCallFormat.NATIVE;
+                    case JSON -> ChatTemplate.ToolCallFormat.JSON;
+                })
+                .toolChoice(request.toolChoice()
+                        == StructuredChatLanguageModel.ToolChoice.REQUIRED
+                        ? ChatTemplate.ToolChoice.REQUIRED
+                        : request.toolChoice() == StructuredChatLanguageModel.ToolChoice.NONE
+                        ? ChatTemplate.ToolChoice.NONE
+                        : ChatTemplate.ToolChoice.AUTO)
+                .templateArguments(request.templateArguments())
+                .build();
+        // Already on the model lane: call the lane-local generator, not the public entry point.
+        ChatGenerationResult result = generateChat(current, nativeRequest, maxNewTokens);
+        List<StructuredChatLanguageModel.ToolCall> calls = new ArrayList<>();
+        for (ChatTemplate.ToolCall call : result.getToolCalls()) {
+            calls.add(new StructuredChatLanguageModel.ToolCall(
+                    call.getId(), call.getName(), call.getArguments()));
+        }
+        List<StructuredChatLanguageModel.OutputBlock> outputBlocks = new ArrayList<>();
+        for (ChatTemplate.OutputBlock block : result.getOutputBlocks()) {
+            outputBlocks.add(new StructuredChatLanguageModel.OutputBlock(
+                    block.getType(), block.getContent()));
+        }
+        return new StructuredChatLanguageModel.Response(
+                result.getRawText(),
+                result.getContent(),
+                result.getReasoningContent(),
+                outputBlocks,
+                calls,
+                result.getParseErrors());
+    }
+
+    /**
+     * True when the served model is a vision-language package, so chat turns may carry inline
+     * images. Surfaces as {@code supportsImageInput} in /api/llm/status.
+     */
+    public boolean supportsImageInput() {
+        LoadedModel current = this.loaded;
+        return current != null && current.backend instanceof VisionLanguageBackend;
+    }
+
+    /**
+     * The loaded model's context window in tokens, or 0 when nothing is loaded or its backend
+     * doesn't know it. Surfaces as {@code maxContextLength} in /api/llm/status, which chat
+     * clients size their prompts and compaction against.
+     */
+    public int getMaxContextLength() {
+        LoadedModel current = this.loaded;
+        return current == null ? 0 : current.backend.contextWindow();
+    }
+
+    /**
+     * Run a conversation through the served vision-language package. Each image renders as an
+     * image part ahead of its message's text, in conversation order, so an image stays in the
+     * turn that sent it; request-level images (the older wire shape) belong to the last user
+     * message. Tools are not offered: the package decodes with its plain-text protocol.
+     */
+    private StructuredChatLanguageModel.Response generateVisionChat(
+            LoadedModel current,
+            VisionLanguageBackend vision,
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens) {
+        int imageCount = request.imageCount();
+        if (imageCount > StructuredChatLanguageModel.MAX_INLINE_IMAGES_PER_REQUEST) {
+            throw new IllegalArgumentException("Local vision chat accepts at most "
+                    + StructuredChatLanguageModel.MAX_INLINE_IMAGES_PER_REQUEST
+                    + " images per request; got " + imageCount);
+        }
+        List<StructuredChatLanguageModel.Message> requestMessages = request.messages();
+        int lastUser = -1;
+        for (int i = requestMessages.size() - 1; i >= 0 && lastUser < 0; i--) {
+            if ("user".equalsIgnoreCase(requestMessages.get(i).role())) {
+                lastUser = i;
+            }
+        }
+        if (!request.images().isEmpty() && lastUser < 0) {
+            throw new IllegalArgumentException("Request images need a user message to attach to");
+        }
+        List<ChatTemplate.Message> messages = new ArrayList<>(requestMessages.size());
+        List<BufferedImage> images = new ArrayList<>(imageCount);
+        for (int i = 0; i < requestMessages.size(); i++) {
+            StructuredChatLanguageModel.Message message = requestMessages.get(i);
+            List<StructuredChatLanguageModel.InlineImage> messageImages =
+                    new ArrayList<>(message.images());
+            if (i == lastUser) {
+                messageImages.addAll(request.images());
+            }
+            if (messageImages.isEmpty()) {
+                messages.add(new ChatTemplate.Message(message.role(), message.content()));
+                continue;
+            }
+            List<ChatTemplate.ContentPart> parts = new ArrayList<>(messageImages.size() + 1);
+            for (StructuredChatLanguageModel.InlineImage image : messageImages) {
+                images.add(decodeChatImage(image));
+                parts.add(ChatTemplate.ContentPart.image());
+            }
+            if (!message.content().isEmpty()) {
+                parts.add(ChatTemplate.ContentPart.text(message.content()));
+            }
+            messages.add(new ChatTemplate.Message(message.role(), message.content(), parts));
+        }
+        this.inflightGenerationCount.incrementAndGet();
+        try {
+            GenerationResult result = vision.generateChat(messages, images, maxNewTokens);
+            String text = result.getText() == null ? "" : result.getText();
+            return new StructuredChatLanguageModel.Response(
+                    text, text, "", List.of(), List.of(), List.of());
+        } catch (RuntimeException e) {
+            logger.error("Vision chat generation failed for modelId='{}'", current.modelId, e);
+            throw e;
+        } finally {
+            this.inflightGenerationCount.decrementAndGet();
+        }
+    }
+
+    /**
+     * Decode one inline chat image; one over the per-image byte limit, or in a format ImageIO
+     * cannot read, is rejected by name.
+     */
+    static BufferedImage decodeChatImage(StructuredChatLanguageModel.InlineImage image) {
+        byte[] bytes;
+        try {
+            // MIME decoder: tolerates the line breaks some clients wrap base64 at.
+            bytes = Base64.getMimeDecoder().decode(image.base64Data());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                    "Chat image (" + image.mimeType() + ") is not valid base64", e);
+        }
+        if (bytes.length > StructuredChatLanguageModel.MAX_INLINE_IMAGE_BYTES) {
+            throw new IllegalArgumentException("Chat image (" + image.mimeType() + ") is "
+                    + bytes.length + " bytes; local vision chat accepts at most "
+                    + StructuredChatLanguageModel.MAX_INLINE_IMAGE_BYTES + " bytes per image");
+        }
+        try {
+            BufferedImage decoded = ImageIO.read(new ByteArrayInputStream(bytes));
+            if (decoded == null) {
+                // Chat clients attach PNG, JPEG, GIF or WebP; ImageIO has no WebP reader.
+                throw new IllegalArgumentException("Local vision chat cannot decode "
+                        + image.mimeType() + " images; send PNG, JPEG or GIF");
+            }
+            return decoded;
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Could not decode chat image ("
+                    + image.mimeType() + "): " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * The loaded pipeline's model-owned tool definition format wins over the per-request
+     * wire hint. The model's chat template is the only consumer of the rendered tool
+     * definitions, so it must decide the shape (see Gemma's wrapped-function declarations,
+     * which fail to render flat definitions with "undefined value").
+     */
+    private ChatTemplate.ToolDefinitionFormat resolveToolDefinitionFormat(
+            StructuredChatLanguageModel.Request request) {
+        LoadedModel current = this.loaded;
+        if (current != null
+                && current.backend instanceof GenerationPipelineBackend pipelineBackend
+                && pipelineBackend.modelToolDefinitionFormat != null) {
+            return pipelineBackend.modelToolDefinitionFormat;
+        }
+        return request.toolDefinitionFormat()
+                == StructuredChatLanguageModel.ToolDefinitionFormat.FLAT
+                ? ChatTemplate.ToolDefinitionFormat.FLAT
+                : ChatTemplate.ToolDefinitionFormat.STANDARD;
+    }
+
+    private ChatGenerationResult generateChat(LoadedModel current,
+                                              ChatTemplate.Request request,
+                                              Integer maxNewTokens) {
+        if (request == null) {
+            throw new IllegalArgumentException("Chat request must not be null");
+        }
+        // Count in-flight generations so /api/llm/status keeps polling live DSP
+        // phase during the first (lazy-warmup) call instead of going stale.
+        this.inflightGenerationCount.incrementAndGet();
+        try {
+            if (!(current.backend instanceof StructuredChatInferenceBackend)) {
+                throw new UnsupportedOperationException(
+                        "Loaded inference backend does not support structured chat generation");
+            }
+            StructuredChatInferenceBackend backend =
+                    (StructuredChatInferenceBackend) current.backend;
+            return maxNewTokens == null
+                    ? backend.generateChat(request)
+                    : backend.generateChat(request, maxNewTokens);
+        } catch (RuntimeException e) {
+            logger.error("Chat generation failed for modelId='{}'", current.modelId, e);
+            throw e;
+        } catch (Exception e) {
+            logger.error("Chat generation failed for modelId='{}'", current.modelId, e);
+            throw new IllegalStateException(
+                    "SameDiff LLM chat generation failed for modelId='" + current.modelId + "'", e);
+        } finally {
+            this.inflightGenerationCount.decrementAndGet();
+        }
     }
 
     // ==================== Direct inference ====================
 
     private ChatResponse execDirect(LoadedModel current, String prompt) {
-        String executionId = UUID.randomUUID().toString();
-        Data input = Data.empty();
-        input.put(current.config.getPromptInputName(), prompt);
+        return execDirect(current, prompt, null);
+    }
 
-        Context ctx = new DefaultContext(
-                Data.empty(), executionId, "ctx-llm-" + executionId,
-                null, this.metrics, this.profiler);
-
+    private ChatResponse execDirect(LoadedModel current, String prompt, Integer maxNewTokens) {
+        // Same in-flight counter as structured chat: every live generation keeps
+        // the DSP status poll meaningful during lazy warmup.
+        this.inflightGenerationCount.incrementAndGet();
         try {
-            Data output = current.runner.exec(input, ctx);
-            String text = output.getString(current.config.getResponseOutputName(), "");
+            String text = maxNewTokens != null
+                    ? current.backend.generate(prompt, maxNewTokens)
+                    : current.backend.generate(prompt);
+            if (text == null || text.isBlank()) {
+                throw new IllegalStateException("SameDiff LLM did not produce textual output");
+            }
             AssistantMessage assistant = new AssistantMessage(text);
             return new ChatResponse(List.of(
                     new Generation(assistant, ChatGenerationMetadata.NULL)));
+        } catch (RuntimeException e) {
+            logger.error("Generation failed for modelId='{}'", current.modelId, e);
+            throw e;
         } catch (Exception e) {
             logger.error("Generation failed for modelId='{}'", current.modelId, e);
-            AssistantMessage error = new AssistantMessage(
-                    "Error generating response: " + e.getMessage());
-            return new ChatResponse(List.of(
-                    new Generation(error, ChatGenerationMetadata.NULL)));
+            throw new IllegalStateException("SameDiff LLM generation failed for modelId='" + current.modelId + "'", e);
+        } finally {
+            this.inflightGenerationCount.decrementAndGet();
         }
     }
 
     // ==================== Model lifecycle ====================
+
+    public int countPromptTokens(String prompt) {
+        if (prompt == null || prompt.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Prompt cannot be null or blank"
+            );
+        }
+
+        return executeModelOperation(() -> {
+            LoadedModel current = requireLoadedModel();
+            try {
+                return current.backend.countPromptTokens(prompt);
+            } catch (RuntimeException failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new IllegalStateException(
+                        "Failed to count prompt tokens for model '"
+                                + current.modelId
+                                + "'",
+                        failure
+                );
+            }
+        });
+    }
 
     /**
      * Load (or reload) a SameDiff LLM, replacing any previously loaded model.
@@ -186,53 +552,31 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
             throw new IOException("Tokenizer file/directory does not exist: " + tokenizerFile);
         }
 
-        Map<String, Object> opts = configOpts != null ? configOpts : new HashMap<>();
+        Map<String, Object> opts = configOpts != null
+                ? new HashMap<>(configOpts)
+                : new HashMap<>();
+        executeOnModelLane(() -> {
+            loadModelOnExecutionLane(modelId, modelFile, tokenizerFile, opts);
+            return null;
+        });
+    }
+
+    private void loadModelOnExecutionLane(String modelId, Path modelFile, Path tokenizerFile,
+                                          Map<String, Object> opts) throws Exception {
+        long requiredLoadBytes = estimateModelLoadPeakBytes(modelFile, opts);
+        Integer existingExecutionDevice = this.modelExecutionDevice;
+        int executionDevice = existingExecutionDevice != null
+                ? existingExecutionDevice
+                : modelDeviceContext.selectDeviceForModel(requiredLoadBytes);
+        modelDeviceContext.switchTo(executionDevice, "model-load-start");
+
         String tokenizerType = stringOpt(opts, "tokenizerType", "huggingface");
         int maxNewTokens = intOpt(opts, "maxNewTokens", 256);
-        double temperature = doubleOpt(opts, "temperature", 0.7d);
-        int topK = intOpt(opts, "topK", 0);
         int maxPrefillLength = intOpt(opts, "maxPrefillLength", 0);
         String chatTemplate = stringOpt(opts, "chatTemplate", null);
         String inputIdsName = stringOpt(opts, "inputIdsPlaceholderName", "input_ids");
         String attentionMaskName = stringOpt(opts, "attentionMaskPlaceholderName", "attention_mask");
         String logitsName = stringOpt(opts, "logitsOutputName", "logits");
-
-        LLMStepConfig.LLMStepConfigBuilder builder = LLMStepConfig.builder()
-                .name("samediff-llm-" + modelId)
-                .type("SAMEDIFF_LANGUAGE_MODEL")
-                .runnerClassName(SameDiffLanguageModelStepRunner.class.getName())
-                .modelUri(modelFile.toUri().toString())
-                .tokenizerUri(tokenizerFile.toUri().toString())
-                .tokenizerType(tokenizerType)
-                .promptInputName("prompt")
-                .responseOutputName("llm_response")
-                .conversationContextName("llm_conversation_context")
-                .toolChoice(LLMStepConfig.ToolChoiceMode.NONE)
-                .generationParameterEntry("maxNewTokens", maxNewTokens)
-                .generationParameterEntry("temperature", (float) temperature)
-                .generationParameterEntry("topK", topK)
-                .generationParameterEntry("maxPrefillLength", maxPrefillLength)
-                .generationParameterEntry("inputIdsPlaceholderName", inputIdsName)
-                .generationParameterEntry("attentionMaskPlaceholderName", attentionMaskName)
-                .generationParameterEntry("logitsOutputName", logitsName);
-
-        if (chatTemplate != null) {
-            builder.generationParameterEntry("chatTemplate", chatTemplate);
-        }
-
-        for (String tkKey : new String[]{
-                "padTokenId", "eosTokenId", "bosTokenId", "unkTokenId",
-                "clsTokenId", "sepTokenId", "maskTokenId"}) {
-            if (opts.containsKey(tkKey) && opts.get(tkKey) != null) {
-                builder.tokenizerConfigEntry(tkKey, String.valueOf(opts.get(tkKey)));
-            }
-        }
-
-        LLMStepConfig config = builder.build();
-        SameDiffLanguageModelStepRunner runner = new SameDiffLanguageModelStepRunner();
-        Context initCtx = new DefaultContext(
-                Data.empty(), "init-" + modelId, "ctx-llm-init-" + modelId,
-                null, this.metrics, this.profiler);
 
         long start = System.currentTimeMillis();
         this.loadingModelId = modelId;
@@ -250,10 +594,27 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
         });
         dspPoller.scheduleAtFixedRate(this::pollDspPhase, 3, 5, TimeUnit.SECONDS);
 
+        InferenceBackend backend = null;
         try {
-            this.loadingPhase = "Loading SameDiff model, tokenizer, and running DSP warmup";
-            runner.init(config, initCtx);
-            this.loadingPhase = "Model loaded and DSP warmup complete";
+            Optional<VisionLanguagePackage> visionPackage = VisionLanguagePackage.detect(modelFile);
+            if (visionPackage.isPresent()) {
+                // A vision-language package IS the chat model: one load, every turn goes
+                // through its own template, tiling and decoder.
+                this.loadingPhase = "Loading vision-language model package "
+                        + visionPackage.get().directory();
+                VisionLanguageModel model = visionPackage.get().load();
+                backend = new VisionLanguageBackend(
+                        model, maxNewTokens, resolveEosTokenId(model.getTokenizer(), opts));
+                logger.info("Serving vision-language package '{}' from {} (image chat enabled)",
+                        modelId, visionPackage.get().directory());
+            } else {
+                this.loadingPhase = "Loading tokenizer and lifecycle-managed SameDiff generation pipeline";
+                backend = createInferenceBackend(
+                        modelId, modelFile, tokenizerFile, opts, tokenizerType,
+                        maxNewTokens, maxPrefillLength, chatTemplate,
+                        inputIdsName, attentionMaskName, logitsName, executionDevice);
+            }
+            this.loadingPhase = "Model and generation pipeline loaded";
         } catch (Exception e) {
             this.loading = false;
             this.loadingModelId = null;
@@ -263,16 +624,23 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
             this.dspFrozenCount = -1;
             this.dspPlanReport = null;
             this.dspCompilationStats = null;
-            try { runner.close(); } catch (Exception closeEx) { logger.warn("Failed to close runner after load failure: {}", closeEx.getMessage()); }
+            try {
+                modelDeviceContext.switchTo(executionDevice, "failed-model-load-cleanup");
+            } catch (RuntimeException deviceFailure) {
+                e.addSuppressed(deviceFailure);
+            }
+            closeBackendQuietly(backend, "partially loaded model '" + modelId + "'");
             throw e;
         } finally {
             dspPoller.shutdownNow();
         }
 
+        modelDeviceContext.switchTo(executionDevice, "model-load-complete");
         long durationMs = System.currentTimeMillis() - start;
         synchronized (loadLock) {
             LoadedModel previous = this.loaded;
-            this.loaded = new LoadedModel(modelId, runner, config, durationMs);
+            this.modelExecutionDevice = executionDevice;
+            this.loaded = new LoadedModel(modelId, backend, durationMs);
             this.loading = false;
             this.loadingModelId = null;
             this.loadStartedAtMs = -1;
@@ -284,10 +652,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
             if (previous != null) {
                 logger.info("Replaced previously loaded model '{}' with '{}'",
                         previous.modelId, modelId);
-                try { previous.runner.close(); } catch (Exception e) {
-                    logger.warn("Failed to close previous runner '{}': {}",
-                            previous.modelId, e.getMessage());
-                }
+                closeBackendQuietly(previous.backend, "previous model '" + previous.modelId + "'");
             } else {
                 logger.info("Loaded model '{}' in {} ms", modelId, durationMs);
             }
@@ -295,17 +660,138 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
     }
 
     public void unloadModel() {
-        synchronized (loadLock) {
+        executeModelOperation(() -> {
+            synchronized (loadLock) {
             LoadedModel current = this.loaded;
             this.loaded = null;
             if (current != null) {
-                try {
-                    current.runner.close();
-                    logger.info("Unloaded model '{}'", current.modelId);
-                } catch (Exception e) {
-                    logger.warn("Failed to close runner '{}': {}", current.modelId, e.getMessage());
+                closeBackendQuietly(current.backend, "model '" + current.modelId + "'");
+                logger.info("Unloaded model '{}'", current.modelId);
+            }
+                this.modelExecutionDevice = null;
+            }
+            return null;
+        });
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (modelExecutionLane.isShutdown()) {
+            return;
+        }
+        try {
+            unloadModel();
+        } finally {
+            modelExecutionLane.shutdownNow();
+        }
+    }
+
+    private LoadedModel requireLoadedModel() {
+        LoadedModel current = this.loaded;
+        if (current == null) {
+            throw new IllegalStateException(
+                    "No SameDiff language model loaded. POST /api/llm/load first.");
+        }
+        return current;
+    }
+
+    private <T> T executeModelOperation(Callable<T> operation) {
+        try {
+            T result = executeOnModelLane(operation);
+            trimGpuMemoryPoolsAfterOperation();
+            return result;
+        } catch (RuntimeException | Error failure) {
+            trimGpuMemoryPoolsAfterOperation();
+            throw failure;
+        } catch (Exception failure) {
+            trimGpuMemoryPoolsAfterOperation();
+            throw new IllegalStateException("SameDiff model execution failed", failure);
+        }
+    }
+
+    /**
+     * Trim CUDA memory pools after each model operation. Plan-owned buffers from a finished
+     * generation stay reserved in the CUDA pool; without a trim the reserved footprint
+     * ratchets upward across requests on the same serving child until the card is exhausted
+     * (observed: 11.7 GB → 22.4 GB over six generations on one child). The trim releases
+     * reserved-but-unused pool blocks only — live plan buffers and weights are untouched.
+     */
+    private static void trimGpuMemoryPoolsAfterOperation() {
+        try {
+            var nativeOps = Nd4j.getNativeOps();
+            int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
+            for (int device = 0; device < numDevices; device++) {
+                nativeOps.trimMemoryPool(device);
+            }
+        } catch (Exception ignore) {
+            // best-effort: trimming is an optimization, never fail the operation for it
+        }
+    }
+
+    private <T> T executeOnModelLane(Callable<T> operation) throws Exception {
+        Callable<T> deviceBoundOperation = () -> executeOnBoundModelDevice(operation);
+        if (Thread.currentThread() == modelExecutionThread) {
+            return deviceBoundOperation.call();
+        }
+        try {
+            return modelExecutionLane.submit(deviceBoundOperation).get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(
+                    "Interrupted while waiting for SameDiff model execution", interrupted);
+        } catch (ExecutionException failed) {
+            Throwable cause = failed.getCause();
+            if (cause instanceof Exception exception) {
+                throw exception;
+            }
+            if (cause instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException("SameDiff model execution failed", cause);
+        }
+    }
+
+    private <T> T executeOnBoundModelDevice(Callable<T> operation) throws Exception {
+        restoreModelExecutionDevice("operation-start", true);
+        Throwable operationFailure = null;
+        try {
+            return operation.call();
+        } catch (Exception | Error failure) {
+            operationFailure = failure;
+            throw failure;
+        } finally {
+            try {
+                restoreModelExecutionDevice("operation-complete", false);
+            } catch (RuntimeException restoreFailure) {
+                if (operationFailure != null) {
+                    operationFailure.addSuppressed(restoreFailure);
+                } else {
+                    throw restoreFailure;
                 }
             }
+        }
+    }
+
+    private void restoreModelExecutionDevice(String reason, boolean unexpectedAtBoundary) {
+        Integer expectedDevice = this.modelExecutionDevice;
+        if (expectedDevice == null) {
+            return;
+        }
+        int currentDevice = modelDeviceContext.currentDevice();
+        if (currentDevice == expectedDevice) {
+            return;
+        }
+
+        modelDeviceContext.switchTo(expectedDevice, reason);
+        this.modelDeviceRestorations++;
+        if (unexpectedAtBoundary) {
+            logger.warn(
+                    "Restored pooled model execution device from {} to {} at {}",
+                    currentDevice, expectedDevice, reason);
+        } else {
+            logger.debug(
+                    "Restored pooled model execution device from {} to {} after internal execution",
+                    currentDevice, expectedDevice);
         }
     }
 
@@ -332,10 +818,59 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
     }
 
     public String getLoadingPhase() { return this.loadingPhase; }
+
+    /** Number of generations currently executing on the model lane. */
+    public int getInflightGenerationCount() { return this.inflightGenerationCount.get(); }
+
+    /**
+     * One synchronous DSP poll, safe to call from any thread. Used by the status
+     * endpoint during in-flight generations so warmup progress is visible.
+     */
+    public void pollDspPhaseNow() { pollDspPhase(); }
+
+    /**
+     * Live DSP phase during an in-flight generation. Extracted so the status
+     * poller and callers share one truth source; the phase is derived from the
+     * CURRENT native diagnostic report, never from a cached file or an old poll.
+     */
+    public String inferLiveDspPhase() {
+        try {
+            String report = org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics.getPlanReport();
+            if (report == null || report.isBlank()) return null;
+            if (report.contains("REPLAYING")) return "REPLAYING";
+            if (report.contains("SHAPES_FROZEN")) return "SHAPES_FROZEN";
+            if (report.contains("SLOT_BY_SLOT")) return "SLOT_BY_SLOT";
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+    public Integer getModelExecutionDevice() { return this.modelExecutionDevice; }
+    public long getModelDeviceRestorations() { return this.modelDeviceRestorations; }
     public String getDspPlanPhase() { return this.dspPlanPhase; }
     public int getDspFrozenCount() { return this.dspFrozenCount; }
     public String getDspPlanReport() { return this.dspPlanReport; }
     public Map<String, Object> getDspCompilationStats() { return this.dspCompilationStats; }
+
+    /**
+     * Cross-request KV prefix-cache observability snapshot for the loaded model.
+     *
+     * <p>Returns counters from the live {@code KvPrefixBlockPool} (blockSize,
+     * residentBlocks, currentBytes, totalLookups, totalHits, hitRate,
+     * totalHitTokens, totalStoredTokens) when the loaded backend owns a prefix
+     * pool, {@code {"enabled": false}} when the model loaded without prefix
+     * caching, and {@code null} when no model is loaded. Consumed by the serving
+     * {@code /api/llm/status} endpoint and {@link LlmObservabilityService} for
+     * cache hit-rate monitoring.</p>
+     */
+    public Map<String, Object> getPrefixCacheStats() {
+        LoadedModel current = this.loaded;
+        if (current == null) return null;
+        if (current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+            return pipelineBackend.prefixCacheStats();
+        }
+        return Map.of("enabled", false);
+    }
 
     // ==================== DSP diagnostics polling ====================
 
@@ -353,6 +888,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
                 } else if (report.contains("SLOT_BY_SLOT") || report.contains("slot-by-slot")) {
                     this.dspPlanPhase = "SLOT_BY_SLOT";
                 }
+            }
+            // Warmup is lazy: Triton JIT + CUDA-graph capture happen on the FIRST
+            // generation, after the load-time poller shut down. A live in-flight
+            // generation therefore runs an untimed status poll so /api/llm/status
+            // reports the current phase/compile stats instead of stale load-time data.
+            if (this.inflightGenerationCount.get() > 0) {
+                this.dspPlanPhase = inferLiveDspPhase();
             }
 
             String json = org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics.getJsonReport();
@@ -490,13 +1032,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
     private static String extractPromptText(Prompt prompt) {
         if (prompt == null || prompt.getInstructions() == null
                 || prompt.getInstructions().isEmpty()) {
-            return "";
+            throw new IllegalArgumentException("SameDiff language model prompt must contain at least one instruction");
         }
         StringBuilder sb = new StringBuilder();
         String userText = null;
         List<String> systemParts = new ArrayList<>();
 
-        for (Message message : prompt.getInstructions()) {
+        for (org.springframework.ai.chat.messages.Message message : prompt.getInstructions()) {
             if (message instanceof SystemMessage) systemParts.add(message.getText());
             else if (message instanceof UserMessage) userText = message.getText();
         }
@@ -506,11 +1048,17 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
             sb.append("\n");
         }
         if (userText != null) sb.append(userText);
-        return sb.toString().trim();
+        String text = sb.toString().trim();
+        if (text.isEmpty()) {
+            throw new IllegalArgumentException("SameDiff language model prompt did not contain textual content");
+        }
+        return text;
     }
 
     private static String composePrompt(String userQuery, List<String> context) {
-        if (userQuery == null) userQuery = "";
+        if (userQuery == null || userQuery.isBlank()) {
+            throw new IllegalArgumentException("SameDiff language model user query cannot be empty");
+        }
         if (context == null || context.isEmpty()) return userQuery;
         StringBuilder sb = new StringBuilder("Context:\n");
         List<String> filtered = new ArrayList<>();
@@ -549,6 +1097,26 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
         return defaultValue;
     }
 
+    private static Long nullableLongOpt(Map<String, Object> opts, String key) {
+        Object value = opts.get(key);
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        if (value instanceof String stringValue) {
+            try {
+                return Long.parseLong(stringValue);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(
+                        "Option '" + key + "' must be a long integer: " + value, e);
+            }
+        }
+        throw new IllegalArgumentException(
+                "Option '" + key + "' must be a long integer: " + value);
+    }
+
     private static boolean hasShardFiles(Path modelFile) {
         Path parent = modelFile.toAbsolutePath().getParent();
         if (parent == null || !Files.isDirectory(parent)) return false;
@@ -566,17 +1134,1065 @@ public class SameDiffLanguageModelImpl implements LanguageModel, ChatModel {
         }
     }
 
-    private static final class LoadedModel {
-        final String modelId;
-        final SameDiffLanguageModelStepRunner runner;
-        final LLMStepConfig config;
-        final long loadDurationMs;
+    /**
+     * Retained-KV continuation is implicit only when the decoder being executed is GGUF.
+     *
+     * <p>A staged SDNB commonly sits beside the GGUF it was converted from. That sibling is useful
+     * provenance (and may supply the chat template), but it does not change the decoder path or
+     * prove that the converted graph supports {@link GenerationPipeline.GenerationSession}. This
+     * intentionally matches model staging's execution contract, which checks the decoder path
+     * itself before selecting continuation.</p>
+     */
+    static boolean isDirectGgufDecoder(Path modelFile) {
+        if (modelFile == null || modelFile.getFileName() == null) {
+            return false;
+        }
+        return modelFile.getFileName().toString()
+                .toLowerCase(java.util.Locale.ROOT)
+                .endsWith(".gguf");
+    }
 
-        LoadedModel(String modelId, SameDiffLanguageModelStepRunner runner,
-                    LLMStepConfig config, long loadDurationMs) {
-            this.modelId = modelId;
+    static long estimateModelLoadPeakBytes(Path modelFile, Map<String, Object> opts) {
+        if (!isDirectGgufDecoder(modelFile)) {
+            return 0;
+        }
+        ConversionOptions conversionOptions = ConversionOptions.forInference();
+        ModelSizeInfo modelSize = new GGMLToSameDiffConverter(conversionOptions)
+                .estimateModelSize(modelFile.toFile());
+        long residentBytes = modelSize.getTotalBytes();
+        boolean optimizerEnabled = booleanOpt(opts, "graphOptimizerEnabled", true);
+        return modelLoadPeakBytes(residentBytes, optimizerEnabled);
+    }
+
+    static long modelLoadPeakBytes(long residentBytes, boolean optimizerEnabled) {
+        if (residentBytes < 0) {
+            throw new IllegalArgumentException("residentBytes must not be negative");
+        }
+        return optimizerEnabled ? Math.multiplyExact(residentBytes, 2L) : residentBytes;
+    }
+
+    private static GenerationPipeline.ModelLoader directGgufModelLoader(
+            Path modelFile, int executionDevice) {
+        if (!isDirectGgufDecoder(modelFile)) {
+            return null;
+        }
+        Map<String, GenerationPipeline.ModelMetadata> metadataByPath =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        return new GenerationPipeline.ModelLoader() {
+            @Override
+            public org.nd4j.autodiff.samediff.SameDiff load(String path) throws IOException {
+                try {
+                    GGMLModelImport.ImportedModel imported =
+                            GGMLModelImport.importModelWithMetadata(
+                                    Path.of(path).toFile(),
+                                    ConversionOptions.forInference(),
+                                    Nd4j.getAffinityManager().getDeviceDescriptor(executionDevice));
+                    metadataByPath.put(path, generationMetadata(
+                            imported.getMetadata().getTokenizerInfo()));
+                    return imported.getModel();
+                } catch (Exception failure) {
+                    throw new IOException("Failed to import GGUF decoder: " + path, failure);
+                }
+            }
+
+            @Override
+            public GenerationPipeline.ModelMetadata getModelMetadata(String path) {
+                return metadataByPath.getOrDefault(
+                        path, GenerationPipeline.ModelMetadata.empty());
+            }
+        };
+    }
+
+    static GenerationPipeline.ModelMetadata generationMetadata(
+            org.nd4j.ggml.format.GGMLMetadata.TokenizerInfo tokenizerInfo) {
+        if (tokenizerInfo == null) {
+            return GenerationPipeline.ModelMetadata.empty();
+        }
+        int eosTokenId = tokenizerInfo.getEosTokenId();
+        Set<Integer> stopTokenIds = eosTokenId >= 0
+                ? Set.of(eosTokenId) : Set.of();
+        return GenerationPipeline.ModelMetadata.of(
+                tokenizerInfo.getBosTokenId(),
+                eosTokenId,
+                tokenizerInfo.getPadTokenId(),
+                tokenizerInfo.getChatTemplate(),
+                stopTokenIds,
+                Set.of());
+    }
+
+    static int validateContinuationChunkTokens(int chunkTokens) {
+        if (chunkTokens <= 0) {
+            throw new IllegalArgumentException(
+                    "continuationChunkTokens must be positive: " + chunkTokens);
+        }
+        return chunkTokens;
+    }
+
+    private InferenceBackend createInferenceBackend(
+            String modelId,
+            Path modelFile,
+            Path tokenizerFile,
+            Map<String, Object> opts,
+            String tokenizerType,
+            int maxNewTokens,
+            int maxPrefillLength,
+            String chatTemplate,
+            String inputIdsName,
+            String attentionMaskName,
+            String logitsName,
+            int executionDevice) throws Exception {
+        SamplingConfig resolvedSampling = configuredSampling(
+                opts, maxNewTokens,
+                modelSamplingDefaults(modelId, modelFile, GenerationMode.NON_THINKING_TEXT));
+        SamplingConfig thinkingSampling = configuredSampling(
+                opts, maxNewTokens,
+                modelSamplingDefaults(modelId, modelFile, GenerationMode.THINKING_TEXT));
+        if (usesGenerationPipeline(tokenizerType, opts)) {
+            Tokenizer tokenizer = Files.isDirectory(tokenizerFile)
+                    ? HuggingFaceTokenizer.fromDirectory(tokenizerFile.toFile())
+                    : HuggingFaceTokenizer.fromFile(tokenizerFile.toFile());
+            try {
+                String effectiveChatTemplate = resolveChatTemplate(tokenizer, chatTemplate, modelFile);
+                SamplingConfig.SamplingConfigBuilder samplingBuilder =
+                        resolvedSampling.toBuilder();
+                int eosTokenId = resolveEosTokenId(tokenizer, opts);
+                if (eosTokenId >= 0) {
+                    samplingBuilder.eosTokenId(eosTokenId);
+                }
+                int padTokenId = resolvePadTokenId(tokenizer, opts);
+                if (padTokenId >= 0) {
+                    samplingBuilder.padTokenId(padTokenId);
+                }
+                boolean continuationEnabled = booleanOpt(
+                        opts, "continuationEnabled", isDirectGgufDecoder(modelFile));
+                int continuationChunkTokens = validateContinuationChunkTokens(
+                        intOpt(opts, "continuationChunkTokens",
+                                CONTINUATION_CHUNK_TOKENS_DEFAULT));
+                KvCacheStrategy kvCacheStrategy = kvCacheStrategyOpt(opts);
+                PrefixCacheOptions prefixCache = prefixCacheOptions(opts, kvCacheStrategy);
+                GenerationPipelineConfig pipelineConfig = GenerationPipelineConfig.builder()
+                        .decoderPath(modelFile.toString())
+                        .tokenizer(tokenizer)
+                        .samplingConfig(samplingBuilder.build())
+                        .additionalStopTokenIds(additionalStopTokenIdsOpt(opts))
+                        .maxNewTokens(maxNewTokens)
+                        .maxPrefillLength(maxPrefillLength)
+                        .maxKvCacheLength(intOpt(opts, "maxKvCacheLength", 0))
+                        .kvCacheStrategy(kvCacheStrategy)
+                        .prefixCacheEnabled(prefixCache.enabled())
+                        .prefixCacheMaxBytes(prefixCache.maxBytes())
+                        .prefixCacheBlockSize(prefixCache.blockSize())
+                        .graphOptimizerEnabled(booleanOpt(opts, "graphOptimizerEnabled", true))
+                        .dspEnabled(booleanOpt(opts, "dspEnabled", true))
+                        .prefillLastPositionLogitsEnabled(prefillLastPositionLogitsEnabled(opts))
+                        .modelLoader(directGgufModelLoader(modelFile, executionDevice))
+                        .chatTemplate(effectiveChatTemplate)
+                        .toolDefinitionFormat(toolDefinitionFormatOpt(opts))
+                        .toolCallFormat(toolCallFormatOpt(opts))
+                        .build();
+                GenerationPipeline pipeline = GenerationPipeline.create(pipelineConfig);
+                logger.info(
+                        "Loaded model '{}' with GenerationPipeline "
+                                + "(KV={}, DSP={}, maxNewTokens={}, chatTemplate={}, "
+                                + "toolDefinitionFormat={}, toolCallFormat={}, "
+                                + "doSample={}, temperature={}, topK={}, topP={}, "
+                                + "repetitionPenalty={}, seed={}, eosTokenId={}, "
+                                + "maxOutputBlockTokens={}, structuredOutputTokenReserve={}, "
+                                + "continuation={}, continuationChunkTokens={}, prefixCache={}, "
+                                + "prefixCacheMaxBytes={}, prefixCacheBlockSize={})",
+                        modelId, pipelineConfig.getKvCacheStrategy(),
+                        pipelineConfig.isDspEnabled(), maxNewTokens,
+                        effectiveChatTemplate == null ? "none" : "configured",
+                        pipelineConfig.getToolDefinitionFormat(),
+                        pipelineConfig.getToolCallFormat(),
+                        pipelineConfig.getSamplingConfig().isDoSample(),
+                        pipelineConfig.getSamplingConfig().getTemperature(),
+                        pipelineConfig.getSamplingConfig().getTopK(),
+                        pipelineConfig.getSamplingConfig().getTopP(),
+                        pipelineConfig.getSamplingConfig().getRepetitionPenalty(),
+                        pipelineConfig.getSamplingConfig().getSeed(),
+                        eosTokenId,
+                        pipelineConfig.getSamplingConfig().getMaxOutputBlockTokens(),
+                        pipelineConfig.getSamplingConfig().getStructuredOutputTokenReserve(),
+                        continuationEnabled, continuationChunkTokens,
+                        prefixCache.enabled(), prefixCache.maxBytes(), prefixCache.blockSize());
+                logger.info(
+                        "Thinking-mode sampling for '{}': doSample={}, temperature={}, topK={}, topP={}, "
+                                + "presencePenalty={}, repetitionPenalty={}",
+                        modelId, thinkingSampling.isDoSample(), thinkingSampling.getTemperature(),
+                        thinkingSampling.getTopK(), thinkingSampling.getTopP(),
+                        thinkingSampling.getPresencePenalty(), thinkingSampling.getRepetitionPenalty());
+                // Plan-reuse posture: make the per-call rebuild cost explicit at load time.
+                // maxPrefillLength=0 selects the variable-shape path — every generation with a
+                // different prompt length tears down and rebuilds/warms the DSP prefill+decode
+                // plans. maxPrefillLength>0 selects the fixed-buffer path: one prefill plan and
+                // one decode plan, frozen at the configured length and reused in place (LRU-of-one
+                // in cachedFixedBufferState). Multi-call harnesses and serving loops almost always
+                // want the latter.
+                if (pipelineConfig.getMaxPrefillLength() > 0) {
+                    logger.info("Plan reuse for '{}': FIXED-BUFFER path active (maxPrefillLength={}, "
+                                    + "maxKvLen={}) — prefill+decode DSP plans are frozen once and reused "
+                                    + "in place across calls (LRU-of-one retained state)",
+                            modelId, pipelineConfig.getMaxPrefillLength(),
+                            pipelineConfig.getMaxKvCacheLength());
+                } else {
+                    logger.warn("Plan reuse for '{}': DISABLED (maxPrefillLength=0) — every call with a "
+                                    + "different prompt length tears down and rebuilds/re-warms the DSP "
+                                    + "prefill+decode plans (seconds of overhead per call). If this model "
+                                    + "serves more than one generation per load, set maxPrefillLength to "
+                                    + "the longest expected prompt length to freeze and reuse the plans.",
+                            modelId);
+                }
+                if (!prefixCache.enabled()) {
+                    logger.info("Prefix cache for '{}': DISABLED — repeated/extended prompts (e.g. "
+                                    + "multi-round tool loops) will re-prefill from scratch each call",
+                            modelId);
+                }
+                return new GenerationPipelineBackend(
+                        pipeline, tokenizer, effectiveChatTemplate, maxNewTokens,
+                        continuationEnabled, continuationChunkTokens, thinkingSampling,
+                        toolDefinitionFormatOpt(opts));
+            } catch (Exception e) {
+                try {
+                    tokenizer.close();
+                } catch (Exception closeException) {
+                    e.addSuppressed(closeException);
+                }
+                throw e;
+            }
+        }
+
+        logger.warn(
+                "Tokenizer type '{}' is not supported by GenerationPipeline; "
+                        + "using the legacy SameDiff runner for model '{}'",
+                tokenizerType, modelId);
+        LLMStepConfig.LLMStepConfigBuilder builder = LLMStepConfig.builder()
+                .name("samediff-llm-" + modelId)
+                .type("SAMEDIFF_LANGUAGE_MODEL")
+                .runnerClassName(SameDiffLanguageModelStepRunner.class.getName())
+                .modelUri(modelFile.toUri().toString())
+                .tokenizerUri(tokenizerFile.toUri().toString())
+                .tokenizerType(tokenizerType)
+                .promptInputName("prompt")
+                .responseOutputName("llm_response")
+                .conversationContextName("llm_conversation_context")
+                .toolChoice(LLMStepConfig.ToolChoiceMode.NONE)
+                .generationParameterEntry("maxNewTokens", maxNewTokens)
+                .generationParameterEntry("temperature", (float) resolvedSampling.getTemperature())
+                .generationParameterEntry("topK", resolvedSampling.getTopK())
+                .generationParameterEntry("topP", (float) resolvedSampling.getTopP())
+                .generationParameterEntry("doSample", resolvedSampling.isDoSample())
+                .generationParameterEntry(
+                        "repetitionPenalty", (float) resolvedSampling.getRepetitionPenalty())
+                .generationParameterEntry("maxPrefillLength", maxPrefillLength)
+                .generationParameterEntry("dspEnabled", booleanOpt(opts, "dspEnabled", true))
+                .generationParameterEntry("inputIdsPlaceholderName", inputIdsName)
+                .generationParameterEntry("attentionMaskPlaceholderName", attentionMaskName)
+                .generationParameterEntry("logitsOutputName", logitsName);
+        if (resolvedSampling.getSeed() != null) {
+            builder.generationParameterEntry("seed", resolvedSampling.getSeed());
+        }
+        if (chatTemplate != null) {
+            builder.generationParameterEntry("chatTemplate", chatTemplate);
+        }
+        for (String tokenKey : new String[]{
+                "padTokenId", "eosTokenId", "bosTokenId", "unkTokenId",
+                "clsTokenId", "sepTokenId", "maskTokenId"}) {
+            if (opts.containsKey(tokenKey) && opts.get(tokenKey) != null) {
+                builder.tokenizerConfigEntry(tokenKey, String.valueOf(opts.get(tokenKey)));
+            }
+        }
+
+        LLMStepConfig config = builder.build();
+        SameDiffLanguageModelStepRunner runner = new SameDiffLanguageModelStepRunner();
+        Context initContext = new DefaultContext(
+                Data.empty(), "init-" + modelId, "ctx-llm-init-" + modelId,
+                null, this.metrics, this.profiler);
+        try {
+            runner.init(config, initContext);
+            return new LegacyRunnerBackend(runner, config, this.metrics, this.profiler);
+        } catch (Exception e) {
+            try {
+                runner.close();
+            } catch (Exception closeException) {
+                e.addSuppressed(closeException);
+            }
+            throw e;
+        }
+    }
+
+    static boolean usesGenerationPipeline(String tokenizerType) {
+        return usesGenerationPipeline(tokenizerType, Map.of());
+    }
+
+    static boolean usesGenerationPipeline(String tokenizerType, Map<String, Object> opts) {
+        if (booleanOpt(opts, "legacyGeneration", false)) {
+            return false;
+        }
+        String normalized = tokenizerType == null
+                ? "huggingface"
+                : tokenizerType.trim().toLowerCase(java.util.Locale.ROOT);
+        return normalized.equals("huggingface")
+                || normalized.equals("hf")
+                || normalized.equals("bpe");
+    }
+
+    /**
+     * Resolves the template that frames every prompt, most specific source first.
+     *
+     * <p>Order matters, because a model served with no template is fed its prompt verbatim — no
+     * turn markers, no generation prompt — and answers as a base completion model: on an
+     * instruction that ends in a directive the likeliest continuation is the end of the document,
+     * so it emits end-of-sequence and says nothing. Serving a model with the <em>wrong</em>
+     * template is subtler and worse: it answers, plausibly, in a frame its training never used.
+     *
+     * <ol>
+     *   <li>the configured template — an explicit operator choice outranks anything inferred;</li>
+     *   <li>the tokenizer's own, from {@code tokenizer_config.json} beside {@code tokenizer.json};
+     *   </li>
+     *   <li>{@code chat_template.jinja} beside the model — the Hugging Face convention staging
+     *       downloads for modern models. Staging persists this file even when it does not carry a
+     *       {@code tokenizer_config.json}, so it is the model's real template on disk.</li>
+     *   <li>the GGUF the graph was converted from, which declares {@code tokenizer.chat_template}
+     *       in its metadata. A model staged before staging carried that file forward has this and
+     *       nothing else, and it is the model's real template.</li>
+     * </ol>
+     * No marker-based template is invented when model metadata is absent.
+     */
+    static String resolveChatTemplate(Tokenizer tokenizer, String configuredTemplate, Path modelFile) {
+        if (configuredTemplate != null && !configuredTemplate.isBlank()) {
+            return configuredTemplate;
+        }
+
+        try {
+            String tokenizerTemplate = tokenizer.getChatTemplate();
+            if (tokenizerTemplate != null && !tokenizerTemplate.isBlank()) {
+                return tokenizerTemplate;
+            }
+        } catch (RuntimeException e) {
+            logger.debug("Tokenizer chat-template metadata was unavailable: {}", e.getMessage());
+        }
+
+        String jinjaTemplate = chatTemplateFromJinja(modelFile);
+        if (jinjaTemplate != null) {
+            logger.info(
+                    "Tokenizer metadata omits a chat template; using the chat_template.jinja "
+                            + "staged beside '{}' ({} chars)", modelFile, jinjaTemplate.length());
+            return jinjaTemplate;
+        }
+
+        String ggufTemplate = chatTemplateFromGguf(modelFile);
+        if (ggufTemplate != null) {
+            logger.info(
+                    "Tokenizer metadata omits a chat template; using the one declared by the "
+                            + "source GGUF beside '{}' ({} chars)", modelFile, ggufTemplate.length());
+            return ggufTemplate;
+        }
+
+        return null;
+    }
+
+    /**
+     * The chat template staged by Hugging Face convention as {@code chat_template.jinja} beside
+     * the model, or null if there is no such file. Staging downloads it even when the model ships
+     * no {@code tokenizer_config.json}, so it is the model's real template on disk.
+     */
+    static String chatTemplateFromJinja(Path modelFile) {
+        Path parent = modelFile == null ? null : modelFile.toAbsolutePath().getParent();
+        if (parent == null || !Files.isDirectory(parent)) {
+            return null;
+        }
+        Path jinja = parent.resolve("chat_template.jinja");
+        if (!Files.isRegularFile(jinja)) {
+            return null;
+        }
+        try {
+            String template = Files.readString(jinja);
+            return template.isBlank() ? null : template;
+        } catch (IOException e) {
+            logger.debug("Could not read a chat template from '{}': {}", jinja, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * The chat template declared by the GGUF the staged graph was converted from, or null if there
+     * is no GGUF beside the model or it declares none.
+     */
+    static String chatTemplateFromGguf(Path modelFile) {
+        if (modelFile == null) {
+            return null;
+        }
+        Path gguf = ggufBeside(modelFile);
+        if (gguf == null) {
+            return null;
+        }
+        try (GGUFReader reader = new GGUFReader(gguf.toFile())) {
+            String template = reader.getHeader().getChatTemplate();
+            return template == null || template.isBlank() ? null : template;
+        } catch (Exception e) {
+            logger.debug("Could not read a chat template from '{}': {}", gguf, e.getMessage());
+            return null;
+        }
+    }
+
+    private static Path ggufBeside(Path modelFile) {
+        if (modelFile.getFileName().toString()
+                .toLowerCase(java.util.Locale.ROOT).endsWith(".gguf")) {
+            return Files.isRegularFile(modelFile) ? modelFile : null;
+        }
+        Path parent = modelFile.toAbsolutePath().getParent();
+        if (parent == null || !Files.isDirectory(parent)) {
+            return null;
+        }
+        try (java.util.stream.Stream<Path> entries = Files.list(parent)) {
+            return entries.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString()
+                            .toLowerCase(java.util.Locale.ROOT).endsWith(".gguf"))
+                    .findFirst()
+                    .orElse(null);
+        } catch (IOException e) {
+            logger.debug("Could not list '{}' for a source GGUF: {}", parent, e.getMessage());
+            return null;
+        }
+    }
+
+    static int resolveEosTokenId(
+            Tokenizer tokenizer,
+            Map<String, Object> opts) {
+        if (opts.containsKey("eosTokenId")) {
+            return intOpt(opts, "eosTokenId", -1);
+        }
+
+        try {
+            return tokenizer.getEosTokenId();
+        } catch (RuntimeException e) {
+            logger.debug("Tokenizer EOS metadata was unavailable: {}", e.getMessage());
+            return -1;
+        }
+    }
+
+    static int resolvePadTokenId(Tokenizer tokenizer, Map<String, Object> opts) {
+        if (opts.containsKey("padTokenId")) {
+            return intOpt(opts, "padTokenId", -1);
+        }
+        try {
+            return tokenizer.getPadTokenId();
+        } catch (RuntimeException e) {
+            logger.debug("Tokenizer PAD metadata was unavailable: {}", e.getMessage());
+            return -1;
+        }
+    }
+
+    static SamplingConfig configuredSampling(
+            Map<String, Object> opts,
+            int maxNewTokens,
+            SamplingConfig defaults) {
+        double temperature = doubleOpt(opts, "temperature", defaults.getTemperature());
+        int topK = intOpt(opts, "topK", defaults.getTopK());
+        double topP = doubleOpt(opts, "topP", defaults.getTopP());
+        boolean doSample;
+        if (opts.containsKey("doSample")) {
+            doSample = booleanOpt(opts, "doSample", defaults.isDoSample());
+        } else if (opts.containsKey("temperature") || opts.containsKey("topK")) {
+            doSample = temperature > 0.0d && topK != 1;
+        } else {
+            doSample = defaults.isDoSample();
+        }
+        SamplingConfig base = doSample
+                ? SamplingConfig.sample(temperature, topK, topP)
+                : SamplingConfig.greedy();
+        SamplingConfig.SamplingConfigBuilder builder = base.toBuilder()
+                .temperature(temperature)
+                .topK(topK)
+                .topP(topP)
+                .minP(doubleOpt(opts, "minP", defaults.getMinP()))
+                .doSample(doSample)
+                .maxNewTokens(maxNewTokens)
+                .maxOutputBlockTokens(intOpt(
+                        opts, "maxOutputBlockTokens", defaults.getMaxOutputBlockTokens()))
+                .structuredOutputTokenReserve(intOpt(
+                        opts, "structuredOutputTokenReserve",
+                        defaults.getStructuredOutputTokenReserve()))
+                .repetitionPenalty(doubleOpt(
+                        opts, "repetitionPenalty", defaults.getRepetitionPenalty()))
+                .frequencyPenalty(doubleOpt(
+                        opts, "frequencyPenalty", defaults.getFrequencyPenalty()))
+                .presencePenalty(doubleOpt(
+                        opts, "presencePenalty", defaults.getPresencePenalty()));
+        Long seed = nullableLongOpt(opts, "seed");
+        if (seed != null) {
+            builder.seed(seed);
+        }
+        return builder.build();
+    }
+
+    static SamplingConfig modelSamplingDefaults(String modelId, Path modelFile) {
+        return modelSamplingDefaults(modelId, modelFile, GenerationMode.NON_THINKING_TEXT);
+    }
+
+    static SamplingConfig modelSamplingDefaults(
+            String modelId,
+            Path modelFile,
+            GenerationMode mode) {
+        String architecture = null;
+        String artifactName = null;
+        Path gguf = modelFile == null ? null : ggufBeside(modelFile);
+        if (gguf != null) {
+            artifactName = gguf.getFileName().toString();
+            try (GGUFReader reader = new GGUFReader(gguf.toFile())) {
+                architecture = reader.getHeader().getArchitecture();
+                String declaredName = reader.getHeader().getModelName();
+                if (declaredName != null && !declaredName.isBlank()) {
+                    artifactName = artifactName + " " + declaredName;
+                }
+            } catch (Exception e) {
+                logger.debug("Could not read model-family metadata from '{}': {}", gguf, e.getMessage());
+            }
+        }
+        return modelSamplingDefaults(modelId, architecture, artifactName, mode);
+    }
+
+    static SamplingConfig modelSamplingDefaults(
+            String modelId,
+            String architecture,
+            String artifactName) {
+        return modelSamplingDefaults(
+                modelId, architecture, artifactName, GenerationMode.NON_THINKING_TEXT);
+    }
+
+    static SamplingConfig modelSamplingDefaults(
+            String modelId,
+            String architecture,
+            String artifactName,
+            GenerationMode mode) {
+        String identity = String.join(" ",
+                modelId == null ? "" : modelId,
+                artifactName == null ? "" : artifactName);
+        String normalizedArchitecture = architecture == null ? "" : architecture.trim();
+        Optional<ModelFamily> family = Arrays.stream(ModelFamily.values())
+                .filter(candidate -> candidate.getFamilyId().equalsIgnoreCase(normalizedArchitecture))
+                .findFirst();
+        if (family.isEmpty() && !identity.isBlank()) {
+            String normalizedIdentity = identity.toLowerCase(java.util.Locale.ROOT)
+                    .replaceAll("[^a-z0-9]", "");
+            family = Arrays.stream(ModelFamily.values())
+                    .filter(candidate -> normalizedIdentity.contains(
+                            candidate.getFamilyId().toLowerCase(java.util.Locale.ROOT)
+                                    .replaceAll("[^a-z0-9]", "")))
+                    .findFirst();
+        }
+        return family
+                .flatMap(candidate -> ModelSamplingDefaults.forModel(candidate, identity, mode))
+                .orElseGet(() -> SamplingConfig.sample(0.7d, 0, 1.0d));
+    }
+
+    static Set<Integer> additionalStopTokenIdsOpt(Map<String, Object> opts) {
+        Object configured = opts.get("additionalStopTokenIds");
+        if (configured == null) {
+            return Set.of();
+        }
+        if (!(configured instanceof Iterable<?> values)) {
+            throw new IllegalArgumentException(
+                    "additionalStopTokenIds must be an iterable of non-negative integers");
+        }
+
+        Set<Integer> tokenIds = new LinkedHashSet<>();
+        for (Object value : values) {
+            if (!(value instanceof Number number)) {
+                throw new IllegalArgumentException(
+                        "additionalStopTokenIds contains a non-numeric value: " + value);
+            }
+            int tokenId = number.intValue();
+            if (tokenId < 0 || number.doubleValue() != tokenId) {
+                throw new IllegalArgumentException(
+                        "additionalStopTokenIds contains an invalid token ID: " + value);
+            }
+            tokenIds.add(tokenId);
+        }
+        return Set.copyOf(tokenIds);
+    }
+
+    static ChatTemplate.ToolDefinitionFormat toolDefinitionFormatOpt(
+            Map<String, Object> opts) {
+        String configured = stringOpt(opts, "toolDefinitionFormat", "STANDARD");
+        String normalized = configured.trim()
+                .replace('-', '_')
+                .toUpperCase(java.util.Locale.ROOT);
+        return switch (normalized) {
+            case "STANDARD", "OPENAI", "OPENAI_FUNCTION" ->
+                    ChatTemplate.ToolDefinitionFormat.STANDARD;
+            case "FLAT", "FLAT_FUNCTION" ->
+                    ChatTemplate.ToolDefinitionFormat.FLAT;
+            default -> throw new IllegalArgumentException(
+                    "Unsupported toolDefinitionFormat '" + configured
+                            + "'. Expected STANDARD or FLAT");
+        };
+    }
+
+    static ChatTemplate.ToolCallFormat toolCallFormatOpt(Map<String, Object> opts) {
+        String configured = stringOpt(opts, "toolCallFormat", "MODEL");
+        String normalized = configured.trim()
+                .replace('-', '_')
+                .toUpperCase(java.util.Locale.ROOT);
+        return switch (normalized) {
+            case "MODEL", "AUTO" -> null;
+            case "NATIVE", "MODEL_NATIVE" ->
+                    ChatTemplate.ToolCallFormat.NATIVE;
+            case "JSON", "JSON_MARKERS", "OPENAI_JSON" ->
+                    ChatTemplate.ToolCallFormat.JSON;
+            default -> throw new IllegalArgumentException(
+                    "Unsupported toolCallFormat '" + configured
+                            + "'. Expected MODEL, NATIVE, or JSON");
+        };
+    }
+
+    private static KvCacheStrategy kvCacheStrategyOpt(Map<String, Object> opts) {
+        String configured = stringOpt(opts, "kvCacheType", "STATIC");
+        try {
+            return KvCacheStrategy.valueOf(configured.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                    "Unsupported kvCacheType '" + configured + "'. Expected one of "
+                            + java.util.Arrays.toString(KvCacheStrategy.values()),
+                    e);
+        }
+    }
+
+    record PrefixCacheOptions(boolean enabled, long maxBytes, int blockSize) {
+    }
+
+    static PrefixCacheOptions prefixCacheOptions(
+            Map<String, Object> opts, KvCacheStrategy kvCacheStrategy) {
+        boolean enabled = booleanOpt(opts, "prefixCacheEnabled", false);
+        Long configuredMaxBytes = nullableLongOpt(opts, "prefixCacheMaxBytes");
+        long maxBytes = configuredMaxBytes == null ? 0L : configuredMaxBytes;
+        int blockSize = intOpt(opts, "prefixCacheBlockSize", 0);
+        if (maxBytes < 0L) {
+            throw new IllegalArgumentException("prefixCacheMaxBytes must be >= 0: " + maxBytes);
+        }
+        if (blockSize < 0) {
+            throw new IllegalArgumentException("prefixCacheBlockSize must be >= 0: " + blockSize);
+        }
+        if (enabled && kvCacheStrategy != KvCacheStrategy.STATIC) {
+            throw new IllegalArgumentException(
+                    "prefixCacheEnabled requires kvCacheType=STATIC, got " + kvCacheStrategy);
+        }
+        return new PrefixCacheOptions(enabled, maxBytes, blockSize);
+    }
+
+    static boolean prefillLastPositionLogitsEnabled(Map<String, Object> opts) {
+        return booleanOpt(opts, "prefillLastPositionLogitsEnabled", true);
+    }
+
+    static boolean thinkingEnabled(ChatTemplate.Request request) {
+        return request != null
+                && booleanOpt(request.getTemplateArguments(), "enable_thinking", false);
+    }
+
+    private static boolean booleanOpt(Map<String, Object> opts, String key, boolean defaultValue) {
+        Object value = opts.get(key);
+        if (value instanceof Boolean booleanValue) return booleanValue;
+        if (value instanceof String stringValue) {
+            if ("true".equalsIgnoreCase(stringValue)) return true;
+            if ("false".equalsIgnoreCase(stringValue)) return false;
+        }
+        return defaultValue;
+    }
+
+    private static void closeBackendQuietly(InferenceBackend backend, String description) {
+        if (backend == null) return;
+        try {
+            backend.close();
+        } catch (Exception e) {
+            logger.warn("Failed to close {}: {}", description, e.getMessage());
+        }
+    }
+
+    interface ModelDeviceContext {
+        int selectDeviceForModel(long requiredBytes);
+
+        int currentDevice();
+
+        void switchTo(int deviceId, String reason);
+    }
+
+    private static final class Nd4jModelDeviceContext implements ModelDeviceContext {
+        @Override
+        public int selectDeviceForModel(long requiredBytes) {
+            if (requiredBytes <= 0 || !Nd4j.getBackendDeviceType().isGpu()) {
+                return Nd4j.getAffinityManager().getDeviceForCurrentThread();
+            }
+            List<Integer> candidates = Nd4j.getAffinityManager().getAvailableDeviceIds();
+            DeviceMemoryManager memoryManager = DeviceMemoryManager.getInstance();
+            int selected = memoryManager.selectBestGpuForAllocation(requiredBytes, candidates);
+            if (selected == DeviceMemoryManager.NO_DEVICE_AVAILABLE) {
+                StringBuilder available = new StringBuilder();
+                for (int candidate : candidates) {
+                    if (available.length() > 0) available.append(", ");
+                    available.append("cuda:").append(candidate).append('=')
+                            .append(memoryManager.getPoolAwareFreeMemory(candidate) / (1024 * 1024))
+                            .append(" MB");
+                }
+                throw new IllegalStateException("No eligible GPU can admit the planned model-load peak of "
+                        + requiredBytes / (1024 * 1024) + " MB (pool-aware available: " + available + ")");
+            }
+            return selected;
+        }
+
+        @Override
+        public int currentDevice() {
+            return DeviceMemoryManager.getInstance().getCurrentDeviceId();
+        }
+
+        @Override
+        public void switchTo(int deviceId, String reason) {
+            DeviceMemoryManager.getInstance().switchDevice(
+                    deviceId, SameDiffLanguageModelImpl.class.getName(), reason);
+        }
+    }
+
+    interface InferenceBackend {
+        String generate(String prompt) throws Exception;
+
+        default String generate(String prompt, int maxNewTokens) throws Exception {
+            return generate(prompt);
+        }
+
+        default int countPromptTokens(String prompt) {
+            throw new UnsupportedOperationException(
+                    "Loaded inference backend does not expose prompt token counting"
+            );
+        }
+
+        /** The context window generation enforces, in tokens; 0 when the backend doesn't know it. */
+        default int contextWindow() {
+            return 0;
+        }
+
+        void close() throws Exception;
+    }
+
+    interface StructuredChatInferenceBackend extends InferenceBackend {
+        ChatGenerationResult generateChat(ChatTemplate.Request request) throws Exception;
+
+        default ChatGenerationResult generateChat(
+                ChatTemplate.Request request, int maxNewTokens) throws Exception {
+            return generateChat(request);
+        }
+    }
+
+    private static final class GenerationPipelineBackend
+            implements StructuredChatInferenceBackend {
+        private final GenerationPipeline pipeline;
+        private final Tokenizer tokenizer;
+        private final String chatTemplate;
+        private final int maxNewTokens;
+        private final boolean continuationEnabled;
+        /**
+         * Snapshot of the cross-request prefix-cache pool counters ("enabled": false
+         * when the pipeline was created without prefix caching). Refreshed on each
+         * call so status polling always reports live values.
+         */
+        Map<String, Object> prefixCacheStats() {
+            var pool = pipeline != null ? pipeline.getPrefixBlockPool() : null;
+            return pool != null ? pool.toStatsMap() : Map.of("enabled", false);
+        }
+        private final int continuationChunkTokens;
+        private final SamplingConfig thinkingSampling;
+        /**
+         * Model-owned tool definition shape resolved at load time (model opts, default STANDARD).
+         * Takes precedence over any per-request wire hint: the loaded pipeline's chat template is
+         * the authority on which tool shape it can render (Gemma requires the wrapped STANDARD
+         * shape; flat templates tolerate both because they just dump the JSON).
+         */
+        private final ChatTemplate.ToolDefinitionFormat modelToolDefinitionFormat;
+        private boolean closed;
+
+        private GenerationPipelineBackend(
+                GenerationPipeline pipeline,
+                Tokenizer tokenizer,
+                String chatTemplate,
+                int maxNewTokens,
+                boolean continuationEnabled,
+                int continuationChunkTokens,
+                SamplingConfig thinkingSampling,
+                ChatTemplate.ToolDefinitionFormat modelToolDefinitionFormat) {
+            this.pipeline = pipeline;
+            this.tokenizer = tokenizer;
+            this.chatTemplate = chatTemplate;
+            this.maxNewTokens = maxNewTokens;
+            this.continuationEnabled = continuationEnabled;
+            this.continuationChunkTokens =
+                    validateContinuationChunkTokens(continuationChunkTokens);
+            this.thinkingSampling = Objects.requireNonNull(
+                    thinkingSampling, "thinkingSampling");
+            this.modelToolDefinitionFormat = modelToolDefinitionFormat;
+        }
+
+        @Override
+        public synchronized int countPromptTokens(String prompt) {
+            requireOpen();
+
+            if (prompt == null || prompt.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Prompt cannot be null or blank"
+                );
+            }
+
+            int[] tokenIds =
+                    tokenizer
+                            .encodePrompt(
+                                    prompt,
+                                    chatTemplate
+                            )
+                            .getIds();
+
+            return tokenIds == null
+                    ? 0
+                    : tokenIds.length;
+        }
+
+        @Override
+        public synchronized String generate(String prompt) {
+            return generate(prompt, maxNewTokens);
+        }
+
+        @Override
+        public synchronized String generate(String prompt, int requestedMaxNewTokens) {
+            requireOpen();
+            if (requestedMaxNewTokens <= 0) {
+                throw new IllegalArgumentException(
+                        "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
+            }
+            if (continuationEnabled
+                    && requestedMaxNewTokens > continuationChunkTokens) {
+                return generateWithContinuation(prompt, requestedMaxNewTokens);
+            }
+
+            GenerationResult result = pipeline.generate(prompt, requestedMaxNewTokens);
+            validateGenerationResult(result);
+            return result.getText();
+        }
+
+        @Override
+        public synchronized ChatGenerationResult generateChat(ChatTemplate.Request request) {
+            return generateChat(request, maxNewTokens);
+        }
+
+        @Override
+        public synchronized ChatGenerationResult generateChat(
+                ChatTemplate.Request request, int requestedMaxNewTokens) {
+            requireOpen();
+            if (requestedMaxNewTokens <= 0) {
+                throw new IllegalArgumentException(
+                        "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
+            }
+            SamplingConfig requestSampling = thinkingEnabled(request)
+                    ? thinkingSampling : pipeline.getSamplingConfig();
+            return pipeline.generateChat(
+                    request, requestedMaxNewTokens, requestSampling);
+        }
+
+        private String generateWithContinuation(
+                String prompt,
+                int requestedMaxNewTokens) {
+            try (GenerationPipeline.GenerationSession session =
+                         pipeline.startSession(prompt, requestedMaxNewTokens)) {
+                int firstBudget = Math.min(
+                        continuationChunkTokens, session.getRemainingCapacity());
+                GenerationResult result = session.generate(firstBudget);
+                int chunks = 1;
+                while (result.isTruncated()
+                        && !session.isEosReached()
+                        && session.getRemainingCapacity() > 0) {
+                    int nextBudget = Math.min(
+                            continuationChunkTokens,
+                            session.getRemainingCapacity());
+                    result = session.continueGeneration(nextBudget);
+                    chunks++;
+                }
+                validateGenerationResult(result);
+                logger.info(
+                        "Retained-KV generation completed in {} chunk(s): "
+                                + "generatedTokens={}, finishReason={}, remainingCapacity={}",
+                        chunks, session.getAllTokens().length,
+                        result.getFinishReason(), session.getRemainingCapacity());
+                return session.getFullText();
+            }
+        }
+
+        private static void validateGenerationResult(GenerationResult result) {
+            if (result == null) {
+                throw new IllegalStateException("GenerationPipeline returned no result");
+            }
+            if (result.getFinishReason() == GenerationResult.FinishReason.ERROR) {
+                throw new IllegalStateException("GenerationPipeline reported an error");
+            }
+        }
+
+        @Override
+        public synchronized void close() throws Exception {
+            if (closed) return;
+            closed = true;
+            Exception failure = null;
+            try {
+                pipeline.close();
+            } catch (Exception e) {
+                failure = e;
+            }
+            try {
+                tokenizer.close();
+            } catch (Exception e) {
+                if (failure == null) failure = e;
+                else failure.addSuppressed(e);
+            }
+            if (failure != null) throw failure;
+        }
+
+        private void requireOpen() {
+            if (closed) {
+                throw new IllegalStateException("GenerationPipeline backend is closed");
+            }
+        }
+    }
+
+    private static final class LegacyRunnerBackend implements InferenceBackend {
+        private final SameDiffLanguageModelStepRunner runner;
+        private final LLMStepConfig config;
+        private final Metrics metrics;
+        private final Profiler profiler;
+        private boolean closed;
+
+        private LegacyRunnerBackend(
+                SameDiffLanguageModelStepRunner runner,
+                LLMStepConfig config,
+                Metrics metrics,
+                Profiler profiler) {
             this.runner = runner;
             this.config = config;
+            this.metrics = metrics;
+            this.profiler = profiler;
+        }
+
+        @Override
+        public synchronized String generate(String prompt) throws Exception {
+            if (closed) {
+                throw new IllegalStateException("Legacy SameDiff runner is closed");
+            }
+            String executionId = UUID.randomUUID().toString();
+            Data input = Data.empty();
+            input.put(config.getPromptInputName(), prompt);
+            Context context = new DefaultContext(
+                    Data.empty(), executionId, "ctx-llm-" + executionId,
+                    null, metrics, profiler);
+            Data output = runner.exec(input, context);
+            return output.getString(config.getResponseOutputName(), "");
+        }
+
+        @Override
+        public synchronized void close() throws Exception {
+            if (closed) return;
+            closed = true;
+            runner.close();
+        }
+    }
+
+    /**
+     * Serves a vision-language package as the chat model. Every turn, with or without images,
+     * goes through the package's own chat template, image tiling and decoder. Tools are not
+     * offered because the package decodes with its plain-text output protocol.
+     */
+    static final class VisionLanguageBackend implements StructuredChatInferenceBackend {
+        private final VisionLanguageModel model;
+        private final int maxNewTokens;
+        private final int eosTokenId;
+        private boolean closed;
+
+        VisionLanguageBackend(VisionLanguageModel model, int maxNewTokens, int eosTokenId) {
+            this.model = Objects.requireNonNull(model, "model");
+            this.maxNewTokens = maxNewTokens;
+            this.eosTokenId = eosTokenId;
+        }
+
+        synchronized GenerationResult generateChat(List<ChatTemplate.Message> messages,
+                                                   List<BufferedImage> images,
+                                                   int maxNewTokens) {
+            requireOpen();
+            return model.generateChat(messages, images, sampling(maxNewTokens));
+        }
+
+        /** Greedy decoding. The package's config EOS ids end generation ahead of this one. */
+        private SamplingConfig sampling(int maxNewTokens) {
+            SamplingConfig.SamplingConfigBuilder builder =
+                    SamplingConfig.greedy().toBuilder().maxNewTokens(maxNewTokens);
+            if (eosTokenId >= 0) {
+                builder.eosTokenId(eosTokenId);
+            }
+            return builder.build();
+        }
+
+        @Override
+        public String generate(String prompt) {
+            return generate(prompt, maxNewTokens);
+        }
+
+        @Override
+        public String generate(String prompt, int maxNewTokens) {
+            GenerationResult result = generateChat(
+                    List.of(ChatTemplate.Message.user(prompt)), List.of(), maxNewTokens);
+            return result.getText() == null ? "" : result.getText();
+        }
+
+        @Override
+        public ChatGenerationResult generateChat(ChatTemplate.Request request) {
+            return generateChat(request, maxNewTokens);
+        }
+
+        @Override
+        public ChatGenerationResult generateChat(ChatTemplate.Request request, int maxNewTokens) {
+            GenerationResult result = generateChat(request.getMessages(), List.of(), maxNewTokens);
+            String text = result.getText() == null ? "" : result.getText();
+            return new ChatGenerationResult(text, text, List.of(), List.of());
+        }
+
+        @Override
+        public synchronized int countPromptTokens(String prompt) {
+            requireOpen();
+            if (prompt == null || prompt.isBlank()) {
+                throw new IllegalArgumentException("Prompt cannot be null or blank");
+            }
+            int[] tokenIds = model.getTokenizer().encodePrompt(prompt).getIds();
+            return tokenIds == null ? 0 : tokenIds.length;
+        }
+
+        @Override
+        public int contextWindow() {
+            return model.resolveContextWindow();
+        }
+
+        @Override
+        public synchronized void close() {
+            if (closed) return;
+            closed = true;
+            model.close();
+        }
+
+        private void requireOpen() {
+            if (closed) {
+                throw new IllegalStateException("Vision-language backend is closed");
+            }
+        }
+    }
+
+    static final class LoadedModel {
+        final String modelId;
+        final InferenceBackend backend;
+        final long loadDurationMs;
+
+        LoadedModel(String modelId, InferenceBackend backend, long loadDurationMs) {
+            this.modelId = modelId;
+            this.backend = backend;
             this.loadDurationMs = loadDurationMs;
         }
     }

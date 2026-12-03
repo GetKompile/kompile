@@ -14,20 +14,24 @@
   ~ limitations under the License.
   -->
 
-<configuration scan="true" scanPeriod="30 seconds">
-    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+<!-- No scan: this file ships inside the jar, where logback cannot watch it, and
+     the scan thread outlives the build's in-process man-page generation. -->
+<configuration>
+    <!-- Follow stderr dynamically: an appender initialized before chat must not
+         retain stdout and write library warnings into the live input pane. -->
+    <appender name="CONSOLE" class="ai.kompile.cli.main.chat.DiagnosticConsoleAppender">
         <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
             <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
         </encoder>
     </appender>
 
-    <logger name="org.eclipse.deeplearning4j" level="INFO"/>
-    <logger name="ai.konduit.serving" level="INFO"/>
-    <logger name="io.micrometer" level="INFO"/>
-    <logger name="io.prometheus" level="INFO"/>
+    <logger name="org.eclipse.deeplearning4j" level="WARN"/>
+    <logger name="ai.konduit.serving" level="WARN"/>
+    <logger name="io.micrometer" level="WARN"/>
+    <logger name="io.prometheus" level="WARN"/>
     <logger name="org.apache" level="WARN"/>
 
-    <root level="INFO">
+    <root level="WARN">
         <appender-ref ref="CONSOLE"/>
     </root>
 

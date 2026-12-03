@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.main.chat.agent.AgentConfig;
+import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.tui.SidePanelManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -21,6 +22,44 @@ class ToolRegistryTest {
     void setUp() {
         om = new ObjectMapper();
         registry = new ToolRegistry(om);
+    }
+
+    @Test
+    void baseToolsExposeAccurateMcpAnnotations() {
+        assertEquals(McpToolAnnotations.READ_ONLY, new ReadTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.READ_ONLY, new ReadBatchTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.READ_ONLY, new FileContextTool().mcpAnnotations());
+        assertTrue(new FileNoteTool().mcpAnnotations().destructiveHint());
+        assertEquals(McpToolAnnotations.READ_ONLY, new GrepBatchTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.READ_ONLY,
+                new FetchResultBatchTool(new ToolResultReferenceCache()).mcpAnnotations());
+        assertEquals(McpToolAnnotations.READ_ONLY, new GrepTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.READ_ONLY, new GlobTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.READ_ONLY, new ListTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.NETWORK, new WebFetchTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.NETWORK, new WebSearchTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.DESTRUCTIVE, new BashTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.WRITE, new WriteTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.WRITE, new EditTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.WRITE, new EditBatchTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.WRITE, new EditPatchTool().mcpAnnotations());
+        assertEquals(McpToolAnnotations.WRITE, new PatchTool().mcpAnnotations());
+    }
+
+    @Test
+    void specialistsCanActivateEvidenceWithoutGainingTrainingOrSimulation() {
+        Set<String> evidence = Set.of("ask_graph_verify", "ask_graph_query", "ask_graph_explain",
+                "graph_bayes", "graph_centrality", "ask_graph_mebn");
+        evidence.forEach(id -> registry.register(namedTool(id)));
+        for (String id : Set.of("graph_embeddings", "graph_simulate", "knowledge_graph", "code_graph")) {
+            registry.register(namedTool(id));
+        }
+        AgentConfig specialist = AgentConfig.builder("explore-deep").enabledTools(Set.of("read")).build();
+        registry.getDynamicToolManager().activateGroup("graph_query");
+        registry.getDynamicToolManager().activateGroup("graph_analysis");
+        Set<String> visible = registry.getProgressiveToolsForAgent(specialist).stream()
+                .map(CliTool::id).collect(java.util.stream.Collectors.toSet());
+        assertEquals(evidence, visible);
     }
 
     @Test
@@ -99,6 +138,187 @@ class ToolRegistryTest {
     }
 
     @Test
+    void testBuildDirectToolDefinitionsUsesProviderNeutralShape() {
+        registry.register(new ExitPlanModeTool());
+
+        AgentConfig agent = AgentConfig.builder("test")
+                .enabledTools(Set.of("*"))
+                .build();
+
+        ArrayNode defs = registry.buildDirectToolDefinitions(agent);
+        assertEquals(1, defs.size());
+        assertEquals("exit_plan_mode", defs.path(0).path("name").asText());
+        assertFalse(defs.path(0).path("description").asText().isEmpty());
+        assertTrue(defs.path(0).has("inputSchema"));
+        assertFalse(defs.path(0).has("function"));
+    }
+
+    @Test
+    void progressiveDefinitionsStartSmallAndExposeOnlyTheActivatedGroup() {
+        registry.register(namedTool("read"));
+        registry.register(namedTool("crawl_discover"));
+        registry.register(namedTool("knowledge_graph"));
+        registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
+        AgentConfig agent = AgentConfig.builder("local-small")
+                .enabledTools(Set.of("*"))
+                .build();
+
+        ArrayNode initial = registry.buildProgressiveDirectToolDefinitions(agent);
+        assertEquals(List.of("read", "activate_tools"), directToolNames(initial));
+        assertEquals(4, registry.buildDirectToolDefinitions(agent).size(),
+                "the ordinary full-capability surface must remain unchanged");
+
+        assertEquals(List.of("crawl_discover"),
+                registry.getDynamicToolManager().activateGroup("crawl"));
+        ArrayNode activated = registry.buildProgressiveDirectToolDefinitions(agent);
+        assertEquals(List.of("read", "activate_tools", "crawl_discover"),
+                directToolNames(activated));
+        assertFalse(directToolNames(activated).contains("knowledge_graph"),
+                "activating crawl must not leak the graph catalog");
+    }
+
+    @Test
+    void everyBuiltInSubagentCanDiscoverToolsAndUseWorkflowTracking() {
+        for (String id : Set.of("read", "code_search", "websearch", "todowrite", "todoread",
+                "todo_apply_batch", "edit", "skill_manager")) registry.register(namedTool(id));
+        registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
+        for (AgentConfig agent : new AgentRegistry().getSubagents()) {
+            assertTrue(directToolNames(registry.buildProgressiveDirectToolDefinitions(agent))
+                    .contains("activate_tools"), agent.getName());
+            registry.getDynamicToolManager().activateGroup("workflow");
+            assertTrue(directToolNames(registry.buildProgressiveDirectToolDefinitions(agent))
+                    .containsAll(List.of("todowrite", "todoread", "todo_apply_batch")), agent.getName());
+            if (!agent.getEnabledTools().contains("*")) {
+                assertFalse(directToolNames(registry.buildDirectToolDefinitions(agent)).contains("edit"),
+                        agent.getName());
+                assertFalse(directToolNames(registry.buildDirectToolDefinitions(agent)).contains("skill_manager"),
+                        "mixed-action skill mutation tools must not leak to " + agent.getName());
+            }
+        }
+    }
+
+    @Test
+    void customRoleCanActivateOnlyItsAllowedTools() {
+        for (String id : Set.of("read", "code_search", "todoread", "todowrite", "edit", "task"))
+            registry.register(namedTool(id));
+        registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
+        AgentConfig role = AgentConfig.builder("custom-read-only")
+                .enabledTools(Set.of("read", "code_search", "todoread")).build();
+        assertTrue(directToolNames(registry.buildProgressiveDirectToolDefinitions(role)).contains("activate_tools"));
+        registry.getDynamicToolManager().activateGroup("code");
+        registry.getDynamicToolManager().activateGroup("workflow");
+        assertEquals(Set.of("read", "code_search", "todoread", "activate_tools"),
+                Set.copyOf(directToolNames(registry.buildProgressiveDirectToolDefinitions(role))));
+    }
+
+    @Test
+    void codeGroupExposesGraphSearchAndSpecialistsReceiveIt() {
+        registry.register(namedTool("read"));
+        registry.register(namedTool("code_graph"));
+        registry.register(namedTool("graph_search"));
+        registry.register(namedTool("graph_reasoning_query"));
+        AgentConfig architect = AgentConfig.builder("architect")
+                .enabledTools(Set.of("read", "code_graph", "graph_search", "graph_reasoning_query"))
+                .build();
+
+        registry.prepareProgressiveTools(architect);
+        List<String> names = directToolNames(registry.buildProgressiveDirectToolDefinitions(architect));
+
+        assertTrue(names.contains("code_graph"));
+        assertTrue(names.contains("graph_search"));
+        assertTrue(names.contains("graph_reasoning_query"));
+    }
+
+    @Test
+    void progressiveDefinitionsKeepNewUngroupedToolsBehindOtherGroup() {
+        registry.register(namedTool("read"));
+        registry.register(namedTool("future_special_tool"));
+        registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
+        AgentConfig agent = AgentConfig.builder("local-small")
+                .enabledTools(Set.of("*"))
+                .build();
+
+        assertFalse(directToolNames(registry.buildProgressiveDirectToolDefinitions(agent))
+                .contains("future_special_tool"));
+        assertTrue(registry.getDynamicToolManager().availableGroupNames().contains("other"));
+
+        assertEquals(List.of("future_special_tool"),
+                registry.getDynamicToolManager().activateGroup("other"));
+        assertTrue(directToolNames(registry.buildProgressiveDirectToolDefinitions(agent))
+                .contains("future_special_tool"));
+    }
+
+    @Test
+    void fileContextIsCoreAndFileNotesActivateWithFileTools() {
+        registry.register(namedTool("read"));
+        registry.register(namedTool("file_context"));
+        registry.register(namedTool("file_note"));
+        registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
+        AgentConfig agent = AgentConfig.builder("local-small")
+                .enabledTools(Set.of("*"))
+                .build();
+
+        assertTrue(directToolNames(registry.buildProgressiveDirectToolDefinitions(agent))
+                .contains("file_context"));
+        assertFalse(directToolNames(registry.buildProgressiveDirectToolDefinitions(agent))
+                .contains("file_note"));
+        assertTrue(registry.getDynamicToolManager().activateGroup("files")
+                .contains("file_note"));
+        assertTrue(directToolNames(registry.buildProgressiveDirectToolDefinitions(agent))
+                .contains("file_note"));
+    }
+
+    @Test
+    void fetchResultBatchIsCoreBesideFetchResult() {
+        registry.register(namedTool("fetch_result"));
+        registry.register(namedTool("fetch_result_batch"));
+        registry.register(new ActivateToolsTool(registry.getDynamicToolManager()));
+        AgentConfig agent = AgentConfig.builder("local-small")
+                .enabledTools(Set.of("*"))
+                .build();
+
+        List<String> names = directToolNames(registry.buildProgressiveDirectToolDefinitions(agent));
+        assertTrue(names.contains("fetch_result"));
+        assertTrue(names.contains("fetch_result_batch"),
+                "a model holding several handles must not need activate_tools to batch its fetches");
+    }
+
+    @Test
+    void activationToolSchemaTeachesTheSmallModelValidActionsAndGroups() {
+        registry.register(namedTool("crawl_discover"));
+        ActivateToolsTool activation = new ActivateToolsTool(registry.getDynamicToolManager());
+        registry.register(activation);
+
+        var schema = activation.parameterSchema();
+        assertEquals(List.of("list", "describe", "activate"),
+                values(schema.path("properties").path("action").path("enum")));
+        assertTrue(values(schema.path("properties").path("group").path("enum"))
+                .containsAll(List.of("crawl", "all")));
+        assertTrue(activation.description().contains("group=crawl"));
+        assertTrue(activation.description().contains("next step"));
+    }
+
+    @Test
+    void rejectsBlankToolIdsBeforeTheyReachProviderRequests() {
+        CliTool unnamed = new CliTool() {
+            @Override public String id() { return " "; }
+            @Override public String description() { return "invalid"; }
+            @Override public com.fasterxml.jackson.databind.JsonNode parameterSchema() {
+                return om.createObjectNode();
+            }
+            @Override public String permissionKey() { return "invalid"; }
+            @Override public ToolResult execute(
+                    com.fasterxml.jackson.databind.JsonNode params, ToolContext context) {
+                return null;
+            }
+        };
+
+        IllegalArgumentException error =
+                assertThrows(IllegalArgumentException.class, () -> registry.register(unnamed));
+        assertTrue(error.getMessage().contains("must not be blank"));
+    }
+
+    @Test
     void testRegisterOverwritesExisting() {
         ExitPlanModeTool tool1 = new ExitPlanModeTool();
         ExitPlanModeTool tool2 = new ExitPlanModeTool();
@@ -139,5 +359,32 @@ class ToolRegistryTest {
         SidePanelManager.Snapshot hidden = manager.snapshot();
         assertFalse(hidden.visible());
         assertTrue(hidden.version() > shown.version());
+    }
+
+    private CliTool namedTool(String id) {
+        return new CliTool() {
+            @Override public String id() { return id; }
+            @Override public String description() { return "Use " + id + " for its focused capability."; }
+            @Override public com.fasterxml.jackson.databind.JsonNode parameterSchema() {
+                return om.createObjectNode().put("type", "object");
+            }
+            @Override public String permissionKey() { return "read"; }
+            @Override public ToolResult execute(
+                    com.fasterxml.jackson.databind.JsonNode params, ToolContext context) {
+                return ToolResult.success(id, "ok");
+            }
+        };
+    }
+
+    private static List<String> directToolNames(ArrayNode definitions) {
+        java.util.ArrayList<String> names = new java.util.ArrayList<>();
+        definitions.forEach(definition -> names.add(definition.path("name").asText()));
+        return names;
+    }
+
+    private static List<String> values(com.fasterxml.jackson.databind.JsonNode array) {
+        java.util.ArrayList<String> values = new java.util.ArrayList<>();
+        array.forEach(value -> values.add(value.asText()));
+        return values;
     }
 }

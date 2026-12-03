@@ -33,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Unit tests for {@link ChatSessionMetrics}.
  * <p>
- * Tests turn recording, token tracking, tool tracking, agentic steps,
+ * Tests turn recording, token tracking, tool tracking, agentic context,
  * RAG tracking, queue tracking, performance harness, role changes,
  * session outcome, formatted output, getTopTools, and JSON serialization.
  */
@@ -45,6 +45,65 @@ class ChatSessionMetricsTest {
     @BeforeEach
     void setUp() {
         metrics = new ChatSessionMetrics("test-session-001");
+    }
+
+    @Test
+    void nativeCompactWindowIsLabelledAndSurvivesUsageAndCompactionUpdates() {
+        metrics.recordContextWindow("claude", 256_000, false, true);
+        metrics.recordContextInputTokens(197_000);
+        assertEquals("197,000/256,000 77% last input · compact window", metrics.contextTokenSummary());
+        metrics.recordProviderCompaction();
+        assertEquals("?/256,000 last input · compact window", metrics.contextTokenSummary());
+        metrics.recordContextWindow("openai", 1_000_000);
+        assertEquals("?/1,000,000 last input", metrics.contextTokenSummary());
+    }
+
+    @Test
+    void contextIsLatestInputNotAccumulatedBillingAndCompactionInvalidatesIt() {
+        metrics.recordContextWindow("claude", 200_000);
+        assertEquals("?/200,000 last input", metrics.contextTokenSummary());
+        metrics.recordTokenUsage(10, 50, 100_000, 20_000);
+        metrics.recordContextInputTokens(120_010);
+        assertEquals("120,010/200,000 60% last input", metrics.contextTokenSummary());
+        metrics.recordTokenUsage(10, 50, 110_000, 0);
+        metrics.recordContextInputTokens(110_010);
+        assertEquals("110,010/200,000 55% last input", metrics.contextTokenSummary());
+        assertEquals(230_120, metrics.getTotalTokens());
+        metrics.recordProviderCompaction();
+        assertEquals("?/200,000 last input", metrics.contextTokenSummary());
+        assertEquals(230_120, metrics.getTotalTokens(), "compaction never resets billed usage");
+        metrics.recordContextInputTokens(8_000);
+        assertEquals("8,000/200,000 4% last input", metrics.contextTokenSummary());
+        metrics.recordCompaction(8_000, 2_000);
+        assertEquals("?/200,000 last input", metrics.contextTokenSummary());
+    }
+
+    @Test
+    void nativeWindowIsMarkedProvisionalUntilTheCliReportsItsActualLimit() {
+        metrics.recordContextWindow("claude", 1_000_000, true);
+        metrics.recordContextInputTokens(150_000);
+        assertEquals("150,000/~1,000,000 15% last input", metrics.contextTokenSummary());
+        metrics.recordContextWindow("claude", 200_000);
+        assertEquals("150,000/200,000 75% last input", metrics.contextTokenSummary());
+    }
+
+    @Test
+    void modelChangesInvalidateInputAndContextUpdatesNotifyTheUi() {
+        var updates = new java.util.concurrent.atomic.AtomicInteger();
+        metrics.addChangeListener(updates::incrementAndGet);
+        assertEquals("", metrics.contextTokenSummary());
+        metrics.recordContextWindow("first", 200_000);
+        metrics.recordContextInputTokens(150_000);
+        metrics.recordContextWindow("first", 1_000_000);
+        assertEquals("150,000/1,000,000 15% last input", metrics.contextTokenSummary());
+        metrics.recordContextWindow("second", 128_000);
+        assertEquals("?/128,000 last input", metrics.contextTokenSummary());
+        assertEquals(4, updates.get());
+        metrics.recordContextWindow("second", 128_000);
+        assertEquals(4, updates.get(), "unchanged limits need no redraw");
+        metrics.recordContextInputTokens(0);
+        assertEquals("?/128,000 last input", metrics.contextTokenSummary());
+        assertEquals(0, metrics.getTotalTokens());
     }
 
     // ===================================================================
@@ -202,7 +261,17 @@ class ChatSessionMetricsTest {
             assertEquals(1500, metrics.getOutputTokens());
             assertEquals(500, metrics.getCacheReadTokens());
             assertEquals(150, metrics.getCacheCreationTokens());
-            assertEquals(4500, metrics.getTotalTokens());
+            assertEquals(3650, metrics.getTotalInputTokens());
+            assertEquals(5150, metrics.getTotalTokens());
+        }
+
+        @Test
+        void cacheOnlyUsage_isStillAnActualTokenCount() {
+            metrics.recordTokenUsage(0, 0, 200, 50);
+
+            assertTrue(metrics.hasActualTokenCounts());
+            assertEquals(250, metrics.getTotalInputTokens());
+            assertEquals(250, metrics.getTotalTokens());
         }
 
         @Test
@@ -247,6 +316,35 @@ class ChatSessionMetricsTest {
             assertEquals(2, counts.get("Bash").get());
             assertEquals(1, counts.get("Read").get());
         }
+
+        @Test
+        void toolTallySince_countsOnlyTheCallsOfOneTurn() {
+            metrics.recordToolCall("Bash", false, 100);
+            metrics.recordToolCall("Read", true, 50);
+            ChatSessionMetrics.ToolTally turnStart = metrics.toolTally();
+
+            metrics.recordToolCall("Bash", false, 100);
+            metrics.recordToolCall("Bash", true, 100);
+            metrics.recordToolCall("Grep", false, 10);
+            ChatSessionMetrics.ToolTally turn = metrics.toolTally().since(turnStart);
+
+            assertEquals(3, turn.calls());
+            assertEquals(1, turn.errors());
+            assertEquals(Map.of("Bash", 2, "Grep", 1), turn.byTool());
+            assertEquals(5, metrics.toolTally().calls());
+        }
+
+        @Test
+        void toolTallySince_emptyWhenTheTurnRanNoTools() {
+            metrics.recordToolCall("Bash", false, 100);
+            ChatSessionMetrics.ToolTally turnStart = metrics.toolTally();
+
+            ChatSessionMetrics.ToolTally turn = metrics.toolTally().since(turnStart);
+
+            assertEquals(0, turn.calls());
+            assertEquals(0, turn.errors());
+            assertTrue(turn.byTool().isEmpty());
+        }
     }
 
     // ===================================================================
@@ -254,22 +352,7 @@ class ChatSessionMetricsTest {
     // ===================================================================
 
     @Nested
-    class AgenticLoopTracking {
-
-        @Test
-        void initialState_zeroSteps() {
-            assertEquals(0, metrics.getAgenticSteps());
-            assertEquals(0, metrics.getCompactionEvents());
-        }
-
-        @Test
-        void recordAgenticStep_increments() {
-            metrics.recordAgenticStep();
-            metrics.recordAgenticStep();
-            metrics.recordAgenticStep();
-
-            assertEquals(3, metrics.getAgenticSteps());
-        }
+    class AgenticContextTracking {
 
         @Test
         void recordCompaction_increments() {
@@ -277,6 +360,220 @@ class ChatSessionMetricsTest {
             metrics.recordCompaction(30000, 15000);
 
             assertEquals(2, metrics.getCompactionEvents());
+        }
+
+        @Test
+        void recordCompaction_accumulatesBeforeAfterAndSavings() {
+            metrics.recordCompaction(50000, 25000);
+            metrics.recordCompaction(30000, 15000);
+
+            assertEquals(80000, metrics.getTotalTokensBeforeCompaction());
+            assertEquals(40000, metrics.getTotalTokensSavedByCompaction());
+            assertEquals(30000, metrics.getLastCompactionBeforeTokens());
+            assertEquals(15000, metrics.getLastCompactionAfterTokens());
+        }
+
+        @Test
+        void recordCompaction_negativeTokensClampedToZero() {
+            metrics.recordCompaction(-100, -50);
+
+            assertEquals(0, metrics.getTotalTokensBeforeCompaction());
+            assertEquals(0, metrics.getTotalTokensSavedByCompaction());
+        }
+
+        @Test
+        void recordProviderCompaction_countsWithoutTokenTotals() {
+            metrics.recordCompaction(50000, 25000);
+            metrics.recordProviderCompaction();
+
+            assertEquals(2, metrics.getCompactionEvents());
+            assertEquals(50000, metrics.getTotalTokensBeforeCompaction());
+            assertEquals(25000, metrics.getTotalTokensSavedByCompaction());
+            assertEquals(50000, metrics.getLastCompactionBeforeTokens());
+            assertEquals(25000, metrics.getLastCompactionAfterTokens());
+        }
+
+        @Test
+        void noCompactions_zeroAggregates() {
+            assertEquals(0, metrics.getTotalTokensBeforeCompaction());
+            assertEquals(0, metrics.getTotalTokensSavedByCompaction());
+            assertEquals(0, metrics.getLastCompactionBeforeTokens());
+            assertEquals(0, metrics.getLastCompactionAfterTokens());
+        }
+    }
+
+    // ===================================================================
+    // Change listeners (live UI surfacing)
+    // ===================================================================
+
+    @Nested
+    class ChangeListeners {
+
+        @Test
+        void recordTokenUsage_firesListener() {
+            int[] fires = {0};
+            metrics.addChangeListener(() -> fires[0]++);
+
+            metrics.recordTokenUsage(100, 50, 10, 5);
+
+            assertEquals(1, fires[0]);
+        }
+
+        @Test
+        void recordCompaction_firesListener() {
+            int[] fires = {0};
+            metrics.addChangeListener(() -> fires[0]++);
+
+            metrics.recordCompaction(1000, 500);
+
+            assertEquals(1, fires[0]);
+        }
+
+        @Test
+        void recordProviderCompaction_firesListener() {
+            int[] fires = {0};
+            metrics.addChangeListener(() -> fires[0]++);
+
+            metrics.recordProviderCompaction();
+
+            assertEquals(1, fires[0]);
+        }
+
+        @Test
+        void recordAssistantTurn_firesListener() {
+            int[] fires = {0};
+            metrics.addChangeListener(() -> fires[0]++);
+
+            metrics.recordAssistantTurn("response", 100);
+
+            assertEquals(1, fires[0]);
+        }
+
+        @Test
+        void manualFireChange_notifiesListeners() {
+            int[] fires = {0};
+            metrics.addChangeListener(() -> fires[0]++);
+
+            metrics.fireChange();
+
+            assertEquals(1, fires[0]);
+        }
+
+        @Test
+        void listenerException_doesNotBreakOtherListeners() {
+            int[] fires = {0};
+            metrics.addChangeListener(() -> { throw new RuntimeException("ui blew up"); });
+            metrics.addChangeListener(() -> fires[0]++);
+
+            metrics.recordTokenUsage(100, 50, 0, 0);
+
+            assertEquals(1, fires[0]);
+        }
+
+        @Test
+        void nullListener_ignored() {
+            assertDoesNotThrow(() -> metrics.addChangeListener(null));
+        }
+    }
+
+    // ===================================================================
+    // Judge metrics binding
+    // ===================================================================
+
+    @Nested
+    class JudgeMetricsBinding {
+
+        @Test
+        void noJudgeMetrics_emptyJudgeSummary() {
+            assertTrue(metrics.judgeTokenSummary().isEmpty());
+            assertEquals(0, metrics.getTotalJudgeCallCount());
+        }
+
+        @Test
+        void boundJudgeMetrics_aggregateCallsAndTokens() {
+            ChatSessionMetrics judge = new ChatSessionMetrics("judge-1");
+            judge.recordJudgeCall();
+            judge.recordTokenUsage(1000, 200, 0, 0);
+            metrics.setJudgeMetrics(judge);
+
+            assertEquals(1, metrics.getTotalJudgeCallCount());
+            String summary = metrics.judgeTokenSummary();
+            assertTrue(summary.contains("1 call"), summary);
+            assertTrue(summary.contains("1,200"), summary); // judge total tokens
+        }
+
+        @Test
+        void judgeTokenSummary_emptyUntilJudgeRecordsAnything() {
+            ChatSessionMetrics judge = new ChatSessionMetrics("judge-1");
+            metrics.setJudgeMetrics(judge);
+
+            assertTrue(metrics.judgeTokenSummary().isEmpty());
+        }
+
+        @Test
+        void judgeTokenSummary_fallsBackToEstimates() {
+            ChatSessionMetrics judge = new ChatSessionMetrics("judge-1");
+            judge.recordJudgeCall();
+            judge.recordAssistantTurn("a".repeat(400), 10); // ~100 est tokens
+            metrics.setJudgeMetrics(judge);
+
+            String summary = metrics.judgeTokenSummary();
+            assertTrue(summary.contains("~"), summary);
+        }
+    }
+
+    // ===================================================================
+    // compactTokenSummary()
+    // ===================================================================
+
+    @Nested
+    class CompactTokenSummary {
+
+        @Test
+        void noData_emptySummary() {
+            assertEquals("", metrics.compactTokenSummary());
+        }
+
+        @Test
+        void actualCounts_shownWithArrowsAndSigma() {
+            metrics.recordTokenUsage(1000, 500, 0, 0);
+
+            String summary = metrics.compactTokenSummary();
+            assertTrue(summary.contains("\u21911,000"), summary);
+            assertTrue(summary.contains("\u2193500"), summary);
+            assertTrue(summary.contains("\u03a31,500"), summary);
+            assertFalse(summary.contains("compact"), summary);
+        }
+
+        @Test
+        void cachedInputIsIncludedInArrowSoDisplayedComponentsSumToTotal() {
+            metrics.recordTokenUsage(100, 50, 800, 100);
+            assertEquals("↑1,000 ↓50 Σ1,050", metrics.compactTokenSummary());
+            assertEquals(100, metrics.getInputTokens()); // billing category stays disjoint
+        }
+
+        @Test
+        void cacheOnlyUsageDoesNotDisplayZeroInput() {
+            metrics.recordTokenUsage(0, 0, 800, 100);
+            assertEquals("↑900 ↓0 Σ900", metrics.compactTokenSummary());
+        }
+
+        @Test
+        void compactionCount_included() {
+            metrics.recordCompaction(5000, 2500);
+
+            String summary = metrics.compactTokenSummary();
+            assertTrue(summary.contains("1 compact"), summary);
+        }
+
+        @Test
+        void estimatesUsed_whenNoActualCounts() {
+            metrics.recordUserTurn("a".repeat(400));
+            metrics.recordAssistantTurn("b".repeat(400), 10);
+
+            String summary = metrics.compactTokenSummary();
+            assertTrue(summary.startsWith("~"), summary);
+            assertTrue(summary.contains("est. tokens"), summary);
         }
     }
 
@@ -350,19 +647,19 @@ class ChatSessionMetricsTest {
         }
 
         @Test
-        void recordEscape_nullType_countedButNotTyped() {
+        void recordEscape_nullType_normalizedToUnknown() {
             metrics.recordEscape(null);
 
             assertEquals(1, metrics.getEscapeCount());
-            assertTrue(metrics.getEscapesByType().isEmpty());
+            assertEquals(1, metrics.getEscapesByType().get("unknown").get());
         }
 
         @Test
-        void recordEscape_blankType_countedButNotTyped() {
+        void recordEscape_blankType_normalizedToUnknown() {
             metrics.recordEscape("  ");
 
             assertEquals(1, metrics.getEscapeCount());
-            assertTrue(metrics.getEscapesByType().isEmpty());
+            assertEquals(1, metrics.getEscapesByType().get("unknown").get());
         }
 
         @Test
@@ -589,6 +886,7 @@ class ChatSessionMetricsTest {
             assertTrue(json.has("timing"));
             assertTrue(json.has("tools"));
             assertTrue(json.has("agentic"));
+            assertFalse(json.get("agentic").has("steps"));
 
             assertEquals("test-session-001", json.get("session").get("sessionId").asText());
         }
@@ -603,7 +901,6 @@ class ChatSessionMetricsTest {
             metrics.recordAssistantTurn("Hi there!", 500);
             metrics.recordTokenUsage(1000, 500, 200, 50);
             metrics.recordToolCall("Bash", false, 100);
-            metrics.recordAgenticStep();
             metrics.recordRagQuery(3);
             metrics.recordMessageQueued();
             metrics.recordTaskBackgrounded();
@@ -662,6 +959,44 @@ class ChatSessionMetricsTest {
             assertEquals(1, json.get("agentic").get("modelSwaps").asInt());
             assertEquals(200, json.get("agentic").get("thinkingTokens").asLong());
             assertEquals(1, json.get("agentic").get("subagentsSpawned").asInt());
+        }
+
+        @Test
+        void compactionDetails_serializedInAgenticSection() {
+            metrics.recordCompaction(50000, 25000);
+            metrics.recordCompaction(30000, 15000);
+
+            ObjectNode json = metrics.toJson(MAPPER);
+            var agentic = json.get("agentic");
+
+            assertEquals(2, agentic.get("compactions").asInt());
+            assertEquals(80000, agentic.get("compactionTokensBefore").asLong());
+            assertEquals(40000, agentic.get("compactionTokensAfter").asLong());
+            assertEquals(40000, agentic.get("tokensSavedByCompaction").asLong());
+            assertEquals(30000, agentic.get("lastCompactionBefore").asLong());
+            assertEquals(15000, agentic.get("lastCompactionAfter").asLong());
+        }
+
+        @Test
+        void judgeMetrics_serializedAsTopLevelSection() {
+            ChatSessionMetrics judge = new ChatSessionMetrics("judge-1");
+            judge.recordJudgeCall();
+            judge.recordTokenUsage(1000, 200, 0, 0);
+            metrics.setJudgeMetrics(judge);
+
+            ObjectNode json = metrics.toJson(MAPPER);
+
+            assertTrue(json.has("judge"));
+            assertEquals(1, json.get("judge").get("judgeCalls").asInt());
+            assertEquals(1000, json.get("judge").get("inputTokens").asLong());
+            assertEquals(200, json.get("judge").get("outputTokens").asLong());
+            assertEquals(1200, json.get("judge").get("totalTokens").asLong());
+        }
+
+        @Test
+        void noJudgeMetrics_judgeSectionOmitted() {
+            ObjectNode json = metrics.toJson(MAPPER);
+            assertFalse(json.has("judge"));
         }
 
         @Test

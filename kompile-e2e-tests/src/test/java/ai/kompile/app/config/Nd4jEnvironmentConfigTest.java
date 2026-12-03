@@ -99,13 +99,14 @@ class Nd4jEnvironmentConfigTest {
         }
 
         @Test void optimizerDefaults() {
+            // P5: tritonTf32 default changed false → true (TF32 enabled by default).
             var cfg = Nd4jEnvironmentConfig.defaults();
             assertTrue(cfg.optimizerEnabled());
             assertTrue(cfg.optimizerFp16());
             assertFalse(cfg.dspNoFreeze());
-            assertFalse(cfg.dspNoNativeDecode());
+            assertTrue(cfg.dspNoNativeDecode());
             assertFalse(cfg.tritonSkipKernels());
-            assertFalse(cfg.tritonTf32());
+            assertTrue(cfg.tritonTf32());
             assertFalse(cfg.cublasDisableWorkspace());
             assertFalse(cfg.opTiming());
         }
@@ -439,8 +440,8 @@ class Nd4jEnvironmentConfigTest {
             }
         }
 
-        @Test @DisplayName("Config propagates through VlmTestSubprocessArgs")
-        void configThroughVlmTestArgs() throws Exception {
+        @Test @DisplayName("Config propagates through PipelineServingSubprocessArgs")
+        void configThroughPipelineRuntimeArgs() throws Exception {
             var config = Nd4jEnvironmentConfig.builder()
                     .maxThreads(16)
                     .optimizerEnabled(true)
@@ -450,19 +451,22 @@ class Nd4jEnvironmentConfigTest {
             String configJson = MAPPER.writeValueAsString(
                     Nd4jEnvironmentConfig.defaults().merge(config));
 
-            var args = ai.kompile.app.subprocess.VlmTestSubprocessArgs.builder()
-                    .taskId("vlm-task")
-                    .filePath("/test.pdf")
-                    .modelId("gotocr2")
-                    .callbackBaseUrl("http://localhost:8080")
-                    .nd4jConfigJson(configJson)
-                    .build();
+            String pipelineDefinitionJson = MAPPER.writeValueAsString(
+                    java.util.Map.of(
+                            "pipelineId", "document-vlm",
+                            "nd4jConfigJson", configJson));
+            var args = new ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessArgs(
+                    pipelineDefinitionJson);
 
-            var tempFile = java.nio.file.Files.createTempFile("vlm-args-", ".json");
+            var tempFile = java.nio.file.Files.createTempFile("pipeline-args-", ".json");
             try {
-                args.toFile(tempFile);
-                var restored = ai.kompile.app.subprocess.VlmTestSubprocessArgs.fromFile(tempFile);
-                var restoredConfig = MAPPER.readValue(restored.nd4jConfigJson(), Nd4jEnvironmentConfig.class);
+                var written = args.writeToTempFile();
+                java.nio.file.Files.move(written, tempFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                var restored = ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessArgs.fromFile(tempFile);
+                assertEquals(pipelineDefinitionJson, restored.pipelineDefinitionJson());
+                var definition = MAPPER.readTree(restored.pipelineDefinitionJson());
+                var restoredConfig = MAPPER.readValue(
+                        definition.get("nd4jConfigJson").asText(), Nd4jEnvironmentConfig.class);
 
                 assertEquals(16, restoredConfig.maxThreads());
                 assertTrue(restoredConfig.optimizerEnabled());

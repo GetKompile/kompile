@@ -17,12 +17,14 @@
 package ai.kompile.crawl.graph;
 
 import ai.kompile.core.crawl.graph.UnifiedCrawlJob;
+import ai.kompile.core.graphrag.ExtractorUtils;
 import ai.kompile.core.graphrag.GraphConstants;
 import ai.kompile.core.graphrag.format.GraphExtractionSchema;
 import ai.kompile.knowledgegraph.domain.EdgeProvenance;
 import ai.kompile.knowledgegraph.domain.EdgeType;
 import ai.kompile.knowledgegraph.domain.GraphNode;
 import ai.kompile.knowledgegraph.domain.NodeLevel;
+import ai.kompile.knowledgegraph.domain.OccurredAtParser;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,6 +33,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -89,6 +92,7 @@ class RuleBasedDocumentGraphExtractor {
         Map<String, Optional<GraphNode>> docNodeCache = new HashMap<>();
         // Cross-document cache: same entity ID → same ENTITY node (avoids N+1 DB lookups)
         Map<String, Optional<GraphNode>> entityNodeCache = new HashMap<>();
+        List<KnowledgeGraphService.NodeUpdate> entityMergeUpdates = new ArrayList<>();
         // Pre-compute the CONTAINS label — constant for every document in this batch
         String containsLabel = graphPersistenceHelper.semanticRelationLabel(GraphConstants.REL_CONTAINS);
 
@@ -158,16 +162,20 @@ class RuleBasedDocumentGraphExtractor {
 
             try {
                 // Merge results from all matching extractors
-                List<GraphExtractionSchema.ExtractedEntity> allEntities = new ArrayList<>();
-                List<GraphExtractionSchema.ExtractedRelation> allRelations = new ArrayList<>();
+                Map<String, GraphExtractionSchema.ExtractedEntity> entityIndex = new LinkedHashMap<>();
+                Map<String, GraphExtractionSchema.ExtractedRelation> relationIndex = new LinkedHashMap<>();
                 for (ai.kompile.core.graphrag.DocumentGraphExtractor extractor : matchingExtractors) {
                     if (job != null && isCancelled(job)) {
                         return;
                     }
                     GraphExtractionSchema.ExtractionResult partial = extractor.extract(doc);
-                    allEntities.addAll(partial.entities());
-                    allRelations.addAll(partial.relations());
+                    partial.entities().forEach(entity -> ExtractorUtils.addEntity(entityIndex, entity));
+                    partial.relations().forEach(relation -> ExtractorUtils.addRelation(relationIndex, relation));
                 }
+                List<GraphExtractionSchema.ExtractedEntity> allEntities =
+                        new ArrayList<>(entityIndex.values());
+                List<GraphExtractionSchema.ExtractedRelation> allRelations =
+                        new ArrayList<>(relationIndex.values());
                 if (job != null && isCancelled(job)) {
                     return;
                 }
@@ -250,6 +258,12 @@ class RuleBasedDocumentGraphExtractor {
                     }
                 }
 
+                // Lift the extractor-stamped relation occurredAt onto the participating entity nodes
+                // so node-time consumers (EventLogExtractor orders events by GraphNode.getOccurredAt())
+                // have a real event time. ExtractedEntity carries no occurredAt field, so the earliest
+                // incident relation timestamp is the entity's best "when it appeared".
+                Map<String, String> entityOccurredAt = deriveEntityOccurredAt(result.relations());
+
                 Map<String, String> externalToNodeId = new HashMap<>();
                 for (var entity : result.entities()) {
                     if (job != null && isCancelled(job)) {
@@ -258,10 +272,19 @@ class RuleBasedDocumentGraphExtractor {
                     try {
                         String entityType = graphPersistenceHelper.safeEntityType(entity.type());
                         Map<String, Object> entityMeta = new LinkedHashMap<>();
-                        entityMeta.put("entity_type", entity.type());
+                        entityMeta.put("entity_type", entityType);
                         entityMeta.put(GraphConstants.META_SOURCE, jobId);
                         if (sourcePath != null) entityMeta.put(GraphConstants.META_SOURCE_PATH, sourcePath);
                         if (entity.properties() != null) entityMeta.putAll(entity.properties());
+                        // putIfAbsent: an extractor-provided entity occurredAt wins over the derived one.
+                        String derivedOccurredAt = entityOccurredAt.get(entity.id());
+                        if (derivedOccurredAt != null) {
+                            entityMeta.putIfAbsent("occurredAt", derivedOccurredAt);
+                        }
+                        // Re-assert after properties merge so LLM can't overwrite with a junk value.
+                        entityMeta.put("entity_type", entityType);
+                        CrawlGraphProcessMetadata.normalizeEntityMetadata(entityMeta, entityType, jobId, sourcePath,
+                                entity.id());
 
                         final Long eFsId = factSheetId;
                         GraphNode node;
@@ -269,14 +292,10 @@ class RuleBasedDocumentGraphExtractor {
                                 eid -> knowledgeGraphService.getNodeByExternalId(eid, NodeLevel.ENTITY, eFsId));
                         if (existing.isPresent()) {
                             node = existing.get();
-                            // Merge properties from additional extractors into existing node
+                            // Merge properties from additional extractors into existing nodes in batches.
                             if (entity.properties() != null && !entity.properties().isEmpty()) {
-                                try {
-                                    knowledgeGraphService.updateNode(node.getNodeId(), null, null, entityMeta);
-                                } catch (Exception mergeEx) {
-                                    log.debug("[Job {}] Failed to merge properties into existing entity '{}': {}",
-                                            jobId, entity.name(), mergeEx.getMessage());
-                                }
+                                entityMergeUpdates.add(new KnowledgeGraphService.NodeUpdate(
+                                        node.getNodeId(), null, null, entityMeta));
                             }
                         } else {
                             node = knowledgeGraphService.createNode(NodeLevel.ENTITY, entity.id(),
@@ -344,6 +363,10 @@ class RuleBasedDocumentGraphExtractor {
             }
         }
 
+        if (!entityMergeUpdates.isEmpty()) {
+            flushEntityMergeUpdates(jobId, entityMergeUpdates);
+        }
+
         if ((job == null || !isCancelled(job)) && (entitiesExtracted > 0 || relationsExtracted > 0)) {
             if (job != null) {
                 job.getEntitiesExtracted().addAndGet(entitiesExtracted);
@@ -354,15 +377,83 @@ class RuleBasedDocumentGraphExtractor {
         }
     }
 
-    private boolean isCancelled(UnifiedCrawlJob job) {
-        if (job.getStatus().get() == UnifiedCrawlJob.Status.CANCELLED) {
-            job.setCompletedAt(Instant.now());
-            return true;
+    private void flushEntityMergeUpdates(String jobId, List<KnowledgeGraphService.NodeUpdate> updates) {
+        if (updates.isEmpty()) {
+            return;
         }
-        return false;
+        int batchSize = updates.size();
+        try {
+            graphPersistenceHelper.updateNodesInBoundedBatches(updates);
+            updates.clear();
+        } catch (Exception e) {
+            String message = "Failed to flush " + batchSize + " entity metadata merge update(s): " + e.getMessage();
+            log.warn("[Job {}] {}", jobId, message, e);
+            throw new IllegalStateException(message, e);
+        }
+    }
+
+    private boolean isCancelled(UnifiedCrawlJob job) {
+        return job != null && job.isCancellationRequested();
     }
 
     private Long jobFactSheetId(UnifiedCrawlJob job) {
         return job != null && job.getRequest() != null ? job.getRequest().getFactSheetId() : null;
+    }
+
+    /**
+     * Maps entity id → earliest occurredAt (raw string) across the relations that reference each
+     * entity. Extractors stamp occurredAt on relation properties (or the {@code ExtractedRelation}
+     * field); this lifts it onto the participating entity nodes. Earliest wins so an entity's event
+     * time reflects when it first appears. Raw strings are kept (not reformatted) so the store parses
+     * them with the same {@link OccurredAtParser} used everywhere else.
+     */
+    private Map<String, String> deriveEntityOccurredAt(
+            List<GraphExtractionSchema.ExtractedRelation> relations) {
+        if (relations == null || relations.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> earliestRaw = new HashMap<>();
+        Map<String, LocalDateTime> earliestParsed = new HashMap<>();
+        for (var rel : relations) {
+            String raw = relationOccurredAt(rel);
+            if (raw == null) {
+                continue;
+            }
+            LocalDateTime parsed = OccurredAtParser.parse(raw);
+            if (parsed == null) {
+                continue;
+            }
+            accumulateEarliest(earliestRaw, earliestParsed, rel.source(), raw, parsed);
+            accumulateEarliest(earliestRaw, earliestParsed, rel.target(), raw, parsed);
+        }
+        return earliestRaw;
+    }
+
+    private void accumulateEarliest(Map<String, String> earliestRaw,
+                                    Map<String, LocalDateTime> earliestParsed,
+                                    String entityId, String raw, LocalDateTime parsed) {
+        if (entityId == null) {
+            return;
+        }
+        LocalDateTime current = earliestParsed.get(entityId);
+        if (current == null || parsed.isBefore(current)) {
+            earliestParsed.put(entityId, parsed);
+            earliestRaw.put(entityId, raw);
+        }
+    }
+
+    /** The relation's occurredAt from the typed field, falling back to the flattened property. */
+    private static String relationOccurredAt(GraphExtractionSchema.ExtractedRelation rel) {
+        if (rel.occurredAt() != null && !rel.occurredAt().isBlank()) {
+            return rel.occurredAt();
+        }
+        Map<String, String> props = rel.properties();
+        if (props != null) {
+            String v = props.get("occurredAt");
+            if (v != null && !v.isBlank()) {
+                return v;
+            }
+        }
+        return null;
     }
 }

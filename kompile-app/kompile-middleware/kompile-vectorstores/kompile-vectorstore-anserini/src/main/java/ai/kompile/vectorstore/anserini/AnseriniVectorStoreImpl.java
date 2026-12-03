@@ -38,12 +38,19 @@ import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.IndexNotFoundException;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.util.Bits;
 import ai.kompile.vectorstore.anserini.util.NativeCompatibleDirectoryFactory;
 import org.apache.lucene.store.Directory;
@@ -55,6 +62,7 @@ import ai.kompile.core.embeddings.EmbeddingModel;
 import org.springframework.beans.factory.DisposableBean;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.StringUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.Closeable;
@@ -66,11 +74,26 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+import ai.kompile.utils.inference.InferenceBatchPlanner;
 import org.apache.lucene.index.IndexableField;
 
 /**
@@ -92,6 +115,48 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
     // Static ObjectMapper for JSON serialization - reuse to avoid per-document
     // allocation overhead
     private static final ObjectMapper OBJECT_MAPPER = JsonUtils.standardMapper();
+    private static final String EXACT_METADATA_PREFIX = "metadata_exact_";
+    private static final Set<String> EXACT_METADATA_FIELDS = Set.of(
+            "type", "graphId", "sourceNodeId", "targetNodeId", "bidirectional");
+
+    private static float[] toHostFloatVector(INDArray array) {
+        if (array == null || array.isEmpty()) {
+            return new float[0];
+        }
+        long length = array.length();
+        if (length > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("INDArray too large to materialize as float[]: " + length);
+        }
+        if (array.elementWiseStride() == 1) {
+            return array.data().getFloatsAt(array.offset(), (int) length);
+        }
+        INDArray copy = null;
+        try {
+            copy = array.dup('c');
+            return copy.data().getFloatsAt(copy.offset(), (int) length);
+        } finally {
+            if (copy != null && !copy.wasClosed()) {
+                copy.close();
+            }
+        }
+    }
+
+    private static float[] toHostFloatMatrix(INDArray array, int rows, int cols) {
+        int length = Math.multiplyExact(rows, cols);
+        if (array.ordering() == 'c' && !array.isView()
+                && array.stride(0) == cols && array.stride(1) == 1) {
+            return array.data().getFloatsAt(array.offset(), length);
+        }
+        INDArray copy = null;
+        try {
+            copy = array.dup('c');
+            return copy.data().getFloatsAt(copy.offset(), length);
+        } finally {
+            if (copy != null && !copy.wasClosed()) {
+                copy.close();
+            }
+        }
+    }
 
     /**
      * JVM-unique suffix to prevent lock conflicts between concurrent instances.
@@ -115,6 +180,119 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
     private volatile boolean usingFallbackIndex = false;
     private final AtomicBoolean destroyed = new AtomicBoolean(false);
     private Thread shutdownHook;
+
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // NO-OP EMBEDDING GUARD
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // When the graph-matrix subprocess (WS7) is wired with NoOpEmbeddingModelImpl
+    // (because it intentionally has no real embedding model — it only reads stored
+    // vectors and receives query vectors), every async embed task returns an empty
+    // INDArray.  That triggers the "consecutive empty results — appears down" heuristic
+    // hundreds of times per crawl, spamming the log and wasting thread cycles.
+    //
+    // Fix: detect the no-op model at construction time, set this flag, and skip the
+    // async embed path entirely on writes.  The store operates in "read/stored-vector
+    // mode": documents are persisted to the Lucene index without computed embeddings,
+    // which is correct for the graph subprocess (it only needs document storage and
+    // BM25-style retrieval, never vector similarity on freshly indexed nodes).
+    //
+    // The "appears down" heuristic is NOT removed — it remains a valid safety net for
+    // a genuinely dead real embedding subprocess.  It is simply never triggered here.
+    //
+    // The main app (with AnseriniEmbeddingModelImpl) is unaffected: that bean is NOT a
+    // NoOpEmbeddingModelImpl, so this flag stays false and the normal async-embed path
+    // runs unchanged.
+    private volatile boolean embeddingDisabled = false;
+
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // ASYNC EMBEDDING POOL
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // Background pool for async embedding dispatch. Size configurable via
+    // -Dkompile.vectorstore.async.threads (default 2). Fixed pool naturally serializes
+    // embedding subprocess calls so the subprocess minibatch caps are respected.
+    private static final int DEFAULT_ASYNC_THREADS = 2;
+    private static final int DEFAULT_ASYNC_MAX_PENDING = 500;
+    // Memory-bounded backpressure: cap the HEAP held by buffered (not-yet-written) documents.
+    // Item count alone does NOT bound memory — content-heavy nodes (table/cell text) can hold
+    // multiple GB at 500 items and OOM the graph-matrix subprocess (observed: 8094 → 34g/32g).
+    // Default 512 MiB; override via -Dkompile.vectorstore.async.maxPendingBytes.
+    private static final long DEFAULT_ASYNC_MAX_PENDING_BYTES = 512L * 1024 * 1024;
+    private ExecutorService asyncEmbedPool;
+    // Tracks in-flight futures for barrier + backpressure.
+    private final CopyOnWriteArrayList<CompletableFuture<Void>> pendingFutures = new CopyOnWriteArrayList<>();
+    private final AtomicInteger pendingCount = new AtomicInteger(0);
+    // Document ids reserved for async embedding but not yet committed. Prevents concurrent re-embedding
+    // of the same stable chunk id while the first task is still queued or running.
+    private final Set<String> pendingEmbedIds = ConcurrentHashMap.newKeySet();
+    // Approximate heap bytes of buffered documents awaiting async embed+write (UTF-16 text estimate).
+    private final AtomicLong pendingBytes = new AtomicLong(0L);
+
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // DOCUMENT COALESCER  (FIX 1 — kill the batch-of-1)
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // When callers add one node at a time (addNode → saveNode → add([1 doc])), each
+    // arrives at dispatchAsyncEmbed as a 1-element list.  A 1-element list becomes a
+    // 1-row embedding batch: one full BERT forward pass per node (~2 s on CPU).
+    //
+    // The coalescer buffers small incoming batches for up to COALESCE_IDLE_WAIT_MS (500 ms
+    // of idle — i.e. no new doc arriving) or until COALESCE_MIN_BATCH (32) docs accumulate,
+    // then flushes them all as one async embed task so InferenceBatchPlanner sees a real
+    // batch (up to maxRows=64).  Batches that are already ≥ COALESCE_MIN_BATCH bypass the
+    // coalescer entirely.
+    //
+    // DEBOUNCE (FIX 1b): each new doc arrival CANCELS and reschedules the pending timer so
+    // the window resets on every arrival.  This means a burst of single-node adds that arrive
+    // every ~100 ms (due to graph-subprocess RPC latency between addNode calls) will
+    // accumulate until 500 ms of silence — fusing many single-doc dispatches into one real
+    // batch.  A hard-cap timer (COALESCE_HARD_MAX_WAIT_MS = 4000 ms from first doc in the
+    // batch) prevents starvation when adds arrive without pause.
+    //
+    // pendingBytes is incremented immediately when docs enter the coalescer (so the
+    // memory-backpressure gate in dispatchAsyncEmbed counts buffered docs).
+    // pendingCount + CompletableFuture tracking happen at flush time (when the async
+    // task is submitted), consistent with the large-batch fast path.
+    //
+    // awaitPendingEmbeddings() force-flushes the coalescer before blocking so the
+    // barrier never misses docs sitting in the buffer.
+
+    /** Per-doc entry in the coalescer queue — holds the doc and its pre-computed byte estimate. */
+    private record DocEntry(org.springframework.ai.document.Document doc, long bytes) {}
+
+    private static final int DEFAULT_COALESCE_MIN_BATCH = 32;
+    /** Idle-window for the debounce flush: timer resets on every new doc arrival.
+     *  Set long enough to span the graph-subprocess RPC latency between single-node adds.
+     *  Configurable via {@code -Dkompile.vectorstore.coalesce.maxWaitMs}. */
+    private static final long DEFAULT_COALESCE_IDLE_WAIT_MS = 500L;
+    /** Hard cap: force-flush this many ms after the FIRST doc entered the current batch,
+     *  regardless of whether new docs keep arriving.
+     *  Configurable via {@code -Dkompile.vectorstore.coalesce.hardMaxWaitMs}. */
+    private static final long DEFAULT_COALESCE_HARD_MAX_WAIT_MS = 4000L;
+
+    private final LinkedBlockingDeque<DocEntry> coalescerQueue = new LinkedBlockingDeque<>();
+    // pendingBytes for docs currently sitting in the coalescer buffer (counted against maxPendingBytes).
+    private final AtomicLong coalescerBytes = new AtomicLong(0L);
+    // Monotonic nanosecond timestamp of the first doc that entered the current coalescer batch.
+    // 0 means the queue is empty / no batch in progress.
+    private final AtomicLong coalescerBatchStartNs = new AtomicLong(0L);
+    // Single-thread scheduler for the time-based coalescer flush.
+    private ScheduledExecutorService coalescerScheduler;
+    // Holds the currently-pending debounce flush task; replaced on every new doc arrival.
+    private final AtomicReference<ScheduledFuture<?>> pendingCoalescerFlush = new AtomicReference<>();
+
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // FAIL-FAST COUNTER  (FIX 3 — 8094 cascade resilience)
+    // ═══════════════════════════════════════════════════════════════════════════════
+    // Tracks consecutive embed-empty results inside embedAndWriteToLucene.  When the
+    // embedding subprocess is dead, every batch returns an empty matrix; without a
+    // circuit-breaker the async tasks hold their doc references until each one times out,
+    // pinning potentially hundreds of MB in 8094's heap.  The default is deliberately 1:
+    // an empty embedding matrix is not a valid partial result, and callers that want a
+    // softer policy can raise kompile.vectorstore.async.maxConsecutiveEmbedEmpty.
+    private final AtomicInteger consecutiveEmbedEmpty = new AtomicInteger(0);
+    private static final int MAX_CONSECUTIVE_EMBED_EMPTY =
+            Integer.getInteger("kompile.vectorstore.async.maxConsecutiveEmbedEmpty", 1);
+    private static final int MAX_SINGLE_ITEM_EMBED_RECOVERY =
+            Integer.getInteger("kompile.vectorstore.async.maxSingleItemRecovery", 16);
 
     // PERFORMANCE: Track if searcher needs refresh (lazy refresh pattern)
     // Instead of refreshing searcher after every commit (expensive: 5-50ms each),
@@ -154,6 +332,27 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
         this.properties = properties;
         this.embeddingModel = embeddingModel;
         this.rerankerService = rerankerService;
+        // Detect a model that cannot embed (e.g. the NoOp fallback wired in the graph-matrix
+        // subprocess) at construction time so the async-embed path is bypassed permanently.
+        // Uses the EmbeddingModel.canEmbed() contract rather than `instanceof NoOpEmbeddingModelImpl`
+        // because the injected bean can be a Spring AOP/CGLIB proxy — instanceof against the concrete
+        // class fails through a proxy, whereas canEmbed() is delegated to the target. See field comment.
+        if (embeddingModel == null || !embeddingModel.canEmbed()) {
+            this.embeddingDisabled = true;
+            log.info("Embedding model is no-op — vector store operating in read/stored-vector mode; "
+                    + "documents will be stored without computed embeddings (graph subprocess mode)");
+        }
+        int asyncThreads = Integer.getInteger("kompile.vectorstore.async.threads", DEFAULT_ASYNC_THREADS);
+        this.asyncEmbedPool = Executors.newFixedThreadPool(asyncThreads, r -> {
+            Thread t = new Thread(r, "anserini-async-embed-" + System.nanoTime() % 1000);
+            t.setDaemon(true);
+            return t;
+        });
+        this.coalescerScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "anserini-coalescer-flush");
+            t.setDaemon(true);
+            return t;
+        });
 
         // CRITICAL FIX: Always ensure path uniqueness per JVM instance
         // Previous versions relied on Spring placeholders like ${random.uuid} which may
@@ -273,7 +472,7 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                 this.directory = NativeCompatibleDirectoryFactory.open(path, NoLockFactory.INSTANCE);
                 initializeIndexWriter();
                 log.info("Successfully opened index on attempt {}", attempt);
-                return; // Success!
+                return;
             } catch (IOException e) {
                 // Catch all IOExceptions (including LockObtainFailedException) to ensure
                 // fallback triggers
@@ -522,13 +721,29 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
         }
 
         if (embeddings != null && embeddings.size() != documents.size()) {
-            log.warn("Pre-computed embeddings size ({}) does not match documents size ({}). " +
-                    "Will generate embeddings using configured EmbeddingModel.",
+            log.warn("Pre-computed embeddings size ({}) does not match documents size ({}). "
+                    + "Will generate embeddings asynchronously.",
                     embeddings.size(), documents.size());
+            embeddings = null;
         }
 
+        // Fast path: pre-computed embeddings supplied — write to Lucene synchronously.
+        if (embeddings != null && !embeddings.isEmpty()) {
+            return addWithPrecomputedListEmbeddings(documents, embeddings);
+        }
+
+        // Slow path: embeddings must be generated — dispatch to background pool so the
+        // caller (e.g. GRAPH_PREP node persistence) is not blocked for minutes.
+        return dispatchAsyncEmbed(documents);
+    }
+
+    /**
+     * Synchronous write path used when pre-computed {@code List<List<Float>>} embeddings are supplied.
+     * No embedding is performed here; the embeddings are converted and written directly to Lucene.
+     */
+    private int addWithPrecomputedListEmbeddings(List<org.springframework.ai.document.Document> documents,
+            List<List<Float>> embeddings) {
         synchronized (writerLock) {
-            // Check if we're shutting down
             if (shuttingDown) {
                 log.info("VectorStore is shutting down, skipping document addition");
                 return 0;
@@ -538,163 +753,578 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
             int skippedCount = 0;
             boolean interrupted = false;
 
-            // PERFORMANCE: Generate all embeddings in bulk if not pre-computed
-            float[][] bulkEmbeddings = null;
-            if (embeddings == null || embeddings.isEmpty()) {
-                log.debug("Generating bulk embeddings for {} documents", documents.size());
-                try {
-                    // Extract text from all documents
-                    List<String> texts = new ArrayList<>(documents.size());
-                    for (org.springframework.ai.document.Document doc : documents) {
-                        texts.add(doc.getText() != null ? doc.getText() : "");
-                    }
-
-                    // Bulk embed all texts at once - much more efficient
-                    org.nd4j.linalg.api.ndarray.INDArray embeddingMatrix = null;
-                    try {
-                        // Use the Spring AI adapter's embed method which accepts List<String>
-                        if (embeddingModel instanceof ai.kompile.core.embeddings.EmbeddingModel) {
-                            embeddingMatrix = ((ai.kompile.core.embeddings.EmbeddingModel) embeddingModel).embed(texts);
-                        } else {
-                            // Fallback to per-document embedding for Spring AI models
-                            log.debug("Using per-document embedding (non-Kompile embedding model)");
-                        }
-
-                        if (embeddingMatrix != null && !embeddingMatrix.isEmpty()) {
-                            // PERFORMANCE OPTIMIZATION: Extract all embeddings at once without creating
-                            // temporary INDArray views for each row. This avoids N allocations and closes.
-                            //
-                            // Before: N getRow() + N toFloatVector() + N close() = O(N) allocations
-                            // After: 1 toFloatMatrix() = O(1) allocation
-                            //
-                            // For 1000 documents, this saves ~1000 INDArray allocations (~100-500ms)
-                            int numRows = (int) embeddingMatrix.rows();
-                            int numCols = (int) embeddingMatrix.columns();
-                            bulkEmbeddings = new float[numRows][];
-
-                            // Get all data as a single float array and partition it
-                            float[] flatData = embeddingMatrix.data().asFloat();
-                            for (int i = 0; i < numRows; i++) {
-                                bulkEmbeddings[i] = new float[numCols];
-                                System.arraycopy(flatData, i * numCols, bulkEmbeddings[i], 0, numCols);
-                            }
-                            log.debug("Generated {} bulk embeddings (optimized extraction)", bulkEmbeddings.length);
-                        }
-                    } finally {
-                        if (embeddingMatrix != null && !embeddingMatrix.wasClosed()) {
-                            try {
-                                embeddingMatrix.close();
-                            } catch (Exception e) {
-                                log.warn("Failed to close bulk embedding matrix: {}", e.getMessage());
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    log.warn("Bulk embedding failed, falling back to per-document: {}", e.getMessage());
-                    bulkEmbeddings = null;
-                }
-            }
-
             try {
                 for (int i = 0; i < documents.size(); i++) {
-                    // Check for interrupt before processing each document
                     if (Thread.currentThread().isInterrupted()) {
-                        log.info("Document addition interrupted after processing {} documents", addedCount);
                         interrupted = true;
                         break;
                     }
-
                     org.springframework.ai.document.Document springAiDoc = documents.get(i);
-
-                    // Use embeddings in priority order: pre-computed List > bulk-generated >
-                    // individual
                     float[] embedding = null;
-
-                    // 1. Try pre-computed List<Float> embeddings
-                    if (embeddings != null && i < embeddings.size() && embeddings.get(i) != null) {
+                    if (i < embeddings.size() && embeddings.get(i) != null) {
                         List<Float> embeddingList = embeddings.get(i);
                         embedding = new float[embeddingList.size()];
                         for (int j = 0; j < embeddingList.size(); j++) {
                             embedding[j] = embeddingList.get(j);
                         }
                     }
-                    // 2. Try bulk-generated embeddings
-                    else if (bulkEmbeddings != null && i < bulkEmbeddings.length && bulkEmbeddings[i] != null) {
-                        embedding = bulkEmbeddings[i];
-                    }
-                    // 3. Generate individually (fallback)
-                    else {
-                        try {
-                            embedding = embeddingModel.embed(springAiDoc.getText()).toFloatVector();
-                        } catch (NullPointerException e) {
-                            log.warn("Native pointer error during embedding generation for document {}, skipping: {}",
-                                    springAiDoc.getId(), e.getMessage());
-                            embedding = null;
-                        } catch (RuntimeException e) {
-                            log.warn("Runtime error during embedding generation for document {}, skipping: {}",
-                                    springAiDoc.getId(), e.getMessage());
-                            embedding = null;
-                        }
-                    }
-
-                    // Skip documents with empty embeddings (can happen during shutdown/interrupt)
                     if (embedding == null || embedding.length == 0) {
-                        log.debug("Skipping document {} with empty embedding (likely due to interrupt)",
-                                springAiDoc.getId());
                         skippedCount++;
                         continue;
                     }
-
-                    Document luceneDoc = createLuceneDocument(springAiDoc, embedding);
-                    indexWriter.addDocument(luceneDoc);
-                    addedCount++;
-                }
-
-                // Only commit if we weren't interrupted and not shutting down
-                if (!interrupted && !shuttingDown && !Thread.currentThread().isInterrupted()) {
                     try {
-                        indexWriter.commit();
-
-                        if (skippedCount > 0) {
-                            log.info(
-                                    "Added {} documents to Anserini VectorStore, skipped {} documents with empty embeddings",
-                                    addedCount, skippedCount);
-                        } else {
-                            log.info("Successfully added {} documents to Anserini VectorStore", addedCount);
-                        }
-
-                        // PERFORMANCE: Mark searcher as needing refresh instead of refreshing now.
-                        // The searcher will be lazily refreshed on the next search operation.
-                        // This eliminates 5-50ms overhead per batch during bulk indexing.
-                        searcherNeedsRefresh = true;
-                    } catch (Exception e) {
-                        // IndexWriter might be closed during shutdown
-                        if (shuttingDown || Thread.currentThread().isInterrupted()) {
-                            log.info("Skipping commit during shutdown, added {} documents before interruption",
-                                    addedCount);
-                        } else {
-                            throw e;
-                        }
+                        writeLuceneDocument(springAiDoc, embedding);
+                        addedCount++;
+                    } catch (IllegalArgumentException e) {
+                        skippedCount++;
+                        log.warn("Skipping document {} with invalid precomputed embedding: {}",
+                                springAiDoc.getId(), e.getMessage());
                     }
-                } else {
-                    log.info(
-                            "Skipping commit due to interrupt or shutdown, {} documents were added to IndexWriter but not committed",
-                            addedCount);
                 }
 
+                if (!interrupted && !shuttingDown && !Thread.currentThread().isInterrupted()) {
+                    indexWriter.commit();
+                    searcherNeedsRefresh = true;
+                    log.info("Added {} documents (skipped {}) to Anserini VectorStore (pre-computed embeddings)",
+                            addedCount, skippedCount);
+                }
             } catch (IOException e) {
-                // Check if this is due to shutdown
-                if (shuttingDown || Thread.currentThread().isInterrupted()) {
-                    log.info("IndexWriter operation interrupted during shutdown after adding {} documents", addedCount);
-                } else {
+                if (!shuttingDown && !Thread.currentThread().isInterrupted()) {
                     log.error("Error adding documents to Anserini VectorStore", e);
                     throw new RuntimeException("Failed to add documents to Anserini VectorStore", e);
                 }
             }
-
-            // Return the actual count of documents persisted (committed to the index)
             return addedCount;
         }
+    }
+
+    /**
+     * Dispatches async embedding for documents whose embeddings have not yet been computed.
+     *
+     * <p>Backpressure: if buffered bytes reach the cap
+     * ({@code kompile.vectorstore.async.maxPendingBytes}, default 512 MiB) OR the in-flight
+     * task count reaches {@code maxPending} (default 500), this method blocks until the queue
+     * drains below the cap before accepting new documents.</p>
+     *
+     * <p>Coalescing (FIX 1): batches smaller than {@code kompile.vectorstore.coalesce.minBatch}
+     * (default 32) are held in the coalescer queue for up to
+     * {@code kompile.vectorstore.coalesce.maxWaitMs} (default 50 ms) so that rapid single-node
+     * saves from {@code addNode()} are fused into real batches before reaching the embedding
+     * subprocess, preventing the pathological 1-text-per-request pattern.</p>
+     *
+     * @return Optimistic count ({@code documents.size()}); actual count is resolved in the future.
+     */
+    private int dispatchAsyncEmbed(List<org.springframework.ai.document.Document> documents) {
+        if (shuttingDown) return 0;
+        // No-op model: skip the async embed pipeline entirely so the "consecutive empty
+        // results — appears down" heuristic is never triggered.  Documents are already
+        // written without embeddings when pre-computed embeddings are absent; that is the
+        // correct and intentional state for graph-subprocess read-only-vector mode.
+        if (embeddingDisabled) {
+            log.debug("Async embed skipped for {} document(s) — embedding is disabled (no-op model)", documents.size());
+            return 0;
+        }
+
+        documents = filterDocumentsNeedingEmbedding(documents);
+        if (documents.isEmpty()) {
+            return 0;
+        }
+
+        int maxPending = Integer.getInteger("kompile.vectorstore.async.maxPending", DEFAULT_ASYNC_MAX_PENDING);
+        long maxPendingBytes = Long.getLong("kompile.vectorstore.async.maxPendingBytes", DEFAULT_ASYNC_MAX_PENDING_BYTES);
+        int coalescerMinBatch = Integer.getInteger("kompile.vectorstore.coalesce.minBatch", DEFAULT_COALESCE_MIN_BATCH);
+
+        // Approximate heap footprint of this batch's text (UTF-16 ≈ 2 bytes/char + per-doc overhead).
+        long batchBytes = 0L;
+        for (org.springframework.ai.document.Document d : documents) {
+            String t = d.getText();
+            batchBytes += (t != null ? (long) t.length() * 2L : 0L) + 256L;
+        }
+
+        // Backpressure: block until BOTH in-flight count AND buffered bytes drop below their caps.
+        // pendingBytes covers both the async pool queue AND the coalescer buffer.
+        // The MEMORY bound is primary — content-heavy nodes blow item-count budgets and OOM'd 8094.
+        while ((pendingCount.get() >= maxPending || pendingBytes.get() >= maxPendingBytes) && !shuttingDown) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return 0;
+            }
+        }
+        if (shuttingDown) return 0;
+
+        // COALESCER PATH: small batches go into the buffer; flush fires when the buffer is
+        // large enough or the timer expires.  Large batches skip the coalescer entirely so
+        // they are processed without artificial delay.
+        if (documents.size() < coalescerMinBatch) {
+            // Account for these bytes in pendingBytes immediately so backpressure remains accurate
+            // while docs sit in the coalescer buffer.
+            pendingBytes.addAndGet(batchBytes);
+            coalescerBytes.addAndGet(batchBytes);
+            for (org.springframework.ai.document.Document doc : documents) {
+                String t = doc.getText();
+                long docBytes = (t != null ? (long) t.length() * 2L : 0L) + 256L;
+                coalescerQueue.add(new DocEntry(doc, docBytes));
+            }
+            // Stamp batch start on the first doc entering an empty coalescer so the
+            // hard-cap timer knows when this batch began.
+            coalescerBatchStartNs.compareAndSet(0L, System.nanoTime());
+            // Flush immediately if the coalescer has reached the minimum batch size;
+            // otherwise schedule a debounce flush so a burst of isolated-node adds can fuse.
+            if (coalescerQueue.size() >= coalescerMinBatch) {
+                flushCoalescer();
+            } else {
+                scheduleCoalescerFlush();
+            }
+            return documents.size();
+        }
+
+        // FAST PATH: large batch — submit directly without coalescer delay.
+        pendingBytes.addAndGet(batchBytes);
+        submitEmbedTask(new ArrayList<>(documents), batchBytes, maxPending);
+        return documents.size();
+    }
+
+    private List<org.springframework.ai.document.Document> filterDocumentsNeedingEmbedding(
+            List<org.springframework.ai.document.Document> documents) {
+        if (!Boolean.getBoolean("kompile.vectorstore.disableSkipExistingIds") && !documents.isEmpty()) {
+            List<org.springframework.ai.document.Document> reserved = new ArrayList<>(documents.size());
+            Set<String> idsToCheck = new HashSet<>();
+            int pendingSkipped = 0;
+            for (org.springframework.ai.document.Document doc : documents) {
+                String id = normalizeDocumentId(doc);
+                if (id == null) {
+                    reserved.add(doc);
+                    continue;
+                }
+                if (!pendingEmbedIds.add(id)) {
+                    pendingSkipped++;
+                    continue;
+                }
+                idsToCheck.add(id);
+                reserved.add(doc);
+            }
+
+            Set<String> existingIds = findExistingDocumentIds(idsToCheck);
+            if (!existingIds.isEmpty()) {
+                reserved.removeIf(doc -> {
+                    String id = normalizeDocumentId(doc);
+                    if (id != null && existingIds.contains(id)) {
+                        pendingEmbedIds.remove(id);
+                        return true;
+                    }
+                    return false;
+                });
+            }
+
+            int skipped = documents.size() - reserved.size();
+            if (skipped > 0) {
+                log.info("Async embed: skipped {} already indexed or pending document(s); queued {} for embedding",
+                        skipped, reserved.size());
+            } else if (pendingSkipped > 0) {
+                log.debug("Async embed: skipped {} pending duplicate document(s)", pendingSkipped);
+            }
+            return reserved;
+        }
+        return documents;
+    }
+
+    private Set<String> findExistingDocumentIds(Set<String> candidateIds) {
+        if (candidateIds == null || candidateIds.isEmpty() || !isIndexPopulated()) {
+            return Collections.emptySet();
+        }
+        Set<String> existing = new HashSet<>();
+        synchronized (readerLock) {
+            try {
+                IndexReader reader = getCachedReader();
+                IndexSearcher idSearcher = new IndexSearcher(reader);
+                for (String id : candidateIds) {
+                    if (idSearcher.search(new TermQuery(new Term("id", id)), 1).scoreDocs.length > 0) {
+                        existing.add(id);
+                    }
+                }
+            } catch (IndexNotFoundException e) {
+                return Collections.emptySet();
+            } catch (IOException e) {
+                log.warn("Async embed: failed checking existing document ids: {}", e.getMessage());
+                return Collections.emptySet();
+            }
+        }
+        return existing;
+    }
+
+    private void releasePendingEmbedIds(List<org.springframework.ai.document.Document> documents) {
+        if (documents == null || documents.isEmpty()) {
+            return;
+        }
+        for (org.springframework.ai.document.Document doc : documents) {
+            String id = normalizeDocumentId(doc);
+            if (id != null) {
+                pendingEmbedIds.remove(id);
+            }
+        }
+    }
+
+    private static String normalizeDocumentId(org.springframework.ai.document.Document doc) {
+        if (doc == null || doc.getId() == null || doc.getId().isBlank()) {
+            return null;
+        }
+        return doc.getId();
+    }
+
+    /**
+     * Schedules (or reschedules) the debounce-flush timer for the coalescer.
+     *
+     * <p><b>Debounce (sliding-window) behaviour</b>: every new doc arrival cancels any
+     * existing pending timer and installs a fresh one with the idle-wait delay.  This
+     * means a burst of single-node adds separated by {@literal <} idleWaitMs each will
+     * accumulate in the coalescer queue until the burst goes quiet for idleWaitMs — then
+     * the whole accumulated batch is submitted as one embed task.</p>
+     *
+     * <p><b>Hard cap</b>: if the first doc in the current batch arrived more than
+     * hardMaxWaitMs ago (configurable, default 4 s), the coalescer is flushed immediately
+     * regardless of idle time to prevent starvation under continuous load.</p>
+     *
+     * <p>Idle window: {@code -Dkompile.vectorstore.coalesce.maxWaitMs} (default 500 ms)<br>
+     * Hard cap: {@code -Dkompile.vectorstore.coalesce.hardMaxWaitMs} (default 4000 ms)</p>
+     */
+    private void scheduleCoalescerFlush() {
+        if (shuttingDown || coalescerScheduler == null || coalescerScheduler.isShutdown()) return;
+        long idleMs = Long.getLong("kompile.vectorstore.coalesce.maxWaitMs",     DEFAULT_COALESCE_IDLE_WAIT_MS);
+        long capMs  = Long.getLong("kompile.vectorstore.coalesce.hardMaxWaitMs", DEFAULT_COALESCE_HARD_MAX_WAIT_MS);
+
+        // Check hard cap: if the batch has been open longer than capMs, flush now.
+        long batchStart = coalescerBatchStartNs.get();
+        if (batchStart > 0) {
+            long elapsedMs = (System.nanoTime() - batchStart) / 1_000_000L;
+            if (elapsedMs >= capMs) {
+                ScheduledFuture<?> old = pendingCoalescerFlush.getAndSet(null);
+                if (old != null) old.cancel(false);
+                coalescerBatchStartNs.set(0L);
+                flushCoalescer();
+                return;
+            }
+        }
+
+        // Debounce: schedule a fresh flush task with a full idle window, atomically
+        // replacing (and cancelling) whatever was previously pending.
+        ScheduledFuture<?> freshTask = coalescerScheduler.schedule(() -> {
+            pendingCoalescerFlush.compareAndSet(null, null); // no-op; just ensures visibility
+            coalescerBatchStartNs.set(0L);
+            flushCoalescer();
+        }, idleMs, TimeUnit.MILLISECONDS);
+
+        // Atomically swap in the new task; cancel the one we displaced (if any).
+        ScheduledFuture<?> displaced = pendingCoalescerFlush.getAndSet(freshTask);
+        if (displaced != null && !displaced.isDone()) displaced.cancel(false);
+    }
+
+    /**
+     * Drains the coalescer queue and submits all buffered documents as a single async embed task.
+     * Safe to call concurrently — the LinkedBlockingDeque drain is atomic per element; at worst
+     * two concurrent flush calls produce two slightly-smaller batches, which is correct.
+     */
+    void flushCoalescer() {
+        if (shuttingDown || coalescerQueue.isEmpty()) return;
+        // Reset batch-start stamp before draining so docs that arrive concurrently
+        // (after the drain but before the reset) are treated as a fresh batch.
+        coalescerBatchStartNs.set(0L);
+        List<DocEntry> drained = new ArrayList<>();
+        coalescerQueue.drainTo(drained);
+        if (drained.isEmpty()) return;
+
+        long totalBytes = 0L;
+        List<org.springframework.ai.document.Document> docs = new ArrayList<>(drained.size());
+        for (DocEntry e : drained) {
+            docs.add(e.doc());
+            totalBytes += e.bytes();
+        }
+        // coalescerBytes was incremented when docs entered the buffer; decrement now that we're
+        // handing them to a real async task.
+        coalescerBytes.addAndGet(-totalBytes);
+        // pendingBytes stays incremented — the async task will decrement it in its finally block.
+
+        int maxPending = Integer.getInteger("kompile.vectorstore.async.maxPending", DEFAULT_ASYNC_MAX_PENDING);
+        log.debug("Coalescer flush: submitting {} documents as one embed task", docs.size());
+        submitEmbedTask(docs, totalBytes, maxPending);
+    }
+
+    /**
+     * Submits one async embedding task to {@code asyncEmbedPool}.
+     * Increments {@code pendingCount}, adds the resulting future to {@code pendingFutures},
+     * and decrements both counters in the task's {@code finally} block.
+     *
+     * <p>Callers must have already incremented {@code pendingBytes} by {@code batchBytes}
+     * before calling this method.</p>
+     */
+    private void submitEmbedTask(List<org.springframework.ai.document.Document> docs,
+                                  long batchBytes, int maxPending) {
+        pendingCount.incrementAndGet();
+        final long batchBytesFinal = batchBytes;
+        CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+            try {
+                embedAndWriteToLucene(docs);
+            } catch (Exception e) {
+                log.error("Async embedding task failed for {} documents: {}", docs.size(), e.getMessage(), e);
+                throw new RuntimeException("Async embed failed", e);
+            } finally {
+                releasePendingEmbedIds(docs);
+                pendingCount.decrementAndGet();
+                pendingBytes.addAndGet(-batchBytesFinal);
+            }
+        }, asyncEmbedPool);
+
+        pendingFutures.add(future);
+
+        // Prune completed futures to keep the list bounded.
+        if (pendingFutures.size() > maxPending * 2) {
+            pendingFutures.removeIf(CompletableFuture::isDone);
+        }
+        log.debug("Submitted embed task for {} documents; pendingCount={}", docs.size(), pendingCount.get());
+    }
+
+    /**
+     * Background task: embed documents using {@link InferenceBatchPlanner} for token-budget
+     * micro-batching, then write each batch to Lucene under {@code writerLock}.
+     *
+     * <p>Embedding is done OUTSIDE the lock; only the Lucene write acquires it, keeping
+     * lock hold time short (a few ms per batch vs. 3-13s for embedding).</p>
+     */
+    private void embedAndWriteToLucene(List<org.springframework.ai.document.Document> documents) {
+        if (documents == null || documents.isEmpty()) return;
+
+        List<String> texts = new ArrayList<>(documents.size());
+        for (org.springframework.ai.document.Document doc : documents) {
+            texts.add(doc.getText() != null ? doc.getText() : "");
+        }
+
+        // Approximate token lengths: ~chars / 4 (rough BPE estimate, sufficient for planning).
+        int[] tokenLengths = new int[texts.size()];
+        for (int i = 0; i < texts.size(); i++) {
+            tokenLengths[i] = Math.max(1, texts.get(i).length() / 4);
+        }
+
+        InferenceBatchPlanner.Budget budget = InferenceBatchPlanner.Budget.builder()
+                .seqHardCap(512)
+                .seqBuckets(new int[]{64, 128, 256, 512})
+                .maxBatchTokens(16384L)
+                .maxRows(64)
+                .build();
+
+        List<InferenceBatchPlanner.Batch> batches = InferenceBatchPlanner.plan(tokenLengths, budget);
+        log.debug("Async embed: {} documents → {} token-budget micro-batches", documents.size(), batches.size());
+
+        for (InferenceBatchPlanner.Batch batch : batches) {
+            if (shuttingDown || Thread.currentThread().isInterrupted()) break;
+
+            int[] indices = batch.itemIndices();
+            List<String> batchTexts = new ArrayList<>(indices.length);
+            List<org.springframework.ai.document.Document> batchDocs = new ArrayList<>(indices.length);
+            for (int idx : indices) {
+                batchTexts.add(texts.get(idx));
+                batchDocs.add(documents.get(idx));
+            }
+
+            INDArray embeddingMatrix = null;
+            try {
+                embeddingMatrix = embeddingModel.embed(batchTexts);
+                if (embeddingMatrix == null || embeddingMatrix.isEmpty()) {
+                    int recovered = recoverSmallBatchWithSingleEmbeddings(batchDocs, batchTexts);
+                    if (recovered > 0) {
+                        consecutiveEmbedEmpty.set(0);
+                        log.warn("Async embed: recovered {} of {} document(s) after empty batch response",
+                                recovered, batchDocs.size());
+                        continue;
+                    }
+
+                    int empties = consecutiveEmbedEmpty.incrementAndGet();
+                    log.warn("Async embed: null/empty matrix for batch of {} documents (consecutive={})",
+                            batchDocs.size(), empties);
+                    // Fail fast when embedding subprocess appears persistently dead. Once the bounded
+                    // per-row recovery path cannot salvage any vector, continuing only keeps crawl
+                    // references pinned until more full request timeouts elapse.
+                    if (empties >= MAX_CONSECUTIVE_EMBED_EMPTY) {
+                        String message = "Async embed: " + empties + " consecutive empty results — embedding subprocess "
+                                + "appears down; aborting remaining batches in this task to release memory";
+                        log.error(message);
+                        throw new IllegalStateException(message);
+                    }
+                    continue;
+                }
+                // Subprocess responded — reset the fail-fast counter.
+                consecutiveEmbedEmpty.set(0);
+
+                int numRows = (int) embeddingMatrix.rows();
+                int numCols = (int) embeddingMatrix.columns();
+                float[] flatData = toHostFloatMatrix(embeddingMatrix, numRows, numCols);
+
+                // Write to Lucene — lock hold is now short (just Lucene addDocument calls).
+                synchronized (writerLock) {
+                    if (shuttingDown) return;
+                    int written = 0;
+                    for (int i = 0; i < Math.min(numRows, batchDocs.size()); i++) {
+                        float[] embedding = new float[numCols];
+                        System.arraycopy(flatData, i * numCols, embedding, 0, numCols);
+                        if (embedding.length == 0) continue;
+                        try {
+                            writeLuceneDocument(batchDocs.get(i), embedding);
+                            written++;
+                            documentsAddedSinceCommit++;
+                        } catch (Exception e) {
+                            log.warn("Async embed: failed to add document {} to Lucene: {}",
+                                    batchDocs.get(i).getId(), e.getMessage());
+                        }
+                    }
+                    batchesSinceCommit++;
+                    if (shouldCommitNow(false)) {
+                        try {
+                            indexWriter.commit();
+                            resetCommitTracking();
+                        } catch (IOException e) {
+                            log.warn("Async embed: commit failed: {}", e.getMessage());
+                        }
+                    }
+                    searcherNeedsRefresh = true;
+                    log.debug("Async embed: wrote {} documents (batch {}/{})", written,
+                            batches.indexOf(batch) + 1, batches.size());
+                }
+            } finally {
+                if (embeddingMatrix != null && !embeddingMatrix.wasClosed()) {
+                    try {
+                        embeddingMatrix.close();
+                    } catch (Exception e) {
+                        log.trace("Async embed: error closing embedding matrix: {}", e.getMessage());
+                    }
+                }
+            }
+        }
+    }
+
+    private int recoverSmallBatchWithSingleEmbeddings(
+            List<org.springframework.ai.document.Document> batchDocs,
+            List<String> batchTexts) {
+        if (batchDocs == null || batchTexts == null || batchDocs.size() <= 1
+                || batchDocs.size() != batchTexts.size()) {
+            return 0;
+        }
+        if (batchDocs.size() > MAX_SINGLE_ITEM_EMBED_RECOVERY) {
+            log.warn("Async embed: empty batch response for {} documents exceeds single-item recovery cap {}",
+                    batchDocs.size(), MAX_SINGLE_ITEM_EMBED_RECOVERY);
+            return 0;
+        }
+
+        int recovered = 0;
+        for (int i = 0; i < batchDocs.size(); i++) {
+            if (shuttingDown || Thread.currentThread().isInterrupted()) break;
+            INDArray singleMatrix = null;
+            try {
+                singleMatrix = embeddingModel.embed(List.of(batchTexts.get(i)));
+                if (singleMatrix == null || singleMatrix.isEmpty() || singleMatrix.rows() < 1
+                        || singleMatrix.columns() <= 0) {
+                    log.warn("Async embed: single-item recovery returned empty matrix for document {}",
+                            batchDocs.get(i).getId());
+                    continue;
+                }
+
+                int cols = (int) singleMatrix.columns();
+                float[] flat = toHostFloatMatrix(singleMatrix, (int) singleMatrix.rows(), cols);
+                if (!isUsableEmbeddingVector(flat, cols)) {
+                    log.warn("Async embed: single-item recovery produced invalid vector for document {}",
+                            batchDocs.get(i).getId());
+                    continue;
+                }
+
+                float[] embedding = Arrays.copyOf(flat, cols);
+                synchronized (writerLock) {
+                    if (shuttingDown) break;
+                    writeLuceneDocument(batchDocs.get(i), embedding);
+                    documentsAddedSinceCommit++;
+                    recovered++;
+                }
+            } catch (Exception e) {
+                log.warn("Async embed: single-item recovery failed for document {}: {}",
+                        batchDocs.get(i).getId(), e.getMessage());
+            } finally {
+                if (singleMatrix != null && !singleMatrix.wasClosed()) {
+                    try {
+                        singleMatrix.close();
+                    } catch (Exception e) {
+                        log.trace("Async embed: error closing recovery matrix: {}", e.getMessage());
+                    }
+                }
+            }
+        }
+
+        if (recovered > 0) {
+            synchronized (writerLock) {
+                batchesSinceCommit++;
+                if (shouldCommitNow(false)) {
+                    try {
+                        indexWriter.commit();
+                        resetCommitTracking();
+                    } catch (IOException e) {
+                        log.warn("Async embed: recovery commit failed: {}", e.getMessage());
+                    }
+                }
+                searcherNeedsRefresh = true;
+            }
+        }
+        return recovered;
+    }
+
+    private boolean isUsableEmbeddingVector(float[] embedding, int dims) {
+        if (embedding == null || dims <= 0 || embedding.length < dims) {
+            return false;
+        }
+        double magnitude = 0.0;
+        for (int i = 0; i < dims; i++) {
+            float value = embedding[i];
+            if (!Float.isFinite(value)) {
+                return false;
+            }
+            magnitude += (double) value * value;
+        }
+        return Double.isFinite(magnitude) && magnitude >= 1e-18;
+    }
+
+    /**
+     * Blocks until all pending async embedding futures complete, then flushes any buffered documents.
+     *
+     * <p>Must be called before VECTOR_INDEXING or KGE training to ensure graph-node embeddings
+     * dispatched during GRAPH_PREP are visible to subsequent steps.</p>
+     *
+     * @throws RuntimeException if any background embedding task failed
+     */
+    @Override
+    public void awaitPendingEmbeddings() {
+        // FIX 1 — force-flush the coalescer so docs buffered there are promoted to real
+        // async tasks BEFORE we snapshot pendingFutures.  Without this, documents that
+        // arrived as single-node saves and are still waiting in the coalescer buffer would
+        // be missed by the barrier and end up embedded AFTER VECTOR_INDEXING starts.
+        ScheduledFuture<?> pending = pendingCoalescerFlush.getAndSet(null);
+        if (pending != null) pending.cancel(false);
+        flushCoalescer();
+
+        List<CompletableFuture<Void>> snapshot = new ArrayList<>();
+        for (CompletableFuture<Void> f : pendingFutures) {
+            if (!f.isDone()) snapshot.add(f);
+        }
+        if (snapshot.isEmpty()) {
+            log.debug("awaitPendingEmbeddings: no pending futures, nothing to wait for");
+            return;
+        }
+        log.info("Awaiting {} pending async embedding futures before proceeding...", snapshot.size());
+        try {
+            CompletableFuture.allOf(snapshot.toArray(new CompletableFuture[0])).join();
+        } catch (Exception e) {
+            pendingFutures.removeIf(CompletableFuture::isDone);
+            throw new RuntimeException("One or more async embedding tasks failed during barrier wait", e);
+        }
+        // Commit any buffered documents not yet committed by the batch commit threshold.
+        flushAndCommit();
+        pendingFutures.removeIf(CompletableFuture::isDone);
+        log.info("awaitPendingEmbeddings: all pending embeddings complete and committed");
     }
 
     @Override
@@ -777,20 +1407,9 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                             int numCols = (int) embeddingMatrix.columns();
                             bulkEmbeddings = new float[numRows][numCols];
 
-                            // Fast path: contiguous row-major data - single bulk read + arraycopy
-                            if (embeddingMatrix.ordering() == 'c' && !embeddingMatrix.isView()
-                                    && embeddingMatrix.stride(0) == numCols && embeddingMatrix.stride(1) == 1) {
-                                float[] flat = embeddingMatrix.data().getFloatsAt(embeddingMatrix.offset(), numRows * numCols);
-                                for (int i = 0; i < numRows; i++) {
-                                    System.arraycopy(flat, i * numCols, bulkEmbeddings[i], 0, numCols);
-                                }
-                            } else {
-                                // General path: direct element access for views/non-contiguous
-                                for (int i = 0; i < numRows; i++) {
-                                    for (int j = 0; j < numCols; j++) {
-                                        bulkEmbeddings[i][j] = embeddingMatrix.getFloat(i, j);
-                                    }
-                                }
+                            float[] flat = toHostFloatMatrix(embeddingMatrix, numRows, numCols);
+                            for (int i = 0; i < numRows; i++) {
+                                System.arraycopy(flat, i * numCols, bulkEmbeddings[i], 0, numCols);
                             }
                             log.debug("Generated {} bulk embeddings (optimized extraction)", bulkEmbeddings.length);
                         }
@@ -826,7 +1445,7 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                     } else {
                         // Fallback to per-document embedding
                         try {
-                            embedding = embeddingModel.embed(springAiDoc.getText()).toFloatVector();
+                            embedding = toHostFloatVector(embeddingModel.embed(springAiDoc.getText()));
                         } catch (NullPointerException e) {
                             log.warn("Native pointer error during embedding generation for document {}, skipping: {}",
                                     springAiDoc.getId(), e.getMessage());
@@ -855,8 +1474,7 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                         continue;
                     }
 
-                    Document luceneDoc = createLuceneDocument(springAiDoc, embedding);
-                    indexWriter.addDocument(luceneDoc);
+                    writeLuceneDocument(springAiDoc, embedding);
                     addedCount++;
                     documentsAddedSinceCommit++;
                 }
@@ -1040,7 +1658,7 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
         // Wrap in try-catch to handle native pointer errors from ND4J
         float[] queryVector;
         try {
-            queryVector = embeddingModel.embed(query).toFloatVector();
+            queryVector = toHostFloatVector(embeddingModel.embed(query));
         } catch (NullPointerException e) {
             // This catches JavaCPP "Pointer address of argument X is NULL" errors
             log.warn("Native pointer error during query embedding generation: {}", e.getMessage());
@@ -1226,7 +1844,7 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                             skippedCount++;
                             continue;
                         }
-                        embedding = row.toFloatVector();
+                        embedding = toHostFloatVector(row);
                     } catch (Exception e) {
                         log.warn("Error extracting embedding for document {}: {}", springAiDoc.getId(), e.getMessage());
                         skippedCount++;
@@ -1249,9 +1867,14 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                         continue;
                     }
 
-                    Document luceneDoc = createLuceneDocument(springAiDoc, embedding);
-                    indexWriter.addDocument(luceneDoc);
-                    addedCount++;
+                    try {
+                        writeLuceneDocument(springAiDoc, embedding);
+                        addedCount++;
+                    } catch (IllegalArgumentException e) {
+                        skippedCount++;
+                        log.warn("Skipping document {} with invalid bulk embedding: {}",
+                                springAiDoc.getId(), e.getMessage());
+                    }
                 }
 
                 if (!interrupted && !shuttingDown && !Thread.currentThread().isInterrupted()) {
@@ -1273,19 +1896,126 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
         }
     }
 
+    /**
+     * Writes each document to Lucene as a stored-field-only record (id + content + metadata)
+     * WITHOUT a KNN vector field.  Used by graph metadata, adjacency-matrix blobs, and the
+     * node-embedding snapshot document — none of which should be returned by similarity search
+     * and none of which can afford the async-embed pipeline (which is disabled in the
+     * graph-matrix subprocess).
+     *
+     * <p>Overrides the {@code VectorStore} default so that the implementation works in both
+     * the main process (embedding model present) and the graph subprocess
+     * ({@code embeddingDisabled=true}), where the default {@link #add(List)} silently returns
+     * 0 without writing anything to the index.</p>
+     */
+    @Override
+    public int addStoredOnlyDocuments(List<org.springframework.ai.document.Document> documents) {
+        if (documents == null || documents.isEmpty()) {
+            return 0;
+        }
+        synchronized (writerLock) {
+            if (shuttingDown) {
+                return 0;
+            }
+            int addedCount = 0;
+            try {
+                for (org.springframework.ai.document.Document springDoc : documents) {
+                    if (springDoc == null) continue;
+                    // Build a Lucene document with id + content + metadata but NO KNN vector field.
+                    Document luceneDoc = createStoredOnlyLuceneDocument(springDoc);
+                    String id = normalizeDocumentId(springDoc);
+                    if (id != null) {
+                        indexWriter.updateDocument(new Term("id", id), luceneDoc);
+                    } else {
+                        indexWriter.addDocument(luceneDoc);
+                    }
+                    addedCount++;
+                }
+                if (addedCount > 0) {
+                    indexWriter.commit();
+                    searcherNeedsRefresh = true;
+                    log.debug("addStoredOnlyDocuments: wrote {} docs to Lucene (no KNN vector)", addedCount);
+                }
+            } catch (IOException e) {
+                if (!shuttingDown) {
+                    log.error("addStoredOnlyDocuments: failed to write to Lucene", e);
+                    throw new RuntimeException("addStoredOnlyDocuments failed", e);
+                }
+            }
+            return addedCount;
+        }
+    }
+
+    /**
+     * Creates a Lucene {@link Document} that stores id, content, and metadata fields but
+     * intentionally omits the {@link KnnFloatVectorField}.  Used by
+     * {@link #addStoredOnlyDocuments} for metadata/snapshot blobs that must not be returned
+     * by KNN search and must not require an embedding model.
+     */
+    private Document createStoredOnlyLuceneDocument(org.springframework.ai.document.Document springDoc) throws IOException {
+        Document doc = new Document();
+
+        // id field — StringField for exact lookup, BinaryDocValuesField for segment-level lookup
+        String id = springDoc.getId();
+        if (id != null && !id.isBlank()) {
+            doc.add(new StringField("id", id, Field.Store.YES));
+            doc.add(new BinaryDocValuesField("id", new BytesRef(id)));
+        }
+
+        // content field — same FieldType as createLuceneDocument so both doc types coexist in
+        // the same index without "cannot change field options" errors
+        String content = springDoc.getText();
+        if (content != null && !content.isBlank()) {
+            FieldType contentsFieldType = new FieldType();
+            contentsFieldType.setStored(true);
+            contentsFieldType.setStoreTermVectors(true);
+            contentsFieldType.setStoreTermVectorPositions(true);
+            contentsFieldType.setIndexOptions(IndexOptions.DOCS_AND_FREQS_AND_POSITIONS);
+            doc.add(new Field(io.anserini.index.Constants.CONTENTS, content, contentsFieldType));
+        }
+
+        // metadata field — serialised as JSON, same as createLuceneDocument
+        if (springDoc.getMetadata() != null && !springDoc.getMetadata().isEmpty()) {
+            try {
+                String metadataJson = OBJECT_MAPPER.writeValueAsString(springDoc.getMetadata());
+                doc.add(new StoredField("metadata", metadataJson));
+                addExactMetadataFields(doc, springDoc.getMetadata());
+            } catch (Exception e) {
+                throw new IOException("Could not serialize stored-only metadata for " + id, e);
+            }
+        }
+
+        return doc;
+    }
+
+    private void writeLuceneDocument(org.springframework.ai.document.Document springDoc, float[] embedding) throws IOException {
+        Document luceneDoc = createLuceneDocument(springDoc, embedding);
+        String id = normalizeDocumentId(springDoc);
+        if (id != null) {
+            indexWriter.updateDocument(new Term("id", id), luceneDoc);
+        } else {
+            indexWriter.addDocument(luceneDoc);
+        }
+    }
+
     private Document createLuceneDocument(org.springframework.ai.document.Document springDoc, float[] embedding) {
         Document doc = new Document();
         doc.add(new StringField("id", springDoc.getId(), Field.Store.YES));
         doc.add(new BinaryDocValuesField("id", new BytesRef(springDoc.getId())));
 
-        // Validate embedding magnitude - zero vectors are garbage and will cause NaN in
-        // cosine similarity
+        // Validate embedding values and magnitude. Non-finite or zero vectors are garbage
+        // and will produce unusable cosine scores in Lucene.
         double magnitude = 0.0;
         for (float v : embedding) {
+            if (!Float.isFinite(v)) {
+                throw new IllegalArgumentException(String.format(
+                        "Document '%s' has non-finite embedding value. Check model configuration.",
+                        springDoc.getId()));
+            }
             magnitude += v * v;
         }
         magnitude = Math.sqrt(magnitude);
-        if (magnitude < 1e-9) {
+        if (!Double.isFinite(magnitude) || magnitude < 1e-9) {
             throw new IllegalArgumentException(String.format(
                     "Document '%s' has zero-magnitude embedding (magnitude=%.2e). " +
                             "This is garbage output from the embedding model. Check model configuration.",
@@ -1311,12 +2041,24 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
             try {
                 String metadataJson = OBJECT_MAPPER.writeValueAsString(springDoc.getMetadata());
                 doc.add(new StoredField("metadata", metadataJson));
+                addExactMetadataFields(doc, springDoc.getMetadata());
             } catch (Exception e) {
-                log.warn("Failed to serialize metadata for document {}: {}", springDoc.getId(), e.getMessage());
+                throw new IllegalArgumentException(
+                        "Could not serialize metadata for document " + springDoc.getId(), e);
             }
         }
 
         return doc;
+    }
+
+    private static void addExactMetadataFields(Document document, Map<String, Object> metadata) {
+        for (String key : EXACT_METADATA_FIELDS) {
+            Object value = metadata.get(key);
+            if (value instanceof String || value instanceof Number || value instanceof Boolean) {
+                document.add(new StringField(
+                        EXACT_METADATA_PREFIX + key, String.valueOf(value), Field.Store.NO));
+            }
+        }
     }
 
     private VectorSimilarityFunction parseSimilarityFunction(String function) {
@@ -1432,6 +2174,12 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
      * @return true if the index has documents, false otherwise
      */
     private boolean isIndexPopulated() {
+        // No configured index path ⇒ definitionally not populated. Without this guard the
+        // async-embed dedup path NPEs on Paths.get(null) inside the graph-matrix subprocess
+        // (2026-07-05: every new-graphId saveGraphMetadata → tableGraph persist failure).
+        if (indexPath == null || indexPath.isBlank()) {
+            return false;
+        }
         try {
             Path path = Paths.get(indexPath);
             if (!Files.exists(path)) {
@@ -1544,6 +2292,20 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
 
         log.info("Cleaning up AnseriniVectorStoreImpl resources...");
         shuttingDown = true;
+
+        // Flush coalescer before shutting down so in-buffer docs are at least submitted
+        // (they'll be interrupted by asyncEmbedPool.shutdownNow immediately after, which is fine).
+        try { flushCoalescer(); } catch (Exception ignored) {}
+
+        // Shut down the coalescer scheduler first so no new flush tasks are scheduled.
+        if (coalescerScheduler != null && !coalescerScheduler.isShutdown()) {
+            coalescerScheduler.shutdownNow();
+        }
+
+        // Shut down the async embedding pool — interrupt any in-flight embed tasks.
+        if (asyncEmbedPool != null && !asyncEmbedPool.isShutdown()) {
+            asyncEmbedPool.shutdownNow();
+        }
 
         // Close searcher first (it holds a reader reference)
         closeSearcherQuietly();
@@ -1725,6 +2487,9 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                 log.debug("No changes detected in vector store index at {}", indexPath);
                 return false;
 
+            } catch (IndexNotFoundException e) {
+                log.debug("Vector store reader not opened because index is empty at {}: {}", indexPath, e.getMessage());
+                return false;
             } catch (Exception e) {
                 log.warn("Error refreshing vector store reader: {}", e.getMessage());
                 return false;
@@ -1768,6 +2533,9 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
                     try {
                         reader = DirectoryReader.open(directory);
                         cachedReader = reader;
+                    } catch (IndexNotFoundException e) {
+                        log.debug("Could not list vector documents because index is empty at {}: {}", indexPath, e.getMessage());
+                        return Collections.emptyList();
                     } catch (IOException e) {
                         log.warn("Could not open reader for listing documents: {}", e.getMessage());
                         return Collections.emptyList();
@@ -1857,6 +2625,129 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
         return results;
     }
 
+    @Override
+    public List<Map<String, Object>> listVectorDocumentsByMetadata(
+            Map<String, String> filters, int limit) {
+        if (!isVectorStoreAvailable() || filters == null || filters.isEmpty() || limit <= 0) {
+            return Collections.emptyList();
+        }
+        for (String key : filters.keySet()) {
+            if (!EXACT_METADATA_FIELDS.contains(key)) {
+                return VectorStore.super.listVectorDocumentsByMetadata(filters, limit);
+            }
+        }
+        synchronized (readerLock) {
+            try {
+                IndexReader reader = getCachedReader();
+                BooleanQuery.Builder query = new BooleanQuery.Builder();
+                filters.forEach((key, value) -> query.add(
+                        new TermQuery(new Term(EXACT_METADATA_PREFIX + key, value)),
+                        BooleanClause.Occur.MUST));
+                TopDocs hits = new IndexSearcher(reader).search(query.build(), limit);
+                List<Map<String, Object>> results = new ArrayList<>(hits.scoreDocs.length);
+                for (ScoreDoc hit : hits.scoreDocs) {
+                    Document document = reader.storedFields().document(hit.doc);
+                    results.add(storedDocumentMap(document, hit.doc));
+                }
+                return results;
+            } catch (IndexNotFoundException empty) {
+                return Collections.emptyList();
+            } catch (Exception failure) {
+                throw new IllegalStateException("Exact metadata lookup failed", failure);
+            }
+        }
+    }
+
+    @Override
+    public List<Map<String, Object>> listVectorDocumentsStrict(int offset, int limit) {
+        if (!isVectorStoreAvailable()) {
+            throw new IllegalStateException("Vector store is unavailable");
+        }
+        if (offset < 0 || limit <= 0) {
+            throw new IllegalArgumentException("offset must be >= 0 and limit must be > 0");
+        }
+        synchronized (readerLock) {
+            try {
+                IndexReader reader = getCachedReader();
+                List<Map<String, Object>> results = new ArrayList<>(limit);
+                int liveDocsSeen = 0;
+                for (LeafReaderContext context : reader.leaves()) {
+                    LeafReader leaf = context.reader();
+                    Bits liveDocs = leaf.getLiveDocs();
+                    for (int localId = 0; localId < leaf.maxDoc() && results.size() < limit; localId++) {
+                        if (liveDocs != null && !liveDocs.get(localId)) continue;
+                        if (liveDocsSeen++ < offset) continue;
+                        results.add(storedDocumentMap(
+                                leaf.storedFields().document(localId), context.docBase + localId));
+                    }
+                    if (results.size() >= limit) break;
+                }
+                return results;
+            } catch (IndexNotFoundException empty) {
+                return Collections.emptyList();
+            } catch (Exception failure) {
+                throw new IllegalStateException("Strict vector document scan failed", failure);
+            }
+        }
+    }
+
+    @Override
+    public void scanVectorDocumentsStrict(
+            int pageSize, VectorStore.DocumentPageConsumer consumer) throws IOException {
+        if (!isVectorStoreAvailable()) throw new IOException("Vector store is unavailable");
+        if (pageSize <= 0) throw new IllegalArgumentException("pageSize must be > 0");
+        synchronized (readerLock) {
+            try {
+                IndexReader reader = getCachedReader();
+                List<Map<String, Object>> page = new ArrayList<>(pageSize);
+                for (LeafReaderContext context : reader.leaves()) {
+                    LeafReader leaf = context.reader();
+                    Bits liveDocs = leaf.getLiveDocs();
+                    for (int localId = 0; localId < leaf.maxDoc(); localId++) {
+                        if (liveDocs != null && !liveDocs.get(localId)) continue;
+                        page.add(storedDocumentMap(
+                                leaf.storedFields().document(localId), context.docBase + localId));
+                        if (page.size() == pageSize) {
+                            consumer.accept(List.copyOf(page));
+                            page.clear();
+                        }
+                    }
+                }
+                if (!page.isEmpty()) consumer.accept(List.copyOf(page));
+            } catch (IndexNotFoundException empty) {
+                return;
+            } catch (IOException failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new IOException("Strict vector document snapshot scan failed", failure);
+            }
+        }
+    }
+
+    private static Map<String, Object> storedDocumentMap(Document document, int internalId)
+            throws IOException {
+        Map<String, Object> result = new HashMap<>();
+        String id = document.get("id");
+        result.put("id", id != null ? id : "doc_" + internalId);
+        result.put("lucene_internal_id", internalId);
+        String content = document.get("contents");
+        if (content == null) content = document.get("text");
+        if (content != null) result.put("content", content);
+        String metadataJson = document.get("metadata");
+        if (metadataJson != null) {
+            try {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> metadata = OBJECT_MAPPER.readValue(metadataJson, Map.class);
+                result.put("metadata", metadata);
+            } catch (Exception malformed) {
+                throw new IOException("Malformed stored vector metadata for " + result.get("id"), malformed);
+            }
+        } else {
+            result.put("metadata", Map.of());
+        }
+        return result;
+    }
+
     // ═══════════════════════════════════════════════════════════════════════════
 
     /**
@@ -1888,10 +2779,10 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
         INDArray rowView = null;
         try {
             if (queryEmbedding.isVector()) {
-                queryVector = queryEmbedding.toFloatVector();
+                queryVector = toHostFloatVector(queryEmbedding);
             } else {
                 rowView = queryEmbedding.getRow(0);
-                queryVector = rowView.toFloatVector();
+                queryVector = toHostFloatVector(rowView);
             }
         } catch (Exception e) {
             log.warn("Error converting INDArray to float[]: {}", e.getMessage());
@@ -1925,7 +2816,7 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
         // Generate embedding for the query string
         float[] queryVector;
         try {
-            queryVector = embeddingModel.embed(query).toFloatVector();
+            queryVector = toHostFloatVector(embeddingModel.embed(query));
         } catch (NullPointerException e) {
             log.warn("Native pointer error during query embedding: {}", e.getMessage());
             return Collections.emptyList();
@@ -2100,7 +2991,7 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
 
         try {
             log.debug("Applying {} reranking to {} results for query: '{}'",
-                    rerankerConfig.getType(), results.size(), truncateQuery(query));
+                    rerankerConfig.getType(), results.size(), StringUtils.truncate(query, 50));
 
             List<ScoredDocument> rerankedResults = rerankerService.rerank(results, query, rerankerConfig);
 
@@ -2111,16 +3002,6 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
             log.warn("Error during reranking, returning original results: {}", e.getMessage());
             return results;
         }
-    }
-
-    /**
-     * Truncate query for logging.
-     */
-    private String truncateQuery(String query) {
-        if (query == null) {
-            return "";
-        }
-        return query.length() > 50 ? query.substring(0, 50) + "..." : query;
     }
 
     /**
@@ -2340,6 +3221,25 @@ public class AnseriniVectorStoreImpl implements VectorStore, DisposableBean {
             } catch (Exception e) {
                 log.warn("Error retrieving document '{}': {}", id, e.getMessage());
                 return null;
+            }
+        }
+    }
+
+    @Override
+    public Map<String, Object> getVectorDocumentStrict(String id) {
+        if (id == null || id.isEmpty()) return null;
+        if (!isVectorStoreAvailable()) throw new IllegalStateException("Vector store is unavailable");
+        synchronized (readerLock) {
+            try {
+                IndexReader reader = getCachedReader();
+                TopDocs hits = new IndexSearcher(reader).search(new TermQuery(new Term("id", id)), 1);
+                if (hits.scoreDocs.length == 0) return null;
+                ScoreDoc hit = hits.scoreDocs[0];
+                return storedDocumentMap(reader.storedFields().document(hit.doc), hit.doc);
+            } catch (IndexNotFoundException empty) {
+                return null;
+            } catch (Exception failure) {
+                throw new IllegalStateException("Exact vector document lookup failed for " + id, failure);
             }
         }
     }

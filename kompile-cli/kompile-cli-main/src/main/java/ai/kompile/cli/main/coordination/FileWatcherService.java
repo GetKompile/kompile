@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.coordination;
 
+import ai.kompile.cli.main.chat.tools.SearchExclusions;
+
 import java.io.IOException;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -42,12 +44,17 @@ public class FileWatcherService {
     private final ExecutorService watchExecutor;
     private volatile boolean running = false;
     private static final int MAX_RECENT_EVENTS = 500;
-    private static final Set<String> IGNORED_DIRS = Set.of(
-        ".git", "node_modules", ".kompile", "target", "build", ".gradle", "__pycache__", ".angular"
-    );
+
+    /** Shared exclusion source of truth + this project's .gitignore directory prunes. The
+     *  initial recursive watch registration walks the tree to depth 5; without these it
+     *  descended into heavy build/data dirs (e.g. multi-GB model builds), and because tool
+     *  init blocks on it, that delayed the first MCP tool call (even grep). Nested .gitignore
+     *  files count too: libnd4j/.gitignore alone ignores blasbuild's vendored LLVM trees. */
+    private final SearchExclusions.GitignoreTree gitignores;
 
     public FileWatcherService(Path rootDir) throws IOException {
         this.rootDir = rootDir;
+        this.gitignores = new SearchExclusions.GitignoreTree(rootDir);
         this.watchService = FileSystems.getDefault().newWatchService();
         this.watchExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "file-watcher");
@@ -253,10 +260,12 @@ public class FileWatcherService {
     }
 
     private boolean shouldIgnore(Path path) {
+        // Named build/vcs/dependency/metadata directories anywhere along the path.
         for (Path component : path) {
-            if (IGNORED_DIRS.contains(component.toString())) return true;
+            if (SearchExclusions.isExcludedDir(component.toString())) return true;
         }
-        return false;
+        // Project-specific git-ignored data directories (e.g. multi-GB model builds).
+        return gitignores.isIgnoredDir(path);
     }
 
     private static String kindToString(WatchEvent.Kind<?> kind) {

@@ -16,6 +16,7 @@
 
 package ai.kompile.app.subprocess;
 
+import ai.kompile.utils.NativeRuntimePathSelector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Shared utility for propagating ND4J/CUDA/threading environment variables
@@ -41,11 +43,15 @@ public final class SubprocessEnvironmentPropagator {
 
     private static final Logger logger = LoggerFactory.getLogger(SubprocessEnvironmentPropagator.class);
 
-    /** Default Triton kernel cache directory when none is configured. */
-    private static final String DEFAULT_TRITON_CACHE_DIR =
-            System.getProperty("user.home") + "/.kompile/cache/triton/triton_cache";
-
     private SubprocessEnvironmentPropagator() {}
+
+    /**
+     * Default Triton kernel cache directory when none is configured. Resolved on each call,
+     * so a {@code user.home} changed after class load is honoured.
+     */
+    private static String defaultTritonCacheDir() {
+        return System.getProperty("user.home") + "/.kompile/cache/triton/triton_cache";
+    }
 
     /**
      * All known ND4J/CUDA/threading/JavaCPP environment variables that should be
@@ -67,9 +73,9 @@ public final class SubprocessEnvironmentPropagator {
             "GOTO_NUM_THREADS",
             "VECLIB_MAXIMUM_THREADS",
             "NUMEXPR_NUM_THREADS",
-            // CUDA
-            "CUDA_VISIBLE_DEVICES",
-            "CUDA_DEVICE_ORDER",
+            // CUDA — NOTE: device-SELECTION vars (CUDA_VISIBLE_DEVICES / CUDA_DEVICE_ORDER) are
+            // deliberately NOT propagated. Device selection is device-agnostic via ND4J placement
+            // (nd4j.placement.defaultDevice / DeviceMemoryManager.switchDevice), never a vendor env var.
             "CUDA_LAUNCH_BLOCKING",
             "CUDA_CACHE_PATH",
             "SD_CUDA_PINNED_HOST_LIMIT",
@@ -97,6 +103,15 @@ public final class SubprocessEnvironmentPropagator {
     private static final String[] SWEEP_PREFIXES = {
             "ND4J_", "KOMPILE_", "CUDA_", "SD_"
     };
+
+    /**
+     * Device-SELECTION env vars that must NEVER cross into a subprocess — even if present in the parent
+     * shell — because device placement is device-agnostic (ND4J placement, not a vendor knob). The
+     * {@code CUDA_} sweep would otherwise re-introduce them.
+     */
+    private static final Set<String> DEVICE_SELECTION_DENYLIST = Set.of(
+            "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"
+    );
 
     /**
      * Convenience overload: propagate all env vars with no config-based overrides.
@@ -133,10 +148,10 @@ public final class SubprocessEnvironmentPropagator {
             }
         }
 
-        // Sweep all prefixed vars not already covered
+        // Sweep all prefixed vars not already covered — but never device-selection vars (a vendor leak).
         for (Map.Entry<String, String> e : System.getenv().entrySet()) {
             String key = e.getKey();
-            if (!env.containsKey(key)) {
+            if (!env.containsKey(key) && !DEVICE_SELECTION_DENYLIST.contains(key)) {
                 for (String prefix : SWEEP_PREFIXES) {
                     if (key.startsWith(prefix)) {
                         env.put(key, e.getValue());
@@ -164,7 +179,7 @@ public final class SubprocessEnvironmentPropagator {
         // ND4J_TRITON_CACHE_DIR directly — without it, kernels recompile every launch.
         if (!env.containsKey("ND4J_TRITON_CACHE_DIR")) {
             String fromProp = System.getProperty("nd4j.triton.cacheDir");
-            String effectiveDir = fromProp != null ? fromProp : DEFAULT_TRITON_CACHE_DIR;
+            String effectiveDir = fromProp != null ? fromProp : defaultTritonCacheDir();
             try {
                 Files.createDirectories(Path.of(effectiveDir));
             } catch (Exception ex) {
@@ -184,6 +199,18 @@ public final class SubprocessEnvironmentPropagator {
      * @return list of "-Dkey=value" strings ready to add to a JVM command
      */
     public static List<String> buildSystemPropertyFlags() {
+        return buildSystemPropertyFlags(null);
+    }
+
+    /**
+     * Build propagated system-property flags for a specific child classpath.
+     *
+     * <p>The shared JavaCPP runtime path is special: cache directories can contain stale
+     * same-SONAME LLVM/MLIR links from another ND4J backend. Select and order that property
+     * for the child's actual backend before forwarding it. All other properties retain their
+     * configured value.</p>
+     */
+    public static List<String> buildSystemPropertyFlags(String childClasspath) {
         String[] prefixes = {
                 "org.nd4j.",
                 "org.bytedeco.",
@@ -201,6 +228,9 @@ public final class SubprocessEnvironmentPropagator {
             for (String prefix : prefixes) {
                 if (key.startsWith(prefix)) {
                     String value = System.getProperty(key);
+                    if ("org.nd4j.presets.sharedRuntimePath".equals(key)) {
+                        value = NativeRuntimePathSelector.forChild(value, childClasspath);
+                    }
                     if (value != null && !value.isBlank()) {
                         flags.add("-D" + key + "=" + value);
                     }
