@@ -115,6 +115,48 @@ Or run `kompile project open .` in a Kompile project to have `.mcp.json` registe
 
 ---
 
+## How `resolve_model` works with Claude / Anthropic
+
+Before dispatching a subagent (`task`, `multi_task`, or `quorum_task`), Kompile agents call **`resolve_model`** — a read-only discovery tool that never invokes a model, never triggers a login, and never silently switches between your subscription (`oauth` / `native`) and API key (`api-key`):
+
+- **`resolve_model action=providers`**: Lists `anthropic` with its three explicit authentication methods — `oauth` (managed `claude-code` setup token), `native` (Claude Code's own CLI login), and `api-key` (Anthropic HTTP API). These are never treated as interchangeable.
+- **`resolve_model action=families`**: Shows `claude-*` owned by first-party `anthropic` (with `github-copilot` and `openrouter` as secondary hosts).
+- **`resolve_model action=models provider=anthropic authentication_method=api-key [query=sonnet]`** (or `authentication_method=native` / `oauth`): Returns the live catalog for that exact route, **omits any model banned by `/subagent-config`**, and supplies copy-ready `taskArguments`.
+
+When a delegation names a `claude-*` model without an explicit `provider`, `ModelRouting` keeps your configured route if it hosts Claude (e.g., `anthropic` or `github-copilot`), otherwise routes deterministically to first-party `anthropic`.
+
+---
+
+## Recommended subagent configuration (`/subagent-config`)
+
+> [!WARNING]
+> **Never make top-tier models like Opus (`*opus*`) or Fable (`*fable*`) a subagent unless you are sure of the cost.**
+> Fable (`$8–$10/M` input, `$40–$50/M` output) and Opus (`$4–$15/M` input, `$20–$75/M` output) are built for the main lead thread — running them across parallel `multi_task` or `quorum_task` workers multiplies spend dramatically.
+
+| Role | Recommended Model | Why |
+|---|---|---|
+| **Main agent (lead)** | **Opus** or **Fable** (or **Sonnet** for everyday work) | High-leverage architecture, complex debugging, and final synthesis |
+| **Subagent workers** | **Sonnet** (coding/review) or **Haiku** (fast search/triage/docs) | Fraction of the token cost with strong tool-calling reliability |
+| **Banned from subagents** | `*opus*`, `*fable*`, `*mythos*`, `*astra*`, `*neon*` | Hard gate enforced in both `resolve_model` and `SubagentAdmission` |
+
+### Keep Claude Code workers lean
+
+Kompile launches Claude Code subagents with `--tools ToolSearch --strict-mcp-config --disable-slash-commands`, removing Claude Code's built-in tools so workers load only the Kompile tools you preload (`preload-tools`) plus `progress`. Subagents **never silently borrow the parent chat's Kompile-managed credential**, so name the credential (or use `auth=native` for Claude Code's own CLI login):
+
+```text
+/subagent-config ban *opus*
+/subagent-config ban *fable*
+/subagent-config ban *mythos*
+/subagent-config route anthropic/claude-sonnet-4-5 auth=api-key credential=default
+/subagent-config role-route explorer anthropic/claude-haiku-4-5 auth=api-key credential=default
+/subagent-config cost-budget 2.00
+/subagent-config preload-tools read,grep,glob,edit,write,bash
+```
+
+*(For subscription workers on Claude Code's own CLI login, use `/subagent-config route anthropic/sonnet auth=native`, or name a setup token with `auth=oauth credential=<name>`.)*
+
+---
+
 ## What Kompile adds for Claude workflows
 
 - **Multi-account switching**: Keep personal and work `claude-code` setup tokens or Anthropic API keys side by side with `kompile auth switch anthropic <name>` or per-session `--credential <name>`.

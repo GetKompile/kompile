@@ -30,7 +30,7 @@ features:
     link: /concepts/knowledge-graphs
     linkText: How graphs work
   - title: MCP Tooling & Agent Passthrough
-    details: Inject RAG search, graph reasoning, semantic code index, and persistent memory into Claude Code, Codex, Gemini CLI, OpenCode, or Kompile's own agentic chat.
+    details: Inject RAG search, graph reasoning, semantic code index, and persistent memory into Claude Code, Codex, Antigravity (agy), GitHub Copilot, OpenCode, or Kompile's own agentic chat.
     link: /mcp/
     linkText: Connect your agents
   - title: Local Models & Hardware Acceleration
@@ -61,12 +61,12 @@ features:
 
 ## Next steps
 
-- Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
+- Pick a tailored **[Quickstart by Audience](/getting-started/quickstarts)** for **[Codex](/getting-started/codex)**, **[Claude](/getting-started/claude)**, **[Antigravity (`agy`)](/getting-started/antigravity)**, **[GitHub Copilot](/getting-started/github-copilot)**, **[OpenCode](/getting-started/opencode)**, **[OpenRouter](/getting-started/openrouter)**, **[Fireworks AI](/getting-started/fireworks)**, or **[Together AI](/getting-started/together)**.
 - Follow the **[Quick Start](/getting-started/)** to initialize a project, ingest documents, and start chatting.
 - Read the **[Harness Deep Dive](/concepts/opinionated-harness)** to understand Kompile's opinionated design: **[The Enforcer](/concepts/enforcer)**, **[The Judge](/concepts/judge)**, **[Subagents](/concepts/subagents)**, **[Auditing](/concepts/auditing)**, and **[Cost & Quota Estimation](/concepts/cost-estimation)**.
 - Review **[Installation & Updates](/getting-started/installation)** for release channels (`prerelease` / `stable`), Windows PowerShell installs, and air-gapped mirrors.
 - Explore **[Slash Commands (`/`)](/cli/slash-commands)** and **[Interactive Workflows](/cli/workflows)** for workflow teams, subagent delegation, loops, judge audits, and resource policies.
 - Extend Kompile with **[Extensions & Plugins](/cli/extensions)** (process packages, Java SPI, custom MCP servers, declarative JSON tools, skills, roles, hooks, and spins).
-- Browse the **[MCP Tool Reference](/mcp/tools)** and **[Configuration Reference](/configuration/)** to wire Kompile into Claude Code, Codex, Gemini CLI, OpenCode, or your own agents.
+- Browse the **[MCP Tool Reference](/mcp/tools)** and **[Configuration Reference](/configuration/)** to wire Kompile into Claude Code, Codex, Antigravity (`agy`), OpenCode, or your own agents.
 
 </div>
