@@ -1,11 +1,11 @@
-# Building & Managing Kompile Extensions (Physical JARs, Default Extensions & Custom Packages)
+# Building & Managing Kompile Extensions (Physical JARs, Native-Image Plugins & Default Extensions)
 
 Kompile organizes both its **built-in capability families** and **your own custom commands and MCP tools** through a single validated extension catalog. This walkthrough shows you:
 
 1. The **six default built-in extensions** that ship with Kompile (plus the `kompile-local-runtime.jar` companion overlay).
-2. How to build a **physical drop-in Java SPI `.jar`** (`~/.kompile/extensions/jars/*.jar` or `<dist>/lib/extensions/*.jar`) that loads directly in-process on JVM distributions (`cli-harness-any` / `kompile-cli.jar`) via `ServiceLoader`.
+2. How to build and install a **physical drop-in Java SPI `.jar`** (`kompile extension install <file.jar>` → `~/.kompile/extensions/jars/`) that loads directly in-process on JVM distributions (`cli-harness-any` / `kompile-cli.jar`) via `ServiceLoader`.
 3. How to ship a **physical runnable `.jar`** as a **Process Extension Package** (`"kind": "jar"` in `extension.json`) so it also works with **GraalVM native `kompile` binaries** without rebuilding the native image.
-4. How to build a zero-JVM **executable Process Extension** in any language (Python, Go, Rust, Node, shell).
+4. How to build **GraalVM Native-Image Plugins** — both **compile-time in-process SPI plugins** baked into a custom native `kompile` binary and **runtime standalone native binaries** (`"kind": "executable"`) that extend pre-built native `kompile` binaries with zero JVM.
 
 ::: tip Reference Docs
 For a concise summary of all extension mechanisms (including declarative JSON tools, custom MCP servers, skills, roles, and hooks), see **[Extensions & Plugins](../cli/extensions.md)** and **[CLI Extension Composition](../architecture/cli-extensions.md)**.
@@ -479,9 +479,144 @@ Inside `kompile chat`, manage packages interactively with `/extension`, `/extens
 
 ---
 
-## 5. Non-Java Process Extensions (`"kind": "executable"`)
+## 5. Walkthrough C — GraalVM Native-Image Plugins (Compile-Time & Runtime)
 
-To ship a zero-JVM extension written in Python, Go, Rust, Node, or shell, use the exact same `extension.json` schema from Section 4 with `"kind": "executable"` and `"path": "bin/my-tool"` (with `chmod +x`). Kompile runs the binary directly with literal argv (no shell interpolation) and identical `KOMPILE_EXTENSION_*` environment variables and MCP `tools/list` verification.
+Because GraalVM native images use closed-world AOT compilation (they cannot dynamically load arbitrary Java `.jar` bytecode into the native process at runtime), Kompile supports **two complementary native-image plugin models**:
+
+| Native-Image Plugin Model | When It Binds | Requires Rebuilding `kompile`? | Requires a JVM at Runtime? | Best For |
+| --- | --- | --- | --- | --- |
+| **Compile-Time In-Process SPI Plugin** (`CliExtension` / `CliToolProvider`) | At `native-image` build time | Yes (custom native image) | **No** | First-party or enterprise in-process commands & tools compiled directly into a custom native `kompile` binary |
+| **Runtime Native Executable Package** (`extension.json` + `"kind": "executable"`) | At runtime via `kompile extension install` | **No** | **No** | Distributable plugins compiled to a standalone native binary (GraalVM `native-image`, Go, Rust, or C) or script that extend any pre-built native `kompile` binary |
+
+### 5A. Compile-Time In-Process Native-Image Plugins
+
+The exact same `CliExtension` / `CliToolProvider` JAR from **Walkthrough A** can be compiled directly into a custom GraalVM native `kompile` binary when you follow four AOT rules:
+
+#### 1. Register `ServiceLoader` With a Public No-Arg Constructor
+Place your provider class in `META-INF/services/ai.kompile.cli.plugin.api.CliExtension`. When building `kompile-cli-main`, `maven-shade-plugin`'s `ServicesResourceTransformer` automatically merges every dependency JAR's `META-INF/services/ai.kompile.cli.plugin.api.CliExtension` file before `native-image` runs, and GraalVM registers every listed provider automatically.
+
+#### 2. Keep Picocli Commands Native-Image Friendly
+Pick either of two approaches for `registerCommands(CommandLine root)`:
+
+- **Reflection-free (zero config needed):** Wrap a `Callable<Integer>` or `Runnable` directly with `CommandSpec.wrapWithoutInspection(...)` (the pattern verified in Kompile's `NativeExtensionSmoke`):
+
+```java
+@Override
+public void registerCommands(CommandLine root) {
+    CommandLine.Model.CommandSpec spec = CommandLine.Model.CommandSpec
+            .wrapWithoutInspection((java.util.concurrent.Callable<Integer>) () -> {
+                System.out.println("Native plugin OK");
+                return 0;
+            })
+            .name("release-notes");
+    root.addSubcommand("release-notes", new CommandLine(spec));
+}
+```
+
+- **Annotated `@CommandLine.Command` classes:** Add `info.picocli:picocli-codegen` as an annotation processor in your plugin's `pom.xml` so Maven auto-generates `META-INF/native-image/picocli-generated/<groupId>/<artifactId>/reflect-config.json` inside your JAR:
+
+```xml
+<plugin>
+  <groupId>org.apache.maven.plugins</groupId>
+  <artifactId>maven-compiler-plugin</artifactId>
+  <configuration>
+    <annotationProcessorPaths>
+      <path>
+        <groupId>info.picocli</groupId>
+        <artifactId>picocli-codegen</artifactId>
+        <version>4.7.7</version>
+      </path>
+    </annotationProcessorPaths>
+  </configuration>
+</plugin>
+```
+
+#### 3. Keep Jackson Reflection-Free (or Ship `reflect-config.json`)
+Inside `ExtensionTool.execute(...)`, prefer Jackson's tree API (`JsonNode` / `ObjectNode`), which requires **zero** reflection metadata in GraalVM native images. If your plugin binds custom POJOs or records with Jackson, include `src/main/resources/META-INF/native-image/<groupId>/<artifactId>/reflect-config.json` inside your extension JAR — `kompile-cli-main` passes `-H:IncludeResources=META-INF/native-image/.*\.json` and GraalVM automatically merges every `META-INF/native-image/**/reflect-config.json` on the classpath.
+
+#### 4. Include Your Plugin JAR in the Native Build
+Add your plugin artifact as a dependency in your custom `kompile-cli-main` build (or pass it on `-cp` alongside the shaded CLI JAR) and run the GraalVM native build profile (`native-maven-plugin`):
+
+```bash
+mvn -pl kompile-cli/kompile-cli-main -am -Pnative package -DskipTests
+```
+
+### 5B. Runtime Native-Binary Plugins (No Host Rebuild, Zero JVM)
+
+To extend a **pre-built** GraalVM native `kompile` binary without requiring a JVM on the user's machine, compile your plugin into a standalone native binary — using **GraalVM `native-image`** on your own Java tool (e.g. `ChangelogMain` from Walkthrough B), or using **Go, Rust, or C** — and package it with `"kind": "executable"`:
+
+```bash
+# Example: compile ChangelogMain from Walkthrough B into a standalone native executable
+native-image --no-fallback \
+  -jar target/changelog-helper-1.0.0.jar \
+  -o changelog-native-ext/bin/changelog-helper
+```
+
+`changelog-native-ext/extension.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "id": "changelog-helper",
+  "version": "1.0.0",
+  "timeoutSeconds": 30,
+  "commands": {
+    "changelog": {
+      "kind": "executable",
+      "path": "bin/changelog-helper",
+      "args": ["--cli"]
+    }
+  },
+  "mcp": {
+    "kind": "executable",
+    "path": "bin/changelog-helper",
+    "args": ["--mcp"]
+  },
+  "tools": [
+    {
+      "name": "recent_commits",
+      "description": "Return recent Git commits in the current working directory",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "description": "Number of commits to return (1-50)"
+          }
+        },
+        "required": ["count"]
+      }
+    }
+  ]
+}
+```
+
+Install identically on any native or JVM `kompile` binary (`kompile extension install ./changelog-native-ext` or `.zip --sha256 <hex>`). The exact same `"kind": "executable"` contract also works for Python, Node, or shell scripts (`chmod +x`).
+
+### 5C. Native-Image Plugin Qualification Gates
+
+Kompile ships opt-in `--no-fallback` GraalVM native-image tests that verify both compile-time SPI plugins and runtime native process plugins in isolation:
+
+```bash
+# 1. Qualify compile-time ServiceLoader CliExtension discovery + Picocli command execution
+mvn -o -pl :kompile-cli-main \
+  -Dtest=CliExtensionNativeImageTest \
+  -Dkompile.nativeImageExecutable=/path/to/graalvm/bin/native-image \
+  -Dexec.skip=true test
+
+# 2. Qualify standalone CliToolProvider across CHAT & MCP surfaces (verifies zero host/runtime leakage)
+mvn -o -pl :kompile-cli-tool-api \
+  -Dtest=ToolProviderNativeImageTest \
+  -Dkompile.nativeImageExecutable=/path/to/graalvm/bin/native-image \
+  test
+
+# 3. Qualify runtime native binary installation & execution on a pre-built native host (no rebuild)
+mvn -o -pl :kompile-cli-main \
+  -Dtest=ProcessExtensionNativeImageTest \
+  -Dkompile.nativeImageExecutable=/path/to/graalvm/bin/native-image \
+  -Dexec.skip=true test
+```
 
 ---
 
@@ -497,7 +632,8 @@ To ship a zero-JVM extension written in Python, Go, Rust, Node, or shell, use th
 
 | Error / Symptom | Cause | Fix |
 | --- | --- | --- |
-| Drop-in JAR in `~/.kompile/extensions/jars/` didn't load | Running a **GraalVM native** `kompile` binary, or missing `META-INF/services/ai.kompile.cli.plugin.api.CliExtension` | Drop-in SPI JARs load in JVM mode (`cli-harness-any` / `kompile.sh` / `kompile.cmd`); for native binaries, package as `"kind": "jar"` in `extension.json` (Section 4) |
+| Drop-in JAR in `~/.kompile/extensions/jars/` didn't load | Running a **GraalVM native** `kompile` binary, or missing `META-INF/services/ai.kompile.cli.plugin.api.CliExtension` | Drop-in SPI JARs load in JVM mode (`cli-harness-any` / `kompile.sh` / `kompile.cmd`); for pre-built native binaries, package as `"kind": "jar"` (Section 4) or `"kind": "executable"` (Section 5B), or compile into a custom native image (Section 5A) |
+| Custom native-image SPI command fails with reflection error | Annotated `@CommandLine.Command` class or Jackson DTO missing GraalVM reflection metadata | Use `CommandSpec.wrapWithoutInspection(...)` / `JsonNode`, or add `picocli-codegen` and `META-INF/native-image/<groupId>/<artifactId>/reflect-config.json` (Section 5A) |
 | Drop-in SPI JAR crashes JVM startup | Broken class, missing transitive dependency, or bad `ServiceLoader` entry | Run with `KOMPILE_NO_EXTENSION_JARS=1` and remove or fix the offending `.jar` in `~/.kompile/extensions/jars/` |
 | `Extension MCP input schema mismatch: <tool>` | Subprocess `tools/list` returned a different `inputSchema` than `extension.json` | Ensure the JSON schema in `tools/list` matches `extension.json` verbatim |
 | `Declared extension MCP tool is missing: <tool>` | Subprocess omitted a tool listed in `extension.json` | Return every declared tool from `tools/list` |

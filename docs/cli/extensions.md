@@ -1,7 +1,7 @@
 # Extensions & Plugins
 
 ::: tip Hands-On Walkthrough
-Want a step-by-step guide covering the **six default built-in extensions**, dropping in a **physical Java SPI `.jar`** (`~/.kompile/extensions/jars/`), and packaging a **runnable `.jar` Process Extension** (`extension.json` + `"kind": "jar"`) for native & JVM binaries? Start with **[Building & Managing Kompile Extensions](../getting-started/extension-walkthrough.md)**.
+Want a step-by-step guide covering the **six default built-in extensions**, installing a **physical Java SPI `.jar`** (`kompile extension install <file.jar>`), packaging a **runnable `.jar` Process Extension** (`"kind": "jar"`), and building **GraalVM Native-Image Plugins** (both compile-time SPI and runtime native executables)? Start with **[Building & Managing Kompile Extensions](../getting-started/extension-walkthrough.md)**.
 :::
 
 Kompile provides several extension points depending on whether you want to ship new CLI commands + MCP tools, connect third-party MCP servers, wrap quick shell/HTTP helpers, add reusable skills/roles, enforce tool hooks, or package an entire persona.
