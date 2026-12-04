@@ -164,7 +164,7 @@ export default defineConfig({
               { text: 'Edit Coordinator & Message Bus', link: '/concepts/edit-coordinator-message-bus' },
               { text: 'Monitors & Reactive Wake-Ups', link: '/concepts/monitors' },
               { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
-              { text: 'Import & Resume', link: '/concepts/import-and-resume' }
+              { text: 'Import, Resume & Vendor Switching', link: '/concepts/import-and-resume' }
             ]
           },
           {

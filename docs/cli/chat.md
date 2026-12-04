@@ -44,6 +44,17 @@ kompile chat --prompt "Audit src/auth for token refresh races" --output-format s
 
 See **[Starting & Remote Sign-In Walkthroughs](../getting-started/agent-walkthroughs.md)** and **[Quickstarts by Audience](../getting-started/quickstarts.md)** for provider-specific options.
 
+## Changing vendor mid-conversation & resuming across vendors
+
+You never need to restart a chat to switch providers, accounts, or models:
+
+- **Switch vendor / auth / credential / model live in terminal chat**: Run `/auth` (or its alias `/provider`) to pick a new vendor, auth route, named credential, and model without leaving the REPL. Run `/model` to change models on the current vendor. Same-route model switches keep live Claude Code / OpenCode sessions and processes intact; cross-vendor switches keep the same session ID, transcript, `ConversationLedger`, and owned background tasks while replaying provider-neutral history onto the new vendor's API format.
+- **Switch live in the Web Harness or passthrough**: Run `/provider` to open **Session configuration → Chat route**, or run `/model <vendor>:<model>` (e.g. `/model openrouter:anthropic/claude-sonnet-4-5` or `/model codex:gpt-5.4`) to move directly between standard vendors and native passthrough frameworks.
+- **Automatic failover on quota exhaustion**: Run `/model failover` (alias `/model ladder`) to configure ordered backup rungs across accounts or vendors without overwriting your saved primary config.
+- **Resume across vendors later**: Use `kompile chat --resume <id> --provider <vendor> --model <model>` or `kompile resume --session-id <id> --agent <claude|codex|agy|opencode|qwen|gemini|pi|kompile>`.
+
+See **[Import, Resume & Mid-Conversation Vendor Switching](../concepts/import-and-resume.md)** for the full per-vendor resume matrix and mid-conversation handoff details.
+
 ## Garbage collection (`/gc`, `gc` tool)
 
 > [!TIP]
