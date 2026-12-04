@@ -43,6 +43,7 @@ import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.ModelCatalogSelection;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.config.SetupWizard;
+import ai.kompile.cli.main.config.ToolGatewayWizard;
 import ai.kompile.cli.main.chat.enforcer.DirectionJudge;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerMenuWizard;
@@ -799,6 +800,25 @@ public class ChatCommandRouter {
             case "/acp":
                 AcpSlashCommand.handle(rest, repl != null ? repl.getChatConfig() : null,
                         repl != null ? repl.getDirectClient() : null, System.out);
+                return true;
+
+            case "/eval":
+                HarnessEvalGatewaySlashCommands.handleEval(rest,
+                        repl != null ? repl.getWorkingDirectory() : Path.of("."), System.out);
+                return true;
+
+            case "/perf":
+                HarnessEvalGatewaySlashCommands.handlePerf(rest, System.out);
+                return true;
+
+            case "/gateway":
+            case "/guardrails":
+                HarnessEvalGatewaySlashCommands.handleGateway(rest,
+                        repl != null ? repl.getWorkingDirectory() : Path.of("."),
+                        agenticLoop != null ? agenticLoop::getToolGatewayInterceptor : null,
+                        agenticLoop != null ? agenticLoop::reloadToolGateway : null,
+                        ToolGatewayWizard::run,
+                        System.out);
                 return true;
 
             case "/enforce":
@@ -1638,6 +1658,9 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/stats [tools …]")).append("    Session stats; tool tokens + session/call drill-down\n");
             body.append("  ").append(renderer.cyan("/diffs [count]")).append("     Recent session diffs, newest first (default 20; 1–100)\n");
             body.append("  ").append(renderer.cyan("/test-milestones")).append("   Session test milestones: auto capture + agent records\n");
+            body.append("  ").append(renderer.cyan("/eval [cmd]")).append("        Evaluation suites & run reports (list/report/show/inspect/create/compare/trend)\n");
+            body.append("  ").append(renderer.cyan("/perf [cmd]")).append("        Performance harness leaderboard & recommendations (report/recommend/config/stats)\n");
+            body.append("  ").append(renderer.cyan("/gateway [cmd]")).append("     Tool Gateway & command guardrails (status/rules/reload/setup; alias: /guardrails)\n");
             body.append("  ").append(renderer.cyan("/copy")).append("              Copy latest assistant response\n");
             body.append("  ").append(renderer.cyan("/subagent-config")).append("     Subagent concurrency, model-ban and failover settings wizard\n");
             body.append("  ").append(renderer.cyan("/subagent-breakdown")).append("  Where a subagent's tokens came from (startup, skills, tool loads, results)\n");
@@ -1675,6 +1698,9 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/transcript")).append("         Local transcript file\n");
             body.append("  ").append(renderer.cyan("/diffs [count]")).append("     Recent session diffs, newest first (default 20; 1–100)\n");
             body.append("  ").append(renderer.cyan("/test-milestones")).append("   Session test milestones: auto capture + agent records\n");
+            body.append("  ").append(renderer.cyan("/eval [cmd]")).append("        Evaluation suites & run reports (list/report/show/inspect/create/compare/trend)\n");
+            body.append("  ").append(renderer.cyan("/perf [cmd]")).append("        Performance harness leaderboard & recommendations (report/recommend/config/stats)\n");
+            body.append("  ").append(renderer.cyan("/gateway [cmd]")).append("     Tool Gateway & command guardrails (status/rules/reload/setup; alias: /guardrails)\n");
             body.append("  ").append(renderer.cyan("/copy")).append("              Copy latest assistant response\n");
             body.append("  ").append(renderer.cyan("/conversations")).append("      List all saved conversations\n");
             body.append("  ").append(renderer.cyan("/clear")).append("              Start a new conversation in this process\n");
