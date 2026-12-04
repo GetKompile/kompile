@@ -4,6 +4,15 @@ Kompile's **Enforcer** plane is the hard, deterministic layer that runs before t
 
 The same deterministic policy (`ShellMandatePolicy`) is wired into every tool-validation path: MCP stdio & daemon sessions (`EnforcerToolCallGuard`), inline judge evaluation (`EnforcerJudge`), inline keyword evaluation (`KeywordEnforcerEvaluator`), and native provider `PreToolUse` hooks (`ShellMandateHook`).
 
+::: tip Configure With the Guided Wizard (No Hand-Editing Required)
+To set up project enforcer rules interactively without typing flags or editing JSON:
+- **In the terminal:** run `kompile configure enforcer`, `kompile enforcer init`, or bare `kompile configure` (option **6 — Enforcer**).
+- **Inside `kompile chat`:** run `/enforcer init` (or `/judge init`) to launch the numbered setup wizard and reload immediately.
+- **Via an agent:** describe the rule in plain English (`enforcer_config` tool).
+
+See **[Policy Enforcer CLI & Wizard](../cli/enforcer.md)** for the full step-by-step wizard walkthrough.
+:::
+
 ---
 
 ## 1. Shell Mandate (`ShellMandatePolicy`)
