@@ -90,6 +90,7 @@ export default defineConfig({
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
           { text: 'Building a Kompile Spin', link: '/getting-started/spin-walkthrough' },
           { text: 'Building & Managing Extensions', link: '/getting-started/extension-walkthrough' },
+          { text: 'Customizing the Harness With an Agent', link: '/getting-started/customize-harness-with-agent' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Projects', link: '/getting-started/projects' }
         ]

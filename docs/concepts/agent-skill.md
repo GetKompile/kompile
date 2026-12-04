@@ -74,6 +74,7 @@ A primary goal of `kompile-harness` is helping an agent translate what you ask f
 
 ## Related guides
 
+- [Customizing the Harness Using an Agent](../getting-started/customize-harness-with-agent.md) — End-to-end walkthrough of using plain-English prompts and Kompile's self-configuration MCP tools (`onboarding`, `enforcer_config`, `policy_enforce`, `hooks`, `judge_control`, `skill_manager`, `role_manager`, `config_archive`, and `spin`)
 - [Edit Coordinator & Message Bus](./edit-coordinator-message-bus.md) — How multi-agent locks, durable mailboxes, wakes, and `CoordinationMessageMandate` work
 - [Monitors & Reactive Wake-Ups](./monitors.md) — Automatic process completion monitors, `process_notify`, advisory `monitor_edit` lock watchers, resource waiters, and the `sleep`/`timeout` ban
 - [Skills & Skill Manager (`skill_manager`)](./skill-manager.md) — How skills, layouts, precedence, and cross-CLI scanning work
