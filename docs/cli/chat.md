@@ -42,7 +42,7 @@ kompile chat --mode passthrough --agent claude
 kompile chat --prompt "Audit src/auth for token refresh races" --output-format stream-json
 ```
 
-See **[Starting & Remote Sign-In Walkthroughs](../getting-started/agent-walkthroughs.md)** and **[Quickstarts by Audience](../getting-started/quickstarts.md)** for provider-specific options.
+See **[Headless & Streaming Mode (`kompile exec` & `stream-json`)](streaming-and-headless.md)** for full non-interactive piping, JSONL event types, exit codes, and `jq`/CI recipes, or **[Starting & Remote Sign-In Walkthroughs](../getting-started/agent-walkthroughs.md)** and **[Quickstarts by Audience](../getting-started/quickstarts.md)** for provider-specific options.
 
 ## Changing vendor mid-conversation & resuming across vendors
 
