@@ -128,6 +128,7 @@ export default defineConfig({
           { text: 'Walkthroughs Overview', link: '/getting-started/walkthroughs' },
           { text: 'Starting & Remote Sign-In', link: '/getting-started/agent-walkthroughs' },
           { text: 'Customizing the Harness With an Agent', link: '/getting-started/customize-harness-with-agent' },
+          { text: 'Hands-On Guide to Subagents', link: '/getting-started/subagent-walkthrough' },
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
           { text: 'Crawling PDFs & Knowledge Graphs', link: '/getting-started/pdf-crawl-graph-walkthrough' },
           { text: 'Building a Kompile Spin', link: '/getting-started/spin-walkthrough' },

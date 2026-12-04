@@ -8,6 +8,7 @@ Once Kompile is installed and you have run your first session ([Quick Start](/ge
 |---|---|---|---|
 | **Start chatting, sign in remotely (SSH/headless), or switch between CLI and browser** | **[Starting & Remote Sign-In Walkthroughs](./agent-walkthroughs.md)** | ~5 min | First agent run, remote OAuth / device-code / API-key sign-in over SSH, and launching `kompile chat --web` |
 | **Configure guardrails, subagent budgets, hooks, and project rules interactively** | **[Customizing the Harness With an Agent](./customize-harness-with-agent.md)** | ~10 min | Numbered interactive wizards (`/enforcer`, `/judge`, `/subagent-config`, `/hooks`, `/resources`), project `.kompile/` files, and reusable workflows |
+| **Delegate research, parallel edits, and quorum reviews to governed child agents** | **[Hands-On Guide to Subagents](./subagent-walkthrough.md)** | ~10 min | `/subagent-config` caps & failover, `task` / `multi_task` / `quorum_task`, live Process & Subagent Browser, `subagent_resume`, custom `/roles`, and `/subagent-breakdown` |
 | **Share memories, transcripts, artifacts, or remote GPUs across two machines** | **[Connecting Peers & Remote Storage](./peer-walkthroughs.md)** | ~10 min | Pinned-TLS peer pairing (`kompile peer`), `kompile sync`, and S3/R2/blob-store `kompile sources` |
 | **Crawl PDFs into a queryable, verifiable knowledge graph (local or remote)** | **[Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)** | ~10 min | Tool/runtime verification, local (`local-runtime`) vs remote (`kompile-app`) PDF + scanned-PDF crawls, and `ask_graph_*` / `graph_reasoning_query` |
 | **Package a curated agent persona with prompts, tools, and optional models** | **[Building a Kompile Spin](./spin-walkthrough.md)** | ~15 min | `kompile.spin.yaml`, bundled prompts/skills/MCP config, and installable `kompile spin` archives |
@@ -20,9 +21,10 @@ If you are setting up Kompile for a team or a long-lived codebase, work through 
 ```
 1. Starting & Remote Sign-In   → get authenticated on local or remote machines
 2. Customize With an Agent     → lock in enforcer, judge, and subagent budgets
-3. Peers & Remote Storage      → sync memory, transcripts, and artifacts across hosts
-4. Extensions & Plugins        → add repo-specific tools, hooks, or Java SPI JARs
-5. Kompile Spins               → bundle your setup into a shareable installable persona
+3. Hands-On Subagents          → delegate research, parallel edits, and quorum reviews safely
+4. Peers & Remote Storage      → sync memory, transcripts, and artifacts across hosts
+5. Extensions & Plugins        → add repo-specific tools, hooks, or Java SPI JARs
+6. Kompile Spins               → bundle your setup into a shareable installable persona
 ```
 
 ## Before and after these walkthroughs
