@@ -24,6 +24,28 @@ Two operational modes run through the same REPL shell:
 - **Local mode** (default `cli-harness`) — direct LLM API streaming (`DirectLlmClient`) with local tool execution inside `AgenticChatLoop`.
 - **Server mode** (connected to `kompile-app` via MCP SSE) — inline RAG chat, server-side agent streaming, and MCP tool execution.
 
+## SetupWizard & session bootstrap
+
+When `kompile chat` starts without an existing config (or with `--setup`), `SetupWizard` runs a mode-first numbered wizard so users never see irrelevant API-key prompts when launching a passthrough CLI or resuming a session:
+
+1. **Mode selection**: Standard Chat, Passthrough (`claude`, `codex`, `agy`, `opencode`, etc. — either Kompile-managed with MCP/memory/guardrails injected, or direct native terminal), Workflow team, Resume (`kompile resume`), or Resume All (`30m`–`24h` window).
+2. **Runtime selection (Standard Chat)**: Kompile local model (`local-runtime`), external OpenAI-compatible local endpoint (Ollama/vLLM/LM Studio), direct cloud/OAuth provider, or installed `kompile-chat` service.
+3. **Auth & live model discovery**: OAuth, API key, or named stored credential; queries the provider's live model catalog (falling back to `~/.kompile/cache/model-catalogs.json` when offline) and selects model + reasoning effort.
+4. **Scoped persistence**: Saves to session, project `<repo>/.kompile/`, or global `~/.kompile/config/`, optionally as a named project profile.
+
+Before the first model call, session bootstrap merges layered configs (`chat-ui-config.json`, `subagent-config.json`, `enforcer-config.json`, `SessionModelLadder`), mounts built-in and `.mcp.json` tools, loads `AGENTS.md` / `.kompile/rules/` / skills / code-index state, prepares `<memory_context>` (standing rules, relevant memories, warn-only incidents) and `<kompile_reminders>`, binds `AgentBroadcastManager` to `<repo>/.kompile/coordination/`, drains any `.pending-events.json` wakes, and brings up `KompileTui` (`TopBar`, managed transcript, optional `ChatSidebar`, input pane, activity pane, `StatusBar`) or `--web-controls -` SSE streaming.
+
+## Inside the six-stage agent execution loop (`AgenticChatLoop`)
+
+Inside a standard agentic turn, the harness structures tool execution across six stages:
+
+1. **Recall & orient**: Injects `<memory_context>` and `<kompile_reminders>`, with deeper lookup via `memory`, `code_search`/`code_graph`, `grep_batch`, `glob`, `lsp`, and `read_batch` (Enforcer redirects raw `cat`/`grep`/`find`/`sed`).
+2. **Plan & track**: Maintains a live `todowrite` checklist rendered in the Activity Pane (`/todos`) and Web `/processes` tab, and evaluates parallel fan-out.
+3. **Delegate & coordinate**: Calls `resolve_model` before `task`/`multi_task`/`quorum_task` (honoring `/subagent-config ban` and explicit credentials), coordinates on `.kompile/coordination/` via `edit_coordinator` (file locks, `monitor_edit`, FIFO named locks, `preflight_activity` / `wait_for_activity` RAM/GPU lanes, durable mail with `CoordinationMessageMandate`), and enforces the mandatory subagent `progress` exit gate.
+4. **Edit safely**: Enforces read-before-edit on `edit`/`edit_batch`/`edit_patch`/`write`, blocks forbidden git/config operations, and logs every edit into `diff_index`.
+5. **Verify, build & recover**: Validates touched files with fail-closed `lsp action=check`, compiles/tests through `build` or monitored `process action=launch` (host-side `timeout_minutes`, `process_notify`, no shell `sleep`/wait loops), and triggers request-boundary `ModelFailoverController` retries on quota/outage failures.
+6. **Judge, compact & persist**: Runs configured Judge audits, triggers `/auto-compact` near context ceilings, records `progress` reports and durable memories, and persists transcripts under `~/.kompile/conversations/`.
+
 ## How every input line is routed (`submitInteractiveLine`)
 
 When you press **Enter**, `ChatRepl.submitInteractiveLine` evaluates the line in strict deterministic order so interactive prompts, queue edits, and modals never collide with streaming turns:

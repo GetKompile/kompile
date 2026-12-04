@@ -123,7 +123,7 @@ Because the Web Harness drives the real `kompile` CLI child process under the ho
 ## Next steps
 
 - **Step-by-step agent & remote sign-in walkthroughs**: See **[Walkthroughs: Starting an Agent & Signing In to a Remote Agent](./agent-walkthroughs.md)** for full CLI and Web Harness flows (including remote SSH `--manual` / device-code OAuth and the Web **Provider Accounts & Sign-In** dialog).
-- **End-to-end walkthrough**: See **[How a Kompile Session Works](./how-it-works.md)** to trace the full flow from `kompile chat` → `SetupWizard` through how the agent researches, plans, delegates, edits, verifies, and persists state.
+- **How a session & turn work**: See **[How a Kompile Session Works](./how-it-works.md)** for what you see from `kompile chat` / `kompile resume` through how a standard agent turn pulls memories, reminders, tools, and verification.
 - **Architecture deep dives**: Read **[The CLI Harness (TUI, Navigation & Configuration)](../concepts/cli-harness.md)** for the terminal UI outline, menu navigation, `/ui` display presets, and `kompile configure` — or **[The Web Harness](../concepts/web-harness.md)** for `KompileCliHarnessClient`, `--web-controls -`, `HarnessReplayBuffer`, `pty4j` terminals, and CLI↔Web parity.
 - **Pick your provider**: Jump to **[Quickstarts by Audience](./quickstarts.md)** for Codex, Claude, Antigravity (`agy`), GitHub Copilot, OpenCode, OpenRouter, Fireworks AI, Together AI, or Local Models.
 - **Move sessions across tools**: See **[Import & Resume](../concepts/import-and-resume.md)** for all 11 external CLI/IDE adapters and cross-agent handoff.

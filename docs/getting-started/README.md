@@ -20,7 +20,7 @@ kompile chat             # Terminal coding harness (or `kompile chat --web` for 
 | Order | Page | What you'll learn |
 |---|---|---|
 | **1** | **[Installation & Updates](./installation.md)** | Slim `cli-harness` vs. `local-runtime` vs. `full`, release channels (`prerelease`/`stable`), and self-updates |
-| **2** | **[How a Session Works](./how-it-works.md)** | End-to-end journey from `kompile chat` → `SetupWizard` → turn loop, tools, and persistence |
+| **2** | **[How a Session Works](./how-it-works.md)** | What a real session looks like: auth & model → chat or resume → how a standard agent turn runs |
 | **3** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and browser `kompile chat --web` |
 | **4** | **[Standard Daily Workflow](./daily-workflow.md)** | Project init, quota/cost visibility, creating skills, staging with `draft`, and controlling subagents |
 | **5** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and `kompile.project.json` scope settings per repository |
