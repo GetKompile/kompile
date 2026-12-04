@@ -79,5 +79,5 @@ How Kompile retains durable knowledge, grounds claims, reuses procedures, and tr
 ## Where to go next
 
 - **Want to configure these interactively right now?** Follow **[Customizing the Harness With an Agent](../getting-started/customize-harness-with-agent.md)**.
-- **Looking for Kompile's code-intelligence tools (`lsp`, `code_index`, `draft`)?** Go to **[Coding Tools Overview](../coding/README.md)**.
-- **Looking for document crawling, RAG pipelines, and knowledge-graph concepts?** See **[Core Platform & Knowledge Concepts](./README.md)**.
+- **Looking for Kompile's code-intelligence tools (`lsp`, `code_index`, `draft`)?** Go to **[Coding Tools Overview](/coding/)**.
+- **Looking for document crawling, RAG pipelines, and knowledge-graph concepts?** See **[Core Platform & Knowledge Concepts](/concepts/)**.

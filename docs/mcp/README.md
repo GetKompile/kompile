@@ -10,7 +10,7 @@ Kompile exposes its full tool set to any MCP-compatible agent (Claude Code, Code
 | **2** | **[How the MCP Server Works](./server-architecture.md)** | Stdio vs. shared daemon (`kompile serve`) vs. SSE/Streamable HTTP, `--profile` & `--schema-level` compaction, `activate_tools`, Enforcer middleware, and `ToolResultReferenceCache` (`ref:ID`) |
 | **3** | **[MCP Tool Reference](./tools.md)** | Complete catalog of file, search, code, build, process, memory, graph, crawl, and delegation tools |
 | **4** | **[Custom MCP Servers](./custom-servers.md)** | Registering external MCP servers at user or project scope (`kompile mcp add`) |
-| **5** | **[Configuration Reference](../configuration/README.md)** | Full map of `~/.kompile/` user config, `<project>/.kompile/` overrides, and interactive CLI wizards |
+| **5** | **[Configuration Reference](/configuration/)** | Full map of `~/.kompile/` user config, `<project>/.kompile/` overrides, and interactive CLI wizards |
 
 ## Transport modes
 
