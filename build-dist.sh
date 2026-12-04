@@ -1729,13 +1729,13 @@ if [ "${CLI_NATIVE}" = true ]; then
 fi
 fi
 
-# First-party skill packages, including references/scripts, are managed payload.
-# Never collect release skills from the build machine's vendor or user directories.
-# The CLI loads its bundled defaults from lib/skills in every variant, so this
-# stays outside the product-extras block above (dist.xml ships them the same way).
-mkdir -p "${DIST_DIR}/lib/skills"
-cp -R skills/. "${DIST_DIR}/lib/skills/"
-echo "  lib/skills/ (first-party skill packages)"
+# Optional skill packages (e.g. from a downstream spin or overlay) are staged
+# into lib/skills/ when present. Never collect skills from user/vendor dirs.
+if [ -d "skills" ]; then
+    mkdir -p "${DIST_DIR}/lib/skills"
+    cp -R skills/. "${DIST_DIR}/lib/skills/"
+    echo "  lib/skills/ (skill packages)"
+fi
 
 # The agent CLI is part of the full CLI contract, not a product extra. Keep it in
 # native cli-only/local archives as well as full product distributions. Slim cli-harness omits it.

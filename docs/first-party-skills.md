@@ -1,11 +1,11 @@
-# First-party skills
+# Bundled & Custom Skills
 
 Kompile does not require another vendor's CLI or skill directories to load skills.
 
-- Repository-owned packages live in `skills/<name>/SKILL.md`, with supporting
-  `references/`, scripts, and assets alongside the entry point.
-- Both `build-dist.sh` and the Maven distribution assembly ship the complete tree
-  into `<install>/lib/skills/`. `install.sh --dev` copies the same defaults.
+- Downstream spins or custom distributions can optionally stage bundled skill packages
+  under `<install>/lib/skills/<name>/SKILL.md` (with supporting `references/`, scripts,
+  and assets alongside the entry point); when a build checkout supplies a `skills/`
+  overlay, `build-dist.sh` and `install.sh --dev` copy it into `<install>/lib/skills/`.
 - The shared skill loader used by chat and `skill_manager` reads bundled defaults
   from `KompileHome.installDirectory()`, including custom install locations.
 - User definitions remain in `~/.kompile/skills/`; project definitions remain in
@@ -18,13 +18,9 @@ compatibility feature; `list_skills`, `get_skill`, and `expand_template` use the
 combined registry. `scan_provider_skills` is specifically a project vendor scan,
 not the complete registry.
 
-Only repository-owned packages are shipped. Adding a skill to a vendor directory
-or `~/.kompile/skills` on a developer machine does not publish it. To distribute
-one, add a portable package to the repository's `skills/` tree, including all its
-referenced files. Do not embed credentials or machine-specific absolute paths.
-Currently that tree contains `kompile-orchestrator` and `kompile-harness` (how an
-agent should act inside and configure the Kompile harness); built-in commands such as
-`/review` and `/test` are separately embedded in the CLI.
+For the public Kompile harness guide fetchable by any agent, see
+[`SKILL.md`](./concepts/agent-skill.md) (`https://getkompile.github.io/kompile/SKILL.md`).
+Built-in commands such as `/review` and `/test` are separately embedded in the CLI.
 
 ## Maintaining user and project skills
 
