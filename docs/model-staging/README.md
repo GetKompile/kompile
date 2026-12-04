@@ -43,13 +43,24 @@ curl http://localhost:8090/v1/chat/completions \
 
 Supports streaming, speculative decoding, prompt templates, text processing pipelines, and generation cancellation.
 
-## Training and fine-tuning
+## Training, fine-tuning, alignment & abliteration
 
-Training jobs with PEFT (LoRA, etc.), knowledge distillation, and alignment are managed through REST endpoints with SSE log streaming and metrics tracking. Dataset management is built in.
+All training and model-editing workflows are backed by `TrainingSubprocessMain` and `AbliterationService` with JSONL dataset management, SSE log/metric streaming, and deployable artifact manifests:
 
-## Graph compiler
+- **Full fine-tuning & 8 PEFT methods**: LoRA, QLoRA (4-bit base / `ggml_qmatmul_lora`), AdaLoRA, DyLoRA, DoRA, IA³, Prompt Tuning, and Prefix Tuning, plus adapter weight merging.
+- **Knowledge distillation**: Logit Knowledge Distillation (`LOGIT_KD`) with temperature-scaled KL divergence.
+- **Post-training alignment**: RLHF, DPO, KTO, ORPO, PPO, and GRPO.
+- **Training-free abliteration (`POST /api/abliteration/apply`)**: Computes or accepts refusal directions (`RefusalDirectionFinder`) with optional Winsorization and orthogonalizes matching weights (`WeightOrthogonalizer`) directly in SameDiff without a training loop.
 
-SameDiff graph optimization with Triton GPU compilation, caching, and async compilation jobs. Compare optimized vs. unoptimized graph performance.
+## Graph compiler & 23-pass optimizer
+
+SameDiff's 23-pass `GraphOptimizer` (cleanup, constant folding, algebraic simplification, attention/RMSNorm/SwiGLU/horizontal-MatMul/linear fusion, rematerialization, and `INT8`/`UINT8`/`FP16`/`BF16` quantization) plus Triton GPU compilation, graph/quantization comparison benchmarks, and async compilation jobs.
+
+## 90+ MCP tools (SSE) & inline `model_runtime`
+
+Model Staging exposes over **90 `staging_*` MCP tools** over SSE (`ModelStagingTool`) covering registry management, conversion, optimization, Triton compilation, training, PEFT, distillation, alignment, evaluation, LLM/VLM execution, and pipelines. For server-free folder-local import, conversion, and graph optimization directly inside `kompile chat`, use the inline `model_runtime` MCP tool.
+
+See **[Model Import, Optimization, Fine-Tuning & Abliteration](../local-models/model-engineering.md)** for the complete pass catalog, PEFT/alignment/abliteration reference, and inline harness examples.
 
 ## Kompile Archives (.karch)
 

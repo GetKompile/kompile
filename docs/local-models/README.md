@@ -10,9 +10,10 @@ By default, Kompile installs as a tiny, backend-agnostic **`cli-harness`**. When
 |---|---|---|
 | **1** | **Local Models & `local-runtime`** *(this page)* | Installing the `local-runtime` overlay, hardware detection, `kompile local-models`, and lease-pooled local chat |
 | **2** | **[How the Local Runtime Works](./runtime-architecture.md)** | Platform spins, hardware/compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), and DynamicShapePlan (DSP) |
-| **3** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile uses the runtime for RAG embeddings, semantic memory, local LLM serving, OCR/VLMs, and training |
-| **4** | **[Model Staging](/model-staging/)** | Dedicated model lifecycle service (`:8090`) for downloading, converting, serving, and hot-reloading models |
-| **5** | **[Kompile Server](/server/)** · **[Web UI](/server/web-ui)** · **[REST API](/server/rest-api)** | Full multi-process web application (`:8080` / `:8081` / `:8082`) for teams and persistent document search |
+| **3** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile uses the runtime for RAG embeddings, semantic memory, local LLM serving, OCR/VLMs, and subprocess isolation |
+| **4** | **[Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** | Inline `model_runtime` MCP workflows + 23-pass `GraphOptimizer`, Triton compiler, 8 PEFT methods (LoRA/QLoRA/DoRA/IA³), distillation, 6 alignment algorithms, and training-free abliteration |
+| **5** | **[Model Staging](/model-staging/)** | Dedicated model lifecycle service (`:8090`) with Angular UI, REST API, `.karch` archives, and 90+ `staging_*` MCP tools |
+| **6** | **[Kompile Server](/server/)** · **[Web UI](/server/web-ui)** · **[REST API](/server/rest-api)** | Full multi-process web application (`:8080` / `:8081` / `:8082`) for teams and persistent document search |
 
 ---
 
