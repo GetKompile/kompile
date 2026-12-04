@@ -194,22 +194,7 @@ See **[Projects](/getting-started/projects)** for how project boundaries, `.komp
 
 ## Configuration (`~/.kompile/config/gc-config.json`)
 
-All fields are optional; missing fields use the defaults below (`GcConfig`):
-
-```json
-{
-  "chatMaxAgeDays": 30,
-  "chatMaxTotalMb": 0,
-  "chatMaxPerSource": 0,
-  "trashGraceDays": 7,
-  "sessionTmpMaxIdleDays": 7,
-  "processOutputMaxIdleDays": 7,
-  "auxMaxAgeDays": 30,
-  "memoryBackupsKeep": 5,
-  "libBackupsKeep": 2,
-  "autoArchiveAtStartup": false
-}
-```
+All retention defaults work out of the box. To adjust any threshold, ask the agent in chat (for example, *"Archive idle chats after 14 days and cap total unpinned chat storage at 500 MB in `gc-config.json`"*). Every field in `~/.kompile/config/gc-config.json` is optional and defaults to the values below:
 
 | Field | Default | Meaning |
 |---|---|---|

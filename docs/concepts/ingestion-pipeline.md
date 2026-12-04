@@ -41,15 +41,7 @@ Loaded text is split into chunks using one of the available strategies:
 | `markdown` | Markdown-aware splitting (respects headings, code blocks) |
 | `table-aware` | Preserves table structure during splitting |
 
-Configuration:
-
-```json
-{
-  "chunkSize": 500,
-  "chunkOverlap": 50,
-  "chunkerType": "recursive"
-}
-```
+Defaults use `recursive` chunking (`chunkSize: 500`, `chunkOverlap: 50`). Ask the agent in chat (for example, *"Crawl `./papers` using `table-aware` chunking with 800-token chunks and 80-token overlap"*) or set per-source chunking options in the Web Crawl UI.
 
 ### 4. Graph extraction (optional)
 

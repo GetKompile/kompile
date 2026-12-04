@@ -89,70 +89,33 @@ In local CLI / MCP mode (default), `diff_index` is strictly **project-scoped** u
 
 ---
 
-## Practical examples
+## Practical workflows (ask in chat or run `/diffs`)
+
+You never need to write query JSON by hand — ask your agent in plain English and it calls `diff_index` with the exact filters and paging automatically:
 
 ### 1. Trace every edit to a file across a time window
 
-```json
-{
-  "action": "search",
-  "file_path": "src/**/AgenticChatLoop.java",
-  "since": "2026-12-01T00:00:00Z",
-  "until": "2026-12-04T23:59:59Z",
-  "sort_by": "timestamp",
-  "sort_dir": "asc",
-  "limit": 50,
-  "offset": 0
-}
-```
+> **Ask in chat:** *"Use `diff_index` to show every edit made to `AgenticChatLoop.java` between Dec 1 and Dec 4, oldest first."*
 
-When `metadata.has_more` is `true`, repeat with `"offset": <metadata.next_offset>` keeping filters and sort identical.
+The agent searches `file_path="src/**/AgenticChatLoop.java"` with `since`/`until` bounds and `sort_by="timestamp"`, `sort_dir="asc"`, automatically paging with `next_offset` whenever `has_more` is `true`.
 
 ### 2. Find who removed or changed a specific symbol
 
-```json
-{
-  "action": "search",
-  "query": "CliToolGatewayInterceptor",
-  "sort_by": "timestamp",
-  "sort_dir": "desc",
-  "limit": 20
-}
-```
+> **Ask in chat:** *"Search `diff_index` for `CliToolGatewayInterceptor`, newest first, and show me the full unified diff for the commit where it was modified."*
 
-Then pull the full before/after and unified diff for an entry without bloating earlier search pages:
-
-```json
-{
-  "action": "get",
-  "id": "<entry-id>"
-}
-```
+The agent searches matching snippets first (keeping context small), then pulls only the target entry's full before/after diff via `diff_index` (`action="get"`).
 
 ### 3. Inspect draft revisions, applies, and reverts
 
-```json
-{
-  "action": "search",
-  "source": "kompile-draft",
-  "sort_by": "timestamp",
-  "sort_dir": "desc"
-}
-```
+> **Ask in chat:** *"List recent draft revisions, applies, and reverts from `diff_index` (`source=kompile-draft`)."*
 
-Returned entries include `diffType` (`draft`, `draft-apply`, or `draft-revert`), `model`, `draftId`, and `commitId`.
+Returned entries show `diffType` (`draft`, `draft-apply`, or `draft-revert`), `model`, `draftId`, and `commitId`.
 
 ### 4. Find the largest edits in a session
 
-```json
-{
-  "action": "session",
-  "session_id": "<session-or-worker-transcript-id>",
-  "sort_by": "total_changes",
-  "sort_dir": "desc",
-  "limit": 25
-}
-```
+> **Ask in chat:** *"Show the 25 largest file edits from session `<session-id>` sorted by total changed lines."*
+
+The agent queries `diff_index` (`action="session"`, `sort_by="total_changes"`, `sort_dir="desc"`) across either a parent chat session or a specific worker `transcriptId`.
 
 ---
 
