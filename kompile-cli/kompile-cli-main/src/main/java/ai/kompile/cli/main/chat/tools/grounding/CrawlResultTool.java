@@ -10,10 +10,11 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import org.springframework.web.client.ResourceAccessException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -24,7 +25,7 @@ import java.util.Map;
 public final class CrawlResultTool implements CliTool {
     private final GroundingBackendClient client;
     private final ObjectMapper mapper;
-    private final LocalProjectCrawlBackend localBackend;
+    private LocalProjectCrawlBackend localBackend;
 
     public CrawlResultTool(String baseUrl, ObjectMapper mapper) {
         this(new GroundingBackendClient(baseUrl), mapper);
@@ -33,7 +34,15 @@ public final class CrawlResultTool implements CliTool {
     CrawlResultTool(GroundingBackendClient client, ObjectMapper mapper) {
         this.client = client;
         this.mapper = mapper;
-        this.localBackend = new LocalProjectCrawlBackend(mapper);
+    }
+
+    private LocalProjectCrawlBackend localBackend() {
+        LocalProjectCrawlBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectCrawlBackend(mapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -84,11 +93,11 @@ public final class CrawlResultTool implements CliTool {
         if (jobId.isEmpty()) {
             return ToolResult.error("crawl_result requires jobId");
         }
-        if (LocalCrawlJobRegistry.isJobId(jobId)) {
-            return localBackend.result(jobId, context);
-        }
-        if (!client.isAvailable()) {
-            return localBackend.result(jobId, context);
+        if (LocalCrawlJobRegistry.isJobId(jobId) || !client.isAvailable()) {
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().result(jobId, context);
         }
 
         try {
@@ -109,8 +118,11 @@ public final class CrawlResultTool implements CliTool {
             metadata.put("jobId", jobId);
             handle.attachTo(metadata);
             return ToolResult.success("crawl_result", body.toPrettyString(), metadata);
-        } catch (ResourceAccessException e) {
-            return localBackend.result(jobId, context);
+        } catch (GroundingBackendClient.TransportException e) {
+            if (InstalledCliExtensions.isLocalRuntimePresent()) {
+                return localBackend().result(jobId, context);
+            }
+            return ToolResult.error("crawl_result could not reach configured crawl server: " + e.getMessage());
         } catch (Exception e) {
             return ToolResult.error("crawl_result failed: " + e.getMessage());
         }

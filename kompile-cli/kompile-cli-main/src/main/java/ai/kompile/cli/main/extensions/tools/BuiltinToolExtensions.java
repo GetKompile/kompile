@@ -2,6 +2,7 @@ package ai.kompile.cli.main.extensions.tools;
 
 import ai.kompile.cli.main.chat.tools.*;
 import ai.kompile.cli.main.chat.tools.grounding.*;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.plugin.api.CliExtensionDescriptor;
 import ai.kompile.cli.plugin.api.CliToolDescriptor;
 
@@ -52,21 +53,44 @@ public final class BuiltinToolExtensions {
         private static final CliExtensionDescriptor DESCRIPTOR = BuiltinToolExtensions.descriptor("builtin.graph",
                 Set.of("graph.local", "graph.learning"), graphTools());
         @Override public CliExtensionDescriptor descriptor() { return DESCRIPTOR; }
+        @Override public Set<String> omittedTools(ToolExtensionContext context) {
+            return InstalledCliExtensions.isLocalRuntimePresent()
+                    ? Set.of()
+                    : Set.of("graph_psl", "graph_reasoning_query");
+        }
         @Override public List<ToolContribution> createTools(ToolExtensionContext c) {
             var m = c.objectMapper();
             var url = c.baseUrl();
-            return List.of(plain(new GraphAggregateTool(url, m)), plain(new GraphForecastTool(url, m)),
-                    plain(new GraphCentralityTool(url, m)), plain(new KnowledgeGraphTool(url, m)),
-                    plain(new AskGraphQueryTool(url, m)), plain(new AskGraphVerifyTool(url, m)),
-                    plain(new AskGraphAssertTool(url, m)), plain(new AskGraphRetractTool(url, m)),
-                    plain(new AskGraphMebnTool(url, m)), plain(new AskGraphExplainTool(url, m)),
-                    plain(new AskGraphFusedTool(url, m)), plain(new AskGraphSynthesizeTool(url, m)),
-                    plain(new AskGraphSubscribeTool(url, m)), plain(new GraphReasonTool(url, m)),
-                    plain(new GraphImportTool(c.graphBaseUrl(), m)), plain(new GraphExportTool(c.graphBaseUrl(), m)),
-                    plain(new ProcessMiningCliTool(url, m)), plain(new AskGraphClaimTool(url, m)),
-                    plain(new GraphReasoningQueryTool(c.graphBaseUrl(), m)), plain(new GraphBayesTool(url, m)),
-                    guarded(new GraphEmbeddingsTool(url, m)), plain(new GraphSimulateTool(url, m)),
-                    plain(new GraphPslTool(m)));
+            boolean localRuntime = InstalledCliExtensions.isLocalRuntimePresent();
+            List<ToolContribution> tools = new ArrayList<>();
+            tools.add(plain(new GraphAggregateTool(url, m)));
+            tools.add(plain(new GraphForecastTool(url, m)));
+            tools.add(plain(new GraphCentralityTool(url, m)));
+            tools.add(plain(new KnowledgeGraphTool(url, m)));
+            tools.add(plain(new AskGraphQueryTool(url, m)));
+            tools.add(plain(new AskGraphVerifyTool(url, m)));
+            tools.add(plain(new AskGraphAssertTool(url, m)));
+            tools.add(plain(new AskGraphRetractTool(url, m)));
+            tools.add(plain(new AskGraphMebnTool(url, m)));
+            tools.add(plain(new AskGraphExplainTool(url, m)));
+            tools.add(plain(new AskGraphFusedTool(url, m)));
+            tools.add(plain(new AskGraphSynthesizeTool(url, m)));
+            tools.add(plain(new AskGraphSubscribeTool(url, m)));
+            tools.add(plain(new GraphReasonTool(url, m)));
+            tools.add(plain(new GraphImportTool(c.graphBaseUrl(), m)));
+            tools.add(plain(new GraphExportTool(c.graphBaseUrl(), m)));
+            tools.add(plain(new ProcessMiningCliTool(url, m)));
+            tools.add(plain(new AskGraphClaimTool(url, m)));
+            if (localRuntime) {
+                tools.add(plain(new GraphReasoningQueryTool(c.graphBaseUrl(), m)));
+            }
+            tools.add(plain(new GraphBayesTool(url, m)));
+            tools.add(guarded(new GraphEmbeddingsTool(url, m)));
+            tools.add(plain(new GraphSimulateTool(url, m)));
+            if (localRuntime) {
+                tools.add(plain(new GraphPslTool(m)));
+            }
+            return List.copyOf(tools);
         }
     }
 

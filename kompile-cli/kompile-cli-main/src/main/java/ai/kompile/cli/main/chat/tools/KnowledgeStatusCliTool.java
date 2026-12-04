@@ -16,6 +16,8 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.main.chat.tools.grounding.LocalProjectCrawlBackend;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -37,13 +39,21 @@ public class KnowledgeStatusCliTool implements CliTool {
     private final String baseUrl;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
-    private final LocalProjectCrawlBackend localBackend;
+    private LocalProjectCrawlBackend localBackend;
 
     public KnowledgeStatusCliTool(String baseUrl, ObjectMapper objectMapper) {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
-        this.localBackend = new LocalProjectCrawlBackend(objectMapper);
         this.httpClient = KompileBackendClient.sharedHttpClient();
+    }
+
+    private LocalProjectCrawlBackend localBackend() {
+        LocalProjectCrawlBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectCrawlBackend(objectMapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -79,7 +89,10 @@ public class KnowledgeStatusCliTool implements CliTool {
 
         String knowledgeBase = params.path("knowledgeBase").asText(null);
         if (baseUrl == null || baseUrl.isEmpty()) {
-            return localBackend.status(knowledgeBase, context);
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().status(knowledgeBase, context);
         }
 
         try {
@@ -100,7 +113,10 @@ public class KnowledgeStatusCliTool implements CliTool {
             return formatStatus(result);
 
         } catch (java.net.ConnectException e) {
-            return localBackend.status(knowledgeBase, context);
+            if (InstalledCliExtensions.isLocalRuntimePresent()) {
+                return localBackend().status(knowledgeBase, context);
+            }
+            return ToolResult.error("Cannot connect to configured remote knowledge service at " + baseUrl);
         } catch (Exception e) {
             return ToolResult.error("Knowledge status error: " + e.getMessage());
         }

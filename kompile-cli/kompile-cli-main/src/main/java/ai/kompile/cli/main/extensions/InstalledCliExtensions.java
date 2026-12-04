@@ -3,6 +3,7 @@ package ai.kompile.cli.main.extensions;
 import ai.kompile.cli.main.Info;
 import ai.kompile.cli.main.extensions.process.ProcessCliExtension;
 import ai.kompile.cli.main.extensions.process.ProcessExtensionStore;
+import ai.kompile.cli.main.extensions.tools.ToolExtensionContext;
 import ai.kompile.cli.plugin.api.CliExtension;
 import ai.kompile.cli.plugin.api.CliExtensionCatalog;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -68,13 +69,32 @@ public final class InstalledCliExtensions {
     }
 
     public static CliExtensionCatalog discover() {
+        return discover((ToolExtensionContext) null);
+    }
+
+    /**
+     * Discover built-in and installed extensions for the given host context.
+     *
+     * <p>When {@code kompile-local-runtime} is absent, local-only extensions stay hidden unless a
+     * remote Kompile server URL is explicitly configured in {@code context}, in which case the
+     * remote-capable {@code builtin.knowledge}, {@code builtin.crawl}, and {@code builtin.graph}
+     * extensions are kept so slim {@code cli-harness} sessions can invoke remote server tools over
+     * pure JDK HTTP.</p>
+     */
+    public static CliExtensionCatalog discover(ToolExtensionContext context) {
         List<CliExtension> compiled = CliExtensionDiscovery.providers();
         if (!isLocalRuntimePresent()) {
             boolean minimal = isMinimalRemoteOnlyMode();
+            boolean hasRemoteApp = context != null && hasText(context.baseUrl());
+            boolean hasRemoteCrawl = context != null && hasText(context.crawlBaseUrl());
+            boolean hasRemoteGraph = context != null && (hasText(context.baseUrl()) || hasText(context.graphBaseUrl()));
             compiled = compiled.stream()
                     .filter(ext -> {
                         String id = ext.descriptor().id();
                         if (OptionalToolAvailability.LOCAL_RUNTIME_EXTENSION_IDS.contains(id)) {
+                            if ("builtin.knowledge".equals(id)) return hasRemoteApp;
+                            if ("builtin.crawl".equals(id)) return hasRemoteCrawl;
+                            if ("builtin.graph".equals(id)) return hasRemoteGraph;
                             return false;
                         }
                         return !minimal || !OptionalToolAvailability.CODE_EXTENSION_ID.equals(id);
@@ -82,6 +102,10 @@ public final class InstalledCliExtensions {
                     .toList();
         }
         return discover(store(), compiled);
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     public static CliExtensionCatalog discover(ProcessExtensionStore store,

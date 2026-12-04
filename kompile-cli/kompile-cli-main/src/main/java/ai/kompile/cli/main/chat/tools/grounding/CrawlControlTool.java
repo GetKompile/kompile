@@ -10,14 +10,14 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
 import java.util.Locale;
-
-import org.springframework.web.client.ResourceAccessException;
 
 /**
  * Unified-crawl lifecycle adapter used by the production `kompile crawl` profile.
@@ -30,7 +30,7 @@ import org.springframework.web.client.ResourceAccessException;
 public final class CrawlControlTool implements CliTool {
     private final GroundingBackendClient client;
     private final ObjectMapper mapper;
-    private final LocalProjectCrawlBackend localBackend;
+    private LocalProjectCrawlBackend localBackend;
 
     public CrawlControlTool(String baseUrl, ObjectMapper mapper) {
         this(new GroundingBackendClient(baseUrl), mapper);
@@ -39,7 +39,15 @@ public final class CrawlControlTool implements CliTool {
     CrawlControlTool(GroundingBackendClient client, ObjectMapper mapper) {
         this.client = client;
         this.mapper = mapper;
-        this.localBackend = new LocalProjectCrawlBackend(mapper);
+    }
+
+    private LocalProjectCrawlBackend localBackend() {
+        LocalProjectCrawlBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectCrawlBackend(mapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -106,13 +114,19 @@ public final class CrawlControlTool implements CliTool {
         // A project-local job remains project-local even when a managed crawl URL is configured.
         // Route by the backend-owned identity before probing or calling any remote endpoint.
         if (LocalCrawlJobRegistry.isJobId(jobId)) {
-            return localBackend.control(params, context);
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().control(params, context);
         }
         JsonNode crawlBody = params.path("body").isObject() ? params.path("body") : params.path("request");
         if (("preflight".equals(operation) && crawlBody.isObject())
                 || ("start".equals(operation) && CrawlDocumentsTool.requiresLocalExecution(crawlBody))
                 || !client.isAvailable()) {
-            return localBackend.control(params, context);
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().control(params, context);
         }
         String stepId = params.path("stepId").asText("");
         int page = Math.max(0, params.path("page").asInt(0));
@@ -185,7 +199,7 @@ public final class CrawlControlTool implements CliTool {
                     return ToolResult.error("Unknown operation: " + operation);
             }
             return result(operation, response);
-        } catch (ResourceAccessException e) {
+        } catch (GroundingBackendClient.TransportException e) {
             // A timed-out start may already have been accepted. Never replay it on a different graph/backend.
             return ToolResult.error("Configured crawl manager could not complete " + operation
                     + ". No local fallback was started; inspect the manager's jobs before retrying.");

@@ -16,7 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
-import ai.kompile.cli.main.chat.tools.grounding.LocalProjectGraphBackend;
+import ai.kompile.cli.main.chat.tools.grounding.GroundingBackendClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -130,7 +130,7 @@ public class GraphBayesTool implements CliTool {
         if (action.isEmpty()) {
             return ToolResult.error("action is required");
         }
-        String selectorError = LocalProjectGraphBackend.selectorConflict(params);
+        String selectorError = GroundingBackendClient.selectorConflict(params);
         if (selectorError != null) {
             return ToolResult.error(selectorError);
         }
