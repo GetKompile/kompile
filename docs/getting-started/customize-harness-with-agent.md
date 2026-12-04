@@ -4,6 +4,17 @@ You do not need to memorize Kompile's JSON schemas, config file locations, or sl
 
 This walkthrough works identically inside **`kompile chat`**, **`kompile chat --web`**, or from an external coding client (Claude Code, Codex, Antigravity, OpenCode) connected to Kompile's MCP server.
 
+::: info Prefer a Numbered Terminal Wizard Instead of Chat Prompts?
+Every major Kompile subsystem also has a guided **numbered terminal wizard** — no flags or JSON needed:
+- **Master menu:** `kompile configure`
+- **Subagents:** bare `/subagent-config` and `/subagent-config failover`
+- **Enforcer & Judge:** `/enforcer init` (`/judge init`), `kompile configure enforcer`, `kompile configure judge`
+- **Periodic policy audits:** bare `/policy-enforce` or `/policy-enforce-global`
+- **Teams, roles, resources & display:** `/workflow create`, bare `/roles`, `/resources setup`, bare `/ui`
+
+See **[Slash Commands — Interactive Wizards](../cli/slash-commands.md#interactive-wizards-no-flags-needed)** for the full wizard table.
+:::
+
 ::: tip Built-In Safety Rails for Agent-Driven Customization
 Kompile prevents an agent from silently weakening your guardrails or running unexpected shell commands:
 - **Preview before mutating:** `onboarding(action="configure"|"auto_configure")` defaults to `dryRun=true` so you review the exact plan first.
@@ -96,6 +107,8 @@ You can configure every setting conversationally via **`onboarding(action="confi
 *(You can also ask the agent to pass `"applyRecommendedDefaults": true` to apply Kompile's starter subagent defaults in one step.)*
 
 ### 2B. Complete Subagent Settings Reference
+
+Run bare **`/subagent-config`** (or **`/subagent-config failover`**) to edit any of these through a numbered menu — or tell your agent in plain English to update the corresponding `settings` key via `onboarding(action="configure", section="subagents")`. The `/subagent-config <subcommand>` column lists the direct scripting shortcuts.
 
 #### Concurrency & Admission
 

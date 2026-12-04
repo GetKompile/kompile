@@ -73,12 +73,22 @@ Manual controls inside chat:
 
 ---
 
-## 4. Controlling the Judge
+## 4. Controlling & Configuring the Judge (Wizards First)
 
-The `/judge` command (aliases: `/enforcer`, `/enforce`) is the single control plane for both judges:
+Use Kompile's numbered interactive wizards instead of hand-editing JSON files:
+
+- **Project enforcer & judge rules wizard:** run `/judge init` (or `/enforcer init`) inside chat, or `kompile configure enforcer` / `kompile enforcer init` from the terminal (`EnforcerSetupWizard`).
+- **Judge backend & performance harness wizard:** run `kompile configure judge` (or bare `kompile configure`, option **7**).
+- **Project judge model profiles:** run `/setup` inside chat and choose **Manage project judge profiles and vendor defaults** (`JudgeDefaultsWizard`) to pick live-discovered judge models and thinking levels per vendor.
+- **Periodic subagent policy audits:** run bare `/policy-enforce` (or `/policy-enforce-global`) to open the staged terminal editor (`PolicyEnforceWizard`).
+
+### Direct Session Controls (`/judge`, `/enforcer`, `/enforce`)
+
+Once configured, `/judge` (aliases: `/enforcer`, `/enforce`) controls the live session:
 
 ```text
-/judge status                  # active backend, rules, direction state, global switch
+/judge                         # show active backend, rules, direction state, global switch
+/judge init                    # run the interactive Enforcer & Judge setup wizard
 /judge on | off                # enable or disable for this session
 /judge global on | off         # persistent master switch across sessions (/judge-global)
 /judge workflow                # configure required skills, memories, and plan-before-mutation
@@ -91,5 +101,3 @@ The `/judge` command (aliases: `/enforcer`, `/enforce`) is the single control pl
 /judge cost                    # dedicated token & dollar breakdown of judge overhead
 /judge reload                  # reload project judge config without restarting chat
 ```
-
-Configure the judge backend (`kompile configure judge`) in `~/.kompile/harness-config.json` and project rules (`kompile configure enforcer`) in `.kompile/enforcer-config.json`.

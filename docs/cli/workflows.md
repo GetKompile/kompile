@@ -1,6 +1,10 @@
 # Interactive Workflows
 
-Kompile's chat harness pairs `/` commands with MCP tools so you can run long-lived, multi-agent, resource-safe, and policy-governed workflows directly from the terminal.
+Kompile's chat harness pairs **interactive numbered wizards** with `/` commands and MCP tools so you can run long-lived, multi-agent, resource-safe, and policy-governed workflows directly from the terminal — without memorizing command flags.
+
+::: tip Wizard-First Rule
+Almost every configuration command opens a numbered interactive wizard when run bare (or with `init`/`setup`/`create`): `/onboard`, `/setup`, `/auth`, `/model`, `/subagent-config`, `/workflow create`, `/roles`, `/policy-enforce`, `/enforcer init`, `/resources setup`, `/ui`, and `kompile configure`. The explicit subcommands shown below are optional shortcuts for scripts and power users.
+:::
 
 ## 1. Onboarding & Environment Inspection
 
@@ -17,13 +21,17 @@ Use `/explain` anytime to audit what is active:
 
 ## 2. Workflow Teams & Deterministic Gates
 
-Use `/workflow` to define multi-participant agent teams with explicit delegation edges, per-participant models, and human-in-the-loop approval gates:
+Use `/workflow` to define multi-participant agent teams with explicit delegation edges, per-participant models, and human-in-the-loop approval gates.
+
+**Interactive wizard (recommended):** run **`/workflow create`** to step through numbered pickers for workflow name → participants (with inline role creation) → lead → delegation edges → routing purposes → concurrency limit → approval gates → participant models → save — no hand-editing `chat-workflows.json`.
+
+**Quick inspection & gate commands:**
 
 ```text
-/workflow create              # build a team from a template or step-by-step
+/workflow create              # interactive numbered team-creation wizard
 /workflow list                # list saved teams and their participant models
 /workflow show                # inspect the active team, gates, and routing
-/workflow model               # change a single participant's model
+/workflow model               # interactively change a participant's model
 /workflow approve [gate]      # approve the next pending gate (or a named gate)
 ```
 
@@ -37,15 +45,17 @@ For single-agent deterministic guardrails (requiring specific skills/memories to
 
 Kompile exposes three delegation primitives (`task`, `multi_task`, `quorum_task`) plus live inspection and resumption:
 
-- **Control budgets & safety** with `/subagent-config`:
+- **Control budgets & safety** with the **`/subagent-config` wizard** (recommended):
+  - Run bare **`/subagent-config`** to open the interactive numbered settings wizard (concurrency caps, token/USD/active-runtime budgets, model bans, routes, crash auto-resume, tool preloading, and prompt controls).
+  - Run **`/subagent-config failover`** to open the interactive fallback-ladder wizard.
+  - Direct shortcuts (for quick tweaks or scripting):
   ```text
-  /subagent-config status
-  /subagent-config max 4              # cap concurrent children (0 disables, unlimited clears)
-  /subagent-config ban *opus*         # glob-ban models for subagents
-  /subagent-config budget 500000      # per-run token budget
-  /subagent-config time 15            # per-run wall-clock limit in minutes
-  /subagent-config failover           # configure saved fallback routes + thinking effort
-  /subagent-config autoresume         # auto-resume a worker that exited without posting a report
+  /subagent-config                    # interactive numbered settings wizard
+  /subagent-config failover           # interactive fallback-ladder wizard
+  /subagent-config status             # print current settings without opening the menu
+  /subagent-config max 4              # direct shortcut: cap concurrent children
+  /subagent-config ban *opus*         # direct shortcut: glob-ban models for subagents
+  /subagent-config cost-budget 2.00   # direct shortcut: USD ceiling per subagent
   ```
 - **Enforce durable handoffs**: every subagent launched via `task`, `multi_task`, or `quorum_task` must post a report through the `progress` tool before its exit is accepted.
   - Read the latest main reports: `/progress-reports [n]`
@@ -76,21 +86,23 @@ Pair loops with `/continue` and `/reminder` for unattended runs:
 
 Kompile separates **inline guardrails**, **periodic policy audits**, and **tool hooks**:
 
-| Layer | Command | What it enforces |
-| --- | --- | --- |
-| **Judge / Enforcer** | `/judge`, `/judge-global` | Real-time rule checks, goal-drift direction checks (`/judge direction`), memory-before-response mandate (`/judge memory on`), and interactive judge chat (`/judge chat`). |
-| **Periodic Policy Audit** | `/policy-enforce`, `/policy-enforce-global` | Runs a configured auditor against project/session policy items every *N* turns or time interval. See [Policy Enforce](policy-enforce.md). |
-| **Tool Hooks** | `/hooks` | Deterministic pre/post tool hooks stored in `.kompile/hooks.json` or `~/.kompile/hooks.json`. See [Hooks](hooks.md). |
-| **Diff Archive & Rollback** | `/archive`, `/diff`, `/rollback` | Inspect diffs from enforced turns and roll back unwanted mutations safely. |
+| Layer | Interactive Wizard | Direct Commands | What it enforces |
+| --- | --- | --- | --- |
+| **Judge / Enforcer** | `/enforcer init` (`/judge init`), `kompile configure enforcer`, `kompile configure judge` | `/judge`, `/judge-global`, `/judge direction`, `/judge memory on` | Real-time rule checks, goal-drift direction checks, memory-before-response mandate, and interactive judge chat (`/judge chat`). |
+| **Periodic Policy Audit** | Bare `/policy-enforce` or `/policy-enforce-global` | `/policy-enforce status\|run` | Staged terminal editor for project/session policy items, turn/time triggers, and auditor model. See [Policy Enforce](policy-enforce.md). |
+| **Tool Hooks** | Ask your agent (`hooks` tool) or `/hooks` | `/hooks list\|add\|edit\|disable\|delete` | Deterministic pre/post tool hooks stored in `.kompile/hooks.json` or `~/.kompile/hooks.json`. See [Hooks](hooks.md). |
+| **Diff Archive & Rollback** | — | `/archive`, `/diff`, `/rollback` | Inspect diffs from enforced turns and roll back unwanted mutations safely. |
 
 ## 6. Resource Admission, Reactive Monitors & Live Telemetry
 
 Protect shared dev boxes and GPUs — and eliminate wasteful `sleep` / `timeout` polling loops — when running builds, test suites, or multiple agents concurrently (see **[Monitors & Reactive Wake-Ups](../concepts/monitors.md)** for the full architecture):
 
-1. **Classify heavy commands** with `/resources` (backed by `~/.kompile/resource-policy.json` and `.kompile/resource-policy.json`):
+1. **Classify heavy commands** with the **`/resources setup` wizard** (backed by `~/.kompile/resource-policy.json` and `.kompile/resource-policy.json`):
+   - Run **`/resources setup`** (or `/resources add`) to walk through numbered prompts for scope (`project`/`user`), rule name, executable, optional argument prefix, and class (`high` vs. `low`).
+   - Direct shortcuts:
    ```text
-   /resources setup
-   /resources rule mvn-build high mvn
+   /resources setup                           # interactive guided rule wizard
+   /resources rule mvn-build high mvn         # direct shortcut: add one rule
    /resources check "mvn -pl :kompile-cli-main test"
    ```
    Commands classed `high` are admitted through the shared activity lane and RAM/GPU guards. When blocked, the agent receives `resourceWaitId` and `wakeSupported=true` so it can pause cleanly and resume automatically once resources free up. See [Resource Policies](../resource-policies.md).
