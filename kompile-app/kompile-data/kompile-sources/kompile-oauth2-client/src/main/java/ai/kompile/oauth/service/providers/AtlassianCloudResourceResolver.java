@@ -37,6 +37,24 @@ public final class AtlassianCloudResourceResolver {
         }
     }
 
+    /** Returns the first accessible site's cloud id when no specific site URL is supplied. */
+    public static String resolveDefaultCloudId(ObjectMapper mapper, String providerData) {
+        if (providerData == null || providerData.isBlank()) return null;
+        try {
+            JsonNode resources = mapper.readTree(providerData);
+            if (!resources.isArray() || resources.isEmpty()) return null;
+            for (JsonNode resource : resources) {
+                String id = resource.path("id").asText(null);
+                if (id != null && !id.isBlank()) {
+                    return id;
+                }
+            }
+            return null;
+        } catch (IOException invalidProviderData) {
+            return null;
+        }
+    }
+
     public static String confluenceApiBase(String cloudId) {
         return productApiBase("confluence", cloudId) + "/wiki";
     }

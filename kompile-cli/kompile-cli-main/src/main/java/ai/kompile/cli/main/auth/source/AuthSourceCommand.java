@@ -55,6 +55,7 @@ import java.util.concurrent.Callable;
                 AuthSourceCommand.DisconnectOAuth.class,
                 AuthSourceCommand.ResetOAuth.class,
                 AuthSourceCommand.Ingest.class,
+                AuthSourceCommand.SyncConfig.class,
                 AuthSourceCommand.Connect.class,
                 AuthSourceCommand.ListConnections.class,
                 AuthSourceCommand.Status.class,
@@ -596,6 +597,40 @@ public final class AuthSourceCommand implements Callable<Integer> {
                 System.out.println(result.getOutput());
             }
             return result.isError() ? 1 : 0;
+        }
+    }
+
+    @Command(name = "sync-config", description = "View or update bilateral NoteSync settings (Obsidian, Notion, watcher, scheduler).",
+            mixinStandardHelpOptions = true)
+    static final class SyncConfig extends Base {
+        @Option(names = "--obsidian-enabled", arity = "1",
+                description = "Enable or disable Obsidian bilateral sync (true/false).")
+        Boolean obsidianEnabled;
+        @Option(names = "--obsidian-watch", arity = "1",
+                description = "Enable or disable local Obsidian vault file watching (true/false).")
+        Boolean obsidianFileWatchEnabled;
+        @Option(names = "--notion-enabled", arity = "1",
+                description = "Enable or disable Notion bilateral sync (true/false).")
+        Boolean notionEnabled;
+        @Option(names = "--scheduler-enabled", arity = "1",
+                description = "Enable or disable scheduled NoteSync polling (true/false).")
+        Boolean schedulerEnabled;
+        @Option(names = "--scheduler-interval-ms",
+                description = "Scheduler check interval in milliseconds.")
+        Long schedulerCheckIntervalMs;
+
+        @Override public Integer call() {
+            return withClient(client -> {
+                Map<String, Object> patch = new LinkedHashMap<>();
+                if (obsidianEnabled != null) patch.put("obsidianEnabled", obsidianEnabled);
+                if (obsidianFileWatchEnabled != null) patch.put("obsidianFileWatchEnabled", obsidianFileWatchEnabled);
+                if (notionEnabled != null) patch.put("notionEnabled", notionEnabled);
+                if (schedulerEnabled != null) patch.put("schedulerEnabled", schedulerEnabled);
+                if (schedulerCheckIntervalMs != null) patch.put("schedulerCheckIntervalMs", schedulerCheckIntervalMs);
+                JsonNode result = patch.isEmpty() ? client.syncConfig() : client.updateSyncConfig(patch);
+                printJson(result);
+                return 0;
+            });
         }
     }
 

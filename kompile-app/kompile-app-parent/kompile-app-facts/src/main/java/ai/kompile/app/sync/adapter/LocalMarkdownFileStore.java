@@ -20,14 +20,17 @@ import ai.kompile.app.facts.domain.Note;
 import ai.kompile.app.sync.convert.ObsidianFrontmatterConverter;
 import ai.kompile.app.sync.convert.ObsidianFrontmatterConverter.ParsedObsidianNote;
 import ai.kompile.app.sync.domain.NoteSyncConnection;
+import ai.kompile.app.sync.service.ObsidianVaultWatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
@@ -35,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -53,6 +57,10 @@ public class LocalMarkdownFileStore {
 
     @Autowired
     private ObsidianFrontmatterConverter frontmatterConverter;
+
+    @Autowired(required = false)
+    @Lazy
+    private ObsidianVaultWatcher vaultWatcher;
 
     public List<SyncAdapter.ExternalNoteSnapshot> fetchChangedSince(NoteSyncConnection conn, Instant since) {
         Path root = requireExistingRoot(conn);
@@ -122,6 +130,9 @@ public class LocalMarkdownFileStore {
         Path root = requireExistingRoot(conn);
         Path path = resolveExternalPath(root, externalId);
         try {
+            if (vaultWatcher != null) {
+                vaultWatcher.recordInternalWrite(path);
+            }
             Files.deleteIfExists(path);
             log.info("Deleted markdown note '{}'", externalId);
         } catch (IOException e) {
@@ -182,7 +193,7 @@ public class LocalMarkdownFileStore {
             Path rootReal = root.toRealPath();
             Path existing = resolved;
             while (existing != null
-                    && !Files.exists(existing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
                 existing = existing.getParent();
             }
             if (existing == null || !existing.toRealPath().startsWith(rootReal)) {
@@ -232,7 +243,19 @@ public class LocalMarkdownFileStore {
     private void writeNoteFile(Path path, Note note, String markdownContent) {
         try {
             Files.createDirectories(path.getParent());
-            String content = frontmatterConverter.toObsidianFormat(note, markdownContent);
+            Map<String, Object> existingFrontmatter = null;
+            if (Files.isRegularFile(path)) {
+                try {
+                    String existing = Files.readString(path, StandardCharsets.UTF_8);
+                    existingFrontmatter = frontmatterConverter.fromObsidianFormat(existing).rawFrontmatter();
+                } catch (IOException ignored) {
+                    // Best-effort frontmatter preservation
+                }
+            }
+            String content = frontmatterConverter.toObsidianFormat(note, markdownContent, existingFrontmatter);
+            if (vaultWatcher != null) {
+                vaultWatcher.recordInternalWrite(path);
+            }
             Files.writeString(path, content, StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to write markdown note " + path + ": " + e.getMessage(), e);

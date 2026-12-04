@@ -15,11 +15,17 @@ import {
   AuthCredentialInfo,
   AuthLoginFlowSnapshot,
   AuthProviderStatus,
-  HarnessAuthService
+  ErpConnectionStatus,
+  HarnessAuthService,
+  NoteSyncConnectionSummary,
+  ObsidianVaultStatus
 } from './harness-auth.service';
+
+export type CliAuthDialogTab = 'llm' | 'integration' | 'obsidian' | 'erp';
 
 export interface CliAuthDialogData {
   provider?: string;
+  tab?: CliAuthDialogTab;
 }
 
 export interface CliAuthDialogResult {
@@ -55,9 +61,28 @@ export interface CliAuthDialogResult {
         <p *ngIf="error" class="auth-alert" role="alert">{{ error }}</p>
         <p *ngIf="notice" class="auth-notice" role="status">{{ notice }}</p>
 
-        <div class="auth-layout" *ngIf="providers.length">
+        <nav class="auth-tabs" role="tablist" aria-label="Account categories">
+          <button type="button" role="tab" data-testid="auth-tab-llm"
+            [class.active]="activeTab === 'llm'" (click)="setTab('llm')">
+            LLM Providers ({{ llmProviders.length }})
+          </button>
+          <button type="button" role="tab" data-testid="auth-tab-integration"
+            [class.active]="activeTab === 'integration'" (click)="setTab('integration')">
+            Integrations ({{ integrationProviders.length }})
+          </button>
+          <button type="button" role="tab" data-testid="auth-tab-obsidian"
+            [class.active]="activeTab === 'obsidian'" (click)="setTab('obsidian')">
+            Obsidian ({{ obsidianVaults.length }})
+          </button>
+          <button type="button" role="tab" data-testid="auth-tab-erp"
+            [class.active]="activeTab === 'erp'" (click)="setTab('erp')">
+            ERP ({{ erpConnections.length }})
+          </button>
+        </nav>
+
+        <div class="auth-layout" *ngIf="(activeTab === 'llm' || activeTab === 'integration') && visibleProviders.length">
           <aside class="provider-list" aria-label="Providers">
-            <button type="button" *ngFor="let p of providers; trackBy: trackProvider"
+            <button type="button" *ngFor="let p of visibleProviders; trackBy: trackProvider"
               class="provider-item" [class.selected]="selected?.id === p.id"
               (click)="selectProvider(p)">
               <div class="provider-item-top">
@@ -85,6 +110,51 @@ export interface CliAuthDialogResult {
             <p *ngIf="provider.knownAccounts?.length" class="known-accounts">
               Known accounts: {{ provider.knownAccounts!.join(', ') }}
             </p>
+
+            <!-- OAuth Application Registration (client id / secret / tenant) -->
+            <form class="auth-card" *ngIf="provider.clientRegistration as reg" (ngSubmit)="saveClientRegistration()"
+              data-testid="oauth-client-card">
+              <div class="detail-header">
+                <h4>OAuth App Registration</h4>
+                <span class="status-pill" [class.connected]="reg.configured">
+                  {{ reg.configured ? ('Configured (' + reg.source + ')') : 'Setup Required' }}
+                </span>
+              </div>
+              <p *ngIf="reg.setupHint" class="known-accounts">{{ reg.setupHint }}</p>
+              <div *ngIf="reg.redirectUri" class="redirect-row">
+                <small>Redirect URI: <code>{{ reg.redirectUri }}</code></small>
+                <button mat-button type="button" (click)="copyText(reg.redirectUri!, 'Redirect URI copied')">
+                  Copy
+                </button>
+              </div>
+              <div class="key-fields">
+                <label *ngIf="reg.requiresClientId">
+                  Client ID {{ reg.clientIdPreview ? '(saved: ' + reg.clientIdPreview + ')' : '' }}
+                  <input type="text" name="oauthClientId" [(ngModel)]="clientIdInput"
+                    placeholder="Paste OAuth application Client ID" autocomplete="off" [disabled]="busy">
+                </label>
+                <label *ngIf="reg.requiresClientSecret">
+                  Client Secret {{ reg.hasClientSecret ? '(saved — leave blank to keep)' : '' }}
+                  <input type="password" name="oauthClientSecret" [(ngModel)]="clientSecretInput"
+                    placeholder="Paste OAuth application Client Secret" autocomplete="new-password" [disabled]="busy">
+                </label>
+                <label *ngIf="reg.requiresTenantId">
+                  Tenant ID (optional, default: common)
+                  <input type="text" name="oauthTenantId" [(ngModel)]="tenantIdInput"
+                    [placeholder]="reg.tenantId || 'common'" autocomplete="off" [disabled]="busy">
+                </label>
+              </div>
+              <div class="step-actions">
+                <button mat-stroked-button color="primary" type="submit" data-testid="save-oauth-client-btn"
+                  [disabled]="busy || (!clientIdInput.trim() && !clientSecretInput.trim() && !tenantIdInput.trim())">
+                  <mat-icon>settings</mat-icon> Save App Registration
+                </button>
+                <button mat-button color="warn" type="button" *ngIf="reg.source === 'store'"
+                  (click)="removeClientRegistration()" [disabled]="busy">
+                  Clear Saved App
+                </button>
+              </div>
+            </form>
 
             <!-- Interactive CLI Sign-In (OAuth / Native CLI) -->
             <div class="auth-card" *ngIf="provider.interactiveLogin" data-testid="interactive-signin-card">
@@ -169,22 +239,22 @@ export interface CliAuthDialogResult {
               </div>
             </div>
 
-            <!-- API Key Card -->
+            <!-- API Key / Static Token Card -->
             <form class="auth-card" *ngIf="provider.supportsApiKey" (ngSubmit)="saveApiKey()" data-testid="api-key-card">
-              <h4>API Key</h4>
+              <h4>{{ provider.apiKeyLabel || 'API Key' }}</h4>
               <div class="key-fields">
                 <label>
                   Credential label (optional)
                   <input type="text" name="apiKeyName" [(ngModel)]="apiKeyName" placeholder="default" [disabled]="busy">
                 </label>
                 <label>
-                  API key
+                  {{ provider.apiKeyLabel || 'API key' }}
                   <input type="password" name="apiKeyValue" [(ngModel)]="apiKeyValue"
-                    placeholder="Paste provider API key" autocomplete="new-password" [disabled]="busy">
+                    [placeholder]="'Paste ' + (provider.apiKeyLabel || 'provider API key')" autocomplete="new-password" [disabled]="busy">
                 </label>
               </div>
               <button mat-stroked-button color="primary" type="submit" [disabled]="busy || !apiKeyValue.trim()">
-                <mat-icon>key</mat-icon> Save API key
+                <mat-icon>key</mat-icon> Save {{ provider.apiKeyLabel ? 'Token' : 'API key' }}
               </button>
             </form>
 
@@ -207,7 +277,199 @@ export interface CliAuthDialogResult {
           </section>
         </div>
 
-        <p *ngIf="!loadingStatus && !providers.length && !error" role="status">No providers reported by Kompile CLI.</p>
+        <!-- Obsidian Vault Profiles Tab -->
+        <section class="standalone-section" *ngIf="activeTab === 'obsidian'" data-testid="obsidian-vault-card">
+          <div class="auth-card" *ngIf="obsidianVaults.length">
+            <h4>Configured Obsidian Vaults</h4>
+            <div class="cred-row" *ngFor="let v of obsidianVaults; trackBy: trackObsidian">
+              <div class="cred-info">
+                <strong>{{ v.name }}</strong>
+                <span class="cred-badge" [class.active]="v.enabled">{{ v.enabled ? 'Enabled' : 'Disabled' }}</span>
+                <span class="cred-badge" *ngIf="v.autoWatch">Auto-watch</span>
+                <span class="cred-badge" *ngIf="v.hasRestApiToken">REST Token</span>
+                <span class="cred-badge" *ngIf="v.vaultPath && v.vaultPathExists === false">Path Missing</span>
+                <small>{{ v.vaultPath || v.restApiUrl }} · sync {{ v.syncIntervalMinutes }}m</small>
+              </div>
+              <div class="cred-actions">
+                <button mat-button type="button" (click)="editObsidianVault(v)" [disabled]="busy">Edit</button>
+                <button mat-button color="warn" type="button" (click)="removeObsidianVault(v)" [disabled]="busy">Remove</button>
+              </div>
+            </div>
+          </div>
+
+          <form class="auth-card" (ngSubmit)="saveObsidianVault()">
+            <h4>Add / Update Obsidian Vault</h4>
+            <p class="known-accounts">
+              Configure a local vault directory (for direct crawling and NoteSync file watching) and/or an Obsidian Local REST API endpoint.
+            </p>
+            <div class="key-fields">
+              <label>
+                Profile name
+                <input type="text" name="obsName" [(ngModel)]="obsName" placeholder="default" [disabled]="busy">
+              </label>
+              <label>
+                Local vault directory path
+                <input type="text" name="obsVaultPath" [(ngModel)]="obsVaultPath" placeholder="/path/to/MyVault" [disabled]="busy">
+              </label>
+              <label>
+                Local REST API URL (optional)
+                <input type="text" name="obsRestApiUrl" [(ngModel)]="obsRestApiUrl" placeholder="https://127.0.0.1:27124" [disabled]="busy">
+              </label>
+              <label>
+                Local REST API Token (optional — stored encrypted in CredentialStore)
+                <input type="password" name="obsRestApiToken" [(ngModel)]="obsRestApiToken"
+                  placeholder="Paste Obsidian Local REST API key" autocomplete="new-password" [disabled]="busy">
+              </label>
+              <div class="inline-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" name="obsEnabled" [(ngModel)]="obsEnabled" [disabled]="busy"> Enabled
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" name="obsAutoWatch" [(ngModel)]="obsAutoWatch" [disabled]="busy"> Auto-watch vault
+                </label>
+                <label>
+                  Sync interval (min)
+                  <input type="number" name="obsInterval" [(ngModel)]="obsSyncIntervalMinutes" min="1" max="1440" [disabled]="busy">
+                </label>
+              </div>
+            </div>
+            <button mat-flat-button color="primary" type="submit" data-testid="save-obsidian-btn"
+              [disabled]="busy || !obsName.trim() || (!obsVaultPath.trim() && !obsRestApiUrl.trim())">
+              <mat-icon>save</mat-icon> Save Obsidian Vault
+            </button>
+          </form>
+
+          <!-- Crawl Manager NoteSync Server Controls -->
+          <div class="auth-card" data-testid="notesync-server-card">
+            <div class="detail-header">
+              <h4>Crawl Manager NoteSync Server</h4>
+              <span class="status-pill" [class.connected]="noteSyncReachable">
+                {{ noteSyncLoading ? 'Checking…' : (noteSyncReachable ? 'Connected' : 'Offline') }}
+              </span>
+            </div>
+            <p *ngIf="!noteSyncReachable && !noteSyncLoading" class="known-accounts">
+              Crawl Manager NoteSync API is not running or not configured. Local Obsidian vault profiles above still work for direct crawls.
+            </p>
+
+            <form *ngIf="noteSyncReachable" (ngSubmit)="saveNoteSyncConfig()" class="key-fields">
+              <div class="inline-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" name="nsObsidianEnabled" [(ngModel)]="noteSyncObsidianEnabled" [disabled]="busy"> Obsidian Sync
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" name="nsObsidianWatch" [(ngModel)]="noteSyncObsidianWatch" [disabled]="busy"> Vault File Watcher
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" name="nsNotionEnabled" [(ngModel)]="noteSyncNotionEnabled" [disabled]="busy"> Notion Sync
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" name="nsSchedulerEnabled" [(ngModel)]="noteSyncSchedulerEnabled" [disabled]="busy"> Scheduler
+                </label>
+              </div>
+              <label>
+                Scheduler check interval (ms)
+                <input type="number" name="nsIntervalMs" [(ngModel)]="noteSyncIntervalMs" min="1000" [disabled]="busy">
+              </label>
+              <div class="step-actions">
+                <button mat-stroked-button color="primary" type="submit" data-testid="save-notesync-config-btn" [disabled]="busy">
+                  <mat-icon>sync</mat-icon> Save NoteSync Settings
+                </button>
+                <button mat-button type="button" (click)="loadNoteSyncConfig()" [disabled]="busy || noteSyncLoading">
+                  Refresh
+                </button>
+              </div>
+            </form>
+
+            <div *ngIf="noteSyncReachable" class="key-fields">
+              <div class="inline-row">
+                <label>
+                  Fact Sheet ID
+                  <input type="number" name="nsFactSheetId" [(ngModel)]="noteSyncFactSheetId" min="1" [disabled]="busy">
+                </label>
+                <button mat-stroked-button type="button" data-testid="load-notesync-connections-btn"
+                  (click)="loadNoteSyncConnections()" [disabled]="busy || !noteSyncFactSheetId || noteSyncFactSheetId < 1">
+                  Load Connections
+                </button>
+              </div>
+              <div class="cred-row" *ngFor="let conn of noteSyncConnections; trackBy: trackNoteSyncConnection">
+                <div class="cred-info">
+                  <strong>#{{ conn.id }} {{ conn.provider || 'SYNC' }}</strong>
+                  <span class="cred-badge" *ngIf="conn.direction">{{ conn.direction }}</span>
+                  <span class="cred-badge" [class.active]="conn.enabled">{{ conn.enabled ? 'Enabled' : 'Disabled' }}</span>
+                  <small *ngIf="conn.externalScope || conn.status">{{ conn.externalScope }} {{ conn.status ? '· ' + conn.status : '' }}</small>
+                </div>
+                <div class="cred-actions">
+                  <button mat-button type="button" (click)="runNoteSyncAction(conn, 'test')" [disabled]="busy">Test</button>
+                  <button mat-button type="button" (click)="runNoteSyncAction(conn, 'pull')" [disabled]="busy">Pull</button>
+                  <button mat-button color="primary" type="button" (click)="runNoteSyncAction(conn, 'sync')" [disabled]="busy">Sync</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ERP Connections Tab -->
+        <section class="standalone-section" *ngIf="activeTab === 'erp'" data-testid="erp-connection-card">
+          <div class="auth-card" *ngIf="erpConnections.length">
+            <h4>Configured ERP Connections</h4>
+            <div class="cred-row" *ngFor="let e of erpConnections; trackBy: trackErp">
+              <div class="cred-info">
+                <strong>{{ e.name }}</strong>
+                <span class="cred-badge">{{ e.sourceType }}</span>
+                <span class="cred-badge" *ngIf="e.authMode">{{ e.authMode }}</span>
+                <span class="cred-badge" *ngIf="e.expired">Expired</span>
+                <small>{{ e.serviceRoot }}{{ e.tenant ? ' · tenant ' + e.tenant : '' }}{{ e.username ? ' · user ' + e.username : '' }}</small>
+              </div>
+              <div class="cred-actions">
+                <button mat-button color="warn" type="button" (click)="removeErpConnection(e)" [disabled]="busy">Remove</button>
+              </div>
+            </div>
+          </div>
+
+          <form class="auth-card" (ngSubmit)="saveErpConnection()">
+            <h4>Add / Update Named ERP Connection</h4>
+            <p class="known-accounts">
+              Stored locally in CredentialStore and referenced by <code>properties.connectionName</code> in crawls.
+            </p>
+            <div class="key-fields">
+              <label>
+                ERP source type
+                <select name="erpSourceType" [(ngModel)]="erpSourceType" [disabled]="busy">
+                  <option *ngFor="let t of erpSourceTypes" [value]="t">{{ t }}</option>
+                </select>
+              </label>
+              <label>
+                Connection name
+                <input type="text" name="erpName" [(ngModel)]="erpName" placeholder="prod-sap" [disabled]="busy">
+              </label>
+              <label>
+                HTTPS Service Root URL
+                <input type="text" name="erpServiceRoot" [(ngModel)]="erpServiceRoot" placeholder="https://erp.example.com/odata/v4" [disabled]="busy">
+              </label>
+              <label>
+                Tenant / Database / Mongoose Config (optional; required for INFOR_MONGOOSE)
+                <input type="text" name="erpTenant" [(ngModel)]="erpTenant" placeholder="" [disabled]="busy">
+              </label>
+              <label>
+                Basic Username (leave blank for Bearer token auth)
+                <input type="text" name="erpUsername" [(ngModel)]="erpUsername" placeholder="" autocomplete="off" [disabled]="busy">
+              </label>
+              <label>
+                Password or Bearer Token
+                <input type="password" name="erpSecret" [(ngModel)]="erpSecret" placeholder="Paste password or bearer token"
+                  autocomplete="new-password" [disabled]="busy">
+              </label>
+            </div>
+            <button mat-flat-button color="primary" type="submit" data-testid="save-erp-btn"
+              [disabled]="busy || !erpSourceType || !erpName.trim() || !erpServiceRoot.trim() || !erpSecret.trim()">
+              <mat-icon>save</mat-icon> Save ERP Connection
+            </button>
+          </form>
+        </section>
+
+        <p *ngIf="!loadingStatus && !providers.length && !error && (activeTab === 'llm' || activeTab === 'integration')" role="status">
+          No providers reported by Kompile CLI.
+        </p>
       </mat-dialog-content>
 
       <mat-dialog-actions align="end">
@@ -223,6 +485,15 @@ export interface CliAuthDialogResult {
     .auth-body { padding-top: 12px; max-height: 70vh; }
     .auth-alert { color: var(--status-error-text, #c62828); margin: 0 0 12px; }
     .auth-notice { color: var(--color-primary, #1976d2); margin: 0 0 12px; }
+    .auth-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border-color, #dee2e6); padding-bottom: 8px; }
+    .auth-tabs button { border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; padding: 6px 12px; font: inherit; font-size: 0.86rem; font-weight: 500; cursor: pointer; }
+    .auth-tabs button:hover { background: var(--bg-hover, rgba(127, 127, 127, 0.1)); }
+    .auth-tabs button.active { border-color: var(--color-primary, #1976d2); background: rgba(25, 118, 210, 0.12); color: var(--color-primary, #1976d2); }
+    .standalone-section { display: flex; flex-direction: column; gap: 12px; }
+    .redirect-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 6px; background: var(--bg-surface, rgba(127, 127, 127, 0.06)); }
+    .redirect-row code { font-size: 0.78rem; word-break: break-all; }
+    .inline-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+    .checkbox-label { flex-direction: row; align-items: center; gap: 6px; }
     .auth-layout { display: grid; grid-template-columns: 220px 1fr; gap: 16px; min-height: 320px; }
     .provider-list { display: flex; flex-direction: column; gap: 6px; border-right: 1px solid var(--border-color, #dee2e6); padding-right: 12px; max-height: 58vh; overflow: auto; }
     .provider-item { text-align: left; padding: 8px 10px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text-primary, inherit); cursor: pointer; font: inherit; }
@@ -274,7 +545,11 @@ export interface CliAuthDialogResult {
   `]
 })
 export class CliAuthDialogComponent implements OnInit, OnDestroy {
+  activeTab: CliAuthDialogTab = 'llm';
   providers: AuthProviderStatus[] = [];
+  erpSourceTypes: string[] = [];
+  erpConnections: ErpConnectionStatus[] = [];
+  obsidianVaults: ObsidianVaultStatus[] = [];
   selected: AuthProviderStatus | null = null;
   loadingStatus = false;
   busy = false;
@@ -284,10 +559,38 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
 
   selectedMethod = '';
   oauthCredentialName = '';
+  clientIdInput = '';
+  clientSecretInput = '';
+  tenantIdInput = '';
   apiKeyName = '';
   apiKeyValue = '';
   promptReply = '';
   flow: AuthLoginFlowSnapshot | null = null;
+
+  obsName = 'default';
+  obsVaultPath = '';
+  obsRestApiUrl = '';
+  obsRestApiToken = '';
+  obsEnabled = true;
+  obsAutoWatch = true;
+  obsSyncIntervalMinutes = 15;
+
+  noteSyncLoading = false;
+  noteSyncReachable = false;
+  noteSyncObsidianEnabled = false;
+  noteSyncObsidianWatch = false;
+  noteSyncNotionEnabled = false;
+  noteSyncSchedulerEnabled = false;
+  noteSyncIntervalMs = 300000;
+  noteSyncFactSheetId = 1;
+  noteSyncConnections: NoteSyncConnectionSummary[] = [];
+
+  erpSourceType = '';
+  erpName = '';
+  erpServiceRoot = '';
+  erpTenant = '';
+  erpUsername = '';
+  erpSecret = '';
 
   private pollTimer?: ReturnType<typeof setInterval>;
   private readonly subs = new Subscription();
@@ -298,8 +601,26 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
     @Optional() @Inject(MAT_DIALOG_DATA) private readonly data?: CliAuthDialogData
   ) {}
 
+  get llmProviders(): AuthProviderStatus[] {
+    return this.providers.filter(p => p.category !== 'integration');
+  }
+
+  get integrationProviders(): AuthProviderStatus[] {
+    return this.providers.filter(p => p.category === 'integration');
+  }
+
+  get visibleProviders(): AuthProviderStatus[] {
+    return this.activeTab === 'integration' ? this.integrationProviders : this.llmProviders;
+  }
+
   ngOnInit(): void {
+    if (this.data?.tab) {
+      this.activeTab = this.data.tab;
+    }
     this.loadStatus(this.data?.provider);
+    if (this.activeTab === 'obsidian') {
+      this.loadNoteSyncConfig();
+    }
   }
 
   ngOnDestroy(): void {
@@ -312,6 +633,31 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
 
   trackProvider(_: number, item: AuthProviderStatus): string { return item.id; }
   trackCred(_: number, item: AuthCredentialInfo): string { return `${item.providerId}:${item.name}`; }
+  trackObsidian(_: number, item: ObsidianVaultStatus): string { return item.name; }
+  trackErp(_: number, item: ErpConnectionStatus): string { return `${item.sourceType}:${item.name}`; }
+  trackNoteSyncConnection(_: number, item: NoteSyncConnectionSummary): number { return item.id; }
+
+  setTab(tab: CliAuthDialogTab): void {
+    if (this.activeTab === tab) return;
+    if (this.flow && !this.flow.done) {
+      this.cancelSignIn();
+    }
+    this.activeTab = tab;
+    this.error = '';
+    this.notice = '';
+    if (tab === 'obsidian') {
+      this.loadNoteSyncConfig();
+    }
+    if (tab === 'llm' || tab === 'integration') {
+      const list = this.visibleProviders;
+      const keep = this.selected && list.some(p => p.id === this.selected!.id) ? this.selected : list[0] || null;
+      if (keep) {
+        this.applySelection(keep, true);
+      } else {
+        this.selected = null;
+      }
+    }
+  }
 
   loadStatus(preferredProvider?: string): void {
     this.loadingStatus = true;
@@ -324,10 +670,23 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
           return;
         }
         this.providers = res.providers || [];
+        this.erpSourceTypes = res.erpSourceTypes || [];
+        this.erpConnections = res.erpConnections || [];
+        this.obsidianVaults = res.obsidianVaults || [];
+        if (!this.erpSourceType && this.erpSourceTypes.length) {
+          this.erpSourceType = this.erpSourceTypes[0];
+        }
         const target = preferredProvider || this.selected?.id;
-        const match = this.findMatchingProvider(target) || this.providers[0] || null;
+        const matched = this.findMatchingProvider(target);
+        if (preferredProvider && matched && !this.data?.tab) {
+          this.activeTab = matched.category === 'integration' ? 'integration' : 'llm';
+        }
+        const list = this.visibleProviders;
+        const match = (matched && list.some(p => p.id === matched.id) ? matched : list[0]) || null;
         if (match) {
           this.applySelection(match, false);
+        } else {
+          this.selected = null;
         }
       },
       error: err => {
@@ -472,6 +831,276 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
     }));
   }
 
+  saveClientRegistration(): void {
+    if (!this.selected || this.busy) return;
+    const providerId = this.selected.oauthProvider || this.selected.id;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.saveClientRegistration({
+      provider: providerId,
+      clientId: this.clientIdInput,
+      clientSecret: this.clientSecretInput,
+      tenantId: this.tenantIdInput
+    }).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || 'Could not save OAuth app registration.';
+          return;
+        }
+        this.clientIdInput = '';
+        this.clientSecretInput = '';
+        this.tenantIdInput = '';
+        this.changed = true;
+        this.notice = res.message || 'OAuth application registration saved.';
+        this.loadStatus(this.selected?.id);
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not save OAuth app registration.');
+      }
+    }));
+  }
+
+  removeClientRegistration(): void {
+    if (!this.selected || this.busy) return;
+    const providerId = this.selected.oauthProvider || this.selected.id;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.removeClientRegistration(providerId).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || 'Could not remove OAuth app registration.';
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || 'OAuth application registration cleared.';
+        this.loadStatus(this.selected?.id);
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not remove OAuth app registration.');
+      }
+    }));
+  }
+
+  editObsidianVault(vault: ObsidianVaultStatus): void {
+    this.obsName = vault.name;
+    this.obsVaultPath = vault.vaultPath || '';
+    this.obsRestApiUrl = vault.restApiUrl || '';
+    this.obsRestApiToken = '';
+    this.obsEnabled = vault.enabled;
+    this.obsAutoWatch = vault.autoWatch;
+    this.obsSyncIntervalMinutes = vault.syncIntervalMinutes || 15;
+  }
+
+  saveObsidianVault(): void {
+    if (this.busy || !this.obsName.trim()) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.saveObsidianVault({
+      name: this.obsName,
+      vaultPath: this.obsVaultPath,
+      restApiUrl: this.obsRestApiUrl,
+      restApiToken: this.obsRestApiToken,
+      enabled: this.obsEnabled,
+      autoWatch: this.obsAutoWatch,
+      syncIntervalMinutes: Number(this.obsSyncIntervalMinutes) || 15
+    }).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || 'Could not save Obsidian vault.';
+          return;
+        }
+        this.obsRestApiToken = '';
+        this.changed = true;
+        this.notice = res.message || 'Obsidian vault saved.';
+        this.loadStatus();
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not save Obsidian vault.');
+      }
+    }));
+  }
+
+  removeObsidianVault(vault: ObsidianVaultStatus): void {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.removeObsidianVault(vault.name).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || 'Could not remove Obsidian vault.';
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || `Removed Obsidian vault '${vault.name}'.`;
+        this.loadStatus();
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not remove Obsidian vault.');
+      }
+    }));
+  }
+
+  loadNoteSyncConfig(): void {
+    this.noteSyncLoading = true;
+    this.subs.add(this.auth.getNoteSyncConfig().subscribe({
+      next: cfg => {
+        this.noteSyncLoading = false;
+        this.noteSyncReachable = true;
+        this.noteSyncObsidianEnabled = Boolean(cfg.obsidianEnabled);
+        this.noteSyncObsidianWatch = Boolean(cfg.obsidianFileWatchEnabled);
+        this.noteSyncNotionEnabled = Boolean(cfg.notionEnabled);
+        this.noteSyncSchedulerEnabled = Boolean(cfg.schedulerEnabled);
+        if (typeof cfg.schedulerCheckIntervalMs === 'number' && cfg.schedulerCheckIntervalMs > 0) {
+          this.noteSyncIntervalMs = cfg.schedulerCheckIntervalMs;
+        }
+      },
+      error: () => {
+        this.noteSyncLoading = false;
+        this.noteSyncReachable = false;
+        this.noteSyncConnections = [];
+      }
+    }));
+  }
+
+  saveNoteSyncConfig(): void {
+    if (this.busy || !this.noteSyncReachable) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.updateNoteSyncConfig({
+      obsidianEnabled: this.noteSyncObsidianEnabled,
+      obsidianFileWatchEnabled: this.noteSyncObsidianWatch,
+      notionEnabled: this.noteSyncNotionEnabled,
+      schedulerEnabled: this.noteSyncSchedulerEnabled,
+      schedulerCheckIntervalMs: Number(this.noteSyncIntervalMs) || 300000
+    }).subscribe({
+      next: cfg => {
+        this.busy = false;
+        this.changed = true;
+        this.noteSyncObsidianEnabled = Boolean(cfg.obsidianEnabled);
+        this.noteSyncObsidianWatch = Boolean(cfg.obsidianFileWatchEnabled);
+        this.noteSyncNotionEnabled = Boolean(cfg.notionEnabled);
+        this.noteSyncSchedulerEnabled = Boolean(cfg.schedulerEnabled);
+        if (typeof cfg.schedulerCheckIntervalMs === 'number' && cfg.schedulerCheckIntervalMs > 0) {
+          this.noteSyncIntervalMs = cfg.schedulerCheckIntervalMs;
+        }
+        this.notice = 'Crawl Manager NoteSync settings updated.';
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not update NoteSync settings.');
+      }
+    }));
+  }
+
+  loadNoteSyncConnections(): void {
+    if (this.busy || !this.noteSyncFactSheetId || this.noteSyncFactSheetId < 1) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.listNoteSyncConnections(Number(this.noteSyncFactSheetId)).subscribe({
+      next: res => {
+        this.busy = false;
+        this.noteSyncConnections = res.items || [];
+        this.notice = `Loaded ${this.noteSyncConnections.length} NoteSync connection(s).`;
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not list NoteSync connections.');
+      }
+    }));
+  }
+
+  runNoteSyncAction(conn: NoteSyncConnectionSummary, op: 'test' | 'pull' | 'sync'): void {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    const call = op === 'test'
+      ? this.auth.testNoteSyncConnection(conn.id)
+      : op === 'pull'
+        ? this.auth.pullNoteSyncConnection(conn.id)
+        : this.auth.triggerNoteSyncConnection(conn.id);
+    this.subs.add(call.subscribe({
+      next: () => {
+        this.busy = false;
+        this.notice = `NoteSync ${op} succeeded for connection #${conn.id}.`;
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, `NoteSync ${op} failed for connection #${conn.id}.`);
+      }
+    }));
+  }
+
+  saveErpConnection(): void {
+    if (this.busy || !this.erpSourceType || !this.erpName.trim() || !this.erpServiceRoot.trim() || !this.erpSecret.trim()) {
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.saveErpConnection({
+      sourceType: this.erpSourceType,
+      name: this.erpName,
+      serviceRoot: this.erpServiceRoot,
+      tenant: this.erpTenant,
+      username: this.erpUsername,
+      secret: this.erpSecret
+    }).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || 'Could not save ERP connection.';
+          return;
+        }
+        this.erpSecret = '';
+        this.changed = true;
+        this.notice = res.message || 'ERP connection saved.';
+        this.loadStatus();
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not save ERP connection.');
+      }
+    }));
+  }
+
+  removeErpConnection(conn: ErpConnectionStatus): void {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.removeErpConnection(conn.sourceType, conn.name).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || 'Could not remove ERP connection.';
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || `Removed ERP connection '${conn.name}'.`;
+        this.loadStatus();
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, 'Could not remove ERP connection.');
+      }
+    }));
+  }
+
   copyText(text: string, message: string): void {
     if (navigator?.clipboard?.writeText) {
       navigator.clipboard.writeText(text).then(() => { this.notice = message; }).catch(() => undefined);
@@ -490,6 +1119,9 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
       this.promptReply = '';
       this.apiKeyValue = '';
       this.apiKeyName = '';
+      this.clientIdInput = '';
+      this.clientSecretInput = '';
+      this.tenantIdInput = '';
       this.error = '';
       this.notice = '';
     }

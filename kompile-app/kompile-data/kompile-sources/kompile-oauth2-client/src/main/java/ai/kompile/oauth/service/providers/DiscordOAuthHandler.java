@@ -107,7 +107,7 @@ public class DiscordOAuthHandler extends AbstractOAuthProviderHandler {
 
     @Override
     public String getDescription() {
-        return "Connect a Discord account for identity and guild discovery";
+        return "Connect a Discord account for identity and guild discovery (message ingestion requires a Bot Token via `kompile auth channel`)";
     }
 
     @Override

@@ -30,6 +30,8 @@ public final class RedditOAuthFlow implements OAuthProviderFlow {
     static final String PROVIDER_ID = "reddit";
     static final String CLIENT_ID_ENV = "KOMPILE_REDDIT_CLIENT_ID";
     static final String CLIENT_SECRET_ENV = "KOMPILE_REDDIT_CLIENT_SECRET";
+    static final String REDIRECT_URI_ENV = "KOMPILE_REDDIT_REDIRECT_URI";
+    static final String USER_AGENT = "Kompile/0.1 (Reddit source integration)";
 
     private static final String AUTHORIZATION_ENDPOINT =
             "https://www.reddit.com/api/v1/authorize";
@@ -97,22 +99,15 @@ public final class RedditOAuthFlow implements OAuthProviderFlow {
         String state = OAuthSupport.randomState();
         OAuthSupport.CallbackServer callback = null;
         boolean manual = options.manual();
-        URI callbackUri;
-        if (manual) {
-            callbackUri = URI.create("http://127.0.0.1:1456/oauth/callback");
-        } else {
+        URI callbackUri = OAuthSupport.resolveFixedRedirectUri(REDIRECT_URI_ENV);
+        if (!manual) {
             try {
-                callback = OAuthSupport.CallbackServer.start(
-                        "127.0.0.1",
-                        OAuthSupport.callbackHost(),
-                        0,
-                        "/oauth/callback",
-                        state);
+                callback = OAuthSupport.startFixedCallback(callbackUri, state);
                 callbackUri = callback.redirectUri();
             } catch (IOException e) {
                 manual = true;
-                callbackUri = URI.create("http://127.0.0.1:1456/oauth/callback");
-                interaction.info("Could not bind a callback port; switching to manual code entry.");
+                interaction.info("Could not bind callback listener on " + callbackUri
+                        + "; switching to manual code entry.");
             }
         }
 
@@ -180,7 +175,8 @@ public final class RedditOAuthFlow implements OAuthProviderFlow {
                 URI.create(REVOKE_ENDPOINT),
                 Map.of(
                         "Content-Type", "application/x-www-form-urlencoded",
-                        "Authorization", "Basic " + basic()),
+                        "Authorization", "Basic " + basic(),
+                        "User-Agent", USER_AGENT),
                 OAuthSupport.form(Map.of(
                         "token", token,
                         "token_type_hint", accessToken == null || accessToken.isBlank()
@@ -195,7 +191,7 @@ public final class RedditOAuthFlow implements OAuthProviderFlow {
                 "https://oauth.reddit.com",
                 Map.of(
                         "Authorization", "Bearer " + credential.getAccess(),
-                        "User-Agent", "Kompile/0.1 (Reddit source integration)"));
+                        "User-Agent", USER_AGENT));
     }
 
     private ManagedCredential tokenRequest(
@@ -207,7 +203,8 @@ public final class RedditOAuthFlow implements OAuthProviderFlow {
                 Map.of(
                         "Accept", "application/json",
                         "Content-Type", "application/x-www-form-urlencoded",
-                        "Authorization", "Basic " + basic(clientId, clientSecret)),
+                        "Authorization", "Basic " + basic(clientId, clientSecret),
+                        "User-Agent", USER_AGENT),
                 OAuthSupport.form(fields)));
         OAuthSupport.requireSuccess(response, "Reddit OAuth token request");
         JsonNode body = OAuthSupport.json(response, "Reddit OAuth token request");
@@ -256,8 +253,9 @@ public final class RedditOAuthFlow implements OAuthProviderFlow {
             throw new IOException("Reddit OAuth requires a web app client id and secret. "
                     + "Run `kompile auth login reddit` and follow the prompt, or set "
                     + CLIENT_ID_ENV + " and " + CLIENT_SECRET_ENV
-                    + " (reddit.com/prefs/apps > create 'web app', redirect "
-                    + "http://127.0.0.1).");
+                    + " (reddit.com/prefs/apps > create 'web app', redirect URI "
+                    + OAuthSupport.resolveFixedRedirectUri(REDIRECT_URI_ENV)
+                    + "; override with " + REDIRECT_URI_ENV + ").");
         }
         return configured.trim();
     }

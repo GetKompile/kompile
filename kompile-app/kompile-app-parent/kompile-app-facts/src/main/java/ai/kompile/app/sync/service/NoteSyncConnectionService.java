@@ -32,6 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -58,6 +59,10 @@ public class NoteSyncConnectionService {
 
     @Autowired
     NoteSyncRunRepository syncRunRepository;
+
+    @Autowired(required = false)
+    @Lazy
+    private ObsidianVaultWatcher vaultWatcher;
 
     @Autowired
     ApplicationEventPublisher eventPublisher;
@@ -138,11 +143,15 @@ public class NoteSyncConnectionService {
         reconcileAuthSecretStatus(conn);
 
         conn = connectionRepository.save(conn);
+        syncWatcher(conn);
         return SyncConnectionResponse.from(conn);
     }
 
     @Transactional
     public void deleteConnection(Long id) {
+        if (vaultWatcher != null) {
+            vaultWatcher.stopWatching(id);
+        }
         syncRecordRepository.deleteByConnectionId(id);
         connectionRepository.deleteById(id);
         log.info("Deleted sync connection {}", id);
@@ -167,6 +176,7 @@ public class NoteSyncConnectionService {
         requireAuthReady(conn);
         conn.setEnabled(true);
         conn = connectionRepository.save(conn);
+        syncWatcher(conn);
         return SyncConnectionResponse.from(conn);
     }
 
@@ -175,7 +185,25 @@ public class NoteSyncConnectionService {
                 .orElseThrow(() -> new IllegalArgumentException("Connection not found: " + id));
         conn.setEnabled(false);
         conn = connectionRepository.save(conn);
+        if (vaultWatcher != null) {
+            vaultWatcher.stopWatching(id);
+        }
         return SyncConnectionResponse.from(conn);
+    }
+
+    private void syncWatcher(NoteSyncConnection conn) {
+        if (vaultWatcher == null || conn == null || conn.getId() == null) {
+            return;
+        }
+        vaultWatcher.stopWatching(conn.getId());
+        boolean watchableProvider = conn.getProvider() == SyncProvider.OBSIDIAN
+                || conn.getProvider() == SyncProvider.LOCAL_FOLDER
+                || conn.getProvider() == SyncProvider.GIT_REPOSITORY;
+        boolean localObsidian = conn.getProvider() != SyncProvider.OBSIDIAN
+                || conn.getObsidianApiUrl() == null || conn.getObsidianApiUrl().isBlank();
+        if (Boolean.TRUE.equals(conn.getEnabled()) && watchableProvider && localObsidian) {
+            vaultWatcher.startWatching(conn);
+        }
     }
 
     public SyncConnectionTestResponse testConnection(Long id) {

@@ -77,7 +77,7 @@ public class AuthCommand implements Callable<Integer> {
 
     @Command(name = "login", mixinStandardHelpOptions = true,
             description = "Store an API key or complete a provider OAuth login.")
-    static class LoginCommand implements Callable<Integer> {
+    public static class LoginCommand implements Callable<Integer> {
         @Parameters(index = "0", arity = "0..1", paramLabel = "PROVIDER",
                 description = "Provider id, for example openai or anthropic.")
         String providerId;
@@ -213,12 +213,21 @@ public class AuthCommand implements Callable<Integer> {
          */
         static void ensureClientRegistration(
                 OAuthProviderRegistry registry, String providerId) {
+            ensureClientRegistration(registry, providerId, null, OAuthClientSettings.create());
+        }
+
+        static void ensureClientRegistration(
+                OAuthProviderRegistry registry,
+                String providerId,
+                OAuthProviderFlow.Interaction interaction,
+                OAuthClientSettings settings) {
             OAuthProviderFlow flow = registry.find(providerId).orElse(null);
             if (flow == null) {
                 return;
             }
+            OAuthClientSettings effectiveSettings = settings != null ? settings : OAuthClientSettings.create();
             ClientRequirement requirement = ClientRequirement.forProvider(providerId);
-            if (requirement == ClientRequirement.NONE || requirement.satisfied(providerId)) {
+            if (requirement == ClientRequirement.NONE || requirement.satisfied(providerId, effectiveSettings)) {
                 return;
             }
             // GitHub Copilot's client id is resolved at run time (the store, the
@@ -245,12 +254,38 @@ public class AuthCommand implements Callable<Integer> {
                             GeminiCodeAssistOAuthFlow.CLIENT_SECRET_ENV)) {
                 return;
             }
+            if (interaction != null) {
+                try {
+                    interaction.info("Provider '" + providerId + "' needs its OAuth application registration once. "
+                            + requirement.setupHint());
+                    String clientId = requirement.clientId()
+                            ? trimToNull(interaction.prompt("OAuth Client ID for " + providerId + ": "))
+                            : null;
+                    String clientSecret = requirement.clientSecret()
+                            ? trimToNull(interaction.secret("OAuth Client Secret for " + providerId + ": "))
+                            : null;
+                    String tenantId = requirement.tenantId()
+                            ? trimToNull(interaction.prompt("Azure Tenant ID for " + providerId + " (leave blank for common): "))
+                            : null;
+                    if (clientId == null && clientSecret == null) {
+                        return;
+                    }
+                    effectiveSettings.put(providerId, new OAuthClientSettings.ClientCredentials(
+                            clientId, clientSecret, tenantId));
+                    interaction.info("Saved OAuth client registration for " + providerId + ".");
+                } catch (IOException persisted) {
+                    if ("Cancelled by user".equals(persisted.getMessage())) {
+                        throw new IllegalStateException("Cancelled by user", persisted);
+                    }
+                    interaction.info("Could not persist the client registration: " + persisted.getMessage());
+                }
+                return;
+            }
             Console console = System.console();
             if (console == null) {
                 return; // non-interactive: keep the flow's own actionable error
             }
             try {
-                OAuthClientSettings settings = OAuthClientSettings.create();
                 System.out.println("Provider '" + providerId + "' needs its OAuth application "
                         + "registration once. " + requirement.setupHint());
                 String clientId = requirement.clientId()
@@ -263,14 +298,18 @@ public class AuthCommand implements Callable<Integer> {
                         && (clientSecret == null || clientSecret.isBlank())) {
                     return; // nothing supplied: the flow will report exactly what is missing
                 }
-                settings.put(providerId, new OAuthClientSettings.ClientCredentials(
+                effectiveSettings.put(providerId, new OAuthClientSettings.ClientCredentials(
                         clientId, clientSecret, tenantId));
                 System.out.println("Saved client registration for " + providerId
-                        + " to " + settings.getSettingsPath());
+                        + " to " + effectiveSettings.getSettingsPath());
             } catch (IOException persisted) {
                 System.err.println("Could not persist the client registration: "
                         + persisted.getMessage());
             }
+        }
+
+        private static String trimToNull(String value) {
+            return value == null || value.isBlank() ? null : value.trim();
         }
 
         private static String readLine(Console console, String prompt) {
@@ -279,75 +318,111 @@ public class AuthCommand implements Callable<Integer> {
         }
 
         /** Which registration fields each provider needs, plus setup guidance. */
-        private enum ClientRequirement {
+        public enum ClientRequirement {
             NONE,
             CLIENT_ID,
             PUBLIC_CLIENT_ID,
             CLIENT_ID_SECRET,
             CLIENT_ID_SECRET_TENANT;
 
-            static ClientRequirement forProvider(String providerId) {
+            public static ClientRequirement forProvider(String providerId) {
                 return switch (providerId) {
                     case "google" -> CLIENT_ID;
                     case "microsoft" -> CLIENT_ID_SECRET_TENANT;
-                    case "notion", "reddit", "atlassian", "gemini" -> CLIENT_ID_SECRET;
+                    case "notion", "reddit", "atlassian", "slack", "gemini" -> CLIENT_ID_SECRET;
                     case "github-copilot", "openai-codex", "xai", "radius" -> PUBLIC_CLIENT_ID;
                     default -> NONE;
                 };
             }
 
-            boolean clientId() {
+            public boolean clientId() {
                 return this != NONE;
             }
 
-            boolean clientSecret() {
+            public boolean clientSecret() {
                 return this == CLIENT_ID_SECRET
                         || this == CLIENT_ID_SECRET_TENANT;
             }
 
-            boolean tenantId() {
+            public boolean tenantId() {
                 return this == CLIENT_ID_SECRET_TENANT;
             }
 
-            boolean satisfied(String providerId) {
+            public boolean satisfied(String providerId) {
+                return satisfied(providerId, OAuthClientSettings.create());
+            }
+
+            public boolean satisfied(String providerId, OAuthClientSettings settings) {
+                return !"none".equals(source(providerId, settings));
+            }
+
+            public String source(String providerId, OAuthClientSettings settings) {
+                if (this == NONE) {
+                    return "none";
+                }
                 try {
-                    OAuthClientSettings.ClientCredentials stored =
-                            OAuthClientSettings.create().read(providerId);
+                    OAuthClientSettings effective = settings != null ? settings : OAuthClientSettings.create();
+                    OAuthClientSettings.ClientCredentials stored = effective.read(providerId);
                     if (stored != null
                             && ((clientId() && stored.clientId() != null)
                             || (clientSecret() && stored.clientSecret() != null))) {
-                        return true;
+                        return "store";
                     }
                 } catch (IOException unreadable) {
-                    return false;
+                    // fall through to environment check
                 }
+                String envVar = envVarForClientId(providerId);
+                return envVar != null && envSet(envVar) ? "env" : "none";
+            }
+
+            public static String envVarForClientId(String providerId) {
                 return switch (providerId) {
-                    case "google" -> envSet("KOMPILE_GOOGLE_CLIENT_ID");
-                    case "microsoft" -> envSet("KOMPILE_MICROSOFT_CLIENT_ID");
-                    case "notion" -> envSet("KOMPILE_NOTION_CLIENT_ID");
-                    case "reddit" -> envSet("KOMPILE_REDDIT_CLIENT_ID");
-                    case "atlassian" -> envSet("KOMPILE_ATLASSIAN_CLIENT_ID");
-                    case "gemini" -> envSet("KOMPILE_GEMINI_CLIENT_ID");
-                    case "github-copilot" -> envSet("KOMPILE_GITHUB_COPILOT_CLIENT_ID");
-                    case "openai-codex" -> envSet("KOMPILE_OPENAI_CODEX_CLIENT_ID");
-                    case "xai" -> envSet("KOMPILE_XAI_CLIENT_ID");
-                    case "radius" -> envSet("KOMPILE_RADIUS_CLIENT_ID");
-                    default -> true;
+                    case "google" -> "KOMPILE_GOOGLE_CLIENT_ID";
+                    case "microsoft" -> "KOMPILE_MICROSOFT_CLIENT_ID";
+                    case "notion" -> "KOMPILE_NOTION_CLIENT_ID";
+                    case "reddit" -> "KOMPILE_REDDIT_CLIENT_ID";
+                    case "atlassian" -> "KOMPILE_ATLASSIAN_CLIENT_ID";
+                    case "slack" -> "KOMPILE_SLACK_CLIENT_ID";
+                    case "gemini" -> "KOMPILE_GEMINI_CLIENT_ID";
+                    case "github-copilot" -> "KOMPILE_GITHUB_COPILOT_CLIENT_ID";
+                    case "openai-codex" -> "KOMPILE_OPENAI_CODEX_CLIENT_ID";
+                    case "xai" -> "KOMPILE_XAI_CLIENT_ID";
+                    case "radius" -> "KOMPILE_RADIUS_CLIENT_ID";
+                    default -> null;
                 };
             }
 
-            String setupHint() {
+            public static String redirectUriFor(String providerId) {
+                if (providerId == null) {
+                    return null;
+                }
+                return switch (providerId) {
+                    case "notion" -> envOrDefault("KOMPILE_NOTION_REDIRECT_URI", "http://127.0.0.1:1456/oauth/callback");
+                    case "reddit" -> envOrDefault("KOMPILE_REDDIT_REDIRECT_URI", "http://127.0.0.1:1456/oauth/callback");
+                    case "atlassian" -> envOrDefault("KOMPILE_ATLASSIAN_REDIRECT_URI", "http://127.0.0.1:1456/oauth/callback");
+                    case "slack" -> envOrDefault("KOMPILE_SLACK_REDIRECT_URI", "http://127.0.0.1:1456/oauth/callback");
+                    case "google", "microsoft" -> "http://127.0.0.1 (loopback)";
+                    default -> null;
+                };
+            }
+
+            public String setupHint() {
                 return switch (this) {
                     case CLIENT_ID -> "Create a Google Cloud 'Desktop app' OAuth client."
                             + " Docs: https://developers.google.com/identity/protocols/oauth2";
                     case PUBLIC_CLIENT_ID -> "Enter the OAuth client id this provider issues for"
                             + " its CLI/device login (no secret).";
                     case CLIENT_ID_SECRET -> "Create the provider's OAuth app/integration"
-                            + " with redirect http://127.0.0.1.";
+                            + " with redirect URI http://127.0.0.1:1456/oauth/callback.";
                     case CLIENT_ID_SECRET_TENANT -> "Register an Azure 'Public client/native'"
                             + " app; enable 'Allow public client flows'.";
                     default -> "";
                 };
+            }
+
+            private static String envOrDefault(String envVar, String fallback) {
+                String value = System.getenv(envVar);
+                return value == null || value.isBlank() ? fallback : value.trim();
             }
 
             private static boolean envSet(String name) {
@@ -512,6 +587,7 @@ public class AuthCommand implements Callable<Integer> {
                         || "notion".equalsIgnoreCase(providerId)
                         || "reddit".equalsIgnoreCase(providerId)
                         || "atlassian".equalsIgnoreCase(providerId)
+                        || "slack".equalsIgnoreCase(providerId)
                         || "gemini".equalsIgnoreCase(providerId))) {
                     char[] secret = console.readPassword("Client secret: ");
                     clientSecret = secret == null ? null : new String(secret);

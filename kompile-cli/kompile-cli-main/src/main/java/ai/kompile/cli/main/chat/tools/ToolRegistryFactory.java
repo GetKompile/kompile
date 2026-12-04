@@ -196,6 +196,7 @@ public class ToolRegistryFactory {
         registry.register(new WebSearchTool());
         registry.register(new BrowserTool());
         registry.register(new ChannelTool(baseUrl, objectMapper));
+        registry.register(new IntegrationsTool(baseUrl));
 
         // Workflow and TUI tools
         registry.register(new TodoWriteTool());

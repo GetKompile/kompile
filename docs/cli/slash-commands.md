@@ -33,6 +33,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/explain` | Inspect everything installed and configured | `all`, `install`, `harnesses`, `auth`, `subagents`, `chat`, `harness`, `processes`, `enforcer`, `mcp`, `lsp`, `federation`, `sources`, `commands` |
 | `/setup` | Run the interactive chat setup wizard | — |
 | `/auth` (`/provider`) | Choose vendor, auth route, credential, then model | `agy`, `claude-code`, `openai`, `openai-codex`, `anthropic`, `gemini`, `github-copilot` |
+| `/integrations` (`/integration`) | Configure external integrations (Google, Microsoft, Notion, Reddit, Atlassian, Slack, Discord, Email, Obsidian/NoteSync, ERP) | `status`, `guide <provider>`, `client <provider>`, `login <provider>`, `token <provider>`, `obsidian [list\|set\|remove]`, `obsidian-token <name>`, `erp [list]`, `sync-config`, `sync-connections <id>`, `sync-test <id>`, `sync-trigger <id>` |
 | `/model` | Choose or switch model for the current vendor | model id, picker, failover |
 | `/thinking` | Show or set reasoning/thinking effort for this session | `status`, `default`, `off`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `/fast` | Toggle provider fast/priority mode | `on`, `off`, `status` |

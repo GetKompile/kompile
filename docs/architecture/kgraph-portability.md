@@ -38,9 +38,11 @@ It describes this consumer, not every backend that might read the archive.
 
 | Component | Local consumer behavior |
 |---|---|
-| Entities/relations | Projected observed facts preserve `min(weight, confidence)`, provenance, and relation timestamps; not converted to certainty |
+| Entities/relations | Projected observed facts preserve `min(weight, confidence)`, provenance, and relation timestamps; not converted to certainty. Entities preserve crisp `additionalTypes` and soft `fuzzyTypes` (`FuzzyTypeMembership`) across both v2 and v3 |
+| `models/ontology.ttl` | Declared OWL/Turtle TBox (`TableMemberOntologyBridge.ONTOLOGY_ARTIFACT`). Decoded by `OwlTurtleReader`, executed by `OwlRlReasoner` for crisp + fuzzy type entailment, conformance, FOL/PSL/MEBN/verifier parity, and `TypeHierarchy` subsumption |
+| `models/schema/canonical-graph-schema.json` | Crawl-derived `GraphSchema` (`CanonicalGraphSchemaArtifact.ARTIFACT_NAME`). Used as fallback TBox via `GraphSchemaOntologyBridge` when no declared `models/ontology.ttl` is attached |
 | `NOT_` relations | Projected as negative evidence against the unprefixed predicate |
-| `datalog_rules` | Strict activation decode, bounded materialization; malformed bundles explicitly reported INVALID. Crisp Datalog binarizes observed values >= 0.5; completion/termination is reported |
+| `datalog_rules` | Strict activation decode, bounded materialization (crisp and `materializeSoft` fuzzy Viterbi propagation); malformed bundles explicitly reported INVALID. Completion/termination is reported |
 | `reasoning/mebn-theory.v1.json` | Canonical learned JSON theory decoded, restricted to the requested neighborhood, then executed by Java SSBN inference. Missing/corrupt/stale model is an error, not a structural rebuild |
 | `models/kge.json` + `kge`, `kge-relations` | Trained TransE/RotatE triple score and predictions, including relation vectors; missing/invalid/stale data errors instead of substituting cosine |
 | Other vectors | Cosine similarity remains available without a trained KGE model. No text encoder is bundled by these vector rows |

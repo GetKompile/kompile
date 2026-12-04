@@ -67,7 +67,7 @@ public final class LocalExternalSourceLoaderRegistry {
     /** Types that keep sidecar sync state so a re-crawl can fetch only what changed (F4). */
     private static final Set<String> INCREMENTAL_TYPES = Set.of(
             "SLACK", "SLACK_HISTORY", "DISCORD", "DISCORD_HISTORY",
-            "EMAIL", "IMAP", "POP3", "GMAIL");
+            "EMAIL", "IMAP", "POP3", "GMAIL", "REDDIT");
     /** Re-fetch window overlap so messages near the sync boundary are never missed. */
     private static final Duration SYNC_OVERLAP = Duration.ofMinutes(10);
 

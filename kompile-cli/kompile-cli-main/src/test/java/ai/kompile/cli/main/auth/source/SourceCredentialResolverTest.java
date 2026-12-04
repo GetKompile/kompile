@@ -318,6 +318,50 @@ class SourceCredentialResolverTest {
     }
 
     @Test
+    void resolveStoredCredentialsEmailFillsMicrosoftOauthForOutlookHost() {
+        SourceCredentialResolver resolver =
+                resolver(localToken("microsoft", "tok-outlook"), NEVER_LOCAL_METADATA, NEVER_REMOTE, NEVER_CHANNEL);
+        Map<String, Object> properties = new LinkedHashMap<>(
+                Map.of("host", "outlook.office365.com", "authMode", "OAUTH2"));
+
+        resolver.resolveStoredCredentials("IMAP", properties);
+
+        assertEquals("tok-outlook", properties.get("accessToken"));
+    }
+
+    @Test
+    void resolveStoredCredentialsCopiesCloudIdFromRemoteAtlassianCredential() {
+        SourceCredentialResolver.RemoteOAuthLookup remoteAtlassian = provider -> {
+            assertEquals("atlassian", provider);
+            ObjectNode node = MAPPER.createObjectNode();
+            node.put("hasToken", true);
+            node.put("accessToken", "atlas-remote-tok");
+            node.putObject("metadata").put("cloudId", "cloud-remote-99");
+            return node;
+        };
+        SourceCredentialResolver resolver =
+                resolver(NOT_STORED_LOCAL, NEVER_LOCAL_METADATA, remoteAtlassian, NEVER_CHANNEL);
+        Map<String, Object> properties = new LinkedHashMap<>();
+
+        resolver.resolveStoredCredentials("JIRA", properties);
+
+        assertEquals("atlas-remote-tok", properties.get("accessToken"));
+        assertEquals("cloud-remote-99", properties.get("cloudId"));
+    }
+
+    @Test
+    void resolveStoredCredentialsFillsSlackTokenFromSlackOauth() {
+        SourceCredentialResolver resolver =
+                resolver(localToken("slack", "xoxb-local"), NEVER_LOCAL_METADATA, NEVER_REMOTE, NEVER_CHANNEL);
+        Map<String, Object> properties = new LinkedHashMap<>();
+
+        resolver.resolveStoredCredentials("SLACK_HISTORY", properties);
+
+        assertEquals("xoxb-local", properties.get("slackToken"));
+        assertFalse(properties.containsKey("accessToken"));
+    }
+
+    @Test
     void resolveStoredCredentialsEmailFillsOauthForGoogleHostCaseInsensitively() {
         SourceCredentialResolver resolver =
                 resolver(localToken("google", "tok-gmail"), NEVER_LOCAL_METADATA, NEVER_REMOTE, NEVER_CHANNEL);
@@ -385,5 +429,25 @@ class SourceCredentialResolverTest {
         // CredentialStore, network client, or channel control plane.
         Map<String, Object> properties = new LinkedHashMap<>(Map.of("apiToken", "explicit"));
         assertDoesNotThrow(() -> resolver.resolveStoredCredentials("CONFLUENCE", properties));
+    }
+
+    @Test
+    void resolveStoredCredentialsUsesLocalApiKeyForDiscordAndBasicEmail() {
+        SourceCredentialResolver resolver = new SourceCredentialResolver(
+                NEVER_LOCAL, NEVER_LOCAL_METADATA, NEVER_REMOTE, NEVER_CHANNEL,
+                provider -> switch (provider) {
+                    case "discord" -> "bot-token-local-123";
+                    case "email" -> "imap-app-pass-456";
+                    default -> null;
+                });
+
+        Map<String, Object> discordProps = new LinkedHashMap<>();
+        resolver.resolveStoredCredentials("DISCORD", discordProps);
+        assertEquals("bot-token-local-123", discordProps.get("botToken"));
+
+        Map<String, Object> emailProps = new LinkedHashMap<>();
+        emailProps.put("authMode", "APP_PASSWORD");
+        resolver.resolveStoredCredentials("IMAP", emailProps);
+        assertEquals("imap-app-pass-456", emailProps.get("password"));
     }
 }

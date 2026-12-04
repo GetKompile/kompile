@@ -105,7 +105,8 @@ class AuthSourceCommandTest {
         assertEquals("atlassian", AuthSourceCommand.oauthProviderFor("JIRA"));
         assertEquals("atlassian", AuthSourceCommand.oauthProviderFor("CONFLUENCE"));
         assertNull(AuthSourceCommand.oauthProviderFor("DISCORD"));
-        assertNull(AuthSourceCommand.oauthProviderFor("SLACK"));
+        assertEquals("slack", AuthSourceCommand.oauthProviderFor("SLACK"));
+        assertEquals("slack", AuthSourceCommand.oauthProviderFor("SLACK_HISTORY"));
         assertNull(AuthSourceCommand.oauthProviderFor("S3"));
     }
 

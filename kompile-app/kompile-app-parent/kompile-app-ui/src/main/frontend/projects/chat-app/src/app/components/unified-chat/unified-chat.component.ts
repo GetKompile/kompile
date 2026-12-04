@@ -24,7 +24,7 @@ import { Subject, Subscription, fromEvent, firstValueFrom } from 'rxjs';
 import { throttleTime, takeUntil, filter } from 'rxjs/operators';
 import { ConfirmDialogComponent, ConfirmDialogData } from '@shared/components/confirm-dialog/confirm-dialog.component';
 import { CommandConfigDialogComponent, CommandConfigDialogData } from '../command-config-dialog/command-config-dialog.component';
-import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
+import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuthDialogTab } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { ChatModelSelectorComponent } from '../chat-model-selector/chat-model-selector.component';
 import { isCostCommand } from '../cost-report/cost-report.component';
 import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
@@ -309,14 +309,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   /** Open the CLI-backed Provider Accounts & Sign-In dialog and refresh models if credentials changed. */
-  openCliAuth(provider?: string): void {
+  openCliAuth(provider?: string, tab?: CliAuthDialogTab): void {
     if (!this.dialog) {
       this.cliAuthRequested.emit(provider || '');
       return;
     }
-    this.dialog.open<CliAuthDialogComponent, { provider?: string }, CliAuthDialogResult>(CliAuthDialogComponent, {
-      data: { provider: provider?.trim() || undefined },
-      width: '760px',
+    this.dialog.open<CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult>(CliAuthDialogComponent, {
+      data: { provider: provider?.trim() || undefined, tab },
+      width: '780px',
       maxWidth: '95vw'
     }).afterClosed().subscribe(result => {
       if (result?.changed) {
@@ -2245,8 +2245,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
       // /config and /provider: the terminal's route picker is the Session configuration dialog.
       if (msg.commandOutcome?.data?.menu === 'session-config' && !msg.stopped) this.openCommandConfig();
-      // /auth [provider]: open the Provider Accounts & Sign-In dialog directly.
-      if (msg.commandOutcome?.data?.menu === 'auth' && !msg.stopped) this.openCliAuth(msg.commandOutcome.data.provider);
+      // /auth [provider] and /integrations ...: open the Provider Accounts & Sign-In dialog directly.
+      if (msg.commandOutcome?.data?.menu === 'auth' && !msg.stopped) {
+        this.openCliAuth(msg.commandOutcome.data.provider, msg.commandOutcome.data.tab as CliAuthDialogTab | undefined);
+      }
       // /title <text> is a rename typed in the chat: it wins over generated titles, as a chat-list rename does.
       const renamed = msg.commandOutcome;
       if (renamed?.command === '/title' && renamed.status === 'COMPLETED' && renamed.data?.renamed

@@ -26,24 +26,40 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.LoaderOptions;
 
 import java.time.Instant;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Converts between Kompile Note content and Obsidian Flavored Markdown (OFM)
  * with YAML frontmatter. Handles reading and writing frontmatter blocks that
- * carry Kompile sync metadata (note ID, fact sheet ID, tags, timestamps).
+ * carry Kompile sync metadata (note ID, fact sheet ID, tags, timestamps) while
+ * preserving existing user frontmatter properties on update.
  */
 @Component
 public class ObsidianFrontmatterConverter {
 
     private static final Logger log = LoggerFactory.getLogger(ObsidianFrontmatterConverter.class);
+    private static final Pattern WIKILINK_PATTERN = Pattern.compile("!?\\[\\[([^\\]|#]+)(?:#[^\\]|]+)?(?:\\|[^\\]]+)?\\]\\]");
+    private static final Pattern INLINE_TAG_PATTERN = Pattern.compile("(?<![A-Za-z0-9_/#])#([A-Za-z][A-Za-z0-9_/-]*)");
 
     /**
      * Produce OFM file content: YAML frontmatter block + Markdown body.
      */
     public String toObsidianFormat(Note note, String markdownBody) {
+        return toObsidianFormat(note, markdownBody, null);
+    }
+
+    /**
+     * Produce OFM file content, preserving any existing user frontmatter keys
+     * (such as aliases, cssclasses, or Dataview properties) while updating
+     * Kompile sync metadata.
+     */
+    public String toObsidianFormat(Note note, String markdownBody, Map<String, Object> existingFrontmatter) {
         Map<String, Object> frontmatter = new LinkedHashMap<>();
+        if (existingFrontmatter != null && !existingFrontmatter.isEmpty()) {
+            frontmatter.putAll(existingFrontmatter);
+        }
         if (note.getId() != null) {
             frontmatter.put("kompile_note_id", note.getId());
         }
@@ -122,14 +138,24 @@ public class ObsidianFrontmatterConverter {
             title = (nlIdx > 0 ? body.substring(2, nlIdx) : body.substring(2)).trim();
         }
 
-        // Extract tags
-        String tags = null;
+        // Extract tags (frontmatter + inline #tags)
+        Set<String> tagSet = new LinkedHashSet<>();
         Object tagsObj = frontmatter.get("tags");
         if (tagsObj instanceof List<?> tagList) {
-            tags = String.join(",", tagList.stream().map(String::valueOf).toList());
-        } else if (tagsObj instanceof String s) {
-            tags = s;
+            for (Object item : tagList) {
+                if (item != null && !String.valueOf(item).isBlank()) {
+                    tagSet.add(String.valueOf(item).trim());
+                }
+            }
+        } else if (tagsObj instanceof String s && !s.isBlank()) {
+            for (String part : s.split("\\s*,\\s*")) {
+                if (!part.isBlank()) {
+                    tagSet.add(part.trim());
+                }
+            }
         }
+        tagSet.addAll(extractInlineTags(body));
+        String tags = tagSet.isEmpty() ? null : String.join(",", tagSet);
 
         // Extract Kompile note ID
         Long kompileNoteId = null;
@@ -160,6 +186,47 @@ public class ObsidianFrontmatterConverter {
         return title.replaceAll("[/\\\\:*?\"<>|]", "_")
                     .replaceAll("\\s+", " ")
                     .trim();
+    }
+
+    /**
+     * Extract unique Obsidian wikilink and embed targets ({@code [[Target]]}, {@code [[Target|Alias]]},
+     * {@code ![[Target#Heading]]}) from Markdown body content, skipping fenced code blocks.
+     */
+    public List<String> extractWikilinks(String markdownBody) {
+        if (markdownBody == null || markdownBody.isBlank()) {
+            return List.of();
+        }
+        String withoutCode = stripFencedCodeBlocks(markdownBody);
+        Set<String> targets = new LinkedHashSet<>();
+        Matcher matcher = WIKILINK_PATTERN.matcher(withoutCode);
+        while (matcher.find()) {
+            String target = matcher.group(1).trim();
+            if (!target.isEmpty()) {
+                targets.add(target);
+            }
+        }
+        return List.copyOf(targets);
+    }
+
+    /**
+     * Extract unique inline {@code #tag} identifiers from Markdown body content,
+     * skipping fenced code blocks and heading markers.
+     */
+    public List<String> extractInlineTags(String markdownBody) {
+        if (markdownBody == null || markdownBody.isBlank()) {
+            return List.of();
+        }
+        String withoutCode = stripFencedCodeBlocks(markdownBody);
+        Set<String> tags = new LinkedHashSet<>();
+        Matcher matcher = INLINE_TAG_PATTERN.matcher(withoutCode);
+        while (matcher.find()) {
+            tags.add(matcher.group(1));
+        }
+        return List.copyOf(tags);
+    }
+
+    private static String stripFencedCodeBlocks(String markdown) {
+        return markdown.replaceAll("(?ms)^```.*?^```\\s*$", "");
     }
 
     /**

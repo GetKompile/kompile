@@ -787,6 +787,11 @@
         <artifactId>kompile-source-google-workspace</artifactId>
         <version>${project.version}</version>
       </dependency>
+      <dependency>
+        <groupId>ai.kompile</groupId>
+        <artifactId>kompile-source-erp</artifactId>
+        <version>${project.version}</version>
+      </dependency>
       <!-- Additional tool modules -->
       <dependency>
         <groupId>ai.kompile</groupId>
