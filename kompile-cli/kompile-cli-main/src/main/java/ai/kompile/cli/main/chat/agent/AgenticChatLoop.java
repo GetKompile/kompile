@@ -51,6 +51,7 @@ import ai.kompile.cli.main.chat.enforcer.EnforcerPolicy;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
 import ai.kompile.cli.main.chat.enforcer.JudgeToolPolicy;
 import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.main.chat.gateway.CliToolGatewayInterceptor;
 import ai.kompile.cli.main.chat.workflow.TodoAutopilot;
 import ai.kompile.cli.main.chat.harness.LoopDetector;
 import ai.kompile.cli.main.chat.harness.PerformanceHarness;
@@ -388,6 +389,37 @@ public class AgenticChatLoop {
     // Configuration/user intent is independent of a loaded or available evaluator.
     private volatile boolean inlineEnforcerRequested = false;
     private int inlineEnforcerMaxCorrections = 3;
+
+    // CLI Tool Gateway interceptor: lazy-loaded from ~/.kompile/config/tool-gateway-config.json
+    // (disabled by default -> zero-cost no-op). Reloadable via /gateway reload.
+    private volatile CliToolGatewayInterceptor toolGatewayInterceptor;
+
+    /** Override the Tool Gateway interceptor (primarily for unit tests). */
+    public void setToolGatewayInterceptor(CliToolGatewayInterceptor interceptor) {
+        this.toolGatewayInterceptor = interceptor;
+    }
+
+    /** Returns the active Tool Gateway interceptor, lazily loading config on first access. */
+    public CliToolGatewayInterceptor getToolGatewayInterceptor() {
+        CliToolGatewayInterceptor gw = this.toolGatewayInterceptor;
+        if (gw == null) {
+            synchronized (this) {
+                gw = this.toolGatewayInterceptor;
+                if (gw == null) {
+                    gw = CliToolGatewayInterceptor.fromConfig(objectMapper);
+                    this.toolGatewayInterceptor = gw;
+                }
+            }
+        }
+        return gw;
+    }
+
+    /** Reload Tool Gateway configuration and rules from disk. */
+    public CliToolGatewayInterceptor reloadToolGateway() {
+        CliToolGatewayInterceptor reloaded = CliToolGatewayInterceptor.fromConfig(objectMapper);
+        this.toolGatewayInterceptor = reloaded;
+        return reloaded;
+    }
 
     // User control over the judge (guidance + one-shot report-only override), captured
     // once per turn via beginTurn() so a single user decision covers every iteration
@@ -4388,7 +4420,7 @@ public class AgenticChatLoop {
                 .withCeiling(parent);
     }
 
-    private ToolInterception interceptToolCall(
+    ToolInterception interceptToolCall(
             String userPrompt, String assistantContext,
             String toolName, JsonNode arguments) {
         WorkflowController.Decision workflow =
@@ -4414,6 +4446,29 @@ public class AgenticChatLoop {
         if (messageMandate != null) {
             return new ToolInterception(arguments, "coordination message mandate",
                     messageMandate.blockMessage(), messageMandate.getCorrectionPrompt(), true);
+        }
+        // CLI Tool Gateway evaluation (mirrors McpStdioCommand & McpSocketSession).
+        // Zero-cost no-op when disabled; read/grep/glob/list always bypass network gating.
+        CliToolGatewayInterceptor gateway = getToolGatewayInterceptor();
+        if (gateway != null && gateway.isEnabled()) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> argMap = arguments != null && arguments.isObject()
+                    ? objectMapper.convertValue(arguments, Map.class)
+                    : Map.of();
+            CliToolGatewayInterceptor.InterceptResult gwDecision = gateway.evaluate(toolName, argMap);
+            if (gwDecision != null
+                    && gwDecision.action == CliToolGatewayInterceptor.InterceptAction.BLOCK) {
+                String reason = gwDecision.reason != null && !gwDecision.reason.isBlank()
+                        ? gwDecision.reason : "Blocked by Tool Gateway policy";
+                String feedback = "The proposed tool call '" + toolName
+                        + "' was blocked by the Tool Gateway before execution.\nReason: " + reason;
+                return new ToolInterception(arguments, "tool gateway", reason, feedback, true);
+            } else if (gwDecision != null
+                    && gwDecision.action == CliToolGatewayInterceptor.InterceptAction.REWRITE
+                    && gwDecision.rewrittenArgs != null) {
+                arguments = objectMapper.valueToTree(gwDecision.rewrittenArgs);
+                toolInput = arguments.toString();
+            }
         }
         if (!activeJudgeSnapshot.enabled()) {
             return new ToolInterception(arguments, "", "", "", false);
@@ -4916,7 +4971,7 @@ public class AgenticChatLoop {
     private record NamedToolDecision(
             String source, EnforcerToolCallDecision decision) { }
 
-    private record ToolInterception(
+    record ToolInterception(
             JsonNode rewrittenArguments,
             String source,
             String reason,

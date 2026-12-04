@@ -138,6 +138,7 @@ import ai.kompile.cli.mcp.stdio.McpStderrLogger;
 import ai.kompile.cli.mcp.stdio.McpToolAuditLogger;
 import ai.kompile.cli.mcp.stdio.McpToolProgressLogger;
 import ai.kompile.cli.mcp.stdio.ResolveModelTool;
+import ai.kompile.cli.main.chat.tools.EvalTool;
 import ai.kompile.cli.mcp.stdio.StdioHarnessTool;
 import ai.kompile.cli.mcp.stdio.StdioMultiTaskTool;
 import ai.kompile.cli.mcp.stdio.DelegationMemberListener;
@@ -2168,6 +2169,12 @@ public class McpStdioCommand implements Callable<Integer> {
         tools.put(harnessTool.id(), new ToolDef(harnessTool.id(), harnessTool.description(), harnessTool.parameterSchema(),
             McpToolAnnotations.READ_ONLY,
             args -> { try { return harnessTool.execute(args); } catch (Exception e) { return ToolResult.error(e.getMessage()); } }));
+
+        // ── Evaluation suites (list/inspect/create/compare/trend runs) ────
+        var evalTool = new EvalTool();
+        tools.put(evalTool.id(), new ToolDef(evalTool.id(), evalTool.description(), evalTool.parameterSchema(),
+            evalTool.mcpAnnotations(),
+            args -> { try { return evalTool.execute(om.valueToTree(args), ctx(wd)); } catch (Exception e) { return ToolResult.error(e.getMessage()); } }));
 
         // Wire session tracker into subagent runner for post-completion evaluation
         subagentRunner.setSessionTracker(sessionTracker);

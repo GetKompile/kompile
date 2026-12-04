@@ -125,6 +125,10 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/progress-reports", "Show the last n agent progress reports (default 1)");
         COMMANDS.put("/progress-reports-subagents", "Show the last n subagent progress reports (default 1)");
         COMMANDS.put("/test-milestones", "Recent session test milestones (auto capture + agent records)");
+        COMMANDS.put("/eval", "Evaluation suites & run reports (list, report, show, inspect, create, compare, trend)");
+        COMMANDS.put("/perf", "Performance harness leaderboard & recommendations (report, recommend, config, stats)");
+        COMMANDS.put("/gateway", "Tool Gateway & Command Guardrails (status, rules, reload, setup)");
+        COMMANDS.put("/guardrails", "Alias for /gateway (Tool Gateway & Command Guardrails)");
 
         // Config & permissions
         COMMANDS.put("/config", "Show or edit configuration");
@@ -693,6 +697,35 @@ public class ChatCompleter implements Completer {
                 new String[]{"module:", "Filter by module: module:<name>"},
                 new String[]{"help", "Show /test-milestones usage"}
         ));
+        SUB_ARGS.put("/eval", List.of(
+                new String[]{"list", "List discovered evaluation suite files"},
+                new String[]{"report", "Show past evaluation runs: /eval report [suite]"},
+                new String[]{"show", "Inspect one stored run: /eval show <run-id>"},
+                new String[]{"inspect", "Validate and summarize a suite file: /eval inspect <file>"},
+                new String[]{"create", "Scaffold a new suite file: /eval create <file> [name]"},
+                new String[]{"compare", "Compare two runs: /eval compare <run-a> <run-b>"},
+                new String[]{"trend", "Show pass-rate trend: /eval trend <suite>"},
+                new String[]{"delete", "Delete a stored run: /eval delete <run-id>"},
+                new String[]{"run", "Show shell command to execute a suite: /eval run <file>"},
+                new String[]{"help", "Show /eval usage"}
+        ));
+        SUB_ARGS.put("/perf", List.of(
+                new String[]{"report", "Show performance leaderboard: /perf report [task]"},
+                new String[]{"recommend", "Get model/agent recommendations: /perf recommend [task]"},
+                new String[]{"config", "Show performance harness configuration"},
+                new String[]{"stats", "Show performance tracking summary"},
+                new String[]{"reset", "Reset persisted records (requires --yes)"},
+                new String[]{"help", "Show /perf usage"}
+        ));
+        List<String[]> gatewayArgs = List.of(
+                new String[]{"status", "Show Tool Gateway and Command Guardrails status"},
+                new String[]{"rules", "List Tool Gateway and Command Guardrail rules"},
+                new String[]{"reload", "Reload Tool Gateway config and rules from disk"},
+                new String[]{"setup", "Launch the interactive Tool Gateway wizard"},
+                new String[]{"help", "Show /gateway usage"}
+        );
+        SUB_ARGS.put("/gateway", gatewayArgs);
+        SUB_ARGS.put("/guardrails", gatewayArgs);
         SUB_ARGS.put("/subagents", List.of(
                 new String[]{"saved", "List durable child conversations in this workspace"},
                 new String[]{"show", "Read bounded history of a saved child: /subagents show <session-id>"},
