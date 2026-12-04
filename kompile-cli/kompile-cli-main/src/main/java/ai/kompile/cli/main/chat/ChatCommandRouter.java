@@ -33,7 +33,6 @@ import ai.kompile.cli.main.chat.agent.AgentRunController;
 import ai.kompile.cli.main.chat.crawl.CrawlRunStore;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.agent.AgenticChatLoop;
-import ai.kompile.cli.main.chat.context.ConversationLedger;
 import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubagentBreakdown;
 import ai.kompile.cli.main.chat.config.AutoCompactSettings;
@@ -383,9 +382,6 @@ public class ChatCommandRouter {
             case "/reset-all":
                 return restartAllActiveSessions(rest);
 
-            case "/recover":
-                return handleRecover(rest);
-
             case "/compact":
                 handleCompact(rest);
                 return true;
@@ -723,17 +719,9 @@ public class ChatCommandRouter {
 
             case "/usage":
                 if (rest.isBlank()) {
-                    var usageReport = QuotaSampler.usageReport(repl.getChatConfig());
-                    String text = usageReport.text();
-                    if (usageReport.status() == ai.kompile.cli.main.chat.config.VendorUsageService.Status.AVAILABLE
-                            && usageReport.reading() != null) {
-                        String breakdown = UsageCostCommand.usageQuotaBreakdown(
-                                usageReport.reading(), repl.getWorkingDirectory(), sessionId);
-                        if (!breakdown.isEmpty()) text = text + "\n\n" + breakdown;
-                    }
-                    System.out.println(text);
+                    System.out.println(QuotaSampler.usageReport(repl.getChatConfig()).text());
                 } else {
-                    System.out.println("Usage: /usage (current provider's account allowance; /cost quota shows session/model/subagent shares)");
+                    System.out.println("Usage: /usage (shows the current provider's account allowance; use /cost for local token spend)");
                 }
                 return true;
 
@@ -766,10 +754,6 @@ public class ChatCommandRouter {
 
             case "/skills":
                 listSkills();
-                return true;
-
-            case "/spin":
-                handleSpinCommand(rest.trim());
                 return true;
 
             case "/roles":
@@ -894,68 +878,6 @@ public class ChatCommandRouter {
                 System.out.println("Unknown command: " + cmd + ". Type /help for available commands.");
                 return true;
         }
-    }
-
-    // ========================================================================
-    // Spin management (/spin)
-    // ========================================================================
-
-    private void handleSpinCommand(String args) {
-        Path cwd = workingDirectoryOrDot();
-        if (args.isBlank() || "status".equalsIgnoreCase(args)) {
-            System.out.println(ai.kompile.cli.main.SpinCommandRegistrar.describeSpinStatus(cwd));
-            return;
-        }
-        if ("help".equalsIgnoreCase(args) || "--help".equals(args) || "-h".equals(args)) {
-            System.out.println("Usage: /spin [status | init <dir> --project | component list|add|remove ... | validate <dir|archive> | build <dir> ... | doctor --home <home>]");
-            return;
-        }
-        List<String> tokens = splitShellTokens(args);
-        try {
-            var result = ai.kompile.cli.main.SpinCommandRegistrar.runSpinCaptured(tokens, cwd);
-            if (!result.output().isEmpty()) {
-                System.out.println(result.output());
-            } else if (result.exitCode() == 0) {
-                System.out.println("Spin command completed.");
-            }
-            if (result.exitCode() != 0) {
-                System.out.println(renderer.dim("Spin command exited with code " + result.exitCode()));
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            System.out.println("Spin command interrupted.");
-        } catch (Exception e) {
-            System.out.println("Spin command failed: " + e.getMessage());
-        }
-    }
-
-    private static List<String> splitShellTokens(String input) {
-        List<String> tokens = new ArrayList<>();
-        StringBuilder current = new StringBuilder();
-        char quote = 0;
-        for (int i = 0; i < input.length(); i++) {
-            char c = input.charAt(i);
-            if (quote != 0) {
-                if (c == quote) {
-                    quote = 0;
-                } else {
-                    current.append(c);
-                }
-            } else if (c == '"' || c == '\'') {
-                quote = c;
-            } else if (Character.isWhitespace(c)) {
-                if (current.length() > 0) {
-                    tokens.add(current.toString());
-                    current.setLength(0);
-                }
-            } else {
-                current.append(c);
-            }
-        }
-        if (current.length() > 0) {
-            tokens.add(current.toString());
-        }
-        return tokens;
     }
 
     // ========================================================================
@@ -1432,56 +1354,6 @@ public class ChatCommandRouter {
         System.out.println(policy.handleCommand(scope, arguments));
     }
 
-    private boolean handleRecover(String arguments) {
-        if (agenticLoop == null) {
-            System.out.println(renderer.yellow("  Conversation ledger recovery is unavailable in this session."));
-            return true;
-        }
-        String mode = arguments == null ? "" : arguments.strip().toLowerCase(Locale.ROOT);
-        if (mode.isEmpty() || mode.equals("reload")) {
-            try {
-                ConversationLedger.RecoveryResult result = agenticLoop.recoverConversationFromDisk();
-                System.out.println(renderer.green("  ✓ " + result.summary()));
-                if (chatHistory != null) {
-                    chatHistory.logSystem("[recover] " + result.summary());
-                }
-            } catch (RuntimeException e) {
-                System.out.println(renderer.red("  " + AgenticChatLoop.describeThrowable(e)));
-            }
-            return true;
-        }
-        if (mode.equals("fork")) {
-            String newSessionId = java.util.UUID.randomUUID().toString();
-            try {
-                ConversationLedger.RecoveryResult result = agenticLoop.forkConversationToSession(newSessionId);
-                System.out.println(renderer.green("  ✓ " + result.summary()));
-                if (chatHistory != null) {
-                    chatHistory.logSystem("[recover] " + result.summary());
-                }
-                if (repl != null) {
-                    repl.requestForkedConversation(newSessionId);
-                    System.out.println(renderer.cyan("  Switching to recovered session " + newSessionId + "..."));
-                    return false;
-                }
-            } catch (RuntimeException e) {
-                System.out.println(renderer.red("  " + AgenticChatLoop.describeThrowable(e)));
-            }
-            return true;
-        }
-        if (mode.equals("status")) {
-            ConversationLedger.DiagnosticStatus status = agenticLoop.conversationLedgerStatus();
-            for (String line : status.format().split("\n")) {
-                System.out.println("  " + line);
-            }
-            return true;
-        }
-        System.out.println(renderer.dim("  Usage: /recover [reload|fork|status]"));
-        System.out.println(renderer.dim("    reload  Reload and repair the current session's journal from disk (default)"));
-        System.out.println(renderer.dim("    fork    Rescue in-memory context into a brand-new session without touching old files"));
-        System.out.println(renderer.dim("    status  Show journal path, version, free disk space, and last error"));
-        return true;
-    }
-
     private boolean restartCurrentSession(String command, String arguments) {
         if (arguments != null && !arguments.isBlank()) {
             System.out.println(renderer.dim("  Usage: " + command));
@@ -1586,7 +1458,6 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/reset")).append("              Restart this session in a new process\n");
             body.append("  ").append(renderer.cyan("/reset-all")).append("          Restart every active CLI chat session\n");
             body.append("  ").append(renderer.cyan("/restart")).append("            Alias for /reset\n");
-            body.append("  ").append(renderer.cyan("/recover [reload|fork|status]")).append("  Recover/resync or fork conversation journal\n");
             body.append("  ").append(renderer.cyan("/title [text]")).append("       Show or change the session title\n");
             body.append("  ").append(renderer.cyan("/dashboard [cmd|topic]")).append("   Session summary + report discovery; refresh/show/hide/status\n");
             body.append("  ").append(renderer.cyan("/dashboard <topic>")).append("   summary/tools/judge/tests/disk/messages/crawl/graph/tokens/tasks/processes\n");
@@ -1723,7 +1594,6 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/reset")).append("              Restart this session in a new process\n");
             body.append("  ").append(renderer.cyan("/reset-all")).append("          Restart every active CLI chat session\n");
             body.append("  ").append(renderer.cyan("/restart")).append("            Alias for /reset\n");
-            body.append("  ").append(renderer.cyan("/recover [reload|fork|status]")).append("  Recover/resync or fork conversation journal\n");
             body.append("  ").append(renderer.cyan("/compact [focus]")).append("    LLM-summarize conversation (local mode only)\n");
             body.append("  ").append(renderer.cyan("/auto-compact ...")).append("   Auto-compaction status and policy\n");
             body.append("  ").append(renderer.cyan("/config")).append("             Show/update session config\n");
@@ -4069,10 +3939,7 @@ public class ChatCommandRouter {
                     String role = msg.path("role").asText("unknown");
                     String content = msg.path("content").asText("");
                     String label = role.toUpperCase().contains("USER") ? "You" : "Assistant";
-                    String stamp = formatHistoryTimestamp(msg);
-                    System.out.println(stamp.isEmpty()
-                            ? label + ": " + content
-                            : stamp + " " + label + ": " + content);
+                    System.out.println(label + ": " + content);
                     System.out.println("---");
                 }
             } catch (Exception e) {
@@ -4081,29 +3948,6 @@ public class ChatCommandRouter {
         } catch (Exception e) {
             System.err.println("Error fetching history: " + e.getMessage());
         }
-    }
-
-    private String formatHistoryTimestamp(com.fasterxml.jackson.databind.JsonNode msg) {
-        if (msg == null) return "";
-        for (String field : List.of("timestamp", "createdAt", "created_at", "time")) {
-            com.fasterxml.jackson.databind.JsonNode node = msg.path(field);
-            if (node.isMissingNode() || node.isNull()) continue;
-            try {
-                if (node.isNumber()) {
-                    long raw = node.asLong();
-                    Instant instant = raw > 1_000_000_000_000L
-                            ? Instant.ofEpochMilli(raw)
-                            : Instant.ofEpochSecond(raw);
-                    return renderer.renderMessageTimestamp(instant);
-                }
-                String text = node.asText("").trim();
-                if (!text.isEmpty()) {
-                    return renderer.renderMessageTimestamp(Instant.parse(text));
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        return "";
     }
 
     private void showTranscript() {

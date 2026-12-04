@@ -2867,8 +2867,7 @@ public class ChatRepl implements AutoCloseable {
             return keepRunning;
         }
         // The accepted editor rows are gone; keep one retained transcript copy.
-        String stamp = renderer.renderMessageTimestamp();
-        tui.recordInScrollRegion(stamp.isEmpty() ? "kompile> " + trimmed : stamp + " kompile> " + trimmed);
+        tui.recordInScrollRegion("kompile> " + trimmed);
         messageHandler.handleChatMessage(trimmed);
         return true;
     }
