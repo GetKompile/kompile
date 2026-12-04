@@ -1,0 +1,83 @@
+# Harness Deep Dive
+
+Kompile's harness is the execution layer that sits between your coding agents (or direct LLM sessions) and your repositories, terminals, and quotas. It is deliberately opinionated: instead of trusting prompts to enforce discipline, it combines **deterministic pre-tool enforcement**, **bounded coding tools**, **fail-closed verification**, **controlled subagent delegation**, and **evidence-backed auditing**.
+
+If you want the philosophy first, start with **[Why Kompile Is Opinionated](./opinionated-harness.md)**. Otherwise, use the map below to jump straight to the subsystem you need.
+
+## How the harness fits together
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Surfaces & Clients                                                      │
+│   CLI TUI (kompile chat) · Web Harness (--web) · ACP v1 (Editors)       │
+│   Passthrough CLIs (Claude, Codex, agy, OpenCode) · Mobile C ABI        │
+└───────────────────────────────────┬─────────────────────────────────────┘
+                                    │
+┌───────────────────────────────────▼─────────────────────────────────────┐
+│ Guardrails & Supervision                                                │
+│   The Enforcer (deterministic pre-tool) · The Judge (post-turn/drift)   │
+│   Reminders · Security & Permissions · Auditing & Provenance            │
+└───────────────────────────────────┬─────────────────────────────────────┘
+                                    │
+┌───────────────────────────────────▼─────────────────────────────────────┐
+│ Execution, Coordination & Intelligence                                  │
+│   Subagents · Edit Coordinator & Message Bus · Monitors                 │
+│   Persistent Memory · Graphs & Grounded Reasoning · Skills · Cost/Quota │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+## 1. Surfaces & Clients
+
+Where you interact with Kompile and how external CLIs or editors connect to it:
+
+| Page | What it covers |
+|---|---|
+| **[Why Kompile Is Opinionated](./opinionated-harness.md)** | Core design principles: mechanical guardrails over prompt-only advice, containment, and honest cost accounting |
+| **[CLI Harness (TUI & Config)](./cli-harness.md)** | Terminal UI layout, status bar, keybindings, `/ui` presets, and `kompile configure` wizards |
+| **[How the Chat REPL Works](./chat-repl.md)** | Turn loop internals, streaming, compaction, command routing, and session lifecycle |
+| **[Web Harness](./web-harness.md)** | Multi-project browser workspace (`kompile chat --web`), SSE controls, embedded PTY terminal, processes, and insights |
+| **[ACP v1 (Server & Client)](./acp.md)** | Running Kompile as an Agent Client Protocol stdio server for Zed, JetBrains, Neovim, and Emacs |
+| **[Installable Client Harnesses](./installable-harnesses.md)** | Installing and managing supported external agent CLIs directly from `/install` |
+| **[Embeddable Mobile Harness (C ABI)](./mobile-embeddable-harness.md)** | Embedding Kompile's harness inside mobile and native host apps over its C ABI |
+
+## 2. Guardrails & Supervision
+
+How Kompile prevents destructive mistakes, catches drift, and preserves verifiable audit trails:
+
+| Page | What it covers |
+|---|---|
+| **[The Enforcer](./enforcer.md)** | Deterministic pre-tool rules: dedicated tool routing, read-before-edit, Build/Script/Lane/Draft enforcers, and `/enforcer` wizard |
+| **[The Judge](./judge.md)** | LLM-backed compliance checks, cross-turn `DirectionJudge` drift detection, `/judge` wizard, and diff-archive rollback |
+| **[Reminders](./reminders.md)** | Persistent project and user behavioral reminders injected cleanly into turns |
+| **[Security & Permissions](./security-and-permissions.md)** | Permission modes, workspace boundaries, secret redaction, and tool-gateway evaluation |
+| **[Auditing & Provenance](./auditing.md)** | `/policy-enforce` transcript audits, `JudgementLog`, `tool_call_catalog`, `diff_index`, and `build_provenance` |
+
+## 3. Delegation, Monitors & Sync
+
+How Kompile runs background work, coordinates concurrent agents, and carries work across tools and machines:
+
+| Page | What it covers |
+|---|---|
+| **[Subagents](./subagents.md)** | `task`, `multi_task`, `quorum_task`, vendor containment, `/subagent-config` caps, and mandatory `progress` reports |
+| **[Edit Coordinator & Message Bus](./edit-coordinator-message-bus.md)** | File-level edit locks (`edit_coordinator`) and agent-to-agent coordination |
+| **[Monitors & Reactive Wake-Ups](./monitors.md)** | Background process monitors, timers, and event-driven wake-ups without polling loops |
+| **[Peers & Sources](./peers-and-sources.md)** | Encrypted TLS peer federation (`kompile peer`), `kompile sync`, and unified artifact/storage sources |
+| **[Import & Resume](./import-and-resume.md)** | Importing transcripts from 11 external CLIs/IDEs, cross-vendor resume with target-aware compaction, and `kompile resume-all` |
+
+## 4. Memory, Reasoning, Skills & Cost
+
+How Kompile retains durable knowledge, grounds claims, reuses procedures, and tracks spend:
+
+| Page | What it covers |
+|---|---|
+| **[Persistent Memory](./memory.md)** | Project and global memory files, typed memories, semantic recall, and `MEMORY.md` hygiene |
+| **[Graphs & Grounded Reasoning](./graphs-and-reasoning.md)** | Portable `.kgraph` knowledge graphs, OWL-RL/Datalog/PSL/MEBN reasoning, and verifiable derivation trails |
+| **[Agent Skill (`SKILL.md`)](./agent-skill.md)** | Public skill specification (`https://getkompile.github.io/kompile/SKILL.md`) that teaches any agent how to operate Kompile |
+| **[Skills & Skill Manager](./skill-manager.md)** | Creating, discovering, and invoking reusable task skills with `skill_manager` |
+| **[Cost & Quota Estimation](./cost-estimation.md)** | `PER_TOKEN` / `PLAN` / `UNKNOWN` billing buckets, `ModelPriceCatalog`, cache-write TTLs, and `/usage` + `/cost` telemetry |
+
+## Where to go next
+
+- **Want to configure these interactively right now?** Follow **[Customizing the Harness With an Agent](../getting-started/customize-harness-with-agent.md)**.
+- **Looking for Kompile's code-intelligence tools (`lsp`, `code_index`, `draft`)?** Go to **[Coding Tools Overview](../coding/README.md)**.
+- **Looking for document crawling, RAG pipelines, and knowledge-graph concepts?** See **[Core Platform & Knowledge Concepts](./README.md)**.
