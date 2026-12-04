@@ -1,9 +1,20 @@
-# CLI Reference
+# CLI, Slash Commands & Workflows
 
-The `kompile` CLI is the main entry point for everything: project management, building applications, chatting, ingesting documents, running models, and connecting AI agents to your data.
+The `kompile` CLI is the main entry point for everything: interactive coding chat, browser harness hosting, configuration wizards, guardrails, extensions, spins, peer sync, local models, document ingestion, and application builds.
 
 > [!TIP]
-> **Looking for the terminal UI layout, menu navigation, keybindings, `/ui` presets, and `kompile configure` overview?** See **[The CLI Harness: Terminal UI, Navigation & Configuration](../concepts/cli-harness.md)** (or **[CLI vs. Web Harness](../getting-started/cli-vs-web.md)** if you are deciding between terminal and browser).
+> **Start with interactive wizards — you don't need to memorize flags.** Inside `kompile chat`, bare commands such as `/config`, `/enforcer`, `/judge`, `/subagent-config`, `/hooks`, `/resources`, `/workflow`, `/auth`, and `/model` open numbered interactive menus. From your shell, `kompile onboard` and bare `kompile configure` do the same.
+>
+> Looking for terminal UI layout, keybindings, and `/ui` presets? See **[The CLI Harness: Terminal UI, Navigation & Configuration](../concepts/cli-harness.md)**.
+
+## In this section
+
+| Group | Pages | Best starting point for… |
+|---|---|---|
+| **Chat, Wizards & Auth** | **[Slash Commands (`/`)](slash-commands.md)** · **[Interactive Workflows](workflows.md)** · **[Chat & Harness](chat.md)** · **[Authentication](auth.md)** | Daily terminal/web chat, multi-agent workflows, loops, and OAuth/API-key credentials |
+| **Guardrails, Hooks & Resources** | **[Policy Enforcer](enforcer.md)** · **[Policy Audits (`/policy-enforce`)](policy-enforce.md)** · **[Hooks (`/hooks`)](hooks.md)** · **[Resource Policies (`/resources`)](../resource-policies.md)** | Locking down project rules, auditing transcripts, pre/post tool hooks, and concurrency lanes |
+| **Extensions, Spins & Peer Sync** | **[Extensions & Plugins](extensions.md)** · **[Spins](spins.md)** · **[Peer Sync](../cli-peer-sync.md)** | Adding custom tools/JAR plugins, packaging personas, and syncing across hosts |
+| **Data, Models & Platform** | **[Ingestion](ingestion.md)** · **[Models](models.md)** · **[Graph](graph-commands.md)** · **[Knowledge](knowledge.md)** · **[Pipelines](pipelines.md)** · **[App](app-commands.md)** · **[Build App](build-app.md)** · **[Sessions](sessions.md)** · **[Manage](manage.md)** · **[SDK](sdk.md)** · **[Cloud](cloud.md)** | Crawling docs, managing local models, querying graphs, and operating Kompile servers |
 
 ## Command groups
 
