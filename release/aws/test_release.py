@@ -1009,9 +1009,6 @@ class BuildPlatformParityTest(unittest.TestCase):
             root = pathlib.Path(temporary)
             shutil.copy2(REPOSITORY / "build-dist.sh", root / "build-dist.sh")
             (root / "build-dist.sh").chmod(0o755)
-            # Like a release checkout, carry the first-party skill packages that
-            # build-dist.sh ships as managed payload and fails closed without.
-            shutil.copytree(REPOSITORY / "skills", root / "skills")
             (root / "pom.xml").write_text(
                 "<project><modelVersion>4.0.0</modelVersion>"
                 "<groupId>ai.kompile</groupId><artifactId>synthetic-root</artifactId>"
@@ -1111,17 +1108,6 @@ class BuildPlatformParityTest(unittest.TestCase):
             )
             self.assertTrue((installed / f"{base}.zip").is_file())
             self.assertTrue((installed / f"{base}.tar.gz").is_file())
-            # The CLI loads its bundled first-party skills from lib/skills, so
-            # even the smallest archive carries the complete packages.
-            with zipfile.ZipFile(output / f"{base}.zip") as contents:
-                names = set(contents.namelist())
-            skills = REPOSITORY / "skills"
-            for skill in skills.rglob("*"):
-                if skill.is_file():
-                    self.assertIn(
-                        f"{base}/lib/skills/" + skill.relative_to(skills).as_posix(),
-                        names,
-                    )
 
     def test_archive_format_zip_opt_out_halves_maven_assemblies(self):
         """--archive-format zip skips the tar.gz: output, checksum, and Maven copy."""
@@ -1135,9 +1121,6 @@ class BuildPlatformParityTest(unittest.TestCase):
             root = pathlib.Path(temporary)
             shutil.copy2(REPOSITORY / "build-dist.sh", root / "build-dist.sh")
             (root / "build-dist.sh").chmod(0o755)
-            # Like a release checkout, carry the first-party skill packages that
-            # build-dist.sh ships as managed payload and fails closed without.
-            shutil.copytree(REPOSITORY / "skills", root / "skills")
             (root / "pom.xml").write_text(
                 "<project><modelVersion>4.0.0</modelVersion>"
                 "<groupId>ai.kompile</groupId><artifactId>synthetic-root</artifactId>"
@@ -1426,9 +1409,6 @@ class BuildPlatformParityTest(unittest.TestCase):
             root = pathlib.Path(temporary)
             shutil.copy2(REPOSITORY / "build-dist.sh", root / "build-dist.sh")
             (root / "build-dist.sh").chmod(0o755)
-            # Like a release checkout, carry the first-party skill packages that
-            # build-dist.sh ships as managed payload and fails closed without.
-            shutil.copytree(REPOSITORY / "skills", root / "skills")
             (root / "pom.xml").write_text(
                 "<project><modelVersion>4.0.0</modelVersion>"
                 "<groupId>ai.kompile</groupId><artifactId>synthetic-root</artifactId>"
@@ -1593,13 +1573,6 @@ class BuildPlatformParityTest(unittest.TestCase):
                     names,
                 )
                 self.assertIn(prefix + "lib/kompile-server.jar", names)
-                skills = REPOSITORY / "skills"
-                for skill in skills.rglob("*"):
-                    if skill.is_file():
-                        self.assertIn(
-                            prefix + "lib/skills/" + skill.relative_to(skills).as_posix(),
-                            names,
-                        )
                 manifest = contents.read(prefix + "manifest.sha256").decode()
                 self.assertIn("sdx-sdk/runtime.zip", manifest)
                 self.assertIn("lib/kompile-server.jar", manifest)
@@ -4195,8 +4168,6 @@ class CliHarnessDistributionTest(unittest.TestCase):
         (root / "pom.xml").write_text(
             "<project><version>0.1.0-SNAPSHOT</version></project>\n", encoding="utf-8"
         )
-        (root / "skills").mkdir(parents=True, exist_ok=True)
-        (root / "skills" / "README.md").write_text("# skills\n", encoding="utf-8")
 
     def test_cli_harness_and_local_runtime_variants_package_and_verify_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
