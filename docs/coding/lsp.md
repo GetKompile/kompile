@@ -60,16 +60,7 @@ For `definition`, `references`, `hover`, and `rename`, you can address a symbol 
 
 For C, C++, and CUDA repos with multiple build configurations (e.g., CPU, CUDA, ARM), Kompile pools **one `clangd` variant per compile database** (`root|language#variant`):
 
-1. **Auto-discovery**: Reads `<project>/.kompile/lsp-check.json`, or falls back to `compile_commands.json` at the repo root or `build/`.
-   ```json
-   {
-     "compileDatabases": {
-       "cpu": "build-cpu/compile_commands.json",
-       "cuda": "build-cuda/compile_commands.json"
-     },
-     "defaultBackends": ["cpu", "cuda"]
-   }
-   ```
+1. **Auto-discovery**: Reads `<project>/.kompile/lsp-check.json` (which maps named `compileDatabases` such as `cpu` and `cuda` to their `compile_commands.json` paths plus `defaultBackends`), or falls back automatically to `compile_commands.json` at the repo root or `build/`. You can ask the agent *"Configure `.kompile/lsp-check.json` for our `build-cpu` and `build-cuda` compile databases as default backends"* instead of writing it by hand.
 2. **Per-call overrides**:
    - `backend=["cpu", "cuda"]`: Makes those databases and a verdict on each mandatory.
    - `compile_db=["NAME=PATH"]`: Adds an ad-hoc compile database for the check.
@@ -114,22 +105,7 @@ Kompile ships built-in definitions for **45+ languages** — the first installed
 - **Functional**: Haskell (`hls`), OCaml (`ocamllsp`), Elixir, Erlang (`elp` | `erlang_ls`), Gleam, Elm, Dart
 - **Web & Config**: TypeScript/JavaScript (`typescript-language-server` | `vtsls`), Vue, Svelte, Astro, HTML, CSS/SCSS/Less, GraphQL, JSON, YAML, TOML (`taplo`), XML (`lemminx`), Markdown (`marksman`), LaTeX (`texlab`), SQL, Dockerfile, Terraform, Nix (`nil` | `nixd`), CMake, Protobuf
 
-Override or disable any server in **`~/.kompile/lsp-servers.json`**:
-
-```json
-{
-  "servers": {
-    "python": {
-      "command": ["basedpyright-langserver", "--stdio"]
-    },
-    "markdown": {
-      "enabled": false
-    }
-  }
-}
-```
-
-`"command"` replaces built-in fallbacks unless `"alternatives"` is also provided, and `"filenames"` matches extension-less files (such as `Dockerfile` or `CMakeLists.txt`).
+Need a custom language-server binary or want to disable one? Ask the agent in chat (for example, *"Switch Python LSP to `basedpyright-langserver --stdio` and disable the Markdown language server in `~/.kompile/lsp-servers.json`"*). Under the hood, per-user overrides live in `~/.kompile/lsp-servers.json` (`servers.<lang>` supports `enabled`, `command`, `alternatives`, and `filenames` for extension-less files such as `Dockerfile` or `CMakeLists.txt`).
 
 ## Next steps
 

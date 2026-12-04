@@ -81,19 +81,11 @@ When reviewing, revising, or applying a set of drafts, use **`draft_batch`** ins
 - Runs up to **20 operations** (`operations[]`) in order through the same `DraftTool` engine.
 - Top-level `model` and `agent_name` are automatically inherited by every operation that omits them.
 - Each `apply` inside the batch stays atomic, drift-checked, lock-checked, and audited in `diff_index`.
-- By default, one failing operation reports its error while the remaining operations continue (set `stop_on_error: true` to halt on the first failure).
+- By default, one failing operation reports its error while the remaining operations continue (with optional `stop_on_error` to halt on the first failure).
 
-```json
-{
-  "model": "gpt-5.6-luna",
-  "stop_on_error": true,
-  "operations": [
-    { "action": "show", "draft_id": "draft-a1b2" },
-    { "action": "rebase", "draft_id": "draft-a1b2", "note": "Sync with latest main" },
-    { "action": "apply", "draft_id": "draft-a1b2", "note": "Reviewed and verified" }
-  ]
-}
-```
+> **Ask in chat:** *"Show `draft-a1b2`, rebase it onto the latest working-tree files, and apply it atomically if the rebase is clean — stopping on the first error."*
+
+The agent bundles `show` → `rebase` → `apply` into one `draft_batch` call instead of three separate model round-trips.
 
 ---
 

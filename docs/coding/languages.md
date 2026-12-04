@@ -142,13 +142,11 @@ Kompile checks each server's primary command first, then its fallback alternativ
 
 ## Verify what is installed on your machine
 
-Inside any Kompile chat or MCP session, run:
+Inside any Kompile chat, ask:
 
-```json
-{ "action": "servers", "server_action": "list" }
-```
+> *"Check which language servers are installed and running on this machine."*
 
-Kompile reports every configured language, whether its binary was found on `PATH`, whether an instance is currently running, and the exact install hint for anything missing.
+Or run `/explain lsp` (or `kompile explain lsp` from your shell). Kompile reports every configured language, whether its binary was found on `PATH`, whether an instance is currently running, and the exact install hint for anything missing.
 
 ## Next steps
 

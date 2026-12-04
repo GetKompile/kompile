@@ -288,27 +288,11 @@ Memory reaches more than the main chat turn:
 
 Saving a Markdown memory makes it searchable; it does not make it a policy rule.
 Normal chat injects the bounded `MEMORY.md` indexes, not every linked file.
-For workflow guidance that must be present before work, explicitly select files
-in `.kompile/enforcer-config.json`:
+For workflow guidance that must be present before work, ask the agent in chat (or configure it via `/enforcer`):
 
-```json
-{
-  "workflowMode": "enforced",
-  "workflowRequiredMemories": ["project:release-rules.md", "global:build-rules.md"]
-}
-```
+> *"Require `project:release-rules.md` and `global:build-rules.md` as mandatory workflow memories and set workflow mode to `enforced`."*
 
-Agents can configure this through the existing `enforcer_config` tool, available
-in the `workflow` activation group in chat and registered on both MCP transports:
-
-```json
-{"action":"set","field":"workflow_required_memories","value":"project:release-rules.md,global:build-rules.md"}
-```
-
-To persist enforced mode, call the same tool with
-`{"action":"set","field":"workflow_mode","value":"enforced"}`.
-Use `action="status"` or `action="get"` to inspect the saved selection. These calls
-save configuration; they do not silently change a running turn's frozen policy.
+Under the hood, the agent persists `workflowRequiredMemories` and `workflowMode` to `.kompile/enforcer-config.json` via `enforcer_config`. These updates save configuration cleanly without mutating an already-running turn's frozen policy.
 A bare filename defaults to project scope; paths and unknown scopes are rejected.
 `/judge workflow status` lists the configured memories. Use `/judge workflow reload` after changing the
 selection; selected file contents are read fresh
@@ -394,28 +378,14 @@ matching, context lines (before/after), agent filter, session ID filter,
 `files_with_matches` mode, and result limits.
 
 For `list` and `search`, `session_id` is a literal, case-sensitive **begins-with**
-filter, not a regex or substring. Supply the prefix directly; no `*` is needed.
+filter, not a regex or substring — supply the prefix directly with no `*` needed.
 For `read`, an exact ID takes precedence; otherwise the prefix must match exactly
-one saved session. An ambiguous prefix returns an error with candidate IDs, so
-use a longer prefix or an exact ID. `case_sensitive` controls content matching only.
+one saved session (an ambiguous prefix returns candidate IDs so you can give a longer prefix).
 
-```json
-{"action":"search","session_id":"abc123"}
-```
-
-This lists sessions whose IDs begin with `abc123`, without requiring a content
-pattern. `{"action":"list","session_id":"abc123"}` does the same. Add
-`"agent":"codex"` to narrow the results and `"max_results":10` to cap the listing.
-
-```json
-{"action":"search","session_id":"abc123","pattern":"failure","literal":true}
-```
-
-This searches only those sessions' content. To read a uniquely matching session:
-
-```json
-{"action":"read","session_id":"abc123"}
-```
+In chat, just ask naturally — the agent translates your request into `transcript_search` calls:
+- *"List Codex sessions whose ID starts with `abc123` (up to 10)."* → filters by `session_id` prefix + `agent=codex`.
+- *"Search session `abc123` for the literal word `failure`."* → runs targeted content search within matching sessions.
+- *"Read the transcript for session `abc123`."* → fetches the uniquely matching session.
 
 ## Code search
 

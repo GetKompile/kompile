@@ -40,13 +40,7 @@ Runtime data is not a setting and is never included. This excludes credentials, 
 
 Cloud profiles are for non-secret settings. During `push`, the CLI recursively removes common secret fields and credential-bearing values, including passwords, API/access/private/signing keys, canonical `auth` objects, tokens (including URL query tokens), cookies, Basic/Bearer authorization values, connection strings, webhook URLs, credential-bearing URLs (including standard and Oracle JDBC URLs), and PEM private keys. The command prints every removed JSON path before upload.
 
-Environment references are portable and remain in a profile:
-
-```json
-{
-  "apiKey": "${OPENAI_API_KEY}"
-}
-```
+Environment variable placeholders (such as `"apiKey": "${OPENAI_API_KEY}"`) are portable and remain preserved in a cloud profile.
 
 The SaaS API applies the same validation independently and rejects unsafe clients. This policy is defense in depth, not a general-purpose secret vault: do not disguise a secret under an unrelated field name. Use `kompile auth`, environment variables, or an external secret manager for credentials.
 
