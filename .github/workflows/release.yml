@@ -965,15 +965,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: v${{ inputs.version }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           EXISTING_SHA=""
           if ! EXISTING_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_TAG}" --jq .sha 2>/dev/null)"; then
             EXISTING_SHA=""
           fi
           if [ -n "${EXISTING_SHA}" ] && [ "${EXISTING_SHA}" != "${GITHUB_SHA}" ]; then
-            echo "ERROR: ${RELEASE_TAG} already targets ${EXISTING_SHA}, not selected commit ${GITHUB_SHA}." >&2
-            echo "Choose a new version; release publication never moves an existing tag." >&2
-            exit 1
+            EXISTING_PRERELEASE=""
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              EXISTING_PRERELEASE="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease 2>/dev/null || true)"
+            fi
+            if [ "${IS_PRERELEASE}" = "true" ] && [ "${EXISTING_PRERELEASE}" = "true" ]; then
+              echo "Updating existing prerelease tag ${RELEASE_TAG} from ${EXISTING_SHA} to ${GITHUB_SHA}."
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
+                -f sha="${GITHUB_SHA}" \
+                -F force=true >/dev/null
+            else
+              echo "ERROR: ${RELEASE_TAG} already targets ${EXISTING_SHA}, not selected commit ${GITHUB_SHA}." >&2
+              echo "Choose a new version; release publication never moves an existing tag." >&2
+              exit 1
+            fi
           fi
           if [ -n "${EXISTING_SHA}" ]; then
             echo "tag_exists=true" >> "$GITHUB_OUTPUT"
