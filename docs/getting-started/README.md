@@ -33,12 +33,34 @@ kompile chat             # Terminal coding harness (or `kompile chat --web` for 
 
 ---
 
-## Platform Scenarios (Documents, MCP, Knowledge Graphs & Custom Apps)
+## Local RAG & Knowledge Graphs (just `local-runtime`, no server needed)
 
-## Scenario 1: Chat with your documents (fastest path)
+If you want to ingest PDFs, Office docs, Markdown, or cloud connectors and run hybrid semantic + lexical RAG or `.kgraph` reasoning on your own machine, **you only need the `local-runtime` overlay** — no `kompile-app` server processes required:
 
-You have a folder of PDFs, Word docs, or text files and you want to ask
-questions about them.
+```bash
+# 1. Overlay local-runtime (bundles kompile-embedding-anserini / Anserini, 18+ loaders, and .kgraph reasoning)
+kompile install local-runtime
+
+# 2. Start chatting or expose MCP tools in your project folder
+cd /path/to/your/project
+kompile chat                 # or `kompile chat --web` / `kompile mcp-stdio`
+```
+
+Inside chat (or from any MCP agent connected to `kompile mcp-stdio`), tools like `crawl_documents`, `crawl_source`, `rag_search`, `knowledge_search`, and `ask_graph_verify` run directly against your project-local `<project>/data/crawls/` store using Anserini dense SameDiff embeddings + lexical search + `.kgraph` evidence — automatically persisted across sessions.
+
+---
+
+## Platform Scenarios (`kompile-app` Distributed Server & Custom Apps)
+
+> [!NOTE]
+> **You do NOT need `kompile-app` for persistent state, a web UI, or single-machine RAG/search.**
+> The standalone CLI harness (`kompile chat` / `kompile chat --web` / `kompile mcp-stdio`) already persists conversation ledgers, memory, code indices, credentials, audit logs, and configs locally — and **`local-runtime`** (which ships with `kompile-embedding-anserini` / Anserini search and 18+ loaders) handles local RAG, crawling, `.kgraph` reasoning, and local models on one machine.
+>
+> Reach for **`kompile-app`** (Scenarios 1–4 below) when you need **larger distributed systems and team collaboration**: multiple users or remote agents sharing external vector/graph stores (`pgvector`, Chroma, Vespa, Neo4j), scheduled or clustered multi-node crawls, server-side query transformers/rerankers, inbound team messaging channels (Slack, Telegram, Discord, WhatsApp, email), HTTP/SSE APIs, or a custom deployable Spring Boot RAG service.
+
+## Scenario 1: Shared team document search (`kompile-app`)
+
+You want a persistent multi-user search and chat service over a shared folder or enterprise connectors (Confluence, Jira, Slack, Drive, S3, SQL):
 
 ```bash
 # 1. Create a project
@@ -56,28 +78,15 @@ kompile project open .
 # 4. Ingest your documents
 kompile crawl start /path/to/your/documents/
 
-# 5. Chat
+# 5. Chat against the shared team instance
 kompile chat --url=http://localhost:8081
 ```
 
-Or skip the server entirely and use the CLI's built-in chat:
+Working solo on one machine? Skip `kompile-app` entirely — run `kompile chat` (or `kompile chat --web` for the local browser UI), and overlay `kompile install local-runtime` if you also want local document crawling, hybrid RAG, and `.kgraph` reasoning via the harness and `kompile mcp-stdio`.
 
-```bash
-kompile configure chat          # One-time: pick an LLM provider
-kompile chat                    # Direct LLM chat, no server
-```
+**When to use `kompile-app` (the server stack):** Multiple users or remote hosts share the same knowledge base, fact sheets, and chat portal; you need distributed/scheduled crawl clusters (`kompile-app-crawl-manager`), external vector/graph DBs (`pgvector`, Chroma, Vespa, Neo4j), inbound team channels (Slack/Telegram/Discord/WhatsApp/email), or shared REST / SSE MCP APIs.
 
-The project services give you the web UI, persistent document index, knowledge
-graph, chat, crawling, and the full retrieval pipeline. The direct CLI chat is lighter but
-has no document retrieval — it's just you and the LLM.
-
-**When to use the server:** You have documents to search. You want a web
-UI. You need persistent state. Multiple people or agents will access the
-same knowledge base.
-
-**When to skip the server:** You just want to chat with an LLM. You're
-running `kompile mcp-stdio` to provide tools to an agent. You're doing
-model operations.
+**When to stay on the standalone harness (`cli-harness` + optional `local-runtime`):** Individual or paired-peer coding workflows, persistent conversations/memory/code-index, the local browser UI (`kompile chat --web`), local MCP tooling (`kompile mcp-stdio` / `kompile serve`), or single-machine local RAG, knowledge graphs, and model serving.
 
 ## Scenario 2: Give your AI agent access to your knowledge base
 
@@ -114,12 +123,10 @@ agents auto-discover it. The file contains two entries:
 }
 ```
 
-- **kompile** (stdio): The agent launches Kompile as a subprocess. Works
-  without a running server. Provides file I/O, search, code tools.
-- **kompile-app** (SSE): The agent connects to the running server. Provides
-  RAG search, graph search, knowledge tools.
+- **`kompile` (stdio)**: Runs locally with no server. Provides file I/O, search, LSP, local code index/graph, persistent memory, delegation — and with `local-runtime`, project-local document crawling, RAG search, and `.kgraph` reasoning.
+- **`kompile-app` (SSE)**: Connects the agent to a shared `kompile-app` deployment so multiple users and remote agents can query shared team indices, external vector/graph stores, and collaborative fact sheets.
 
-You can use both simultaneously — the agent gets tools from both sources.
+You can use both simultaneously — local coding/memory tools over stdio alongside shared team knowledge over SSE.
 
 **Tool profiles** control how many tools the agent sees:
 
@@ -145,7 +152,7 @@ This launches Claude Code with Kompile's MCP tools injected, a system
 prompt, and session persistence. The agent can search your documents,
 query the knowledge graph, and use semantic memory — all transparently.
 
-See [MCP Integration](../mcp/README.md) for the full tool catalog and
+See [MCP Integration](/mcp/) for the full tool catalog and
 [Agents](../concepts/agents.md) for all agent modes.
 
 ## Scenario 3: Build a knowledge graph from your data
@@ -344,20 +351,18 @@ the full retrieval architecture.
 
 Not every project needs every feature. Here's a decision guide:
 
-### Do I need the server?
+### Do I need `kompile-app` (the server stack)?
 
-**Yes** if you want:
-- A web UI for managing documents, graphs, agents
-- Persistent document index that survives restarts
-- Multiple users or agents accessing the same knowledge base
-- The full REST API
-- WebSocket-based real-time monitoring
+**No** for individual development, persistent state, or a local web UI — the standalone harness (`kompile chat`, `kompile chat --web`, `kompile mcp-stdio`, `kompile serve`, `kompile peer`) already handles:
+- Persistent conversation ledgers, cross-vendor session import/resume, persistent memory, code index/graph, audit trails, and project/user config
+- The multi-project browser **Web Harness** (`kompile chat --web`) with live SSE streaming and embedded PTY terminal
+- Single-machine persistent document crawling, hybrid RAG, `.kgraph` knowledge graphs, and local LLM serving once you overlay `kompile install local-runtime`
 
-**No** if you're only:
-- Chatting with an LLM directly (`kompile chat`)
-- Serving MCP tools to an agent (`kompile mcp-stdio`)
-- Running model operations (`kompile model`)
-- Building pipelines (`kompile pipeline`)
+**Yes** if you are running a **larger distributed system or team collaboration platform** and want:
+- Multiple users and remote agents sharing the same knowledge bases, fact sheets, and chat portal (`kompile-app-chat` `:8081`)
+- Scheduled Quartz crawls and distributed multi-node crawl clusters with GPU/CPU/peer failover (`kompile-app-crawl-manager` `:8082`)
+- Shared external vector or graph databases (`pgvector`, Chroma, Vespa, Neo4j) and enterprise OAuth connectors (Confluence, Jira, Slack, Drive, S3, SQL)
+- Inbound team messaging channels (Slack, Telegram, Discord, WhatsApp, email), KClaw agent hub, A2A endpoints, and shared REST / SSE MCP APIs (`kompile-app-main` `:8080`)
 
 ### Do I need a knowledge graph?
 
@@ -376,16 +381,14 @@ the relationships between entities matter.
 
 You can always add graph extraction later by re-crawling with `--graph`.
 
-### Do I need model-staging?
+### Do I need `kompile-model-staging`?
 
-**Yes** if you want to:
-- Download and convert models from HuggingFace
-- Serve a local LLM with an OpenAI-compatible API
-- Train or fine-tune models
-- Manage model lifecycle (staging, promotion, hot-reload)
+**No** for single-machine local model downloads and chat — `kompile install local-runtime` + `kompile local-models` handles HuggingFace downloads and lease-pooled local LLM serving directly from the CLI.
 
-**No** if you're using hosted LLMs (OpenAI, Anthropic, Gemini) and
-the built-in embedding models are sufficient.
+**Yes** if you want a dedicated shared model lifecycle service (`:8090`) for a server deployment:
+- Converting ONNX / GGUF / TensorFlow models into SameDiff (`.sdnb`/`.sdz`) and `.karch` archives
+- LoRA / PEFT training and fine-tuning workflows
+- Shared OpenAI-compatible serving with promotion and hot-reload notifications to `kompile-app` nodes
 
 ### Do I need a custom build?
 

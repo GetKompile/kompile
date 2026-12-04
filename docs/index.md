@@ -92,6 +92,10 @@ Hardware classifiers only apply when you opt into **`local-runtime`** or **`full
 
 You rarely need to pick a classifier by hand — `kompile install local-runtime` detects your platform automatically, and you can see the full matrix in **[Local Models & `local-runtime`](/local-models/)** and **[Installation & Updates](/getting-started/installation)**.
 
+## How projects work
+
+Every repository works as a Kompile project out of the box — just run `kompile chat` or `kompile chat --web` inside any folder. Kompile scopes memory (`.kompile/memory/`), guardrails (`enforcer-config.json`, `resource-policy.json`, `hooks.json`), LSP compile databases (`lsp-check.json`), staged drafts (`.kompile/drafts.git`), and process logs per project while inheriting defaults from `~/.kompile/`, and lets you work across multiple repositories concurrently in the **[Web Harness](/concepts/web-harness)**. Add an optional `kompile.project.json` manifest with `kompile project init` when tracking document corpora, crawl profiles, or `kompile-app` services — see **[Projects](/getting-started/projects)** and **[Disk Space & GC (`/gc`)](/concepts/gc-and-storage)**.
+
 ## How to navigate these docs
 
 Every section starts with an entrypoint page that lays out the reading order for that area. Start at the top if you are new, or jump straight to the pillar you need:

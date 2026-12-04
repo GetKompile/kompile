@@ -11,64 +11,49 @@ This section covers how Kompile's processes, persona boundaries, extension compo
 
 ## System overview
 
-Kompile has three processes that work together. You can run all three or
-just the ones you need.
+Kompile separates the **standalone developer harness** (`kompile` CLI + optional `local-runtime`) from the **distributed collaboration server platform** (`kompile-app` + `kompile-model-staging`). Most individual coding workflows only need the harness; teams and larger distributed deployments add `kompile-app`.
 
 ```
-                              +-----------------------+
-                              |   kompile (CLI)       |
-                              |                       |
-                              |  project init/open    |
-                              |  build app            |
-                              |  chat / ingest        |
-                              |  mcp-stdio            |
-                              |  run <model>          |
-                              |  enforcer             |
-                              +-----------+-----------+
-                                          |
-                          +---------------+---------------+
-                          |                               |
-               +----------v----------+         +----------v----------+
-               |  kompile-server     |         | kompile-model-      |
-               |  (port 8080)        |         | staging (port 8090) |
-               |                     |         |                     |
-               |  Web UI + REST API  |<------->|  Download + convert |
-               |  Document ingestion |  hot    |  LLM inference      |
-               |  Vector search      | reload  |  Training / PEFT    |
-               |  Knowledge graph    |  notify |  OpenAI-compat API  |
-               |  Agent hub          |         |  Archive management |
-               |  Chat + RAG         |         |  Graph compiler     |
-               +-----+---------+----+         +---------------------+
-                     |         |
-          subprocess |         | subprocess
-          (same      |         | (same binary)
-           binary)   |         |
-               +-----v--+ +---v--------+
-               | ingest  | | vector-    |
-               | (load + | | population |
-               | chunk)  | | (embed +   |
-               |         | | index)     |
-               +---------+ +------------+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │  Standalone Harness: kompile (CLI & Web Harness)                        │
+  │  - Persistent chat ledgers, memory, code index/graph, audit trails      │
+  │  - Local Web UI (kompile chat --web), MCP stdio/daemon, ACP v1          │
+  │  - Enforcer, Judge, Subagents, Extensions, Spins, TLS Peer Sync         │
+  │  - Optional local-runtime overlay: local RAG, .kgraph, local LLMs/OCR   │
+  └───────────────────────────────┬─────────────────────────────────────────┘
+                                  │  (opt-in for distributed systems & teams)
+          ┌───────────────────────┴───────────────────────┐
+          ▼                                               ▼
+  ┌─────────────────────────────────────────┐   ┌───────────────────────────┐
+  │  kompile-app (3 isolated personas)      │   │  kompile-model-staging    │
+  │  • kompile-server        (:8080 admin)  │◄─►│  (:8090 model lifecycle)  │
+  │  • kompile-chat          (:8081 team)   │   │  • HF download & convert  │
+  │  • kompile-crawl-manager (:8082 crawls) │   │  • LoRA/PEFT training     │
+  │                                         │   │  • .karch & hot-reload    │
+  │  Shared DBs (pgvector/Chroma/Vespa/     │   └───────────────────────────┘
+  │  Neo4j), distributed crawl clusters,    │
+  │  scheduled sync, inbound team channels, │
+  │  collaborative fact sheets & REST/SSE   │
+  └───────────────────┬─────────────────────┘
+                      │ subprocess (--subprocess=TYPE)
+            ┌─────────┴──────────┐
+            ▼                    ▼
+     ┌─────────────┐     ┌────────────────┐
+     │ ingest      │     │ vector / graph │
+     │ (load+chunk)│     │ (embed+index)  │
+     └─────────────┘     └────────────────┘
 ```
 
-### Why three processes?
+### Harness vs. `kompile-app` vs. `kompile-model-staging`
 
-**kompile (CLI)** is always present. It's the entry point for everything:
-creating projects, starting servers, running commands, serving MCP tools.
-It works standalone — you don't need the server for direct chat, model
-operations, or MCP stdio.
+**`kompile` (Standalone CLI & Web Harness)** is complete on its own. It owns local persistence (conversation ledgers, persistent memory, code index & code graph, credentials, enforcer/judge configs, audit trails), hosts a local browser workspace (`kompile chat --web`), serves MCP tools (`mcp-stdio` / `kompile serve`), syncs with peers (`kompile peer`), and — with the optional `local-runtime` overlay — runs single-machine document crawling, hybrid RAG, `.kgraph` reasoning, and local LLM serving without any server processes.
 
-**kompile-server** adds persistence and a web interface. It maintains the
-document index, knowledge graph, and chat sessions across restarts. It
-provides the REST API that the CLI and agents connect to. If you're just
-doing model operations or CLI chat, you don't need it.
+**`kompile-app` (Distributed Server & Team Collaboration Stack)** is for **larger distributed systems and multi-user collaboration**. It splits into three classpath-isolated Spring Boot + Angular persona processes (see [App Persona Boundary](./app-persona-boundary.md)):
+- **`kompile-app-main` (`:8080`, `bin/kompile-server`)** — Admin console, KClaw browser agent hub, inbound team messaging channels (Slack, Telegram, Discord, WhatsApp, email), A2A endpoints, graph maintenance/evaluation/simulation, and cluster/GPU operations.
+- **`kompile-app-chat` (`:8081`, `bin/kompile-chat`)** — End-user multi-user RAG chat, project browsing, read-only fact sheets, and graph viewing over shared team knowledge bases.
+- **`kompile-app-crawl-manager` (`:8082`, `bin/kompile-crawl-manager`)** — Scheduled Quartz crawls, distributed multi-node crawl clusters with worker heartbeats and failover ([Distributed Crawl Cluster](./distributed-crawl-cluster.md)), enterprise cloud-source OAuth connectors, collaborative fact sheets, and index management over shared external stores (`pgvector`, Chroma, Vespa, Neo4j).
 
-**kompile-model-staging** handles model lifecycle. It downloads models
-from HuggingFace, converts formats (ONNX, GGUF, TensorFlow -> SameDiff),
-serves them via an OpenAI-compatible API, and notifies the server to
-hot-reload after promotion. It's separate because it manages CPU-only
-orchestration while delegating GPU work to subprocesses. If you're using
-hosted LLMs and the built-in embedding models, you don't need it.
+**`kompile-model-staging` (`:8090`)** handles shared model lifecycle operations for server deployments: downloading and converting formats (ONNX, GGUF, TensorFlow → SameDiff), LoRA/PEFT training, `.karch` archive management, OpenAI-compatible serving, and notifying `kompile-app` nodes to hot-reload after promotion. For single-machine local models without a server, use `kompile local-models` with `local-runtime` instead.
 
 ## Data flow
 

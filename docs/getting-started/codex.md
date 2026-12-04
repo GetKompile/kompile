@@ -2,13 +2,24 @@
 
 If you use OpenAI Codex or a ChatGPT subscription, Kompile gives you three ways to work — from running OpenAI's Codex Responses API directly inside Kompile's own agentic loop, to wrapping the `codex` CLI in Kompile's managed harness, to plugging Kompile's MCP tools into a standalone `codex` session.
 
+## Fastest setup (interactive wizard — recommended)
+
+You don't need to type or memorize long `--provider` / `--auth` / `--model` commands. Run the interactive wizard once to sign in, pick a live Codex model, and save your defaults — after that, just run `kompile chat`:
+
+```bash
+cd /path/to/your/repo
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+In `SetupWizard`, choose **Standard Chat** (or **Passthrough → codex**) → **OpenAI / Codex**, complete sign-in on the spot (or run bare `kompile auth login` / `/auth` inside chat), select from live-discovered models, and save as your project or global default.
+
 ## Choose your path
 
-| Path | Best when you want… | Command |
-|---|---|---|
-| **1. Standard Chat on ChatGPT OAuth (recommended)** | Full Kompile harness (Enforcer, Judge, Subagents, `/cost`, `/usage`, LSP, code index) using your ChatGPT subscription | `kompile chat --provider openai --auth oauth` |
-| **2. Managed or Direct Codex Passthrough** | The `codex` CLI binary itself, augmented with Kompile MCP tools, skills, and optional real-time enforcer/judge | `kompile chat --mode passthrough --agent codex` |
-| **3. Standalone Codex + Kompile MCP** | Plain `codex` outside Kompile, calling Kompile's memory, code search, and graph tools over stdio | Configure `kompile mcp-stdio` in `~/.codex/config.toml` |
+| Path | Best when you want… | Wizard choice | Direct CLI command (scripts / overrides) |
+|---|---|---|---|
+| **1. Standard Chat on ChatGPT OAuth (recommended)** | Full Kompile harness (Enforcer, Judge, Subagents, `/cost`, `/usage`, LSP, code index) using your ChatGPT subscription | `kompile chat --setup` → Standard → OpenAI (OAuth) | `kompile chat --provider openai --auth oauth` |
+| **2. Managed or Direct Codex Passthrough** | The `codex` CLI binary itself, augmented with Kompile MCP tools, skills, and optional real-time enforcer/judge | `kompile chat --setup` → Passthrough → codex | `kompile chat --mode passthrough --agent codex` |
+| **3. Standalone Codex + Kompile MCP** | Plain `codex` outside Kompile, calling Kompile's memory, code search, and graph tools over stdio | — | Configure `kompile mcp-stdio` in `~/.codex/config.toml` |
 
 ---
 
@@ -17,6 +28,8 @@ If you use OpenAI Codex or a ChatGPT subscription, Kompile gives you three ways 
 Kompile talks directly to the OpenAI Codex Responses API using your ChatGPT subscription login (`openai` provider with `--auth oauth`; the older `openai-codex` name still works as an alias).
 
 ### 1. Sign in once
+
+Run **`kompile auth login`** (interactive Auth Wizard — pick **OpenAI → OAuth**) or type **`/auth`** inside chat. For direct CLI / multi-account commands:
 
 ```bash
 # Interactive browser/device OAuth login (stored under Kompile's managed credential store)
@@ -27,17 +40,17 @@ kompile auth login openai --oauth --name work --no-switch
 kompile auth list
 ```
 
-Prefer an OpenAI API key instead of ChatGPT OAuth? Run `kompile auth login openai` (or export `OPENAI_API_KEY`) and omit `--auth oauth`.
+Prefer an OpenAI API key instead of ChatGPT OAuth? Choose API key in `kompile auth login` (or run `kompile auth login openai` / export `OPENAI_API_KEY`).
 
 ### 2. Start chatting
 
 ```bash
 cd /path/to/your/repo
 
-# Interactive first-time setup picker (discovers models live via codex app-server)
+# Recommended: interactive setup wizard (discovers models live via codex app-server and saves defaults)
 kompile chat --setup
 
-# Or launch directly with an explicit model and reasoning effort
+# Direct CLI overrides (for scripts or one-off launches)
 kompile chat --provider openai --auth oauth --model gpt-5.2-codex --effort high
 ```
 

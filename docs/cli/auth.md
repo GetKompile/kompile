@@ -9,6 +9,19 @@ the owning server persona, encrypted there, and never returned by read APIs. The
 
 ## LLM providers
 
+### Interactive wizard (recommended)
+
+You do not need to memorize provider names or flags. Running `kompile auth login` with no arguments launches the interactive **Auth Wizard**, which walks you through provider selection, OAuth / native CLI / API-key sign-in, optional account naming, and setting the active credential:
+
+```bash
+kompile auth login       # Interactive Auth Wizard (pick provider, auth method, and account name)
+kompile onboard          # Full first-run wizard (harnesses, auth, chat import, peers)
+```
+
+Inside an active `kompile chat` (or `kompile chat --web`) session, type bare **`/auth`** to open the same interactive sign-in and account switcher without leaving chat.
+
+### Direct commands (for scripts, CI, or quick overrides)
+
 ```bash
 kompile auth login openai --oauth
 kompile auth login anthropic --stdin --name work

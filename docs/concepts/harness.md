@@ -64,13 +64,15 @@ How Kompile runs background work, coordinates concurrent agents, and carries wor
 | **[Peers & Sources](./peers-and-sources.md)** | Encrypted TLS peer federation (`kompile peer`), `kompile sync`, and unified artifact/storage sources |
 | **[Import & Resume](./import-and-resume.md)** | Importing transcripts from 11 external CLIs/IDEs, cross-vendor resume with target-aware compaction, and `kompile resume-all` |
 
-## 4. Memory, Reasoning, Skills & Cost
+## 4. Memory, Context, Storage & Cost
 
-How Kompile retains durable knowledge, grounds claims, reuses procedures, and tracks spend:
+How Kompile retains durable knowledge, compacts long sessions, manages disk usage, grounds claims, reuses procedures, and tracks spend:
 
 | Page | What it covers |
 |---|---|
 | **[Persistent Memory](./memory.md)** | Project and global memory files, typed memories, semantic recall, and `MEMORY.md` hygiene |
+| **[Context Compaction (`/compact` & `/auto-compact`)](./compaction.md)** | Model-aware auto-compaction, manual `/compact`, reviewed scope retirement, and post-compaction memory/skill reload |
+| **[Disk Space, Storage & Garbage Collection (`/gc`)](./gc-and-storage.md)** | Safe dry-run disk reports, lossless archive compression, cleanable vs. protected stores, `gc-config.json`, and Web `/storage` |
 | **[Graphs & Grounded Reasoning](./graphs-and-reasoning.md)** | Portable `.kgraph` knowledge graphs, OWL-RL/Datalog/PSL/MEBN reasoning, and verifiable derivation trails |
 | **[Agent Skill (`SKILL.md`)](./agent-skill.md)** | Public skill specification (`https://getkompile.github.io/kompile/SKILL.md`) that teaches any agent how to operate Kompile |
 | **[Skills & Skill Manager](./skill-manager.md)** | Creating, discovering, and invoking reusable task skills with `skill_manager` |

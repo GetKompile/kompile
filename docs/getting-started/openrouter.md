@@ -2,15 +2,29 @@
 
 OpenRouter gives you one API key across Anthropic, OpenAI, Google, DeepSeek, Qwen, Meta, Mistral, xAI, and more. Kompile treats OpenRouter as a first-class direct provider (`openrouter`, `https://openrouter.ai/api/v1`) with live catalog discovery, routed prompt caching, session affinity, structured outputs, and built-in key usage telemetry.
 
+## Fastest setup (interactive wizard — recommended)
+
+You don't need to memorize OpenRouter's `org/model` IDs or CLI flags. Run the interactive wizard once to save your key, search OpenRouter's live `/models` catalog, and save your defaults — after that, just run `kompile chat`:
+
+```bash
+cd /path/to/your/repo
+kompile auth login       # Interactive Auth Wizard → pick OpenRouter (or `/auth` inside chat)
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+---
+
 ## 1. Authenticate
 
 OpenRouter supports **both** Kompile's managed credential store and the `OPENROUTER_API_KEY` environment variable fallback.
 
+Run bare **`kompile auth login`** (or **`/auth`** inside chat) for the interactive wizard, or use direct commands for scripts and multiple named keys:
+
 ```bash
-# Option A: Store in Kompile's managed credential store (interactive masked prompt)
+# Option A: Direct masked prompt
 kompile auth login openrouter
 
-# Option B: Pipe from stdin or bind a named env var
+# Option B: Pipe from stdin or bind a named env var (CI / scripts)
 printf '%s\n' "$OPENROUTER_API_KEY" | kompile auth login openrouter --stdin
 kompile auth login openrouter --from-env OPENROUTER_API_KEY
 
@@ -29,16 +43,16 @@ kompile auth list
 
 ## 2. Start chatting
 
+Once saved via **`kompile chat --setup`**, run **`kompile chat`**. Direct CLI commands for scripts or one-off overrides:
+
 ```bash
 cd /path/to/your/repo
 
 # Interactive setup wizard — fetches live models from https://openrouter.ai/api/v1/models
 kompile chat --setup
 
-# Or launch directly with any OpenRouter model ID
+# Direct CLI overrides
 kompile chat --provider openrouter --model anthropic/claude-sonnet-4-5
-
-# Try another family on the exact same key
 kompile chat --provider openrouter --model deepseek/deepseek-r1
 kompile chat --provider openrouter --model google/gemini-2.5-pro
 ```

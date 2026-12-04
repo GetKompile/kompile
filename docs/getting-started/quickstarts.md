@@ -16,30 +16,42 @@ irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex
 
 See [Installation & Updates](./installation.md) for the `stable` channel, full platform installs, and air-gapped mirrors.
 
+## Fastest way to set up any provider (interactive wizard)
+
+You do **not** need to copy-paste long `--provider` / `--auth` / `--model` commands every time. Kompile's interactive wizards handle sign-in, live model discovery, and saving your project or global defaults once so future sessions are just `kompile chat`:
+
+```bash
+kompile onboard          # First-run wizard: detect/install harnesses, sign in, import chats, pair peers
+kompile auth login       # Interactive provider sign-in wizard (or bare `/auth` inside chat)
+kompile chat             # Uses saved defaults, or launches SetupWizard on first run (`kompile chat --setup` anytime)
+```
+
+Use the per-provider tables and guides below to see what Kompile adds for your vendor, pick recommended subagent tiering, or grab explicit CLI flags for scripts, CI, and one-off overrides.
+
 ---
 
 ## Coding Agents & Subscriptions
 
-Already live in Codex, Claude Code, Antigravity, GitHub Copilot, or OpenCode? Run them inside Kompile's managed harness or wire Kompile's MCP tool server into your existing setup — or install any supported client CLI directly inside chat with `/install` (see **[Installable Client Harnesses](../concepts/installable-harnesses.md)**). *(Note: Gemini CLI is retired — Antigravity (`agy`) is the Gemini CLI route in Kompile.)*
+Already live in Codex, Claude Code, Antigravity, GitHub Copilot, or OpenCode? Pick your provider inside **`kompile chat --setup`** / **`kompile auth login`** (recommended) or use the direct scriptable commands below — and install any supported client CLI directly inside chat with `/install` (see **[Installable Client Harnesses](../concepts/installable-harnesses.md)**). *(Note: Gemini CLI is retired — Antigravity (`agy`) is the Gemini CLI route in Kompile.)*
 
-| Audience | Recommended Entry Point | Credential / Auth | What Kompile Adds |
+| Audience | Interactive Wizard Path | Direct CLI Command (scripts / overrides) | What Kompile Adds |
 |---|---|---|---|
-| **[Codex](./codex.md)** | `kompile chat --provider openai --auth oauth` or `--mode passthrough --agent codex` | ChatGPT subscription OAuth (`kompile auth login openai --oauth`) or OpenAI API key | Responses API + `prompt_cache_key`, live `codex app-server` model discovery, non-destructive `-c` MCP injection, enforcer/judge/subagents |
-| **[Claude](./claude.md)** | `kompile chat --provider anthropic --auth native` or `--auth api-key` | `claude setup-token` (`kompile auth login anthropic --oauth`) or `ANTHROPIC_API_KEY` | Pre-configured `PreToolUse` / `Stop` hooks, `.mcp.json` injection, Anthropic prompt-cache retention (`long`/`short`/`none`), named account switching |
-| **[Antigravity (`agy`)](./antigravity.md)** | `kompile chat --provider gemini --auth native` or `--mode passthrough --agent agy` | Antigravity's Google login (`kompile auth login agy` via `agy acp --login`) | Replaces retired Gemini CLI; long-lived `agy acp` transport, native tool guard redirecting file/shell/search to `mcp_kompile_*`, shared `~/.gemini/config/mcp_config.json`, compaction reload |
-| **[GitHub Copilot](./github-copilot.md)** | `kompile chat --provider github-copilot --model <model>` | Device-code OAuth (`kompile auth login github-copilot`, supports `--enterprise-domain`) | Multi-family Copilot routing (GPT/Codex Responses, Claude Messages, Gemini, Grok) under one subscription + live catalog discovery |
-| **[OpenCode](./opencode.md)** | `kompile chat --provider opencode` or `--mode passthrough --agent opencode` | Native `opencode auth` (`kompile auth login opencode`) or Kompile-managed OpenCode API key | `opencode/` Console vs `opencode-go/` subscription meters in `/usage`, `OPENCODE_CONFIG_CONTENT` Kompile-only worker tool surface |
+| **[Codex](./codex.md)** | `kompile chat --setup` → OpenAI / Codex | `kompile chat --provider openai --auth oauth` or `--mode passthrough --agent codex` | Responses API + `prompt_cache_key`, live `codex app-server` model discovery, non-destructive `-c` MCP injection, enforcer/judge/subagents |
+| **[Claude](./claude.md)** | `kompile chat --setup` → Anthropic / Claude | `kompile chat --provider anthropic --auth native` or `--auth api-key` | Pre-configured `PreToolUse` / `Stop` hooks, `.mcp.json` injection, Anthropic prompt-cache retention (`long`/`short`/`none`), named account switching |
+| **[Antigravity (`agy`)](./antigravity.md)** | `kompile chat --setup` → Gemini / Antigravity | `kompile chat --provider gemini --auth native` or `--mode passthrough --agent agy` | Replaces retired Gemini CLI; long-lived `agy acp` transport, native tool guard redirecting file/shell/search to `mcp_kompile_*`, shared `~/.gemini/config/mcp_config.json`, compaction reload |
+| **[GitHub Copilot](./github-copilot.md)** | `kompile chat --setup` → GitHub Copilot | `kompile chat --provider github-copilot --model <model>` | Multi-family Copilot routing (GPT/Codex Responses, Claude Messages, Gemini, Grok) under one subscription + live catalog discovery |
+| **[OpenCode](./opencode.md)** | `kompile chat --setup` → OpenCode | `kompile chat --provider opencode` or `--mode passthrough --agent opencode` | `opencode/` Console vs `opencode-go/` subscription meters in `/usage`, `OPENCODE_CONFIG_CONTENT` Kompile-only worker tool surface |
 
 ## Inference Routers & Open-Weight APIs
 
-Bring an API key from a router or fast open-weight host and run Kompile's native agentic harness directly against its live model catalog.
+Bring an API key from a router or fast open-weight host and set it up through **`kompile auth login`** + **`kompile chat --setup`** (or launch with direct flags below).
 
-| Audience | Recommended Entry Point | Credential / Auth | What Kompile Adds |
+| Audience | Interactive Wizard Path | Direct CLI Command (scripts / overrides) | What Kompile Adds |
 |---|---|---|---|
-| **[OpenRouter](./openrouter.md)** | `kompile chat --provider openrouter --model <org/model>` | `kompile auth login openrouter` or `OPENROUTER_API_KEY` | Live `/v1/models` catalog, routed prompt caching + session affinity header, live `/usage` key telemetry, single-key multi-model workflows & judges |
-| **[Fireworks AI](./fireworks.md)** | `kompile chat --provider fireworks --model <model>` | **Managed store only**: `kompile auth login fireworks` (`--stdin` / `--from-env`) | Live `/inference/v1/models` catalog, fast open-weight coding loops, low-latency parallel `multi_task` / `quorum_task` workers & background judges |
-| **[Together AI](./together.md)** | `kompile chat --provider together --model <model>` | **Managed store only**: `kompile auth login together` (`--stdin` / `--from-env`) | Live `/v1/models` catalog, cost-effective open-weight reasoning/coding models, mixed-fleet workflow teams with frontier leads |
-| **[Local Models (`local-runtime`)](../local-models/README.md)** | `kompile install local-runtime` → `kompile chat --provider kompile-local` | None (`auth=none`, optional `HF_TOKEN` for gated HuggingFace repos) | First-party ND4J/DL4J CPU/GPU inference, HuggingFace GGUF downloads, lease-pooled VRAM safety, dense RAG/graph reasoning, and `kompile-peer` GPU sharing |
+| **[OpenRouter](./openrouter.md)** | `kompile auth login` → OpenRouter, then `kompile chat --setup` | `kompile chat --provider openrouter --model <org/model>` | Live `/v1/models` catalog, routed prompt caching + session affinity header, live `/usage` key telemetry, single-key multi-model workflows & judges |
+| **[Fireworks AI](./fireworks.md)** | `kompile auth login` → Fireworks, then `kompile chat --setup` | `kompile chat --provider fireworks --model <model>` | Live `/inference/v1/models` catalog, fast open-weight coding loops, low-latency parallel `multi_task` / `quorum_task` workers & background judges |
+| **[Together AI](./together.md)** | `kompile auth login` → Together, then `kompile chat --setup` | `kompile chat --provider together --model <model>` | Live `/v1/models` catalog, cost-effective open-weight reasoning/coding models, mixed-fleet workflow teams with frontier leads |
+| **[Local Models (`local-runtime`)](/local-models/)** | `kompile install local-runtime` → `kompile chat --setup` | `kompile chat --provider kompile-local` | First-party ND4J/DL4J CPU/GPU inference, HuggingFace GGUF downloads, lease-pooled VRAM safety, dense RAG/graph reasoning, and `kompile-peer` GPU sharing |
 
 ---
 

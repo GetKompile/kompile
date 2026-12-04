@@ -167,10 +167,12 @@ export default defineConfig({
             ]
           },
           {
-            text: 'Memory, Reasoning, Skills & Cost',
+            text: 'Memory, Context, Storage & Cost',
             collapsed: false,
             items: [
               { text: 'Persistent Memory', link: '/concepts/memory' },
+              { text: 'Context Compaction (/compact)', link: '/concepts/compaction' },
+              { text: 'Disk Space & GC (/gc)', link: '/concepts/gc-and-storage' },
               { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
               { text: 'Agent Skill (SKILL.md)', link: '/concepts/agent-skill' },
               { text: 'Skills & Skill Manager', link: '/concepts/skill-manager' },
@@ -189,6 +191,7 @@ export default defineConfig({
           { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
           { text: 'File Context, Notes & Activity', link: '/coding/file-context' },
           { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' },
+          { text: 'Diff Index (diff_index)', link: '/coding/diff-index' },
           { text: 'Test Milestones', link: '/coding/test-milestones' }
         ]
       },

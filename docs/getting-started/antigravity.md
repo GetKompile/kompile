@@ -13,37 +13,50 @@ Kompile has first-class support for the **Google Antigravity CLI (`agy`)** over 
 
 ---
 
-## 1. Sign in with your Google account
+## Fastest setup (interactive wizard — recommended)
 
-Antigravity does not have a standalone `agy login` subcommand; its real login runs via `agy acp --login`. Kompile wraps that flow cleanly:
+You don't need to type provider or auth flags every time. Run the interactive wizard once to connect Antigravity (`agy`), pick your model, and save your defaults — after that, just run `kompile chat`:
 
 ```bash
-# Drives `agy acp --login`, surfaces the Google consent URL, and relays your auth code
+cd /path/to/your/repo
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+In `SetupWizard`, choose **Standard Chat → Gemini → Antigravity** (or **Passthrough → agy**). You can also sign in at any time with bare **`kompile auth login`** (or **`/auth`** inside chat).
+
+---
+
+## 1. Sign in with your Google account
+
+Antigravity does not have a standalone `agy login` subcommand; its real login runs via `agy acp --login`. Kompile wraps that flow inside **`kompile auth login`** (interactive Auth Wizard → **Antigravity (`agy`)**) and **`/auth`** inside chat, or directly from the command line:
+
+```bash
+# Direct command: drives `agy acp --login`, surfaces the Google consent URL, and relays your auth code
 kompile auth login agy
 
 # Check active account and previously seen Google accounts (zero-cost probe via `agy models`)
 kompile auth list agy
 ```
 
-**Credential ownership:** Kompile stores **no** Antigravity token. Your OAuth token stays inside `agy`'s own OS keyring under `~/.gemini`. Kompile only inspects `agy`'s login log to display which Google account email is active. To switch accounts, run `kompile auth login agy` again; to sign out, use `agy`'s own `/logout`.
+**Credential ownership:** Kompile stores **no** Antigravity token. Your OAuth token stays inside `agy`'s own OS keyring under `~/.gemini`. Kompile only inspects `agy`'s login log to display which Google account email is active. To switch accounts, run `kompile auth login` (or `kompile auth login agy`) again; to sign out, use `agy`'s own `/logout`.
 
 ---
 
 ## 2. Start chatting through Kompile
 
-Kompile maps Antigravity to the `gemini` vendor's native route (`VendorAgentRoutes`: `agy`/`antigravity` → `gemini` + `native`):
+Once configured via **`kompile chat --setup`**, simply run **`kompile chat`**.
+
+For scripts or one-off launches, Kompile maps Antigravity to the `gemini` vendor's native route (`VendorAgentRoutes`: `agy`/`antigravity` → `gemini` + `native`):
 
 ```bash
 cd /path/to/your/repo
 
-# Recommended: Standard Chat driving one long-lived `agy acp` process
-kompile chat --provider gemini --auth native
-
-# Or run via managed passthrough
-kompile chat --mode passthrough --agent agy
-
-# Or launch the interactive setup wizard and pick Gemini → Antigravity
+# Interactive setup wizard (pick Gemini → Antigravity and save defaults)
 kompile chat --setup
+
+# Direct CLI commands (scripts / overrides)
+kompile chat --provider gemini --auth native
+kompile chat --mode passthrough --agent agy
 ```
 
 Want to use a **Gemini API key** or **Google Code Assist** directly in Kompile's own agentic loop *without* spawning `agy`?

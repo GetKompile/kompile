@@ -73,8 +73,8 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/reset` (`/restart`) | Restart this session in a fresh process on the same terminal | — |
 | `/reset-all` | Restart every active CLI chat session | — |
 | `/recover` | Recover conversation journal: reload from disk, fork, or inspect | `status`, `reload`, `fork` |
-| `/compact` | Summarize conversation context to free tokens | `reviewed` (explicit scope retirement) |
-| `/auto-compact` | Configure automatic model-aware compaction | `status`, `on`, `off`, threshold |
+| `/compact` | Summarize conversation context to free tokens ([guide](/concepts/compaction)) | `[focus instruction]`, `reviewed [prepare\|<json>]` (explicit scope retirement) |
+| `/auto-compact` | Configure automatic model-aware compaction ([guide](/concepts/compaction)) | `status`, `on`, `off`, `threshold <50%-95%>`, `reserve\|context\|output <tokens\|auto>` |
 | `/memory` | Inspect, search, or compact persistent memory | `list`, `search`, `compact`, `status` |
 | `/recall` | Recall matching entries from persistent memory | query |
 | `/transcript` | View the current session transcript | — |
@@ -84,7 +84,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/title` | Show or change the current session title | new title |
 | `/resume` | Browse and resume a previous session | session id |
 | `/resume-all` | Restore recent exited or crashed sessions | — |
-| `/gc` | Garbage-collect Kompile home stores (dry-run by default) | `report`, `run [targets] [--yes]`, `chats [--older-than N] [--yes]`, `purge [--grace N] [--yes]`, `memory [apply]`, `pin\|unpin\|restore <id>` |
+| `/gc` | Garbage-collect Kompile home stores, dry-run by default ([guide](/concepts/gc-and-storage)) | `report`, `run [targets] [--yes]`, `compress [--yes]`, `chats [--older-than N] [--yes]`, `purge [targets] [--grace N] [--yes]`, `memory [apply]`, `pin\|unpin\|restore <id>` |
 | `/sources` (`/source`) | Unified harness sources (peers, blob stores, local dirs, harnesses) | `list`, `status`, `search`, `sync` |
 | `/blob-store` | Manage remote archive/transcript blob stores (`s3`, `filesystem`, `kompile-http`) | `status`, `setup`, `list`, `add`, `config`, `remove`, `test`, `sync` |
 
@@ -122,6 +122,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/policy-enforce` | **Wizard (bare):** staged editor for session policy items, audit trigger, and auditor | *(bare = wizard)*, `status`, `add`, `remove`, `on`, `off`, `run` |
 | `/policy-enforce-global` | **Wizard (bare):** staged editor starting in project-wide scope | *(bare = wizard)*, `status`, `add`, `remove`, `on`, `off`, `trigger`, `auditor` |
 | `/hooks` | Manage Claude-style tool hooks (`.kompile/hooks.json` / `~/.kompile/hooks.json`) | `list`, `add`, `edit`, `enable`, `disable`, `delete` |
+| `/gateway` | Tool Gateway & Command Guardrails status, rules, hot-reload, and setup wizard (alias: `/guardrails`) | `status`, `rules`, `reload`, `setup` *(wizard)* |
 | `/archive` | List archived enforced turns | — |
 | `/rollback` | Roll back archived enforced turns | turn id |
 | `/diff` | Show an archived turn diff | turn id |
@@ -140,6 +141,8 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/progress-reports` | Print the last `n` agent progress reports (default `1`) | `[n]` |
 | `/progress-reports-subagents` | Print the last `n` subagent progress reports | `[n]` |
 | `/test-milestones` | Recent session test milestones (auto-captured + agent-recorded) | — |
+| `/eval` | Inspect, create, compare, and trend agent evaluation suites & runs ([guide](/concepts/guardrails-and-evaluation)) | `list`, `report [suite]`, `show <run-id>`, `inspect <file>`, `create <file> [name]`, `compare <a> <b>`, `trend <suite>`, `delete <run-id>`, `run <file>` |
+| `/perf` | Model/agent performance harness leaderboard and recommendations ([guide](/concepts/guardrails-and-evaluation)) | `report [task]`, `recommend [task]`, `config`, `stats`, `reset --yes` |
 | `/activity` | Show local work or live project-agent dashboard | `clear`, `close` |
 | `/processes` | Show managed background processes & subagents | — |
 | `/process-monitors` | List or cancel process exit monitors | `list`, `cancel <id>` |
