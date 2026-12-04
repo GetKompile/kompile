@@ -366,6 +366,26 @@ class OAuthControllerTest {
             assertEquals(HttpStatus.PRECONDITION_REQUIRED, response.getStatusCode());
             assertEquals(false, response.getBody().get("hasToken"));
         }
+
+        @Test
+        @DisplayName("should include resolved Atlassian cloudId metadata from providerData")
+        @SuppressWarnings("unchecked")
+        void exposesAtlassianCloudIdMetadata() {
+            when(connectionService.getValidAccessToken("atlassian"))
+                    .thenReturn("atlassian-access-token");
+            when(connectionService.getProviderData("atlassian"))
+                    .thenReturn("[{\"id\":\"cloud-12345678\",\"url\":\"https://acme.atlassian.net\"}]");
+
+            ResponseEntity<Map<String, Object>> response = controller.getCredential("atlassian");
+
+            assertEquals(HttpStatus.OK, response.getStatusCode());
+            Map<String, Object> body = response.getBody();
+            assertNotNull(body);
+            assertEquals("cloud-12345678", body.get("cloudId"));
+            Map<String, Object> metadata = (Map<String, Object>) body.get("metadata");
+            assertNotNull(metadata);
+            assertEquals("cloud-12345678", metadata.get("cloudId"));
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════

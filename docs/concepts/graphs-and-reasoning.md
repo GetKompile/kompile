@@ -62,16 +62,19 @@ Every Kompile knowledge graph can be stored and moved as a self-contained **`.kg
 
 ```text
 project.kgraph
-├── manifest.json                   # Format version, entity/relation counts, artifact inventory
-├── entities.jsonl / relations.jsonl # Portable-v2 topology & properties (or compact-v3 binary topology)
-├── schemas/index.json              # GraphSchema & ontology definitions
-├── weights.json & opinions.jsonl   # Named rule weights & subjective-logic opinions
-├── vectors/*.kvec                  # Dense / KGE vector layers
-├── reasoning/
-│   ├── fol-psl-program.v1.json     # Portable PSL/HL-MRF program
-│   ├── graph-psl-weights.v1.json   # Learned graph-PSL rule weights
-│   └── mebn-theory.v1.json         # Learned MEBN theory
-└── models/kge.json                 # Trained TransE/RotatE KGE artifact
+├── manifest.json                                # Format version, counts, ontology metadata & inventory
+├── entities.jsonl / relations.jsonl             # Portable-v2 entities (incl. additionalTypes & fuzzyTypes) & edges (or Compact-v3 binary topology)
+├── schemas/index.json                           # Portable-v2 container schema inventory
+├── weights.json & opinions.jsonl                # Named rule weights & subjective-logic opinions
+├── vectors/*.kvec                               # Dense / KGE vector layers
+└── models/
+    ├── ontology.ttl                             # Declared OWL/Turtle TBox (via bind_ontology)
+    ├── schema/canonical-graph-schema.json       # Crawl-derived GraphSchema (bridged to OWL)
+    ├── reasoning/
+    │   ├── fol-psl-program.v1.json              # Portable PSL/HL-MRF program
+    │   ├── graph-psl-weights.v1.json            # Learned graph-PSL rule weights
+    │   └── mebn-theory.v1.json                  # Learned MEBN theory
+    └── kge.json                                 # Trained TransE/RotatE KGE artifact
 ```
 
 **Storage is not execution** ([full contract](../architecture/kgraph-portability.md)):
@@ -93,6 +96,8 @@ project.kgraph
 
 ## Next steps
 
+- **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** — `GraphSchema`, `SchemaHierarchyVocabulary`, OWL-RL (`ontology.ttl`), `GraphSchemaOntologyBridge`, `FuzzyTypeMembership`, and conformance/reasoning parity
+- **[Reasoning Traces & Explainability](./reasoning-traces.md)** — unified `ReasoningTrace` step trees, PSL KKT rule forces, QBAF rebuttals, gap analysis (`ReasoningTraceGapAnalyzer`), `.kgraph` trace artifacts, and W3C PROV export
 - **[Knowledge Graphs: Schema, Extraction & Neo4j](./knowledge-graphs.md)** — node/edge schema, LLM extraction config, entity resolution, and named graph hierarchies
 - **[Fact Sheets](./fact-sheets.md)** — scoping crawls, graphs, and RAG queries by domain
 - **[Portable Knowledge Bases](./portable-knowledge-bases.md)** — packaging full `.kproject` snapshots with SHA-256 verification

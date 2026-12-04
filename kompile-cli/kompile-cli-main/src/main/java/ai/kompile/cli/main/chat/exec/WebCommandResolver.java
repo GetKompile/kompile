@@ -24,6 +24,7 @@ import ai.kompile.cli.main.chat.skill.SkillRegistry;
 import ai.kompile.cli.main.chat.skill.SkillsMarkdownGenerator;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.BlobStoreTool;
+import ai.kompile.cli.main.chat.tools.IntegrationsTool;
 import ai.kompile.cli.main.chat.tools.SourcesTool;
 import ai.kompile.cli.main.chat.tools.GcTool;
 import ai.kompile.cli.main.chat.tools.InsightsTool;
@@ -312,6 +313,7 @@ public final class WebCommandResolver {
                 case "gc" -> { return gc(command, rest, input, permissions, stateStore, directory, configOverride); }
                 case "blob-store" -> { return blobStore(command, rest, input, permissions, stateStore, directory, configOverride); }
                 case "sources", "source" -> { return sources(command, rest, input, permissions, stateStore, directory, configOverride); }
+                case "integrations", "integration" -> { return integrations(command, rest, input, permissions, stateStore, directory, configOverride); }
                 case "extension", "extensions", "plugin", "plugins" -> {
                     return resolveExtensionCommand(command, rest, managementAllowed(directory, permissions, configOverride));
                 }
@@ -596,6 +598,39 @@ public final class WebCommandResolver {
         Resolution run = directTool(command, "sources " + parsed.params(), input, permissions, stateStore, directory, configOverride);
         if (!parsed.dryRunNotice() || run.status() != Status.COMPLETED) return run;
         return new Resolution(run.status(), command, "Dry run — add --yes to apply.\n" + run.text(), null, run.data());
+    }
+
+    private static Resolution integrations(String command, String rest, WebChatInput input, RunPermissions permissions,
+                                           ChatSessionStateStore stateStore, Path directory, Supplier<ChatConfig> configOverride) {
+        IntegrationsTool.Command parsed = IntegrationsTool.parseCommand(rest);
+        if (parsed.interactiveAuth()) {
+            ObjectNode data = JsonUtils.standardMapper().createObjectNode().put("menu", "auth");
+            String action = parsed.interactiveAction();
+            String target = parsed.interactiveTarget();
+            if ("erp".equals(action)) {
+                data.put("tab", "erp");
+            } else if ("obsidian-token".equals(action)) {
+                data.put("tab", "obsidian");
+            } else {
+                data.put("tab", "integration");
+                if (target != null && !target.isBlank()) {
+                    data.put("provider", target.trim().toLowerCase(Locale.ROOT));
+                }
+            }
+            String text = "Opening Provider Accounts & Sign-In (" + data.path("tab").asText("integration")
+                    + " tab)" + (target != null && !target.isBlank() ? " for `" + target + "`" : "")
+                    + " to enter credentials safely outside chat.";
+            return new Resolution(Status.COMPLETED, command, text, null, data);
+        }
+        if (!parsed.runs()) {
+            return new Resolution(IntegrationsTool.COMMAND_HELP.equals(parsed.message()) ? Status.COMPLETED : Status.INVALID,
+                    command, parsed.message(), null);
+        }
+        if (parsed.changes() && !managementAllowed(directory, permissions, configOverride)) {
+            return new Resolution(Status.INVALID, command, "Applying " + command + " changes needs management "
+                    + "permission in this chat. Nothing was changed.", null);
+        }
+        return directTool(command, "integrations " + parsed.params(), input, permissions, stateStore, directory, configOverride);
     }
 
     /** Web {@code /auth [provider]}: opens the web Provider Accounts & Sign-In UI backed by {@code kompile auth}. */

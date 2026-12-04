@@ -31,6 +31,7 @@ public final class NotionOAuthFlow implements OAuthProviderFlow {
     static final String PROVIDER_ID = "notion";
     static final String CLIENT_ID_ENV = "KOMPILE_NOTION_CLIENT_ID";
     static final String CLIENT_SECRET_ENV = "KOMPILE_NOTION_CLIENT_SECRET";
+    static final String REDIRECT_URI_ENV = "KOMPILE_NOTION_REDIRECT_URI";
 
     private static final String AUTHORIZATION_ENDPOINT =
             "https://api.notion.com/v1/oauth/authorize";
@@ -94,22 +95,15 @@ public final class NotionOAuthFlow implements OAuthProviderFlow {
         String state = OAuthSupport.randomState();
         OAuthSupport.CallbackServer callback = null;
         boolean manual = options.manual();
-        URI callbackUri;
-        if (manual) {
-            callbackUri = URI.create("http://127.0.0.1:1456/oauth/callback");
-        } else {
+        URI callbackUri = OAuthSupport.resolveFixedRedirectUri(REDIRECT_URI_ENV);
+        if (!manual) {
             try {
-                callback = OAuthSupport.CallbackServer.start(
-                        "127.0.0.1",
-                        OAuthSupport.callbackHost(),
-                        0,
-                        "/oauth/callback",
-                        state);
+                callback = OAuthSupport.startFixedCallback(callbackUri, state);
                 callbackUri = callback.redirectUri();
             } catch (IOException e) {
                 manual = true;
-                callbackUri = URI.create("http://127.0.0.1:1456/oauth/callback");
-                interaction.info("Could not bind a callback port; switching to manual code entry.");
+                interaction.info("Could not bind callback listener on " + callbackUri
+                        + "; switching to manual code entry.");
             }
         }
 
@@ -203,7 +197,9 @@ public final class NotionOAuthFlow implements OAuthProviderFlow {
             throw new IOException("Notion OAuth requires a public integration client id and secret. "
                     + "Run `kompile auth login notion` and follow the prompt, or set "
                     + CLIENT_ID_ENV + " and " + CLIENT_SECRET_ENV
-                    + " (notion.so/my-integrations > your integration > 'OAuth Domain & URIs').");
+                    + " (notion.so/my-integrations > your integration > 'OAuth Domain & URIs', redirect URI "
+                    + OAuthSupport.resolveFixedRedirectUri(REDIRECT_URI_ENV)
+                    + "; override with " + REDIRECT_URI_ENV + ").");
         }
         return configured.trim();
     }

@@ -38,10 +38,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -444,59 +448,80 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
     }
 
     /**
-     * Lists the immediate file children of a Drive folder (sub-folders are skipped; recursive
-     * traversal belongs to the crawler). Paginates until exhausted, capped at {@code maxFiles}.
+     * Lists file children of a Drive folder. By default lists immediate children only; when
+     * {@code metadata.recursive=true}, traverses nested subfolders breadth-first with cycle
+     * detection, capped at {@code maxFiles}.
      */
     private List<String> listFolderFileIds(
             String folderId, String accessToken, DocumentSourceDescriptor sourceDescriptor)
             throws Exception {
         int maxFiles = DEFAULT_MAX_FOLDER_FILES;
+        boolean recursive = false;
         Map<String, Object> metadata = sourceDescriptor.getMetadata();
-        if (metadata != null && metadata.get("maxFiles") instanceof Number number
-                && number.intValue() > 0) {
-            maxFiles = number.intValue();
+        if (metadata != null) {
+            if (metadata.get("maxFiles") instanceof Number number && number.intValue() > 0) {
+                maxFiles = number.intValue();
+            }
+            Object rawRecursive = metadata.get("recursive");
+            if (rawRecursive instanceof Boolean flag) {
+                recursive = flag;
+            } else if (rawRecursive != null) {
+                recursive = Boolean.parseBoolean(rawRecursive.toString().trim());
+            }
         }
         List<String> ids = new ArrayList<>();
-        String pageToken = null;
-        do {
-            StringBuilder url = new StringBuilder(apiBase())
-                    .append("/files?q=")
-                    .append(URLEncoder.encode(
-                            "'" + folderId.replace("'", "\\'") + "' in parents and trashed=false",
-                            StandardCharsets.UTF_8))
-                    .append("&fields=").append(URLEncoder.encode(LIST_FIELDS, StandardCharsets.UTF_8))
-                    .append("&pageSize=200");
-            if (pageToken != null) {
-                url.append("&pageToken=")
-                        .append(URLEncoder.encode(pageToken, StandardCharsets.UTF_8));
-            }
-            HttpRequest request = HttpRequest.newBuilder(URI.create(url.toString()))
-                    .timeout(Duration.ofSeconds(30))
-                    .header("Authorization", "Bearer " + accessToken)
-                    .header("Accept", "application/json")
-                    .GET()
-                    .build();
-            HttpResponse<String> response = httpClient.send(
-                    request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() / 100 != 2) {
-                throw new IllegalStateException("Google Drive folder listing failed for "
-                        + folderId + ": HTTP " + response.statusCode());
-            }
-            JsonNode page = objectMapper.readTree(response.body());
-            for (JsonNode file : page.path("files")) {
-                if (FOLDER_MIME.equals(file.path("mimeType").asText(""))) {
-                    continue;
+        Deque<String> pendingFolders = new ArrayDeque<>();
+        Set<String> visitedFolders = new HashSet<>();
+        pendingFolders.add(folderId);
+        visitedFolders.add(folderId);
+
+        while (!pendingFolders.isEmpty() && ids.size() < maxFiles) {
+            String currentFolder = pendingFolders.removeFirst();
+            String pageToken = null;
+            do {
+                StringBuilder url = new StringBuilder(apiBase())
+                        .append("/files?q=")
+                        .append(URLEncoder.encode(
+                                "'" + currentFolder.replace("'", "\\'") + "' in parents and trashed=false",
+                                StandardCharsets.UTF_8))
+                        .append("&fields=").append(URLEncoder.encode(LIST_FIELDS, StandardCharsets.UTF_8))
+                        .append("&pageSize=200");
+                if (pageToken != null) {
+                    url.append("&pageToken=")
+                            .append(URLEncoder.encode(pageToken, StandardCharsets.UTF_8));
                 }
-                String id = file.path("id").asText(null);
-                if (id != null && !id.isBlank()) {
+                HttpRequest request = HttpRequest.newBuilder(URI.create(url.toString()))
+                        .timeout(Duration.ofSeconds(30))
+                        .header("Authorization", "Bearer " + accessToken)
+                        .header("Accept", "application/json")
+                        .GET()
+                        .build();
+                HttpResponse<String> response = httpClient.send(
+                        request, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() / 100 != 2) {
+                    throw new IllegalStateException("Google Drive folder listing failed for "
+                            + currentFolder + ": HTTP " + response.statusCode());
+                }
+                JsonNode page = objectMapper.readTree(response.body());
+                for (JsonNode file : page.path("files")) {
+                    String id = file.path("id").asText(null);
+                    if (id == null || id.isBlank()) {
+                        continue;
+                    }
+                    if (FOLDER_MIME.equals(file.path("mimeType").asText(""))) {
+                        if (recursive && visitedFolders.add(id)) {
+                            pendingFolders.addLast(id);
+                        }
+                        continue;
+                    }
                     ids.add(id);
                     if (ids.size() >= maxFiles) {
                         return ids;
                     }
                 }
-            }
-            pageToken = page.path("nextPageToken").asText(null);
-        } while (pageToken != null && !pageToken.isBlank());
+                pageToken = page.path("nextPageToken").asText(null);
+            } while (pageToken != null && !pageToken.isBlank());
+        }
         return ids;
     }
 

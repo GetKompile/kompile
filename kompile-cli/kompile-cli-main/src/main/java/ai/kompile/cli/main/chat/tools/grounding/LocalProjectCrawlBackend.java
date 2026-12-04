@@ -497,6 +497,9 @@ public final class LocalProjectCrawlBackend {
                     if ("OBSIDIAN".equalsIgnoreCase(requestedSourceType)) {
                         sourceConfig.put("sourceType", "FILE");
                         sourceConfig.putObject("properties").put("externalSourceType", "OBSIDIAN");
+                        excludePatterns.add("**/.obsidian/**");
+                        excludePatterns.add("**/.trash/**");
+                        excludePatterns.add("**/.git/**");
                     }
                     if (url != null) {
                         JsonNode configuredProperties = sourceConfig.get("properties");

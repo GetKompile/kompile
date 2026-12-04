@@ -19,6 +19,8 @@ package ai.kompile.loader.gmail;
 import com.fasterxml.jackson.databind.JsonNode;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
@@ -29,9 +31,14 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
+import java.util.function.Supplier;
 
 /**
  * Low-level HTTP client for the Gmail REST API v1.
@@ -40,16 +47,32 @@ import java.util.List;
 @Slf4j
 public class GmailApiClient {
 
+    /** Thrown when Gmail returns HTTP 401 and no token refresh can recover the session. */
+    public static final class GmailAuthenticationException extends IOException {
+        public GmailAuthenticationException(String message) {
+            super(message);
+        }
+    }
+
     private static final String DEFAULT_GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final int MAX_RETRIES = 3;
 
-    private final String accessToken;
+    private final Supplier<String> tokenSupplier;
+    private final Runnable tokenRefresher;
     private final String baseUrl;
     private final HttpClient httpClient;
 
     public GmailApiClient(String accessToken) {
-        this(accessToken, DEFAULT_GMAIL_API);
+        this(() -> accessToken, null, DEFAULT_GMAIL_API);
+    }
+
+    /**
+     * Constructs a client backed by a dynamic token supplier and optional refresh callback so
+     * long-running crawls can recover transparently from mid-crawl HTTP 401 token expiry.
+     */
+    public GmailApiClient(Supplier<String> tokenSupplier, Runnable tokenRefresher) {
+        this(tokenSupplier, tokenRefresher, DEFAULT_GMAIL_API);
     }
 
     /**
@@ -58,7 +81,12 @@ public class GmailApiClient {
      * real ... endpoints" test rule.
      */
     GmailApiClient(String accessToken, String baseUrl) {
-        this.accessToken = accessToken;
+        this(() -> accessToken, null, baseUrl);
+    }
+
+    GmailApiClient(Supplier<String> tokenSupplier, Runnable tokenRefresher, String baseUrl) {
+        this.tokenSupplier = tokenSupplier;
+        this.tokenRefresher = tokenRefresher;
         this.baseUrl = baseUrl;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(30))
@@ -132,8 +160,11 @@ public class GmailApiClient {
     public byte[] getAttachment(String messageId, String attachmentId) throws IOException, InterruptedException {
         JsonNode response = getJson(baseUrl + "/messages/" + messageId
                 + "/attachments/" + attachmentId);
-        String data = response.get("data").asText();
-        return Base64.getUrlDecoder().decode(data);
+        JsonNode dataNode = response.get("data");
+        if (dataNode == null || dataNode.isNull() || dataNode.asText().isBlank()) {
+            throw new IOException("Gmail attachment response missing data payload for message " + messageId);
+        }
+        return Base64.getUrlDecoder().decode(dataNode.asText());
     }
 
     /**
@@ -203,21 +234,59 @@ public class GmailApiClient {
     }
 
     /**
-     * Lists history records since the given historyId.
-     * Used for incremental sync — returns added/deleted message IDs.
+     * Lists history records since the given historyId, paginating up to {@code maxResults}.
+     * Used for incremental sync — returns aggregated added/deleted message history records.
      */
     public JsonNode listHistory(String startHistoryId, int maxResults) throws IOException, InterruptedException {
-        StringBuilder url = new StringBuilder(baseUrl)
-                .append("/history?startHistoryId=").append(startHistoryId)
-                .append("&maxResults=").append(Math.min(maxResults, 500));
-        return getJson(url.toString());
+        int cap = Math.max(1, maxResults);
+        int pageSize = Math.min(cap, 500);
+        ArrayNode allHistory = MAPPER.createArrayNode();
+        String pageToken = null;
+        String latestHistoryId = startHistoryId;
+
+        while (allHistory.size() < cap) {
+            StringBuilder url = new StringBuilder(baseUrl)
+                    .append("/history?startHistoryId=").append(URLEncoder.encode(startHistoryId, StandardCharsets.UTF_8))
+                    .append("&maxResults=").append(pageSize);
+            if (pageToken != null) {
+                url.append("&pageToken=").append(URLEncoder.encode(pageToken, StandardCharsets.UTF_8));
+            }
+            JsonNode page = getJson(url.toString());
+            if (page.has("historyId") && !page.get("historyId").isNull()) {
+                latestHistoryId = page.get("historyId").asText();
+            }
+            JsonNode records = page.get("history");
+            if (records != null && records.isArray()) {
+                for (JsonNode record : records) {
+                    if (allHistory.size() >= cap) break;
+                    allHistory.add(record);
+                }
+            }
+            JsonNode nextToken = page.get("nextPageToken");
+            if (nextToken == null || nextToken.isNull() || nextToken.asText().isBlank()) {
+                break;
+            }
+            pageToken = nextToken.asText();
+        }
+
+        ObjectNode combined = MAPPER.createObjectNode();
+        combined.set("history", allHistory);
+        if (latestHistoryId != null) {
+            combined.put("historyId", latestHistoryId);
+        }
+        return combined;
     }
 
     private JsonNode getJson(String url) throws IOException, InterruptedException {
+        boolean authRetried = false;
         for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
+            String currentToken = tokenSupplier.get();
+            if (currentToken == null || currentToken.isBlank()) {
+                throw new GmailAuthenticationException("Gmail API access token is unavailable or expired.");
+            }
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(url))
-                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Authorization", "Bearer " + currentToken)
                     .header("Accept", "application/json")
                     .timeout(Duration.ofSeconds(60))
                     .GET()
@@ -230,19 +299,33 @@ public class GmailApiClient {
             }
 
             if (response.statusCode() == 429) {
-                String retryAfter = response.headers().firstValue("Retry-After").orElse("5");
-                long waitSeconds = Long.parseLong(retryAfter);
-                log.warn("Gmail API rate limited, waiting {}s before retry (attempt {}/{})",
-                        waitSeconds, attempt + 1, MAX_RETRIES);
-                Thread.sleep(waitSeconds * 1000);
+                long waitMs = parseRetryAfterMillis(
+                        response.headers().firstValue("Retry-After").orElse(null), attempt);
+                log.warn("Gmail API rate limited (429), waiting {}ms before retry (attempt {}/{})",
+                        waitMs, attempt + 1, MAX_RETRIES);
+                Thread.sleep(waitMs);
                 continue;
             }
 
             if (response.statusCode() == 401) {
-                throw new IOException("Gmail API authentication failed (401). Access token may be expired.");
+                if (tokenRefresher != null && !authRetried && attempt + 1 < MAX_RETRIES) {
+                    authRetried = true;
+                    log.info("Gmail API returned 401; refreshing OAuth token and retrying");
+                    tokenRefresher.run();
+                    continue;
+                }
+                throw new GmailAuthenticationException(
+                        "Gmail API authentication failed (401). Access token may be expired.");
             }
 
             if (response.statusCode() == 403) {
+                if (isQuotaRateLimitError(response.body()) && attempt + 1 < MAX_RETRIES) {
+                    long waitMs = 1000L * (1L << attempt);
+                    log.warn("Gmail API quota burst (403), waiting {}ms before retry (attempt {}/{})",
+                            waitMs, attempt + 1, MAX_RETRIES);
+                    Thread.sleep(waitMs);
+                    continue;
+                }
                 throw new IOException("Gmail API access forbidden (403). Check OAuth scopes. Response: "
                         + response.body());
             }
@@ -263,5 +346,29 @@ public class GmailApiClient {
         }
 
         throw new IOException("Gmail API request failed after " + MAX_RETRIES + " retries: " + url);
+    }
+
+    private static boolean isQuotaRateLimitError(String body) {
+        if (body == null || body.isBlank()) return false;
+        String lower = body.toLowerCase(Locale.ROOT);
+        return lower.contains("ratelimitexceeded") || lower.contains("userratelimitexceeded");
+    }
+
+    private static long parseRetryAfterMillis(String headerValue, int attempt) {
+        if (headerValue != null && !headerValue.isBlank()) {
+            String trimmed = headerValue.trim();
+            try {
+                return Math.min(30_000L, Math.max(0L, Long.parseLong(trimmed) * 1000L));
+            } catch (NumberFormatException notSeconds) {
+                try {
+                    Instant retryAt = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+                    long diff = Duration.between(Instant.now(), retryAt).toMillis();
+                    return Math.min(30_000L, Math.max(500L, diff));
+                } catch (Exception ignored) {
+                    // Fall through to bounded exponential backoff
+                }
+            }
+        }
+        return Math.min(30_000L, 1000L * (1L << Math.min(attempt + 1, 5)));
     }
 }

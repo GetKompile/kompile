@@ -183,6 +183,8 @@ export default defineConfig({
               { text: 'Context Compaction (/compact)', link: '/concepts/compaction' },
               { text: 'Disk Space & GC (/gc)', link: '/concepts/gc-and-storage' },
               { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
+              { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
+              { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
               { text: 'Agent Skill (SKILL.md)', link: '/concepts/agent-skill' },
               { text: 'Skills & Skill Manager', link: '/concepts/skill-manager' },
               { text: 'Cost & Quota Estimation', link: '/concepts/cost-estimation' }
@@ -303,6 +305,8 @@ export default defineConfig({
           { text: 'Crawl Jobs', link: '/concepts/crawl-jobs' },
           { text: 'Ingestion Pipeline', link: '/concepts/ingestion-pipeline' },
           { text: 'Knowledge Graphs', link: '/concepts/knowledge-graphs' },
+          { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
+          { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
           { text: 'Fact Sheets', link: '/concepts/fact-sheets' },
           { text: 'Portable Knowledge Bases', link: '/concepts/portable-knowledge-bases' },
           { text: 'Information Retrieval', link: '/concepts/information-retrieval' },

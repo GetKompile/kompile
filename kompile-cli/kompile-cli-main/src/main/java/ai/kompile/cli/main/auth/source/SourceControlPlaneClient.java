@@ -22,91 +22,97 @@ import java.util.Locale;
 import java.util.Map;
 
 /** Authenticated JSON client for OAuth and note/source-sync control planes. */
-final class SourceControlPlaneClient {
+public final class SourceControlPlaneClient {
 
     private final KompileHttpClient routes;
     private final HttpClient transport;
     private final ObjectMapper mapper = JsonUtils.standardMapper();
     private final String adminToken;
 
-    SourceControlPlaneClient(KompileHttpClient routes) throws IOException {
+    public SourceControlPlaneClient(KompileHttpClient routes) throws IOException {
         this(routes, IntegrationAdminCredential.loadFor(
                 URI.create(routes.urlFor("/api/sync/connections"))));
     }
 
-    SourceControlPlaneClient(KompileHttpClient routes, String adminToken) {
+    public SourceControlPlaneClient(KompileHttpClient routes, String adminToken) {
         this.routes = routes;
         this.adminToken = adminToken;
         this.transport = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10)).build();
     }
 
-    JsonNode oauthProviders() throws Exception { return get("/api/oauth/providers"); }
-    JsonNode sourceTypes() throws Exception { return get("/api/unified-crawl/source-types"); }
-    JsonNode factSheet(long factSheetId) throws Exception {
+    public JsonNode oauthProviders() throws Exception { return get("/api/oauth/providers"); }
+    public JsonNode sourceTypes() throws Exception { return get("/api/unified-crawl/source-types"); }
+    public JsonNode factSheet(long factSheetId) throws Exception {
         return get("/api/fact-sheets/" + positive(factSheetId, "factSheetId"));
     }
-    JsonNode browserLogin() throws Exception {
+    public JsonNode browserLogin() throws Exception {
         return mutate("POST", "/api/channel-integrations/browser-sessions", null);
     }
-    JsonNode oauthConnections() throws Exception { return get("/api/oauth/connections"); }
-    JsonNode oauthSettings(String provider) throws Exception {
+    public JsonNode oauthConnections() throws Exception { return get("/api/oauth/connections"); }
+    public JsonNode oauthSettings(String provider) throws Exception {
         return get(provider == null
                 ? "/api/oauth/settings"
                 : "/api/oauth/settings/" + provider(provider));
     }
-    JsonNode oauthSetupInfo() throws Exception { return get("/api/oauth/settings/setup-info"); }
-    JsonNode saveOAuthSettings(String provider, Map<String, Object> settings) throws Exception {
+    public JsonNode oauthSetupInfo() throws Exception { return get("/api/oauth/settings/setup-info"); }
+    public JsonNode saveOAuthSettings(String provider, Map<String, Object> settings) throws Exception {
         return mutate("POST", "/api/oauth/settings/" + provider(provider), settings);
     }
-    JsonNode validateOAuthSettings(String provider) throws Exception {
+    public JsonNode validateOAuthSettings(String provider) throws Exception {
         return get("/api/oauth/settings/" + provider(provider) + "/validate");
     }
-    JsonNode deleteOAuthSettings(String provider) throws Exception {
+    public JsonNode deleteOAuthSettings(String provider) throws Exception {
         return mutate("DELETE", "/api/oauth/settings/" + provider(provider), null);
     }
-    JsonNode oauthStatus(String provider) throws Exception {
+    public JsonNode oauthStatus(String provider) throws Exception {
         return get("/api/oauth/" + provider(provider) + "/status");
     }
-    JsonNode authorize(String provider) throws Exception {
+    public JsonNode authorize(String provider) throws Exception {
         return get("/api/oauth/" + provider(provider) + "/authorize");
     }
-    JsonNode refresh(String provider) throws Exception {
+    public JsonNode refresh(String provider) throws Exception {
         return mutate("POST", "/api/oauth/" + provider(provider) + "/refresh", null);
     }
-    JsonNode oauthHealth(String provider) throws Exception {
+    public JsonNode oauthHealth(String provider) throws Exception {
         return get("/api/oauth/" + provider(provider) + "/health");
     }
 
     /** Runtime OAuth credential handoff for local crawls (admin-token gated server-side). */
-    JsonNode oauthCredential(String provider) throws Exception {
+    public JsonNode oauthCredential(String provider) throws Exception {
         return get("/api/oauth/" + provider(provider) + "/credential");
     }
-    JsonNode disconnectOAuth(String provider) throws Exception {
+    public JsonNode disconnectOAuth(String provider) throws Exception {
         return mutate("DELETE", "/api/oauth/" + provider(provider), null);
     }
-    JsonNode startSourceCrawl(Map<String, Object> request) throws Exception {
+    public JsonNode startSourceCrawl(Map<String, Object> request) throws Exception {
         return mutate("POST", "/api/unified-crawl/start", request);
     }
 
-    JsonNode syncConnections(long factSheetId) throws Exception {
+    public JsonNode syncConfig() throws Exception {
+        return get("/api/sync/config");
+    }
+    public JsonNode updateSyncConfig(Map<String, Object> config) throws Exception {
+        return mutate("PUT", "/api/sync/config", config);
+    }
+    public JsonNode syncConnections(long factSheetId) throws Exception {
         return get("/api/sync/connections?factSheetId=" + positive(factSheetId, "factSheetId"));
     }
-    JsonNode syncConnection(long id) throws Exception {
+    public JsonNode syncConnection(long id) throws Exception {
         return get("/api/sync/connections/" + positive(id, "connection id"));
     }
-    JsonNode createSync(Map<String, Object> request) throws Exception {
+    public JsonNode createSync(Map<String, Object> request) throws Exception {
         return mutate("POST", "/api/sync/connections", request);
     }
-    JsonNode updateSync(long id, Map<String, Object> request) throws Exception {
+    public JsonNode updateSync(long id, Map<String, Object> request) throws Exception {
         return mutate("PUT", "/api/sync/connections/" + positive(id, "connection id"), request);
     }
-    JsonNode enableSync(long id) throws Exception { return action(id, "enable"); }
-    JsonNode disableSync(long id) throws Exception { return action(id, "disable"); }
-    JsonNode testSync(long id) throws Exception { return action(id, "test-auth"); }
-    JsonNode triggerSync(long id) throws Exception { return action(id, "trigger"); }
-    JsonNode pullSync(long id) throws Exception { return action(id, "pull"); }
-    void deleteSync(long id) throws Exception {
+    public JsonNode enableSync(long id) throws Exception { return action(id, "enable"); }
+    public JsonNode disableSync(long id) throws Exception { return action(id, "disable"); }
+    public JsonNode testSync(long id) throws Exception { return action(id, "test-auth"); }
+    public JsonNode triggerSync(long id) throws Exception { return action(id, "trigger"); }
+    public JsonNode pullSync(long id) throws Exception { return action(id, "pull"); }
+    public void deleteSync(long id) throws Exception {
         exchange("DELETE", "/api/sync/connections/" + positive(id, "connection id"), null);
     }
 

@@ -36,6 +36,7 @@ public final class PersonaSurfaces {
             "/api/agents/chat",
             "/api/agents/chat/auth",
             "/api/agents/chat/insights",
+            "/api/agents/chat/integrations",
             "/api/agents/chat/processes",
             "/api/agents/chat/sources",
             "/api/agents/chat/terminal",

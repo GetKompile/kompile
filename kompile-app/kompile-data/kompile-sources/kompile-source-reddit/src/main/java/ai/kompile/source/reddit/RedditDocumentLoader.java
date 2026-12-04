@@ -22,6 +22,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,6 +31,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Loads Reddit posts and optional comment threads through Reddit OAuth. */
 public class RedditDocumentLoader implements DocumentLoader {
@@ -41,6 +44,8 @@ public class RedditDocumentLoader implements DocumentLoader {
             Set.of("hot", "new", "top", "rising", "controversial");
     private static final Set<String> TIME_PERIODS =
             Set.of("hour", "day", "week", "month", "year", "all");
+    private static final Pattern POST_URL_PATTERN =
+            Pattern.compile("(?i)^(?:/r/[A-Za-z0-9_]{2,21})?/comments/([A-Za-z0-9]{4,16})(?:/.*)?$");
 
     private final OAuthConnectionService oauthService;
     private final ObjectMapper mapper;
@@ -85,7 +90,10 @@ public class RedditDocumentLoader implements DocumentLoader {
         }
         Map<String, Object> metadata = descriptor.getMetadata() == null
                 ? Map.of() : descriptor.getMetadata();
-        String subreddit = normalizeSubreddit(descriptor.getPathOrUrl());
+        Optional<String> explicitPostId = extractPostId(descriptor.getPathOrUrl());
+        String subreddit = explicitPostId.isPresent()
+                ? null
+                : normalizeSubreddit(descriptor.getPathOrUrl());
         Optional<String> explicitToken = text(metadata, "accessToken");
         TokenAccess tokenAccess = explicitToken
                 .map(TokenAccess::fixed)
@@ -107,6 +115,13 @@ public class RedditDocumentLoader implements DocumentLoader {
         boolean includeNsfw = booleanValue(metadata.get("includeNsfw"), false);
         String searchQuery = text(metadata, "searchQuery").orElse(null);
         String userAgent = text(metadata, "userAgent").orElse(DEFAULT_USER_AGENT);
+        Instant since = parseSinceInstant(metadata.get("since"));
+
+        if (explicitPostId.isPresent()) {
+            return loadSinglePost(explicitPostId.get(), tokenAccess, userAgent,
+                    includeComments, commentDepth, commentLimit,
+                    descriptor.getCollectionName(), descriptor.getSourceId(), progressCallback);
+        }
 
         List<Document> documents = new ArrayList<>();
         String after = null;
@@ -121,6 +136,12 @@ public class RedditDocumentLoader implements DocumentLoader {
                 JsonNode post = child.path("data");
                 if (post.path("score").asInt(0) < minScore) continue;
                 if (post.path("over_18").asBoolean(false) && !includeNsfw) continue;
+                if (since != null) {
+                    long createdUtc = post.path("created_utc").asLong(0L);
+                    if (createdUtc > 0L && Instant.ofEpochSecond(createdUtc).isBefore(since)) {
+                        continue;
+                    }
+                }
                 List<Comment> comments = List.of();
                 if (includeComments && commentLimit != 0) {
                     try {
@@ -148,6 +169,75 @@ public class RedditDocumentLoader implements DocumentLoader {
         }
         report(progressCallback, 100, "Loaded " + documents.size() + " Reddit post(s)");
         return List.copyOf(documents);
+    }
+
+    private List<Document> loadSinglePost(
+            String postId,
+            TokenAccess tokenAccess,
+            String userAgent,
+            boolean includeComments,
+            int commentDepth,
+            int commentLimit,
+            String collectionName,
+            String sourceId,
+            Consumer<LoaderProgress> progressCallback) throws Exception {
+        report(progressCallback, 10, "Loading Reddit thread " + postId);
+        JsonNode response = getJson(apiBase + "/comments/" + encode(postId)
+                + ".json?raw_json=1&sort=top&depth=" + commentDepth
+                + "&limit=" + (includeComments ? commentLimit : 0),
+                tokenAccess, userAgent);
+        if (!response.isArray() || response.isEmpty()) {
+            return List.of();
+        }
+        JsonNode postChildren = response.get(0).path("data").path("children");
+        if (!postChildren.isArray() || postChildren.isEmpty()) {
+            return List.of();
+        }
+        JsonNode post = postChildren.get(0).path("data");
+        List<Comment> comments = new ArrayList<>();
+        if (includeComments && commentLimit != 0 && response.size() >= 2) {
+            collectComments(response.get(1).path("data").path("children"), comments, commentLimit);
+        }
+        Document doc = toDocument(post, List.copyOf(comments), collectionName, sourceId);
+        report(progressCallback, 100, "Loaded Reddit post " + postId);
+        return List.of(doc);
+    }
+
+    static Optional<String> extractPostId(String value) {
+        if (value == null || value.isBlank()) return Optional.empty();
+        String candidate = value.trim();
+        String path;
+        if (candidate.regionMatches(true, 0, "http://", 0, 7)
+                || candidate.regionMatches(true, 0, "https://", 0, 8)) {
+            URI uri = URI.create(candidate);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if (!("reddit.com".equals(host) || "www.reddit.com".equals(host)
+                    || "old.reddit.com".equals(host))) {
+                return Optional.empty();
+            }
+            path = uri.getPath();
+        } else {
+            path = candidate.startsWith("/") ? candidate : "/" + candidate;
+        }
+        if (path == null) return Optional.empty();
+        Matcher matcher = POST_URL_PATTERN.matcher(path);
+        return matcher.matches() ? Optional.of(matcher.group(1)) : Optional.empty();
+    }
+
+    private static Instant parseSinceInstant(Object raw) {
+        if (raw == null) return null;
+        if (raw instanceof Instant instant) return instant;
+        String text = raw.toString().trim();
+        if (text.isEmpty()) return null;
+        try {
+            return Instant.parse(text);
+        } catch (Exception ignored) {
+            try {
+                return OffsetDateTime.parse(text).toInstant();
+            } catch (Exception ignoredOffset) {
+                return null;
+            }
+        }
     }
 
     private List<Comment> fetchComments(

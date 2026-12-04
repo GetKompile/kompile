@@ -39,7 +39,7 @@ public class MicrosoftOAuthHandler extends AbstractOAuthProviderHandler {
     private static final String AUTHORIZATION_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/%s/oauth2/v2.0/authorize";
     private static final String TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/%s/oauth2/v2.0/token";
     private static final String GRAPH_USERINFO_ENDPOINT = "https://graph.microsoft.com/v1.0/me";
-    private static final String DEFAULT_SCOPES = "Files.Read User.Read https://outlook.office365.com/IMAP.AccessAsUser.All offline_access";
+    private static final String DEFAULT_SCOPES = "Files.Read Sites.Read.All User.Read offline_access";
 
     private OAuthSettingsService settingsService;
 

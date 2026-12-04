@@ -7,13 +7,17 @@ package ai.kompile.cli.main.auth;
 
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
+import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
+import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ChatProvider;
 import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
+import ai.kompile.source.erp.ErpSourceConfiguration;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -51,6 +55,12 @@ import java.util.function.Supplier;
 public final class WebAuthBridge {
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+    private static final Set<String> INTEGRATION_OAUTH_PROVIDERS = Set.of(
+            "google", "microsoft", "notion", "reddit", "atlassian", "slack");
+    private static final Set<String> INTEGRATION_STATIC_TOKEN_PROVIDERS = Set.of(
+            "notion", "atlassian", "slack");
+    private static final List<String> INTEGRATION_TOKEN_ONLY_PROVIDERS = List.of(
+            "discord", "email");
 
     private WebAuthBridge() {
     }
@@ -85,6 +95,87 @@ public final class WebAuthBridge {
                 }
             };
         }
+
+        static NativeProbes embedded() {
+            return new NativeProbes() {
+                @Override
+                public NativeCliAuth.AgyAccountState agyState() {
+                    return new NativeCliAuth.AgyAccountState(false, null);
+                }
+
+                @Override
+                public AgyNativeLogin.Accounts agyAccounts() {
+                    return null;
+                }
+
+                @Override
+                public LiveModelDiscovery.ClaudeCodeLogin claudeLogin() {
+                    return new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false);
+                }
+
+                @Override
+                public AgyNativeLogin.Result loginAgy(OAuthProviderFlow.Interaction interaction) {
+                    return new AgyNativeLogin.Result(2, null,
+                            "Antigravity native CLI login is not available in embedded mobile mode.");
+                }
+            };
+        }
+    }
+
+    /** Embedded/mobile entrypoint for structured provider + credential status without host CLI probes. */
+    public static ObjectNode buildEmbeddedStatus(
+            CredentialStore store,
+            OAuthProviderRegistry registry) throws IOException {
+        return buildStatus(store, registry, NativeProbes.embedded());
+    }
+
+    /** Embedded/mobile entrypoint for structured auth mutations (api-key, switch, logout). */
+    public static ObjectNode handleEmbeddedAction(
+            JsonNode request,
+            CredentialStore store,
+            OAuthProviderRegistry registry) throws IOException {
+        return handleAction(request, store, registry);
+    }
+
+    /** Embedded/mobile entrypoint for interactive OAuth flows driven by a host-supplied interaction callback. */
+    public static ObjectNode runEmbeddedOAuthLogin(
+            JsonNode request,
+            CredentialStore store,
+            OAuthProviderRegistry registry,
+            OAuthProviderFlow.Interaction interaction) throws IOException, InterruptedException {
+        String requested = normalize(text(request, "provider"));
+        String method = text(request, "method");
+        String credentialName = text(request, "credentialName");
+        boolean manual = request.path("manual").asBoolean(false);
+        String enterpriseDomain = text(request, "enterpriseDomain");
+        String gateway = text(request, "gateway");
+        if (requested.isEmpty()) {
+            return errorNode("Provider is required.");
+        }
+        String oauthProvider = AuthCommand.LoginCommand.oauthCredentialProviderId(registry, requested);
+        Optional<OAuthProviderFlow> flow = registry.find(oauthProvider);
+        if (flow.isEmpty()) {
+            return errorNode("Provider '" + requested + "' does not have a built-in OAuth flow.");
+        }
+        AuthCommand.LoginCommand.ensureClientRegistration(
+                registry, oauthProvider, interaction, OAuthClientSettings.create());
+        OAuthCredentialManager manager = new OAuthCredentialManager(store, registry);
+        OAuthProviderFlow.LoginOptions options = new OAuthProviderFlow.LoginOptions(
+                method, manual, enterpriseDomain, gateway);
+        ManagedCredential credential = manager.login(oauthProvider, credentialName, true, options, interaction);
+        String savedName = store.credentialName(oauthProvider, credential);
+        store.switchCredential(oauthProvider, savedName, true);
+        Map<String, String> meta = credential.getMetadata();
+        String identity = meta.get("email");
+        if (identity == null || identity.isBlank()) identity = meta.get("accountId");
+        if (identity == null || identity.isBlank()) identity = savedName;
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("provider", oauthProvider);
+        out.put("credentialName", savedName);
+        if (identity != null && !identity.isBlank()) out.put("account", identity);
+        out.put("message", "Signed in to " + oauthProvider + " as '" + savedName + "' (active).");
+        return out;
     }
 
     /** CLI entry point for {@code kompile auth --web-status}. */
@@ -127,6 +218,20 @@ public final class WebAuthBridge {
             CredentialStore store,
             OAuthProviderRegistry registry,
             NativeProbes probes) throws IOException {
+        return buildStatus(
+                store,
+                registry,
+                OAuthClientSettings.create(),
+                ObsidianVaultRegistry.create(store),
+                probes);
+    }
+
+    static ObjectNode buildStatus(
+            CredentialStore store,
+            OAuthProviderRegistry registry,
+            OAuthClientSettings clientSettings,
+            ObsidianVaultRegistry obsidianVaults,
+            NativeProbes probes) throws IOException {
         CompletableFuture<NativeCliAuth.AgyAccountState> agyFuture = CompletableFuture.supplyAsync(probes::agyState);
         CompletableFuture<LiveModelDiscovery.ClaudeCodeLogin> claudeFuture = CompletableFuture.supplyAsync(probes::claudeLogin);
 
@@ -152,6 +257,7 @@ public final class WebAuthBridge {
             agy.put("id", "agy");
             agy.put("label", "Antigravity (Google Gemini)");
             agy.put("vendor", "gemini");
+            agy.put("category", "llm");
             agy.put("kind", "native");
             agy.put("connected", agyState.signedIn());
             if (agyState.account() != null && !agyState.account().isBlank()) {
@@ -180,6 +286,7 @@ public final class WebAuthBridge {
             claude.put("id", "claude-code");
             claude.put("label", "Claude Code (Anthropic Subscription)");
             claude.put("vendor", "anthropic");
+            claude.put("category", "llm");
             claude.put("kind", "oauth");
             claude.put("connected", connected);
             if (activeName != null && !activeName.isBlank()) {
@@ -239,6 +346,7 @@ public final class WebAuthBridge {
             node.put("id", id);
             node.put("label", descriptor.displayName());
             node.put("vendor", normalize(descriptor.vendorId()));
+            node.put("category", "llm");
             node.put("kind", kind);
             if (oauthId != null) {
                 node.put("oauthProvider", oauthId);
@@ -257,6 +365,9 @@ public final class WebAuthBridge {
             }
             node.put("supportsApiKey", supportsApiKey);
             node.put("interactiveLogin", hasOAuth);
+            if (oauthId != null) {
+                appendClientRegistration(node, oauthId, clientSettings);
+            }
             ArrayNode credsArray = node.putArray("credentials");
             appendCredentials(credsArray, byProvider.getOrDefault(id, List.of()), activeDirect);
             if (oauthId != null && !oauthId.equals(id)) {
@@ -264,7 +375,7 @@ public final class WebAuthBridge {
             }
         }
 
-        // 4. Remaining built-in OAuth flows not tied to a direct chat provider above (e.g. github-copilot)
+        // 4. Remaining built-in OAuth flows (e.g. github-copilot for LLM; google/microsoft/notion/reddit/atlassian/slack for integrations)
         List<OAuthProviderFlow> remainingFlows = registry.flows().stream()
                 .sorted(Comparator.comparing(OAuthProviderFlow::providerId))
                 .toList();
@@ -273,13 +384,16 @@ public final class WebAuthBridge {
             if (!emitted.add(id)) {
                 continue;
             }
+            boolean isIntegration = INTEGRATION_OAUTH_PROVIDERS.contains(id);
+            boolean supportsStaticToken = flow.supportsApiKey() || INTEGRATION_STATIC_TOKEN_PROVIDERS.contains(id);
             List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
             String active = store.activeCredentialName(id);
             ObjectNode node = providers.addObject();
             node.put("id", id);
-            node.put("label", ChatProviderRegistry.label(id));
+            node.put("label", integrationLabel(id, ChatProviderRegistry.label(id)));
             node.put("vendor", normalize(flow.userFacingProviderId()));
-            node.put("kind", flow.supportsApiKey() ? "oauth+api-key" : "oauth");
+            node.put("category", isIntegration ? "integration" : "llm");
+            node.put("kind", supportsStaticToken ? "oauth+api-key" : "oauth");
             node.put("oauthProvider", id);
             node.put("connected", !creds.isEmpty());
             if (active != null && !active.isBlank()) {
@@ -291,9 +405,76 @@ public final class WebAuthBridge {
                     + (active != null ? " (active: " + active + ")" : ""));
             ArrayNode methods = node.putArray("loginMethods");
             flow.loginMethods().forEach(m -> methods.add(m.id()));
-            node.put("supportsApiKey", flow.supportsApiKey());
+            node.put("supportsApiKey", supportsStaticToken);
+            String tokenLabel = integrationTokenLabel(id);
+            if (supportsStaticToken && tokenLabel != null) {
+                node.put("apiKeyLabel", tokenLabel);
+            }
             node.put("interactiveLogin", true);
+            appendClientRegistration(node, id, clientSettings);
             appendCredentials(node.putArray("credentials"), creds, active);
+        }
+
+        // 5. Local static-token external integrations (Discord bot token, Email IMAP app password)
+        for (String id : INTEGRATION_TOKEN_ONLY_PROVIDERS) {
+            if (!emitted.add(id)) {
+                continue;
+            }
+            List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
+            String active = store.activeCredentialName(id);
+            ObjectNode node = providers.addObject();
+            node.put("id", id);
+            node.put("label", integrationLabel(id, id));
+            node.put("vendor", id);
+            node.put("category", "integration");
+            node.put("kind", "api-key");
+            node.put("connected", !creds.isEmpty());
+            if (active != null && !active.isBlank()) {
+                node.put("activeAccount", active);
+            }
+            node.put("statusText", creds.isEmpty()
+                    ? "No token configured"
+                    : creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
+                    + (active != null ? " (active: " + active + ")" : ""));
+            node.putArray("loginMethods");
+            node.put("supportsApiKey", true);
+            String tokenLabel = integrationTokenLabel(id);
+            if (tokenLabel != null) {
+                node.put("apiKeyLabel", tokenLabel);
+            }
+            node.put("interactiveLogin", false);
+            appendCredentials(node.putArray("credentials"), creds, active);
+        }
+
+        // 6. Local named ERP connections (non-secret status only)
+        ArrayNode erpTypes = root.putArray("erpSourceTypes");
+        ArrayNode erpConnections = root.putArray("erpConnections");
+        for (String type : ErpSourceConfiguration.TYPES.stream().sorted().toList()) {
+            erpTypes.add(type);
+            for (CredentialStore.CredentialInfo info : store.list(ErpConnectionCredentials.provider(type))) {
+                ObjectNode entry = erpConnections.addObject();
+                entry.put("sourceType", type);
+                entry.put("name", info.credentialName());
+                try {
+                    Map<String, Object> statusMap = ErpConnectionCredentials.status(store, type, info.credentialName());
+                    entry.put("serviceRoot", String.valueOf(statusMap.getOrDefault("serviceRoot", "")));
+                    entry.put("tenant", String.valueOf(statusMap.getOrDefault("tenant", "")));
+                    entry.put("username", String.valueOf(statusMap.getOrDefault("username", "")));
+                    entry.put("authMode", String.valueOf(statusMap.getOrDefault("authMode", "")));
+                    Object exp = statusMap.get("expiresAt");
+                    entry.put("expiresAt", exp instanceof Number n ? n.longValue() : 0L);
+                    entry.put("expired", Boolean.TRUE.equals(statusMap.get("expired")));
+                } catch (IOException unreadable) {
+                    entry.put("error", unreadable.getMessage());
+                }
+            }
+        }
+
+        // 7. Local Obsidian vault profiles (non-secret config only)
+        if (obsidianVaults != null) {
+            root.set("obsidianVaults", obsidianVaults.toJsonArray());
+        } else {
+            root.putArray("obsidianVaults");
         }
 
         return root;
@@ -303,6 +484,20 @@ public final class WebAuthBridge {
             JsonNode request,
             CredentialStore store,
             OAuthProviderRegistry registry) throws IOException {
+        return handleAction(
+                request,
+                store,
+                registry,
+                OAuthClientSettings.create(),
+                ObsidianVaultRegistry.create(store));
+    }
+
+    static ObjectNode handleAction(
+            JsonNode request,
+            CredentialStore store,
+            OAuthProviderRegistry registry,
+            OAuthClientSettings clientSettings,
+            ObsidianVaultRegistry obsidianVaults) throws IOException {
         if (request == null || !request.isObject()) {
             return errorNode("Expected JSON object request.");
         }
@@ -314,6 +509,12 @@ public final class WebAuthBridge {
             case "api-key" -> saveApiKey(request, store);
             case "switch" -> switchCredential(request, store);
             case "logout" -> logoutCredential(request, store, registry);
+            case "client-set" -> saveClientRegistration(request, clientSettings);
+            case "client-remove" -> removeClientRegistration(request, clientSettings);
+            case "erp-save" -> saveErpConnection(request, store);
+            case "erp-remove" -> removeErpConnection(request, store);
+            case "obsidian-save" -> saveObsidianVault(request, obsidianVaults);
+            case "obsidian-remove" -> removeObsidianVault(request, obsidianVaults);
             default -> errorNode("Unsupported auth action: " + action);
         };
     }
@@ -401,11 +602,170 @@ public final class WebAuthBridge {
         return out;
     }
 
+    private static ObjectNode saveClientRegistration(JsonNode request, OAuthClientSettings settings) throws IOException {
+        String provider = normalize(text(request, "provider"));
+        if (provider.isEmpty()) {
+            return errorNode("Provider is required.");
+        }
+        String clientId = text(request, "clientId");
+        String clientSecret = text(request, "clientSecret");
+        String tenantId = text(request, "tenantId");
+        OAuthClientSettings effective = settings != null ? settings : OAuthClientSettings.create();
+        OAuthClientSettings.ClientCredentials existing = effective.read(provider);
+        String finalId = (clientId != null && !clientId.isBlank())
+                ? clientId.trim()
+                : (existing != null ? existing.clientId() : null);
+        String finalSecret = (clientSecret != null && !clientSecret.isBlank())
+                ? clientSecret.trim()
+                : (existing != null ? existing.clientSecret() : null);
+        String finalTenant = (tenantId != null && !tenantId.isBlank())
+                ? tenantId.trim()
+                : (existing != null ? existing.tenantId() : null);
+        if ((finalId == null || finalId.isBlank()) && (finalSecret == null || finalSecret.isBlank())) {
+            return errorNode("At least one of clientId or clientSecret is required.");
+        }
+        effective.put(provider, new OAuthClientSettings.ClientCredentials(finalId, finalSecret, finalTenant));
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("provider", provider);
+        out.put("message", "Saved OAuth application registration for " + provider + ".");
+        return out;
+    }
+
+    private static ObjectNode removeClientRegistration(JsonNode request, OAuthClientSettings settings) throws IOException {
+        String provider = normalize(text(request, "provider"));
+        if (provider.isEmpty()) {
+            return errorNode("Provider is required.");
+        }
+        OAuthClientSettings effective = settings != null ? settings : OAuthClientSettings.create();
+        boolean removed = effective.remove(provider);
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("provider", provider);
+        out.put("removed", removed);
+        out.put("message", removed
+                ? "Removed OAuth application registration for " + provider + "."
+                : "No OAuth application registration stored for " + provider + ".");
+        return out;
+    }
+
+    private static ObjectNode saveErpConnection(JsonNode request, CredentialStore store) throws IOException {
+        String sourceType = text(request, "sourceType");
+        String name = text(request, "name");
+        String serviceRoot = text(request, "serviceRoot");
+        String tenant = text(request, "tenant");
+        String username = text(request, "username");
+        String secret = text(request, "secret");
+        long expiresAt = request.path("expiresAt").asLong(0L);
+        if (sourceType == null || sourceType.isBlank() || name == null || name.isBlank()
+                || serviceRoot == null || serviceRoot.isBlank()) {
+            return errorNode("ERP connection requires sourceType, name, and serviceRoot.");
+        }
+        try {
+            ErpConnectionCredentials.save(
+                    store,
+                    sourceType.trim().toUpperCase(Locale.ROOT),
+                    name.trim(),
+                    serviceRoot.trim(),
+                    tenant,
+                    username,
+                    secret,
+                    expiresAt);
+        } catch (IllegalArgumentException invalid) {
+            return errorNode(invalid.getMessage());
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("sourceType", sourceType.trim().toUpperCase(Locale.ROOT));
+        out.put("name", name.trim());
+        out.put("message", "Saved ERP connection '" + name.trim() + "' (" + sourceType.trim().toUpperCase(Locale.ROOT) + ").");
+        return out;
+    }
+
+    private static ObjectNode removeErpConnection(JsonNode request, CredentialStore store) throws IOException {
+        String sourceType = text(request, "sourceType");
+        String name = text(request, "name");
+        if (sourceType == null || sourceType.isBlank() || name == null || name.isBlank()) {
+            return errorNode("ERP removal requires sourceType and name.");
+        }
+        String normalizedType = sourceType.trim().toUpperCase(Locale.ROOT);
+        boolean removed;
+        try {
+            removed = store.deleteCredential(ErpConnectionCredentials.provider(normalizedType), name.trim());
+        } catch (IllegalArgumentException invalid) {
+            return errorNode(invalid.getMessage());
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("sourceType", normalizedType);
+        out.put("name", name.trim());
+        out.put("removed", removed);
+        out.put("message", removed
+                ? "Removed ERP connection '" + name.trim() + "' (" + normalizedType + ")."
+                : "No ERP connection named '" + name.trim() + "' for " + normalizedType + ".");
+        return out;
+    }
+
+    private static ObjectNode saveObsidianVault(JsonNode request, ObsidianVaultRegistry vaults) throws IOException {
+        ObsidianVaultRegistry effective = vaults != null ? vaults : ObsidianVaultRegistry.create(CredentialStore.create());
+        String name = text(request, "name");
+        String vaultPath = text(request, "vaultPath");
+        String restApiUrl = text(request, "restApiUrl");
+        String restApiToken = text(request, "restApiToken");
+        Boolean enabled = request.has("enabled") && !request.get("enabled").isNull()
+                ? request.get("enabled").asBoolean() : null;
+        Boolean autoWatch = request.has("autoWatch") && !request.get("autoWatch").isNull()
+                ? request.get("autoWatch").asBoolean() : null;
+        Integer syncIntervalMinutes = request.has("syncIntervalMinutes") && !request.get("syncIntervalMinutes").isNull()
+                ? request.get("syncIntervalMinutes").asInt() : null;
+        ObsidianVaultRegistry.VaultProfile saved;
+        try {
+            saved = effective.save(name, vaultPath, restApiUrl, restApiToken, enabled, autoWatch, syncIntervalMinutes);
+        } catch (IllegalArgumentException invalid) {
+            return errorNode(invalid.getMessage());
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("name", saved.name());
+        out.set("vault", ObsidianVaultRegistry.toJson(saved));
+        out.put("message", "Saved Obsidian vault '" + saved.name() + "'.");
+        return out;
+    }
+
+    private static ObjectNode removeObsidianVault(JsonNode request, ObsidianVaultRegistry vaults) throws IOException {
+        ObsidianVaultRegistry effective = vaults != null ? vaults : ObsidianVaultRegistry.create(CredentialStore.create());
+        String name = text(request, "name");
+        boolean removed;
+        try {
+            removed = effective.remove(name);
+        } catch (IllegalArgumentException invalid) {
+            return errorNode(invalid.getMessage());
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("name", name == null ? "" : name.trim());
+        out.put("removed", removed);
+        out.put("message", removed
+                ? "Removed Obsidian vault '" + name.trim() + "'."
+                : "No Obsidian vault named '" + (name == null ? "" : name.trim()) + "'.");
+        return out;
+    }
+
     static int runInteractiveLogin(
             BufferedReader reader,
             PrintWriter writer,
             CredentialStore store,
             OAuthProviderRegistry registry,
+            NativeProbes probes) {
+        return runInteractiveLogin(reader, writer, store, registry, OAuthClientSettings.create(), probes);
+    }
+
+    static int runInteractiveLogin(
+            BufferedReader reader,
+            PrintWriter writer,
+            CredentialStore store,
+            OAuthProviderRegistry registry,
+            OAuthClientSettings clientSettings,
             NativeProbes probes) {
         WebJsonInteraction interaction = new WebJsonInteraction(reader, writer);
         try {
@@ -447,7 +807,8 @@ public final class WebAuthBridge {
                 return 2;
             }
 
-            AuthCommand.LoginCommand.ensureClientRegistration(registry, oauthProvider);
+            AuthCommand.LoginCommand.ensureClientRegistration(
+                    registry, oauthProvider, interaction, clientSettings);
             OAuthCredentialManager manager = new OAuthCredentialManager(store, registry);
             OAuthProviderFlow.LoginOptions options = new OAuthProviderFlow.LoginOptions(
                     method,
@@ -477,6 +838,10 @@ public final class WebAuthBridge {
             interaction.done(false, 130, null, "Sign-in interrupted.");
             return 130;
         } catch (Exception e) {
+            if (e.getCause() instanceof CancelledException) {
+                interaction.done(false, 130, null, "Sign-in cancelled.");
+                return 130;
+            }
             interaction.done(false, 1, null, "Sign-in failed: " + messageOf(e));
             return 1;
         }
@@ -586,6 +951,83 @@ public final class WebAuthBridge {
             if (message != null && !message.isBlank()) event.put("message", message);
             emit(event);
         }
+    }
+
+    private static void appendClientRegistration(
+            ObjectNode providerNode,
+            String providerId,
+            OAuthClientSettings settings) {
+        AuthCommand.LoginCommand.ClientRequirement requirement =
+                AuthCommand.LoginCommand.ClientRequirement.forProvider(providerId);
+        if (requirement == AuthCommand.LoginCommand.ClientRequirement.NONE) {
+            return;
+        }
+        OAuthClientSettings effective = settings != null ? settings : OAuthClientSettings.create();
+        OAuthClientSettings.ClientCredentials stored = null;
+        try {
+            stored = effective.read(providerId);
+        } catch (IOException ignored) {
+            stored = null;
+        }
+        String source = requirement.source(providerId, effective);
+        ObjectNode reg = providerNode.putObject("clientRegistration");
+        reg.put("configured", !"none".equals(source));
+        reg.put("source", source);
+        reg.put("requiresClientId", requirement.clientId());
+        reg.put("requiresClientSecret", requirement.clientSecret());
+        reg.put("requiresTenantId", requirement.tenantId());
+        reg.put("hasClientSecret", stored != null && stored.clientSecret() != null && !stored.clientSecret().isBlank());
+        if (stored != null && stored.clientId() != null && !stored.clientId().isBlank()) {
+            reg.put("clientIdPreview", maskClientId(stored.clientId()));
+        }
+        if (stored != null && stored.tenantId() != null && !stored.tenantId().isBlank()) {
+            reg.put("tenantId", stored.tenantId());
+        }
+        String hint = requirement.setupHint();
+        if (hint != null && !hint.isBlank()) {
+            reg.put("setupHint", hint);
+        }
+        String redirectUri = AuthCommand.LoginCommand.ClientRequirement.redirectUriFor(providerId);
+        if (redirectUri != null && !redirectUri.isBlank()) {
+            reg.put("redirectUri", redirectUri);
+        }
+        String envVar = AuthCommand.LoginCommand.ClientRequirement.envVarForClientId(providerId);
+        if (envVar != null && !envVar.isBlank()) {
+            reg.put("envVar", envVar);
+        }
+    }
+
+    private static String maskClientId(String clientId) {
+        String trimmed = clientId.trim();
+        if (trimmed.length() <= 8) {
+            return trimmed.substring(0, Math.min(2, trimmed.length())) + "...";
+        }
+        return trimmed.substring(0, 4) + "..." + trimmed.substring(trimmed.length() - 4);
+    }
+
+    private static String integrationLabel(String providerId, String fallback) {
+        return switch (providerId) {
+            case "google" -> "Google (Gmail / Drive / Docs)";
+            case "microsoft" -> "Microsoft (OneDrive / Outlook)";
+            case "notion" -> "Notion";
+            case "reddit" -> "Reddit";
+            case "atlassian" -> "Atlassian (Jira / Confluence)";
+            case "slack" -> "Slack";
+            case "discord" -> "Discord (Bot Token)";
+            case "email" -> "Email (IMAP / App Password)";
+            default -> fallback;
+        };
+    }
+
+    private static String integrationTokenLabel(String providerId) {
+        return switch (providerId) {
+            case "notion" -> "Internal Integration Token (ntn_... / secret_...)";
+            case "atlassian" -> "Atlassian API Token";
+            case "slack" -> "Slack Bot / User Token (xoxb-... / xoxp-...)";
+            case "discord" -> "Discord Bot Token";
+            case "email" -> "IMAP / Mail App Password";
+            default -> null;
+        };
     }
 
     private static void appendCredentials(

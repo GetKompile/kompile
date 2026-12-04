@@ -17,7 +17,17 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.common.mcp.McpSseClient;
+import ai.kompile.cli.main.auth.AuthCommand;
+import ai.kompile.cli.main.auth.CredentialStore;
+import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
+import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
+import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
+import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
+import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
+import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
+import ai.kompile.source.erp.ErpSourceConfiguration;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRunController;
 import ai.kompile.cli.main.chat.crawl.CrawlRunStore;
@@ -84,6 +94,7 @@ import java.io.BufferedReader;
 import java.io.Console;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -486,6 +497,11 @@ public class ChatCommandRouter {
             case "/sources":
             case "/source":
                 handleSources(rest);
+                return true;
+
+            case "/integrations":
+            case "/integration":
+                handleIntegrations(rest);
                 return true;
 
             case "/extension":
@@ -4704,6 +4720,168 @@ public class ChatCommandRouter {
             System.out.println(result.getOutput() == null ? "" : result.getOutput());
         } catch (ToolExecutionException e) {
             System.out.println(renderer.yellow("  sources failed: " + e.getMessage()));
+        }
+    }
+
+    private void handleIntegrations(String rest) {
+        IntegrationsTool.Command parsed = IntegrationsTool.parseCommand(rest);
+        if (parsed.interactiveAuth()) {
+            runInteractiveIntegrationAuth(parsed.interactiveAction(), parsed.interactiveTarget());
+            return;
+        }
+        if (!parsed.runs()) {
+            boolean help = IntegrationsTool.COMMAND_HELP.equals(parsed.message());
+            System.out.println(help ? parsed.message() : renderer.yellow("  " + parsed.message()));
+            return;
+        }
+        try {
+            var tool = new IntegrationsTool();
+            Path workDir = repl.getWorkingDirectory();
+            ToolContext context = new ToolContext(sessionId, chatAgent(), permissionService, workDir, toolRegistry);
+            ToolResult result = tool.execute(parsed.params(), context);
+            String title = result.getTitle() == null || result.getTitle().isEmpty() ? "integrations" : result.getTitle();
+            System.out.println(result.isError() ? renderer.yellow("  " + title) : renderer.cyan("  " + title));
+            System.out.println(result.getOutput() == null ? "" : result.getOutput());
+        } catch (ToolExecutionException e) {
+            System.out.println(renderer.yellow("  integrations failed: " + e.getMessage()));
+        }
+    }
+
+    private void runInteractiveIntegrationAuth(String action, String target) {
+        Console console = System.console();
+        BufferedReader fallback = console == null ? new BufferedReader(new InputStreamReader(System.in)) : null;
+        try {
+            switch (action) {
+                case "client" -> {
+                    String provider = target.trim().toLowerCase(Locale.ROOT);
+                    AuthCommand.LoginCommand.ClientRequirement req =
+                            AuthCommand.LoginCommand.ClientRequirement.forProvider(provider);
+                    if (req == AuthCommand.LoginCommand.ClientRequirement.NONE) {
+                        System.out.println(renderer.yellow("  Provider '" + provider
+                                + "' does not use an OAuth client registration."));
+                        return;
+                    }
+                    System.out.println(renderer.cyan("  OAuth App Registration for " + provider));
+                    if (!req.setupHint().isBlank()) {
+                        System.out.println(renderer.dim("  " + req.setupHint()));
+                    }
+                    String redirectUri = AuthCommand.LoginCommand.ClientRequirement.redirectUriFor(provider);
+                    if (redirectUri != null) {
+                        System.out.println(renderer.dim("  Redirect URI: " + redirectUri));
+                    }
+                    String clientId = req.clientId() ? promptLine(console, fallback, "  Client ID: ", "") : null;
+                    String clientSecret = req.clientSecret() ? promptSecret(console, fallback, "  Client Secret: ") : null;
+                    String tenantId = req.tenantId() ? promptLine(console, fallback, "  Tenant ID [common]: ", "") : null;
+                    if ((clientId == null || clientId.isBlank()) && (clientSecret == null || clientSecret.isBlank())) {
+                        System.out.println(renderer.yellow("  Cancelled — nothing saved."));
+                        return;
+                    }
+                    OAuthClientSettings settings = OAuthClientSettings.create();
+                    settings.put(provider, new OAuthClientSettings.ClientCredentials(
+                            clientId == null || clientId.isBlank() ? null : clientId.trim(),
+                            clientSecret == null || clientSecret.isBlank() ? null : clientSecret.trim(),
+                            tenantId == null || tenantId.isBlank() ? null : tenantId.trim()));
+                    System.out.println(renderer.cyan("  Saved OAuth app registration for " + provider
+                            + " to " + settings.getSettingsPath()));
+                }
+                case "login" -> {
+                    String provider = target.trim().toLowerCase(Locale.ROOT);
+                    OAuthProviderRegistry registry = new OAuthProviderRegistry();
+                    if (registry.find(provider).isEmpty()) {
+                        System.out.println(renderer.yellow("  No built-in OAuth flow for '" + provider
+                                + "'. Use /integrations token " + provider + " for static tokens."));
+                        return;
+                    }
+                    OAuthProviderFlow.Interaction interaction = new OAuthProviderFlow.Interaction() {
+                        @Override
+                        public void info(String message) {
+                            System.out.println(renderer.dim("  " + message));
+                        }
+
+                        @Override
+                        public void authorizationUrl(URI url, String instructions) {
+                            if (instructions != null && !instructions.isBlank()) {
+                                System.out.println(renderer.cyan("  " + instructions));
+                            }
+                            System.out.println("  Open: " + url);
+                        }
+
+                        @Override
+                        public void deviceCode(String userCode, URI verificationUri,
+                                               Integer intervalSeconds, Integer expiresInSeconds) {
+                            System.out.println(renderer.cyan("  Open: " + verificationUri));
+                            System.out.println(renderer.cyan("  Code: " + userCode));
+                        }
+
+                        @Override
+                        public String prompt(String message) throws IOException {
+                            return promptLine(console, fallback, "  " + message, "");
+                        }
+
+                        @Override
+                        public String secret(String message) throws IOException {
+                            return promptSecret(console, fallback, "  " + message);
+                        }
+                    };
+                    AuthCommand.LoginCommand.ClientRequirement req =
+                            AuthCommand.LoginCommand.ClientRequirement.forProvider(provider);
+                    OAuthClientSettings clientSettings = OAuthClientSettings.create();
+                    if (req != AuthCommand.LoginCommand.ClientRequirement.NONE
+                            && !req.satisfied(provider, clientSettings)) {
+                        runInteractiveIntegrationAuth("client", provider);
+                    }
+                    CredentialStore store = CredentialStore.create();
+                    OAuthCredentialManager manager = new OAuthCredentialManager(store, registry);
+                    ManagedCredential cred = manager.login(
+                            provider, null, true,
+                            new OAuthProviderFlow.LoginOptions(null, false, null, null),
+                            interaction);
+                    String savedName = store.credentialName(provider, cred);
+                    store.switchCredential(provider, savedName, true);
+                    System.out.println(renderer.cyan("  Signed in to " + provider + " as '" + savedName + "' (active)."));
+                }
+                case "token" -> {
+                    String provider = target.trim().toLowerCase(Locale.ROOT);
+                    String label = promptLine(console, fallback, "  Credential label [default]: ", "default");
+                    String secret = promptSecret(console, fallback, "  Token / app password for " + provider + ": ");
+                    if (secret == null || secret.isBlank()) {
+                        System.out.println(renderer.yellow("  Cancelled — empty token."));
+                        return;
+                    }
+                    CredentialStore.create().putApiKey(provider, label, secret.trim(), true);
+                    System.out.println(renderer.cyan("  Saved local credential '" + label + "' for " + provider + " (active)."));
+                }
+                case "obsidian-token" -> {
+                    String vaultName = target.trim();
+                    String token = promptSecret(console, fallback, "  Obsidian Local REST API token for '" + vaultName + "': ");
+                    if (token == null || token.isBlank()) {
+                        System.out.println(renderer.yellow("  Cancelled — empty token."));
+                        return;
+                    }
+                    CredentialStore.create().putApiKey(ObsidianVaultRegistry.REST_TOKEN_PROVIDER, vaultName, token.trim(), false);
+                    System.out.println(renderer.cyan("  Saved Obsidian REST API token for vault '" + vaultName + "'."));
+                }
+                case "erp" -> {
+                    System.out.println(renderer.cyan("  ERP Connection Setup (stored locally in CredentialStore)"));
+                    System.out.println(renderer.dim("  Types: "
+                            + String.join(", ", ErpSourceConfiguration.TYPES.stream().sorted().toList())));
+                    String type = promptLine(console, fallback, "  Source type: ", "").toUpperCase(Locale.ROOT);
+                    String name = promptLine(console, fallback, "  Connection name: ", target == null ? "" : target);
+                    String root = promptLine(console, fallback, "  HTTPS service root: ", "");
+                    String tenant = promptLine(console, fallback, "  Tenant (optional; required for INFOR_MONGOOSE): ", "");
+                    String username = promptLine(console, fallback, "  Basic username (blank for bearer token): ", "");
+                    String secret = promptSecret(console, fallback, "  Password or bearer token: ");
+                    ErpConnectionCredentials.save(CredentialStore.create(), type, name, root, tenant, username, secret, 0L);
+                    System.out.println(renderer.cyan("  Saved ERP connection '" + name + "' (" + type
+                            + "). Use properties.connectionName in crawl_documents."));
+                }
+                default -> System.out.println(renderer.yellow("  Unsupported interactive integration action: " + action));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            System.out.println(renderer.yellow("  Integration sign-in interrupted."));
+        } catch (Exception e) {
+            System.out.println(renderer.yellow("  Integration setup failed: " + e.getMessage()));
         }
     }
 

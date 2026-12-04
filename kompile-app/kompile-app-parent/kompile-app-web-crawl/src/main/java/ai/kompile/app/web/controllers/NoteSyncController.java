@@ -24,6 +24,7 @@ import ai.kompile.app.sync.dto.SyncRunResponse;
 import ai.kompile.app.sync.repository.NoteSyncRecordRepository;
 import ai.kompile.app.sync.service.NoteSyncConnectionService;
 import ai.kompile.app.sync.service.NoteSyncConnectionService.SyncAlreadyRunningException;
+import ai.kompile.app.sync.service.NoteSyncEngine;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -46,6 +47,9 @@ public class NoteSyncController {
 
     @Autowired
     private NoteSyncRecordRepository syncRecordRepository;
+
+    @Autowired(required = false)
+    private NoteSyncEngine noteSyncEngine;
 
     // ── Connection CRUD ──────────────────────────────────────────────────
 
@@ -145,16 +149,27 @@ public class NoteSyncController {
             @PathVariable Long connectionId,
             @PathVariable Long recordId,
             @RequestBody Map<String, String> body) {
-        String resolution = body.getOrDefault("resolution", "KEEP_BOTH");
+        String resolution = body == null ? "KEEP_BOTH" : body.getOrDefault("resolution", "KEEP_BOTH");
+        if (noteSyncEngine != null) {
+            try {
+                String applied = noteSyncEngine.resolveConflict(connectionId, recordId, resolution);
+                return ResponseEntity.ok(Map.of("resolved", true, "resolution", applied));
+            } catch (IllegalStateException e) {
+                return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            }
+        }
+
         NoteSyncRecord record = syncRecordRepository.findById(recordId)
                 .orElseThrow(() -> new IllegalArgumentException("Record not found: " + recordId));
-
+        if (record.getConnectionId() != null && !record.getConnectionId().equals(connectionId)) {
+            throw new IllegalArgumentException(
+                    "Record " + recordId + " does not belong to connection " + connectionId);
+        }
         if (!"CONFLICT".equals(record.getStatus())) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Record is not in CONFLICT status"));
         }
 
-        // Mark as resolved
         record.setStatus("SYNCED");
         record.setErrorMessage(null);
         syncRecordRepository.save(record);

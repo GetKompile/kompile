@@ -17,10 +17,25 @@ export interface AuthCredentialInfo {
   active: boolean;
 }
 
+export interface AuthClientRegistration {
+  configured: boolean;
+  source: 'store' | 'env' | 'none' | string;
+  requiresClientId: boolean;
+  requiresClientSecret: boolean;
+  requiresTenantId: boolean;
+  hasClientSecret?: boolean;
+  clientIdPreview?: string;
+  tenantId?: string;
+  setupHint?: string;
+  redirectUri?: string;
+  envVar?: string;
+}
+
 export interface AuthProviderStatus {
   id: string;
   label: string;
   vendor: string;
+  category?: 'llm' | 'integration' | string;
   kind: 'native' | 'oauth' | 'api-key' | 'oauth+api-key' | string;
   oauthProvider?: string;
   connected: boolean;
@@ -29,13 +44,63 @@ export interface AuthProviderStatus {
   statusText: string;
   loginMethods: string[];
   supportsApiKey: boolean;
+  apiKeyLabel?: string;
   interactiveLogin: boolean;
+  clientRegistration?: AuthClientRegistration;
   credentials: AuthCredentialInfo[];
+}
+
+export interface ErpConnectionStatus {
+  sourceType: string;
+  name: string;
+  serviceRoot?: string;
+  tenant?: string;
+  username?: string;
+  authMode?: string;
+  expiresAt?: number;
+  expired?: boolean;
+  error?: string;
+}
+
+export interface ObsidianVaultStatus {
+  name: string;
+  vaultPath: string;
+  restApiUrl: string;
+  enabled: boolean;
+  autoWatch: boolean;
+  syncIntervalMinutes: number;
+  hasRestApiToken: boolean;
+  vaultPathExists?: boolean;
+}
+
+export interface NoteSyncServerConfig {
+  obsidianEnabled?: boolean;
+  obsidianFileWatchEnabled?: boolean;
+  notionEnabled?: boolean;
+  schedulerEnabled?: boolean;
+  schedulerCheckIntervalMs?: number;
+}
+
+export interface NoteSyncConnectionSummary {
+  id: number;
+  provider?: string;
+  externalScope?: string;
+  direction?: string;
+  enabled?: boolean;
+  status?: string;
+}
+
+export interface NoteSyncConnectionsResponse {
+  ok?: boolean;
+  items?: NoteSyncConnectionSummary[];
 }
 
 export interface AuthStatusResponse {
   ok: boolean;
   providers: AuthProviderStatus[];
+  erpSourceTypes?: string[];
+  erpConnections?: ErpConnectionStatus[];
+  obsidianVaults?: ObsidianVaultStatus[];
   error?: string;
 }
 
@@ -79,6 +144,7 @@ export interface AuthActionResponse {
 @Injectable({ providedIn: 'root' })
 export class HarnessAuthService extends BaseService {
   private readonly url = `${this.backendUrl}/agents/chat/auth`;
+  private readonly integrationsUrl = `${this.backendUrl}/agents/chat/integrations`;
 
   constructor(private readonly http: HttpClient) {
     super();
@@ -132,5 +198,107 @@ export class HarnessAuthService extends BaseService {
 
   cancelLogin(flowId: string): Observable<AuthLoginFlowSnapshot> {
     return this.http.post<AuthLoginFlowSnapshot>(`${this.url}/login/${encodeURIComponent(flowId)}/cancel`, {});
+  }
+
+  saveClientRegistration(options: {
+    provider: string;
+    clientId?: string;
+    clientSecret?: string;
+    tenantId?: string;
+  }): Observable<AuthActionResponse> {
+    return this.http.post<AuthActionResponse>(`${this.url}/client`, {
+      provider: options.provider,
+      clientId: options.clientId?.trim() || null,
+      clientSecret: options.clientSecret?.trim() || null,
+      tenantId: options.tenantId?.trim() || null
+    });
+  }
+
+  removeClientRegistration(provider: string): Observable<AuthActionResponse> {
+    return this.http.post<AuthActionResponse>(`${this.url}/client/remove`, { provider });
+  }
+
+  saveErpConnection(options: {
+    sourceType: string;
+    name: string;
+    serviceRoot: string;
+    tenant?: string;
+    username?: string;
+    secret: string;
+    expiresAt?: number;
+  }): Observable<AuthActionResponse> {
+    return this.http.post<AuthActionResponse>(`${this.url}/erp`, {
+      sourceType: options.sourceType,
+      name: options.name.trim(),
+      serviceRoot: options.serviceRoot.trim(),
+      tenant: options.tenant?.trim() || null,
+      username: options.username?.trim() || null,
+      secret: options.secret,
+      expiresAt: options.expiresAt || null
+    });
+  }
+
+  removeErpConnection(sourceType: string, name: string): Observable<AuthActionResponse> {
+    return this.http.post<AuthActionResponse>(`${this.url}/erp/remove`, { sourceType, name });
+  }
+
+  saveObsidianVault(options: {
+    name: string;
+    vaultPath?: string;
+    restApiUrl?: string;
+    restApiToken?: string;
+    enabled?: boolean;
+    autoWatch?: boolean;
+    syncIntervalMinutes?: number;
+  }): Observable<AuthActionResponse> {
+    return this.http.post<AuthActionResponse>(`${this.url}/obsidian`, {
+      name: options.name.trim(),
+      vaultPath: options.vaultPath?.trim() || null,
+      restApiUrl: options.restApiUrl?.trim() || null,
+      restApiToken: options.restApiToken?.trim() || null,
+      enabled: options.enabled ?? true,
+      autoWatch: options.autoWatch ?? true,
+      syncIntervalMinutes: options.syncIntervalMinutes ?? 15
+    });
+  }
+
+  removeObsidianVault(name: string): Observable<AuthActionResponse> {
+    return this.http.post<AuthActionResponse>(`${this.url}/obsidian/remove`, { name });
+  }
+
+  getNoteSyncConfig(): Observable<NoteSyncServerConfig> {
+    return this.http.get<NoteSyncServerConfig>(`${this.integrationsUrl}/sync-config`);
+  }
+
+  updateNoteSyncConfig(patch: NoteSyncServerConfig): Observable<NoteSyncServerConfig> {
+    return this.http.put<NoteSyncServerConfig>(`${this.integrationsUrl}/sync-config`, patch);
+  }
+
+  listNoteSyncConnections(factSheetId: number): Observable<NoteSyncConnectionsResponse> {
+    return this.http.get<NoteSyncConnectionsResponse>(
+      `${this.integrationsUrl}/sync-connections`,
+      { params: { factSheetId: String(factSheetId) } }
+    );
+  }
+
+  testNoteSyncConnection(connectionId: number): Observable<Record<string, unknown>> {
+    return this.http.post<Record<string, unknown>>(
+      `${this.integrationsUrl}/sync-connections/${encodeURIComponent(String(connectionId))}/test`,
+      {}
+    );
+  }
+
+  pullNoteSyncConnection(connectionId: number): Observable<Record<string, unknown>> {
+    return this.http.post<Record<string, unknown>>(
+      `${this.integrationsUrl}/sync-connections/${encodeURIComponent(String(connectionId))}/pull`,
+      {}
+    );
+  }
+
+  triggerNoteSyncConnection(connectionId: number): Observable<Record<string, unknown>> {
+    return this.http.post<Record<string, unknown>>(
+      `${this.integrationsUrl}/sync-connections/${encodeURIComponent(String(connectionId))}/sync`,
+      {}
+    );
   }
 }
