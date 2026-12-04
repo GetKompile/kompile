@@ -338,3 +338,51 @@ h3,
 .kompile-install-sublinks a:hover {
   text-decoration: underline;
 }
+
+/* Auto-linked MCP tool references across docs */
+.vp-doc a.mcp-tool-link {
+  text-decoration: none;
+  border-bottom: 1px dotted rgba(37, 99, 235, 0.45);
+  transition: border-color 0.15s ease;
+}
+
+.vp-doc a.mcp-tool-link code {
+  color: var(--vp-c-brand-1);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.vp-doc a.mcp-tool-link:hover {
+  border-bottom-color: var(--vp-c-brand-1);
+  text-decoration: none;
+}
+
+.vp-doc a.mcp-tool-link:hover code {
+  background-color: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-2);
+}
+
+.dark .vp-doc a.mcp-tool-link {
+  border-bottom-color: rgba(96, 165, 250, 0.45);
+}
+
+.dark .vp-doc a.mcp-tool-link:hover code {
+  color: #93C5FD;
+}
+
+/* Tool Catalog target anchors in /mcp/tools */
+.mcp-tool-anchor {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  scroll-margin-top: 96px;
+}
+
+.vp-doc tr:has(.mcp-tool-anchor:target) {
+  background-color: var(--vp-c-brand-soft);
+  transition: background-color 0.25s ease;
+}
+
+.vp-doc .mcp-tool-anchor:target + code {
+  color: var(--vp-c-brand-1);
+  box-shadow: 0 0 0 2px var(--vp-c-brand-1);
+}
