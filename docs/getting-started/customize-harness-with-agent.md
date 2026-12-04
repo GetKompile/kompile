@@ -42,13 +42,15 @@ You can also ask about a single subsystem (`section`: `install`, `harnesses`, `a
 
 ---
 
-## Step 2 — Tune Core Harness Settings (Subagents, Judge, Compaction & Process Limits)
+## Step 2 — Subagent Settings (`~/.kompile/config/subagent-config.json`)
 
-The `onboarding` tool's `configure` action updates Kompile's core subsystems cleanly using a two-step **preview → confirm** workflow.
+Subagent admission, routing, budgets, failover, crash auto-resume, and worker tool/prompt footprint all live in one user-wide file (`~/.kompile/config/subagent-config.json`) that reloads for every new run, resume, and follow-up without killing already-running workers.
 
-### Example 2A: Cap Subagent Costs, Concurrency & Banned Models
+You can configure every setting conversationally via **`onboarding(action="configure", section="subagents", ...)`** (previewed first with `dryRun=true`, then applied with `dryRun=false, confirmed=true`), interactively in chat with **`/subagent-config`** (or `/subagent-config failover` for the fallback ladder editor), or in the **Web Harness Settings** drawer.
 
-> **Prompt:** *"Cap subagents to at most 3 concurrent workers per session, set a $2.00 cost budget per task, ban any opus or fable models for workers, enable failover, and preview the changes before applying."*
+### 2A. Example Conversational Preview → Apply
+
+> **Prompt:** *"Cap subagents to at most 3 concurrent workers per session (6 globally), set a $2.00 cost budget and 20-minute active runtime limit per worker, ban opus and fable models, enable failover, preload only `read`, `grep`, `glob`, `edit`, and `write`, and preview the changes before applying."*
 
 **Step 1 — Dry-run preview (`dryRun=true`, default):**
 
@@ -59,10 +61,13 @@ The `onboarding` tool's `configure` action updates Kompile's core subsystems cle
   "section": "subagents",
   "dryRun": true,
   "settings": {
+    "maxConcurrent": 6,
     "maxConcurrentPerSession": 3,
     "defaultCostBudgetUsd": 2.0,
+    "defaultWallClockMinutes": 20,
     "bannedModels": ["*opus*", "*fable*"],
-    "failoverEnabled": true
+    "failoverEnabled": true,
+    "preloadTools": ["read", "grep", "glob", "edit", "write"]
   }
 }
 ```
@@ -77,17 +82,75 @@ The `onboarding` tool's `configure` action updates Kompile's core subsystems cle
   "dryRun": false,
   "confirmed": true,
   "settings": {
+    "maxConcurrent": 6,
     "maxConcurrentPerSession": 3,
     "defaultCostBudgetUsd": 2.0,
+    "defaultWallClockMinutes": 20,
     "bannedModels": ["*opus*", "*fable*"],
-    "failoverEnabled": true
+    "failoverEnabled": true,
+    "preloadTools": ["read", "grep", "glob", "edit", "write"]
   }
 }
 ```
 
-### Example 2B: Tune Judge, Auto-Compaction & Process Limits
+*(You can also ask the agent to pass `"applyRecommendedDefaults": true` to apply Kompile's starter subagent defaults in one step.)*
 
-Ask for any of these in plain English — the agent routes each one to the matching `onboarding(action="configure", section=...)` target:
+### 2B. Complete Subagent Settings Reference
+
+#### Concurrency & Admission
+
+| `settings` Key | `/subagent-config` Command | Default | What It Controls |
+| --- | --- | --- | --- |
+| `maxConcurrent` | `/subagent-config max <N\|unlimited>` | `-1` (unlimited) | Process-wide cap across all chats; `0` disables new subagent dispatches |
+| `maxConcurrentPerSession` | `/subagent-config per-session <N\|unlimited>` | `-1` (unlimited) | Per-chat-session cap so one session's fan-out cannot consume the whole concurrency budget |
+
+#### Budgets, Context Ceiling & Active Runtime
+
+| `settings` Key | `/subagent-config` Command | Default | What It Controls |
+| --- | --- | --- | --- |
+| `defaultTokenBudget` | `/subagent-config budget <tokens\|unlimited>` | `30,000,000` | Cumulative billed-equivalent token ceiling per subagent session (`0` / `unlimited` disables) |
+| `defaultSessionTokenBudget` | `/subagent-config session-budget <tokens\|unlimited>` | `100,000,000` | Total billed-equivalent tokens all subagents of one parent session may spend; when reached, running workers wind down and new dispatches are refused |
+| `defaultCostBudgetUsd` | `/subagent-config cost-budget <usd\|off>` | `0` (off) | Dollar ceiling per subagent session, priced request-by-request from Kompile's model price catalog (unpriced routes cannot be enforced) |
+| `defaultContextCeilingTok` | `/subagent-config ceiling <tokens\|off>` | `0` (model window) | Maximum request-context size before a forced checkpoint (`0` uses each child model's own context window) |
+| `defaultWallClockMinutes` | `/subagent-config time <minutes\|off>` | `30` | Active model minutes per subagent (tool execution and idle waiting do **not** count); carries across resumes until the worker winds down (`0` / `off` disables) |
+
+::: info Human-Only Budget Reset
+When a worker hits its token or active-runtime limit, it finishes its current turn, posts its progress report, and stops. Only the human operator can grant a fresh budget for its next resume via `/subagent-config refresh <subagent-id>`.
+:::
+
+#### Routing, Credentials, Model Bans & Failover
+
+| `settings` Key | `/subagent-config` Command | Default | What It Controls |
+| --- | --- | --- | --- |
+| `defaultRoute` | `/subagent-config route <spec\|clear>` | Unset | Default route billed by subagents: `[provider[/model]] [auth=oauth\|native\|api-key\|none] [credential=<name>] [thinking=<level>]` |
+| `roleRoutes` | `/subagent-config role-route <role> <spec\|clear>` | `{}` | Per-role routing overrides (e.g. route `reviewer` to a fast economical model) |
+| `bannedModels` | `/subagent-config ban <glob>` / `unban` / `clear-bans` | `[]` | Case-insensitive full globs (`*`, `?`) against model ID or `provider/model` (e.g. `*opus*`, `*fable*`, `anthropic/*`). Routes with unknown models are refused whenever bans are active. |
+| `failoverEnabled` / `failoverRungs` | `/subagent-config failover` | `true` / `[]` | Ordered fallback ladder used when a subagent route hits rate limits or outages |
+
+::: warning Subagents Never Borrow the Parent Chat's Login
+Any subagent route billing a Kompile-held credential must explicitly name a saved credential (`kompile auth list <provider>`) — never paste raw API keys into config. Vendor CLI native logins (`claude`, `opencode`) are configured inside those CLIs outside Kompile.
+:::
+
+#### Crash Auto-Resume
+
+| `settings` Key | `/subagent-config` Command | Default | What It Controls |
+| --- | --- | --- | --- |
+| `workerAutoResume` | `/subagent-config autoresume <on\|off>` | `true` | Automatically resumes a native worker once if it dies without posting its `progress` report |
+| `workerResumeGraceSeconds` | `/subagent-config grace <seconds>` | `30` | Delay before auto-resume fires |
+
+#### Worker Tool Surface & Prompt Footprint (Token Control)
+
+| `settings` Key | `/subagent-config` Command | Default | What It Controls |
+| --- | --- | --- | --- |
+| `preloadTools` | `/subagent-config preload-tools <a,b,c\|default>` | Built-in default | Kompile tool IDs preloaded on a worker's first request when dispatch names none (`progress` is always included; all other Kompile tools stay deferred behind the tool loader, and workers never receive a vendor runtime's built-in tools) |
+| `agentsMd` | `/subagent-config agents-md <claude-code\|opencode\|agy\|provider> <auto\|include\|skip>` | `auto` | Controls sending the project's `AGENTS.md` per runtime. `auto` skips runtimes that already read it themselves (`opencode`, `agy`) so you never pay for it twice; `include` always sends; `skip` never sends. |
+| `vendorPrompt` | `/subagent-config vendor-prompt <claude-code\|opencode> <replace\|include>` | `replace` | `replace` swaps the vendor runtime's system prompt for Kompile's (and disables Claude Code's auto-memory so Kompile's memory brief owns context); `include` appends Kompile's prompt to the vendor's. Antigravity's prompt cannot be replaced. |
+
+---
+
+## Step 3 — Tune Other Core Harness Settings (Judge, Compaction, Process Limits & Chat)
+
+Ask for any of these in plain English — the agent routes each one to the matching `onboarding(action="configure", section=...)` target using the same preview (`dryRun=true`) → confirm (`dryRun=false, confirmed=true`) flow:
 
 | Plain-English Request | `section` | Key `settings` Fields |
 | --- | --- | --- |
@@ -99,9 +162,9 @@ Ask for any of these in plain English — the agent routes each one to the match
 
 ---
 
-## Step 3 — Customize Guardrails (Enforcer, Policy Audits, Hooks & Judge)
+## Step 4 — Customize Guardrails (Enforcer, Policy Audits, Hooks & Judge)
 
-### 3A. Add Enforcer Rules & Required Memory Files (`enforcer_config`)
+### 4A. Add Enforcer Rules & Required Memory Files (`enforcer_config`)
 
 > **Prompt:** *"Configure the project Enforcer to block `placeholder` and `untested` tokens in responses, require `project:release-rules.md` to be read on enforced turns, and test whether a draft phrase would be caught."*
 
@@ -111,7 +174,7 @@ Ask for any of these in plain English — the agent routes each one to the match
 3. `enforcer_config(action="set", field="workflow_required_memories", value="project:release-rules.md")` and `enforcer_config(action="set", field="workflow_mode", value="enforced")`
 4. `enforcer_config(action="test", ...)` to verify semantic/keyword matching before finishing
 
-### 3B. Set Up Periodic Subagent Policy Audits (`policy_enforce`)
+### 4B. Set Up Periodic Subagent Policy Audits (`policy_enforce`)
 
 For long-running autonomous sessions, ask your agent to configure `/policy-enforce` so an independent auditor subagent periodically checks adherence and interrupts on drift:
 
@@ -123,7 +186,7 @@ For long-running autonomous sessions, ask your agent to configure `/policy-enfor
 3. `policy_enforce(action="set_auditor", scope="project", ...)` *(copying `taskArguments` from `resolve_model`)*
 4. Optionally `policy_enforce(action="run")` to trigger an immediate audit on the active chat
 
-### 3C. Add Deterministic Tool Hooks (`hooks`)
+### 4C. Add Deterministic Tool Hooks (`hooks`)
 
 > **Prompt:** *"Add a project `PostToolUse` hook on `write` and `edit` that runs `./scripts/check-format.sh` with a 30-second timeout."*
 
@@ -144,7 +207,7 @@ For long-running autonomous sessions, ask your agent to configure `/policy-enfor
 
 Hooks are stored cleanly in `.kompile/hooks.json` (`scope="project"`) or `~/.kompile/hooks.json` (`scope="global"`). Notice that the `hooks` tool itself is exempt from hook execution, so you can always ask the agent to `disable` or `delete` a misbehaving hook by ID.
 
-### 3D. Steer the Judge for the Current Session (`judge_control`)
+### 4D. Steer the Judge for the Current Session (`judge_control`)
 
 > **Prompt:** *"Tell the Judge for this session that running `./scripts/migrate-dev.sh` against the local Docker DB is expected, and approve that command for the next turn."*
 
@@ -154,9 +217,9 @@ Hooks are stored cleanly in `.kompile/hooks.json` (`scope="project"`) or `~/.kom
 
 ---
 
-## Step 4 — Teach the Harness Your Team's Workflows
+## Step 5 — Teach the Harness Your Team's Workflows
 
-### 4A. Turn Any Procedure Into a Reusable Skill (`skill_manager`)
+### 5A. Turn Any Procedure Into a Reusable Skill (`skill_manager`)
 
 > **Prompt:** *"Turn the release checklist we just ran into a project skill called `release-check` so anyone can run `/release-check` in chat."*
 
@@ -164,7 +227,7 @@ Hooks are stored cleanly in `.kompile/hooks.json` (`scope="project"`) or `~/.kom
 - `skill_manager(action="create_skill", name="release-check", description="Run pre-release checks and tag verification", ...)` — writes into `.kompile/skills/` (project) or `~/.kompile/skills/` (user).
 - Have existing Claude Code, Codex, Gemini, Qwen, or OpenCode skills in the repo? Ask *"Scan our existing Claude and Codex skills and list what we can reuse"* → calls `skill_manager(action="scan_provider_skills")`.
 
-### 4B. Create Specialist Roles (`role_manager`)
+### 5B. Create Specialist Roles (`role_manager`)
 
 > **Prompt:** *"Create a `security-reviewer` role that focuses on auth boundaries, secret hygiene, and SQL injection, and assign it to our `claude` subagent with medium thinking."*
 
@@ -172,25 +235,25 @@ Hooks are stored cleanly in `.kompile/hooks.json` (`scope="project"`) or `~/.kom
 - `role_manager(action="create_role", name="security-reviewer", display_name="Security Reviewer", category="development", system_prompt="...", agent_defaults={...})`
 - `role_manager(action="assign_role", name="security-reviewer", agent="claude")`
 
-### 4C. Wrap Recurring Checks as Cached Scripts (`script_manager`)
+### 5C. Wrap Recurring Checks as Cached Scripts (`script_manager`)
 
 > **Prompt:** *"Save this flaky-test log parser as a project script called `parse-surefire` with result caching enabled."*
 
 **What the agent calls:**
 - `script_manager(action="create_script", ...)` so future sessions invoke `script(name="parse-surefire", ...)` instead of rewriting ad-hoc inline shell commands.
 
-### 4D. Add Declarative Custom Tools or Install External Client Harnesses
+### 5D. Add Declarative Custom Tools or Install External Client Harnesses
 
 - **Declarative JSON tools:** Ask *"Create a declarative custom tool `.kompile/tools/deploy_status.json` that queries our staging health endpoint"* → the agent writes the JSON spec via `write`, immediately available as `custom_deploy_status` under `activate_tools(["custom"])`.
 - **External CLI harnesses (`harness_manager`):** Ask *"Check which coding harnesses are installed on this machine and install `codex` if it's missing"* → calls `harness_manager(action="detect")`, then after you confirm, `harness_manager(action="install", harness="codex", confirmed=true)`. You can also ask *"Find and import my existing Claude Code and Codex conversations"* → `harness_manager(action="detect_conversations")` + `onboarding(action="import_all", confirmed=true)`.
 
 ---
 
-## Step 5 — Package, Back Up & Share Your Customized Harness
+## Step 6 — Package, Back Up & Share Your Customized Harness
 
 Once your harness feels right, ask your agent to snapshot or distribute it:
 
-### 5A. Export & Restore Portable Config Archives (`config_archive`)
+### 6A. Export & Restore Portable Config Archives (`config_archive`)
 
 > **Prompt:** *"Export my Kompile harness, chat, and system-prompt configs to a backup archive so I can import them on my laptop."*
 
@@ -198,7 +261,7 @@ Once your harness feels right, ask your agent to snapshot or distribute it:
 - `config_archive(action="export", description="Team baseline harness config", components=["kompile-harness-config", "kompile-chat-config", "system-prompts"])` → writes a portable archive under `~/.kompile/archives/`.
 - On the new machine: `config_archive(action="preview", fileName="...")` followed by `config_archive(action="import", fileName="...", mode="append")` *(or `"override"`)*.
 
-### 5B. Package Your Customizations Into a Kompile Spin (`spin`)
+### 6B. Package Your Customizations Into a Kompile Spin (`spin`)
 
 > **Prompt:** *"Scaffold a v2 Kompile spin called `team-copilot`, add our bundled MCP tool and `release-check` skill, validate it, and build a `.kspin` archive."*
 
@@ -209,13 +272,13 @@ Once your harness feels right, ask your agent to snapshot or distribute it:
 
 See **[Building a Kompile Spin](./spin-walkthrough.md)** for signing keys and fleet lifecycle ops.
 
-### 5C. Ask an Agent to Build & Install a Physical JAR or Native Extension
+### 6C. Ask an Agent to Build & Install a Physical JAR or Native Extension
 
 > **Prompt:** *"Read `docs/getting-started/extension-walkthrough.md`, scaffold a Maven `CliToolProvider` JAR extension called `jira-ext` with a `jira_issue` tool and `kompile jira` command, run `mvn package`, and install it with `kompile extension install`."*
 
 Because Kompile's extension SPI (`kompile-cli-plugin-api`, `kompile-cli-tool-api`), drop-in JAR installer (`kompile extension install <file.jar>`), and native-image `"kind": "executable"` / `"kind": "jar"` packaging are all CLI-driven and statically validated, an agent can scaffold, compile, test, and install custom extensions end to end. See **[Building & Managing Extensions](./extension-walkthrough.md)**.
 
-### 5D. Sync Customizations Across Machines (`sources` & `peer`)
+### 6D. Sync Customizations Across Machines (`sources` & `peer`)
 
 > **Prompt:** *"Attach our shared team Git/S3 source for skills and memories, or sync my workspace with my GPU workstation peer."*
 
