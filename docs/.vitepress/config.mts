@@ -228,6 +228,7 @@ export default defineConfig({
               { text: 'Slash Commands (/)', link: '/cli/slash-commands' },
               { text: 'Interactive Workflows', link: '/cli/workflows' },
               { text: 'Chat & Harness', link: '/cli/chat' },
+              { text: 'Headless & Streaming (exec)', link: '/cli/streaming-and-headless' },
               { text: 'Authentication', link: '/cli/auth' }
             ]
           },

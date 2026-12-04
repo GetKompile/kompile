@@ -11,7 +11,7 @@ The `kompile` CLI is the main entry point for everything: interactive coding cha
 
 | Group | Pages | Best starting point for… |
 |---|---|---|
-| **Chat, Wizards & Auth** | **[Slash Commands (`/`)](slash-commands.md)** · **[Interactive Workflows](workflows.md)** · **[Chat & Harness](chat.md)** · **[Authentication](auth.md)** | Daily terminal/web chat, multi-agent workflows, loops, and OAuth/API-key credentials |
+| **Chat, Wizards & Auth** | **[Slash Commands (`/`)](slash-commands.md)** · **[Interactive Workflows](workflows.md)** · **[Chat & Harness](chat.md)** · **[Headless & Streaming (`exec`)](streaming-and-headless.md)** · **[Authentication](auth.md)** | Daily terminal/web chat, non-interactive `exec` / `stream-json` scripting, multi-agent workflows, and OAuth/API-key credentials |
 | **Guardrails, Hooks & Resources** | **[Policy Enforcer](enforcer.md)** · **[Policy Audits (`/policy-enforce`)](policy-enforce.md)** · **[Hooks (`/hooks`)](hooks.md)** · **[Resource Policies (`/resources`)](../resource-policies.md)** | Locking down project rules, auditing transcripts, pre/post tool hooks, and concurrency lanes |
 | **Extensions, Spins & Peer Sync** | **[Extensions & Plugins](extensions.md)** · **[Spins](spins.md)** · **[Peer Sync](../cli-peer-sync.md)** | Adding custom tools/JAR plugins, packaging personas, and syncing across hosts |
 | **Data, Models & Platform** | **[Ingestion](ingestion.md)** · **[Models](models.md)** · **[Graph](graph-commands.md)** · **[Knowledge](knowledge.md)** · **[Pipelines](pipelines.md)** · **[App](app-commands.md)** · **[Build App](build-app.md)** · **[Sessions](sessions.md)** · **[Manage](manage.md)** · **[SDK](sdk.md)** · **[Cloud](cloud.md)** | Crawling docs, managing local models, querying graphs, and operating Kompile servers |
@@ -30,6 +30,7 @@ The `kompile` CLI is the main entry point for everything: interactive coding cha
 | [`kompile spin`](spins.md) | Build installable personas with prompts, MCP tools, and optional models |
 | [`kompile extension`](extensions.md) | Install and inspect process extensions, Java plugin SPI, custom tools, skills, roles, and hooks |
 | [`kompile chat`](chat.md) | Direct LLM chat, server-connected RAG chat, or agent passthrough |
+| [`kompile exec`](streaming-and-headless.md) | Non-interactive one-shot and `stream-json` streaming mode (like `claude -p` / `opencode run` / `codex exec`) |
 | [`kompile acp`](../concepts/acp.md) | Run Kompile CLI chat as an Agent Client Protocol (ACP) v1 stdio server for editors (Zed, JetBrains, Neovim, Emacs) |
 | [`/` Slash Commands](slash-commands.md) | Complete reference of interactive `/commands` inside chat & passthrough |
 | [Interactive Workflows](workflows.md) | Workflow teams, subagent delegation, loops, judge audits, resource admission, GC |
