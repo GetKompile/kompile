@@ -2,6 +2,9 @@
 
 A crawl job discovers and ingests documents from one or more sources into a searchable index and optional knowledge graph. Crawl jobs are the primary mechanism for getting data into Kompile.
 
+> [!TIP]
+> **Looking for a step-by-step PDF example?** Follow **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs (Local & Remote)](/getting-started/pdf-crawl-graph-walkthrough)** covering both project-local (`local-runtime`) and remote (`kompile-app`) runs.
+
 ## Local crawling (`local-runtime`) vs. server crawling (`kompile-app`)
 
 You do **not** need `kompile-app` to crawl and index documents on a single machine:
