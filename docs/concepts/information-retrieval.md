@@ -1,9 +1,22 @@
 # Information Retrieval
 
 Kompile surfaces information through multiple retrieval mechanisms that
-can be used independently or combined. The core RAG pipeline composes
-them automatically, but each is accessible on its own through MCP tools,
-CLI commands, and REST endpoints.
+can be used independently or combined.
+
+> [!NOTE]
+> **Local RAG only requires `local-runtime` (Anserini), not `kompile-app`.**
+> Overlaying **`local-runtime`** (`kompile install local-runtime`) bundles `kompile-embedding-anserini` (`io.anserini:anserini` SameDiff dense encoders + Lucene), all 18+ document/source loaders, and `.kgraph` archive search directly into the CLI/MCP harness. Without any server process, `rag_search` and `knowledge_search` run **hybrid dense semantic + lexical retrieval** (`LocalProjectRagSearch` + `LocalEmbeddingRuntime`) with automatic `.kgraph` graph evidence attachment over `<project>/data/crawls/`, and `semantic_memory` automatically upgrades from TF-IDF to dense SameDiff embeddings.
+>
+> You only need **`kompile-app`** when you want server-side RAG middleware (query transformers, neural rerankers), shared multi-user vector/graph stores (`pgvector`, Chroma, Vespa, Neo4j), or HTTP/SSE endpoints across a team.
+
+## Local RAG (`local-runtime`) vs. Distributed RAG (`kompile-app`)
+
+| Capability | CLI Harness + `local-runtime` (no server) | `kompile-app` (distributed / team server) |
+|---|---|---|
+| **Storage & scope** | Project-local `<project>/data/crawls/` + `.kgraph` archives | Shared Lucene/Anserini, `pgvector`, Chroma, Vespa, and Neo4j across users & hosts |
+| **Hybrid search** | Dense SameDiff embeddings (`kompile-embedding-anserini` / `anserini`) + lexical scoring + `.kgraph` evidence (`rag_search`, `knowledge_search`) | `HybridOptimizedRetriever` (dense + BM25) + cross-index fan-out + Graph RAG |
+| **Query transforms & rerankers** | Direct hybrid retrieval + automatic lexical fallback | `HyDE`, `multi-query`, `step-back`, `expansion`, `compression` + `RM3`/`BM25_PRF`/`Rocchio`/`CROSS_ENCODER` rerankers |
+| **Access surface** | `kompile chat`, `kompile chat --web`, `kompile mcp-stdio`, `kompile serve` | Multi-user web UI (`:8081`), REST API, SSE MCP, scheduled/clustered crawls (`:8082`) |
 
 ## Retrieval mechanisms at a glance
 

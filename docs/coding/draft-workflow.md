@@ -117,6 +117,7 @@ Because `apply` records an `apply_id` and checks exact content hashes on `revert
 
 - [Standard Daily Workflow](../getting-started/daily-workflow.md) — Where drafts fit in day-to-day agent workflows
 - [LSP & Edit Verification Gate](./lsp.md) — Checking touched files and staged overlays with `lsp action=check`
-- [File Context, Notes & Activity](./file-context.md) — Searching draft revisions and applies in `diff_index`
+- [Diff Index (`diff_index`)](./diff-index.md) — Searching draft revisions, applies, and reverts (`source=kompile-draft`) alongside live edits
+- [File Context, Notes & Activity](./file-context.md) — Per-file dossiers, durable notes, and multi-agent read/write notifications
 - [The Enforcer](../concepts/enforcer.md) — `DraftEnforcerPolicy` and edit-coordination lock enforcement
 - [Auditing & Provenance](../concepts/auditing.md) — Model/session attribution across every change

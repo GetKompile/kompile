@@ -55,12 +55,14 @@ Kompile stages the overlay at `<install-root>/lib/kompile-local-runtime.jar` wit
 
 ### What `local-runtime` unlocks automatically
 
+`kompile-local-runtime` bundles **`kompile-embedding-anserini`** (`io.anserini:anserini` Lucene + SameDiff dense encoders), **18+ document & external source loaders** (PDF, Office, Mail/IMAP/Gmail, Slack, Discord, Drive, OneDrive, Confluence, Jira, Notion, Reddit), **`kompile-graph-reasoning`** (`.kgraph`), local serving, and pipelines. That means **single-machine local RAG, document search, and knowledge graphs only need `local-runtime` — no `kompile-app` server is required**, and `semantic_memory` automatically upgrades from TF-IDF to dense SameDiff embeddings.
+
 When `kompile-local-runtime` is present on the classpath (`InstalledCliExtensions.isLocalRuntimePresent()`), Kompile activates **five built-in extension families** (`OptionalToolAvailability.LOCAL_RUNTIME_EXTENSION_IDS`):
 
 | Extension ID | Capabilities & MCP Tools Unlocked |
 |---|---|
 | **`builtin.model`** | First-party `kompile-local` chat model serving, `model_runtime`, `subprocess_watchdog`, `vlm_model_definition` (in chat) |
-| **`builtin.knowledge`** | Dense embeddings & local hybrid RAG: `knowledge_search`, `knowledge_status`, `rag_search`, `graph_search` |
+| **`builtin.knowledge`** | Anserini SameDiff dense embeddings + local hybrid semantic/lexical RAG & `.kgraph` evidence: `knowledge_search`, `knowledge_status`, `rag_search`, `graph_search` |
 | **`builtin.graph`** | Local probabilistic knowledge graphs & reasoning: `knowledge_graph`, `ask_graph_*`, `graph_reason`, `graph_bayes`, `graph_embeddings`, `graph_simulate`, `process_mining`, `graph_import`/`export` |
 | **`builtin.crawl`** | Offline document ingestion & extraction: `crawl_source`, `crawl_documents`, `crawl_discover`, `crawl_control`, `crawl_result` |
 | **`builtin.pipeline`** | Local unified ML pipelines: `pipeline` |

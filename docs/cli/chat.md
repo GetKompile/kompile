@@ -5,7 +5,49 @@ Kompile supports first-party local model chat, external/direct model chat, an in
 > [!TIP]
 > Prefer a multi-project browser UI with live SSE streaming, process/subagent controls, and an embedded PTY terminal driven directly by the CLI? See **[The Web Harness](../concepts/web-harness.md)**.
 
+## Starting chat (interactive wizard first)
+
+You never need to type long provider/model flags every time. Bare `kompile chat` uses your saved defaults — and on first run (or whenever you want to change mode, provider, auth, or model) it launches the interactive **`SetupWizard`**:
+
+```bash
+cd /path/to/your/repo
+
+kompile chat                  # Uses saved defaults, or launches SetupWizard on first run
+kompile chat --setup          # Re-open the 4-step interactive SetupWizard at any time
+kompile chat --web --open-browser  # Browser workspace with visual setup + embedded CLI wizard
+```
+
+`SetupWizard` walks through four numbered steps — **Chat Mode** (Standard, Passthrough, Workflow, Resume), **Runtime / Provider**, **Authentication & Live Model Discovery**, and **Save Scope** (session, project `.kompile/chat-config.json`, or global `~/.kompile/chat-config.json`) — so future sessions are just `kompile chat`.
+
+Inside any running chat session, bare slash commands open numbered interactive pickers too:
+
+```text
+/auth              # Sign in, add, or switch provider accounts
+/model             # Pick live models or switch reasoning effort
+/config            # Interactive chat and harness configuration menu
+/enforcer          # Policy enforcer menu & setup wizard
+/judge             # Judge menu & setup wizard
+/subagent-config   # Subagent model routes, bans, and budgets
+/workflow          # Launch or build multi-agent workflow teams
+```
+
+### Direct CLI flags (for scripts, CI, or one-off overrides)
+
+When scripting, running CI turns, or overriding your saved defaults for a single run, pass explicit flags:
+
+```bash
+kompile chat --provider openai --auth oauth --model gpt-5.6-sol
+kompile chat --provider anthropic --auth native
+kompile chat --mode passthrough --agent claude
+kompile chat --prompt "Audit src/auth for token refresh races" --output-format stream-json
+```
+
+See **[Starting & Remote Sign-In Walkthroughs](../getting-started/agent-walkthroughs.md)** and **[Quickstarts by Audience](../getting-started/quickstarts.md)** for provider-specific options.
+
 ## Garbage collection (`/gc`, `gc` tool)
+
+> [!TIP]
+> For the full breakdown of disk stores, protected directories, `ManagedCacheCatalog`, `kompile gc` CLI usage, `gc-config.json` options, and the Web Harness `/storage` screen, see **[Disk Space, Storage & Garbage Collection (`/gc`)](../concepts/gc-and-storage.md)**. For freeing LLM context tokens mid-session, see **[Context Compaction (`/compact` & `/auto-compact`)](../concepts/compaction.md)**.
 
 `/gc` and the `gc` tool clean the stores the Kompile home accumulates:
 conversation archives, trash, tool-call journals, logs, temp files, the

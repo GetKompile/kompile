@@ -1,21 +1,18 @@
 # Crawl Jobs
 
-A crawl job discovers and ingests documents from one or more sources into the
-vector index and knowledge graph. Crawl jobs are the primary mechanism for
-getting data into Kompile.
+A crawl job discovers and ingests documents from one or more sources into a searchable index and optional knowledge graph. Crawl jobs are the primary mechanism for getting data into Kompile.
 
-## Two crawl systems
+## Local crawling (`local-runtime`) vs. server crawling (`kompile-app`)
 
-Kompile runs two crawl systems that share the same CLI surface:
+You do **not** need `kompile-app` to crawl and index documents on a single machine:
 
-| System | Endpoint | When used |
-|--------|----------|-----------|
-| **Simple crawl** | `POST /api/crawlers/start` | Single source, no graph extraction, no VLM |
-| **Unified crawl** | `POST /api/unified-crawl/start` | Multi-source, graph extraction, VLM, adaptive batching, distributed |
+| Mode | Runtime required | How it runs | Best for |
+|---|---|---|---|
+| **Project-local crawl** | CLI Harness + **`local-runtime`** (`kompile install local-runtime`) | In-process/bounded MCP jobs (`crawl_documents`, `crawl_source`, `crawl_discover`, `crawl_control`) via `LocalProjectCrawlBackend` using the 18+ bundled loaders and `kompile-embedding-anserini` (`anserini`) into `<project>/data/crawls/` | Individual developers, local agent sessions, offline/private corpora, and `.kgraph` generation without running a server |
+| **Simple server crawl** | `kompile-app` (`POST /api/crawlers/start`) | Single-source crawl on `kompile-app-crawl-manager` (`:8082`) without graph extraction or VLM | Lightweight shared team sources |
+| **Unified / distributed crawl** | `kompile-app` (`POST /api/unified-crawl/start`) | Multi-source, scheduled Quartz jobs, graph extraction, VLM/OCR, adaptive batching, and multi-node [Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md) | Multi-user shared indices (`pgvector`, Chroma, Vespa, Neo4j), recurring syncs, and clustered GPU/CPU ingestion |
 
-The CLI auto-selects: if you enable `--graph`, `--multimodal`, or supply
-multiple sources, it uses the unified crawl system. Otherwise it uses the
-simple crawl.
+When targeting a `kompile-app` server, the CLI auto-selects: if you enable `--graph`, `--multimodal`, or supply multiple sources, it uses the unified crawl system; otherwise it uses the simple crawl. Without `--url`, MCP crawl tools automatically run project-local crawling.
 
 ## Source types
 

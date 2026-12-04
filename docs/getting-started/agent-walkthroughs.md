@@ -147,9 +147,19 @@ Kompile solves this identically across CLI and Web with **manual paste-back OAut
 kompile auth list
 ```
 
-#### 2. Complete sign-in using a remote-safe flow
+#### 2. Complete sign-in (interactive wizard first, or direct flags)
 
-Pick the flow that matches your provider or client harness:
+**Interactive wizard (recommended — no flags to memorize):**
+
+```bash
+kompile auth login       # Walks through provider picker, OAuth / native / API-key login, and account naming
+```
+
+You can also run bare **`/auth`** inside any `kompile chat` session to sign in interactively without leaving chat.
+
+**Direct CLI flags (for SSH paste-back, device code, or non-interactive scripts):**
+
+Pick the explicit flow below when you want to jump straight to a remote-safe flag combination:
 
 **A. OAuth with manual paste-back (works over any SSH session)**
 

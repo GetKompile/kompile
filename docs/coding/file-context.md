@@ -102,7 +102,7 @@ When parallel subagents or peer sessions work in the same repository, **`file_ac
 
 **Pair with `edit_coordinator` & `diff_index`:**
 - Before multi-agent edits, lock target files with `edit_coordinator` (`register_edits` → edit → `release_edits`).
-- To audit historical edits made by coding agents across sessions, query `diff_index` (see [Auditing & Provenance](../concepts/auditing.md)).
+- To audit historical edits made by coding agents across sessions, query `diff_index` (see **[Diff Index (`diff_index`)](./diff-index.md)** and [Auditing & Provenance](../concepts/auditing.md)).
 
 ## Next steps
 

@@ -2,9 +2,24 @@
 
 If you have a **GitHub Copilot** subscription (Individual, Business, or Enterprise), Kompile connects natively to Copilot (`github-copilot`, `https://api.individual.githubcopilot.com` or your GitHub Enterprise proxy endpoint) via GitHub's OAuth device flow. Because Copilot exposes multiple model families under one subscription (OpenAI GPT/Codex, Anthropic Claude, Google Gemini, xAI Grok), Kompile handles wire-protocol routing automatically — Messages for `claude-*`, Responses for `gpt-5*`/`grok-*`, and Chat Completions where appropriate.
 
+## Fastest setup (interactive wizard — recommended)
+
+You don't need to remember flags or long model IDs. Run the interactive wizard once to sign in via GitHub's device flow, pick from the live models enabled on your Copilot plan, and save your defaults — after that, just run `kompile chat`:
+
+```bash
+cd /path/to/your/repo
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+In `SetupWizard`, pick **Standard Chat → GitHub Copilot**, follow the device-code prompt (or run bare **`kompile auth login`** / **`/auth`** inside chat), select your model, and save your project or global defaults.
+
+---
+
 ## 1. Authenticate (OAuth device flow only)
 
 GitHub Copilot in Kompile is **OAuth-only** (`supportsApiKey() == false` — there is no static API-key login).
+
+Run bare **`kompile auth login`** (or **`/auth`** inside chat) and select **GitHub Copilot**, or use direct CLI commands for Enterprise hosts and multiple named accounts:
 
 ```bash
 # Standard github.com device-code login
@@ -24,13 +39,15 @@ Follow the printed verification URL and enter the one-time user code. Kompile ex
 
 ## 2. Start chatting
 
+Once saved via **`kompile chat --setup`**, run **`kompile chat`**. Direct CLI commands for scripts or one-off overrides:
+
 ```bash
 cd /path/to/your/repo
 
 # Interactive setup wizard — fetches live models enabled for your Copilot plan
 kompile chat --setup
 
-# Or launch directly with a model hosted by Copilot
+# Direct CLI overrides
 kompile chat --provider github-copilot --model gpt-5.6-sol --effort medium
 
 # Pin a named work credential to this session only

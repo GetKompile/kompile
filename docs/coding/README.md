@@ -49,6 +49,7 @@ Every layer feeds the next:
 | Search literal strings, config keys, or non-code files | `grep` / `grep_batch` | Fast exact/regex text search where AST/LSP doesn't apply |
 | Coordinate edits across parallel subagents | `file_activity` + `edit_coordinator` | Tracks reads/writes, change notifications, and file locks |
 | Stage changes for review or during a build window | `draft` / `draft_batch` | Version-controlled JGit drafts (`.kompile/drafts.git`), 3-way rebase, atomic drift/lock-checked apply & revert |
+| Search historical coding-agent edits, unified diffs & draft history | `diff_index` / `/diffs` | Searchable, filterable, sortable `old`/`new`/unified diffs across sessions, agents & `kompile-draft` commits (even for untracked files) |
 | Track verified test passes & regressions across commits | `test_milestone` / `/test-milestones` | Automatic harness capture (`source=harness`) across 20+ test runners, anti-spoofing guards, and commit attribution |
 
 ## Dive into each tool
@@ -58,4 +59,5 @@ Every layer feeds the next:
 - **[Local Code Index & Code Graph](./code-index.md)** — SQLite FTS5 + incremental fingerprinting, background watchers, KGraph projection, all MCP actions, and `kompile code-index` CLI.
 - **[File Context, Notes & Multi-Agent Activity](./file-context.md)** — how `FileContextService` assembles bounded context, durable `file_note` storage, `read(include_context=true)`, and `file_activity`.
 - **[Draft Workflow (`draft` & `draft_batch`)](./draft-workflow.md)** — JGit-backed `.kompile/drafts.git` revisions, 3-way rebase, atomic lock-checked applies, clean reverts, and `DraftEnforcerPolicy`.
+- **[Diff Index (`diff_index`)](./diff-index.md)** — Searchable, filterable, sortable edit history mined from coding-agent transcripts and `kompile-draft` commits, plus `/diffs` and `/api/diff-index`.
 - **[Automatic Test Milestone Recording](./test-milestones.md)** — zero-config automatic test capture across JVM, JS/TS, Python, Rust, Go, C/C++, and custom runners, anti-spoofing safeguards, `/test-milestones`, and `test_milestone`.
