@@ -101,16 +101,16 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/continue-trigger` | Manage trigger keywords for `/continue` | `list`, `add`, `remove`, `reset` |
 | `/reminder` | Manage session-scoped prompt reminders ([guide](/concepts/reminders)) | `<text>`, `list`, `add`, `clear`, `interval <n\|every n\|off\|reset>` |
 | `/reminder-global` | Manage project-global prompt reminders ([guide](/concepts/reminders)) | `<text>`, `list`, `add`, `clear`, `interval <n\|every n\|off\|reset>` |
-| `/queue` | Show this session's message queue | — |
-| `/queues` | List all active session queues | — |
-| `/queue-send` | Enqueue a message for this or another session | message |
-| `/queue-send-all` | Enqueue a message to all active queues | message |
-| `/queue-edit` | Edit a queued message in place | index/id |
-| `/queue-move` | Reorder a queued message | from/to |
-| `/queue-remove` | Remove an item from the queue | index/id |
+| `/queue` | Add a message to the session's FIFO queue | `<text>` |
+| `/queues` | List queued messages with positions and 8-char IDs | — |
+| `/queue-send` | Send the next queued message (or a specific ID) when idle | `[id]` |
+| `/queue-send-all` | Drain all queued messages sequentially in order | — |
+| `/queue-edit` | Edit a queued message in place (or press `↑` on a blank prompt) | `<id> <new text>` |
+| `/queue-move` | Reorder a queued message to a 1-based position | `<id> <position>` |
+| `/queue-remove` | Remove one message from the queue | `<id>` |
 | `/queue-clear` | Clear all pending queued messages | — |
 | `/queue-status` | Show queue depth and auto-dequeue state | — |
-| `/auto-dequeue` | Toggle automatic draining of queued messages | `on`, `off` |
+| `/auto-dequeue` | Toggle automatic draining of queued messages between turns | — |
 
 ## Judge, Policy Enforcement & Hooks
 
