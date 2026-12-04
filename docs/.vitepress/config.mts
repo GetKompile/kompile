@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitepress'
+import { mcpToolLinksPlugin } from './mcpToolLinks'
 
 const base = process.env.DOCS_BASE || '/kompile/'
 
@@ -11,6 +12,12 @@ export default defineConfig({
   cleanUrls: true,
   lastUpdated: true,
   ignoreDeadLinks: true,
+
+  markdown: {
+    config(md) {
+      mcpToolLinksPlugin(md)
+    }
+  },
 
   rewrites: {
     ':dir/README.md': ':dir/index.md',
