@@ -187,13 +187,25 @@ export default defineConfig({
         collapsed: true,
         items: [
           { text: 'Coding Tools Overview', link: '/coding/' },
-          { text: 'Languages & Required Tools', link: '/coding/languages' },
-          { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' },
-          { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
-          { text: 'File Context, Notes & Activity', link: '/coding/file-context' },
-          { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' },
-          { text: 'Diff Index (diff_index)', link: '/coding/diff-index' },
-          { text: 'Test Milestones', link: '/coding/test-milestones' }
+          {
+            text: 'Code Understanding & Navigation',
+            collapsed: false,
+            items: [
+              { text: 'Languages & Required Tools', link: '/coding/languages' },
+              { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
+              { text: 'File Context, Notes & Activity', link: '/coding/file-context' },
+              { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' }
+            ]
+          },
+          {
+            text: 'Change Tracking & Verification',
+            collapsed: false,
+            items: [
+              { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' },
+              { text: 'Diff Index (diff_index)', link: '/coding/diff-index' },
+              { text: 'Test Milestones', link: '/coding/test-milestones' }
+            ]
+          }
         ]
       },
       {
