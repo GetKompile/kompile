@@ -62,7 +62,7 @@ How Kompile runs background work, coordinates concurrent agents, and carries wor
 | **[Edit Coordinator & Message Bus](./edit-coordinator-message-bus.md)** | File-level edit locks (`edit_coordinator`) and agent-to-agent coordination |
 | **[Monitors & Reactive Wake-Ups](./monitors.md)** | Background process monitors, timers, and event-driven wake-ups without polling loops |
 | **[Peers & Sources](./peers-and-sources.md)** | Encrypted TLS peer federation (`kompile peer`), `kompile sync`, and unified artifact/storage sources |
-| **[Import & Resume](./import-and-resume.md)** | Importing transcripts from 11 external CLIs/IDEs, cross-vendor resume with target-aware compaction, and `kompile resume-all` |
+| **[Import, Resume & Vendor Switching](./import-and-resume.md)** | Importing transcripts from 11 external CLIs/IDEs, per-vendor resume (`claude`, `codex`, `agy`, `opencode`, `qwen`, `gemini`, `pi`, `kompile`), changing vendor mid-conversation (`/auth`, `/provider`, `/model`, `/model failover`), and `kompile resume-all` |
 
 ## 4. Memory, Context, Storage & Cost
 
