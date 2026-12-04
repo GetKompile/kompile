@@ -4,7 +4,15 @@ Kompile lets you run open-weight LLMs, dense embeddings, rerankers, OCR/vision m
 
 By default, Kompile installs as a tiny, backend-agnostic **`cli-harness`**. When you want first-party local models on a machine, you overlay Kompile's main local extension: **`local-runtime` (`kompile-local-runtime`)**.
 
-> **Curious how the engine works under the hood?** Read **[How the Local Runtime Works](./runtime-architecture.md)** for platform spins, supported hardware/compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), DynamicShapePlan (DSP) optimization, and why Kompile maintains its own trainable runtime alongside the harness — and **[Embeddings, Serving & Pipelines](./workloads.md)** for how Kompile uses it across RAG embeddings, semantic memory, local LLM serving, OCR/VLMs, and training.
+## In this section (recommended reading order)
+
+| Order | Page | What it covers |
+|---|---|---|
+| **1** | **Local Models & `local-runtime`** *(this page)* | Installing the `local-runtime` overlay, hardware detection, `kompile local-models`, and lease-pooled local chat |
+| **2** | **[How the Local Runtime Works](./runtime-architecture.md)** | Platform spins, hardware/compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), and DynamicShapePlan (DSP) |
+| **3** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile uses the runtime for RAG embeddings, semantic memory, local LLM serving, OCR/VLMs, and training |
+| **4** | **[Model Staging](../model-staging/README.md)** | Dedicated model lifecycle service (`:8090`) for downloading, converting, serving, and hot-reloading models |
+| **5** | **[Kompile Server](../server/README.md)** · **[Web UI](../server/web-ui.md)** · **[REST API](../server/rest-api.md)** | Full multi-process web application (`:8080` / `:8081` / `:8082`) for teams and persistent document search |
 
 ---
 

@@ -1,18 +1,18 @@
-# How It All Fits Together
+# Platform & Knowledge Concepts
 
-This page explains how Kompile's pieces connect. The individual pages in
-this section go deep on each topic — this page gives you the map.
+This section explains how Kompile's **document ingestion, hybrid retrieval, knowledge graph, and platform** subsystems fit together.
 
-## Opinionated Agent Harness Deep Dive
+> [!TIP]
+> **Looking for the CLI/Web agent harness internals** (Surfaces, Enforcer, Judge, Subagents, Monitors, Memory, Skills, and Cost Estimation)? Start at the dedicated **[Harness Deep Dive Overview](./harness.md)**.
 
-If you are using the `kompile` CLI harness (standalone chat, MCP stdio, or managed passthrough), start with these six concept deep dives explaining what Kompile enforces and why:
+## In this section
 
-- **[Why Kompile Is Opinionated](opinionated-harness.md)** — deterministic enforcers vs. fail-open LLM supervision, containment, and honest accounting
-- **[The Enforcer](enforcer.md)** — `ShellMandatePolicy`, Build/Script/Lane/Draft enforcers, `/tmp` redirect, `MemoryResponseMandate`, and opt-in `DeflectionMonitor`
-- **[The Judge](judge.md)** — `EnforcerJudge` (compliance + anti-overreach rules), `DirectionJudge` (cross-turn drift streaks), and `EnforcerDiffArchive` auto-rollback
-- **[Subagents](subagents.md)** — fail-closed vendor containment, two-layer admission, 4-state budget machine, and mandatory `progress` report exit gates
-- **[Auditing & Provenance](auditing.md)** — `/policy-enforce` compaction-proof transcript audits, `JudgementLog`, `tool_call_catalog`, `diff_index`, and `build_provenance`
-- **[Cost Estimation & Quota Attribution](cost-estimation.md)** — `PER_TOKEN` / `PLAN` / `UNKNOWN` billing buckets, `ModelPriceCatalog`, cache-write TTLs, and NNLS quota window fitting
+| Topic | Page | What it covers |
+|---|---|---|
+| **Ingestion** | **[Crawl Jobs](./crawl-jobs.md)** · **[Ingestion Pipeline](./ingestion-pipeline.md)** | Pulling from 25+ connectors, loading, preprocessing, chunking, and VLM/OCR routing |
+| **Knowledge & Graphs** | **[Knowledge Graphs](./knowledge-graphs.md)** · **[Fact Sheets](./fact-sheets.md)** · **[Portable Knowledge Bases](./portable-knowledge-bases.md)** | Entity/relationship extraction, `.kgraph` portability, Bayesian/PSL/MEBN reasoning, and notebook-scoped facts |
+| **Search & Retrieval** | **[Information Retrieval](./information-retrieval.md)** · **[Code Projects](./code-projects.md)** | Dense + sparse hybrid search, Graph RAG, reranking, and repository semantic indexing |
+| **Agents & Safety** | **[Agents](./agents.md)** · **[Skills & Templates](./skills-and-templates.md)** · **[Guardrails & Evaluation](./guardrails-and-evaluation.md)** | Server/passthrough agent modes, prompt templates, and RAG evaluation guardrails |
 
 ## The core loop
 

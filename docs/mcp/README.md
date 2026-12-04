@@ -1,9 +1,16 @@
-# MCP Integration
+# MCP Tools & Configuration
 
-Kompile exposes its full tool set to any MCP-compatible agent (Claude Code, Codex, Antigravity `agy`, Qwen, OpenCode) via the Model Context Protocol.
+Kompile exposes its full tool set to any MCP-compatible agent (Claude Code, Codex, Antigravity `agy`, Qwen, OpenCode) via the Model Context Protocol — over stdio, a shared Unix-socket daemon, or HTTP/SSE.
 
-> [!TIP]
-> **Looking for how Kompile's MCP server works internally** — stdio vs. shared Unix-socket daemon (`kompile serve`) vs. SSE/Streamable HTTP, `--profile` & `--schema-level` compaction, progressive `activate_tools`, Enforcer/gateway middleware, `ToolResultReferenceCache` (`ref:ID`), and per-vendor `McpToolInjection`? See **[How the Kompile MCP Server Works](./server-architecture.md)**.
+## In this section (recommended reading order)
+
+| Order | Page | What it covers |
+|---|---|---|
+| **1** | **MCP Integration** *(this page)* | Transport modes (`mcp-stdio`, offline crawl pipelines, managed connectors, and `.mcp.json` wiring) |
+| **2** | **[How the MCP Server Works](./server-architecture.md)** | Stdio vs. shared daemon (`kompile serve`) vs. SSE/Streamable HTTP, `--profile` & `--schema-level` compaction, `activate_tools`, Enforcer middleware, and `ToolResultReferenceCache` (`ref:ID`) |
+| **3** | **[MCP Tool Reference](./tools.md)** | Complete catalog of file, search, code, build, process, memory, graph, crawl, and delegation tools |
+| **4** | **[Custom MCP Servers](./custom-servers.md)** | Registering external MCP servers at user or project scope (`kompile mcp add`) |
+| **5** | **[Configuration Reference](../configuration/README.md)** | Full map of `~/.kompile/` user config, `<project>/.kompile/` overrides, and interactive CLI wizards |
 
 ## Transport modes
 
