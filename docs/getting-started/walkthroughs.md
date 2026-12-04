@@ -1,6 +1,6 @@
 # Hands-On Walkthroughs
 
-Once Kompile is installed and you have run your first session ([Quick Start](./README.md)), use these step-by-step walkthroughs to wire Kompile into your daily environment, customize its guardrails, connect multiple machines, or package your own extensions and personas.
+Once Kompile is installed and you have run your first session ([Quick Start](/getting-started/)), use these step-by-step walkthroughs to wire Kompile into your daily environment, customize its guardrails, connect multiple machines, or package your own extensions and personas.
 
 ## Pick your goal
 
@@ -26,6 +26,6 @@ If you are setting up Kompile for a team or a long-lived codebase, work through 
 
 ## Before and after these walkthroughs
 
-- **Haven't installed or picked a provider yet?** Start with **[Quick Start](./README.md)** or **[Quickstarts by Audience](./quickstarts.md)** (Codex, Claude, Antigravity `agy`, GitHub Copilot, OpenCode, OpenRouter, Fireworks, Together, or Local Models).
+- **Haven't installed or picked a provider yet?** Start with **[Quick Start](/getting-started/)** or **[Quickstarts by Audience](./quickstarts.md)** (Codex, Claude, Antigravity `agy`, GitHub Copilot, OpenCode, OpenRouter, Fireworks, Together, or Local Models).
 - **Want the architecture behind what these walkthroughs configure?** Continue to the **[Harness Deep Dive Overview](../concepts/harness.md)**.
-- **Want the full command and file reference?** Jump to **[CLI Overview](../cli/README.md)** or **[Configuration Reference](../configuration/README.md)**.
+- **Want the full command and file reference?** Jump to **[CLI Overview](/cli/)** or **[Configuration Reference](/configuration/)**.
