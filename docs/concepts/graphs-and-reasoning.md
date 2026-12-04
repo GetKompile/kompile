@@ -4,6 +4,9 @@ Vector search finds paragraphs that *sound* similar to a question, but it cannot
 
 Kompile pairs hybrid retrieval with a **Unified Knowledge Graph (`.kgraph`)** and a multi-engine reasoning stack — running both **folder-locally** (offline via `local-runtime` with zero server) and on a **Kompile server** — while keeping the agent-facing API in plain English so you never need to know PSL, MEBN, or first-order logic to use it.
 
+> [!TIP]
+> **Want a step-by-step hands-on tutorial?** Follow **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs (Local & Remote)](/getting-started/pdf-crawl-graph-walkthrough)** to verify out-of-the-box tools, crawl text-native and scanned PDFs in both local and remote modes, and run graph verification and reasoning queries.
+
 ---
 
 ## 1. The golden path (no formal logic required)
