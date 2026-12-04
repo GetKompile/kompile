@@ -20,6 +20,10 @@ my-project/
 
 Switching folders automatically switches memory, rules, code search, and indexed documents. In the browser UI (`kompile chat --web`), you can open multiple project folders side by side and each stays isolated in its own directory. *(For formal manifests or Git-backed knowledge repos, see **[Projects](./projects.md)**.)*
 
+### The harness is agent-configurable
+
+You do **not** have to hand-edit JSON under `.kompile/` or memorize slash commands to customize how Kompile behaves. Kompile exposes its own harness internals — setup diagnostics, subagent budgets, guardrails, hooks, skills, roles, sources, and peers — as **MCP tools**, so you can describe what you want in plain English and let your agent inspect, preview, and apply the configuration for you (with dry-run previews and confirmation gates before anything changes).
+
 ---
 
 ## Stage 1: "I want to build something in a folder" (first lines of code)
@@ -55,14 +59,18 @@ Behind the scenes, Kompile:
 
 ---
 
-## Stage 2: "I've built something with the harness — now make it repeatable and knowledge-backed"
+## Stage 2: "I've built something with the harness — now tailor it and add your docs"
 
-Once you have real code and a few sessions under your belt, layer on guardrails and local document knowledge without leaving your folder:
+Once you have real code and a few sessions under your belt, you can shape the harness around your workflow — either by **asking your agent directly** or by using interactive menus:
 
-### Make your workflow repeatable and safe
-- **Remember project conventions (`/memory`)**: Save build commands, architecture choices, and preferences into `<project>/.kompile/memory/` so future sessions follow them automatically.
-- **Reuse workflows (`/skills`) and enforce standards (`/enforcer`)**: Turn repeated prompts into reusable slash-command skills and configure the Enforcer & Judge so every turn respects your repo's rules.
-- **Stage risky edits & delegate**: Use `draft` to stage and review multi-file changes before applying them, delegate independent subtasks to subagents, and monitor spend anytime with `/cost` and `/usage`.
+### Let the agent configure the harness for you
+Because Kompile's internals are exposed through first-class MCP tools (`onboarding`, `project_config`, `enforcer_config`, `policy_enforce`, `hooks`, `judge_control`, `skill_manager`, `role_manager`, `sources`, `peer`), you can just ask in plain English:
+
+- *"Inspect my Kompile setup and explain how subagents, guardrails, and LSP are configured."*
+- *"Cap subagents to 3 workers, ban expensive models for workers, and save our Maven build command to project memory — preview the changes first."*
+- *"Add a reusable skill for our release checklist and turn on the Enforcer for this repo."*
+
+Safety rails are built in: configuration tools default to a dry-run preview (`dryRun=true`), require your explicit confirmation before changing guardrails or hooks, never expose raw secrets, and block subagents from weakening your rules. See **[Customizing the Harness Using an Agent](./customize-harness-with-agent.md)** for full examples. *(Prefer interactive terminal menus or direct slash commands? Use `kompile configure`, `/memory`, `/skills`, `/enforcer`, `draft`, `/cost`, and `/usage`.)*
 
 ### Bring your docs and local models into the folder (`local-runtime`)
 When you also want to search PDFs, Office docs, Markdown, or URLs — or run local LLMs on your own CPU/GPU — install the **`local-runtime`** add-on (one command, still zero servers):
