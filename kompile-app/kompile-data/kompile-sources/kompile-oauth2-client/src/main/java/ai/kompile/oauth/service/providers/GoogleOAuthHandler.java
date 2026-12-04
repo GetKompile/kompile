@@ -41,7 +41,7 @@ public class GoogleOAuthHandler extends AbstractOAuthProviderHandler {
     private static final String USERINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v2/userinfo";
     private static final String REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke";
 
-    private static final String DEFAULT_SCOPES = "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly email profile";
+    private static final String DEFAULT_SCOPES = "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/documents.readonly https://www.googleapis.com/auth/calendar.readonly email profile";
 
     private OAuthSettingsService settingsService;
 
@@ -125,7 +125,7 @@ public class GoogleOAuthHandler extends AbstractOAuthProviderHandler {
 
     @Override
     public List<String> getRelatedSources() {
-        return List.of("gdrive", "email");
+        return List.of("gdrive", "gmail", "gdocs", "google_workspace", "email");
     }
 
     @Override

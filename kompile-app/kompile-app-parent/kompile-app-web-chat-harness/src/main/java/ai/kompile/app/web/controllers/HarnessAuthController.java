@@ -31,6 +31,26 @@ public class HarnessAuthController {
     public record ApiKeyRequest(String provider, String credentialName, String apiKey, Boolean activate) { }
     public record SwitchRequest(String provider, String credentialName) { }
     public record LogoutRequest(String provider, String credentialName) { }
+    public record ClientRegistrationRequest(String provider, String clientId, String clientSecret, String tenantId) { }
+    public record ProviderRequest(String provider) { }
+    public record ErpConnectionRequest(
+            String sourceType,
+            String name,
+            String serviceRoot,
+            String tenant,
+            String username,
+            String secret,
+            Long expiresAt) { }
+    public record ErpRemoveRequest(String sourceType, String name) { }
+    public record ObsidianVaultRequest(
+            String name,
+            String vaultPath,
+            String restApiUrl,
+            String restApiToken,
+            Boolean enabled,
+            Boolean autoWatch,
+            Integer syncIntervalMinutes) { }
+    public record ObsidianRemoveRequest(String name) { }
     public record LoginStartRequest(
             String provider,
             String method,
@@ -77,6 +97,69 @@ public class HarnessAuthController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
         }
         return invoke(() -> service.logout(request.provider(), request.credentialName()));
+    }
+
+    @PostMapping("/client")
+    public ObjectNode saveClientRegistration(@RequestBody ClientRegistrationRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.saveClientRegistration(
+                request.provider(), request.clientId(), request.clientSecret(), request.tenantId()));
+    }
+
+    @PostMapping("/client/remove")
+    public ObjectNode removeClientRegistration(@RequestBody ProviderRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.removeClientRegistration(request.provider()));
+    }
+
+    @PostMapping("/erp")
+    public ObjectNode saveErpConnection(@RequestBody ErpConnectionRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.saveErpConnection(
+                request.sourceType(),
+                request.name(),
+                request.serviceRoot(),
+                request.tenant(),
+                request.username(),
+                request.secret(),
+                request.expiresAt()));
+    }
+
+    @PostMapping("/erp/remove")
+    public ObjectNode removeErpConnection(@RequestBody ErpRemoveRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.removeErpConnection(request.sourceType(), request.name()));
+    }
+
+    @PostMapping("/obsidian")
+    public ObjectNode saveObsidianVault(@RequestBody ObsidianVaultRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.saveObsidianVault(
+                request.name(),
+                request.vaultPath(),
+                request.restApiUrl(),
+                request.restApiToken(),
+                request.enabled(),
+                request.autoWatch(),
+                request.syncIntervalMinutes()));
+    }
+
+    @PostMapping("/obsidian/remove")
+    public ObjectNode removeObsidianVault(@RequestBody ObsidianRemoveRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.removeObsidianVault(request.name()));
     }
 
     @PostMapping("/login/start")

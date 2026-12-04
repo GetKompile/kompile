@@ -441,8 +441,11 @@ class OAuthProviderFlowsTest {
 
         assertEquals("reddit-refresh", credential.getRefresh());
         assertTrue(interaction.authorizationUri.toString().contains("duration=permanent"));
+        assertTrue(interaction.authorizationUri.toString().contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1456%2Foauth%2Fcallback"));
         assertEquals("Basic cmVkZGl0LWNsaWVudDpyZWRkaXQtc2VjcmV0",
                 transport.requests.get(0).headers().get("Authorization"));
+        assertEquals(RedditOAuthFlow.USER_AGENT,
+                transport.requests.get(0).headers().get("User-Agent"));
 
         QueueTransport refreshTransport = new QueueTransport(json(200, """
                 {"access_token":"reddit-new","refresh_token":"reddit-refresh",
@@ -451,7 +454,38 @@ class OAuthProviderFlowsTest {
         ManagedCredential refreshed = new RedditOAuthFlow(
                 refreshTransport, "reddit-client", "reddit-secret").refresh(credential);
         assertTrue(refreshTransport.requests.get(0).body().contains("grant_type=refresh_token"));
+        assertEquals(RedditOAuthFlow.USER_AGENT,
+                refreshTransport.requests.get(0).headers().get("User-Agent"));
         assertEquals("reddit-new", refreshed.getAccess());
+    }
+
+    @Test
+    void slackBrowserFlowExchangesCodeForBotTokenAndStoresTeamMetadata() throws Exception {
+        QueueTransport transport = new QueueTransport(json(200, """
+                {"ok":true,"access_token":"xoxb-slack-token","scope":"channels:read,users:read",
+                 "team":{"id":"T123","name":"Acme"}}
+                """));
+        TestInteraction interaction = new TestInteraction("slack-code");
+        SlackOAuthFlow flow = new SlackOAuthFlow(transport, "slack-client", "slack-secret");
+
+        ManagedCredential credential = flow.login(MANUAL_BROWSER, interaction);
+
+        assertEquals("xoxb-slack-token", credential.getAccess());
+        assertEquals("T123", credential.getMetadata("teamId"));
+        assertEquals("Acme", credential.getMetadata("teamName"));
+        assertEquals("slack-client", credential.getMetadata("clientId"));
+        assertTrue(interaction.authorizationUri.toString().contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1456%2Foauth%2Fcallback"));
+        assertEquals("https://slack.com/api", flow.toRequestAuth(credential).baseUrl());
+    }
+
+    @Test
+    void googleAndMicrosoftDefaultScopesCoverDocsCalendarAndPureGraph() {
+        assertTrue(GoogleOAuthFlow.DEFAULT_SCOPES.contains("documents.readonly"));
+        assertTrue(GoogleOAuthFlow.DEFAULT_SCOPES.contains("calendar.readonly"));
+        assertTrue(MicrosoftOAuthFlow.DEFAULT_SCOPES.contains("Files.Read"));
+        assertTrue(MicrosoftOAuthFlow.DEFAULT_SCOPES.contains("Sites.Read.All"));
+        assertFalse(MicrosoftOAuthFlow.DEFAULT_SCOPES.contains("outlook.office365.com"),
+                "Microsoft Entra v2 default scopes must not mix Graph and Outlook resources");
     }
 
     @Test

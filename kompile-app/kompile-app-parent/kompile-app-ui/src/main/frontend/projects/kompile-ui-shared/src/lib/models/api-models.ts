@@ -3048,6 +3048,8 @@ export interface CommandEventData {
   enabled?: boolean;
   rungs?: ModelRung[];
   provider?: string;
+  /** Optional Provider Accounts & Sign-In dialog tab for {@code menu:"auth"} (from /integrations). */
+  tab?: 'llm' | 'integration' | 'obsidian' | 'erp';
   currentModel?: string;
   /**
    * The chat runs on a native framework (its route, whichever vendor is being browsed). On every route

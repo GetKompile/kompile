@@ -44,12 +44,53 @@ final class OAuthSupport {
     private OAuthSupport() {
     }
 
+    static final int FIXED_CALLBACK_PORT = 1456;
+    static final String FIXED_CALLBACK_PATH = "/oauth/callback";
+
     static String callbackHost() {
         String configured = System.getenv("KOMPILE_OAUTH_CALLBACK_HOST");
         if (configured == null || configured.isBlank()) {
             configured = System.getenv("PI_OAUTH_CALLBACK_HOST");
         }
         return configured == null || configured.isBlank() ? "127.0.0.1" : configured.trim();
+    }
+
+    /**
+     * Resolves a deterministic loopback redirect URI for providers that enforce exact
+     * {@code redirect_uri} string matching (Reddit, Notion, Atlassian). Defaults to
+     * {@code http://<callbackHost>:1456/oauth/callback} unless overridden via {@code envVar}.
+     */
+    static URI resolveFixedRedirectUri(String envVar) {
+        if (envVar != null && !envVar.isBlank()) {
+            String configured = System.getenv(envVar);
+            if (configured != null && !configured.isBlank()) {
+                return URI.create(configured.trim());
+            }
+        }
+        return URI.create("http://" + callbackHost() + ":" + FIXED_CALLBACK_PORT + FIXED_CALLBACK_PATH);
+    }
+
+    /**
+     * Binds the local callback server on the exact port and path declared by {@code redirectUri}.
+     * Throws {@link IOException} if the URI is non-HTTP, specifies no explicit loopback port, or
+     * the port is already occupied, allowing callers to fall back cleanly to manual code entry.
+     */
+    static CallbackServer startFixedCallback(URI redirectUri, String expectedState) throws IOException {
+        if (!"http".equalsIgnoreCase(redirectUri.getScheme())) {
+            throw new IOException("Fixed callback URI is not HTTP: " + redirectUri);
+        }
+        int port = redirectUri.getPort();
+        if (port <= 0) {
+            throw new IOException("Fixed callback URI has no explicit port: " + redirectUri);
+        }
+        String host = redirectUri.getHost() == null || redirectUri.getHost().isBlank()
+                ? "127.0.0.1"
+                : redirectUri.getHost();
+        String bindHost = "localhost".equalsIgnoreCase(host) ? "127.0.0.1" : host;
+        String path = redirectUri.getPath() == null || redirectUri.getPath().isBlank()
+                ? FIXED_CALLBACK_PATH
+                : redirectUri.getPath();
+        return CallbackServer.start(bindHost, host, port, path, expectedState);
     }
 
     static Pkce generatePkce() throws IOException {

@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -188,6 +189,71 @@ class RedditDocumentLoaderTest {
                 .build()));
         assertEquals(2, attempts.get());
         verify(oauthService, times(1)).refreshConnection("reddit");
+    }
+
+    @Test
+    void loadsSingleRedditPostUrlDirectlyWithoutCrawlingSubreddit() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/comments/abc123.json", exchange -> respond(exchange, """
+                [
+                  {"data":{"children":[{"kind":"t3","data":{
+                    "id":"abc123","name":"t3_abc123","subreddit":"java","author":"alice",
+                    "title":"Specific Thread","selftext":"Thread body","score":42,
+                    "num_comments":1,"over_18":false,"created_utc":1700000100,
+                    "permalink":"/r/java/comments/abc123/specific_thread/"
+                  }}]}},
+                  {"data":{"children":[{"kind":"t1","data":{
+                    "id":"c9","author":"bob","body":"Great thread","score":7,"replies":""
+                  }}]}}
+                ]
+                """));
+        server.start();
+        RedditDocumentLoader loader = new RedditDocumentLoader(
+                null, new ObjectMapper(), HttpClient.newHttpClient(),
+                "http://127.0.0.1:" + server.getAddress().getPort());
+
+        var docs = loader.load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.REDDIT)
+                .pathOrUrl("https://www.reddit.com/r/java/comments/abc123/specific_thread/")
+                .metadata(Map.of("accessToken", "tok-1"))
+                .build());
+
+        assertEquals(1, docs.size());
+        assertEquals("abc123", docs.get(0).getMetadata().get("reddit.postId"));
+        assertTrue(docs.get(0).getText().contains("Specific Thread"));
+        assertTrue(docs.get(0).getText().contains("Great thread"));
+    }
+
+    @Test
+    void sinceFilterSkipsOlderRedditPosts() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/r/java/new.json", exchange -> respond(exchange, """
+                {"data":{"children":[
+                  {"data":{"id":"old1","subreddit":"java","author":"a","title":"Old",
+                    "selftext":"old","score":5,"num_comments":0,"over_18":false,
+                    "created_utc":1700000000,"permalink":"/r/java/comments/old1/old/"}},
+                  {"data":{"id":"new1","subreddit":"java","author":"b","title":"New",
+                    "selftext":"new","score":5,"num_comments":0,"over_18":false,
+                    "created_utc":1700010000,"permalink":"/r/java/comments/new1/new/"}}
+                ],"after":null}}
+                """));
+        server.start();
+        RedditDocumentLoader loader = new RedditDocumentLoader(
+                null, new ObjectMapper(), HttpClient.newHttpClient(),
+                "http://127.0.0.1:" + server.getAddress().getPort());
+
+        var docs = loader.load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.REDDIT)
+                .pathOrUrl("r/java")
+                .metadata(Map.of(
+                        "accessToken", "tok-1",
+                        "sortType", "new",
+                        "includeComments", false,
+                        "since", Instant.ofEpochSecond(1700005000).toString()))
+                .build());
+
+        assertEquals(1, docs.size());
+        assertEquals("new1", docs.get(0).getMetadata().get("reddit.postId"));
     }
 
     private static void respond(com.sun.net.httpserver.HttpExchange exchange, String body)

@@ -10,7 +10,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -29,6 +32,7 @@ public final class AtlassianOAuthFlow implements OAuthProviderFlow {
     static final String PROVIDER_ID = "atlassian";
     static final String CLIENT_ID_ENV = "KOMPILE_ATLASSIAN_CLIENT_ID";
     static final String CLIENT_SECRET_ENV = "KOMPILE_ATLASSIAN_CLIENT_SECRET";
+    static final String REDIRECT_URI_ENV = "KOMPILE_ATLASSIAN_REDIRECT_URI";
 
     private static final String AUTHORIZATION_ENDPOINT =
             "https://auth.atlassian.com/authorize";
@@ -101,22 +105,15 @@ public final class AtlassianOAuthFlow implements OAuthProviderFlow {
         String state = OAuthSupport.randomState();
         OAuthSupport.CallbackServer callback = null;
         boolean manual = options.manual();
-        URI callbackUri;
-        if (manual) {
-            callbackUri = URI.create("http://127.0.0.1:1456/oauth/callback");
-        } else {
+        URI callbackUri = OAuthSupport.resolveFixedRedirectUri(REDIRECT_URI_ENV);
+        if (!manual) {
             try {
-                callback = OAuthSupport.CallbackServer.start(
-                        "127.0.0.1",
-                        OAuthSupport.callbackHost(),
-                        0,
-                        "/oauth/callback",
-                        state);
+                callback = OAuthSupport.startFixedCallback(callbackUri, state);
                 callbackUri = callback.redirectUri();
             } catch (IOException e) {
                 manual = true;
-                callbackUri = URI.create("http://127.0.0.1:1456/oauth/callback");
-                interaction.info("Could not bind a callback port; switching to manual code entry.");
+                interaction.info("Could not bind callback listener on " + callbackUri
+                        + "; switching to manual code entry.");
             }
         }
 
@@ -219,7 +216,7 @@ public final class AtlassianOAuthFlow implements OAuthProviderFlow {
         if (cloudId == null || cloudId.isBlank()) {
             return credential;
         }
-        Map<String, String> metadata = new java.util.LinkedHashMap<>(credential.getMetadata());
+        Map<String, String> metadata = new LinkedHashMap<>(credential.getMetadata());
         metadata.put("cloudId", cloudId);
         String siteName = first.path("name").asText(null);
         if (siteName != null && !siteName.isBlank()) {
@@ -253,7 +250,7 @@ public final class AtlassianOAuthFlow implements OAuthProviderFlow {
             throw new IOException("Atlassian OAuth did not return a refresh token; "
                     + "offline_access scope is required");
         }
-        Map<String, String> metadata = new java.util.LinkedHashMap<>(
+        Map<String, String> metadata = new LinkedHashMap<>(
                 previous == null ? Map.of() : previous.getMetadata());
         metadata.put("clientId", fields.get("client_id"));
         String scope = OAuthSupport.optionalText(body, "scope");
@@ -265,8 +262,8 @@ public final class AtlassianOAuthFlow implements OAuthProviderFlow {
     }
 
     private String basic(String clientId) throws IOException {
-        return java.util.Base64.getEncoder().encodeToString(
-                (clientId + ":" + clientSecret()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return Base64.getEncoder().encodeToString(
+                (clientId + ":" + clientSecret()).getBytes(StandardCharsets.UTF_8));
     }
 
     private String clientId() throws IOException {
@@ -283,7 +280,9 @@ public final class AtlassianOAuthFlow implements OAuthProviderFlow {
                     + "Run `kompile auth login atlassian` and follow the prompt, or set "
                     + CLIENT_ID_ENV + " and " + CLIENT_SECRET_ENV
                     + " (developer.atlassian.com > your app > Authorization, callback "
-                    + "http://127.0.0.1, add the read scopes + offline_access).");
+                    + OAuthSupport.resolveFixedRedirectUri(REDIRECT_URI_ENV)
+                    + "; override with " + REDIRECT_URI_ENV
+                    + ", add the read scopes + offline_access).");
         }
         return configured.trim();
     }

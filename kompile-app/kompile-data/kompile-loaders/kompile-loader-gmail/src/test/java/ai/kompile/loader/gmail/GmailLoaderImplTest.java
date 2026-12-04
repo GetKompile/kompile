@@ -37,6 +37,8 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -307,6 +309,68 @@ class GmailLoaderImplTest {
 
         assertEquals(1, docs.size());
         assertEquals("new1", docs.get(0).getMetadata().get("gmail.messageId"));
+    }
+
+    @Test
+    void explicitSinceOlderThanThirtyDaysIsNotClampedWhenDaysBackIsOmitted() throws Exception {
+        Instant sixtyDaysAgo = Instant.now().minus(60, ChronoUnit.DAYS);
+        Instant fortyFiveDaysAgo = Instant.now().minus(45, ChronoUnit.DAYS);
+        ObjectNode oldMsg = buildMessage("m45", "t45", fortyFiveDaysAgo.toEpochMilli(), List.of());
+
+        server = startServer(List.of("m45"), Map.of("m45", oldMsg), Map.of(), List.of(), Map.of());
+        GmailApiClient apiClient = fakeClient();
+
+        Map<String, Object> meta = new HashMap<>();
+        meta.put("since", sixtyDaysAgo.toString());
+        meta.put("includeAttachments", false);
+
+        List<Document> docs = loader.load(apiClient, meta, null);
+
+        assertEquals(1, docs.size());
+        assertEquals("m45", docs.get(0).getMetadata().get("gmail.messageId"));
+    }
+
+    @Test
+    void midCrawl401RefreshesTokenWhenRefresherIsProvided() throws Exception {
+        AtomicInteger refreshes = new AtomicInteger();
+        AtomicReference<String> currentToken = new AtomicReference<>("expired-token");
+        ObjectNode msg = buildMessage("m1", "t1", Instant.now().toEpochMilli(), List.of());
+
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/messages", exchange -> {
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            if (!"Bearer fresh-token".equals(auth)) {
+                byte[] body = "{\"error\":\"unauthorized\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(401, body.length);
+                exchange.getResponseBody().write(body);
+                exchange.close();
+                return;
+            }
+            String path = exchange.getRequestURI().getPath();
+            String json = path.endsWith("/m1")
+                    ? MAPPER.writeValueAsString(msg)
+                    : "{\"messages\":[{\"id\":\"m1\"}]}";
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+
+        GmailApiClient apiClient = new GmailApiClient(
+                currentToken::get,
+                () -> {
+                    refreshes.incrementAndGet();
+                    currentToken.set("fresh-token");
+                },
+                "http://127.0.0.1:" + server.getAddress().getPort());
+
+        List<Document> docs = loader.load(apiClient, Map.of("includeAttachments", false), null);
+
+        assertEquals(1, refreshes.get());
+        assertEquals(1, docs.size());
+        assertEquals("m1", docs.get(0).getMetadata().get("gmail.messageId"));
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────

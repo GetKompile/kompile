@@ -8,5 +8,6 @@ ai.kompile.cli.main.auth.oauth.MicrosoftOAuthFlow
 ai.kompile.cli.main.auth.oauth.NotionOAuthFlow
 ai.kompile.cli.main.auth.oauth.RedditOAuthFlow
 ai.kompile.cli.main.auth.oauth.AtlassianOAuthFlow
+ai.kompile.cli.main.auth.oauth.SlackOAuthFlow
 ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow
 ai.kompile.cli.main.auth.oauth.GeminiCodeAssistOAuthFlow

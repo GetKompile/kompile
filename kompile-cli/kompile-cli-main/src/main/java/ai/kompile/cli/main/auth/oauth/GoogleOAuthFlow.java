@@ -38,6 +38,8 @@ public final class GoogleOAuthFlow implements OAuthProviderFlow {
     static final String DEFAULT_SCOPES =
             "https://www.googleapis.com/auth/drive.readonly"
                     + " https://www.googleapis.com/auth/gmail.readonly"
+                    + " https://www.googleapis.com/auth/documents.readonly"
+                    + " https://www.googleapis.com/auth/calendar.readonly"
                     + " email profile";
 
 

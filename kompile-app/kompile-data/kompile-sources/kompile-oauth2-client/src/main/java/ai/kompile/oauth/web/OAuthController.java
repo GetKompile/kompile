@@ -18,6 +18,8 @@ package ai.kompile.oauth.web;
 
 import ai.kompile.oauth.dto.*;
 import ai.kompile.oauth.service.OAuthConnectionService;
+import ai.kompile.oauth.service.providers.AtlassianCloudResourceResolver;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,7 +30,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -40,6 +44,7 @@ import java.util.Map;
 public class OAuthController {
 
     private static final Logger log = LoggerFactory.getLogger(OAuthController.class);
+    private static final ObjectMapper METADATA_MAPPER = new ObjectMapper();
 
     private final OAuthConnectionService connectionService;
 
@@ -283,10 +288,24 @@ public class OAuthController {
                     .body(Map.of("hasToken", false, "providerId", providerId,
                             "error", "No connected OAuth account for provider: " + providerId));
         }
-        return ResponseEntity.ok(Map.of(
-                "hasToken", true,
-                "providerId", providerId,
-                "accessToken", token));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("hasToken", true);
+        body.put("providerId", providerId);
+        body.put("accessToken", token);
+
+        String providerData = connectionService.getProviderData(providerId);
+        if (providerData != null && !providerData.isBlank()) {
+            body.put("providerData", providerData);
+            if ("atlassian".equalsIgnoreCase(providerId)) {
+                String cloudId = AtlassianCloudResourceResolver.resolveDefaultCloudId(
+                        METADATA_MAPPER, providerData);
+                if (cloudId != null && !cloudId.isBlank()) {
+                    body.put("cloudId", cloudId);
+                    body.put("metadata", Map.of("cloudId", cloudId));
+                }
+            }
+        }
+        return ResponseEntity.ok(body);
     }
 
     /**

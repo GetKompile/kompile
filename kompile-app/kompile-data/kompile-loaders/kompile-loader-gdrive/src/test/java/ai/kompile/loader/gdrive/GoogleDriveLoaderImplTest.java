@@ -123,4 +123,48 @@ class GoogleDriveLoaderImplTest {
 
         assertTrue(documents.isEmpty());
     }
+
+    @Test
+    void recursiveFolderTraversalLoadsNestedSubfolderFiles() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/drive/v3/files", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String query = exchange.getRequestURI().getRawQuery();
+            if ("/drive/v3/files".equals(path)) {
+                String body = query != null && query.contains("folder-child")
+                        ? "{\"files\":[{\"id\":\"file-nested\",\"mimeType\":\"text/plain\"}]}"
+                        : "{\"files\":[{\"id\":\"file-root\",\"mimeType\":\"text/plain\"},"
+                        + "{\"id\":\"folder-child\",\"mimeType\":\"application/vnd.google-apps.folder\"}]}";
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+                return;
+            }
+            String id = path.substring("/drive/v3/files/".length());
+            boolean media = query != null && query.contains("alt=media");
+            String body = media
+                    ? "Content of " + id
+                    : "{\"id\":\"" + id + "\",\"name\":\"" + id + ".txt\",\"mimeType\":\"text/plain\"}";
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", media ? "text/plain" : "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+
+        var documents = loader().load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.GDRIVE)
+                .metadata(Map.of(
+                        "accessToken", "test-token",
+                        "folderId", "folder-root",
+                        "recursive", true))
+                .build());
+
+        assertEquals(2, documents.size());
+        assertEquals("file-root", documents.get(0).getMetadata().get("gdrive_file_id"));
+        assertEquals("file-nested", documents.get(1).getMetadata().get("gdrive_file_id"));
+    }
 }
