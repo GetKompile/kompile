@@ -1,409 +1,193 @@
 # Walkthrough: Crawling PDFs & Querying Knowledge Graphs (Local & Remote)
 
-This walkthrough takes you end-to-end from a folder of PDFs (both text-native and scanned/image PDFs) to a queryable, verifiable **Knowledge Graph (`.kgraph`)** using the Kompile harness — showing **both** modes side by side:
+This walkthrough shows how a developer actually goes from a folder of PDFs (text-native, scanned, or mixed) to a searchable, verifiable **Knowledge Graph (`.kgraph`)** using the Kompile harness — **without hand-writing JSON payloads or REST requests**.
 
-1. **Project-Local Mode (Offline, Zero Server)** — runs inside your repository using the `local-runtime` companion (`<project>/data/crawls/` + `<project>/.kompile/graph.kgraph`).
-2. **Remote Runtime Mode (`kompile-app`)** — connects your harness to a running `kompile-app` server stack (`:8080` / `:8082` / `:8094`) for shared indices, scheduled crawls, Neo4j/pgvector persistence, or remote GPU OCR/embeddings.
+You talk to the harness in plain English (or run a couple of short CLI commands), and the agent handles capability discovery, dry-run previews, PDF OCR routing, asynchronous job tracking, and graph queries behind the scenes — in **both** modes:
+
+1. **Local Mode (Offline, Zero Server)** — runs directly inside your repository using the `local-runtime` overlay (`<project>/data/crawls/` + `<project>/.kompile/graph.kgraph`).
+2. **Remote Runtime Mode (`kompile-app`)** — connects your harness (`--url`) to a remote `kompile-app` server for shared team indices, Neo4j/pgvector persistence, scheduled crawls, or remote GPU OCR/embeddings.
 
 ```mermaid
 flowchart LR
-    PDF["PDFs (Text-Native, Scanned, Mixed)"] --> ROUTE{"Harness Mode"}
-    ROUTE -->|"Local Mode\n(cli-harness + local-runtime)"| LOC["LocalProjectCrawlBackend\nPDFBox+Tabula / vlm-ocr-pdf\n<project>/data/crawls/\n<project>/.kompile/graph.kgraph"]
-    ROUTE -->|"Remote Runtime\n(--url http://host:8080)"| REM["kompile-app-crawl-manager (:8082)\nGraph Subprocess (:8094) / Neo4j\nModel Staging (:8090)"]
-    LOC --> Q["Same Agent & Graph Tools\ncrawl_control • crawl_result\nrag_search • knowledge_graph\nask_graph_verify • graph_reason\ngraph_reasoning_query • graph_psl"]
-    REM --> Q
+    PDF["Your PDFs\n(Text, Scanned, Mixed)"] --> CHAT["You Ask in Kompile Chat\n(Terminal or Web Harness)"]
+    CHAT --> ROUTE{"Where It Runs"}
+    ROUTE -->|"Local Mode\n(cli-harness + local-runtime)"| LOC["Project-Local Pipeline\nPDFBox+Tabula / VLM OCR\n<project>/data/crawls/\n<project>/.kompile/graph.kgraph"]
+    ROUTE -->|"Remote Runtime\n(--url http://host:8080)"| REM["kompile-app Stack\nCrawl Manager (:8082)\nGraph Engine (:8094) / Staging (:8090)"]
+    LOC --> ASK["Ask & Verify in Plain English\n• Hybrid passage + graph search\n• Claim verification & evidence\n• Multi-hop paths & portable .kgraph"]
+    REM --> ASK
 ```
 
 ---
 
-## Step 0: Check That Your Harness Has the Crawl & Graph Tools
+## Step 0: Check your tier & how PDF routing works
 
-Before crawling, check which distribution tier you installed. Kompile intentionally keeps the default `cli-harness` lightweight and backend-agnostic (zero ND4J, DL4J, PDF/Office loaders, or Spring dependencies):
+Kompile keeps the default `cli-harness` lightweight (zero ND4J, DL4J, PDF/Office loaders, or Spring dependencies):
 
-| Installed Tier | Local PDF Crawl & Graph Tools (`crawl_*`, `ask_graph_*`, `knowledge_graph`) | Remote Server (`kompile chat --url` / `kompile crawl --url`) | Remote MCP Stdio (`kompile mcp-stdio --url`) |
+| Installed Tier | Local Offline PDF Crawling & `.kgraph` | Remote Server (`kompile chat --url` / `kompile crawl --url`) | Remote MCP Stdio (`kompile mcp-stdio --url`) |
 | --- | --- | --- | --- |
-| **Slim `cli-harness` only** *(default `install.sh`)* | Not loaded until `local-runtime` is overlaid (`OptionalToolAvailability` prints the install hint) | **Works out of the box** via pure-JDK HTTP & MCP SSE against the remote server | **Works out of the box** (30 remote crawl, RAG & graph tools over pure-JDK HTTP; local-only `graph_psl`, `graph_reasoning_query`, `model_runtime`, `pipeline` require `local-runtime` or `full`) |
-| **`cli-harness` + `local-runtime`** (`kompile install local-runtime`) | **All 33 crawl, RAG, pipeline & graph tools active out of the box** | **Works out of the box** | **Works out of the box** |
+| **Slim `cli-harness` only** *(default `install.sh`)* | Install `local-runtime` first (`kompile install local-runtime`) | **Works out of the box** over pure-JDK HTTP & MCP SSE | **Works out of the box** (30 remote crawl, RAG & graph tools; local-only `graph_psl`, `graph_reasoning_query`, `model_runtime`, `pipeline` need `local-runtime`) |
+| **`cli-harness` + `local-runtime`** | **All 33 crawl, RAG, pipeline & graph tools active out of the box** | **Works out of the box** | **Works out of the box** |
 | **Full platform (`full` / GPU variants)** | **All 33 crawl, RAG, pipeline & graph tools active out of the box** | **Works out of the box** | **Works out of the box** |
 
-### Install the local runtime overlay (for local crawling & offline `.kgraph` reasoning)
+If you want to crawl PDFs and query `.kgraph` files **locally with no server**, overlay `local-runtime` once:
 
 ```bash
-# Auto-detects CPU/GPU backend and drops lib/kompile-local-runtime.jar into ~/.kompile/lib/
-kompile install local-runtime
-
-# Verify installation and available runtimes
-kompile doctor
+kompile install local-runtime     # Auto-detects CPU/GPU backend and installs ~/.kompile/lib/kompile-local-runtime.jar
+kompile doctor                    # Verify installation
 ```
 
-### Verify the tools are active inside the harness
+### What the harness handles automatically
 
-Crawl and graph tools are organized into **progressive `DynamicToolManager` groups** so they do not bloat your prompt until needed:
+- **Progressive tool loading**: Crawl and graph tools live in deferred groups (`crawl`, `graph_query`, `graph_analysis`, `graph_write`) so they don't bloat normal coding turns. As soon as you ask to crawl a PDF or inspect a graph, the agent activates the right group on its own.
+- **Automatic PDF classification (`AUTO` routing)**: Both local and remote runtimes inspect each PDF page before extraction (using a 50 chars/page scanned-page threshold):
 
-| Group (`activate_tools`) | Tools exposed |
-| --- | --- |
-| `crawl` | `crawl_discover`, `crawl_documents`, `crawl_source`, `crawl_control`, `crawl_result`, `pipeline`, `model_runtime`, `knowledge_status`, `insights` *(plus `vlm_model_definition` in native chat)* |
-| `graph_query` | `knowledge_graph`, `graph_search`, `graph_reason`, `graph_reasoning_query`, `ask_graph_query`, `ask_graph_verify`, `ask_graph_explain`, `ask_graph_explain_fused`, `ask_graph_synthesize`, `ask_graph_claim`, `insights` |
-| `graph_analysis` | `graph_aggregate`, `graph_bayes`, `graph_centrality`, `graph_embeddings`, `graph_forecast`, `graph_psl`, `graph_simulate`, `ask_graph_mebn` |
-| `graph_write` | `ask_graph_assert`, `ask_graph_retract`, `ask_graph_subscribe`, `graph_import`, `graph_export` |
-| `memory` *(core)* | Includes `rag_search` and `knowledge_search` |
-
-Inside `kompile chat` (or from Claude Code / Codex / Antigravity connected to Kompile MCP), verify with:
-
-```json
-{ "tool": "activate_tools", "arguments": { "group": "crawl" } }
-```
-
-```json
-{ "tool": "crawl_discover", "arguments": {} }
-```
-
-`crawl_discover` returns the live backend mode (`local` vs `managed`), available pipeline templates (`standard-text`, `vlm-ocr-pdf`, `chat-model-document`, `table-aware`, etc.), loaders, chunkers, and selectable pipeline steps.
-
-### How PDFs are classified and extracted automatically
-
-Both local (`local-runtime`) and remote (`kompile-app`) runtimes share the same PDF routing vocabulary (`PdfContentClassifier`, `pdfRoutingMode=AUTO`, 50 chars/page scanned threshold):
-
-| PDF Type | Detection | Pipeline | Extraction Method |
+| PDF Type | Detected As | Pipeline Selected | How Text & Tables Are Extracted |
 | --- | --- | --- | --- |
 | **Text-native PDF** | Extractable text, no full-page scan images | `standard-text` | **PDFBox + Tabula** (text + structured tables) |
-| **Scanned / image PDF** | Image XObjects with `<50` chars/page | `vlm-ocr-pdf` *(or `chat-model-document`)* | Local VLM (`smoldocling-256m`) or configured multimodal chat model |
-| **Mixed PDF** | Some text pages, some scanned pages | `vlm-ocr-pdf` (`AUTO`) | Per-page split: VLM on scanned pages, PDFBox+Tabula on text pages |
+| **Scanned / image PDF** | Raster page images with `<50` chars/page | `vlm-ocr-pdf` *(or multimodal chat model)* | Local VLM (`smoldocling-256m`) or your configured multimodal chat model |
+| **Mixed PDF** | Some text pages, some scanned pages | `vlm-ocr-pdf` (`AUTO`) | Per-page split: VLM OCR on scanned pages, PDFBox+Tabula on text pages |
 
 ---
 
 ## Part 1: Project-Local PDF Crawl & Knowledge Graph (No Server)
 
-Use this workflow when working inside a local repository or private document folder with `kompile install local-runtime`. No `kompile-app` process is required.
+Use this when working inside a local repository or private document folder with `local-runtime` installed.
 
-### 1. Organize your PDFs in the project
+### 1. Put your PDFs in the project & open Kompile
 
 ```bash
 mkdir -p ./papers
 cp ~/Downloads/architecture-spec.pdf ~/Downloads/scanned-appendix.pdf ./papers/
-```
 
-*(Optional)* If you want a persistent project manifest with automatic multi-route PDF/VLM configuration, initialize the project once:
-
-```bash
+# Optional: generate kompile.project.json + AUTO PDF/VLM routing config in one command
 kompile project init --pdf-routing AUTO
+
+# Launch the harness (terminal or browser)
+kompile chat
+# or
+kompile chat --web
 ```
 
-This scans for PDFs/images and generates `kompile.project.json` plus `processing-route-config.json` wiring `standard-text` (PDFBox + Tabula) and `vlm-ocr-pdf` (`AUTO`).
+### 2. Preview the crawl in plain English (dry run first)
 
-### 2. Preview the crawl first (zero persistence)
+Before writing anything to disk, ask the agent to inspect your local crawl capabilities and preview how each PDF will be routed:
 
-Start `kompile chat` in your project directory (or use your MCP-connected coding agent), activate `crawl`, and run a dry-run preview to verify pipeline and loader resolution before writing anything:
+> *"Check what crawl pipelines are available here and run a dry-run preview on the PDFs in `./papers` so I can see which files will use text extraction vs. VLM OCR before indexing anything."*
 
-```json
-{
-  "tool": "crawl_documents",
-  "arguments": {
-    "name": "PDF architecture corpus",
-    "dryRun": true,
-    "documents": [
-      { "path": "./papers", "includePatterns": ["*.pdf"] }
-    ]
-  }
-}
-```
+**What you see**:
+- The agent activates the `crawl` tool group, inspects local loaders/pipelines (`crawl_discover`), and runs a zero-persistence preview (`dryRun`).
+- It reports back each discovered PDF, whether it is text-native, scanned, or mixed, and which pipeline (`standard-text` vs. `vlm-ocr-pdf` / multimodal chat) will process it.
 
-Check `pipelineResolution` and each document's `resolvedPipeline` in the preview response to confirm how each PDF will be processed.
+### 3. Run the crawl & watch live progress
 
-### 3. Run the local PDF crawl with graph extraction & learning
+Once the preview looks right, tell the agent to run the real crawl:
 
-Submit the asynchronous crawl job (for a directory of PDFs, use `crawl_documents`; for a single PDF, use `crawl_source`):
+> *"Crawl `./papers` into this project's local knowledge base with full graph extraction and learning. If no local extraction LLM is staged, use my active chat provider for entity extraction."*
 
-```json
-{
-  "tool": "crawl_documents",
-  "arguments": {
-    "name": "PDF architecture corpus",
-    "documents": [
-      { "path": "./papers", "includePatterns": ["*.pdf"] }
-    ],
-    "steps": [
-      "LOADING",
-      "MARKDOWN_EXTRACTION",
-      "CHUNKING",
-      "LEXICAL_INDEX",
-      "GRAPH_EXTRACTION",
-      "VECTOR_INDEXING",
-      "ENTITY_RESOLUTION",
-      "ENRICHMENT",
-      "LEARNING"
-    ]
-  }
-}
-```
+**What happens behind the scenes**:
+- The harness submits an asynchronous crawl job (`crawl_documents` for a folder, or `crawl_source` for one file) covering loading, markdown/table extraction, chunking, lexical + vector indexing, entity/relation extraction, entity resolution, enrichment, and graph learning.
+- You don't need to wait passively: the job runs asynchronously while you can keep chatting, inspect progress in the **Activity Pane** (`↓` in terminal) or **Web `/processes`** tab, or run `/dashboard-crawl` to see live throughput and stage status.
+- When the job finishes, the agent pulls the structured result handle (`crawl_result`) and gives you a concise summary of indexed documents, chunks, entities, and relationships.
 
-Or for a single scanned PDF using the VLM OCR pipeline:
+*(Prefer a non-interactive shell run without opening chat? Run `kompile crawl --offline --local-agent crawl-worker`.)*
 
-```json
-{
-  "tool": "crawl_source",
-  "arguments": {
-    "path": "./papers/scanned-appendix.pdf",
-    "pipelineId": "vlm-ocr-pdf",
-    "steps": [
-      "LOADING",
-      "MARKDOWN_EXTRACTION",
-      "CHUNKING",
-      "LEXICAL_INDEX",
-      "GRAPH_EXTRACTION",
-      "ENTITY_RESOLUTION",
-      "ENRICHMENT",
-      "LEARNING"
-    ]
-  }
-}
-```
+### Where your local artifacts live
 
-> [!TIP]
-> **Using your chat provider for graph extraction:** In local mode, `graphExtraction: { "llmProvider": "chat" }` routes entity/relation extraction through your configured Kompile chat provider instead of requiring a separate local LLM.
-
-### 4. Monitor progress and collect the result handle
-
-`crawl_documents` and `crawl_source` return a `jobId` immediately (`async=true` by default). Poll `crawl_control` respecting the returned `pollAfterMs` until `terminal=true`:
-
-```json
-{
-  "tool": "crawl_control",
-  "arguments": {
-    "operation": "status",
-    "jobId": "<jobId>"
-  }
-}
-```
-
-Once `terminal=true`, retrieve the structured result handle and follow-up actions:
-
-```json
-{
-  "tool": "crawl_result",
-  "arguments": {
-    "jobId": "<jobId>"
-  }
-}
-```
-
-### Alternative: Run non-interactively from the shell (`kompile crawl --offline`)
-
-```bash
-kompile crawl --offline --local-agent crawl-worker
-```
-
-### Where local artifacts are stored
-
-- **`<project>/data/crawls/`** — converted markdown, chunks, lexical/dense index (`semantic-index.jsonl`), and crawl job state.
-- **`<project>/.kompile/graph.kgraph`** — project-local unified knowledge graph (`COMPACT_V3`) containing entities, relations, provenance chunks, opinions, and learned KGE/PSL/MEBN artifacts.
+- **`<project>/data/crawls/`** — extracted markdown, chunks, lexical/dense search index, and job history.
+- **`<project>/.kompile/graph.kgraph`** — self-contained project knowledge graph (`COMPACT_V3`) holding entities, relationships, source provenance, subjective-logic opinions, and learned weights.
 
 ---
 
-## Part 2: Remote Runtime PDF Crawl & Knowledge Graph (`kompile-app`)
+## Part 2: Remote Runtime PDF Crawl (`kompile-app`)
 
-Use remote runtime mode when you want a shared team knowledge base, persistent Neo4j/pgvector storage, scheduled crawls, or a dedicated GPU host running VLM OCR and dense embeddings.
+Use remote runtime mode when you want a shared team knowledge base, Neo4j/pgvector storage, scheduled crawls, or a dedicated GPU box running VLM OCR and embeddings.
 
-### 1. Verify the remote server stack is healthy
+### 1. Connect the harness to your remote server
 
-In Kompile's three-process architecture, crawls run on **`kompile-app-crawl-manager` (`:8082`)**, admin/graph ops on **`kompile-app-main` (`:8080`)**, the isolated graph engine on **`:8094`**, and model staging on **`:8090`**:
+Even a **bare slim `cli-harness`** (without `local-runtime`) connects directly over pure-JDK HTTP:
 
 ```bash
-# Readiness check (returns setupComplete: true on all three app ports)
-curl -sf http://<server-host>:8082/api/setup/status
-
-# Graph subprocess health
-curl -sf http://<server-host>:8094/health
-
-# Staged models (embeddings, VLM OCR, extraction LLM)
-curl -sf http://<server-host>:8090/api/staging/models
-```
-
-### 2. Connect the harness to the remote runtime
-
-Pick the surface that fits your workflow:
-
-**Option A — Interactive terminal chat (works even from bare `cli-harness` via MCP SSE):**
-```bash
+# Option A — Interactive terminal chat against the remote runtime
 kompile chat --url http://<server-host>:8080
-```
 
-**Option B — Dedicated crawl-and-reason REPL:**
-```bash
+# Option B — Dedicated crawl-and-reason REPL
 kompile crawl --url http://<server-host>:8080 --mode supervised
-```
 
-**Option C — MCP stdio / external agents (Claude Code, Codex, Antigravity — works out of the box on bare `cli-harness` too):**
-```bash
+# Option C — MCP stdio bridge for external agents (Claude Code, Codex, Antigravity)
 kompile mcp-stdio --url http://<server-host>:8080
 ```
-*(Optional overrides: `--crawl-url http://<server-host>:8082` and `--graph-url http://<server-host>:8094`. Uses pure-JDK HTTP with zero Spring/ND4J dependencies; install `local-runtime` only if you also want local-only `graph_psl`, `graph_reasoning_query`, `model_runtime`, or `pipeline`.)*
 
-### 3. Preflight and launch the remote PDF crawl
+*(By default `--url` auto-discovers the three server personas: admin `:8080`, crawl manager `:8082`, and graph engine `:8094`. You can override them explicitly with `--crawl-url` and `--graph-url`. Quick readiness check from any shell: `curl -sf http://<server-host>:8082/api/setup/status`.)*
 
-1. Run a preflight check against the remote crawl manager:
-   ```json
-   { "tool": "crawl_control", "arguments": { "operation": "preflight" } }
-   ```
-2. Discover remote source types, fact sheets, and registered VLM/OCR pipelines:
-   ```json
-   { "tool": "crawl_discover", "arguments": {} }
-   ```
-3. Launch the PDF crawl using the **exact same `crawl_documents` / `crawl_source` tool calls** as Part 1 (optionally adding `"factSheetId": "<id>"` to scope the crawl to a specific fact sheet):
-   ```json
-   {
-     "tool": "crawl_documents",
-     "arguments": {
-       "name": "Shared PDF specification crawl",
-       "factSheetId": "architecture",
-       "documents": [
-         { "path": "/data/input_documents/pdfs", "includePatterns": ["*.pdf"] }
-       ],
-       "graphExtraction": {
-         "schemaMode": "LENIENT"
-       }
-     }
-   }
-   ```
-4. Monitor via `crawl_control` (`operation="status"`, `jobId="<jobId>"`), or check live remote progress directly via REST / chat dashboards:
-   ```bash
-   # Rich active job status on kompile-app-crawl-manager (:8082)
-   curl -sf http://<server-host>:8082/api/unified-crawl/jobs/active
+### 2. Preflight & launch the remote crawl in plain English
 
-   # Graph node/edge statistics
-   curl -sf http://<server-host>:8082/api/knowledge-graph/statistics
-   ```
-   Inside chat, `/dashboard-crawl` and `/dashboard-graph` (or the `insights` tool) summarize crawl throughput and graph growth without cluttering context.
+Inside chat, ask the agent using the exact same workflow as local mode:
 
-> [!NOTE]
-> **Reverse proxy timeouts:** Remote `crawl_source` defaults to a `900`s wait budget. If your remote runtime sits behind nginx or another reverse proxy, either keep `async=true` (recommended) or pass `timeoutSeconds` below the proxy read timeout.
+> *"Preflight the remote crawl server, show me the existing fact sheets and registered OCR pipelines, then crawl `/data/input_documents/pdfs` into the `architecture` fact sheet with lenient graph extraction."*
+
+**What you see**:
+- The harness runs a preflight check against `kompile-app-crawl-manager` (`:8082`), discovers remote source types and fact sheets, and submits the remote crawl job.
+- Track progress live with **`/dashboard-crawl`** and **`/dashboard-graph`** in chat (or open the **Project**, **Fact Sheets**, and **Graph** tabs in `kompile chat --web`).
+- If your remote server sits behind a reverse proxy with a strict read timeout, the harness's default asynchronous job mode avoids long blocking HTTP connections automatically.
 
 ---
 
-## Part 3: Query, Verify & Reason Over the Graph (Both Modes)
+## Part 3: Query, Verify & Reason Over Your Graph (Both Modes)
 
-Once `crawl_result` reports completion, the querying and reasoning workflow is **identical** whether your graph lives in local `<project>/.kompile/graph.kgraph` or on a remote `kompile-app` server.
+Once the crawl finishes, **the workflow is identical** whether your graph lives in local `<project>/.kompile/graph.kgraph` or on a remote `kompile-app` server. Just ask in plain English:
 
-Activate the `graph_query` (and optionally `graph_analysis` / `graph_write`) groups first:
+### 1. Inspect what was extracted before querying
 
-```json
-{ "tool": "activate_tools", "arguments": { "group": "graph_query" } }
-```
+> *"Show me the entity types, node/edge counts, and predicate names extracted from these PDFs."*
 
-### 1. Discover the exact schema & predicate vocabulary
+The harness inspects the live graph schema (`knowledge_graph`, `graph_reasoning_query`) so neither you nor the agent ever guesses predicate names.
 
-Never guess predicate names — inspect what the PDF extraction actually produced:
+### 2. Hybrid document + graph search
 
-```json
-{ "tool": "knowledge_graph", "arguments": { "action": "list_predicates" } }
-```
+> *"What do these specs say about failover timeout budgets, and which services are linked to them?"*
 
-```json
-{ "tool": "graph_reasoning_query", "arguments": { "operation": "SCHEMA" } }
-```
+The agent runs hybrid passage retrieval (`rag_search`) alongside graph-neighborhood lookup (`graph_search`), returning grounded answers with exact source-document attribution.
 
-### 2. Hybrid document + graph retrieval
+### 3. Verify claims & inspect evidence
 
-Combine lexical/dense passage retrieval with graph-neighborhood search:
+> *"Verify whether `ServiceA` depends on `QueueB` based on the crawled PDFs, and show me the supporting evidence, any counter-evidence, and the reasoning trace."*
 
-```json
-{ "tool": "rag_search", "arguments": { "query": "failover timeout budget", "limit": 8 } }
-```
+The harness checks the claim (`ask_graph_verify`, `graph_reason`, `ask_graph_explain`) and reports a plain-English verdict — **`SUPPORTED`**, **`REFUTED`**, or **`UNKNOWN`** — along with confidence, uncertainty, evidence bullets, and the rule-derivation chain.
 
-```json
-{ "tool": "graph_search", "arguments": { "query": "failover timeout" } }
-```
+### 4. Multi-hop paths, pattern queries & structural analysis
 
-### 3. Verify claims and trace derivations
+> *"List every service that depends on `QueueB`, trace the shortest dependency path from `ServiceA` to `DatabaseC`, and highlight the highest-centrality components in the graph."*
 
-Verify a specific relationship extracted from your PDFs and inspect its supporting/counter evidence and uncertainty:
+Under the hood, the agent translates your question into pattern queries (`ask_graph_query`), shortest-path / `WHY` / `WHY_NOT` reasoning (`graph_reasoning_query`), and structural or probabilistic analysis (`graph_centrality`, `graph_bayes`, `graph_embeddings`, `graph_psl`, `ask_graph_mebn`).
 
-```json
-{
-  "tool": "ask_graph_verify",
-  "arguments": { "atom": "dependsOn(ServiceA, QueueB)" }
-}
-```
+### 5. Move a graph between machines (`.kgraph` portability)
 
-Ask for a plain-English explanation of an entity or fact, or a full rule-derivation tree:
+Crawl heavy PDFs once on a GPU workstation or remote server, then bring the graph to your laptop for offline work:
 
-```json
-{ "tool": "graph_reason", "arguments": { "target": "ServiceA" } }
-```
-
-```json
-{ "tool": "ask_graph_explain", "arguments": { "atom": "dependsOn(ServiceA, QueueB)" } }
-```
-
-### 4. Pattern queries, shortest paths & counterfactual analysis
-
-Run pattern queries (always prefix variables with `?`) or multi-hop `PATH` / `WHY` / `WHY_NOT` checks:
-
-```json
-{
-  "tool": "ask_graph_query",
-  "arguments": {
-    "conjuncts": [
-      { "predicate": "dependsOn", "args": ["?service", "QueueB"] }
-    ]
-  }
-}
-```
-
-```json
-{
-  "tool": "graph_reasoning_query",
-  "arguments": {
-    "operation": "PATH",
-    "source": "ServiceA",
-    "target": "DatabaseC"
-  }
-}
-```
-
-For probabilistic soft-logic or structural analysis, activate `graph_analysis` and run `graph_psl`, `ask_graph_mebn`, `graph_bayes`, `graph_centrality`, or `graph_embeddings`.
-
-### 5. Move a graph between local and remote (`.kgraph` portability)
-
-You can crawl PDFs on a GPU workstation (or remote `kompile-app`), export a portable `.kgraph` container, and import it on a laptop for offline querying:
-
-```json
-{
-  "tool": "graph_export",
-  "arguments": {
-    "path": "./exports/architecture-pdfs.kgraph",
-    "format": "PORTABLE_V2"
-  }
-}
-```
-
-On another machine (with `local-runtime`):
-
-```json
-{
-  "tool": "graph_import",
-  "arguments": { "path": "./exports/architecture-pdfs.kgraph" }
-}
-```
+- **On the GPU host / remote session**:
+  > *"Export this knowledge graph as a portable `.kgraph` to `./exports/architecture-pdfs.kgraph`."*
+- **On your laptop (with `local-runtime`)**:
+  > *"Import `./exports/architecture-pdfs.kgraph` into my local graph so I can query and verify claims offline."*
 
 ---
 
 ## Troubleshooting
 
-| Symptom | Cause | Fix |
+| Symptom | Likely Cause | What to Do |
 | --- | --- | --- |
-| `Tool 'crawl_documents' requires the local embeddings/graph/crawl runtime` | Running bare `cli-harness` without `local-runtime` | Run `kompile install local-runtime` for local mode, or connect to a remote server with `kompile chat --url http://<host>:8080` |
-| Scanned PDF produces little or no extracted text | PDF pages are raster images and VLM pipeline wasn't selected | Ensure `pdfRoutingMode=AUTO` (`kompile project init --pdf-routing AUTO`) or pass `pipelineId="vlm-ocr-pdf"` / `chat-model-document` |
-| Duplicate crawl jobs launched | Re-calling `crawl_documents` while `terminal=false` | Keep polling `crawl_control operation=status jobId=<id>` respecting `pollAfterMs`, then call `crawl_result` once `terminal=true` |
-| `ask_graph_query` returns zero results | Forgot `?` prefix on query variables or guessed a predicate name | Call `knowledge_graph action=list_predicates` first and prefix every variable with `?` |
-| Remote `/api/unified-crawl/...` returns `404` on `:8080` | Crawl endpoints moved to `kompile-app-crawl-manager` (`:8082`) | Point REST/crawl overrides at `:8082` (or let `--url http://<host>:8080` auto-resolve `KompileService.CRAWL`) |
+| *"Tool requires the local embeddings/graph/crawl runtime"* | Running bare `cli-harness` with no `--url` and no `local-runtime` | Run `kompile install local-runtime` for offline local crawling, or connect to a server with `kompile chat --url http://<host>:8080` |
+| Scanned PDF yields little or no text | Pages are raster images and text-only extraction ran | Run `kompile project init --pdf-routing AUTO` or ask the agent to re-crawl that file using the `vlm-ocr-pdf` (or multimodal chat) pipeline |
+| Crawl job appears to run twice | Starting a second crawl while the first job is still in progress | Check `/dashboard-crawl` or ask *"What is the status of the active crawl job?"* instead of re-submitting |
+| Graph query returns empty results | Predicate or entity name didn't match extracted vocabulary | Ask *"List the predicates and top entities in this graph"* first, then re-query using the discovered names |
+| Remote crawl endpoints return `404` on `:8080` | Crawl APIs live on `kompile-app-crawl-manager` (`:8082`) | Pass `--url http://<host>:8080` (auto-routes crawl calls) or explicitly pass `--crawl-url http://<host>:8082` |
 
 ---
 
 ## Related guides
 
-- **[Knowledge Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning)** — Deep dive into the reasoning stack (OWL-RL, Datalog, PSL, MEBN, KGE, Subjective Logic) and `.kgraph` layout
+- **[How a Kompile Session Works](/getting-started/how-it-works)** — How a standard agent turn uses memories, reminders, exploration, edits, and cost tracking
+- **[Knowledge Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning)** — Deep dive into OWL-RL, Datalog, PSL, MEBN, KGE, Subjective Logic, and `.kgraph` layout
 - **[Crawl Jobs](/concepts/crawl-jobs)** — All 25+ source types, loaders, and distributed crawl architecture
 - **[Local Models & `local-runtime`](/local-models/)** — Installing `local-runtime` and selecting CPU/GPU backends
-- **[Graph CLI Commands](/cli/graph-commands)** — `kompile graph ...` terminal commands
+- **[Graph CLI Commands](/cli/graph-commands)** — Direct `kompile graph ...` terminal commands
 - **[Projects](/getting-started/projects)** — Per-project `.kompile/` and `data/` layout
