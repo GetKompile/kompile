@@ -17,7 +17,7 @@ You rarely need to type sub-arguments by hand — Kompile's configuration comman
 | `/subagent-config` | Numbered subagent settings wizard (limits, budgets, bans, routes, tool preload) + `/subagent-config failover` |
 | `/workflow create` | Guided workflow team builder (participants, inline roles, edges, gates, models) |
 | `/roles` | Interactive role menu (list, create, edit, delete, assign) |
-| `/enforcer init` *(or `/judge init`, `kompile configure enforcer`)* | Numbered Enforcer & Judge rules setup wizard (keyword vs. LLM judge, bans, rules) |
+| `/enforcer` *(or `/judge`, `kompile configure enforcer`)* | Numbered Enforcer & Judge menu (live toggles, rules, judgements, plus option **1** setup wizard; `/enforcer init` jumps straight to setup) |
 | `/policy-enforce` *(or `/policy-enforce-global`)* | Staged terminal editor for periodic policy items, triggers, and auditor model |
 | `/resources setup` *(or `/resources add`)* | Guided resource-admission rule wizard (`high` vs. `low` classes) |
 | `/ui` *(or `kompile configure ui`)* | Live-preview numbered display wizard (presets, sidebar, content placement, save scope) |
@@ -116,7 +116,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 
 | Command | Description | Common sub-arguments |
 | --- | --- | --- |
-| `/judge` | Unified judge & enforcer control (aliases: `/enforcer`, `/enforce`; `init` opens setup wizard) | `init` *(wizard)*, `status`, `on`, `off`, `global`, `workflow`, `judgements`, `config`, `rules`, `delete`, `reload`, `direction`, `memory on\|off`, `chat`, `cost`, `feedback` |
+| `/judge` | **Wizard (bare):** unified judge & enforcer menu (aliases: `/enforcer`, `/enforce`; `init` jumps straight to setup wizard) | *(bare = menu)*, `init` *(wizard)*, `status`, `on`, `off`, `global`, `workflow`, `judgements`, `config`, `rules`, `delete`, `reload`, `direction`, `memory on\|off`, `chat`, `cost`, `feedback` |
 | `/judge-global` | Persistent master judge switch across sessions | `on`, `off`, `status` |
 | `/rules` | Show active judge policy rules | — |
 | `/policy-enforce` | **Wizard (bare):** staged editor for session policy items, audit trigger, and auditor | *(bare = wizard)*, `status`, `add`, `remove`, `on`, `off`, `run` |

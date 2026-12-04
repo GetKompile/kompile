@@ -77,8 +77,8 @@ Manual controls inside chat:
 
 Use Kompile's numbered interactive wizards instead of hand-editing JSON files:
 
-- **Project enforcer & judge rules wizard:** run `/judge init` (or `/enforcer init`) inside chat, or `kompile configure enforcer` / `kompile enforcer init` from the terminal (`EnforcerSetupWizard`).
-- **Judge backend & performance harness wizard:** run `kompile configure judge` (or bare `kompile configure`, option **7**).
+- **Interactive Enforcer & Judge menu (inside chat):** run bare `/judge` (or `/enforcer`) to open a numbered menu showing live status with one-keystroke toggles (session judge, global judge, memory mandate), rule/judgement inspection, reload, and option **1** to launch the full setup wizard (`EnforcerSetupWizard`). Or run `/judge init` (`/enforcer init`) to jump straight into the setup wizard.
+- **Terminal setup wizards:** run `kompile configure enforcer` / `kompile enforcer init` (`EnforcerSetupWizard`), `kompile configure judge` (judge backend & performance harness), or bare `kompile configure` (options **6** and **7**).
 - **Project judge model profiles:** run `/setup` inside chat and choose **Manage project judge profiles and vendor defaults** (`JudgeDefaultsWizard`) to pick live-discovered judge models and thinking levels per vendor.
 - **Periodic subagent policy audits:** run bare `/policy-enforce` (or `/policy-enforce-global`) to open the staged terminal editor (`PolicyEnforceWizard`).
 
@@ -87,8 +87,9 @@ Use Kompile's numbered interactive wizards instead of hand-editing JSON files:
 Once configured, `/judge` (aliases: `/enforcer`, `/enforce`) controls the live session:
 
 ```text
-/judge                         # show active backend, rules, direction state, global switch
-/judge init                    # run the interactive Enforcer & Judge setup wizard
+/judge                         # interactive numbered menu (prints status when non-interactive)
+/judge status                  # print active backend, rules, direction state, global switch
+/judge init                    # jump straight into the Enforcer & Judge setup wizard
 /judge on | off                # enable or disable for this session
 /judge global on | off         # persistent master switch across sessions (/judge-global)
 /judge workflow                # configure required skills, memories, and plan-before-mutation
