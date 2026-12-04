@@ -4,6 +4,26 @@ Inside `kompile chat` (and supported passthrough / web chat sessions), slash com
 
 Type `/` in the prompt to open interactive tab completion with inline descriptions and sub-arguments.
 
+## Interactive Wizards (No Flags Needed)
+
+You rarely need to type sub-arguments by hand — Kompile's configuration commands open **numbered interactive wizards** directly in your terminal:
+
+| Run This Bare / Command | Interactive Wizard Opened |
+| --- | --- |
+| `/onboard` *(or `kompile onboard`)* | First-run onboarding wizard (harnesses, auth, conversation import, peers) |
+| `/setup` *(or `kompile configure`)* | Full chat & project setup wizard (includes Judge profiles via `JudgeDefaultsWizard`) |
+| `/auth` *(or `kompile auth login`)* | Numbered vendor, auth route, credential, and model wizard |
+| `/model` | Interactive model picker & failover ladder editor (`/model failover`) |
+| `/subagent-config` | Numbered subagent settings wizard (limits, budgets, bans, routes, tool preload) + `/subagent-config failover` |
+| `/workflow create` | Guided workflow team builder (participants, inline roles, edges, gates, models) |
+| `/roles` | Interactive role menu (list, create, edit, delete, assign) |
+| `/enforcer init` *(or `/judge init`, `kompile configure enforcer`)* | Numbered Enforcer & Judge rules setup wizard (keyword vs. LLM judge, bans, rules) |
+| `/policy-enforce` *(or `/policy-enforce-global`)* | Staged terminal editor for periodic policy items, triggers, and auditor model |
+| `/resources setup` *(or `/resources add`)* | Guided resource-admission rule wizard (`high` vs. `low` classes) |
+| `/ui` *(or `kompile configure ui`)* | Live-preview numbered display wizard (presets, sidebar, content placement, save scope) |
+
+All sub-arguments listed in the tables below remain available as direct shortcuts for power users and scripts.
+
 ## Setup, Auth & Models
 
 | Command | Description | Common sub-arguments |
@@ -34,10 +54,10 @@ Type `/` in the prompt to open interactive tab completion with inline descriptio
 | `/local-agents` | List built-in and custom local agents | — |
 | `/agent-chat` | Start direct agent chat | — |
 | `/subagents` | List available subagents and active children | — |
-| `/subagent-config` | Configure subagent concurrency, model bans, budgets, and failover | `status`, `max <N\|unlimited>`, `ban <glob>`, `unban <glob>`, `clear-bans`, `budget <N\|unlimited>`, `ceiling <N\|off>`, `time <min\|off>`, `autoresume`, `grace <sec>`, `failover` |
+| `/subagent-config` | **Wizard (bare):** subagent concurrency, model bans, budgets, routes, preload, and failover | *(bare = wizard)*, `failover` *(wizard)*, `status`, `max`, `per-session`, `ban`, `budget`, `cost-budget`, `ceiling`, `time`, `autoresume`, `route`, `preload-tools` |
 | `/subagent-breakdown` | Inspect where a subagent's tokens came from (startup, skills, tools, results) | subagent id |
-| `/workflow` | Manage workflow teams, gates, and participant models | `show`, `approve [gate]`, `models`, `model`, `create`, `list`, `delete` |
-| `/roles` | List and manage agent roles | — |
+| `/workflow` | Manage workflow teams, gates, and participant models (`create` opens guided wizard) | `create` *(wizard)*, `show`, `approve [gate]`, `models`, `model`, `list`, `delete` |
+| `/roles` | **Wizard (bare):** interactive menu to list, create, edit, delete, and assign roles | *(bare = wizard)* |
 | `/role` | Show or assign the active role | role name |
 | `/skills` | List available skills (built-in, user, and project) | — |
 | `/ask` | Ask a one-off question | question text |
@@ -96,11 +116,11 @@ Type `/` in the prompt to open interactive tab completion with inline descriptio
 
 | Command | Description | Common sub-arguments |
 | --- | --- | --- |
-| `/judge` | Unified judge & enforcer control (aliases: `/enforcer`, `/enforce`) | `status`, `on`, `off`, `global`, `workflow`, `judgements`, `config`, `rules`, `init`, `delete`, `reload`, `direction`, `memory on\|off`, `chat`, `cost`, `feedback` |
+| `/judge` | Unified judge & enforcer control (aliases: `/enforcer`, `/enforce`; `init` opens setup wizard) | `init` *(wizard)*, `status`, `on`, `off`, `global`, `workflow`, `judgements`, `config`, `rules`, `delete`, `reload`, `direction`, `memory on\|off`, `chat`, `cost`, `feedback` |
 | `/judge-global` | Persistent master judge switch across sessions | `on`, `off`, `status` |
 | `/rules` | Show active judge policy rules | — |
-| `/policy-enforce` | Audit session policy items every N turns or interval | `status`, `add`, `remove`, `on`, `off`, `run` |
-| `/policy-enforce-global` | Manage project-wide policy items, audit trigger, and auditor | `status`, `add`, `remove`, `on`, `off`, `trigger`, `auditor` |
+| `/policy-enforce` | **Wizard (bare):** staged editor for session policy items, audit trigger, and auditor | *(bare = wizard)*, `status`, `add`, `remove`, `on`, `off`, `run` |
+| `/policy-enforce-global` | **Wizard (bare):** staged editor starting in project-wide scope | *(bare = wizard)*, `status`, `add`, `remove`, `on`, `off`, `trigger`, `auditor` |
 | `/hooks` | Manage Claude-style tool hooks (`.kompile/hooks.json` / `~/.kompile/hooks.json`) | `list`, `add`, `edit`, `enable`, `disable`, `delete` |
 | `/archive` | List archived enforced turns | — |
 | `/rollback` | Roll back archived enforced turns | turn id |
@@ -131,7 +151,7 @@ Type `/` in the prompt to open interactive tab completion with inline descriptio
 | `/jobs` | List background jobs | — |
 | `/jobs-remove` | Remove a background job | job id |
 | `/jobs-clear` | Clear all background jobs | — |
-| `/resources` | Configure tool-argument resource admission rules (`low` vs `high`) | `setup`, `add`, `show`, `sources`, `rules`, `check`, `rule`, `remove`, `default`, `unknown-shell`, `inherit`, `global`, `json` |
+| `/resources` | Configure tool-argument resource admission rules (`setup`/`add` opens guided wizard) | `setup` *(wizard)*, `add` *(wizard)*, `show`, `sources`, `rules`, `check`, `rule`, `remove`, `default`, `unknown-shell`, `inherit`, `global`, `json` |
 | `/resource-monitor` | Live per-chat CPU/RSS/GPU and managed subprocess controls | `show`, `status`, `stop`, `kill <id> confirm`, `embeddings stop confirm` |
 
 ## Tools, RAG, Planning, UI & Passthrough
