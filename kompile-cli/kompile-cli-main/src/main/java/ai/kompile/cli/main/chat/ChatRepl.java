@@ -58,6 +58,8 @@ import ai.kompile.cli.main.chat.config.ModelRouteCatalog;
 import ai.kompile.cli.main.chat.config.SetupWizard;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerDiagnostics;
+import ai.kompile.cli.main.chat.enforcer.EnforcerMenuWizard;
+import ai.kompile.cli.main.chat.enforcer.EnforcerSetupWizard;
 import ai.kompile.cli.main.chat.enforcer.EnforcerEvaluator;
 import ai.kompile.cli.main.chat.enforcer.EnforcerJudge;
 import ai.kompile.cli.main.chat.enforcer.EnforcerPolicy;
@@ -445,8 +447,10 @@ public class ChatRepl implements AutoCloseable {
     private volatile Terminal activeTerminal;
     private volatile boolean modelPickerActive;
     private final AtomicBoolean modelSelectionPending = new AtomicBoolean();
-    /** Set by /clear so the owning ChatCommand starts a fresh transcript in this JVM. */
+    /** Set by /clear or /recover fork so the owning ChatCommand transitions transcripts in this JVM. */
     private volatile boolean newConversationRequested;
+    /** When non-null alongside newConversationRequested, resume this freshly forked session ID. */
+    private volatile String forkedConversationSessionId;
 
     // Persistent below-bar status line showing processes, subagents, queue
     private final StatusBar statusBar;
@@ -1078,11 +1082,21 @@ public class ChatRepl implements AutoCloseable {
             java.util.regex.Pattern.CASE_INSENSITIVE);
 
     void requestNewConversation() {
+        forkedConversationSessionId = null;
+        newConversationRequested = true;
+    }
+
+    void requestForkedConversation(String forkedSessionId) {
+        forkedConversationSessionId = forkedSessionId;
         newConversationRequested = true;
     }
 
     boolean isNewConversationRequested() {
         return newConversationRequested;
+    }
+
+    String getForkedConversationSessionId() {
+        return forkedConversationSessionId;
     }
 
     /** Initialise the four extracted collaborator classes after construction. */
@@ -2853,7 +2867,8 @@ public class ChatRepl implements AutoCloseable {
             return keepRunning;
         }
         // The accepted editor rows are gone; keep one retained transcript copy.
-        tui.recordInScrollRegion("kompile> " + trimmed);
+        String stamp = renderer.renderMessageTimestamp();
+        tui.recordInScrollRegion(stamp.isEmpty() ? "kompile> " + trimmed : stamp + " kompile> " + trimmed);
         messageHandler.handleChatMessage(trimmed);
         return true;
     }
@@ -2932,7 +2947,12 @@ public class ChatRepl implements AutoCloseable {
             // A cleared conversation remains resumable as its own transcript, but do
             // not flash an exit summary while the owning command redraws a fresh chat.
             if (newConversationRequested) {
-                chatHistory.logSystem("Conversation cleared; continuing in a new transcript.");
+                if (forkedConversationSessionId != null) {
+                    chatHistory.logSystem("Conversation forked to session "
+                            + forkedConversationSessionId + ".");
+                } else {
+                    chatHistory.logSystem("Conversation cleared; continuing in a new transcript.");
+                }
             } else if (normalSessionEnd) {
                 lifecycleManager.printSessionSummary(false);
             } else {
@@ -3286,6 +3306,48 @@ public class ChatRepl implements AutoCloseable {
             if (result != null) ChatCompleter.printAbove(result);
         } catch (IOException | RuntimeException e) {
             ChatCompleter.showNotice("Policy enforcement wizard failed: " + e.getMessage());
+        } finally {
+            endPickerHistory(reader, history);
+            ChatCompleter.setTemporaryWindowActive(false);
+            tui.closeTemporaryWindow();
+        }
+    }
+
+    /**
+     * Bare {@code /enforcer} / {@code /judge}: opens a numbered interactive menu using the active
+     * chat reader and TUI temporary window. Returns {@code false} when no interactive reader is
+     * attached so headless callers fall back to printing status.
+     */
+    boolean openEnforcerMenu(EnforcerMenuWizard.Actions actions) {
+        LineReader reader = activeReader;
+        if (reader == null) {
+            return false;
+        }
+        PickerHistoryState history = beginPickerHistory(reader);
+        ChatCompleter.setTemporaryWindowActive(true);
+        try {
+            EnforcerMenuWizard.run(reader, actions, tui::updateTemporaryWindow, tui::closeTemporaryWindow);
+            return true;
+        } catch (RuntimeException e) {
+            ChatCompleter.showNotice("Enforcer menu failed: " + e.getMessage());
+            return true;
+        } finally {
+            endPickerHistory(reader, history);
+            ChatCompleter.setTemporaryWindowActive(false);
+            tui.closeTemporaryWindow();
+        }
+    }
+
+    /** Runs {@link EnforcerSetupWizard} on the active chat reader when available, avoiding a second terminal. */
+    EnforcerConfig runEnforcerSetupWizard(Path wd, String knownAgent) {
+        LineReader reader = activeReader;
+        if (reader == null) {
+            return EnforcerSetupWizard.run(wd);
+        }
+        PickerHistoryState history = beginPickerHistory(reader);
+        ChatCompleter.setTemporaryWindowActive(true);
+        try {
+            return EnforcerSetupWizard.runWithReader(reader, wd, knownAgent);
         } finally {
             endPickerHistory(reader, history);
             ChatCompleter.setTemporaryWindowActive(false);

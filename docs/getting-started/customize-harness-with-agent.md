@@ -8,7 +8,7 @@ This walkthrough works identically inside **`kompile chat`**, **`kompile chat --
 Every major Kompile subsystem also has a guided **numbered terminal wizard** — no flags or JSON needed:
 - **Master menu:** `kompile configure`
 - **Subagents:** bare `/subagent-config` and `/subagent-config failover`
-- **Enforcer & Judge:** `/enforcer init` (`/judge init`), `kompile configure enforcer`, `kompile configure judge`
+- **Enforcer & Judge:** bare `/enforcer` (`/judge`) menu, `/enforcer init`, `kompile configure enforcer`, `kompile configure judge`
 - **Periodic policy audits:** bare `/policy-enforce` or `/policy-enforce-global`
 - **Teams, roles, resources & display:** `/workflow create`, bare `/roles`, `/resources setup`, bare `/ui`
 
