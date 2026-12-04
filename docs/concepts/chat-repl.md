@@ -77,12 +77,27 @@ All turn transitions are serialized under `ChatMessageHandler.turnDispatchLock`:
 - **Interactive sessions** dispatch each accepted turn on a dedicated worker thread (`standard-chat-dispatch`) while the main thread immediately returns to JLine `readLine`.
 - **Headless / crawl sessions** (`--prompt`, `--force-agentic`) run synchronously on the calling thread (`synchronousTurnLock`) so one-shot callers do not exit or tear down the transcript before the requested turn finishes.
 
-### Message queue while busy
+### Chat Queue (`MessageQueue` & `MessageQueueManager`)
 
-When a turn is active and you submit another prompt (or a peer broadcast arrives via `AgentBroadcastManager`):
-- The message is appended to the disk-backed `MessageQueue` and shown in the queue indicator.
-- You can inspect (`/queues`), edit (`Up` or `/queue-edit <id> <text>`), reorder (`/queue-move <id> <n>`), remove (`/queue-remove <id>`), or flush (`/queue-send` / `/queue-send-all`) queued messages at any time.
-- When the running turn finishes, `MessageQueueManager` automatically dequeues and dispatches the next item (unless auto-dequeue is paused or the head item is currently open for editing).
+When a turn is active and you submit another prompt — or when you stage follow-ups explicitly with `/queue <text>`, or when actionable peer mail arrives via `AgentBroadcastManager` — items enter the session's thread-safe, disk-backed FIFO queue (`~/.kompile/queues/queue-<sessionId>.json`):
+
+- **Per-message identity & status lifecycle**: Each queued item receives an 8-character ID and tracks status across `PENDING`, `EDITING`, `SENDING_NOW`, and `FAILED`. Duplicate identical payloads are silently deduplicated on enqueue and on edit.
+- **Edit lease safety (`EDITING`)**: Pressing `↑` on a blank prompt acquires a single active edit lease (`beginEdit`) on the latest queued item without removing it from the visible queue. Both auto-dequeue (`dequeue`) and manual `/queue-send` (`takeForSend`) refuse to claim any item currently in `EDITING` state until the edit completes or is cancelled (`cancelEdit`).
+- **Safe chaining & rollback**: `/queue-send-all` starts a bounded queue chain (`startQueueChain`) and dispatches only the head item — subsequent items drain sequentially as each async turn finishes, never launching overlapping turns. If dispatch cannot start or rolls back, `requeueFirst` restores the claimed item to index `0` with its original ID and order intact.
+- **Persistence & Web Harness parity**: Every mutation writes atomically to `~/.kompile/queues/queue-<sessionId>.json` so queued items survive `/restart` and crashes. The Web Harness (`WebCommandResolver`) reads and mutates the exact same per-session queue file for `/queue`, `/queues`, `/queue-edit`, `/queue-move`, `/queue-remove`, `/queue-clear`, and `/queue-status`, and the live CLI session drains it automatically.
+- **Peer-mail durability**: Bridged peer messages from `.kompile/coordination/` are acknowledged on the coordination bus only after `MessageQueue.ensureSaved()` confirms the queue file is written to disk.
+
+| Command | Action |
+|---|---|
+| *Type + `Enter` while busy* | Append follow-up to the session queue |
+| *`↑` on blank prompt* | Pull the latest queued item back into the input buffer for inline editing |
+| `/queue <text>` | Enqueue a message without sending immediately |
+| `/queues` | List all queued items with 1-based position and 8-char ID |
+| `/queue-edit <id> <text>` | Replace a queued item's text without changing its queue position |
+| `/queue-move <id> <n>` | Reorder a queued item to 1-based position `n` |
+| `/queue-remove <id>` / `/queue-clear` | Remove one queued item or empty the queue |
+| `/queue-send [id]` / `/queue-send-all` | Send the next item (or specific ID), or chain-drain the whole queue when idle |
+| `/queue-status` / `/auto-dequeue` | Show queue depth/status or toggle automatic draining between turns |
 
 ### Backgrounding a running turn (`Ctrl+B`)
 

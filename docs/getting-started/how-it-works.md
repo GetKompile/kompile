@@ -155,7 +155,34 @@ Kompile separates **pay-as-you-go API spend (`PER_TOKEN`)** from **subscription 
 
 ---
 
-## 4. Everyday commands to know
+## 4. Queuing follow-up messages while the agent works (Chat Queue)
+
+You never have to sit idle waiting for a long turn to finish before writing your next instruction — or stage a multi-step batch of follow-ups one by one. Kompile includes a **disk-backed FIFO chat queue** built directly into both the terminal and Web Harness.
+
+### How it works day to day
+
+- **Type and press `Enter` while the agent is busy**: Your message is immediately appended to the queue and appears in the **Queue Pane** below your prompt (with a `Q:<n>` counter in the status bar).
+- **Edit before it sends (`↑` arrow)**: Press **`↑`** on a blank prompt to pull the latest queued message back into your input box and edit it in place. While you are editing it, Kompile locks that item in `EDITING` state so auto-dequeue will **never** send a half-finished draft out from under you.
+- **Stage a batch ahead of time**: Even while idle, use `/queue <text>` to line up several steps, reorder or tweak them, and let Kompile work through them sequentially.
+- **Automatic or manual draining**: **Auto-dequeue** is enabled by default — as soon as the current turn completes, Kompile automatically sends the next queued message in order (one turn at a time, never overlapping). Toggle `/auto-dequeue` off whenever you want to hold queued drafts and send them manually with `/queue-send` or `/queue-send-all`.
+- **Survives restarts & shared with Web / peer agents**: Each session's queue is saved to `~/.kompile/queues/queue-<sessionId>.json` (deduplicated and rolled back to the front if a dispatch fails), shared live with `kompile chat --web` (in the Session Configuration **Queue** section and `/queue*` commands), and also carries actionable peer mail from sibling agents working in the same repository.
+
+```text
+/queue <text>                 # Add a message to the end of the queue
+/queues                       # List all queued messages with their 8-char IDs
+/queue-edit <id> <new text>   # Edit a queued message in place (or press ↑ on a blank prompt)
+/queue-move <id> <n>          # Move a queued message to 1-based position n
+/queue-remove <id>            # Cancel one queued message
+/queue-clear                  # Clear all queued messages
+/queue-send [id]              # Send the next queued message (or a specific ID) when idle
+/queue-send-all               # Drain all queued messages sequentially in order
+/queue-status                 # Show queue depth and auto-dequeue state
+/auto-dequeue                 # Toggle automatic sending at turn boundaries
+```
+
+---
+
+## 5. Everyday commands to know
 
 | When you want to… | Run this |
 |---|---|
@@ -163,6 +190,7 @@ Kompile separates **pay-as-you-go API spend (`PER_TOKEN`)** from **subscription 
 | Resume your last chat or pick any chat | `kompile chat --continue` / `kompile resume` |
 | Switch vendor, account, or model mid-chat | `/auth` (or `/provider`) · `/model` |
 | Set up automatic backup vendors for quota limits | `/model failover` |
+| Queue, edit, reorder, or drain follow-ups mid-turn | Type + `Enter` · `↑` to edit · `/queues` · `/queue-move` · `/auto-dequeue` |
 | See tokens, spend, quota meters, or tool calls | `/cost` · `/usage` · `/stats tools` · `/dashboard-tools` · `/subagent-breakdown` |
 | Check recent edits or what the agent remembers | `/diffs` · `/memory` · `/recall <topic>` |
 | Free context tokens or reclaim disk space | `/compact` · `/gc` |
