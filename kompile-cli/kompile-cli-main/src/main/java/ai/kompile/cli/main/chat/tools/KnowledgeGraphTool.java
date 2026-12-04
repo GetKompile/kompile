@@ -2,6 +2,8 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.main.chat.tools.grounding.LocalProjectGraphBackend;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -39,13 +41,21 @@ public class KnowledgeGraphTool implements CliTool {
     private final String baseUrl;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
-    private final LocalProjectGraphBackend localBackend;
+    private LocalProjectGraphBackend localBackend;
 
     public KnowledgeGraphTool(String baseUrl, ObjectMapper objectMapper) {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
-        this.localBackend = new LocalProjectGraphBackend(objectMapper);
         this.httpClient = KompileBackendClient.sharedHttpClient();
+    }
+
+    private LocalProjectGraphBackend localBackend() {
+        LocalProjectGraphBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectGraphBackend(objectMapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override public String id() { return "knowledge_graph"; }
@@ -82,11 +92,11 @@ public class KnowledgeGraphTool implements CliTool {
         } else {
             REMOTE_ACTIONS.forEach(actions::add);
         }
-        String[] strings = {"node_id","edge_id","graph_id","query","entity_name","topic","node_type","relationship_type","document_id","source_id","title","external_id","item_description","metadata_json","from_node_id","to_node_id","edge_type","algorithm_name","text","agents","merge_strategy","entity_types","cypher_query","report_type","graph_name","parent_graph_id","ontology_type","job_id","builder_type","model_provider","model_name","thinking","custom_prompt","proposal_id","proposal_status","subject_name","subject_type","predicate_name","object_name","object_type","rejection_reason","schema_mode","preset_id","ontology_schema_id","method","tier","basis_type","name","snapshot_id","label","probe_operation"};
+        String[] strings = {"node_id","edge_id","graph_id","query","entity_name","topic","node_type","relationship_type","document_id","source_id","title","external_id","item_description","metadata_json","from_node_id","to_node_id","edge_type","algorithm_name","text","agents","merge_strategy","entity_types","cypher_query","report_type","graph_name","parent_graph_id","ontology_type","ontology_turtle","ontology_schema_json","job_id","builder_type","model_provider","model_name","thinking","custom_prompt","proposal_id","proposal_status","subject_name","subject_type","predicate_name","object_name","object_type","rejection_reason","schema_mode","preset_id","ontology_schema_id","method","tier","basis_type","name","snapshot_id","label","probe_operation"};
         for (String n : strings) string(p,n,n.replace('_',' '));
         for (String n : new String[]{"max_results","limit","depth","fact_sheet_id","ontology_version","timeout_seconds"}) integer(p,n,n);
-        for (String n : new String[]{"weight","min_confidence","temperature","auto_accept_threshold","resolution"}) number(p,n,n);
-        for (String n : new String[]{"include_children","weighted","persist","read_only","auto_accept","live"}) bool(p,n,n);
+        for (String n : new String[]{"weight","min_confidence","min_type_confidence","temperature","auto_accept_threshold","resolution"}) number(p,n,n);
+        for (String n : new String[]{"include_children","include_fuzzy_types","weighted","persist","read_only","auto_accept","live"}) bool(p,n,n);
         p.putObject("graphExtraction").put("type", "object")
                 .put("description", "Local extract production graph config, as in crawl_documents. No request credentials.");
         p.putObject("processingRoute").put("type", "object")
@@ -107,15 +117,21 @@ public class KnowledgeGraphTool implements CliTool {
             // remote graph service; extraction already follows this rule.
             if (action.equals("list_models") || action.equals("capability_probe")
                     || action.equals("extract")) {
-                return localBackend.knowledgeGraph(params, context);
+                if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                    return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+                }
+                return localBackend().knowledgeGraph(params, context);
             }
             if (baseUrl == null || baseUrl.isBlank()) {
+                if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                    return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+                }
                 if (ai.kompile.cli.main.chat.tools.grounding.LocalGraphEnhancedDispatcher.ENHANCED_KG_ACTIONS
                         .contains(action)) {
                     return ai.kompile.cli.main.chat.tools.grounding.LocalGraphEnhancedDispatcher
                             .executeKnowledgeGraphAction(action, params, context, objectMapper);
                 }
-                return localBackend.knowledgeGraph(params, context);
+                return localBackend().knowledgeGraph(params, context);
             }
             if ("extract".equals(action)) return managedHostExtraction(params, context, action);
             return remote(action, params);
@@ -134,7 +150,10 @@ public class KnowledgeGraphTool implements CliTool {
      */
     private ToolResult managedHostExtraction(JsonNode params, ToolContext context, String action)
             throws Exception {
-        return localBackend.knowledgeGraph(params, context);
+        if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+            return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+        }
+        return localBackend().knowledgeGraph(params, context);
     }
 
     private ToolResult remote(String a, JsonNode p) throws Exception {

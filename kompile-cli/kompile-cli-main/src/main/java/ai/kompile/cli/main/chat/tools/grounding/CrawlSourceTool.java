@@ -14,6 +14,8 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -25,8 +27,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-
-import org.springframework.web.client.ResourceAccessException;
 
 /**
  * MCP tool: {@code crawl_source}
@@ -43,7 +43,7 @@ public class CrawlSourceTool implements CliTool {
 
     private final GroundingBackendClient client;
     private final ObjectMapper objectMapper;
-    private final LocalProjectCrawlBackend localBackend;
+    private LocalProjectCrawlBackend localBackend;
 
     public CrawlSourceTool(String baseUrl, ObjectMapper objectMapper) {
         this(new GroundingBackendClient(baseUrl), objectMapper);
@@ -53,7 +53,15 @@ public class CrawlSourceTool implements CliTool {
     CrawlSourceTool(GroundingBackendClient client, ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.client = client;
-        this.localBackend = new LocalProjectCrawlBackend(objectMapper);
+    }
+
+    private LocalProjectCrawlBackend localBackend() {
+        LocalProjectCrawlBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectCrawlBackend(objectMapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -191,10 +199,15 @@ public class CrawlSourceTool implements CliTool {
             return ToolResult.error("Provide only one of: path, url, or text.");
         }
 
-        if (LocalProjectGraphBackend.usesNativeChat(params)
-                || params.hasNonNull("graphExtraction") || params.hasNonNull("processingRoute")
-                || !client.isAvailable()) {
-            return localBackend.crawlSource(params, context);
+        boolean localOnlyRequested = (InstalledCliExtensions.isLocalRuntimePresent()
+                && LocalProjectGraphBackend.usesNativeChat(params))
+                || params.hasNonNull("graphExtraction")
+                || params.hasNonNull("processingRoute");
+        if (localOnlyRequested || !client.isAvailable()) {
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().crawlSource(params, context);
         }
 
         // ── Timeout ───────────────────────────────────────────────────────
@@ -417,8 +430,11 @@ public class CrawlSourceTool implements CliTool {
             return ToolResult.success("crawl_source: " + sourceLabel,
                     sb.toString().trim(), metadata);
 
-        } catch (ResourceAccessException e) {
-            return localBackend.crawlSource(params, context);
+        } catch (GroundingBackendClient.TransportException e) {
+            if (InstalledCliExtensions.isLocalRuntimePresent()) {
+                return localBackend().crawlSource(params, context);
+            }
+            return ToolResult.error("crawl_source could not reach configured crawl server: " + e.getMessage());
         } catch (Exception e) {
             return ToolResult.error("crawl_source error: " + e.getMessage());
         }

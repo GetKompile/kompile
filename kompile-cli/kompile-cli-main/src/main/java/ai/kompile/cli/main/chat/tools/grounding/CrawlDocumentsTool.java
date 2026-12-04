@@ -10,6 +10,8 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.main.project.LocalCrawlCapabilities;
 import ai.kompile.cli.main.project.LocalExternalSourceLoaderRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -26,8 +28,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
-
-import org.springframework.web.client.ResourceAccessException;
 
 /**
  * Agent-facing launcher for selected-document unified crawls.
@@ -53,10 +53,10 @@ public final class CrawlDocumentsTool implements CliTool {
 
     private final GroundingBackendClient client;
     private final ObjectMapper mapper;
-    private final LocalProjectCrawlBackend localBackend;
+    private LocalProjectCrawlBackend localBackend;
 
     public CrawlDocumentsTool(String baseUrl, ObjectMapper mapper) {
-        this(new GroundingBackendClient(baseUrl), mapper, new LocalProjectCrawlBackend(mapper));
+        this(new GroundingBackendClient(baseUrl), mapper, null);
     }
 
     /**
@@ -71,7 +71,7 @@ public final class CrawlDocumentsTool implements CliTool {
     }
 
     CrawlDocumentsTool(GroundingBackendClient client, ObjectMapper mapper) {
-        this(client, mapper, new LocalProjectCrawlBackend(mapper));
+        this(client, mapper, null);
     }
 
     CrawlDocumentsTool(
@@ -81,6 +81,19 @@ public final class CrawlDocumentsTool implements CliTool {
         this.client = client;
         this.mapper = mapper;
         this.localBackend = localBackend;
+    }
+
+    private LocalProjectCrawlBackend localBackend() {
+        LocalProjectCrawlBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectCrawlBackend(mapper);
+            this.localBackend = backend;
+        }
+        return backend;
+    }
+
+    private boolean hasLocalBackend() {
+        return localBackend != null || InstalledCliExtensions.isLocalRuntimePresent();
     }
 
     @Override
@@ -148,9 +161,11 @@ public final class CrawlDocumentsTool implements CliTool {
                         + "for connector sourceTypes that resolve identity from a connected account or "
                         + "from properties.");
         documentProps.putObject("label").put("type", "string");
-        String connectorSourceTypes = LocalExternalSourceLoaderRegistry.sourceTypes().stream()
-                .sorted()
-                .collect(Collectors.joining(", "));
+        String connectorSourceTypes = InstalledCliExtensions.isLocalRuntimePresent()
+                ? LocalExternalSourceLoaderRegistry.sourceTypes().stream()
+                        .sorted()
+                        .collect(Collectors.joining(", "))
+                : "external connectors configured on the remote crawl server";
         documentProps.putObject("sourceType").put("type", "string")
                 .put("description", "Optional source type override. Built-in (use path or url): FILE, "
                         + "DIRECTORY, CODE_PROJECT, URL, WEB_CRAWL, OBSIDIAN. Connector types (path/url "
@@ -648,7 +663,10 @@ public final class CrawlDocumentsTool implements CliTool {
         // the local path is the only one that guarantees no remote knowledge-base mutation and
         // validates the same request-scoped pipeline that a real local crawl would execute.
         if (requiresLocalExecution(params) || !client.isAvailable()) {
-            return localBackend.crawlDocuments(params, context);
+            if (!hasLocalBackend()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().crawlDocuments(params, context);
         }
 
         try {
@@ -678,9 +696,10 @@ public final class CrawlDocumentsTool implements CliTool {
                 String path = text(selected, "path");
                 String url = text(selected, "url");
                 String requestedSourceType = firstNonBlank(text(selected, "sourceType"), "FILE");
-                if ((path == null) == (url == null)
-                        && !LocalExternalSourceLoaderRegistry.identityWithoutLocator(requestedSourceType,
-                                LocalProjectCrawlBackend.propertiesMap(selected.path("properties"), mapper))) {
+                boolean identityWithoutLocator = InstalledCliExtensions.isLocalRuntimePresent()
+                        && LocalExternalSourceLoaderRegistry.identityWithoutLocator(requestedSourceType,
+                                GroundingBackendClient.propertiesMap(selected.path("properties"), mapper));
+                if ((path == null) == (url == null) && !identityWithoutLocator) {
                     return ToolResult.error("documents[" + i + "] must provide exactly one of path or url.");
                 }
                 ObjectNode source = sources.addObject();
@@ -697,10 +716,11 @@ public final class CrawlDocumentsTool implements CliTool {
                 source.put("maxDepth", selected.has("maxDepth")
                         ? selected.path("maxDepth").asInt()
                         : ("DIRECTORY".equals(sourceType) ? 3 : 0));
+                boolean externalConnector = InstalledCliExtensions.isLocalRuntimePresent()
+                        && LocalExternalSourceLoaderRegistry.supports(sourceType);
                 source.put("maxDocuments", selected.has("maxDocuments")
                         ? selected.path("maxDocuments").asInt()
-                        : ("DIRECTORY".equals(sourceType)
-                        || LocalExternalSourceLoaderRegistry.supports(sourceType) ? 0 : 1));
+                        : ("DIRECTORY".equals(sourceType) || externalConnector ? 0 : 1));
                 copyIfPresent(selected, source, "includePatterns");
                 copyIfPresent(selected, source, "excludePatterns");
                 copyIfPresent(selected, source, "allowedContentTypes");
@@ -806,10 +826,10 @@ public final class CrawlDocumentsTool implements CliTool {
             metadata.put("codeProjectFactSheetBindings",
                     codeProjectResolution.added() > 0 ? "managed-by-crawl" : "not-applicable");
             metadata.put("configurationWarnings", configurationWarnings);
-            metadata.put("requestedConfiguration", LocalCrawlJobStore.redact(request));
+            metadata.put("requestedConfiguration", redactConfig(request));
             JsonNode effectiveConfiguration = firstConfigurationNode(body);
             if (effectiveConfiguration != null) {
-                metadata.put("effectiveConfiguration", LocalCrawlJobStore.redact(effectiveConfiguration));
+                metadata.put("effectiveConfiguration", redactConfig(effectiveConfiguration));
             }
             metadata.put("scheduled", body.path("scheduled").asBoolean(false));
             metadata.put("nextTools", List.of(
@@ -819,11 +839,20 @@ public final class CrawlDocumentsTool implements CliTool {
                     "graph_import", "graph_export"));
             CrawlResultHandle.from(body, "managed", jobId, null).attachTo(metadata);
             return ToolResult.success("crawl_documents", output.toString(), metadata);
-        } catch (ResourceAccessException e) {
-            return localBackend.crawlDocuments(params, context);
+        } catch (GroundingBackendClient.TransportException e) {
+            if (hasLocalBackend()) {
+                return localBackend().crawlDocuments(params, context);
+            }
+            return ToolResult.error("crawl_documents could not reach configured crawl server: " + e.getMessage());
         } catch (Exception e) {
             return ToolResult.error("crawl_documents error: " + e.getMessage());
         }
+    }
+
+    private static JsonNode redactConfig(JsonNode node) {
+        return InstalledCliExtensions.isLocalRuntimePresent()
+                ? LocalCrawlJobStore.redact(node)
+                : GroundingBackendClient.redactSensitive(node);
     }
 
     private CodeProjectResolution resolveCodeProjects(JsonNode selectors, ArrayNode sources) {
@@ -913,7 +942,7 @@ public final class CrawlDocumentsTool implements CliTool {
                         "No active Kompile code projects matched codeProjects.");
             }
             return new CodeProjectResolution(added, null);
-        } catch (ResourceAccessException e) {
+        } catch (GroundingBackendClient.TransportException e) {
             throw e;
         } catch (Exception e) {
             return new CodeProjectResolution(0,
@@ -1181,7 +1210,8 @@ public final class CrawlDocumentsTool implements CliTool {
         return params != null && params.isObject() && (params.path("dryRun").asBoolean(false)
                 || params.path("config").path("dryRun").asBoolean(false)
                 || params.has("corpusUpdate") || params.path("config").has("corpusUpdate")
-                || LocalProjectGraphBackend.usesNativeChat(params)
+                || (InstalledCliExtensions.isLocalRuntimePresent()
+                        && LocalProjectGraphBackend.usesNativeChat(params))
                 || requiresRequestScopedPipelineExecution(params) || requiresProjectLocalSource(params));
     }
 

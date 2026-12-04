@@ -62,7 +62,7 @@ public final class OptionalToolAvailability {
                 "ask_graph_synthesize", "ask_graph_subscribe", "ask_graph_claim", "graph_reason",
                 "graph_reasoning_query", "graph_import", "graph_export", "graph_aggregate",
                 "graph_forecast", "graph_centrality", "graph_bayes", "graph_embeddings",
-                "graph_simulate", "process_mining"}) {
+                "graph_psl", "graph_simulate", "process_mining"}) {
             m.put(id, "builtin.graph");
         }
         // builtin.crawl
@@ -110,6 +110,13 @@ public final class OptionalToolAvailability {
         return Optional.of("Tool '" + toolId + "' requires the local embeddings/graph/crawl runtime ('" + family
                 + "') or a connected Kompile server. Install it with '" + LOCAL_RUNTIME_INSTALL_HINT
                 + "' or connect with --url <server-url>.");
+    }
+
+    /** Convenience string overload that always returns a non-null actionable message. */
+    public static String unavailableOrDefault(String toolId) {
+        return unavailableMessage(toolId).orElse(
+                "Tool '" + toolId + "' requires the local runtime. Install it with '"
+                        + LOCAL_RUNTIME_INSTALL_HINT + "' or connect with --url <server-url>.");
     }
 
     /** Summarize inactive extension families for a set of skipped optional tool IDs. */
