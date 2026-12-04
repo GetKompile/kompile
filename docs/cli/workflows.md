@@ -88,7 +88,7 @@ Kompile separates **inline guardrails**, **periodic policy audits**, and **tool 
 
 | Layer | Interactive Wizard | Direct Commands | What it enforces |
 | --- | --- | --- | --- |
-| **Judge / Enforcer** | `/enforcer init` (`/judge init`), `kompile configure enforcer`, `kompile configure judge` | `/judge`, `/judge-global`, `/judge direction`, `/judge memory on` | Real-time rule checks, goal-drift direction checks, memory-before-response mandate, and interactive judge chat (`/judge chat`). |
+| **Judge / Enforcer** | Bare `/enforcer` (`/judge`), `/enforcer init`, `kompile configure enforcer`, `kompile configure judge` | `/judge status\|on\|off`, `/judge-global`, `/judge direction`, `/judge memory on` | Real-time rule checks, goal-drift direction checks, memory-before-response mandate, and interactive judge chat (`/judge chat`). |
 | **Periodic Policy Audit** | Bare `/policy-enforce` or `/policy-enforce-global` | `/policy-enforce status\|run` | Staged terminal editor for project/session policy items, turn/time triggers, and auditor model. See [Policy Enforce](policy-enforce.md). |
 | **Tool Hooks** | Ask your agent (`hooks` tool) or `/hooks` | `/hooks list\|add\|edit\|disable\|delete` | Deterministic pre/post tool hooks stored in `.kompile/hooks.json` or `~/.kompile/hooks.json`. See [Hooks](hooks.md). |
 | **Diff Archive & Rollback** | — | `/archive`, `/diff`, `/rollback` | Inspect diffs from enforced turns and roll back unwanted mutations safely. |

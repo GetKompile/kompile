@@ -18,10 +18,11 @@ kompile configure
 Inside an active `kompile chat` session:
 
 ```text
-/enforcer init     # (or /judge init, /enforcer setup, /judge setup)
+/enforcer          # (or /judge) opens the numbered Enforcer & Judge control menu (option 1 runs the setup wizard)
+/enforcer init     # (or /judge init) jumps directly into the setup wizard
 ```
 
-Running `/enforcer init` inside chat saves `.kompile/enforcer-config.json` and reloads the active session's judge immediately.
+Running `/enforcer` or `/enforcer init` inside chat reuses your active terminal, saves `.kompile/enforcer-config.json`, and reloads the active session's judge immediately (when there is no interactive terminal, bare `/enforcer` prints status).
 
 ### What the Wizard Walks You Through
 
