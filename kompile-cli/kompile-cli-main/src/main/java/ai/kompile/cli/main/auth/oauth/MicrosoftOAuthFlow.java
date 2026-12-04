@@ -31,6 +31,7 @@ public final class MicrosoftOAuthFlow implements OAuthProviderFlow {
     static final String PROVIDER_ID = "microsoft";
     static final String CLIENT_ID_ENV = "KOMPILE_MICROSOFT_CLIENT_ID";
     static final String TENANT_ID_ENV = "KOMPILE_MICROSOFT_TENANT_ID";
+    static final String SCOPES_ENV = "KOMPILE_MICROSOFT_SCOPES";
 
     private static final String AUTHORIZATION_TEMPLATE =
             "https://login.microsoftonline.com/%s/oauth2/v2.0/authorize";
@@ -40,7 +41,7 @@ public final class MicrosoftOAuthFlow implements OAuthProviderFlow {
             "https://login.microsoftonline.com/%s/oauth2/v2.0/devicecode";
     static final String DEFAULT_TENANT = "common";
     static final String DEFAULT_SCOPES =
-            "Files.Read User.Read https://outlook.office365.com/IMAP.AccessAsUser.All offline_access";
+            "Files.Read Sites.Read.All User.Read offline_access";
 
     private static final String REDIRECT_PATH = "/oauth/callback";
 
@@ -136,7 +137,7 @@ public final class MicrosoftOAuthFlow implements OAuthProviderFlow {
                         Map.entry("client_id", clientId),
                         Map.entry("redirect_uri", callbackUri.toString()),
                         Map.entry("response_type", "code"),
-                        Map.entry("scope", DEFAULT_SCOPES),
+                        Map.entry("scope", requestedScopes()),
                         Map.entry("code_challenge", pkce.challenge()),
                         Map.entry("code_challenge_method", "S256"),
                         Map.entry("state", state)));
@@ -178,7 +179,7 @@ public final class MicrosoftOAuthFlow implements OAuthProviderFlow {
         String clientId = clientId();
         OAuthSupport.Response response = formPost(
                 DEVICE_TEMPLATE.formatted(tenant),
-                Map.of("client_id", clientId, "scope", DEFAULT_SCOPES));
+                Map.of("client_id", clientId, "scope", requestedScopes()));
         OAuthSupport.requireSuccess(response, "Microsoft device authorization");
         JsonNode body = OAuthSupport.json(response, "Microsoft device authorization");
         String deviceCode = OAuthSupport.requiredText(body, "device_code",
@@ -309,6 +310,11 @@ public final class MicrosoftOAuthFlow implements OAuthProviderFlow {
                         "Accept", "application/json",
                         "Content-Type", "application/x-www-form-urlencoded"),
                 OAuthSupport.form(fields)));
+    }
+
+    private static String requestedScopes() {
+        String configured = System.getenv(SCOPES_ENV);
+        return configured == null || configured.isBlank() ? DEFAULT_SCOPES : configured.trim();
     }
 
     private String tenant(String requested) {

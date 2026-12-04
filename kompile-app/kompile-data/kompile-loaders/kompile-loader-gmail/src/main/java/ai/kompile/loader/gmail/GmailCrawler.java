@@ -22,9 +22,11 @@ import ai.kompile.core.crawler.*;
 import ai.kompile.core.loaders.DocumentSourceDescriptor;
 import ai.kompile.crawler.AbstractCrawlJob;
 import ai.kompile.crawler.AbstractCrawler;
+import ai.kompile.oauth.service.OAuthConnectionService;
 import com.fasterxml.jackson.databind.JsonNode;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -58,6 +60,16 @@ import java.util.*;
 public class GmailCrawler extends AbstractCrawler {
 
     private final GmailMessageParser messageParser = new GmailMessageParser();
+    private final OAuthConnectionService oauthService;
+
+    public GmailCrawler() {
+        this(null);
+    }
+
+    @Autowired
+    public GmailCrawler(@Autowired(required = false) OAuthConnectionService oauthService) {
+        this.oauthService = oauthService;
+    }
 
     @Override
     public String getId() {
@@ -84,8 +96,11 @@ public class GmailCrawler extends AbstractCrawler {
     protected List<String> validateSpecific(CrawlConfig config) {
         List<String> errors = new ArrayList<>();
         Map<String, Object> props = config.getProperties();
-        if (props == null || props.get("accessToken") == null) {
-            errors.add("Gmail crawler requires 'accessToken' in config properties");
+        Object tokenProp = props == null ? null : props.get("accessToken");
+        boolean hasExplicitToken = tokenProp != null && !tokenProp.toString().isBlank();
+        boolean hasManagedOAuth = oauthService != null && oauthService.isConnectionUsable("google");
+        if (!hasExplicitToken && !hasManagedOAuth) {
+            errors.add("Gmail crawler requires 'accessToken' in config properties or a connected Google OAuth account");
         }
         return errors;
     }
@@ -99,16 +114,31 @@ public class GmailCrawler extends AbstractCrawler {
     protected void executeCrawl(AbstractCrawlJob abstractJob) throws Exception {
         GmailCrawlJob job = (GmailCrawlJob) abstractJob;
         CrawlConfig config = job.getConfig();
-        Map<String, Object> props = config.getProperties();
+        Map<String, Object> props = config.getProperties() == null ? Map.of() : config.getProperties();
 
-        String accessToken = (String) props.get("accessToken");
+        String explicitToken = (String) props.get("accessToken");
         String gmailQuery = MapUtils.getStringNonBlank(props, "gmailQuery", "in:inbox");
         int daysBack = MapUtils.getInt(props, "daysBack", 30);
         boolean includeAttachments = MapUtils.getBoolean(props, "includeAttachments", true);
         String labelFilter = MapUtils.getStringNonBlank(props, "labelFilter", null);
         String excludeLabels = MapUtils.getStringNonBlank(props, "excludeLabels", null);
 
-        GmailApiClient apiClient = new GmailApiClient(accessToken);
+        GmailApiClient apiClient;
+        if (explicitToken != null && !explicitToken.isBlank()) {
+            apiClient = new GmailApiClient(explicitToken);
+        } else if (oauthService != null) {
+            String managedToken = oauthService.getValidAccessToken("google");
+            if (managedToken == null || managedToken.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Gmail crawler requires 'accessToken' or a connected Google OAuth account");
+            }
+            apiClient = new GmailApiClient(
+                    () -> oauthService.getValidAccessToken("google"),
+                    () -> oauthService.refreshConnection("google"));
+        } else {
+            throw new IllegalArgumentException(
+                    "Gmail crawler requires 'accessToken' in config properties");
+        }
 
         // Get the user's profile for the history ID baseline
         JsonNode profile = apiClient.getProfile();

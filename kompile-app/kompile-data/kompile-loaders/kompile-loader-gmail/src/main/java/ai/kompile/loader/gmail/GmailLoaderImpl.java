@@ -127,16 +127,20 @@ public class GmailLoaderImpl implements DocumentLoader {
         Map<String, Object> meta = descriptor.getMetadata() == null
                 ? Map.of() : descriptor.getMetadata();
 
-        String accessToken = (String) meta.get("accessToken");
-        if (accessToken == null || accessToken.isBlank()) {
-            accessToken = oauthService == null ? null : oauthService.getValidAccessToken("google");
+        String explicitToken = (String) meta.get("accessToken");
+        GmailApiClient apiClient;
+        if (explicitToken != null && !explicitToken.isBlank()) {
+            apiClient = new GmailApiClient(explicitToken);
+        } else {
+            String accessToken = oauthService == null ? null : oauthService.getValidAccessToken("google");
+            if (accessToken == null || accessToken.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Gmail requires a connected Google OAuth account or metadata.accessToken");
+            }
+            apiClient = new GmailApiClient(
+                    () -> oauthService.getValidAccessToken("google"),
+                    () -> oauthService.refreshConnection("google"));
         }
-        if (accessToken == null || accessToken.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Gmail requires a connected Google OAuth account or metadata.accessToken");
-        }
-
-        GmailApiClient apiClient = new GmailApiClient(accessToken);
         return load(apiClient, meta, progressCallback);
     }
 
@@ -156,12 +160,21 @@ public class GmailLoaderImpl implements DocumentLoader {
         String attachmentDirectory = (String) meta.get("attachmentDirectory");
         long maxAttachmentBytes = MapUtils.getLong(meta, "maxAttachmentBytes", DEFAULT_MAX_ATTACHMENT_BYTES);
 
-        // Shared "since" contract (C3): the effective lower bound is the LATER of the explicit
-        // "since" metadata and the daysBack-derived cutoff, so a caller-supplied since never gets
-        // silently widened by the (always-present) daysBack default.
+        // Shared "since" contract (C3): when both "since" and an explicit "daysBack" are supplied,
+        // take the LATER bound so a wider daysBack never widens an explicit since. When the caller
+        // passes "since" WITHOUT specifying daysBack, honor "since" directly instead of clamping it
+        // to the 30-day default.
         Instant sinceMeta = parseSinceInstant(meta.get("since"));
+        boolean explicitDaysBack = meta.containsKey("daysBack") && meta.get("daysBack") != null;
         Instant daysBackInstant = Instant.now().minus(daysBack, ChronoUnit.DAYS);
-        Instant effectiveSince = sinceMeta != null && sinceMeta.isAfter(daysBackInstant) ? sinceMeta : daysBackInstant;
+        Instant effectiveSince;
+        if (sinceMeta != null && !explicitDaysBack) {
+            effectiveSince = sinceMeta;
+        } else if (sinceMeta != null && sinceMeta.isAfter(daysBackInstant)) {
+            effectiveSince = sinceMeta;
+        } else {
+            effectiveSince = daysBackInstant;
+        }
 
         // Build effective query with date filter
         String effectiveQuery = buildEffectiveQuery(gmailQuery, effectiveSince);
@@ -226,6 +239,11 @@ public class GmailLoaderImpl implements DocumentLoader {
                             attachmentDirectory, maxAttachmentBytes);
                     documents.addAll(attachmentDocs);
                 }
+            } catch (GmailApiClient.GmailAuthenticationException authFailure) {
+                throw authFailure;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw interrupted;
             } catch (Exception e) {
                 log.warn("Failed to load Gmail message {}: {}", msgId, e.getMessage());
             }
@@ -296,6 +314,11 @@ public class GmailLoaderImpl implements DocumentLoader {
                         }
                     }
                 }
+            } catch (GmailApiClient.GmailAuthenticationException authFailure) {
+                throw authFailure;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw interrupted;
             } catch (Exception e) {
                 log.warn("Failed to load Gmail thread {}: {}", threadId, e.getMessage());
             }

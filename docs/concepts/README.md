@@ -10,7 +10,7 @@ This section explains how Kompile's **document ingestion, hybrid retrieval, know
 | Topic | Page | What it covers |
 |---|---|---|
 | **Ingestion** | **[Crawl Jobs](./crawl-jobs.md)** · **[Ingestion Pipeline](./ingestion-pipeline.md)** | Pulling from 25+ connectors, loading, preprocessing, chunking, and VLM/OCR routing |
-| **Knowledge & Graphs** | **[Knowledge Graphs](./knowledge-graphs.md)** · **[Fact Sheets](./fact-sheets.md)** · **[Portable Knowledge Bases](./portable-knowledge-bases.md)** | Entity/relationship extraction, `.kgraph` portability, Bayesian/PSL/MEBN reasoning, and notebook-scoped facts |
+| **Knowledge & Graphs** | **[Knowledge Graphs](./knowledge-graphs.md)** · **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** · **[Reasoning Traces & Explainability](./reasoning-traces.md)** · **[Fact Sheets](./fact-sheets.md)** · **[Portable Knowledge Bases](./portable-knowledge-bases.md)** | Entity/relationship extraction, `GraphSchema` & OWL-RL ontologies, fuzzy types, `.kgraph` portability, reasoning traces & W3C PROV export, Bayesian/PSL/MEBN reasoning, and notebook-scoped facts |
 | **Search & Retrieval** | **[Information Retrieval](./information-retrieval.md)** · **[Code Projects](./code-projects.md)** | Dense + sparse hybrid search, Graph RAG, reranking, and repository semantic indexing |
 | **Agents & Safety** | **[Agents](./agents.md)** · **[Skills & Templates](./skills-and-templates.md)** · **[Guardrails & Evaluation](./guardrails-and-evaluation.md)** | Server/passthrough agent modes, prompt templates, and RAG evaluation guardrails |
 

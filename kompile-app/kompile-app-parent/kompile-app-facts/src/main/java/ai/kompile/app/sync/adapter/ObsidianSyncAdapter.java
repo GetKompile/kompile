@@ -22,17 +22,26 @@ import ai.kompile.app.sync.convert.ObsidianFrontmatterConverter;
 import ai.kompile.app.sync.convert.ObsidianFrontmatterConverter.ParsedObsidianNote;
 import ai.kompile.app.sync.domain.NoteSyncConnection;
 import ai.kompile.app.sync.dto.SyncConnectionTestResponse;
+import ai.kompile.oauth.service.TokenEncryptionService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.*;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.UriUtils;
 
 import javax.net.ssl.*;
+import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.*;
@@ -50,6 +59,8 @@ import java.util.*;
 public class ObsidianSyncAdapter implements SyncAdapter {
 
     private static final Logger log = LoggerFactory.getLogger(ObsidianSyncAdapter.class);
+    private static final MediaType OBSIDIAN_NOTE_JSON = MediaType.parseMediaType("application/vnd.olrapi.note+json");
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
 
     @Autowired
     private NoteSyncConfigService configService;
@@ -61,7 +72,7 @@ public class ObsidianSyncAdapter implements SyncAdapter {
     private LocalMarkdownFileStore localMarkdownFileStore;
 
     @Autowired(required = false)
-    private ai.kompile.oauth.service.TokenEncryptionService tokenEncryptionService;
+    private TokenEncryptionService tokenEncryptionService;
 
     // Use a RestTemplate that trusts self-signed certs (Obsidian plugin uses one)
     private final RestTemplate restTemplate;
@@ -84,15 +95,15 @@ public class ObsidianSyncAdapter implements SyncAdapter {
 
         List<ExternalNoteSnapshot> results = new ArrayList<>();
         for (String filePath : listRemoteMarkdownFiles(conn)) {
-            String content = readVaultFile(conn, filePath);
-            if (content == null) {
+            RemoteVaultNote remote = readVaultNote(conn, filePath);
+            if (remote == null || remote.content() == null) {
                 throw new IllegalStateException("Obsidian returned no content for " + filePath);
             }
 
-            ParsedObsidianNote parsed = frontmatterConverter.fromObsidianFormat(content);
-            // Older vault files may lack portable frontmatter timestamps. Fetching them again is
-            // safe because the engine compares a canonical checksum before applying an update.
-            Instant fileUpdated = parsed.updatedAt() != null ? parsed.updatedAt() : Instant.now();
+            ParsedObsidianNote parsed = frontmatterConverter.fromObsidianFormat(remote.content());
+            Instant fileUpdated = parsed.updatedAt() != null
+                    ? parsed.updatedAt()
+                    : (remote.mtime() != null ? remote.mtime() : Instant.now());
             if (fileUpdated.isAfter(since)) {
                 results.add(new ExternalNoteSnapshot(
                         filePath,
@@ -124,16 +135,19 @@ public class ObsidianSyncAdapter implements SyncAdapter {
             return localMarkdownFileStore.fetchById(conn, externalId);
         }
         try {
-            String content = readVaultFile(conn, externalId);
-            if (content == null) return Optional.empty();
+            RemoteVaultNote remote = readVaultNote(conn, externalId);
+            if (remote == null || remote.content() == null) return Optional.empty();
 
-            ParsedObsidianNote parsed = frontmatterConverter.fromObsidianFormat(content);
+            ParsedObsidianNote parsed = frontmatterConverter.fromObsidianFormat(remote.content());
+            Instant fileUpdated = parsed.updatedAt() != null
+                    ? parsed.updatedAt()
+                    : (remote.mtime() != null ? remote.mtime() : Instant.now());
             return Optional.of(new ExternalNoteSnapshot(
                     externalId,
                     parsed.title() != null ? parsed.title() : fileNameToTitle(externalId),
                     parsed.body(),
                     parsed.tags(),
-                    parsed.updatedAt() != null ? parsed.updatedAt() : Instant.now()
+                    fileUpdated
             ));
         } catch (HttpClientErrorException.NotFound e) {
             return Optional.empty();
@@ -164,7 +178,16 @@ public class ObsidianSyncAdapter implements SyncAdapter {
             localMarkdownFileStore.updateExternal(conn, externalId, note, markdownContent);
             return;
         }
-        String ofmContent = frontmatterConverter.toObsidianFormat(note, markdownContent);
+        Map<String, Object> existingFrontmatter = null;
+        try {
+            String existing = readVaultFile(conn, externalId);
+            if (existing != null && !existing.isBlank()) {
+                existingFrontmatter = frontmatterConverter.fromObsidianFormat(existing).rawFrontmatter();
+            }
+        } catch (Exception ignored) {
+            // Best-effort frontmatter preservation on remote update
+        }
+        String ofmContent = frontmatterConverter.toObsidianFormat(note, markdownContent, existingFrontmatter);
         writeVaultFile(conn, externalId, ofmContent);
         log.info("Updated Obsidian file '{}' for note '{}'", externalId, note.getTitle());
     }
@@ -212,6 +235,35 @@ public class ObsidianSyncAdapter implements SyncAdapter {
     private boolean useLocalVault(NoteSyncConnection conn) {
         return conn.getObsidianApiUrl() == null || conn.getObsidianApiUrl().isBlank();
     }
+
+    private RemoteVaultNote readVaultNote(NoteSyncConnection conn, String filePath) {
+        String url = getBaseUrl(conn) + "/vault/" + encodePath(filePath);
+        HttpHeaders headers = obsidianHeaders(conn);
+        headers.setAccept(List.of(OBSIDIAN_NOTE_JSON, MediaType.TEXT_MARKDOWN, MediaType.ALL));
+        ResponseEntity<String> resp = restTemplate.exchange(url, HttpMethod.GET, new HttpEntity<>(headers), String.class);
+        String body = resp.getBody();
+        if (body == null) {
+            return null;
+        }
+        MediaType contentType = resp.getHeaders().getContentType();
+        if ((contentType != null && contentType.getSubtype().contains("json"))
+                || body.trim().startsWith("{")) {
+            try {
+                JsonNode root = JSON_MAPPER.readTree(body);
+                if (root.isObject() && root.has("content")) {
+                    String content = root.path("content").asText(null);
+                    long mtimeMs = root.path("stat").path("mtime").asLong(-1L);
+                    Instant mtime = mtimeMs > 0 ? Instant.ofEpochMilli(mtimeMs) : null;
+                    return new RemoteVaultNote(content, mtime);
+                }
+            } catch (Exception ignored) {
+                // Fall back to treating payload as raw markdown
+            }
+        }
+        return new RemoteVaultNote(body, null);
+    }
+
+    private record RemoteVaultNote(String content, Instant mtime) {}
 
     private String readVaultFile(NoteSyncConnection conn, String filePath) {
         String url = getBaseUrl(conn) + "/vault/" + encodePath(filePath);
@@ -307,8 +359,7 @@ public class ObsidianSyncAdapter implements SyncAdapter {
     }
 
     private String encodePath(String path) {
-        return org.springframework.web.util.UriUtils.encodePath(
-                path, java.nio.charset.StandardCharsets.UTF_8);
+        return UriUtils.encodePath(path, StandardCharsets.UTF_8);
     }
 
     private String fileNameToTitle(String filePath) {
@@ -340,13 +391,13 @@ public class ObsidianSyncAdapter implements SyncAdapter {
             };
 
             SSLContext sc = SSLContext.getInstance("TLS");
-            sc.init(null, trustAllCerts, new java.security.SecureRandom());
+            sc.init(null, trustAllCerts, new SecureRandom());
 
-            var factory = new org.springframework.http.client.SimpleClientHttpRequestFactory() {
+            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory() {
                 @Override
                 protected void prepareConnection(
-                        java.net.HttpURLConnection connection, String httpMethod)
-                        throws java.io.IOException {
+                        HttpURLConnection connection, String httpMethod)
+                        throws IOException {
                     super.prepareConnection(connection, httpMethod);
                     if (connection instanceof HttpsURLConnection https
                             && isLoopbackHost(connection.getURL().getHost())) {
@@ -360,7 +411,7 @@ public class ObsidianSyncAdapter implements SyncAdapter {
             return new RestTemplate(factory);
         } catch (Exception e) {
             log.warn("Failed to create trusting RestTemplate, using default: {}", e.getMessage());
-            var fallbackFactory = new org.springframework.http.client.SimpleClientHttpRequestFactory();
+            SimpleClientHttpRequestFactory fallbackFactory = new SimpleClientHttpRequestFactory();
             fallbackFactory.setConnectTimeout(10_000);
             fallbackFactory.setReadTimeout(30_000);
             return new RestTemplate(fallbackFactory);

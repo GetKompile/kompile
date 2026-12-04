@@ -111,6 +111,40 @@ class HarnessAuthWebServiceTest {
         assertEquals("bob@example.com", completed.path("account").asText());
     }
 
+    @Test
+    void integrationClientErpAndObsidianActionsDelegateToCliLauncher() throws Exception {
+        AtomicReference<List<String>> lastCmd = new AtomicReference<>();
+        AtomicReference<String> lastStdin = new AtomicReference<>();
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> {
+                    lastCmd.set(cmd);
+                    return new FakeOneShotProcess("{\"ok\":true}\n", lastStdin);
+                });
+
+        assertTrue(service.saveClientRegistration("reddit", "cid-1", "csec-2", null).path("ok").asBoolean());
+        assertEquals(List.of("/opt/kompile/bin/kompile", "auth", "--web-action"), lastCmd.get());
+        assertTrue(lastStdin.get().contains("\"action\":\"client-set\""));
+        assertTrue(lastStdin.get().contains("\"provider\":\"reddit\""));
+
+        assertTrue(service.removeClientRegistration("reddit").path("ok").asBoolean());
+        assertTrue(lastStdin.get().contains("\"action\":\"client-remove\""));
+
+        assertTrue(service.saveErpConnection("ODATA", "prod", "https://erp.example.com/odata", null, "svc", "pw", null).path("ok").asBoolean());
+        assertTrue(lastStdin.get().contains("\"action\":\"erp-save\""));
+        assertTrue(lastStdin.get().contains("\"sourceType\":\"ODATA\""));
+
+        assertTrue(service.removeErpConnection("ODATA", "prod").path("ok").asBoolean());
+        assertTrue(lastStdin.get().contains("\"action\":\"erp-remove\""));
+
+        assertTrue(service.saveObsidianVault("notes", "/tmp/vault", null, null, true, true, 15).path("ok").asBoolean());
+        assertTrue(lastStdin.get().contains("\"action\":\"obsidian-save\""));
+        assertTrue(lastStdin.get().contains("\"vaultPath\":\"/tmp/vault\""));
+
+        assertTrue(service.removeObsidianVault("notes").path("ok").asBoolean());
+        assertTrue(lastStdin.get().contains("\"action\":\"obsidian-remove\""));
+    }
+
     private static final class FakeOneShotProcess extends Process {
         private final InputStream stdout;
         private final ByteArrayOutputStream stdin;

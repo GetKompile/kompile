@@ -1,7 +1,9 @@
 package ai.kompile.cli.main.auth;
 
+import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
+import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -152,6 +154,123 @@ class WebAuthBridgeTest {
         assertEquals("done", done.path("type").asText());
         assertTrue(done.path("ok").asBoolean());
         assertEquals("alice@example.com", done.path("account").asText());
+    }
+
+    @Test
+    void statusAndActionsManageExternalIntegrationsWithoutLeakingSecrets() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("auth.json"));
+        OAuthClientSettings clients = new OAuthClientSettings(tempDir.resolve("oauth-clients.json"));
+        ObsidianVaultRegistry vaults = new ObsidianVaultRegistry(tempDir.resolve("obsidian-vaults.json"), store);
+        OAuthProviderRegistry registry = new OAuthProviderRegistry();
+
+        ObjectNode savedClient = WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"client-set\",\"provider\":\"reddit\",\"clientId\":\"reddit-app-id-123456\",\"clientSecret\":\"reddit-secret-xyz\"}"),
+                store, registry, clients, vaults);
+        assertTrue(savedClient.path("ok").asBoolean());
+
+        ObjectNode savedErp = WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"erp-save\",\"sourceType\":\"ODATA\",\"name\":\"prod-odata\",\"serviceRoot\":\"https://erp.example.com/odata/v4\",\"username\":\"svc\",\"secret\":\"erp-pass-999\"}"),
+                store, registry, clients, vaults);
+        assertTrue(savedErp.path("ok").asBoolean());
+
+        ObjectNode savedVault = WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"obsidian-save\",\"name\":\"notes\",\"vaultPath\":\"" + tempDir.toString().replace("\\", "\\\\") + "\",\"restApiUrl\":\"https://127.0.0.1:27124\",\"restApiToken\":\"obs-rest-secret-777\",\"enabled\":true,\"autoWatch\":true,\"syncIntervalMinutes\":10}"),
+                store, registry, clients, vaults);
+        assertTrue(savedVault.path("ok").asBoolean());
+
+        ObjectNode savedDiscord = WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"api-key\",\"provider\":\"discord\",\"credentialName\":\"bot\",\"apiKey\":\"discord-bot-secret-888\",\"activate\":true}"),
+                store, registry, clients, vaults);
+        assertTrue(savedDiscord.path("ok").asBoolean());
+
+        ObjectNode status = WebAuthBridge.buildStatus(store, registry, clients, vaults, fakeProbes(false, null, false));
+        assertTrue(status.path("ok").asBoolean());
+
+        String serialized = MAPPER.writeValueAsString(status);
+        assertFalse(serialized.contains("reddit-secret-xyz"), "Must never leak OAuth clientSecret");
+        assertFalse(serialized.contains("erp-pass-999"), "Must never leak ERP secret");
+        assertFalse(serialized.contains("obs-rest-secret-777"), "Must never leak Obsidian REST token");
+        assertFalse(serialized.contains("discord-bot-secret-888"), "Must never leak Discord token");
+
+        JsonNode reddit = findProvider(status, "reddit");
+        assertEquals("integration", reddit.path("category").asText());
+        assertTrue(reddit.path("clientRegistration").path("configured").asBoolean());
+        assertEquals("store", reddit.path("clientRegistration").path("source").asText());
+        assertTrue(reddit.path("clientRegistration").path("hasClientSecret").asBoolean());
+        assertEquals("http://127.0.0.1:1456/oauth/callback", reddit.path("clientRegistration").path("redirectUri").asText());
+
+        JsonNode slack = findProvider(status, "slack");
+        assertEquals("integration", slack.path("category").asText());
+        assertTrue(slack.path("supportsApiKey").asBoolean());
+
+        JsonNode discord = findProvider(status, "discord");
+        assertEquals("integration", discord.path("category").asText());
+        assertTrue(discord.path("connected").asBoolean());
+
+        assertEquals(1, status.path("erpConnections").size());
+        assertEquals("prod-odata", status.path("erpConnections").get(0).path("name").asText());
+        assertTrue(status.path("erpSourceTypes").size() >= 11);
+
+        assertEquals(1, status.path("obsidianVaults").size());
+        assertEquals("notes", status.path("obsidianVaults").get(0).path("name").asText());
+        assertTrue(status.path("obsidianVaults").get(0).path("hasRestApiToken").asBoolean());
+
+        assertTrue(WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"client-remove\",\"provider\":\"reddit\"}"), store, registry, clients, vaults).path("removed").asBoolean());
+        assertTrue(WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"erp-remove\",\"sourceType\":\"ODATA\",\"name\":\"prod-odata\"}"), store, registry, clients, vaults).path("removed").asBoolean());
+        assertTrue(WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"obsidian-remove\",\"name\":\"notes\"}"), store, registry, clients, vaults).path("removed").asBoolean());
+    }
+
+    @Test
+    void interactiveLoginPromptsForMissingClientRegistrationOverWebProtocol() throws Exception {
+        String previousHome = System.getProperty("user.home");
+        System.setProperty("user.home", tempDir.toString());
+        try {
+            CredentialStore store = new CredentialStore(tempDir.resolve(".kompile/auth.json"));
+            OAuthClientSettings clients = OAuthClientSettings.create();
+            // Provide clientId and clientSecret replies, then cancel when OAuth asks for the auth code
+            String input = "{\"provider\":\"reddit\",\"manual\":true}\n"
+                    + "{\"type\":\"reply\",\"promptId\":\"1\",\"value\":\"my-reddit-client-id\"}\n"
+                    + "{\"type\":\"reply\",\"promptId\":\"2\",\"value\":\"my-reddit-client-secret\"}\n"
+                    + "{\"type\":\"cancel\"}\n";
+            StringWriter output = new StringWriter();
+
+            int exit = WebAuthBridge.runInteractiveLogin(
+                    new BufferedReader(new StringReader(input)),
+                    new PrintWriter(output, true),
+                    store,
+                    new OAuthProviderRegistry(),
+                    clients,
+                    fakeProbes(false, null, false));
+
+            assertEquals(130, exit, "Output was:\n" + output);
+            List<JsonNode> frames = output.toString().lines()
+                    .filter(line -> !line.isBlank())
+                    .map(line -> {
+                        try { return MAPPER.readTree(line); }
+                        catch (Exception e) { throw new RuntimeException(e); }
+                    })
+                    .toList();
+
+            assertTrue(frames.stream().anyMatch(f -> "prompt".equals(f.path("type").asText())
+                    && !f.path("secret").asBoolean()
+                    && f.path("message").asText().contains("Client ID")));
+            assertTrue(frames.stream().anyMatch(f -> "prompt".equals(f.path("type").asText())
+                    && f.path("secret").asBoolean()
+                    && f.path("message").asText().contains("Client Secret")));
+
+            OAuthClientSettings.ClientCredentials saved = clients.read("reddit");
+            assertEquals("my-reddit-client-id", saved.clientId());
+            assertEquals("my-reddit-client-secret", saved.clientSecret());
+        } finally {
+            if (previousHome == null) {
+                System.clearProperty("user.home");
+            } else {
+                System.setProperty("user.home", previousHome);
+            }
+        }
     }
 
     private static JsonNode findProvider(ObjectNode status, String id) {

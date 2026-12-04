@@ -38,6 +38,7 @@ import org.springframework.transaction.annotation.Transactional;
 import ai.kompile.utils.HashUtils;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 /**
@@ -404,6 +405,71 @@ public class NoteSyncEngine {
             syncRecordRepository.save(record);
             return PushResult.ERROR;
         }
+    }
+
+    /**
+     * Resolve a conflicted sync record using the requested strategy:
+     * <ul>
+     *   <li>{@code KEEP_LOCAL} / {@code KEEP_KOMPILE}: push Kompile's note to the external store.</li>
+     *   <li>{@code KEEP_REMOTE} / {@code KEEP_EXTERNAL}: overwrite Kompile's note from the external store.</li>
+     *   <li>{@code KEEP_BOTH}: retain the {@code [CONFLICT]} copy and mark the primary record synced.</li>
+     * </ul>
+     */
+    @Transactional
+    public String resolveConflict(Long connectionId, Long recordId, String resolution) {
+        NoteSyncRecord record = syncRecordRepository.findById(recordId)
+                .orElseThrow(() -> new IllegalArgumentException("Record not found: " + recordId));
+        if (record.getConnectionId() != null && !record.getConnectionId().equals(connectionId)) {
+            throw new IllegalArgumentException(
+                    "Record " + recordId + " does not belong to connection " + connectionId);
+        }
+        if (!"CONFLICT".equals(record.getStatus())) {
+            throw new IllegalStateException("Record is not in CONFLICT status");
+        }
+
+        String normalized = (resolution == null || resolution.isBlank())
+                ? "KEEP_BOTH"
+                : resolution.trim().toUpperCase(Locale.ROOT);
+        NoteSyncConnection conn = connectionRepository.findById(connectionId)
+                .orElseThrow(() -> new IllegalArgumentException("Connection not found: " + connectionId));
+        Note note = noteRepository.findById(record.getNoteId())
+                .orElseThrow(() -> new IllegalArgumentException("Note not found: " + record.getNoteId()));
+        Instant now = Instant.now();
+
+        switch (normalized) {
+            case "KEEP_LOCAL", "KEEP_KOMPILE" -> {
+                SyncAdapter adapter = resolveAdapter(conn.getProvider());
+                adapter.updateExternal(conn, record.getExternalId(), note, note.getContent());
+                record.setKompileUpdatedAt(note.getUpdatedAt() != null ? note.getUpdatedAt() : now);
+                record.setExternalUpdatedAt(now);
+                record.setContentChecksum(noteChecksum(note.getTitle(), note.getTags(), note.getContent()));
+            }
+            case "KEEP_REMOTE", "KEEP_EXTERNAL" -> {
+                SyncAdapter adapter = resolveAdapter(conn.getProvider());
+                ExternalNoteSnapshot snap = adapter.fetchById(conn, record.getExternalId())
+                        .orElseThrow(() -> new IllegalArgumentException(
+                                "External note no longer exists: " + record.getExternalId()));
+                noteService.updateNote(note.getId(), snap.title(), snap.markdownContent(), snap.tags());
+                note.setExternalUpdatedAt(snap.externalUpdatedAt());
+                noteRepository.save(note);
+                record.setExternalUpdatedAt(snap.externalUpdatedAt());
+                record.setKompileUpdatedAt(now);
+                record.setContentChecksum(noteChecksum(snap.title(), snap.tags(), snap.markdownContent()));
+            }
+            case "KEEP_BOTH" -> {
+                record.setKompileUpdatedAt(note.getUpdatedAt() != null ? note.getUpdatedAt() : now);
+                record.setContentChecksum(noteChecksum(note.getTitle(), note.getTags(), note.getContent()));
+            }
+            default -> throw new IllegalArgumentException(
+                    "Unsupported conflict resolution strategy: " + resolution
+                            + " (supported: KEEP_LOCAL, KEEP_REMOTE, KEEP_BOTH)");
+        }
+
+        record.setStatus("SYNCED");
+        record.setErrorMessage(null);
+        record.setLastSyncAt(now);
+        syncRecordRepository.save(record);
+        return normalized;
     }
 
     private SyncAdapter resolveAdapter(SyncProvider provider) {

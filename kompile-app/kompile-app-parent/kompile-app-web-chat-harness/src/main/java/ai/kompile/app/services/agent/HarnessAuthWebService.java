@@ -124,6 +124,106 @@ public class HarnessAuthWebService implements AutoCloseable {
         return runSingleJson(List.of("auth", "--web-action"), req, 20);
     }
 
+    public ObjectNode saveClientRegistration(
+            String provider,
+            String clientId,
+            String clientSecret,
+            String tenantId) throws IOException {
+        validateProvider(provider);
+        boolean hasId = clientId != null && !clientId.isBlank();
+        boolean hasSecret = clientSecret != null && !clientSecret.isBlank();
+        if (!hasId && !hasSecret) {
+            throw new IllegalArgumentException("At least one of clientId or clientSecret is required");
+        }
+        ObjectNode req = MAPPER.createObjectNode();
+        req.put("action", "client-set");
+        req.put("provider", provider.trim());
+        if (hasId) req.put("clientId", clientId.trim());
+        if (hasSecret) req.put("clientSecret", clientSecret.trim());
+        if (tenantId != null && !tenantId.isBlank()) req.put("tenantId", tenantId.trim());
+        return runSingleJson(List.of("auth", "--web-action"), req, 20);
+    }
+
+    public ObjectNode removeClientRegistration(String provider) throws IOException {
+        validateProvider(provider);
+        ObjectNode req = MAPPER.createObjectNode();
+        req.put("action", "client-remove");
+        req.put("provider", provider.trim());
+        return runSingleJson(List.of("auth", "--web-action"), req, 20);
+    }
+
+    public ObjectNode saveErpConnection(
+            String sourceType,
+            String name,
+            String serviceRoot,
+            String tenant,
+            String username,
+            String secret,
+            Long expiresAt) throws IOException {
+        validateToken(sourceType, "sourceType");
+        validateToken(name, "name");
+        if (serviceRoot == null || serviceRoot.isBlank()) {
+            throw new IllegalArgumentException("ERP serviceRoot is required");
+        }
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalArgumentException("ERP secret is required");
+        }
+        ObjectNode req = MAPPER.createObjectNode();
+        req.put("action", "erp-save");
+        req.put("sourceType", sourceType.trim());
+        req.put("name", name.trim());
+        req.put("serviceRoot", serviceRoot.trim());
+        if (tenant != null && !tenant.isBlank()) req.put("tenant", tenant.trim());
+        if (username != null && !username.isBlank()) req.put("username", username.trim());
+        req.put("secret", secret);
+        if (expiresAt != null && expiresAt > 0) req.put("expiresAt", expiresAt);
+        return runSingleJson(List.of("auth", "--web-action"), req, 20);
+    }
+
+    public ObjectNode removeErpConnection(String sourceType, String name) throws IOException {
+        validateToken(sourceType, "sourceType");
+        validateToken(name, "name");
+        ObjectNode req = MAPPER.createObjectNode();
+        req.put("action", "erp-remove");
+        req.put("sourceType", sourceType.trim());
+        req.put("name", name.trim());
+        return runSingleJson(List.of("auth", "--web-action"), req, 20);
+    }
+
+    public ObjectNode saveObsidianVault(
+            String name,
+            String vaultPath,
+            String restApiUrl,
+            String restApiToken,
+            Boolean enabled,
+            Boolean autoWatch,
+            Integer syncIntervalMinutes) throws IOException {
+        validateToken(name, "name");
+        boolean hasPath = vaultPath != null && !vaultPath.isBlank();
+        boolean hasUrl = restApiUrl != null && !restApiUrl.isBlank();
+        if (!hasPath && !hasUrl) {
+            throw new IllegalArgumentException("Obsidian vault requires vaultPath or restApiUrl");
+        }
+        ObjectNode req = MAPPER.createObjectNode();
+        req.put("action", "obsidian-save");
+        req.put("name", name.trim());
+        if (hasPath) req.put("vaultPath", vaultPath.trim());
+        if (hasUrl) req.put("restApiUrl", restApiUrl.trim());
+        if (restApiToken != null && !restApiToken.isBlank()) req.put("restApiToken", restApiToken.trim());
+        if (enabled != null) req.put("enabled", enabled);
+        if (autoWatch != null) req.put("autoWatch", autoWatch);
+        if (syncIntervalMinutes != null) req.put("syncIntervalMinutes", syncIntervalMinutes);
+        return runSingleJson(List.of("auth", "--web-action"), req, 20);
+    }
+
+    public ObjectNode removeObsidianVault(String name) throws IOException {
+        validateToken(name, "name");
+        ObjectNode req = MAPPER.createObjectNode();
+        req.put("action", "obsidian-remove");
+        req.put("name", name.trim());
+        return runSingleJson(List.of("auth", "--web-action"), req, 20);
+    }
+
     public ObjectNode startLogin(
             String provider,
             String method,

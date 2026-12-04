@@ -86,6 +86,8 @@ kompile graph config preset-detail --name=technology
 kompile graph config apply-preset --name=technology
 ```
 
+> **Working with OWL-RL ontologies (`ontology.ttl`), `GraphSchema` inheritance, fuzzy types, or `.kgraph` ontology binding?** See **[Ontologies, Type Schemas & Fuzzy Types](../concepts/ontologies-and-type-schemas.md)** for `knowledge_graph` `bind_ontology`/`get_ontology`/`ontology_conformance` and fuzzy query usage.
+
 ## Extraction builders and jobs
 
 ```bash

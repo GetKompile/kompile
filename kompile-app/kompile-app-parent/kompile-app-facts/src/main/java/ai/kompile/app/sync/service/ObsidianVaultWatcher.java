@@ -32,8 +32,12 @@ import org.springframework.stereotype.Component;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.*;
 
 /**
@@ -47,6 +51,8 @@ import java.util.concurrent.*;
 public class ObsidianVaultWatcher implements DisposableBean {
 
     private static final Logger log = LoggerFactory.getLogger(ObsidianVaultWatcher.class);
+    private static final Set<String> IGNORED_DIRECTORIES = Set.of(".obsidian", ".trash", ".git", "node_modules");
+    private static final Duration INTERNAL_WRITE_SUPPRESSION = Duration.ofSeconds(5);
 
     @Autowired
     private NoteSyncConfigService configService;
@@ -60,7 +66,46 @@ public class ObsidianVaultWatcher implements DisposableBean {
     private final Map<Long, DirectoryWatcher> watchers = new ConcurrentHashMap<>();
     // Debounce: wait 2 seconds after last change before triggering sync
     private final Map<Long, ScheduledFuture<?>> pendingSyncs = new ConcurrentHashMap<>();
+    private final Map<Path, Instant> recentInternalWrites = new ConcurrentHashMap<>();
     private final ScheduledExecutorService debounceExecutor = Executors.newSingleThreadScheduledExecutor();
+
+    /**
+     * Record a file write/delete initiated by Kompile itself so the filesystem watcher
+     * suppresses the immediate echo event instead of triggering a redundant reverse sync.
+     */
+    public void recordInternalWrite(Path filePath) {
+        if (filePath == null) return;
+        Path normalized = filePath.toAbsolutePath().normalize();
+        Instant now = Instant.now();
+        recentInternalWrites.put(normalized, now);
+        recentInternalWrites.entrySet().removeIf(
+                entry -> Duration.between(entry.getValue(), now).compareTo(INTERNAL_WRITE_SUPPRESSION) > 0);
+    }
+
+    boolean shouldTriggerForPath(Path vaultRoot, Path changed) {
+        if (changed == null) return false;
+        String fileName = changed.getFileName() == null
+                ? ""
+                : changed.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (!fileName.endsWith(".md") && !fileName.endsWith(".markdown")) {
+            return false;
+        }
+        Path normalizedRoot = vaultRoot.toAbsolutePath().normalize();
+        Path normalizedChanged = changed.toAbsolutePath().normalize();
+        Path relative = normalizedChanged.startsWith(normalizedRoot)
+                ? normalizedRoot.relativize(normalizedChanged)
+                : normalizedChanged;
+        for (Path segment : relative) {
+            if (IGNORED_DIRECTORIES.contains(segment.toString())) {
+                return false;
+            }
+        }
+        Instant writtenAt = recentInternalWrites.get(normalizedChanged);
+        if (writtenAt != null && Duration.between(writtenAt, Instant.now()).compareTo(INTERNAL_WRITE_SUPPRESSION) <= 0) {
+            return false;
+        }
+        return true;
+    }
 
     @PostConstruct
     public void init() {
@@ -92,6 +137,9 @@ public class ObsidianVaultWatcher implements DisposableBean {
     }
 
     public void startWatching(NoteSyncConnection conn) {
+        if (!configService.isObsidianFileWatchEnabled()) {
+            return;
+        }
         if (watchers.containsKey(conn.getId())) return;
 
         String scope = conn.getExternalScope();
@@ -110,10 +158,7 @@ public class ObsidianVaultWatcher implements DisposableBean {
             DirectoryWatcher watcher = DirectoryWatcher.builder()
                     .path(vaultPath)
                     .listener(event -> {
-                        Path changed = event.path();
-                        String fileName = changed.toString();
-                        // Only react to .md files, ignore .obsidian/ directory
-                        if (fileName.endsWith(".md") && !fileName.contains("/.obsidian/")) {
+                        if (shouldTriggerForPath(vaultPath, event.path())) {
                             scheduleSync(conn.getId());
                         }
                     })

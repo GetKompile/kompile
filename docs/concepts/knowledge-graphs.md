@@ -1,6 +1,6 @@
 # Knowledge Graphs
 
-> **Looking for the golden-path MCP tools, `.kgraph` bundles, and reasoning engines (OWL-RL & fuzzy types, Datalog/TMS, PSL, MEBN, KGE, quantitative formulas)?** See **[Knowledge Graphs & Grounded Reasoning](./graphs-and-reasoning.md)**.
+> **Looking for the golden-path MCP tools, `.kgraph` bundles, and reasoning engines?** See **[Knowledge Graphs & Grounded Reasoning](./graphs-and-reasoning.md)** and **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** (for `GraphSchema`, `parentType` inheritance, `ontology.ttl`, `FuzzyTypeMembership`, and OWL-RL/FOL/PSL/MEBN parity).
 
 Kompile builds knowledge graphs from ingested documents. Entities and
 relationships are extracted by an LLM, deduplicated via entity resolution,
@@ -151,8 +151,7 @@ kompile graph config preset-detail --id=technology
 kompile graph config apply-preset --id=technology
 ```
 
-Custom presets are JSON files with `nodeTypes` and `relationshipTypes` arrays.
-No hardcoded enums -- types are pure data.
+Custom presets are JSON files with `nodeTypes` (supporting `parentType` inheritance and typed `properties`), `relationshipTypes`, and optional Cypher-style `patterns` (such as `(Person)-[:WORKS_FOR]->(Organization)`). Presets compose with the 14 baseline entity types in `SchemaHierarchyVocabulary`, are persisted inside `.kgraph` archives as `models/schema/canonical-graph-schema.json`, and bridge automatically to OWL-RL and MEBN via `GraphSchemaOntologyBridge`. See **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** for full details on schema bridging, `ontology.ttl` binding, and first-class fuzzy type memberships.
 
 ### Multi-agent extraction
 

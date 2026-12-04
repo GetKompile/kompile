@@ -60,12 +60,21 @@ public final class SourceCredentialResolver {
         ChannelCredentialView lookup(String connectionName) throws Exception;
     }
 
+    /** Resolves a locally stored static API/bot/app-password token from {@link CredentialStore}. */
+    @FunctionalInterface
+    public interface LocalApiKeyLookup {
+        String resolve(String provider) throws Exception;
+    }
+
     private static final Set<String> GOOGLE_EMAIL_HOSTS = Set.of("imap.gmail.com", "pop.gmail.com");
+    private static final Set<String> MICROSOFT_EMAIL_HOSTS = Set.of(
+            "outlook.office365.com", "imap-mail.outlook.com", "pop-mail.outlook.com");
 
     private final LocalOAuthLookup localOAuthLookup;
     private final LocalOAuthMetadataLookup localOAuthMetadataLookup;
     private final RemoteOAuthLookup remoteOAuthLookup;
     private final ChannelConnectionLookup channelLookup;
+    private final LocalApiKeyLookup localApiKeyLookup;
 
     public SourceCredentialResolver() {
         this(
@@ -80,7 +89,8 @@ public final class SourceCredentialResolver {
                     return value instanceof String text ? text : null;
                 },
                 provider -> new SourceControlPlaneClient(KompileHttpClient.routed()).oauthCredential(provider),
-                name -> new ChannelControlPlaneClient("").credential(name));
+                name -> new ChannelControlPlaneClient("").credential(name),
+                provider -> CredentialStore.create().resolveApiKey(provider, null, System::getenv));
     }
 
     /**
@@ -93,10 +103,20 @@ public final class SourceCredentialResolver {
             LocalOAuthMetadataLookup localOAuthMetadataLookup,
             RemoteOAuthLookup remoteOAuthLookup,
             ChannelConnectionLookup channelLookup) {
+        this(localOAuthLookup, localOAuthMetadataLookup, remoteOAuthLookup, channelLookup, provider -> null);
+    }
+
+    public SourceCredentialResolver(
+            LocalOAuthLookup localOAuthLookup,
+            LocalOAuthMetadataLookup localOAuthMetadataLookup,
+            RemoteOAuthLookup remoteOAuthLookup,
+            ChannelConnectionLookup channelLookup,
+            LocalApiKeyLookup localApiKeyLookup) {
         this.localOAuthLookup = localOAuthLookup;
         this.localOAuthMetadataLookup = localOAuthMetadataLookup;
         this.remoteOAuthLookup = remoteOAuthLookup;
         this.channelLookup = channelLookup;
+        this.localApiKeyLookup = localApiKeyLookup == null ? provider -> null : localApiKeyLookup;
     }
 
     public static SourceCredentialResolver create() {
@@ -120,7 +140,16 @@ public final class SourceCredentialResolver {
             case "NOTION" -> "notion";
             case "REDDIT" -> "reddit";
             case "JIRA", "CONFLUENCE" -> "atlassian";
+            case "SLACK", "SLACK_HISTORY" -> "slack";
             default -> null;
+        };
+    }
+
+    /** Metadata property key where the resolved OAuth token is written for {@code sourceType}. */
+    static String oauthTokenFieldFor(String sourceType) {
+        return switch (sourceType) {
+            case "SLACK", "SLACK_HISTORY" -> "slackToken";
+            default -> "accessToken";
         };
     }
 
@@ -250,10 +279,14 @@ public final class SourceCredentialResolver {
             if (authMode == null || !authMode.toString().startsWith("OAUTH2")) {
                 return;
             }
+            provider = emailOAuthProviderForHost(rawProperties.get("host"), provider);
+            if (provider == null) {
+                return;
+            }
         }
         OAuthFill fill = attemptOAuthFill(provider, type);
         if (fill.accessToken() != null) {
-            bridged.put("accessToken", fill.accessToken());
+            bridged.put(oauthTokenFieldFor(type), fill.accessToken());
             for (Map.Entry<String, Object> entry : fill.metadata().entrySet()) {
                 bridged.putIfAbsent(entry.getKey(), entry.getValue());
             }
@@ -293,6 +326,13 @@ public final class SourceCredentialResolver {
                 applyChannelValue(properties, entry.getKey(), entry.getValue());
             }
         }
+        if (!hasSecret(type, properties) && ("DISCORD".equals(type) || "DISCORD_HISTORY".equals(type))) {
+            String localBotToken = resolveLocalApiKey("discord");
+            if (localBotToken != null) {
+                properties.put("botToken", localBotToken);
+            }
+            return;
+        }
         String provider = oauthProviderFor(type);
         if (provider == null || hasSecret(type, properties)) {
             return;
@@ -300,17 +340,20 @@ public final class SourceCredentialResolver {
         if (type.equals("EMAIL") || type.equals("IMAP") || type.equals("POP3")) {
             Object authMode = properties.get("authMode");
             if (authMode == null || !authMode.toString().toUpperCase(Locale.ROOT).startsWith("OAUTH2")) {
-                return; // BASIC/APP_PASSWORD auth: an explicit password is the loader's own contract.
+                String localPassword = resolveLocalApiKey("email");
+                if (localPassword != null) {
+                    properties.put("password", localPassword);
+                }
+                return; // BASIC/APP_PASSWORD auth: stored local password or explicit request password.
             }
-            Object host = properties.get("host");
-            if (host == null
-                    || !GOOGLE_EMAIL_HOSTS.contains(host.toString().trim().toLowerCase(Locale.ROOT))) {
-                return; // Never send a Google token to a non-Google host.
+            provider = emailOAuthProviderForHost(properties.get("host"), null);
+            if (provider == null) {
+                return; // Never send a Google/Microsoft token to an unrecognized host.
             }
         }
         OAuthFill fill = attemptOAuthFill(provider, type);
         if (fill.accessToken() != null) {
-            properties.put("accessToken", fill.accessToken());
+            properties.put(oauthTokenFieldFor(type), fill.accessToken());
             for (Map.Entry<String, Object> entry : fill.metadata().entrySet()) {
                 properties.putIfAbsent(entry.getKey(), entry.getValue());
             }
@@ -338,6 +381,15 @@ public final class SourceCredentialResolver {
             throw new IllegalArgumentException("properties." + key + " (" + requested
                     + ") does not match the connected channel's " + key + " (" + value
                     + "); use the channel's own value or drop properties.fromChannelConnection.");
+        }
+    }
+
+    private String resolveLocalApiKey(String provider) {
+        try {
+            String value = localApiKeyLookup.resolve(provider);
+            return value == null || value.isBlank() ? null : value.trim();
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -370,12 +422,37 @@ public final class SourceCredentialResolver {
         try {
             JsonNode credential = remoteOAuthLookup.lookup(provider);
             if (credential.path("hasToken").asBoolean(false)) {
-                return OAuthFill.found(credential.path("accessToken").asText(), Map.of());
+                Map<String, Object> metadata = new LinkedHashMap<>();
+                JsonNode remoteMeta = credential.path("metadata");
+                for (String key : oauthMetadataKeysFor(type)) {
+                    String value = remoteMeta.isObject() ? remoteMeta.path(key).asText(null) : null;
+                    if (value == null || value.isBlank()) {
+                        value = credential.path(key).asText(null);
+                    }
+                    if (value != null && !value.isBlank()) {
+                        metadata.put(key, value);
+                    }
+                }
+                return OAuthFill.found(credential.path("accessToken").asText(), metadata);
             }
             return OAuthFill.notFound();
         } catch (Exception error) {
             return OAuthFill.failure(error);
         }
+    }
+
+    private static String emailOAuthProviderForHost(Object hostObj, String fallbackWhenHostAbsent) {
+        if (hostObj == null || hostObj.toString().isBlank()) {
+            return fallbackWhenHostAbsent;
+        }
+        String host = hostObj.toString().trim().toLowerCase(Locale.ROOT);
+        if (GOOGLE_EMAIL_HOSTS.contains(host)) {
+            return "google";
+        }
+        if (MICROSOFT_EMAIL_HOSTS.contains(host)) {
+            return "microsoft";
+        }
+        return null;
     }
 
     private static String causeMessage(Exception error) {

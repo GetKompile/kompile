@@ -23,7 +23,7 @@ public final class ChatCommandCatalog {
             "restart", "reset", "reset-all", "compact", "auto-compact", "rag", "agents", "local-agents",
             "agent", "local-agent", "config", "sessions", "ask", "agent-chat", "crawl", "conversations",
             "transcript", "copy", "memory", "recall", "reminder", "reminder-global", "gc", "blob-store",
-            "sources", "source", "extension", "extensions", "plugin", "plugins",
+            "sources", "source", "integrations", "integration", "extension", "extensions", "plugin", "plugins",
             "policy-enforce", "policy-enforce-global", "continue",
             "continue-trigger", "hooks",
             "permissions", "todos", "todos-ongoing", "todos-completed", "todos-canceled", "progress-reports", "progress-reports-subagents", "test-milestones",
@@ -47,7 +47,7 @@ public final class ChatCommandCatalog {
      * planning mode, and the judge grammar under its /enforce and /enforcer names.
      */
     private static final Set<String> MAINTENANCE = Set.of("title", "memory", "auto-compact", "gc", "blob-store",
-            "sources", "source", "extension", "extensions", "plugin", "plugins", "mcp",
+            "sources", "source", "integrations", "integration", "extension", "extensions", "plugin", "plugins", "mcp",
             "agent", "local-agent", "mode", "enforce", "enforcer");
     /**
      * Reports, listings and agent messages answered from the same owners the terminal reads, keyed
