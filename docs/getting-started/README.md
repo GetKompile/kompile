@@ -1,427 +1,123 @@
 # Start Here: Quick Start
 
-Kompile starts as a single, zero-flag native CLI (`cli-harness`) with interactive setup wizards — no Java runtime, GPU drivers, or background servers required to begin. From there, you can stay purely in the CLI/Web coding harness, connect external agents over MCP, or expand into local models, document crawling, and knowledge graphs.
+Kompile is a **folder-first** AI coding harness and local knowledge runtime that runs on your own hardware. Any directory on your machine — a code repository, a docs folder, or a research workspace — works as a Kompile project immediately with no database server, Java runtime, or GPU drivers required.
 
-## Fastest path: first 3 minutes
+This guide follows the natural progression of using Kompile: from your first lines of code in a folder, to making the harness repeatable and backed by local docs, to taming huge conversations, to working remotely across machines with shared memories.
 
-```bash
-# 1. Install the slim native CLI harness (macOS / Linux)
-curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
+---
 
-# 2. Launch interactive onboarding or jump straight into chat (opens the setup wizard on first run)
-kompile onboard          # Detect/install harnesses, sign in, import chats, pair peers
-kompile chat             # Terminal coding harness (or `kompile chat --web` for the browser UI)
+## First, the mental model: your folder *is* the project
+
+Kompile does not require a central server or workspace database. When you run Kompile inside any directory, it keeps that project's state right in the folder while inheriting your personal defaults (sign-ins, global preferences) from `~/.kompile/`:
+
+```text
+~/.kompile/                  # Your global defaults, provider sign-ins, and installed runtimes
+my-project/
+├── .kompile/                # Auto-created: project memory, guardrails, code index, drafts, logs
+├── .mcp.json & AGENTS.md    # Optional: connects external agents and sets repo instructions
+└── data/crawls/             # Optional (with local-runtime): local search index + .kgraph files
 ```
 
-*(On Windows PowerShell, install with `irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex` — see **[Installation & Updates](./installation.md)** for channels, mirrors, and full platform installs.)*
+Switching folders automatically switches memory, rules, code search, and indexed documents. In the browser UI (`kompile chat --web`), you can open multiple project folders side by side and each stays isolated in its own directory. *(For formal manifests or Git-backed knowledge repos, see **[Projects](./projects.md)**.)*
 
-## In this section (recommended reading order)
+---
+
+## Stage 1: "I want to build something in a folder" (first lines of code)
+
+Install the lightweight native CLI (**`cli-harness`**), sign in once, open any folder, and start working:
+
+```bash
+# 1. Install the native Kompile CLI (macOS / Linux)
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
+
+# 2. First-time onboarding (sign in to an LLM provider, detect existing agents, import chats)
+kompile onboard
+
+# 3. Open any folder and launch chat
+cd /path/to/my-project
+kompile chat                 # Terminal harness (or `kompile chat --web` for the local browser UI)
+```
+
+*(On Windows PowerShell, install with `irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex` — see **[Installation & Updates](./installation.md)** for channels and offline mirrors.)*
+
+### Your first session
+Ask Kompile to inspect your repo or write your first lines of code — for example: *"Scaffold a small CLI parser in `src/`, add a unit test, and run it."*
+
+Behind the scenes, Kompile:
+- Reads and edits files in `my-project` with managed tools and automatic diff tracking.
+- Creates `my-project/.kompile/` automatically to store project memory, code indices, and session history.
+- Lets you switch freely between the terminal (`kompile chat`) and browser (`kompile chat --web`) against the exact same folder and sessions.
+
+> [!TIP]
+> **Already using Codex, Claude Code, Antigravity (`agy`), Copilot, OpenCode, or Cursor?**
+> - See **[Quickstarts by Audience](./quickstarts.md)** for provider-specific setup and recommended subagent models.
+> - To keep using your external agent while giving it Kompile's folder-scoped tools, connect it over **MCP** (Model Context Protocol) by adding a `.mcp.json` in `my-project` (`command: "kompile"`, `args: ["mcp-stdio", "--work-dir", "/path/to/my-project"]`) — or wrap the agent directly in **passthrough mode** with `kompile chat --agent=claude-code`. See **[MCP Integration](/mcp/)**.
+
+---
+
+## Stage 2: "I've built something with the harness — now make it repeatable and knowledge-backed"
+
+Once you have real code and a few sessions under your belt, layer on guardrails and local document knowledge without leaving your folder:
+
+### Make your workflow repeatable and safe
+- **Remember project conventions (`/memory`)**: Save build commands, architecture choices, and preferences into `<project>/.kompile/memory/` so future sessions follow them automatically.
+- **Reuse workflows (`/skills`) and enforce standards (`/enforcer`)**: Turn repeated prompts into reusable slash-command skills and configure the Enforcer & Judge so every turn respects your repo's rules.
+- **Stage risky edits & delegate**: Use `draft` to stage and review multi-file changes before applying them, delegate independent subtasks to subagents, and monitor spend anytime with `/cost` and `/usage`.
+
+### Bring your docs and local models into the folder (`local-runtime`)
+When you also want to search PDFs, Office docs, Markdown, or URLs — or run local LLMs on your own CPU/GPU — install the **`local-runtime`** add-on (one command, still zero servers):
+
+```bash
+kompile install local-runtime
+```
+
+Everything stays under `my-project/data/crawls/` and works in both `kompile chat` / `kompile chat --web` and `kompile mcp-stdio`:
+
+- **Local hybrid search (RAG)**: `crawl_documents` and `crawl_source` parse and index 18+ formats (PDF, Office, Markdown, HTML, etc.) using local keyword (BM25) + dense vector search (`rag_search` / `knowledge_search`).
+- **Portable `.kgraph` knowledge graphs**: Plain vector search finds passages that *sound* similar to a question, but cannot trace multi-hop relationships or check whether a claim is supported or contradicted. Crawling with `local-runtime` also extracts named **entities** (people, services, concepts) and typed **relationships** into a **`.kgraph` file** — a self-contained, portable ZIP archive storing entities, relationships, source excerpts, embeddings, and reasoning models right in your folder. Tools like `ask_graph_verify`, `ask_graph_query`, and `graph_reason` then verify claims (`SUPPORTED`, `REFUTED`, or `UNKNOWN`) with exact source citations. *(See **[Knowledge Graphs & Grounded Reasoning](../concepts/graphs-and-reasoning.md)** and **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)**.)*
+- **Local LLMs**: Download GGUF models from HuggingFace and serve them locally with `kompile local-models` (`--provider kompile-local`). See **[Local Models & `local-runtime`](/local-models/)**.
+
+---
+
+## Stage 3: "My conversations are getting too big — or I'm switching tools and models"
+
+Long coding sessions inevitably hit context limits, fill disk with tool logs, or span multiple models and editors. Kompile handles all three inside the harness:
+
+- **Summarize without losing context (`/compact` & `/auto-compact`)**: Run `/compact` (optionally with focus, e.g. `/compact keep the auth plan and failing test IDs`) or let `/auto-compact` trigger automatically near your model's real context window. Kompile summarizes older turns while keeping recent turns intact and re-loading active memories and skills so nothing important is forgotten. See **[Context Compaction](../concepts/compaction.md)**.
+- **Inspect and reclaim disk space (`/gc`)**: Run `/gc` in chat (or open **`/storage`** in `kompile chat --web`) for a safe dry-run breakdown of transcripts, tool-call journals, process logs, and caches before opting in to cleanup. See **[Disk Space & `/gc`](../concepts/gc-and-storage.md)**.
+- **Resume across models and external CLIs (`/resume` & `/import`)**: Pick up any saved conversation with `/resume` or `kompile resume-all`, switch providers mid-project with target-aware compaction, or import existing transcripts from Claude Code, Codex, Antigravity, Cursor, OpenCode, and more. See **[Import & Resume](../concepts/import-and-resume.md)**.
+- **Archive huge transcripts without losing searchability (`/blob-store`)**: Connect an object or folder archive (S3/R2, mounted drive, or HTTP) so older transcripts pack out of local disk while remaining searchable across sessions.
+
+---
+
+## Stage 4: "I want to run the harness remotely and share conversations & memories across machines"
+
+You do **not** need a heavy database server just to work from a laptop while keeping your memories, transcripts, and GPU models on a workstation:
+
+- **Multi-project browser workspace (`kompile chat --web`)**: Run the Web Harness against a folder (or up to 8 project folders side by side) with live streaming, embedded terminal, storage controls, and remote browser access. See **[The Web Harness](../concepts/web-harness.md)**.
+- **Direct encrypted machine pairing (`kompile peer`)**: Pair your laptop, workstation, or GPU box over pinned TLS (`kompile peer`) with no central cloud server. From one machine you can search and read **memories, transcripts, skills, and files** stored on a paired peer without copying everything locally — and even call GPU-hosted local models on your workstation.
+- **Unified sources (`/sources`)**: Register paired peers, S3/R2 `/blob-store` archives, shared folders (NFS/SMB), GitHub Releases, and external CLI stores in one place so every machine can search, pull, and share conversations, memories, skills, and portable `.kgraph` files.
+
+For a step-by-step walkthrough of pairing a laptop and workstation over a VPN to share memories, transcripts, and tools, follow **[Walkthrough: Connecting Peers & Remote Storage](./peer-walkthroughs.md)** (and see **[Peers & Sources](../concepts/peers-and-sources.md)**).
+
+---
+
+## Recommended reading order in Getting Started
 
 | Order | Page | What you'll learn |
 |---|---|---|
-| **1** | **[Installation & Updates](./installation.md)** | Slim `cli-harness` vs. `local-runtime` vs. `full`, release channels (`prerelease`/`stable`), and self-updates |
-| **2** | **[How a Session Works](./how-it-works.md)** | What a real session looks like: auth & model → chat or resume → how a standard agent turn runs |
-| **3** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and browser `kompile chat --web` |
-| **4** | **[Standard Daily Workflow](./daily-workflow.md)** | Project init, quota/cost visibility, creating skills, staging with `draft`, and controlling subagents |
-| **5** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and `kompile.project.json` scope settings per repository |
+| **1** | **[Installation & Updates](./installation.md)** | `cli-harness` vs. `local-runtime` vs. `full`, release channels (`prerelease`/`stable`), and self-updates |
+| **2** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and optional `kompile.project.json` organize folder-based projects |
+| **3** | **[How a Session Works](./how-it-works.md)** | What a real session looks like: sign-in & model selection → chat or resume → how an agent turn runs |
+| **4** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and multi-project browser `kompile chat --web` |
+| **5** | **[Standard Daily Workflow](./daily-workflow.md)** | Quota/cost visibility, reusable skills, staging edits with `draft`, and controlling subagents |
 
-## Choose your next path
-
-- **Already use Codex, Claude, Antigravity (`agy`), Copilot, OpenCode, OpenRouter, Fireworks, or Together?** Jump to **[Quickstarts by Audience](./quickstarts.md)**.
-- **Want guided step-by-step builds (remote sign-in, customizing guardrails with an agent, peers, Spins, Extensions)?** Go to **[Hands-On Walkthroughs](./walkthroughs.md)**.
-- **Want local embeddings, document RAG, knowledge graphs, or a generated server app?** Follow the four platform scenarios below.
+Browse **[Hands-On Walkthroughs](./walkthroughs.md)** for full step-by-step guides (subagents, customizing guardrails, peers, PDFs & `.kgraph`, Spins, and Extensions).
 
 ---
 
-## Local RAG & Knowledge Graphs (just `local-runtime`, no server needed)
+## Need a shared team server or clustered RAG?
 
-If you want to ingest PDFs, Office docs, Markdown, or cloud connectors and run hybrid semantic + lexical RAG or `.kgraph` reasoning on your own machine, **you only need the `local-runtime` overlay** — no `kompile-app` server processes required:
+Solo coding, folder-based persistence, the browser UI (`kompile chat --web`), local RAG, `.kgraph` reasoning, local models, and peer-to-peer memory/transcript sharing all run on `cli-harness` + `local-runtime`.
 
-```bash
-# 1. Overlay local-runtime (bundles kompile-embedding-anserini / Anserini, 18+ loaders, and .kgraph reasoning)
-kompile install local-runtime
-
-# 2. Start chatting or expose MCP tools in your project folder
-cd /path/to/your/project
-kompile chat                 # or `kompile chat --web` / `kompile mcp-stdio`
-```
-
-Inside chat (or from any MCP agent connected to `kompile mcp-stdio`), tools like `crawl_documents`, `crawl_source`, `rag_search`, `knowledge_search`, and `ask_graph_verify` run directly against your project-local `<project>/data/crawls/` store using Anserini dense SameDiff embeddings + lexical search + `.kgraph` evidence — automatically persisted across sessions.
-
----
-
-## Platform Scenarios (`kompile-app` Distributed Server & Custom Apps)
-
-> [!NOTE]
-> **You do NOT need `kompile-app` for persistent state, a web UI, or single-machine RAG/search.**
-> The standalone CLI harness (`kompile chat` / `kompile chat --web` / `kompile mcp-stdio`) already persists conversation ledgers, memory, code indices, credentials, audit logs, and configs locally — and **`local-runtime`** (which ships with `kompile-embedding-anserini` / Anserini search and 18+ loaders) handles local RAG, crawling, `.kgraph` reasoning, and local models on one machine.
->
-> Reach for **`kompile-app`** (Scenarios 1–4 below) when you need **larger distributed systems and team collaboration**: multiple users or remote agents sharing external vector/graph stores (`pgvector`, Chroma, Vespa, Neo4j), scheduled or clustered multi-node crawls, server-side query transformers/rerankers, inbound team messaging channels (Slack, Telegram, Discord, WhatsApp, email), HTTP/SSE APIs, or a custom deployable Spring Boot RAG service.
-
-## Scenario 1: Shared team document search (`kompile-app`)
-
-You want a persistent multi-user search and chat service over a shared folder or enterprise connectors (Confluence, Jira, Slack, Drive, S3, SQL):
-
-```bash
-# 1. Create a project
-kompile project init --name my-docs
-
-# 2. Start the project services
-kompile project open .
-# Starts admin (:8080), chat (:8081), crawl manager (:8082), and model staging (:8090).
-# The setup wizard opens at http://localhost:8080.
-
-# 3. Walk through the setup wizard
-#    It confirms model-staging is running, picks an embedding model,
-#    and verifies search works.
-
-# 4. Ingest your documents
-kompile crawl start /path/to/your/documents/
-
-# 5. Chat against the shared team instance
-kompile chat --url=http://localhost:8081
-```
-
-Working solo on one machine? Skip `kompile-app` entirely — run `kompile chat` (or `kompile chat --web` for the local browser UI), and overlay `kompile install local-runtime` if you also want local document crawling, hybrid RAG, and `.kgraph` reasoning via the harness and `kompile mcp-stdio`.
-
-**When to use `kompile-app` (the server stack):** Multiple users or remote hosts share the same knowledge base, fact sheets, and chat portal; you need distributed/scheduled crawl clusters (`kompile-app-crawl-manager`), external vector/graph DBs (`pgvector`, Chroma, Vespa, Neo4j), inbound team channels (Slack/Telegram/Discord/WhatsApp/email), or shared REST / SSE MCP APIs.
-
-**When to stay on the standalone harness (`cli-harness` + optional `local-runtime`):** Individual or paired-peer coding workflows, persistent conversations/memory/code-index, the local browser UI (`kompile chat --web`), local MCP tooling (`kompile mcp-stdio` / `kompile serve`), or single-machine local RAG, knowledge graphs, and model serving.
-
-## Scenario 2: Give your AI agent access to your knowledge base
-
-You use Claude Code, Codex, or another MCP-compatible agent and you want
-it to search your indexed documents while it works.
-
-```bash
-# 1. Create a project and start the server (as above)
-kompile project init --name my-project
-kompile project open .
-
-# 2. Ingest your documents
-kompile crawl start /path/to/docs/
-
-# 3. That's it. `project open` already wrote .mcp.json:
-cat .mcp.json
-```
-
-`.mcp.json` tells your agent how to connect to Kompile's tools. Most
-agents auto-discover it. The file contains two entries:
-
-```json
-{
-  "mcpServers": {
-    "kompile": {
-      "command": "kompile",
-      "args": ["mcp-stdio", "--work-dir", "/path/to/project"]
-    },
-    "kompile-app": {
-      "url": "http://localhost:8080/mcp/sse",
-      "transport": "sse"
-    }
-  }
-}
-```
-
-- **`kompile` (stdio)**: Runs locally with no server. Provides file I/O, search, LSP, local code index/graph, persistent memory, delegation — and with `local-runtime`, project-local document crawling, RAG search, and `.kgraph` reasoning.
-- **`kompile-app` (SSE)**: Connects the agent to a shared `kompile-app` deployment so multiple users and remote agents can query shared team indices, external vector/graph stores, and collaborative fact sheets.
-
-You can use both simultaneously — local coding/memory tools over stdio alongside shared team knowledge over SSE.
-
-**Tool profiles** control how many tools the agent sees:
-
-| Profile | Tools | Good for |
-|---------|-------|----------|
-| `minimal` | 5 | Simple file navigation |
-| `explore` | 10 | Read-only code exploration |
-| `core` | 15 | Standard development work |
-| `full` | ~44 | Everything: RAG, graphs, delegation, workflows |
-
-```bash
-kompile mcp-stdio --profile=core    # Limit exposed tools
-```
-
-**Or use passthrough mode** to wrap the agent with Kompile's tools
-directly:
-
-```bash
-kompile chat --agent=claude-code --rag --role=architect
-```
-
-This launches Claude Code with Kompile's MCP tools injected, a system
-prompt, and session persistence. The agent can search your documents,
-query the knowledge graph, and use semantic memory — all transparently.
-
-See [MCP Integration](/mcp/) for the full tool catalog and
-[Agents](../concepts/agents.md) for all agent modes.
-
-## Scenario 3: Build a knowledge graph from your data
-
-You want more than vector search — you want to understand how entities in
-your documents relate to each other.
-
-```bash
-# 1. Set up a project with the server running (as in Scenario 1)
-
-# 2. Crawl with graph extraction enabled
-kompile crawl start /path/to/docs/ \
-  --graph \
-  --graph-model-provider=anthropic \
-  --graph-schema-mode=LENIENT
-
-# 3. Watch it work
-kompile crawl status --watch
-```
-
-This does everything Scenario 1 does (chunk, embed, index) plus:
-- An LLM reads each batch of chunks and extracts entities (people,
-  organizations, technologies, concepts) and the relationships between them
-- Entity resolution deduplicates across documents ("OpenAI" and "Open AI"
-  become one node)
-- The graph is stored and made available for Graph RAG queries
-
-**When do you need a knowledge graph?**
-
-When your questions are about *relationships* rather than *content*:
-- "How does team X relate to project Y?"
-- "What technologies does department Z use?"
-- "Show me the dependency chain from A to B"
-
-Vector search finds relevant text chunks. Graph RAG finds relevant text
-chunks *and* tells you how the entities in those chunks connect to each
-other. The LLM gets both the text and the relationship context.
-
-**Schema modes** control extraction quality vs. flexibility:
-
-| Mode | Trade-off |
-|------|-----------|
-| `NONE` | Maximum recall — the LLM extracts whatever it finds. Noisy. |
-| `LENIENT` | Guided — the LLM sees your schema but can create new types. Good default. |
-| `STRICT` | Maximum precision — only your defined types are accepted. Clean but may miss things. |
-
-**Schema presets** give you ready-made type sets for common domains. Use
-`kompile graph config presets` to list them, or define your own.
-
-After the crawl finishes, you can explore the graph:
-
-```bash
-kompile graph stats                           # Overview
-kompile graph search "machine learning"       # Find entities
-kompile graph traverse --start-node=<id>      # Explore neighborhoods
-kompile graph communities --summarize         # Detect and summarize clusters
-kompile graph shell                           # Interactive Cypher REPL
-kompile graph browse                          # Interactive TUI browser
-```
-
-See [Knowledge Graphs](../concepts/knowledge-graphs.md) for the full
-graph system including Bayesian networks, KG embeddings, and graph
-algorithms.
-
-## Scenario 4: Build a custom application
-
-You want to generate a self-contained RAG application tailored to your
-needs — maybe for deployment, maybe for a specific use case.
-
-```bash
-# Interactive wizard
-kompile build app --wizard
-
-# Or from a preset
-kompile build app --configName=myapp --preset=hosted-llm-rag
-```
-
-This generates a complete Maven project at
-`kompile-rag-builds/myapp/project/` with exactly the modules you selected.
-
-**Choosing a preset:**
-
-| If you want... | Use this preset | What you get |
-|----------------|----------------|-------------|
-| Quick start with a hosted LLM | `hosted-llm-rag` | OpenAI LLM + local embeddings + PDF loader |
-| AI agents that know your code | `cli-agent-rag` | Claude/Codex passthrough + local embeddings + file tools |
-| Fully local, no API keys | `samediff-rag` | Local SameDiff embeddings + local LLM, nothing external |
-| Small self-contained app | `lite` | Chat + RAG + Graph RAG in a minimal footprint |
-| Everything | `full` | All modules — LLMs, embeddings, vector stores, OCR, graphs, training |
-| Inference pipelines only | `pipeline` | Pipeline executor with SameDiff, ONNX, Python steps |
-| Minimal hosted setup | `minimal` | OpenAI embeddings + OpenAI LLM + Anserini vector store |
-
-After generating, the project has `start-all.sh` and `stop-all.sh` scripts. The start script
-launches model staging, optional model serving, the admin console, chat, and the crawl manager;
-or you can build a native image:
-
-```bash
-cd kompile-rag-builds/myapp/project/
-./scripts/start-all.sh              # Start everything
-
-# Or compile to a native binary
-mvn clean package -DskipTests -Pnative
-```
-
-See [Build Applications](../cli/build-app.md) for full build options.
-
----
-
-## What happens under the hood
-
-When you ingest documents and then query them, here's the full flow:
-
-### Ingestion
-
-```
-Your documents
-  |
-  v
-[Crawl] Discover documents at source (files, web, email, cloud)
-  |
-  v
-[Load] Parse each document using the appropriate loader
-       (PDF, Office, email, audio, HTML, etc.)
-  |
-  v
-[Preprocess] Language detection, PII redaction, boilerplate removal,
-             deduplication (optional, configurable)
-  |
-  v
-[Route] Classify content and route to the right pipeline
-        (text, VLM for image-heavy PDFs, table-aware, code)
-  |
-  v
-[Chunk] Split into chunks using the configured strategy
-        (recursive, sentence, markdown, table-aware)
-  |
-  v
-[Extract] (if graph enabled) LLM extracts entities + relationships
-  |         from each batch of chunks
-  v
-[Resolve] (if graph enabled) Deduplicate entities across documents
-  |         using string similarity + embedding similarity
-  |
-  v
-[Embed] Convert each chunk to a vector using the embedding model
-        (adaptive batch sizes based on available memory)
-  |
-  v
-[Index] Write embeddings + text + metadata to the vector store
-        (Lucene HNSW, pgvector, Chroma, or Vespa)
-```
-
-Each compute-heavy step runs as an isolated subprocess — the same binary
-re-launched with `--subprocess=TYPE`. This keeps the web server responsive
-and provides memory isolation.
-
-See [Crawl Jobs](../concepts/crawl-jobs.md) and
-[Ingestion Pipeline](../concepts/ingestion-pipeline.md) for full details.
-
-### Query
-
-```
-Your question
-  |
-  v
-[Transform] Optionally rewrite the query (HyDE, multi-query, step-back)
-  |
-  v
-[Embed] Convert to a vector using the same embedding model
-  |
-  v
-[Search] Vector similarity search (dense) + BM25 keyword search
-  |         run in parallel, results merged
-  |
-  v
-[Rerank] (optional) Re-score results using RM3, cross-encoder, MMR, etc.
-  |
-  v
-[Graph RAG] (if enabled) Find matching graph entities, expand
-  |           neighborhoods, add community summaries
-  |
-  v
-[Assemble] Combine retrieved chunks + graph context + fact sheet data
-  |          into a prompt, respecting the token budget
-  |
-  v
-[Generate] LLM produces the answer with source attribution
-```
-
-See [Information Retrieval](../concepts/information-retrieval.md) for
-the full retrieval architecture.
-
----
-
-## Choosing what pieces you need
-
-Not every project needs every feature. Here's a decision guide:
-
-### Do I need `kompile-app` (the server stack)?
-
-**No** for individual development, persistent state, or a local web UI — the standalone harness (`kompile chat`, `kompile chat --web`, `kompile mcp-stdio`, `kompile serve`, `kompile peer`) already handles:
-- Persistent conversation ledgers, cross-vendor session import/resume, persistent memory, code index/graph, audit trails, and project/user config
-- The multi-project browser **Web Harness** (`kompile chat --web`) with live SSE streaming and embedded PTY terminal
-- Single-machine persistent document crawling, hybrid RAG, `.kgraph` knowledge graphs, and local LLM serving once you overlay `kompile install local-runtime`
-
-**Yes** if you are running a **larger distributed system or team collaboration platform** and want:
-- Multiple users and remote agents sharing the same knowledge bases, fact sheets, and chat portal (`kompile-app-chat` `:8081`)
-- Scheduled Quartz crawls and distributed multi-node crawl clusters with GPU/CPU/peer failover (`kompile-app-crawl-manager` `:8082`)
-- Shared external vector or graph databases (`pgvector`, Chroma, Vespa, Neo4j) and enterprise OAuth connectors (Confluence, Jira, Slack, Drive, S3, SQL)
-- Inbound team messaging channels (Slack, Telegram, Discord, WhatsApp, email), KClaw agent hub, A2A endpoints, and shared REST / SSE MCP APIs (`kompile-app-main` `:8080`)
-
-### Do I need a knowledge graph?
-
-**Yes** if your questions are about *relationships*:
-- "Who works on what?"
-- "How does A depend on B?"
-- "What's the chain of events that led to X?"
-
-**No** if your questions are about *content*:
-- "What does the documentation say about configuration?"
-- "Summarize this report."
-- "Find all mentions of Y."
-
-Vector search handles content questions well. Graph RAG adds value when
-the relationships between entities matter.
-
-You can always add graph extraction later by re-crawling with `--graph`.
-
-### Do I need `kompile-model-staging`?
-
-**No** for single-machine local model downloads and chat — `kompile install local-runtime` + `kompile local-models` handles HuggingFace downloads and lease-pooled local LLM serving directly from the CLI.
-
-**Yes** if you want a dedicated shared model lifecycle service (`:8090`) for a server deployment:
-- Converting ONNX / GGUF / TensorFlow models into SameDiff (`.sdnb`/`.sdz`) and `.karch` archives
-- LoRA / PEFT training and fine-tuning workflows
-- Shared OpenAI-compatible serving with promotion and hot-reload notifications to `kompile-app` nodes
-
-### Do I need a custom build?
-
-**Yes** if you want to:
-- Deploy a specific combination of modules
-- Build a native binary for production
-- Reduce the footprint by excluding unused modules
-- Include specific data source connectors
-
-**No** if the default `kompile-server` binary works for your use case.
-The default build includes all modules — you just configure which ones
-are active at runtime.
-
-### Do I need MCP tools?
-
-**Yes** if you use Claude Code, Codex, Gemini Code Assist, or any other
-MCP-compatible agent. Kompile gives the agent access to your documents,
-graphs, code index, and more.
-
-**No** if you only interact through the web UI or CLI chat.
-
----
-
-## Next steps
-
-- **Deep dive into crawls**: [Crawl Jobs](../concepts/crawl-jobs.md) covers
-  source types, pipeline routing, adaptive batching, and real-time monitoring
-- **Understand knowledge graphs**: [Knowledge Graphs](../concepts/knowledge-graphs.md)
-  covers extraction, Bayesian networks, graph algorithms, and Graph RAG
-- **Learn retrieval**: [Information Retrieval](../concepts/information-retrieval.md)
-  covers vector search, query transformation, reranking, and all the ways
-  data comes back out
-- **Connect agents**: [MCP Integration](../mcp/README.md) covers tool
-  profiles, transport modes, and auto-discovery
-- **Configure the system**: [Configuration](../configuration/README.md)
-  covers JSON config files, CLI wizards, and auto-detection
+When you need a **multi-user or distributed server deployment** — shared external databases (`pgvector`, Chroma, Vespa, Neo4j), clustered multi-node crawls, enterprise OAuth connectors, team messaging channels, or custom compiled Spring Boot RAG apps — head to **[Kompile Server (`kompile-app`)](../server/README.md)** and **[Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md)**.
