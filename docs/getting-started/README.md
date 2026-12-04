@@ -1,13 +1,39 @@
-# Getting Started
+# Start Here: Quick Start
 
-This guide walks you through four real scenarios, from simplest to most
-involved. Pick the one that matches what you want to do.
+Kompile starts as a single, zero-flag native CLI (`cli-harness`) with interactive setup wizards — no Java runtime, GPU drivers, or background servers required to begin. From there, you can stay purely in the CLI/Web coding harness, connect external agents over MCP, or expand into local models, document crawling, and knowledge graphs.
 
-> **Want to see the end-to-end journey first?** Read **[How a Kompile Session Works](./how-it-works.md)** (`kompile chat` → `SetupWizard` → turn loop) and **[Standard Daily Workflow](./daily-workflow.md)** (project init, quota & cost observation, creating skills via `skill_manager`, staging with `draft`, and controlling subagents).
->
-> **Deciding between the terminal and the browser?** Start with **[CLI vs. Web Harness](./cli-vs-web.md)** to compare `kompile chat` and `kompile chat --web` side by side.
->
-> **Looking for a setup tailored to your agent or API provider?** Jump straight to **[Quickstarts by Audience](./quickstarts.md)** for **[Codex](./codex.md)**, **[Claude](./claude.md)**, **[Antigravity (`agy`)](./antigravity.md)**, **[GitHub Copilot](./github-copilot.md)**, **[OpenCode](./opencode.md)**, **[OpenRouter](./openrouter.md)**, **[Fireworks AI](./fireworks.md)**, and **[Together AI](./together.md)**.
+## Fastest path: first 3 minutes
+
+```bash
+# 1. Install the slim native CLI harness (macOS / Linux)
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
+
+# 2. Launch interactive onboarding or jump straight into chat (opens the setup wizard on first run)
+kompile onboard          # Detect/install harnesses, sign in, import chats, pair peers
+kompile chat             # Terminal coding harness (or `kompile chat --web` for the browser UI)
+```
+
+*(On Windows PowerShell, install with `irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex` — see **[Installation & Updates](./installation.md)** for channels, mirrors, and full platform installs.)*
+
+## In this section (recommended reading order)
+
+| Order | Page | What you'll learn |
+|---|---|---|
+| **1** | **[Installation & Updates](./installation.md)** | Slim `cli-harness` vs. `local-runtime` vs. `full`, release channels (`prerelease`/`stable`), and self-updates |
+| **2** | **[How a Session Works](./how-it-works.md)** | End-to-end journey from `kompile chat` → `SetupWizard` → turn loop, tools, and persistence |
+| **3** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and browser `kompile chat --web` |
+| **4** | **[Standard Daily Workflow](./daily-workflow.md)** | Project init, quota/cost visibility, creating skills, staging with `draft`, and controlling subagents |
+| **5** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and `kompile.project.json` scope settings per repository |
+
+## Choose your next path
+
+- **Already use Codex, Claude, Antigravity (`agy`), Copilot, OpenCode, OpenRouter, Fireworks, or Together?** Jump to **[Quickstarts by Audience](./quickstarts.md)**.
+- **Want guided step-by-step builds (remote sign-in, customizing guardrails with an agent, peers, Spins, Extensions)?** Go to **[Hands-On Walkthroughs](./walkthroughs.md)**.
+- **Want local embeddings, document RAG, knowledge graphs, or a generated server app?** Follow the four platform scenarios below.
+
+---
+
+## Platform Scenarios (Documents, MCP, Knowledge Graphs & Custom Apps)
 
 ## Scenario 1: Chat with your documents (fastest path)
 

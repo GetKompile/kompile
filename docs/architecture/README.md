@@ -1,4 +1,13 @@
-# Architecture
+# Architecture & Development
+
+This section covers how Kompile's processes, persona boundaries, extension composition, release distributions, and distributed crawl clusters are designed — followed by contributor guides for building Kompile from source.
+
+## In this section
+
+| Group | Pages | What it covers |
+|---|---|---|
+| **System Architecture** | **Architecture Overview** *(this page)* · **[App Persona Boundary](./app-persona-boundary.md)** · **[CLI Extension Composition](./cli-extensions.md)** · **[Release Distributions](./release-distribution-unification.md)** · **[Distributed Crawl Cluster](./distributed-crawl-cluster.md)** · **[Distributed Crawl Hardening](./distributed-crawl-hardening.md)** | Process boundaries (`kompile-server`, `kompile-chat`, `kompile-crawl-manager`, `kompile-model-staging`), extension loading, distribution packaging, and cluster crawls |
+| **Building & Contributing** | **[Development Guide](../development/README.md)** · **[Build Your Own Dist](../development/build-your-own-dist.md)** · **[kompile-cli](../development/kompile-cli/README.md)** · **[kompile-app](../development/kompile-app/README.md)** · **[kompile-pipelines](../development/kompile-pipelines/README.md)** · **[Anserini](../development/anserini/README.md)** · **[tokenizers-rust](../development/tokenizers-rust/README.md)** · **[Model Importers](../development/model-importers/README.md)** | Compiling from source, GraalVM native images, custom distribution builds, and per-module internals |
 
 ## System overview
 
