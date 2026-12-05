@@ -71,6 +71,7 @@
     <maven-shade-plugin.version>3.5.1</maven-shade-plugin.version>
 
     <javacpp.version>1.5.13</javacpp.version>
+    <openblas.version>0.3.31</openblas.version>
     <!-- Custom local DL4J builds are consumed by overriding -Dnd4j.version=<custom>
          (see build-scripts/build-dl4j-backend.sh for the full custom-build script). -->
     <nd4j.version>1.0.0-SNAPSHOT</nd4j.version>

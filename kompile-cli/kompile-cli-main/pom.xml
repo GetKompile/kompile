@@ -404,6 +404,18 @@
                     <version>${nd4j.version}</version>
                     <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
                 </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp</artifactId>
+                    <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>openblas</artifactId>
+                    <version>${openblas.version}-${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
             </dependencies>
         </profile>
         <!-- Refresh an existing installation without rebuilding its dependency bundle.

@@ -185,6 +185,18 @@
                     <version>${nd4j.version}</version>
                     <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
                 </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp</artifactId>
+                    <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>openblas</artifactId>
+                    <version>${openblas.version}-${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
             </dependencies>
             <build>
                 <plugins>
@@ -301,6 +313,12 @@
                 </property>
             </activation>
             <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda</artifactId>
+                    <version>${kompile.cuda.redist.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
                 <dependency>
                     <groupId>org.bytedeco</groupId>
                     <artifactId>cuda-redist</artifactId>
