@@ -102,6 +102,7 @@ public final class ChatWorkspaceStore {
         Path target = realParent.resolve(folder);
         // Read/validate the index and capacity before creating anything on disk.
         boolean[] created = {false};
+        Path[] createdReal = {null};
         Workspace updated;
         try {
             updated = locked(true, workspace -> {
@@ -110,6 +111,7 @@ public final class ChatWorkspaceStore {
                 created[0] = true;
                 Path real = target.toRealPath();
                 if (!real.getParent().equals(realParent)) throw new IOException("Project folder escaped its parent");
+                createdReal[0] = real;
                 List<Project> projects = new ArrayList<>(workspace.projects());
                 String id = UUID.nameUUIDFromBytes(real.toString().getBytes(StandardCharsets.UTF_8)).toString();
                 projects.add(new Project(id, folder, real.toString(), List.of()));
@@ -122,7 +124,8 @@ public final class ChatWorkspaceStore {
                     + failure.getMessage(), failure);
             throw failure;
         }
-        return updated.projects().stream().filter(p -> p.workingDirectory().equals(target.toString())).findFirst().orElseThrow();
+        String canonical = createdReal[0] != null ? createdReal[0].toString() : target.toString();
+        return updated.projects().stream().filter(p -> p.workingDirectory().equals(canonical)).findFirst().orElseThrow();
     }
 
     /** Remove a registered project entry from the workspace index without touching any files or transcripts on disk. */

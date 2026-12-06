@@ -6,6 +6,7 @@
 package ai.kompile.app.web.controllers;
 
 import ai.kompile.app.services.agent.HarnessAuthWebService;
+import ai.kompile.cli.common.ProductChatPolicy;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -234,6 +235,17 @@ public class HarnessAuthController {
     @PostMapping("/login/{flowId}/cancel")
     public ObjectNode cancelLogin(@PathVariable String flowId) {
         return invoke(() -> service.cancelLogin(flowId));
+    }
+
+    @GetMapping("/browse")
+    public ChatWorkspaceController.DirectoryBrowse browse(
+            @RequestParam(required = false) String path,
+            @RequestParam(required = false, defaultValue = "true") boolean includeHidden) {
+        if (ProductChatPolicy.configuredPath().isPresent()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Host directory browsing is disabled in product chat mode");
+        }
+        return ChatWorkspaceController.browseDirectory(path, includeHidden);
     }
 
     @FunctionalInterface

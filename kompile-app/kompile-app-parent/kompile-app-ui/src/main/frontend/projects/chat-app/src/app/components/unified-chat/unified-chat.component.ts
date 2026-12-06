@@ -203,7 +203,7 @@ interface ChatSession {
 })
 export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, AfterViewChecked, AfterViewInit {
   @Input() workingDirectory?: string;
-  @Input() workspaceChat?: { id: string; name: string };
+  @Input() workspaceChat?: { id: string; name: string; nativeSource?: string | null; framework?: string | null };
   /** Angular template owned by the host. Markdown never supplies templates/components. */
   @Input() toolPresentationTemplate?: TemplateRef<{ $implicit: ToolPresentation; toolCall?: ToolCallView }>;
   private presentationRegistrations: readonly ToolPresentationRegistration[] = [];
@@ -308,7 +308,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.modelSelector?.refreshModels();
   }
 
-  /** Open the CLI-backed Provider Accounts & Sign-In dialog and refresh models if credentials changed. */
+  /** Open the CLI-backed Provider Accounts & Sign-In dialog and refresh models/capabilities if credentials or paths changed. */
   openCliAuth(provider?: string, tab?: CliAuthDialogTab): void {
     if (!this.dialog) {
       this.cliAuthRequested.emit(provider || '');
@@ -321,8 +321,32 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }).afterClosed().subscribe(result => {
       if (result?.changed) {
         this.refreshModelCatalog();
+        this.refreshAgents();
       }
     });
+  }
+
+  get isSetupRequiredError(): boolean {
+    const msg = (this.agentsError || '').toLowerCase();
+    return msg.includes('chat --setup')
+      || msg.includes('no standard chat configuration')
+      || msg.includes('no chat provider configured')
+      || msg.includes('provider/model is incomplete');
+  }
+
+  get externalNativeSourceLabel(): string | null {
+    const src = (this.workspaceChat?.nativeSource || '').trim().toLowerCase();
+    if (!src) return null;
+    const labels: Record<string, string> = {
+      'agy': 'Antigravity',
+      'codex': 'Codex',
+      'claude-code': 'Claude Code',
+      'gemini': 'Gemini CLI',
+      'qwen': 'Qwen Code',
+      'opencode': 'OpenCode',
+      'pi': 'Pi'
+    };
+    return labels[src] || this.workspaceChat!.nativeSource!;
   }
 
   ngOnChanges(): void {
@@ -979,8 +1003,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
-  private workspaceTranscriptLoading = false;
-  private workspaceTranscriptFailed = false;
+  workspaceTranscriptLoading = false;
+  workspaceTranscriptFailed = false;
 
   /** The CLI transcript owns workspace history; browser storage only supplies UI metadata. */
   refreshWorkspaceTranscript(): void {

@@ -407,7 +407,11 @@
           </div>
 
         </div>
-        <p class="setting-hint">Personas and roles come from kompile-cli-main. Configure its provider and model with <code>kompile chat --setup</code>.</p>
+        <p class="setting-hint">
+          Personas and roles come from kompile-cli-main. Configure providers or 3rd-party harness install paths via
+          <button mat-button type="button" (click)="openCliAuth()">Accounts &amp; Sign-In</button>
+          or <code>kompile chat --setup</code>.
+        </p>
       </div>
 
       <!-- Session Configuration (CLI role / fast mode and session controls) -->
@@ -1063,9 +1067,19 @@
         <span *ngIf="!isLoadingMore">Scroll up for older messages</span>
       </div>
 
+      <!-- Loading workspace transcript -->
+      <div *ngIf="messages.length === 0 && workspaceTranscriptLoading" class="welcome-message" role="status" data-testid="workspace-transcript-loading">
+        <p>Loading conversation transcript…</p>
+      </div>
+
       <!-- Welcome message -->
-      <div *ngIf="messages.length === 0" class="welcome-message" data-testid="welcome-message">
-        <h3>💬 Chat</h3>
+      <div *ngIf="messages.length === 0 && !workspaceTranscriptLoading" class="welcome-message" data-testid="welcome-message">
+        <h3>💬 {{ externalNativeSourceLabel ? (externalNativeSourceLabel + ' Chat') : 'Chat' }}</h3>
+
+        <p *ngIf="externalNativeSourceLabel && !workspaceTranscriptFailed" data-testid="external-empty-transcript-note">
+          No readable local turns were found in this {{ externalNativeSourceLabel }} conversation's transcript file yet.
+          Send a message below to continue it in Kompile (or configure the {{ externalNativeSourceLabel }} CLI under 3rd-Party Harnesses).
+        </p>
 
         <p *ngIf="managedEmbedding">Type a message below to start chatting with {{ hostContext?.title }}.</p>
         <p *ngIf="!managedEmbedding && selectedAgent">
@@ -1135,11 +1149,19 @@
         <div class="no-agents-warning" *ngIf="!agentsLoading && (agentsError || getAvailableAgentCount() === 0)" data-testid="no-agents-warning">
           <span class="warning-icon">⚠</span>
           <div>
-            <strong>{{ agentsError ? 'Unable to load harness capabilities' : 'No harness personas available' }}</strong>
+            <strong>{{ isSetupRequiredError ? 'Chat provider setup required' : (agentsError ? 'Unable to load harness capabilities' : 'No harness personas available') }}</strong>
             <p *ngIf="agentsError" role="alert">{{ agentsError }}</p>
             <p *ngIf="!agentsError">The harness reported no available personas. Check the server's chat configuration and retry.</p>
-            <button mat-stroked-button type="button" (click)="refreshAgents()" data-testid="agents-retry"
-              title="Reload Kompile CLI harness capabilities">Retry</button>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
+              <button *ngIf="!managedEmbedding" mat-flat-button color="primary" type="button"
+                (click)="openCliAuth()" data-testid="agents-open-auth"
+                title="Sign in or configure a chat provider in the web UI">Sign In &amp; Configure</button>
+              <button *ngIf="!managedEmbedding" mat-stroked-button type="button"
+                (click)="openCliAuth(undefined, 'harnesses')" data-testid="agents-open-harnesses"
+                title="Configure 3rd-party CLI harness install locations (Codex, Claude, Gemini, Antigravity)">3rd-Party Harnesses &amp; Paths</button>
+              <button mat-stroked-button type="button" (click)="refreshAgents()" data-testid="agents-retry"
+                title="Reload Kompile CLI harness capabilities">Retry</button>
+            </div>
           </div>
         </div>
       </div>

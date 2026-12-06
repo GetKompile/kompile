@@ -1,5 +1,7 @@
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.ChatWorkspaceStore;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.exec.HeadlessAgentRunner;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
@@ -841,6 +843,34 @@ class ChatCommandRoutingTest {
         assertEquals("anthropic", apiRoute.getProvider());
         assertEquals("api-key", apiRoute.getAuthenticationMethod());
         assertFalse(apiRoute.isClaudeCliNative());
+    }
+
+    @Test
+    void nativeWorkspaceChatFallsBackToInstalledNativeFrameworkWhenStandardUnconfigured(
+            @org.junit.jupiter.api.io.TempDir Path tempDir) throws Exception {
+        String previousHome = System.getProperty("user.home");
+        System.setProperty("user.home", tempDir.toString());
+        try {
+            Path project = java.nio.file.Files.createDirectories(tempDir.resolve("proj"));
+            Path fakeBinDir = java.nio.file.Files.createDirectories(tempDir.resolve("bin"));
+            Path fakeAgy = fakeBinDir.resolve("agy");
+            java.nio.file.Files.writeString(fakeAgy, "#!/bin/sh\necho ok\n");
+            fakeAgy.toFile().setExecutable(true);
+            ExternalVendorPathsStore.defaultStore().save("agy", null, fakeAgy.toString());
+
+            ChatWorkspaceStore store = new ChatWorkspaceStore(tempDir.resolve(".kompile/chat-workspace.json"));
+            ChatWorkspaceStore.Chat ref = store.referenceNativeChat(project, "agy", "conv-123", "standard", "My AGY chat");
+
+            ChatConfig fallback = ChatCommand.resolveNativeWorkspaceFallback(project, ref.id(), store);
+            assertNotNull(fallback);
+            assertEquals("passthrough", fallback.getChatMode());
+            assertEquals("agy", fallback.getPassthroughAgent());
+            assertTrue(fallback.isPassthroughManaged());
+        } finally {
+            ExternalVendorPathsStore.defaultStore().clear("agy");
+            if (previousHome == null) System.clearProperty("user.home");
+            else System.setProperty("user.home", previousHome);
+        }
     }
 
     @Test
