@@ -26,7 +26,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -40,7 +42,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -180,30 +185,47 @@ public final class WebAuthBridge {
 
     /** CLI entry point for {@code kompile auth --web-status}. */
     static int runWebStatus() {
-        try {
+        PrintStream out = System.out;
+        PrintStream err = System.err;
+        // Probes and optional modules may print diagnostics; keep the JSON wire clean and catch
+        // LinkageError/Throwable so a missing optional module never exits with empty stdout (503).
+        try (PrintStream quiet = new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8)) {
+            System.setOut(quiet);
+            System.setErr(quiet);
             ObjectNode status = buildStatus(
                     CredentialStore.create(),
                     new OAuthProviderRegistry(),
                     NativeProbes.live());
-            System.out.println(MAPPER.writeValueAsString(status));
+            out.println(MAPPER.writeValueAsString(status));
             return 0;
-        } catch (Exception e) {
-            System.out.println(errorJson("Failed to read authentication status: " + messageOf(e)));
+        } catch (Throwable t) {
+            out.println(errorJson("Failed to read authentication status: " + messageOf(t)));
             return 1;
+        } finally {
+            System.setOut(out);
+            System.setErr(err);
         }
     }
 
     /** CLI entry point for {@code kompile auth --web-action} (single JSON request on stdin). */
     static int runWebAction() {
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+        PrintStream out = System.out;
+        PrintStream err = System.err;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+             PrintStream quiet = new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8)) {
             String line = reader.readLine();
+            System.setOut(quiet);
+            System.setErr(quiet);
             JsonNode request = line == null || line.isBlank() ? MAPPER.createObjectNode() : MAPPER.readTree(line);
             ObjectNode response = handleAction(request, CredentialStore.create(), new OAuthProviderRegistry());
-            System.out.println(MAPPER.writeValueAsString(response));
+            out.println(MAPPER.writeValueAsString(response));
             return response.path("ok").asBoolean(false) ? 0 : 1;
-        } catch (Exception e) {
-            System.out.println(errorJson("Auth action failed: " + messageOf(e)));
+        } catch (Throwable t) {
+            out.println(errorJson("Auth action failed: " + messageOf(t)));
             return 1;
+        } finally {
+            System.setOut(out);
+            System.setErr(err);
         }
     }
 
@@ -226,33 +248,66 @@ public final class WebAuthBridge {
                 probes);
     }
 
+    private record ProbeResult<T>(T value, String error) {
+    }
+
     static ObjectNode buildStatus(
             CredentialStore store,
             OAuthProviderRegistry registry,
             OAuthClientSettings clientSettings,
             ObsidianVaultRegistry obsidianVaults,
             NativeProbes probes) throws IOException {
-        CompletableFuture<NativeCliAuth.AgyAccountState> agyFuture = CompletableFuture.supplyAsync(probes::agyState);
-        CompletableFuture<LiveModelDiscovery.ClaudeCodeLogin> claudeFuture = CompletableFuture.supplyAsync(probes::claudeLogin);
+        ExecutorService probePool = Executors.newFixedThreadPool(3, runnable -> {
+            Thread t = new Thread(runnable, "kompile-web-auth-probe");
+            t.setDaemon(true);
+            return t;
+        });
+        ProbeResult<NativeCliAuth.AgyAccountState> agyProbe;
+        ProbeResult<AgyNativeLogin.Accounts> agyAccountsProbe;
+        ProbeResult<LiveModelDiscovery.ClaudeCodeLogin> claudeProbe;
+        try {
+            CompletableFuture<NativeCliAuth.AgyAccountState> agyFuture =
+                    CompletableFuture.supplyAsync(probes::agyState, probePool);
+            CompletableFuture<AgyNativeLogin.Accounts> agyAccountsFuture =
+                    CompletableFuture.supplyAsync(probes::agyAccounts, probePool);
+            CompletableFuture<LiveModelDiscovery.ClaudeCodeLogin> claudeFuture =
+                    CompletableFuture.supplyAsync(probes::claudeLogin, probePool);
 
-        NativeCliAuth.AgyAccountState agyState = awaitOrDefault(agyFuture, new NativeCliAuth.AgyAccountState(false, null), 20);
-        LiveModelDiscovery.ClaudeCodeLogin claudeLogin = awaitOrDefault(claudeFuture,
-                new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false), 15);
-        AgyNativeLogin.Accounts agyAccounts = probes.agyAccounts();
+            agyProbe = awaitProbe(agyFuture, new NativeCliAuth.AgyAccountState(false, null), 15);
+            claudeProbe = awaitProbe(claudeFuture,
+                    new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false), 15);
+            agyAccountsProbe = awaitProbe(agyAccountsFuture, null, 15);
+        } finally {
+            probePool.shutdownNow();
+        }
 
-        List<CredentialStore.CredentialInfo> allStored = store.list();
+        NativeCliAuth.AgyAccountState agyState = agyProbe.value() != null
+                ? agyProbe.value() : new NativeCliAuth.AgyAccountState(false, null);
+        LiveModelDiscovery.ClaudeCodeLogin claudeLogin = claudeProbe.value() != null
+                ? claudeProbe.value() : new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false);
+        AgyNativeLogin.Accounts agyAccounts = agyAccountsProbe.value();
+
         Map<String, List<CredentialStore.CredentialInfo>> byProvider = new LinkedHashMap<>();
-        for (CredentialStore.CredentialInfo info : allStored) {
-            byProvider.computeIfAbsent(normalize(info.providerId()), ignored -> new ArrayList<>()).add(info);
+        String storeWarning = null;
+        try {
+            List<CredentialStore.CredentialInfo> allStored = store.list();
+            for (CredentialStore.CredentialInfo info : allStored) {
+                byProvider.computeIfAbsent(normalize(info.providerId()), ignored -> new ArrayList<>()).add(info);
+            }
+        } catch (Throwable unreadable) {
+            storeWarning = "Could not read credential store: " + messageOf(unreadable);
         }
 
         ObjectNode root = MAPPER.createObjectNode();
         root.put("ok", true);
+        if (storeWarning != null) {
+            root.put("warning", storeWarning);
+        }
         ArrayNode providers = root.putArray("providers");
         Set<String> emitted = new LinkedHashSet<>();
 
         // 1. Antigravity (Google Gemini native CLI login)
-        {
+        try {
             ObjectNode agy = providers.addObject();
             agy.put("id", "agy");
             agy.put("label", "Antigravity (Google Gemini)");
@@ -267,20 +322,27 @@ public final class WebAuthBridge {
             if (agyAccounts != null) {
                 agyAccounts.all().forEach(known::add);
             }
-            agy.put("statusText", agyState.signedIn()
-                    ? "Signed in as " + agyState.summary()
-                    : "Not signed in to Antigravity CLI (agy)");
+            if (agyProbe.error() != null) {
+                agy.put("statusText", "Antigravity CLI (agy) probe unavailable: " + agyProbe.error());
+                agy.put("probeError", agyProbe.error());
+            } else {
+                agy.put("statusText", agyState.signedIn()
+                        ? "Signed in as " + agyState.summary()
+                        : "Not signed in to Antigravity CLI (agy)");
+            }
             agy.putArray("loginMethods").add("native");
             agy.put("supportsApiKey", false);
             agy.put("interactiveLogin", true);
             agy.putArray("credentials");
             emitted.add("agy");
+        } catch (Throwable failure) {
+            appendDegradedProvider(providers, emitted, "agy", "Antigravity (Google Gemini)", "gemini", "llm", "native", failure);
         }
 
         // 2. Claude Code (Anthropic native CLI + setup tokens)
-        {
+        try {
             List<CredentialStore.CredentialInfo> claudeCreds = byProvider.getOrDefault("claude-code", List.of());
-            String activeName = store.activeCredentialName("claude-code");
+            String activeName = safeActiveCredentialName(store, "claude-code");
             boolean connected = claudeLogin.loggedIn() || !claudeCreds.isEmpty();
             ObjectNode claude = providers.addObject();
             claude.put("id", "claude-code");
@@ -296,7 +358,15 @@ public final class WebAuthBridge {
                         ? "Claude Code (" + claudeLogin.subscriptionType() + ")" : "Claude Code native login";
                 claude.put("activeAccount", label);
             }
-            claude.put("statusText", claudeLogin.describe());
+            if (claudeProbe.error() != null) {
+                claude.put("statusText", claudeCreds.isEmpty()
+                        ? "Claude Code probe unavailable: " + claudeProbe.error()
+                        : claudeCreds.size() + " stored credential" + (claudeCreds.size() == 1 ? "" : "s")
+                        + " (native CLI probe unavailable: " + claudeProbe.error() + ")");
+                claude.put("probeError", claudeProbe.error());
+            } else {
+                claude.put("statusText", claudeLogin.describe());
+            }
             ArrayNode methods = claude.putArray("loginMethods");
             registry.find("claude-code").ifPresent(flow ->
                     flow.loginMethods().forEach(m -> methods.add(m.id())));
@@ -304,6 +374,8 @@ public final class WebAuthBridge {
             claude.put("interactiveLogin", methods.size() > 0);
             appendCredentials(claude.putArray("credentials"), claudeCreds, activeName);
             emitted.add("claude-code");
+        } catch (Throwable failure) {
+            appendDegradedProvider(providers, emitted, "claude-code", "Claude Code (Anthropic Subscription)", "anthropic", "llm", "oauth", failure);
         }
 
         // 3. Direct chat providers + their linked OAuth flows (OpenAI / Codex, Anthropic, Gemini, Copilot, etc.)
@@ -315,63 +387,69 @@ public final class WebAuthBridge {
             if (!emitted.add(id)) {
                 continue;
             }
-            Optional<String> oauthIdOpt = registry.oauthProviderForVendor(id);
-            String oauthId = oauthIdOpt.map(WebAuthBridge::normalize).orElse(null);
-            // Anthropic OAuth is already surfaced under claude-code above.
-            if ("claude-code".equals(oauthId)) {
-                oauthId = null;
-            }
-            OAuthProviderFlow oauthFlow = oauthId != null ? registry.find(oauthId).orElse(null) : null;
+            try {
+                Optional<String> oauthIdOpt = registry.oauthProviderForVendor(id);
+                String oauthId = oauthIdOpt.map(WebAuthBridge::normalize).orElse(null);
+                // Anthropic OAuth is already surfaced under claude-code above.
+                if ("claude-code".equals(oauthId)) {
+                    oauthId = null;
+                }
+                OAuthProviderFlow oauthFlow = oauthId != null ? registry.find(oauthId).orElse(null) : null;
 
-            List<CredentialStore.CredentialInfo> combinedCreds = new ArrayList<>();
-            String activeDirect = store.activeCredentialName(id);
-            combinedCreds.addAll(byProvider.getOrDefault(id, List.of()));
-            String activeOAuth = null;
-            if (oauthId != null && !oauthId.equals(id)) {
-                activeOAuth = store.activeCredentialName(oauthId);
-                combinedCreds.addAll(byProvider.getOrDefault(oauthId, List.of()));
-                emitted.add(oauthId);
-            }
+                List<CredentialStore.CredentialInfo> combinedCreds = new ArrayList<>();
+                String activeDirect = safeActiveCredentialName(store, id);
+                combinedCreds.addAll(byProvider.getOrDefault(id, List.of()));
+                String activeOAuth = null;
+                if (oauthId != null && !oauthId.equals(id)) {
+                    activeOAuth = safeActiveCredentialName(store, oauthId);
+                    combinedCreds.addAll(byProvider.getOrDefault(oauthId, List.of()));
+                    emitted.add(oauthId);
+                }
 
-            boolean supportsApiKey = descriptor.supportsApiKey();
-            boolean hasOAuth = oauthFlow != null;
-            String kind = hasOAuth && supportsApiKey ? "oauth+api-key"
-                    : hasOAuth ? "oauth" : "api-key";
-            boolean connected = !combinedCreds.isEmpty();
-            String activeAccount = activeOAuth != null ? activeOAuth
-                    : activeDirect != null ? activeDirect
-                    : combinedCreds.isEmpty() ? null : combinedCreds.get(0).credentialName();
+                boolean supportsApiKey = descriptor.supportsApiKey();
+                boolean hasOAuth = oauthFlow != null;
+                String kind = hasOAuth && supportsApiKey ? "oauth+api-key"
+                        : hasOAuth ? "oauth" : "api-key";
+                boolean connected = !combinedCreds.isEmpty();
+                String activeAccount = activeOAuth != null ? activeOAuth
+                        : activeDirect != null ? activeDirect
+                        : combinedCreds.isEmpty() ? null : combinedCreds.get(0).credentialName();
 
-            ObjectNode node = providers.addObject();
-            node.put("id", id);
-            node.put("label", descriptor.displayName());
-            node.put("vendor", normalize(descriptor.vendorId()));
-            node.put("category", "llm");
-            node.put("kind", kind);
-            if (oauthId != null) {
-                node.put("oauthProvider", oauthId);
-            }
-            node.put("connected", connected);
-            if (activeAccount != null && !activeAccount.isBlank()) {
-                node.put("activeAccount", activeAccount);
-            }
-            node.put("statusText", connected
-                    ? combinedCreds.size() + " stored credential" + (combinedCreds.size() == 1 ? "" : "s")
-                    + (activeAccount != null ? " (active: " + activeAccount + ")" : "")
-                    : "No stored credentials");
-            ArrayNode methods = node.putArray("loginMethods");
-            if (oauthFlow != null) {
-                oauthFlow.loginMethods().forEach(m -> methods.add(m.id()));
-            }
-            node.put("supportsApiKey", supportsApiKey);
-            node.put("interactiveLogin", hasOAuth);
-            if (oauthId != null) {
-                appendClientRegistration(node, oauthId, clientSettings);
-            }
-            ArrayNode credsArray = node.putArray("credentials");
-            appendCredentials(credsArray, byProvider.getOrDefault(id, List.of()), activeDirect);
-            if (oauthId != null && !oauthId.equals(id)) {
-                appendCredentials(credsArray, byProvider.getOrDefault(oauthId, List.of()), activeOAuth);
+                ObjectNode node = providers.addObject();
+                node.put("id", id);
+                node.put("label", descriptor.displayName());
+                node.put("vendor", normalize(descriptor.vendorId()));
+                node.put("category", "llm");
+                node.put("kind", kind);
+                if (oauthId != null) {
+                    node.put("oauthProvider", oauthId);
+                }
+                node.put("connected", connected);
+                if (activeAccount != null && !activeAccount.isBlank()) {
+                    node.put("activeAccount", activeAccount);
+                }
+                node.put("statusText", connected
+                        ? combinedCreds.size() + " stored credential" + (combinedCreds.size() == 1 ? "" : "s")
+                        + (activeAccount != null ? " (active: " + activeAccount + ")" : "")
+                        : "No stored credentials");
+                ArrayNode methods = node.putArray("loginMethods");
+                if (oauthFlow != null) {
+                    oauthFlow.loginMethods().forEach(m -> methods.add(m.id()));
+                }
+                node.put("supportsApiKey", supportsApiKey);
+                node.put("interactiveLogin", hasOAuth);
+                if (oauthId != null) {
+                    appendClientRegistration(node, oauthId, clientSettings);
+                }
+                ArrayNode credsArray = node.putArray("credentials");
+                appendCredentials(credsArray, byProvider.getOrDefault(id, List.of()), activeDirect);
+                if (oauthId != null && !oauthId.equals(id)) {
+                    appendCredentials(credsArray, byProvider.getOrDefault(oauthId, List.of()), activeOAuth);
+                }
+            } catch (Throwable failure) {
+                emitted.remove(id);
+                appendDegradedProvider(providers, emitted, id, descriptor.displayName(),
+                        normalize(descriptor.vendorId()), "llm", "api-key", failure);
             }
         }
 
@@ -385,34 +463,40 @@ public final class WebAuthBridge {
                 continue;
             }
             boolean isIntegration = INTEGRATION_OAUTH_PROVIDERS.contains(id);
-            boolean supportsStaticToken = flow.supportsApiKey() || INTEGRATION_STATIC_TOKEN_PROVIDERS.contains(id);
-            List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
-            String active = store.activeCredentialName(id);
-            ObjectNode node = providers.addObject();
-            node.put("id", id);
-            node.put("label", integrationLabel(id, ChatProviderRegistry.label(id)));
-            node.put("vendor", normalize(flow.userFacingProviderId()));
-            node.put("category", isIntegration ? "integration" : "llm");
-            node.put("kind", supportsStaticToken ? "oauth+api-key" : "oauth");
-            node.put("oauthProvider", id);
-            node.put("connected", !creds.isEmpty());
-            if (active != null && !active.isBlank()) {
-                node.put("activeAccount", active);
+            try {
+                boolean supportsStaticToken = flow.supportsApiKey() || INTEGRATION_STATIC_TOKEN_PROVIDERS.contains(id);
+                List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
+                String active = safeActiveCredentialName(store, id);
+                ObjectNode node = providers.addObject();
+                node.put("id", id);
+                node.put("label", integrationLabel(id, ChatProviderRegistry.label(id)));
+                node.put("vendor", normalize(flow.userFacingProviderId()));
+                node.put("category", isIntegration ? "integration" : "llm");
+                node.put("kind", supportsStaticToken ? "oauth+api-key" : "oauth");
+                node.put("oauthProvider", id);
+                node.put("connected", !creds.isEmpty());
+                if (active != null && !active.isBlank()) {
+                    node.put("activeAccount", active);
+                }
+                node.put("statusText", creds.isEmpty()
+                        ? "Not signed in"
+                        : creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
+                        + (active != null ? " (active: " + active + ")" : ""));
+                ArrayNode methods = node.putArray("loginMethods");
+                flow.loginMethods().forEach(m -> methods.add(m.id()));
+                node.put("supportsApiKey", supportsStaticToken);
+                String tokenLabel = integrationTokenLabel(id);
+                if (supportsStaticToken && tokenLabel != null) {
+                    node.put("apiKeyLabel", tokenLabel);
+                }
+                node.put("interactiveLogin", true);
+                appendClientRegistration(node, id, clientSettings);
+                appendCredentials(node.putArray("credentials"), creds, active);
+            } catch (Throwable failure) {
+                emitted.remove(id);
+                appendDegradedProvider(providers, emitted, id, integrationLabel(id, id),
+                        id, isIntegration ? "integration" : "llm", "oauth", failure);
             }
-            node.put("statusText", creds.isEmpty()
-                    ? "Not signed in"
-                    : creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
-                    + (active != null ? " (active: " + active + ")" : ""));
-            ArrayNode methods = node.putArray("loginMethods");
-            flow.loginMethods().forEach(m -> methods.add(m.id()));
-            node.put("supportsApiKey", supportsStaticToken);
-            String tokenLabel = integrationTokenLabel(id);
-            if (supportsStaticToken && tokenLabel != null) {
-                node.put("apiKeyLabel", tokenLabel);
-            }
-            node.put("interactiveLogin", true);
-            appendClientRegistration(node, id, clientSettings);
-            appendCredentials(node.putArray("credentials"), creds, active);
         }
 
         // 5. Local static-token external integrations (Discord bot token, Email IMAP app password)
@@ -420,64 +504,128 @@ public final class WebAuthBridge {
             if (!emitted.add(id)) {
                 continue;
             }
-            List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
-            String active = store.activeCredentialName(id);
-            ObjectNode node = providers.addObject();
-            node.put("id", id);
-            node.put("label", integrationLabel(id, id));
-            node.put("vendor", id);
-            node.put("category", "integration");
-            node.put("kind", "api-key");
-            node.put("connected", !creds.isEmpty());
-            if (active != null && !active.isBlank()) {
-                node.put("activeAccount", active);
+            try {
+                List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
+                String active = safeActiveCredentialName(store, id);
+                ObjectNode node = providers.addObject();
+                node.put("id", id);
+                node.put("label", integrationLabel(id, id));
+                node.put("vendor", id);
+                node.put("category", "integration");
+                node.put("kind", "api-key");
+                node.put("connected", !creds.isEmpty());
+                if (active != null && !active.isBlank()) {
+                    node.put("activeAccount", active);
+                }
+                node.put("statusText", creds.isEmpty()
+                        ? "No token configured"
+                        : creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
+                        + (active != null ? " (active: " + active + ")" : ""));
+                node.putArray("loginMethods");
+                node.put("supportsApiKey", true);
+                String tokenLabel = integrationTokenLabel(id);
+                if (tokenLabel != null) {
+                    node.put("apiKeyLabel", tokenLabel);
+                }
+                node.put("interactiveLogin", false);
+                appendCredentials(node.putArray("credentials"), creds, active);
+            } catch (Throwable failure) {
+                emitted.remove(id);
+                appendDegradedProvider(providers, emitted, id, integrationLabel(id, id),
+                        id, "integration", "api-key", failure);
             }
-            node.put("statusText", creds.isEmpty()
-                    ? "No token configured"
-                    : creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
-                    + (active != null ? " (active: " + active + ")" : ""));
-            node.putArray("loginMethods");
-            node.put("supportsApiKey", true);
-            String tokenLabel = integrationTokenLabel(id);
-            if (tokenLabel != null) {
-                node.put("apiKeyLabel", tokenLabel);
-            }
-            node.put("interactiveLogin", false);
-            appendCredentials(node.putArray("credentials"), creds, active);
         }
 
-        // 6. Local named ERP connections (non-secret status only)
-        ArrayNode erpTypes = root.putArray("erpSourceTypes");
-        ArrayNode erpConnections = root.putArray("erpConnections");
-        for (String type : ErpSourceConfiguration.TYPES.stream().sorted().toList()) {
-            erpTypes.add(type);
-            for (CredentialStore.CredentialInfo info : store.list(ErpConnectionCredentials.provider(type))) {
-                ObjectNode entry = erpConnections.addObject();
-                entry.put("sourceType", type);
-                entry.put("name", info.credentialName());
-                try {
-                    Map<String, Object> statusMap = ErpConnectionCredentials.status(store, type, info.credentialName());
-                    entry.put("serviceRoot", String.valueOf(statusMap.getOrDefault("serviceRoot", "")));
-                    entry.put("tenant", String.valueOf(statusMap.getOrDefault("tenant", "")));
-                    entry.put("username", String.valueOf(statusMap.getOrDefault("username", "")));
-                    entry.put("authMode", String.valueOf(statusMap.getOrDefault("authMode", "")));
-                    Object exp = statusMap.get("expiresAt");
-                    entry.put("expiresAt", exp instanceof Number n ? n.longValue() : 0L);
-                    entry.put("expired", Boolean.TRUE.equals(statusMap.get("expired")));
-                } catch (IOException unreadable) {
-                    entry.put("error", unreadable.getMessage());
-                }
-            }
-        }
+        // 6. Local named ERP connections (non-secret status only).
+        // kompile-source-erp is an optional module absent from the slim CLI harness jar, so
+        // LinkageError/NoClassDefFoundError must degrade gracefully rather than failing all providers.
+        appendErpStatus(root, store);
 
         // 7. Local Obsidian vault profiles (non-secret config only)
-        if (obsidianVaults != null) {
-            root.set("obsidianVaults", obsidianVaults.toJsonArray());
-        } else {
+        try {
+            if (obsidianVaults != null) {
+                root.set("obsidianVaults", obsidianVaults.toJsonArray());
+            } else {
+                root.putArray("obsidianVaults");
+            }
+        } catch (Throwable unavailable) {
             root.putArray("obsidianVaults");
+            root.put("obsidianWarning", "Could not read Obsidian vaults: " + messageOf(unavailable));
         }
 
         return root;
+    }
+
+    private static void appendErpStatus(ObjectNode root, CredentialStore store) {
+        ArrayNode erpTypes = root.putArray("erpSourceTypes");
+        ArrayNode erpConnections = root.putArray("erpConnections");
+        try {
+            for (String type : ErpSourceConfiguration.TYPES.stream().sorted().toList()) {
+                erpTypes.add(type);
+                List<CredentialStore.CredentialInfo> infos;
+                try {
+                    infos = store.list(ErpConnectionCredentials.provider(type));
+                } catch (Throwable unreadable) {
+                    continue;
+                }
+                for (CredentialStore.CredentialInfo info : infos) {
+                    ObjectNode entry = erpConnections.addObject();
+                    entry.put("sourceType", type);
+                    entry.put("name", info.credentialName());
+                    try {
+                        Map<String, Object> statusMap = ErpConnectionCredentials.status(store, type, info.credentialName());
+                        entry.put("serviceRoot", String.valueOf(statusMap.getOrDefault("serviceRoot", "")));
+                        entry.put("tenant", String.valueOf(statusMap.getOrDefault("tenant", "")));
+                        entry.put("username", String.valueOf(statusMap.getOrDefault("username", "")));
+                        entry.put("authMode", String.valueOf(statusMap.getOrDefault("authMode", "")));
+                        Object exp = statusMap.get("expiresAt");
+                        entry.put("expiresAt", exp instanceof Number n ? n.longValue() : 0L);
+                        entry.put("expired", Boolean.TRUE.equals(statusMap.get("expired")));
+                    } catch (Throwable unreadable) {
+                        entry.put("error", messageOf(unreadable));
+                    }
+                }
+            }
+        } catch (LinkageError | RuntimeException unavailable) {
+            // Optional ERP source module is absent (e.g. slim CLI harness) or failed to initialize;
+            // return empty ERP arrays so all LLM and integration providers remain usable.
+        }
+    }
+
+    private static void appendDegradedProvider(
+            ArrayNode providers,
+            Set<String> emitted,
+            String id,
+            String label,
+            String vendor,
+            String category,
+            String kind,
+            Throwable failure) {
+        if (!emitted.add(id)) {
+            return;
+        }
+        String reason = messageOf(failure);
+        ObjectNode node = providers.addObject();
+        node.put("id", id);
+        node.put("label", label != null && !label.isBlank() ? label : id);
+        node.put("vendor", vendor != null && !vendor.isBlank() ? vendor : id);
+        node.put("category", category);
+        node.put("kind", kind);
+        node.put("connected", false);
+        node.put("statusText", "Status unavailable: " + reason);
+        node.put("probeError", reason);
+        node.putArray("loginMethods");
+        node.put("supportsApiKey", false);
+        node.put("interactiveLogin", false);
+        node.putArray("credentials");
+    }
+
+    private static String safeActiveCredentialName(CredentialStore store, String providerId) {
+        try {
+            return store.activeCredentialName(providerId);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     static ObjectNode handleAction(
@@ -673,6 +821,8 @@ public final class WebAuthBridge {
                     expiresAt);
         } catch (IllegalArgumentException invalid) {
             return errorNode(invalid.getMessage());
+        } catch (LinkageError unavailable) {
+            return errorNode("ERP source support is not installed in this CLI build.");
         }
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
@@ -694,6 +844,8 @@ public final class WebAuthBridge {
             removed = store.deleteCredential(ErpConnectionCredentials.provider(normalizedType), name.trim());
         } catch (IllegalArgumentException invalid) {
             return errorNode(invalid.getMessage());
+        } catch (LinkageError unavailable) {
+            return errorNode("ERP source support is not installed in this CLI build.");
         }
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
@@ -1049,12 +1201,16 @@ public final class WebAuthBridge {
         }
     }
 
-    private static <T> T awaitOrDefault(CompletableFuture<T> future, T fallback, long timeoutSeconds) {
+    private static <T> ProbeResult<T> awaitProbe(CompletableFuture<T> future, T fallback, long timeoutSeconds) {
         try {
-            return future.get(timeoutSeconds, TimeUnit.SECONDS);
-        } catch (Exception ignored) {
+            return new ProbeResult<>(future.get(timeoutSeconds, TimeUnit.SECONDS), null);
+        } catch (TimeoutException timedOut) {
             future.cancel(true);
-            return fallback;
+            return new ProbeResult<>(fallback, "timed out after " + timeoutSeconds + "s");
+        } catch (Throwable failure) {
+            future.cancel(true);
+            Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
+            return new ProbeResult<>(fallback, messageOf(cause));
         }
     }
 
