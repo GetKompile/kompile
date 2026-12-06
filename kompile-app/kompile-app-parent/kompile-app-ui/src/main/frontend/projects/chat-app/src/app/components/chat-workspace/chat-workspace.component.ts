@@ -115,12 +115,20 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
               (click)="closeFolders()"><mat-icon>close</mat-icon></button>
           </div>
         </div>
+        <div class="sidebar-connect-row">
+          <button mat-stroked-button type="button" class="connect-project-btn"
+            (click)="openFolderDialog(false)" [disabled]="saving"
+            data-testid="sidebar-connect-project-btn"
+            title="Browse host directories to connect an existing project directory or create a new one">
+            <mat-icon>create_new_folder</mat-icon> Connect project directory…
+          </button>
+        </div>
         <form *ngIf="projectForm === 'existing'" class="folder-form" (ngSubmit)="addProject()">
           <label for="workspace-directory">Existing folder</label>
           <input id="workspace-directory" name="directory" [(ngModel)]="directory" placeholder="/absolute/project/path" required>
           <div class="form-actions">
             <button mat-flat-button color="primary" type="submit" [disabled]="saving || !directory.trim()">Add folder</button>
-            <button mat-stroked-button type="button" (click)="browseFolder(directory.trim() || parentDirectory)" [disabled]="saving || browseLoading"
+            <button mat-stroked-button type="button" (click)="openFolderDialog(false)" [disabled]="saving || browseLoading"
               title="Browse directories on the host">Browse…</button>
             <button mat-button type="button" (click)="projectForm = ''; browseResult = null">Cancel</button>
           </div>
@@ -153,6 +161,8 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
           <small>Creates a new folder without changing existing files.</small>
           <div class="form-actions">
             <button mat-flat-button color="primary" type="submit" [disabled]="saving || !parentDirectory.trim() || !projectName.trim()">Create</button>
+            <button mat-stroked-button type="button" (click)="pickParentDirectory()" [disabled]="saving"
+              title="Browse host folders to choose the parent directory">Browse…</button>
             <button mat-button type="button" (click)="projectForm = ''">Cancel</button>
           </div>
         </form>
@@ -330,6 +340,11 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
         [attr.aria-expanded]="terminalVisible" aria-controls="workspace-cli-terminal">
         <mat-icon>terminal</mat-icon> CLI terminal
       </button>
+      <button *ngIf="enabled" mat-stroked-button type="button" (click)="openFolderDialog(false)" [disabled]="saving"
+        data-testid="toolbar-connect-project-btn"
+        title="Connect a local project directory or create a new folder in this workspace">
+        <mat-icon>create_new_folder</mat-icon> Connect Project Directory
+      </button>
       <button mat-stroked-button type="button" (click)="openCliAuth()"
         title="Sign in or manage provider credentials through the local Kompile CLI">
         <mat-icon>vpn_key</mat-icon> Accounts &amp; Sign-In
@@ -430,6 +445,8 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
     .primary-new-chat { flex:1; min-width:0; justify-content:flex-start; font-weight:600; }
     .sidebar-title-fallback { flex:1; font-weight:600; font-size:0.95rem; padding-left:4px; }
     .sidebar-top-actions { display:flex; align-items:center; gap:2px; flex-shrink:0; }
+    .sidebar-connect-row { margin-top:2px; }
+    .connect-project-btn { width:100%; justify-content:flex-start; gap:6px; font-size:12px; }
     .sidebar-icon-btn.mat-mdc-icon-button.mat-mdc-button-base,
     .collapse-sidebar-btn.mat-mdc-icon-button.mat-mdc-button-base,
     .project-action-btn.mat-mdc-icon-button.mat-mdc-button-base,
@@ -692,6 +709,30 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       if (project.chats?.length) this.open(project, project.chats[0]);
       else this.beginChat(project);
       this.cdr.markForCheck();
+    }));
+  }
+  pickParentDirectory(): void {
+    if (!this.enabled || this.saving) return;
+    const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          initialPath: this.parentDirectory.trim() || undefined,
+          title: 'Select Parent Directory',
+          subtitle: 'Choose the host directory where the new project folder will be created.',
+          confirmLabel: 'Select Directory',
+          workspaceUrl: this.url
+        }
+      }
+    );
+    this.subscriptions.add(ref.afterClosed().subscribe(result => {
+      if (result?.path) {
+        this.parentDirectory = result.path;
+        this.cdr.markForCheck();
+      }
     }));
   }
   onTerminalCommandExited(view: CliTerminalView): void {

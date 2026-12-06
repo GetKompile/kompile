@@ -5,12 +5,13 @@
  * you may not use this file except in compliance with the License.
  */
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatChipsModule } from '@angular/material/chips';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
@@ -20,6 +21,11 @@ import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTabsModule } from '@angular/material/tabs';
 import { finalize } from 'rxjs/operators';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import {
   BlobStoresResponse,
   DiscoveredBackend,
@@ -56,6 +62,7 @@ import {
     MatCardModule,
     MatCheckboxModule,
     MatChipsModule,
+    MatDialogModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
@@ -241,8 +248,34 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   constructor(
     private readonly api: HarnessSourcesService,
-    private readonly snackBar: MatSnackBar
+    private readonly snackBar: MatSnackBar,
+    @Optional() private readonly dialog?: MatDialog
   ) {}
+
+  browseDirectoryFor(target: 'sourceRef' | 'blobLocalPath'): void {
+    if (!this.dialog || this.busy) return;
+    const current = target === 'sourceRef' ? this.newRef : this.blobLocalPath;
+    const ref = this.dialog.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          includeHidden: true,
+          initialPath: current.trim() || undefined,
+          title: target === 'sourceRef' ? 'Select Source Directory' : 'Select Blob Store Directory',
+          subtitle: 'Choose a local or mounted directory on this host.',
+          confirmLabel: 'Select Directory'
+        }
+      }
+    );
+    ref.afterClosed().subscribe(result => {
+      if (!result?.path) return;
+      if (target === 'sourceRef') this.newRef = result.path;
+      else this.blobLocalPath = result.path;
+    });
+  }
 
   ngOnInit(): void {
     this.refreshAll(false);

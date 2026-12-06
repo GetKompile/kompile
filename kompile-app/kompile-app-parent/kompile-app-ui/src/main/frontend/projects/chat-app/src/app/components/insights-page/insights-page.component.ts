@@ -13,13 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, ParamMap, Router } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
@@ -30,6 +31,11 @@ import { Subscription } from 'rxjs';
 import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-call-chart.component';
 import { ToolUsageDetailsComponent } from '../tool-usage-details/tool-usage-details.component';
 import { CostReportComponent } from '../cost-report/cost-report.component';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import {
   HarnessReportCommandResult, InsightsSettings, InsightsSettingsView, InsightsTopicReport, LocalAgentChatService
 } from '@shared/services/local-agent-chat.service';
@@ -182,7 +188,7 @@ type SettingsForm = Record<SettingField['key'], string> & { sessionPanel: boolea
   selector: 'app-insights-page',
   standalone: true,
   imports: [
-    CommonModule, FormsModule, MatButtonModule, MatCheckboxModule, MatFormFieldModule, MatIconModule, MatInputModule,
+    CommonModule, FormsModule, MatButtonModule, MatCheckboxModule, MatDialogModule, MatFormFieldModule, MatIconModule, MatInputModule,
     MatProgressBarModule, MatSelectModule, MatTabsModule, ToolCallChartComponent, ToolUsageDetailsComponent, CostReportComponent
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -337,8 +343,33 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     private readonly chatService: LocalAgentChatService,
     private readonly route: ActivatedRoute,
     private readonly router: Router,
-    private readonly cdr: ChangeDetectorRef
+    private readonly cdr: ChangeDetectorRef,
+    @Optional() private readonly dialog?: MatDialog
   ) {}
+
+  browseProjectDirectory(): void {
+    if (!this.dialog) return;
+    const ref = this.dialog.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          initialPath: this.workingDirectory.trim() || undefined,
+          title: 'Select Project Directory',
+          subtitle: 'Choose a project directory for this insights query.',
+          confirmLabel: 'Select Directory'
+        }
+      }
+    );
+    this.subscriptions.add(ref.afterClosed().subscribe(result => {
+      if (result?.path) {
+        this.workingDirectory = result.path;
+        this.render();
+      }
+    }));
+  }
 
   get activeTopic(): InsightsTopic {
     return INSIGHTS_TOPICS.find(topic => topic.id === this.activeId) ?? INSIGHTS_TOPICS[0];

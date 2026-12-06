@@ -38,6 +38,21 @@ public class HarnessSpaForwardController {
         return "redirect:/#/insights";
     }
 
+    @GetMapping({"/storage", "/storage/"})
+    public String redirectStorageToSpa() {
+        return "redirect:/#/storage";
+    }
+
+    @GetMapping({"/settings", "/settings/"})
+    public String redirectSettingsToSpa() {
+        return "redirect:/#/settings";
+    }
+
+    @GetMapping({"/single-chat", "/single-chat/"})
+    public String redirectSingleChatToSpa() {
+        return "redirect:/#/single-chat";
+    }
+
     @GetMapping("/")
     public String forwardRootToIndexHtml() {
         return "forward:/index.html";

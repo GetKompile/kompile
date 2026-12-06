@@ -13,10 +13,16 @@
  *  See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { Component, OnInit, OnDestroy } from '@angular/core';
+import { Component, OnInit, OnDestroy, Optional } from '@angular/core';
+import { MatDialog } from '@angular/material/dialog';
 import { NestedTreeControl } from '@angular/cdk/tree';
 import { MatTreeNestedDataSource } from '@angular/material/tree';
 import { Subscription } from 'rxjs';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import {
   ChatSession,
   CodingProject,
@@ -138,8 +144,36 @@ export class ProjectManagerComponent implements OnInit, OnDestroy {
 
   constructor(
     private projectService: ProjectService,
-    private factSheetService: FactSheetService
+    private factSheetService: FactSheetService,
+    @Optional() private dialog?: MatDialog
   ) {}
+
+  browseCodingProjectPath(): void {
+    if (!this.dialog || this.saving) return;
+    const ref = this.dialog.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          initialPath: this.newCodingProject.rootPath?.trim() || undefined,
+          title: 'Select Coding Project Directory',
+          subtitle: 'Browse to the root folder of the coding project to register.',
+          confirmLabel: 'Select Directory'
+        }
+      }
+    );
+    this.subs.push(ref.afterClosed().subscribe(result => {
+      if (result?.path) {
+        this.newCodingProject.rootPath = result.path;
+        if (!this.newCodingProject.name.trim()) {
+          const leaf = result.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+          if (leaf) this.newCodingProject.name = leaf;
+        }
+      }
+    }));
+  }
 
   ngOnInit(): void {
     this.load();
