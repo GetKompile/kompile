@@ -171,63 +171,156 @@ export interface WorkspaceFolderDialogResult {
     </div>
   `,
   styles: [`
-    .folder-dialog { display:flex; flex-direction:column; gap:12px; padding:18px 20px; width:100%; box-sizing:border-box; }
+    :host {
+      display: block;
+      color: var(--text-primary, #111827);
+      background: var(--bg-surface, #ffffff);
+    }
+    .folder-dialog {
+      display:flex; flex-direction:column; gap:12px; padding:18px 20px; width:100%; box-sizing:border-box;
+      background: var(--bg-surface, #ffffff);
+      color: var(--text-primary, #111827);
+    }
     .dialog-header { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
-    .dialog-header h2 { margin:0; font-size:18px; font-weight:600; }
-    .dialog-sub { margin:4px 0 0; font-size:13px; color:var(--text-muted, #666); }
+    .dialog-header h2 { margin:0; font-size:18px; font-weight:600; color: var(--text-primary, #111827); }
+    .dialog-sub { margin:4px 0 0; font-size:13px; color: var(--text-secondary, #4b5563); }
     .path-bar { display:flex; align-items:center; gap:6px; }
     .path-input {
-      flex:1; min-width:0; padding:8px 10px; border:1px solid var(--border-color, #d0d7de);
-      border-radius:6px; font-family:monospace; font-size:13px; background:var(--surface-bg, #fff); color:inherit;
+      flex:1; min-width:0; padding:8px 10px;
+      border:1px solid var(--border-color, #cbd5e1);
+      border-radius:6px; font-family:monospace; font-size:13px;
+      background: var(--bg-body, #f8fafc);
+      color: var(--text-primary, #111827);
+    }
+    .path-input::placeholder, .new-folder-bar input::placeholder { color: var(--text-secondary, #6b7280); opacity: 0.9; }
+    .path-input:focus, .new-folder-bar input:focus {
+      outline: 2px solid var(--color-primary, #1976d2);
+      outline-offset: -1px;
     }
     .toolbar-row { display:flex; flex-wrap:wrap; align-items:center; gap:10px; justify-content:space-between; }
     .roots-bar { display:flex; flex-wrap:wrap; align-items:center; gap:4px; }
-    .roots-label { font-size:12px; color:var(--text-muted, #666); margin-right:2px; }
-    .root-chip { min-width:0; padding:0 10px; line-height:28px; height:28px; font-size:12px; font-family:monospace; }
-    .root-chip.active { border-color:#1976d2; color:#1976d2; font-weight:600; }
-    .hidden-toggle { display:inline-flex; align-items:center; gap:6px; font-size:12px; cursor:pointer; user-select:none; }
+    .roots-label { font-size:12px; font-weight:500; color: var(--text-secondary, #4b5563); margin-right:2px; }
+    .root-chip {
+      min-width:0; padding:0 10px; line-height:28px; height:28px; font-size:12px; font-family:monospace;
+      color: var(--text-primary, #111827); border-color: var(--border-color, #cbd5e1);
+    }
+    .root-chip.active {
+      border-color: var(--color-primary, #1976d2);
+      background: rgba(25, 118, 210, 0.12);
+      color: var(--color-primary, #1976d2);
+      font-weight:600;
+    }
+    .hidden-toggle {
+      display:inline-flex; align-items:center; gap:6px; font-size:12px; cursor:pointer; user-select:none;
+      color: var(--text-primary, #1f2937);
+    }
     .new-folder-toggle { height:32px; font-size:12px; }
     .new-folder-bar {
       display:flex; align-items:center; gap:8px; padding:8px 10px;
-      border:1px solid var(--border-color, #d0d7de); border-radius:6px; background:var(--surface-alt, #f6f8fa);
+      border:1px solid var(--border-color, #cbd5e1); border-radius:6px;
+      background: var(--bg-surface-elevated, #f1f5f9);
     }
     .new-folder-bar input {
-      flex:1; min-width:0; padding:6px 8px; border:1px solid var(--border-color, #d0d7de);
-      border-radius:4px; font-size:13px; background:var(--surface-bg, #fff); color:inherit;
+      flex:1; min-width:0; padding:6px 8px;
+      border:1px solid var(--border-color, #cbd5e1);
+      border-radius:4px; font-size:13px;
+      background: var(--bg-body, #ffffff);
+      color: var(--text-primary, #111827);
     }
     .dialog-error {
       padding:8px 10px; border-radius:6px; font-size:13px;
-      background:rgba(211, 47, 47, 0.1); color:#c62828; border:1px solid rgba(211, 47, 47, 0.3);
+      background:rgba(211, 47, 47, 0.12); color:#dc2626; border:1px solid rgba(211, 47, 47, 0.35);
     }
     .dir-list-panel {
-      border:1px solid var(--border-color, #d0d7de); border-radius:8px;
-      height:320px; overflow-y:auto; background:var(--surface-bg, #fff);
+      border:1px solid var(--border-color, #cbd5e1); border-radius:8px;
+      height:320px; overflow-y:auto;
+      background: var(--bg-body, #f8fafc);
+      color: var(--text-primary, #111827);
     }
-    .dir-status { padding:20px; text-align:center; font-size:13px; color:var(--text-muted, #666); }
+    .dir-status { padding:20px; text-align:center; font-size:13px; color: var(--text-secondary, #4b5563); }
     .dir-row {
-      display:flex; align-items:center; gap:8px; padding:6px 8px 6px 12px;
-      border-bottom:1px solid rgba(128,128,128,0.12); cursor:pointer; user-select:none;
+      display:flex; align-items:center; gap:8px; padding:7px 8px 7px 12px;
+      border-bottom:1px solid var(--border-color, #e2e8f0);
+      color: var(--text-primary, #111827);
+      cursor:pointer; user-select:none;
+      transition: background-color 0.12s ease;
     }
-    .dir-row:hover { background:rgba(25, 118, 210, 0.06); }
-    .dir-row.selected { background:rgba(25, 118, 210, 0.14); }
-    .dir-icon { font-size:18px; width:18px; height:18px; color:#6b7280; flex-shrink:0; }
-    .dir-icon.git { color:#1976d2; }
-    .dir-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; }
+    .dir-row:hover { background: rgba(25, 118, 210, 0.10); }
+    .dir-row.selected {
+      background: rgba(25, 118, 210, 0.20);
+      font-weight: 600;
+    }
+    .dir-icon { font-size:18px; width:18px; height:18px; color: var(--text-secondary, #4b5563); flex-shrink:0; }
+    .dir-icon.git { color: var(--color-primary, #1976d2); }
+    .dir-name {
+      flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      font-size:13px; color: var(--text-primary, #111827);
+    }
     .git-badge {
-      font-size:10px; text-transform:uppercase; padding:1px 6px; border-radius:10px;
-      background:rgba(25, 118, 210, 0.12); color:#1976d2; font-weight:600;
+      font-size:10px; text-transform:uppercase; padding:2px 7px; border-radius:10px;
+      background: rgba(25, 118, 210, 0.15); color: var(--color-primary, #1976d2); font-weight:600;
     }
-    .open-sub-btn { width:28px; height:28px; padding:2px; display:inline-flex; align-items:center; justify-content:center; }
+    .open-sub-btn {
+      width:28px; height:28px; padding:2px; display:inline-flex; align-items:center; justify-content:center;
+      color: var(--text-secondary, #4b5563);
+    }
     .dialog-footer {
       display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;
-      padding-top:6px; border-top:1px solid var(--border-color, #e0e0e0);
+      padding-top:8px; border-top:1px solid var(--border-color, #e2e8f0);
     }
     .target-preview {
       flex:1; min-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-      font-size:12px; color:var(--text-muted, #555);
+      font-size:12px; color: var(--text-secondary, #4b5563);
     }
-    .target-label { font-weight:600; margin-right:6px; }
+    .target-preview code { color: var(--text-primary, #111827); font-weight: 500; }
+    .target-label { font-weight:600; margin-right:6px; color: var(--text-primary, #111827); }
     .footer-actions { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+
+    :host-context(body.dark-theme) {
+      color-scheme: dark;
+      color: var(--text-primary, #f1f5f9);
+      background: var(--bg-surface, #1e2128);
+    }
+    :host-context(body.dark-theme) .folder-dialog {
+      background: var(--bg-surface, #1e2128);
+      color: var(--text-primary, #f1f5f9);
+    }
+    :host-context(body.dark-theme) .dialog-header h2,
+    :host-context(body.dark-theme) .dir-name,
+    :host-context(body.dark-theme) .hidden-toggle,
+    :host-context(body.dark-theme) .target-label,
+    :host-context(body.dark-theme) .target-preview code {
+      color: var(--text-primary, #f1f5f9);
+    }
+    :host-context(body.dark-theme) .dialog-sub,
+    :host-context(body.dark-theme) .roots-label,
+    :host-context(body.dark-theme) .dir-status,
+    :host-context(body.dark-theme) .dir-icon,
+    :host-context(body.dark-theme) .open-sub-btn,
+    :host-context(body.dark-theme) .target-preview {
+      color: var(--text-secondary, #cbd5e1);
+    }
+    :host-context(body.dark-theme) .path-input,
+    :host-context(body.dark-theme) .dir-list-panel,
+    :host-context(body.dark-theme) .new-folder-bar input {
+      background: var(--bg-body, #14171d);
+      color: var(--text-primary, #f1f5f9);
+      border-color: var(--border-color, #334155);
+    }
+    :host-context(body.dark-theme) .new-folder-bar {
+      background: var(--bg-surface-elevated, #262a33);
+      border-color: var(--border-color, #334155);
+    }
+    :host-context(body.dark-theme) .dir-row {
+      border-bottom-color: rgba(148, 163, 184, 0.16);
+    }
+    :host-context(body.dark-theme) .dir-row:hover { background: rgba(96, 165, 250, 0.14); }
+    :host-context(body.dark-theme) .dir-row.selected { background: rgba(96, 165, 250, 0.24); }
+    :host-context(body.dark-theme) .dir-icon.git,
+    :host-context(body.dark-theme) .git-badge,
+    :host-context(body.dark-theme) .root-chip.active { color: #93c5fd; border-color: #60a5fa; }
+    :host-context(body.dark-theme) .git-badge { background: rgba(96, 165, 250, 0.2); }
+    :host-context(body.dark-theme) .dialog-error { color: #fca5a5; background: rgba(239, 68, 68, 0.16); }
   `]
 })
 export class WorkspaceFolderDialogComponent implements OnInit {

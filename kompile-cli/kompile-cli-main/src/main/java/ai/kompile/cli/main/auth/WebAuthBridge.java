@@ -1259,9 +1259,58 @@ public final class WebAuthBridge {
             out.put("binaryPath", saved.binaryPath());
         }
         out.put("vendorPathsFile", store.file().toString());
-        out.put("message", reset
-                ? "Reset custom install/chat paths for " + vendorId + " to auto-detect."
-                : "Saved custom paths for " + vendorId + ".");
+
+        // Immediately probe the actual harness binary + vendor chat metadata so the UI gets
+        // fresh install/version/session counts without waiting for a separate discovery cycle.
+        List<String> probeSummary = new ArrayList<>();
+        try {
+            String harnessLookup = "claude-code".equals(vendorId) ? "claude" : vendorId;
+            Optional<AgentProvider> agentOpt = HarnessInstaller.findCataloged(harnessLookup);
+            if (agentOpt.isPresent()) {
+                HarnessInstaller.HarnessStatus hs = HarnessInstaller.inspect(agentOpt.get(), true);
+                out.put("installed", hs.installed());
+                out.put("installLocation", hs.installLocation());
+                if (hs.binaryPath() != null && !hs.binaryPath().isBlank()) {
+                    out.put("resolvedBinaryPath", hs.binaryPath());
+                    String ver = hs.version() != null && !hs.version().isBlank() ? " (" + hs.version() + ")" : "";
+                    probeSummary.add("binary: " + hs.binaryPath() + ver);
+                } else {
+                    probeSummary.add("no '" + agentOpt.get().getCommand() + "' executable detected yet");
+                }
+                if (hs.version() != null && !hs.version().isBlank()) {
+                    out.put("version", hs.version());
+                }
+            }
+        } catch (Throwable ignored) {
+            // Best-effort probe
+        }
+        try {
+            Optional<ChatSourceAdapter> adapterOpt = ChatSourceRegistry.getInstance().find(vendorId);
+            if (adapterOpt.isPresent()) {
+                SourceInfo info = adapterOpt.get().discover();
+                if (info != null) {
+                    out.put("chatStoreAvailable", info.available());
+                    out.put("chatSessionCount", info.sessionCount());
+                    if (info.path() != null && !info.path().isBlank()) {
+                        out.put("resolvedDataDir", info.path());
+                    }
+                    if (info.available()) {
+                        probeSummary.add(info.sessionCount() + " chat(s) in " + info.path());
+                    } else if (info.path() != null && !info.path().isBlank()) {
+                        probeSummary.add("no chats found at " + info.path());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Best-effort probe
+        }
+
+        String baseMessage = reset
+                ? "Reset custom install/chat paths for " + vendorId + " to auto-detect"
+                : "Saved paths for " + vendorId;
+        out.put("message", probeSummary.isEmpty()
+                ? baseMessage + "."
+                : baseMessage + " — probed " + String.join("; ", probeSummary) + ".");
         return out;
     }
 

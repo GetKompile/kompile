@@ -342,4 +342,30 @@ class HarnessInstallerTest {
             }
         }
     }
+
+    @Test
+    void discoverDynamicInstallDirsFindsIdeExtensionBundledCodexAndNestedAppRoot(@TempDir Path home) throws Exception {
+        Path extBin = Files.createDirectories(
+                home.resolve(".vscode").resolve("extensions").resolve("openai.chatgpt-0.4.12").resolve("bin").resolve("linux-x64"));
+        Path codexExe = extBin.resolve("codex");
+        Files.writeString(codexExe, "#!/bin/sh\necho codex 0.4.12\n");
+        codexExe.toFile().setExecutable(true);
+
+        List<Path> discovered = HarnessInstaller.discoverDynamicInstallDirs("codex", Map.of(), home.toString(), false);
+        assertTrue(discovered.contains(extBin), "Expected extension arch bin dir in " + discovered);
+        assertEquals(codexExe.toAbsolutePath().toString(),
+                HarnessInstaller.findBinary("codex", discovered, false));
+
+        // Selecting a desktop app root (e.g. Antigravity) expands to resources/app/bin automatically.
+        Path agyRoot = Files.createDirectories(home.resolve("Antigravity"));
+        Path agyBin = Files.createDirectories(agyRoot.resolve("resources").resolve("app").resolve("bin"));
+        Path agyExe = agyBin.resolve("agy");
+        Files.writeString(agyExe, "#!/bin/sh\necho agy 1.5.15\n");
+        agyExe.toFile().setExecutable(true);
+
+        List<Path> expanded = HarnessInstaller.expandConfiguredInstallRoot(agyRoot);
+        assertTrue(expanded.contains(agyBin), "Expected resources/app/bin in " + expanded);
+        assertEquals(agyExe.toAbsolutePath().toString(),
+                HarnessInstaller.findBinary("agy", expanded, false));
+    }
 }
