@@ -359,11 +359,37 @@ public class HarnessAuthWebService implements AutoCloseable {
 
     private static ObjectNode extractJsonObject(String raw) {
         if (raw == null || raw.isBlank()) return null;
-        int start = raw.indexOf('{');
-        int end = raw.lastIndexOf('}');
+        String trimmed = raw.trim();
+        try {
+            JsonNode direct = MAPPER.readTree(trimmed);
+            if (direct instanceof ObjectNode obj) {
+                return obj;
+            }
+        } catch (IOException ignored) {
+            // Fall through to line-by-line extraction if incidental output preceded the JSON.
+        }
+        // Scan bottom-up for the final JSON object line emitted by WebAuthBridge so earlier
+        // diagnostic lines containing braces cannot break parsing into a 503.
+        String[] lines = trimmed.split("\\R");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String line = lines[i].trim();
+            if (!line.startsWith("{") || !line.endsWith("}")) {
+                continue;
+            }
+            try {
+                JsonNode parsed = MAPPER.readTree(line);
+                if (parsed instanceof ObjectNode obj) {
+                    return obj;
+                }
+            } catch (IOException ignored) {
+                // Keep scanning earlier lines.
+            }
+        }
+        int start = trimmed.indexOf('{');
+        int end = trimmed.lastIndexOf('}');
         if (start < 0 || end <= start) return null;
         try {
-            JsonNode node = MAPPER.readTree(raw.substring(start, end + 1));
+            JsonNode node = MAPPER.readTree(trimmed.substring(start, end + 1));
             return node instanceof ObjectNode obj ? obj : null;
         } catch (IOException ignored) {
             return null;

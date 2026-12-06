@@ -38,18 +38,14 @@ public final class ToolJournalCompactor {
     public Result compact(boolean dryRun) throws IOException {
         ToolJournalFiles.safe(root);
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return new Result(dryRun, List.of());
-        // A dry run must not create lock files. With existing locks it still gets a consistent snapshot.
-        Path rootLock = root.resolve(".retention.lock"); ToolJournalFiles.safe(rootLock);
-        if (dryRun && !Files.exists(rootLock, LinkOption.NOFOLLOW_LINKS)) return run(true);
-        try (FileChannel channel = FileChannel.open(rootLock,
-                dryRun ? new java.nio.file.OpenOption[]{StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS}
-                        : new java.nio.file.OpenOption[]{StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS});
-             var lock = channel.tryLock()) {
-            if (lock == null) throw new IOException("Retention/restore is running");
-            return run(dryRun);
-        } catch (java.nio.channels.OverlappingFileLockException busy) {
-            throw new IOException("Retention/restore is running", busy);
-        }
+        // A dry run reads only .purged receipts and streams append-only journals without
+        // creating lock files or blocking active chat sessions on .retention.lock.
+        if (dryRun) return run(true);
+        // Serialize against other maintenance operations via .maintenance.lock and take a
+        // shared .retention.lock (compatible with active chat writers, mutually exclusive
+        // with legacy exclusive retention leases).
+        return ToolJournalFiles.exclusiveMaintenance(root, "Retention/restore is running",
+                () -> ToolJournalFiles.sharedRetention(root, false, () -> run(false)));
     }
 
     private Result run(boolean dryRun) throws IOException {

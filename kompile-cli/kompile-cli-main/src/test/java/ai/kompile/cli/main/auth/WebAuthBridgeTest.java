@@ -92,6 +92,8 @@ class WebAuthBridgeTest {
         assertEquals(1, openai.path("credentials").size());
         assertEquals("work", openai.path("credentials").get(0).path("name").asText());
         assertTrue(openai.path("credentials").get(0).path("active").asBoolean());
+        assertTrue(openai.path("clientRegistration").isMissingNode(),
+                "OpenAI uses Codex's built-in public OAuth client id and must not show an app registration form");
     }
 
     @Test
@@ -271,6 +273,52 @@ class WebAuthBridgeTest {
                 System.setProperty("user.home", previousHome);
             }
         }
+    }
+
+    @Test
+    void buildStatusIsolatesSingleProviderProbeFailureWithoutBreakingOtherProviders() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("isolated-auth.json"));
+        store.putApiKey("openai", "work", "sk-isolated-test", true);
+
+        WebAuthBridge.NativeProbes failingAgyProbes = new WebAuthBridge.NativeProbes() {
+            @Override
+            public NativeCliAuth.AgyAccountState agyState() {
+                throw new RuntimeException("agy binary crashed");
+            }
+
+            @Override
+            public AgyNativeLogin.Accounts agyAccounts() {
+                throw new RuntimeException("agy keyring unreadable");
+            }
+
+            @Override
+            public LiveModelDiscovery.ClaudeCodeLogin claudeLogin() {
+                return new LiveModelDiscovery.ClaudeCodeLogin(true, "claude.ai", "max", false);
+            }
+
+            @Override
+            public AgyNativeLogin.Result loginAgy(OAuthProviderFlow.Interaction interaction) {
+                return new AgyNativeLogin.Result(1, null, "unavailable");
+            }
+        };
+
+        ObjectNode status = WebAuthBridge.buildStatus(
+                store,
+                new OAuthProviderRegistry(),
+                failingAgyProbes);
+
+        assertTrue(status.path("ok").asBoolean(), "One failing provider probe must never fail overall auth status");
+        JsonNode agy = findProvider(status, "agy");
+        assertFalse(agy.path("connected").asBoolean());
+        assertTrue(agy.path("statusText").asText().contains("agy binary crashed"), agy.toString());
+        assertEquals("agy binary crashed", agy.path("probeError").asText());
+
+        // All other providers must still succeed normally.
+        JsonNode claude = findProvider(status, "claude-code");
+        assertTrue(claude.path("connected").asBoolean());
+        JsonNode openai = findProvider(status, "openai");
+        assertTrue(openai.path("connected").asBoolean());
+        assertEquals("work", openai.path("activeAccount").asText());
     }
 
     private static JsonNode findProvider(ObjectNode status, String id) {

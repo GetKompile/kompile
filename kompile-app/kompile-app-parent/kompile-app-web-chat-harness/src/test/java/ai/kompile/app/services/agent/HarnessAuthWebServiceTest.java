@@ -145,6 +145,23 @@ class HarnessAuthWebServiceTest {
         assertTrue(lastStdin.get().contains("\"action\":\"obsidian-remove\""));
     }
 
+    @Test
+    void statusExtractsFinalJsonLineWhenEarlierStdoutContainsBraces() throws Exception {
+        AtomicReference<String> lastStdin = new AtomicReference<>();
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> new FakeOneShotProcess(
+                        "INFO probe config={timeout:5s}\n"
+                                + "WARN optional module {erp} skipped\n"
+                                + "{\"ok\":true,\"providers\":[{\"id\":\"openai\",\"connected\":true}]}\n",
+                        lastStdin));
+
+        ObjectNode status = service.status();
+        assertTrue(status.path("ok").asBoolean());
+        assertEquals("openai", status.path("providers").get(0).path("id").asText());
+        assertTrue(status.path("providers").get(0).path("connected").asBoolean());
+    }
+
     private static final class FakeOneShotProcess extends Process {
         private final InputStream stdout;
         private final ByteArrayOutputStream stdin;

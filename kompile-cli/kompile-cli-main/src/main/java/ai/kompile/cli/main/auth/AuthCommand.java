@@ -330,7 +330,7 @@ public class AuthCommand implements Callable<Integer> {
                     case "google" -> CLIENT_ID;
                     case "microsoft" -> CLIENT_ID_SECRET_TENANT;
                     case "notion", "reddit", "atlassian", "slack", "gemini" -> CLIENT_ID_SECRET;
-                    case "github-copilot", "openai-codex", "xai", "radius" -> PUBLIC_CLIENT_ID;
+                    case "github-copilot", "xai", "radius" -> PUBLIC_CLIENT_ID;
                     default -> NONE;
                 };
             }
