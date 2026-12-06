@@ -194,4 +194,30 @@ public class HarnessAgentChatController {
 
     public record WorkflowApproveRequest(String sessionId, String workingDirectory, String gate) {
     }
+
+    @GetMapping("/context-budget")
+    public ResponseEntity<Map<String, Object>> contextBudget(
+            @RequestParam(required = false, defaultValue = "coder") String agentName,
+            @RequestParam(required = false) String workingDirectory) {
+        return ResponseEntity.ok(harnessClient.contextBudget(agentName, workingDirectory));
+    }
+
+    @PostMapping("/compact")
+    public ResponseEntity<Map<String, Object>> compact(@RequestBody(required = false) Map<String, Object> request) {
+        return ResponseEntity.ok(Map.of(
+                "compacted", false,
+                "managedBy", "kompile-cli-main",
+                "reason", "The CLI harness owns transcript compaction automatically"));
+    }
+
+    @PutMapping("/agents/{name}/skip-permissions")
+    public ResponseEntity<Map<String, Object>> updateSkipPermissions(
+            @PathVariable String name,
+            @RequestBody(required = false) Map<String, Boolean> body) {
+        boolean skip = body == null || body.getOrDefault("skipPermissions", true);
+        return ResponseEntity.ok(Map.of(
+                "agent", name,
+                "skipPermissions", skip,
+                "scope", "request"));
+    }
 }

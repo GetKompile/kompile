@@ -1075,7 +1075,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   loadSyncedSessions(): void {
-    if (this.managedEmbedding) return;
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.syncedSessionsLoading = true;
     this.chatHistoryService.getSessions().subscribe({
       next: (backendSessions) => {
@@ -1106,6 +1106,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   triggerChatSync(): void {
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.cliTranscriptService.triggerSync().subscribe({
       next: (result) => {
         if (result.triggered) {
@@ -1137,6 +1138,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private pollSyncStatus(): void {
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.cliTranscriptService.getSyncStatus().subscribe({
       next: (status) => {
         const wasRunning = this.chatSyncStatus?.running;
@@ -1167,6 +1169,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private loadSyncedSessionsQuiet(): void {
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.chatHistoryService.getSessions().subscribe({
       next: (backendSessions) => {
         this.syncedSessions = backendSessions
@@ -2935,6 +2938,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    * (kompile-local / local-staging), the model catalogs for CLI/API agents.
    */
   private refreshContextBudget(): void {
+    if (this.managedEmbedding) {
+      this.contextBudget = null;
+      return;
+    }
     const agent = this.selectedAgent;
     if (!agent) {
       this.contextBudget = null;

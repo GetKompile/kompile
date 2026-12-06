@@ -200,6 +200,10 @@
             <mat-form-field appearance="outline">
               <mat-label>Target Ref (peer, blob store, GitHub owner/repo, dir, or adapter)</mat-label>
               <input matInput [(ngModel)]="newRef" placeholder="e.g. GetKompile/kompile, r2-archive, or /mnt/shared-kompile">
+              <button mat-icon-button matSuffix type="button" (click)="browseDirectoryFor('sourceRef')" [disabled]="busy"
+                aria-label="Browse local directory" title="Browse host directories">
+                <mat-icon>folder_open</mat-icon>
+              </button>
             </mat-form-field>
             <mat-form-field appearance="outline">
               <mat-label>Mode</mat-label>
@@ -824,6 +828,10 @@
             <mat-form-field appearance="outline" *ngIf="blobProvider === 'filesystem'">
               <mat-label>Local Directory Path</mat-label>
               <input matInput [(ngModel)]="blobLocalPath" placeholder="/mnt/shared-kompile-blobs">
+              <button mat-icon-button matSuffix type="button" (click)="browseDirectoryFor('blobLocalPath')" [disabled]="busy"
+                aria-label="Browse blob store directory" title="Browse host directories">
+                <mat-icon>folder_open</mat-icon>
+              </button>
             </mat-form-field>
             <mat-form-field appearance="outline" *ngIf="blobProvider === 's3'">
               <mat-label>Bucket</mat-label>

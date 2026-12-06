@@ -45,6 +45,10 @@
         <mat-form-field appearance="outline" class="directory-field">
           <mat-label>Project directory</mat-label>
           <input matInput name="costDirectory" [(ngModel)]="workingDirectory" placeholder="Default workspace">
+          <button mat-icon-button matSuffix type="button" (click)="browseProjectDirectory()"
+                  aria-label="Browse project directory" title="Browse host directories">
+            <mat-icon>folder_open</mat-icon>
+          </button>
         </mat-form-field>
         <div class="query-actions">
           <button mat-raised-button color="primary" type="submit" data-testid="cost-run" [disabled]="costLoading">
@@ -131,6 +135,10 @@
         <mat-form-field appearance="outline" class="directory-field">
           <mat-label>Project directory</mat-label>
           <input matInput name="dashboardDirectory" [(ngModel)]="workingDirectory" placeholder="Default workspace">
+          <button mat-icon-button matSuffix type="button" (click)="browseProjectDirectory()"
+                  aria-label="Browse project directory" title="Browse host directories">
+            <mat-icon>folder_open</mat-icon>
+          </button>
         </mat-form-field>
         <div class="query-actions">
           <button mat-raised-button color="primary" type="submit" data-testid="dashboard-run" [disabled]="dashboardLoading">
@@ -166,6 +174,10 @@
       <mat-form-field appearance="outline" class="directory-field">
         <mat-label>Project directory</mat-label>
         <input matInput name="workingDirectory" data-testid="insights-directory" [(ngModel)]="workingDirectory">
+        <button mat-icon-button matSuffix type="button" (click)="browseProjectDirectory()"
+                aria-label="Browse project directory" title="Browse host directories">
+          <mat-icon>folder_open</mat-icon>
+        </button>
         <mat-hint>Empty reads the project this chat is bound to</mat-hint>
       </mat-form-field>
       <div class="query-actions">

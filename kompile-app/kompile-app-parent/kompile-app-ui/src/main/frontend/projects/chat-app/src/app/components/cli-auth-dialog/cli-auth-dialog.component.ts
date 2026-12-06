@@ -578,7 +578,12 @@ export interface CliAuthDialogResult {
               </label>
               <label>
                 Local vault directory path
-                <input type="text" name="obsVaultPath" [(ngModel)]="obsVaultPath" placeholder="/path/to/MyVault" [disabled]="busy">
+                <div class="vendor-inline-input">
+                  <input type="text" name="obsVaultPath" [(ngModel)]="obsVaultPath" placeholder="/path/to/MyVault" [disabled]="busy">
+                  <button mat-stroked-button type="button" (click)="pickObsidianVaultPath()" [disabled]="busy">
+                    Browse…
+                  </button>
+                </div>
               </label>
               <label>
                 Local REST API URL (optional)
@@ -1432,6 +1437,30 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
         this.vendorBinaryInputs[vendorId] = result.path;
       } else {
         this.vendorDataInputs[vendorId] = result.path;
+      }
+    }));
+  }
+
+  pickObsidianVaultPath(): void {
+    if (!this.dialogs || this.busy) return;
+    const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          includeHidden: false,
+          initialPath: this.obsVaultPath.trim() || undefined,
+          title: 'Select Obsidian Vault Directory',
+          subtitle: 'Choose your local Obsidian vault folder on this host.',
+          confirmLabel: 'Select Vault Folder'
+        }
+      }
+    );
+    this.subs.add(ref.afterClosed().subscribe(result => {
+      if (result?.path) {
+        this.obsVaultPath = result.path;
       }
     }));
   }

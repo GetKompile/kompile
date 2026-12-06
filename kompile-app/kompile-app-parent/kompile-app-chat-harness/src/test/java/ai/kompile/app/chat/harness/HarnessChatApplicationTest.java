@@ -70,9 +70,59 @@ class HarnessChatApplicationTest {
         assertEquals(HttpStatus.OK, sourcesStatus.getStatusCode());
         assertEquals(Boolean.TRUE, sourcesStatus.getBody().get("ok"));
 
+        ResponseEntity<Map> storageConfig = restTemplate.getForEntity("/api/agents/chat/storage/config", Map.class);
+        assertEquals(HttpStatus.OK, storageConfig.getStatusCode());
+        assertEquals(Boolean.TRUE, storageConfig.getBody().get("ok"));
+        assertNotNull(storageConfig.getBody().get("config"));
+        assertNotNull(storageConfig.getBody().get("logRetention"));
+
         ResponseEntity<String> spa = restTemplate.getForEntity("/", String.class);
         assertEquals(HttpStatus.OK, spa.getStatusCode());
         assertNotNull(spa.getBody());
         assertTrue(spa.getBody().toLowerCase().contains("<html"));
+    }
+
+    @Test
+    void servesContextBudgetCompactSkipPermissionsAndStorageRedirect() {
+        ResponseEntity<Map> budget = restTemplate.getForEntity("/api/agents/chat/context-budget?agentName=coder", Map.class);
+        assertEquals(HttpStatus.OK, budget.getStatusCode());
+        assertEquals("coder", budget.getBody().get("agentName"));
+        assertEquals("kompile-cli-main", budget.getBody().get("source"));
+
+        ResponseEntity<Map> defaultBudget = restTemplate.getForEntity("/api/agents/chat/context-budget", Map.class);
+        assertEquals(HttpStatus.OK, defaultBudget.getStatusCode());
+        assertEquals("coder", defaultBudget.getBody().get("agentName"));
+
+        ResponseEntity<Map> endpoints = restTemplate.getForEntity("/api/service-endpoints", Map.class);
+        assertEquals(HttpStatus.OK, endpoints.getStatusCode());
+        assertEquals("harness", endpoints.getBody().get("mode"));
+
+        ResponseEntity<Map> chatDep = restTemplate.getForEntity("/api/service-endpoints/dependencies/chat", Map.class);
+        assertEquals(HttpStatus.OK, chatDep.getStatusCode());
+        assertEquals(Boolean.TRUE, chatDep.getBody().get("reachable"));
+
+        ResponseEntity<Map> compact = restTemplate.postForEntity("/api/agents/chat/compact", Map.of("agentName", "coder"), Map.class);
+        assertEquals(HttpStatus.OK, compact.getStatusCode());
+        assertEquals(Boolean.FALSE, compact.getBody().get("compacted"));
+        assertEquals("kompile-cli-main", compact.getBody().get("managedBy"));
+
+        ResponseEntity<Map> skip = restTemplate.exchange(
+                "/api/agents/chat/agents/coder/skip-permissions",
+                org.springframework.http.HttpMethod.PUT,
+                new org.springframework.http.HttpEntity<>(Map.of("skipPermissions", false)),
+                Map.class);
+        assertEquals(HttpStatus.OK, skip.getStatusCode());
+        assertEquals("coder", skip.getBody().get("agent"));
+        assertEquals(Boolean.FALSE, skip.getBody().get("skipPermissions"));
+        assertEquals("request", skip.getBody().get("scope"));
+
+        ResponseEntity<String> storage = restTemplate.getForEntity("/storage", String.class);
+        assertEquals(HttpStatus.OK, storage.getStatusCode());
+
+        ResponseEntity<String> settings = restTemplate.getForEntity("/settings", String.class);
+        assertEquals(HttpStatus.OK, settings.getStatusCode());
+
+        ResponseEntity<String> singleChat = restTemplate.getForEntity("/single-chat", String.class);
+        assertEquals(HttpStatus.OK, singleChat.getStatusCode());
     }
 }
