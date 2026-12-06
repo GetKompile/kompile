@@ -306,12 +306,12 @@ describe('CliAuthDialogComponent', () => {
       reset: false
     });
     pathSaveReq.flush({ ok: true, vendor: 'claude-code', message: 'Saved custom paths for claude-code.' });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne('/api/agents/chat/auth/status?refresh=true').flush(statusPayload);
 
     component.resetVendorPaths('claude-code', 'Claude Code');
     const pathResetReq = http.expectOne('/api/agents/chat/auth/harnesses/paths');
     expect(pathResetReq.request.body.reset).toBeTrue();
     pathResetReq.flush({ ok: true, vendor: 'claude-code', reset: true });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne('/api/agents/chat/auth/status?refresh=true').flush(statusPayload);
   });
 });

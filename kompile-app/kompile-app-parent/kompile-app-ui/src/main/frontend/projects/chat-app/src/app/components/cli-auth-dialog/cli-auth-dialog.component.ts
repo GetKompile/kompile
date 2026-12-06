@@ -33,6 +33,8 @@ export type CliAuthDialogTab = 'llm' | 'harnesses' | 'integration' | 'obsidian' 
 export interface CliAuthDialogData {
   provider?: string;
   tab?: CliAuthDialogTab;
+  /** Optional vendor/harness id (e.g. 'codex', 'agy', 'claude-code') to focus and pin to top of 3rd-Party Harnesses. */
+  harness?: string;
 }
 
 export interface CliAuthDialogResult {
@@ -350,13 +352,19 @@ export interface CliAuthDialogResult {
               <div>
                 <h4>3rd-Party CLI Harnesses</h4>
                 <p class="known-accounts">
-                  Kompile-managed harnesses are installed under <code>{{ managedHarnessesRoot || '~/.kompile/harnesses' }}</code>
-                  and automatically tracked in Storage analysis.
+                  Auto-probes PATH, npm/pnpm/bun/volta/scoop/WinGet/Homebrew, IDE extensions, and
+                  <code>{{ managedHarnessesRoot || '~/.kompile/harnesses' }}</code>. Specify any custom install or chat folder below to pull its metadata immediately.
                 </p>
               </div>
-              <span class="status-pill" [class.connected]="installedHarnessCount > 0">
-                {{ installedHarnessCount }}/{{ harnesses.length }} installed
-              </span>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <button mat-stroked-button type="button" data-testid="harnesses-probe-btn"
+                  (click)="loadStatus(undefined, true)" [disabled]="loadingStatus || busy">
+                  <mat-icon>travel_explore</mat-icon> Auto-Discover / Probe
+                </button>
+                <span class="status-pill" [class.connected]="installedHarnessCount > 0">
+                  {{ installedHarnessCount }}/{{ harnesses.length }} installed
+                </span>
+              </div>
             </div>
             <p *ngIf="harnessesWarning" class="auth-alert">{{ harnessesWarning }}</p>
             <p *ngIf="!harnesses.length && !loadingStatus" class="known-accounts">
@@ -364,7 +372,8 @@ export interface CliAuthDialogResult {
             </p>
           </div>
 
-          <div class="auth-card harness-card" *ngFor="let h of harnesses; trackBy: trackHarness"
+          <div class="auth-card harness-card" *ngFor="let h of orderedHarnesses; trackBy: trackHarness"
+            [class.focused-harness]="isFocusedHarness(h)"
             [attr.data-testid]="'harness-card-' + h.command">
             <div class="detail-header">
               <div>
@@ -445,7 +454,7 @@ export interface CliAuthDialogResult {
                     [attr.data-testid]="'vendor-paths-save-' + vendorKeyForHarness(h)"
                     (click)="saveVendorPaths(vendorKeyForHarness(h), h.displayName)"
                     [disabled]="busy">
-                    Save Paths
+                    Save &amp; Probe Metadata
                   </button>
                   <button mat-button type="button"
                     *ngIf="h.configuredBinaryPath || h.configuredDataDir"
@@ -789,6 +798,7 @@ export interface CliAuthDialogResult {
     .harness-missing-banner { border-color: rgba(245, 158, 11, 0.6); background: rgba(245, 158, 11, 0.08); }
     .harness-cmd { font-size: 0.8rem; font-weight: 500; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: rgba(127, 127, 127, 0.12); }
     .harness-meta { display: flex; flex-direction: column; gap: 3px; font-size: 0.8rem; color: var(--text-secondary, #6c757d); }
+    .harness-card.focused-harness { border-color: var(--color-primary, #1976d2); box-shadow: 0 0 0 2px rgba(25, 118, 210, 0.22); }
     .harness-meta code { font-size: 0.78rem; word-break: break-all; }
     .harness-output { margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--bg-surface, rgba(127, 127, 127, 0.08)); font-size: 0.75rem; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
     .vendor-paths-details { border-top: 1px solid var(--border-color, #eee); padding-top: 8px; }
@@ -914,6 +924,28 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
     return this.harnesses.filter(h => h.installed).length;
   }
 
+  get focusedHarnessKey(): string {
+    return (this.data?.harness || '').trim().toLowerCase();
+  }
+
+  isFocusedHarness(harness: CliHarnessStatus): boolean {
+    const key = this.focusedHarnessKey;
+    if (!key) return false;
+    const vendor = this.vendorKeyForHarness(harness).toLowerCase();
+    const cmd = (harness.command || '').toLowerCase();
+    const id = (harness.id || '').toLowerCase();
+    return key === vendor || key === cmd || key === id
+      || (key === 'claude-code' && cmd === 'claude')
+      || (key === 'antigravity' && cmd === 'agy');
+  }
+
+  get orderedHarnesses(): CliHarnessStatus[] {
+    if (!this.focusedHarnessKey) return this.harnesses;
+    const matched = this.harnesses.filter(h => this.isFocusedHarness(h));
+    if (!matched.length) return this.harnesses;
+    return [...matched, ...this.harnesses.filter(h => !this.isFocusedHarness(h))];
+  }
+
   get extraVendorChatSources(): VendorChatSourceStatus[] {
     const harnessVendorIds = new Set(this.harnesses.map(h => this.vendorKeyForHarness(h)));
     return this.vendorChatSources.filter(src => !harnessVendorIds.has(src.vendorId));
@@ -922,6 +954,8 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   ngOnInit(): void {
     if (this.data?.tab) {
       this.activeTab = this.data.tab;
+    } else if (this.data?.harness) {
+      this.activeTab = 'harnesses';
     }
     const cached = this.auth.getCachedStatus();
     if (cached?.ok) {
@@ -1507,7 +1541,7 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
         }
         this.changed = true;
         this.notice = res.message || `Saved custom paths for ${label}.`;
-        this.loadStatus();
+        this.loadStatus(undefined, true);
       },
       error: err => {
         this.busy = false;
@@ -1530,7 +1564,7 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
         }
         this.changed = true;
         this.notice = res.message || `Reset custom paths for ${label} to auto-detect.`;
-        this.loadStatus();
+        this.loadStatus(undefined, true);
       },
       error: err => {
         this.busy = false;

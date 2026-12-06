@@ -20,8 +20,8 @@
       "windowsCommand": "irm https://claude.ai/install.ps1 | iex",
       "updateCommand": "claude update",
       "windowsUpdateCommand": "claude update",
-      "binDirs": ["~/.local/bin"],
-      "windowsBinDirs": ["~/.local/bin"],
+      "binDirs": ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin", "~/.volta/bin", "~/.bun/bin"],
+      "windowsBinDirs": ["~/.local/bin", "${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Programs/claude", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin"],
       "loginHint": "claude auth login"
     }
   },
@@ -43,8 +43,8 @@
     "install": {
       "command": "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
       "windowsCommand": "irm https://chatgpt.com/codex/install.ps1 | iex",
-      "binDirs": ["~/.local/bin"],
-      "windowsBinDirs": ["${LOCALAPPDATA}/Programs/OpenAI/Codex/bin"],
+      "binDirs": ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin", "~/.local/share/pnpm", "~/.volta/bin", "~/.bun/bin", "~/.cargo/bin", "/Applications/Codex.app/Contents/Resources"],
+      "windowsBinDirs": ["${LOCALAPPDATA}/Programs/OpenAI/Codex/bin", "${LOCALAPPDATA}/Programs/OpenAI/Codex", "${LOCALAPPDATA}/Programs/codex", "${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin", "~/.cargo/bin", "~/.local/bin"],
       "environment": {"CODEX_NON_INTERACTIVE": "1"},
       "loginHint": "codex login"
     }
@@ -69,8 +69,8 @@
       "windowsCommand": "npm install -g @google/gemini-cli",
       "updateCommand": "npm install -g @google/gemini-cli@latest",
       "windowsUpdateCommand": "npm install -g @google/gemini-cli@latest",
-      "binDirs": ["~/.local/bin", "~/.npm-global/bin"],
-      "windowsBinDirs": ["${APPDATA}/npm"],
+      "binDirs": ["~/.local/bin", "~/.npm-global/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.volta/bin", "~/.bun/bin"],
+      "windowsBinDirs": ["${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin", "~/.local/bin"],
       "loginHint": "gemini"
     }
   },
@@ -122,8 +122,8 @@
     "install": {
       "command": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
       "windowsCommand": "irm https://antigravity.google/cli/install.ps1 | iex",
-      "binDirs": ["~/.local/bin"],
-      "windowsBinDirs": ["${LOCALAPPDATA}/agy/bin"],
+      "binDirs": ["~/.local/bin", "~/.antigravity/bin", "/Applications/Antigravity.app/Contents/Resources/app/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"],
+      "windowsBinDirs": ["${LOCALAPPDATA}/agy/bin", "${LOCALAPPDATA}/Programs/Antigravity/bin", "${LOCALAPPDATA}/Programs/Antigravity/resources/app/bin", "${LOCALAPPDATA}/Programs/Antigravity", "${APPDATA}/npm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.antigravity/bin", "~/.local/bin"],
       "loginHint": "kompile auth login agy"
     }
   },
@@ -147,8 +147,8 @@
       "windowsCommand": "npm install -g @earendil-works/pi-coding-agent",
       "updateCommand": "npm install -g @earendil-works/pi-coding-agent@latest",
       "windowsUpdateCommand": "npm install -g @earendil-works/pi-coding-agent@latest",
-      "binDirs": ["~/.local/bin", "~/.npm-global/bin"],
-      "windowsBinDirs": ["${APPDATA}/npm"],
+      "binDirs": ["~/.local/bin", "~/.npm-global/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.volta/bin", "~/.bun/bin"],
+      "windowsBinDirs": ["${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin", "~/.local/bin"],
       "loginHint": "pi"
     }
   }

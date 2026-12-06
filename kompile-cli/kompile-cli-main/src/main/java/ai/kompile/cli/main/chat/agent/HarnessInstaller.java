@@ -33,16 +33,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.stream.Stream;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -702,13 +705,36 @@ public final class HarnessInstaller {
         }
         Path p = configured.get();
         File asFile = p.toFile();
-        if (asFile.isFile() && asFile.canExecute()) {
+        if (asFile.isFile() && isRunnableBinary(asFile, asFile.getName(), windows)) {
             return asFile.getAbsolutePath();
         }
         if (Files.isDirectory(p)) {
-            return findBinary(agent.getCommand(), List.of(p, p.resolve("bin")), windows);
+            return findBinary(agent.getCommand(), expandConfiguredInstallRoot(p), windows);
         }
         return null;
+    }
+
+    /**
+     * When the user points at an install root (e.g. {@code C:\Users\you\AppData\Local\Programs\Antigravity},
+     * an IDE extension dir, or a macOS {@code .app} bundle), check common nested bin folders too.
+     */
+    static List<Path> expandConfiguredInstallRoot(Path root) {
+        Set<Path> dirs = new LinkedHashSet<>();
+        dirs.add(root);
+        dirs.add(root.resolve("bin"));
+        dirs.add(root.resolve("resources").resolve("app").resolve("bin"));
+        dirs.add(root.resolve("Contents").resolve("Resources").resolve("app").resolve("bin"));
+        dirs.add(root.resolve("Contents").resolve("Resources"));
+        // IDE extension layout: <ext>/bin/<os-arch>/<binary> (e.g. openai.chatgpt-*/bin/windows-x86_64/codex.exe)
+        Path bin = root.resolve("bin");
+        if (Files.isDirectory(bin)) {
+            try (Stream<Path> sub = Files.list(bin)) {
+                sub.filter(Files::isDirectory).limit(16).forEach(dirs::add);
+            } catch (IOException ignored) {
+                // Best effort
+            }
+        }
+        return new ArrayList<>(dirs);
     }
 
     /**
@@ -750,13 +776,114 @@ public final class HarnessInstaller {
     }
 
     private static String findInVendorInstallDirs(AgentProvider agent, boolean windows) {
-        if (agent == null || agent.getInstall() == null || agent.getCommand() == null) {
+        if (agent == null || agent.getCommand() == null) {
             return null;
         }
-        return findBinary(agent.getCommand(),
-                binDirs(agent.getInstall().binDirsFor(windows), System.getenv(),
-                        System.getProperty("user.home")),
-                windows);
+        Map<String, String> env = System.getenv();
+        String home = System.getProperty("user.home");
+        List<Path> dirs = new ArrayList<>();
+        if (agent.getInstall() != null) {
+            dirs.addAll(binDirs(agent.getInstall().binDirsFor(windows), env, home));
+        }
+        dirs.addAll(discoverDynamicInstallDirs(agent.getCommand(), env, home, windows));
+        return findBinary(agent.getCommand(), dirs, windows);
+    }
+
+    /**
+     * Probe real host package-manager and IDE-extension install directories that cannot be expressed
+     * as fixed paths (e.g. NVM/FNM versioned node bins and VS Code / Cursor / Windsurf / Antigravity
+     * extension-bundled Codex binaries).
+     */
+    static List<Path> discoverDynamicInstallDirs(String command, Map<String, String> env, String home, boolean windows) {
+        Set<Path> out = new LinkedHashSet<>();
+        if (home == null || home.isBlank()) {
+            return List.of();
+        }
+        Path homePath = Path.of(home);
+        String cmd = command == null ? "" : command.trim().toLowerCase(Locale.ROOT);
+
+        // 1. Versioned Node managers (nvm / fnm) — common for codex, gemini, pi, opencode, claude.
+        Path nvmVersions = homePath.resolve(".nvm").resolve("versions").resolve("node");
+        addVersionedSubdirs(nvmVersions, "bin", out);
+        String appData = env == null ? null : env.get("APPDATA");
+        if (windows && appData != null && !appData.isBlank()) {
+            addVersionedSubdirs(Path.of(appData, "nvm"), null, out);
+        }
+        String localAppData = env == null ? null : env.get("LOCALAPPDATA");
+        if (localAppData != null && !localAppData.isBlank()) {
+            addVersionedSubdirs(Path.of(localAppData, "fnm_multishells"), windows ? null : "bin", out);
+        }
+        addVersionedSubdirs(homePath.resolve(".fnm").resolve("node-versions"),
+                windows ? "installation" : "installation/bin", out);
+
+        // 2. IDE extension-bundled OpenAI Codex binary (VS Code / Cursor / Windsurf / Antigravity).
+        if ("codex".equals(cmd)) {
+            List<Path> extensionRoots = List.of(
+                    homePath.resolve(".vscode").resolve("extensions"),
+                    homePath.resolve(".vscode-insiders").resolve("extensions"),
+                    homePath.resolve(".cursor").resolve("extensions"),
+                    homePath.resolve(".windsurf").resolve("extensions"),
+                    homePath.resolve(".antigravity").resolve("extensions"));
+            for (Path extRoot : extensionRoots) {
+                if (!Files.isDirectory(extRoot)) {
+                    continue;
+                }
+                try (Stream<Path> exts = Files.list(extRoot)) {
+                    exts.filter(Files::isDirectory)
+                            .filter(d -> {
+                                String n = d.getFileName().toString().toLowerCase(Locale.ROOT);
+                                return n.startsWith("openai.chatgpt") || n.contains("codex");
+                            })
+                            .sorted(Comparator.reverseOrder())
+                            .limit(4)
+                            .forEach(ext -> {
+                                Path bin = ext.resolve("bin");
+                                if (Files.isDirectory(bin)) {
+                                    out.add(bin);
+                                    try (Stream<Path> archDirs = Files.list(bin)) {
+                                        archDirs.filter(Files::isDirectory).limit(8).forEach(out::add);
+                                    } catch (IOException ignored) {
+                                        // Best effort
+                                    }
+                                }
+                            });
+                } catch (IOException ignored) {
+                    // Best effort
+                }
+            }
+        }
+
+        // 3. Antigravity app install locations on Windows/macOS/Linux.
+        if ("agy".equals(cmd)) {
+            if (windows && localAppData != null && !localAppData.isBlank()) {
+                out.add(Path.of(localAppData, "Programs", "Antigravity", "resources", "app", "bin"));
+                out.add(Path.of(localAppData, "Programs", "Antigravity", "bin"));
+                out.add(Path.of(localAppData, "Programs", "Antigravity"));
+            }
+            out.add(homePath.resolve(".antigravity").resolve("bin"));
+            out.add(homePath.resolve(".gemini").resolve("antigravity-cli").resolve("bin"));
+        }
+        return new ArrayList<>(out);
+    }
+
+    private static void addVersionedSubdirs(Path parent, String childRelative, Set<Path> out) {
+        if (parent == null || !Files.isDirectory(parent)) {
+            return;
+        }
+        try (Stream<Path> entries = Files.list(parent)) {
+            entries.filter(Files::isDirectory)
+                    .sorted(Comparator.reverseOrder())
+                    .limit(6)
+                    .forEach(dir -> {
+                        Path target = (childRelative == null || childRelative.isBlank())
+                                ? dir : dir.resolve(childRelative);
+                        if (Files.isDirectory(target)) {
+                            out.add(target);
+                        }
+                    });
+        } catch (IOException ignored) {
+            // Best effort
+        }
     }
 
     /** Whether {@code binaryPath} (or its resolved symlink target) resides inside {@code managedRoot}. */
@@ -886,7 +1013,7 @@ public final class HarnessInstaller {
         for (Path directory : directories) {
             for (String name : names) {
                 File candidate = directory.resolve(name).toFile();
-                if (candidate.isFile() && candidate.canExecute()) {
+                if (isRunnableBinary(candidate, name, windows)) {
                     return candidate.getAbsolutePath();
                 }
             }
@@ -894,9 +1021,24 @@ public final class HarnessInstaller {
         return null;
     }
 
+    private static boolean isRunnableBinary(File candidate, String name, boolean windows) {
+        if (candidate == null || !candidate.isFile()) {
+            return false;
+        }
+        if (candidate.canExecute()) {
+            return true;
+        }
+        if (!windows || name == null) {
+            return false;
+        }
+        String lower = name.toLowerCase(Locale.ROOT);
+        return (lower.endsWith(".exe") || lower.endsWith(".cmd") || lower.endsWith(".bat") || lower.endsWith(".ps1"))
+                && candidate.canRead();
+    }
+
     private static List<String> binaryFileNames(String command, boolean windows) {
         return windows
-                ? List.of(command + ".exe", command + ".cmd", command + ".bat", command)
+                ? List.of(command + ".exe", command + ".cmd", command + ".bat", command + ".ps1", command)
                 : List.of(command);
     }
 

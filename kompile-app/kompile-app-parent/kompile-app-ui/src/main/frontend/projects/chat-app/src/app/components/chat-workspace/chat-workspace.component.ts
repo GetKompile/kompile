@@ -261,11 +261,26 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                     <span class="source-dot" [style.background]="sourceDotColor(folder.source)"></span>
                     <span class="source-label">{{ folder.name }}</span>
                     <span class="source-count">{{ folder.loading ? '…' : nativeChats(folder).length + (titleSearch.trim() ? ' / ' + folder.chats.length : '') }}</span>
+                    <button mat-icon-button type="button" class="vendor-config-btn"
+                      (click)="$event.stopPropagation(); $event.preventDefault(); openCliAuth(undefined, 'harnesses', folder.source)"
+                      [attr.data-testid]="'vendor-config-btn-' + folder.source"
+                      [attr.aria-label]="'Locate or configure ' + folder.name + ' install and chat path'"
+                      [title]="'Locate ' + folder.name + ' install or chat directory & pull metadata'">
+                      <mat-icon>tune</mat-icon>
+                    </button>
                     <span class="sr-only" *ngIf="folder.loading"> — Loading chats…</span>
                   </summary>
                   <p *ngIf="folder.loading" class="status-note" role="status">Loading {{ folder.name }} chats…</p>
                   <p *ngIf="folder.error" role="alert">{{ folder.error }}</p>
-                  <small class="empty-folder-note" *ngIf="!folder.loading && !nativeChats(folder).length && !folder.error" role="status">{{ titleSearch.trim() ? 'No matching chat titles.' : 'No chats for this project.' }}</small>
+                  <button *ngIf="!folder.loading && !nativeChats(folder).length && !titleSearch.trim()"
+                    mat-stroked-button type="button" class="empty-vendor-configure-btn"
+                    [attr.data-testid]="'empty-vendor-configure-' + folder.source"
+                    (click)="openCliAuth(undefined, 'harnesses', folder.source)"
+                    [title]="'Specify ' + folder.name + ' install location or chat data folder to probe and pull chats'">
+                    <mat-icon>folder_open</mat-icon>
+                    <span>Locate {{ folder.name }} install / pull chats…</span>
+                  </button>
+                  <small class="empty-folder-note" *ngIf="!folder.loading && !nativeChats(folder).length && !folder.error && titleSearch.trim()" role="status">No matching chat titles.</small>
                   <button mat-button type="button" class="chat native-chat" *ngFor="let chat of nativeChats(folder); trackBy: trackNativeChat"
                     [disabled]="saving" (click)="openNative(folder, chat)" [title]="chat.title || chat.sessionId">
                     <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
@@ -542,6 +557,15 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
     .project-header-actions { display:flex; align-items:center; gap:0; flex-shrink:0; }
     .project-remove-btn { opacity:0.45; }
     .project-header:hover .project-remove-btn, .project-remove-btn:focus-visible { opacity:1; }
+    .vendor-config-btn { width:24px !important; height:24px !important; padding:2px !important; opacity:0.65; flex-shrink:0; }
+    .vendor-config-btn mat-icon { font-size:15px; width:15px; height:15px; }
+    .vendor-config-btn:hover, .vendor-config-btn:focus-visible { opacity:1; }
+    .empty-vendor-configure-btn {
+      width:calc(100% - 8px); margin:4px; justify-content:flex-start; gap:6px;
+      font-size:0.74rem; line-height:1.25; padding:4px 8px !important; min-height:28px !important;
+      white-space:normal; text-align:left;
+    }
+    .empty-vendor-configure-btn mat-icon { font-size:15px; width:15px; height:15px; flex-shrink:0; }
     .project-body {
       padding:2px 6px 6px; border-top:1px solid var(--border-color, #dee2e6);
       background:var(--bg-surface, #fff);
@@ -659,9 +683,13 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   get terminalDirectory(): string {
     return this.opened.find(item => item.chat.id === this.activeId)?.project.workingDirectory || this.parentDirectory;
   }
-  openCliAuth(provider?: string, tab?: CliAuthDialogTab): void {
+  openCliAuth(provider?: string, tab?: CliAuthDialogTab, harness?: string): void {
     this.dialogs.open<CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult>(CliAuthDialogComponent, {
-      data: { provider: provider?.trim() || undefined, tab },
+      data: {
+        provider: provider?.trim() || undefined,
+        tab: tab || (harness ? 'harnesses' : undefined),
+        harness: harness?.trim() || undefined
+      },
       width: '780px',
       maxWidth: '95vw'
     }).afterClosed().subscribe(result => {
