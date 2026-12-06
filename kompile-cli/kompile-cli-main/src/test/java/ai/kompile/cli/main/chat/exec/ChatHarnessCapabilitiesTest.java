@@ -122,6 +122,15 @@ class ChatHarnessCapabilitiesTest {
     }
 
     @Test
+    void unconfiguredReportGuidesWebAndCliSetup() {
+        ChatHarnessCapabilities.Report report = ChatHarnessCapabilities.inspect(tempDir, (ChatConfig) null);
+
+        assertFalse(report.available());
+        assertTrue(report.status().contains("Accounts & Sign-In"), report.status());
+        assertTrue(report.status().contains("kompile chat --setup"), report.status());
+    }
+
+    @Test
     void refusesRecursiveKompileServerConfiguration() {
         ChatConfig config = new ChatConfig(
                 "kompile", null, null, "http://localhost:8081");

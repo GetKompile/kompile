@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.ChatWorkspaceStore;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.common.routing.KompileService;
@@ -424,6 +425,17 @@ public class ChatCommand implements Callable<Integer> {
         return UUID.randomUUID().toString();
     }
 
+    record SessionTransition(boolean continueLoop, String nextSessionId, boolean resumeNext) {
+        static SessionTransition stop() { return new SessionTransition(false, null, false); }
+        static SessionTransition fresh() { return new SessionTransition(true, null, false); }
+        static SessionTransition resume(String sessionId) { return new SessionTransition(true, sessionId, true); }
+    }
+
+    @FunctionalInterface
+    interface StandardSessionTransitionRunner {
+        SessionTransition run(String transcriptUuid, boolean resume) throws Exception;
+    }
+
     /**
      * Runs consecutive standard-chat transcripts without returning from the CLI command.
      * A runner result of {@code true} is the /clear signal; the next iteration receives
@@ -431,17 +443,30 @@ public class ChatCommand implements Callable<Integer> {
      */
     static String runStandardSessionLoop(String initialTranscriptUuid, boolean resume,
                                          StandardSessionRunner runner) throws Exception {
+        return runStandardSessionLoopWithTransitions(initialTranscriptUuid, resume,
+                (uuid, r) -> runner.run(uuid, r) ? SessionTransition.fresh() : SessionTransition.stop());
+    }
+
+    static String runStandardSessionLoopWithTransitions(
+            String initialTranscriptUuid, boolean resume,
+            StandardSessionTransitionRunner runner) throws Exception {
         String currentTranscriptUuid = initialTranscriptUuid;
         boolean currentResume = resume;
         while (true) {
-            if (!runner.run(currentTranscriptUuid, currentResume)) {
+            SessionTransition next = runner.run(currentTranscriptUuid, currentResume);
+            if (next == null || !next.continueLoop()) {
                 return currentTranscriptUuid;
             }
-            String previousTranscriptUuid = currentTranscriptUuid;
-            do {
-                currentTranscriptUuid = newTranscriptUuid();
-            } while (currentTranscriptUuid.equals(previousTranscriptUuid));
-            currentResume = false;
+            if (next.nextSessionId() != null && !next.nextSessionId().isBlank()) {
+                currentTranscriptUuid = next.nextSessionId().strip();
+                currentResume = next.resumeNext();
+            } else {
+                String previousTranscriptUuid = currentTranscriptUuid;
+                do {
+                    currentTranscriptUuid = newTranscriptUuid();
+                } while (currentTranscriptUuid.equals(previousTranscriptUuid));
+                currentResume = false;
+            }
         }
     }
 
@@ -1519,7 +1544,45 @@ public class ChatCommand implements Callable<Integer> {
                 : ChatConfig.loadOrFromEnv(effectiveWorkingDirectory());
         if ("passthrough".equalsIgnoreCase(mode)) return configFromExplicitRoute();
         if (config != null && "standard".equalsIgnoreCase(mode)) config.setChatMode("standard");
+        if (config == null && id != null && !id.isBlank()) {
+            ChatConfig nativeFallback = resolveNativeWorkspaceFallback(effectiveWorkingDirectory(), id);
+            if (nativeFallback != null) return nativeFallback;
+        }
         return config;
+    }
+
+    /**
+     * When a workspace chat references an external vendor session (for example Antigravity {@code agy}
+     * or Codex) and no standard Kompile chat config has been created yet, fall back to managed
+     * passthrough on that vendor's CLI if it is installed and headless-capable.
+     */
+    static ChatConfig resolveNativeWorkspaceFallback(Path workDir, String sessionId) {
+        return resolveNativeWorkspaceFallback(workDir, sessionId, new ChatWorkspaceStore());
+    }
+
+    static ChatConfig resolveNativeWorkspaceFallback(Path workDir, String sessionId, ChatWorkspaceStore store) {
+        if (workDir == null || sessionId == null || sessionId.isBlank() || store == null) {
+            return null;
+        }
+        try {
+            ChatWorkspaceStore.Chat wsChat = store.findChat(workDir, sessionId);
+            if (wsChat == null || wsChat.nativeSource() == null) {
+                return null;
+            }
+            String nativeFramework = ChatWorkspaceStore.nativeFramework(wsChat.nativeSource());
+            if (nativeFramework == null
+                    || !SubprocessAgentRunner.supportsHeadless(nativeFramework)
+                    || SubprocessAgentRunner.resolveAgentBinary(nativeFramework) == null) {
+                return null;
+            }
+            ChatConfig fallback = new ChatConfig(null, null, null, null);
+            fallback.setChatMode("passthrough");
+            fallback.setPassthroughAgent(nativeFramework);
+            fallback.setPassthroughManaged(true);
+            return fallback;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     ChatConfig configFromExplicitRoute() {
@@ -1742,7 +1805,7 @@ public class ChatCommand implements Callable<Integer> {
             client.initialize();
             client.notifyInitialized();
 
-            sessionId = runStandardSessionLoop(sessionId, isResume,
+            sessionId = runStandardSessionLoopWithTransitions(sessionId, isResume,
                     (currentTranscriptUuid, resumeCurrentTranscript) -> {
                         sessionId = currentTranscriptUuid;
                         activateTranscriptLog(sessionId, resumeCurrentTranscript);
@@ -1768,7 +1831,10 @@ public class ChatCommand implements Callable<Integer> {
                             }
 
                             repl.run();
-                            return repl.isNewConversationRequested();
+                            if (!repl.isNewConversationRequested()) return SessionTransition.stop();
+                            String forked = repl.getForkedConversationSessionId();
+                            return forked != null
+                                    ? SessionTransition.resume(forked) : SessionTransition.fresh();
                         }
                     });
 
@@ -1810,7 +1876,7 @@ public class ChatCommand implements Callable<Integer> {
     private int runLocalLlmMode(ChatConfig config, boolean isResume, String assignedRole) {
         AtomicReference<ChatConfig> currentConfig = new AtomicReference<>(config);
         try {
-            sessionId = runStandardSessionLoop(sessionId, isResume,
+            sessionId = runStandardSessionLoopWithTransitions(sessionId, isResume,
                     (currentTranscriptUuid, resumeCurrentTranscript) -> {
                         sessionId = currentTranscriptUuid;
                         // /clear starts a transcript; the team follows it, its approvals do not.
@@ -1842,13 +1908,16 @@ public class ChatCommand implements Callable<Integer> {
                             }
 
                             repl.run();
-                            boolean clear = repl.isNewConversationRequested();
-                            if (clear) {
+                            boolean transition = repl.isNewConversationRequested();
+                            if (transition) {
                                 // The REPL owns an isolated config: switches never update the launch config.
                                 // Keep its active credentials/settings, but not its transcript or provider session.
                                 currentConfig.set(repl.getChatConfig().copy());
                             }
-                            return clear;
+                            if (!transition) return SessionTransition.stop();
+                            String forked = repl.getForkedConversationSessionId();
+                            return forked != null
+                                    ? SessionTransition.resume(forked) : SessionTransition.fresh();
                         }
                     });
             return 0;

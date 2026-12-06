@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -61,7 +62,12 @@ public class ChatWorkspaceController {
     public record DiscoveredProject(String name, String workingDirectory, String source,
                                     boolean registered, long lastActivityMillis) { }
     public record BrowseEntry(String name, String path, boolean gitRepo) { }
-    public record DirectoryBrowse(String path, String parent, List<BrowseEntry> directories) { }
+    public record DirectoryBrowse(String path, String parent, List<BrowseEntry> directories,
+                                  List<String> roots, String home) {
+        public DirectoryBrowse(String path, String parent, List<BrowseEntry> directories) {
+            this(path, parent, directories, List.of(), null);
+        }
+    }
     public record WorkspaceProject(String id, String name, String workingDirectory,
                                    List<ChatWorkspaceStore.Chat> chats, boolean available) {
         public static WorkspaceProject of(ChatWorkspaceStore.Project project, List<ChatWorkspaceStore.Chat> chats, boolean available) {
@@ -245,10 +251,22 @@ public class ChatWorkspaceController {
         for (var project : store.read().projects()) {
             Path root = Path.of(project.workingDirectory());
             // An offline/removed project must not hide every other project in the workspace.
-            if (!java.nio.file.Files.isDirectory(root) || !root.toRealPath().equals(root)) {
+            if (!Files.isDirectory(root)) {
                 projects.add(WorkspaceProject.of(project, project.chats(), false));
                 continue;
             }
+            Path realRoot;
+            try {
+                realRoot = root.toRealPath();
+            } catch (IOException unavailable) {
+                projects.add(WorkspaceProject.of(project, project.chats(), false));
+                continue;
+            }
+            if (!ChatAdapterSupport.pathsEqual(realRoot.toString(), root)) {
+                projects.add(WorkspaceProject.of(project, project.chats(), false));
+                continue;
+            }
+            root = realRoot;
             var chats = new LinkedHashMap<String, ChatWorkspaceStore.Chat>();
             for (var chat : project.chats()) {
                 if (chat.nativeSource() != null) { chats.put(chat.id(), inKompileChat(root, chat)); continue; }
@@ -396,19 +414,43 @@ public class ChatWorkspaceController {
     }
 
     /** Browse directories on the host so the user can load any local project folder without typing paths. */
+    public DirectoryBrowse browse(String path) {
+        return browse(path, false);
+    }
+
     @GetMapping("/browse")
-    public DirectoryBrowse browse(@RequestParam(required = false) String path) {
+    public DirectoryBrowse browse(
+            @RequestParam(required = false) String path,
+            @RequestParam(required = false, defaultValue = "false") boolean includeHidden) {
         requireWorkspace();
+        return browseDirectory(path, includeHidden);
+    }
+
+    /**
+     * Shared host directory browser used by workspace folder selection and 3rd-party harness path picking.
+     * Returns host filesystem roots (e.g. Windows drive letters) and the user's home directory alongside
+     * subdirectories so the UI can navigate freely across drives and optional hidden folders.
+     */
+    public static DirectoryBrowse browseDirectory(String path, boolean includeHidden) {
         try {
+            Path homeDir = resolveUserHome();
             Path target;
             if (path == null || path.isBlank()) {
-                Path handoff = WebChatContext.workingDirectory();
-                target = handoff != null && Files.isDirectory(handoff)
-                        ? handoff : Path.of(System.getProperty("user.home", "."));
+                Path handoff = null;
+                try {
+                    handoff = WebChatContext.workingDirectory();
+                } catch (IOException ignored) {
+                }
+                target = handoff != null && Files.isDirectory(handoff) ? handoff : homeDir;
             } else {
-                if (path.length() > 4096 || path.chars().anyMatch(Character::isISOControl))
+                String trimmed = path.trim();
+                if (trimmed.length() > 4096 || trimmed.chars().anyMatch(Character::isISOControl))
                     throw new IllegalArgumentException("Invalid directory path");
-                target = Path.of(path);
+                // Accept bare Windows drive designators like "C:" by normalizing to "C:\".
+                if (trimmed.length() == 2 && Character.isLetter(trimmed.charAt(0)) && trimmed.charAt(1) == ':') {
+                    trimmed = trimmed + "\\";
+                }
+                target = Path.of(trimmed);
                 if (!target.isAbsolute())
                     throw new IllegalArgumentException("Select an absolute directory on the host running Kompile");
             }
@@ -419,7 +461,9 @@ public class ChatWorkspaceController {
             try (DirectoryStream<Path> stream = Files.newDirectoryStream(real)) {
                 for (Path child : stream) {
                     String name = child.getFileName() == null ? "" : child.getFileName().toString();
-                    if (name.isBlank() || name.startsWith(".") || !Files.isDirectory(child)) continue;
+                    if (name.isBlank()) continue;
+                    if (!includeHidden && name.startsWith(".")) continue;
+                    if (!Files.isDirectory(child)) continue;
                     boolean gitRepo = Files.exists(child.resolve(".git"));
                     entries.add(new BrowseEntry(name, child.toString(), gitRepo));
                 }
@@ -429,10 +473,39 @@ public class ChatWorkspaceController {
                 entries = new ArrayList<>(entries.subList(0, MAX_BROWSE_ENTRIES));
             }
             Path parent = real.getParent();
-            return new DirectoryBrowse(real.toString(), parent == null ? null : parent.toString(), List.copyOf(entries));
+            return new DirectoryBrowse(
+                    real.toString(),
+                    parent == null ? null : parent.toString(),
+                    List.copyOf(entries),
+                    listHostRoots(),
+                    homeDir != null ? homeDir.toString() : null);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }
+    }
+
+    private static Path resolveUserHome() {
+        Path raw = Path.of(System.getProperty("user.home", ".")).toAbsolutePath().normalize();
+        try {
+            return Files.isDirectory(raw) ? raw.toRealPath() : raw;
+        } catch (IOException ignored) {
+            return raw;
+        }
+    }
+
+    private static List<String> listHostRoots() {
+        File[] rawRoots = File.listRoots();
+        if (rawRoots == null || rawRoots.length == 0) {
+            return List.of();
+        }
+        List<String> roots = new ArrayList<>(rawRoots.length);
+        for (File root : rawRoots) {
+            if (root != null) {
+                roots.add(root.getPath());
+            }
+        }
+        roots.sort(String.CASE_INSENSITIVE_ORDER);
+        return List.copyOf(roots);
     }
 
     @PostMapping("/projects") public WorkspaceProject addProject(@RequestBody ProjectRequest request) {
@@ -449,13 +522,14 @@ public class ChatWorkspaceController {
     }
 
     @PostMapping("/projects/new")
-    public ChatWorkspaceStore.Project newProject(@RequestBody NewProjectRequest request) {
+    public WorkspaceProject newProject(@RequestBody NewProjectRequest request) {
         requireWorkspace();
         try {
             String parent = request == null ? null : request.parentDirectory();
             if (parent == null || parent.isBlank() || parent.length() > 4096)
                 throw new IllegalArgumentException("Select an absolute parent directory on the host running Kompile");
-            return store.createProject(Path.of(parent), request.name());
+            ChatWorkspaceStore.Project created = store.createProject(Path.of(parent), request.name());
+            return WorkspaceProject.of(created, created.chats(), true);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }

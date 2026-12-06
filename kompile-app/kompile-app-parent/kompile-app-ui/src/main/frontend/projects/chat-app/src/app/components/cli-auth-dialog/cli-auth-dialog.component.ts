@@ -7,10 +7,15 @@ import { CommonModule } from '@angular/common';
 import { Component, Inject, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
-import { MAT_DIALOG_DATA, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
+import { MAT_DIALOG_DATA, MatDialog, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { Subscription } from 'rxjs';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import {
   AuthCredentialInfo,
   AuthLoginFlowSnapshot,
@@ -123,11 +128,51 @@ export interface CliAuthDialogResult {
                 <div>
                   <h4>{{ provider.harnessCommand }} CLI not installed</h4>
                   <p class="known-accounts">
-                    Install this 3rd-party harness under <code>{{ managedHarnessesRoot || '~/.kompile/harnesses' }}</code> to sign in and run locally.
+                    Install this 3rd-party harness under <code>{{ managedHarnessesRoot || '~/.kompile/harnesses' }}</code> or specify an existing install location below.
                   </p>
                 </div>
                 <button mat-stroked-button color="primary" type="button" (click)="openHarnessTab()">
                   Manage Harnesses
+                </button>
+              </div>
+            </div>
+
+            <!-- Direct CLI install location override for CLI-backed providers (e.g. Codex, Claude, Antigravity) -->
+            <div class="auth-card" *ngIf="provider.harnessCommand" data-testid="provider-install-location-card">
+              <div class="detail-header">
+                <div>
+                  <h4>{{ provider.harnessCommand }} CLI Install Location</h4>
+                  <p class="known-accounts" *ngIf="harnessForProvider(provider)?.binaryPath">
+                    Detected: <code>{{ harnessForProvider(provider)!.binaryPath }}</code>
+                  </p>
+                  <p class="known-accounts" *ngIf="!harnessForProvider(provider)?.binaryPath">
+                    Specify the <code>{{ provider.harnessCommand }}</code> executable or bin folder if it is not on PATH (Windows, WSL, npm/pnpm global bin, or custom install).
+                  </p>
+                </div>
+                <button mat-button type="button" (click)="openHarnessTab()">All Harnesses</button>
+              </div>
+              <div class="vendor-inline-input">
+                <input type="text" [name]="'providerHarnessBin_' + provider.id"
+                  [attr.data-testid]="'provider-binary-input-' + vendorKeyForProvider(provider)"
+                  [(ngModel)]="vendorBinaryInputs[vendorKeyForProvider(provider)]"
+                  placeholder="Auto-detect (e.g. C:\\Users\\you\\AppData\\Roaming\\npm or /custom/bin)"
+                  [disabled]="busy">
+                <button mat-stroked-button type="button"
+                  (click)="pickVendorPath(vendorKeyForProvider(provider), 'binary', provider.label)"
+                  [disabled]="busy">
+                  Browse…
+                </button>
+                <button mat-stroked-button color="primary" type="button"
+                  [attr.data-testid]="'provider-binary-save-' + vendorKeyForProvider(provider)"
+                  (click)="saveVendorPaths(vendorKeyForProvider(provider), provider.label)"
+                  [disabled]="busy">
+                  Save Path
+                </button>
+                <button mat-button type="button"
+                  *ngIf="harnessForProvider(provider)?.configuredBinaryPath"
+                  (click)="resetVendorPaths(vendorKeyForProvider(provider), provider.label)"
+                  [disabled]="busy">
+                  Reset
                 </button>
               </div>
             </div>
@@ -359,25 +404,41 @@ export interface CliAuthDialogResult {
               </div>
             </div>
 
-            <details class="vendor-paths-details" [open]="!!(h.configuredBinaryPath || h.configuredDataDir)">
-              <summary>
-                Custom install / chat paths (Windows, WSL, or non-standard location)
+            <div class="vendor-paths-details" data-testid="vendor-paths-section">
+              <div class="vendor-paths-heading">
+                Custom install location &amp; chat paths (Windows, WSL, or non-standard location)
                 <span *ngIf="h.configuredBinaryPath || h.configuredDataDir" class="cred-badge active">Custom</span>
-              </summary>
+              </div>
               <div class="key-fields vendor-paths-form">
                 <label>
-                  CLI executable or bin directory (optional)
-                  <input type="text" [name]="'harnessBin_' + h.command"
-                    [(ngModel)]="vendorBinaryInputs[vendorKeyForHarness(h)]"
-                    placeholder="Auto-detect (e.g. C:\\Users\\you\\AppData\\Roaming\\npm or /custom/bin)"
-                    [disabled]="busy">
+                  CLI install location — executable or bin directory (optional)
+                  <div class="vendor-inline-input">
+                    <input type="text" [name]="'harnessBin_' + h.command"
+                      [attr.data-testid]="'vendor-binary-input-' + vendorKeyForHarness(h)"
+                      [(ngModel)]="vendorBinaryInputs[vendorKeyForHarness(h)]"
+                      placeholder="Auto-detect (e.g. C:\\Users\\you\\AppData\\Roaming\\npm or /custom/bin)"
+                      [disabled]="busy">
+                    <button mat-stroked-button type="button"
+                      (click)="pickVendorPath(vendorKeyForHarness(h), 'binary', h.displayName)"
+                      [disabled]="busy">
+                      Browse…
+                    </button>
+                  </div>
                 </label>
                 <label>
                   Chat data directory (optional)
-                  <input type="text" [name]="'harnessData_' + h.command"
-                    [(ngModel)]="vendorDataInputs[vendorKeyForHarness(h)]"
-                    [placeholder]="h.resolvedDataDir || 'Auto-detect vendor chat store path'"
-                    [disabled]="busy">
+                  <div class="vendor-inline-input">
+                    <input type="text" [name]="'harnessData_' + h.command"
+                      [attr.data-testid]="'vendor-data-input-' + vendorKeyForHarness(h)"
+                      [(ngModel)]="vendorDataInputs[vendorKeyForHarness(h)]"
+                      [placeholder]="h.resolvedDataDir || 'Auto-detect vendor chat store path'"
+                      [disabled]="busy">
+                    <button mat-stroked-button type="button"
+                      (click)="pickVendorPath(vendorKeyForHarness(h), 'data', h.displayName)"
+                      [disabled]="busy">
+                      Browse…
+                    </button>
+                  </div>
                 </label>
                 <div class="step-actions">
                   <button mat-stroked-button color="primary" type="button"
@@ -395,7 +456,7 @@ export interface CliAuthDialogResult {
                   </button>
                 </div>
               </div>
-            </details>
+            </div>
 
             <div class="step-actions">
               <button mat-flat-button color="primary" type="button"
@@ -461,6 +522,11 @@ export interface CliAuthDialogResult {
                     [(ngModel)]="vendorDataInputs[src.vendorId]"
                     [placeholder]="src.resolvedDataDir || 'Custom chat directory path'"
                     [disabled]="busy">
+                  <button mat-stroked-button type="button"
+                    (click)="pickVendorPath(src.vendorId, 'data', src.displayName)"
+                    [disabled]="busy">
+                    Browse…
+                  </button>
                   <button mat-stroked-button color="primary" type="button"
                     [attr.data-testid]="'vendor-paths-save-' + src.vendorId"
                     (click)="saveVendorPaths(src.vendorId, src.displayName)"
@@ -721,7 +787,7 @@ export interface CliAuthDialogResult {
     .harness-meta code { font-size: 0.78rem; word-break: break-all; }
     .harness-output { margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--bg-surface, rgba(127, 127, 127, 0.08)); font-size: 0.75rem; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
     .vendor-paths-details { border-top: 1px solid var(--border-color, #eee); padding-top: 8px; }
-    .vendor-paths-details summary { cursor: pointer; font-size: 0.8rem; font-weight: 500; color: var(--text-secondary, #6c757d); display: flex; align-items: center; gap: 6px; }
+    .vendor-paths-heading { font-size: 0.8rem; font-weight: 600; color: var(--text-secondary, #6c757d); display: flex; align-items: center; gap: 6px; }
     .vendor-paths-form { margin-top: 8px; }
     .vendor-source-row { align-items: stretch; }
     .vendor-source-body { display: flex; flex-direction: column; gap: 6px; width: 100%; }
@@ -823,7 +889,8 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   constructor(
     private readonly auth: HarnessAuthService,
     private readonly dialogRef: MatDialogRef<CliAuthDialogComponent, CliAuthDialogResult>,
-    @Optional() @Inject(MAT_DIALOG_DATA) private readonly data?: CliAuthDialogData
+    @Optional() @Inject(MAT_DIALOG_DATA) private readonly data?: CliAuthDialogData,
+    @Optional() private readonly dialogs?: MatDialog
   ) {}
 
   get llmProviders(): AuthProviderStatus[] {
@@ -1322,6 +1389,51 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   vendorKeyForHarness(harness: CliHarnessStatus): string {
     if (harness.vendorId) return harness.vendorId;
     return harness.command === 'claude' ? 'claude-code' : harness.command;
+  }
+
+  vendorKeyForProvider(provider: AuthProviderStatus): string {
+    const cmd = (provider.harnessCommand || '').trim().toLowerCase();
+    return cmd === 'claude' ? 'claude-code' : cmd;
+  }
+
+  harnessForProvider(provider: AuthProviderStatus): CliHarnessStatus | null {
+    const cmd = (provider.harnessCommand || '').trim().toLowerCase();
+    if (!cmd) return null;
+    return this.harnesses.find(h => (h.command || '').toLowerCase() === cmd) || null;
+  }
+
+  pickVendorPath(vendorId: string, kind: 'binary' | 'data', label?: string): void {
+    if (!this.dialogs || this.busy) return;
+    const current = kind === 'binary'
+      ? (this.vendorBinaryInputs[vendorId] || '')
+      : (this.vendorDataInputs[vendorId] || '');
+    const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          includeHidden: true,
+          initialPath: current.trim() || undefined,
+          title: kind === 'binary'
+            ? `Select ${label || vendorId} Install Directory`
+            : `Select ${label || vendorId} Chat Data Directory`,
+          subtitle: kind === 'binary'
+            ? 'Choose the folder containing the CLI executable (you can also append the exact executable filename after selecting).'
+            : 'Choose the folder where this vendor stores its local chat sessions.',
+          confirmLabel: 'Select Folder'
+        }
+      }
+    );
+    this.subs.add(ref.afterClosed().subscribe(result => {
+      if (!result?.path) return;
+      if (kind === 'binary') {
+        this.vendorBinaryInputs[vendorId] = result.path;
+      } else {
+        this.vendorDataInputs[vendorId] = result.path;
+      }
+    }));
   }
 
   private syncVendorPathInputs(): void {

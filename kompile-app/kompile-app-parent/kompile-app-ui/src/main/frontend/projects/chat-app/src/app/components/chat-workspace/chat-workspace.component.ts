@@ -13,7 +13,8 @@ import { Subscription } from 'rxjs';
 import { MatDialog } from '@angular/material/dialog';
 import { NewChatDialogComponent, NewChatDialogResult } from '../new-chat-dialog/new-chat-dialog.component';
 import { CliTerminalLaunchRequest, CliTerminalView } from '../cli-terminal-console/cli-terminal-console.component';
-import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
+import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuthDialogTab } from '../cli-auth-dialog/cli-auth-dialog.component';
+import { WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult } from '../workspace-folder-dialog/workspace-folder-dialog.component';
 
 /** framework/model are the launch selection; route is where the chat runs now, after any vendor switch. */
 export interface WorkspaceChat { id: string; name: string; framework?: string | null; model?: string | null; nativeSource?: string | null; route?: string | null; }
@@ -97,13 +98,15 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
           <span class="sidebar-title-fallback" *ngIf="!activeProject">Chats</span>
           <div class="sidebar-top-actions">
             <button mat-icon-button type="button" class="sidebar-icon-btn"
-              (click)="projectForm = projectForm === 'existing' ? '' : 'existing'" [disabled]="saving"
-              [attr.aria-expanded]="projectForm === 'existing'" aria-label="Add existing folder"
-              title="Add an existing local project folder"><mat-icon>create_new_folder</mat-icon></button>
+              (click)="openFolderDialog(false)" [disabled]="saving"
+              data-testid="workspace-open-folder-dialog"
+              aria-label="Open or add project folder"
+              title="Browse host folders to add an existing or new project folder"><mat-icon>create_new_folder</mat-icon></button>
             <button mat-icon-button type="button" class="sidebar-icon-btn"
-              (click)="projectForm = projectForm === 'new' ? '' : 'new'" [disabled]="saving"
-              [attr.aria-expanded]="projectForm === 'new'" aria-label="Create new project folder"
-              title="Create a new project folder"><mat-icon>add_box</mat-icon></button>
+              (click)="openFolderDialog(true)" [disabled]="saving"
+              data-testid="workspace-new-folder-dialog"
+              aria-label="Create new project folder"
+              title="Browse host folders and create a new project folder"><mat-icon>add_box</mat-icon></button>
             <a mat-icon-button class="sidebar-icon-btn" routerLink="/single-chat"
               aria-label="Single chat view" title="Switch to single chat view"><mat-icon>chat_bubble_outline</mat-icon></a>
             <button mat-icon-button type="button" class="collapse-sidebar-btn" (click)="sidebarCollapsed = true"
@@ -293,6 +296,12 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       <main>
         <div *ngIf="!opened.length" class="empty">
           <p>Select a chat from the sidebar or click <strong>New chat</strong> to begin.</p>
+          <div class="empty-actions">
+            <button mat-stroked-button color="primary" type="button" (click)="openFolderDialog()" [disabled]="saving"
+              data-testid="empty-open-folder-btn">
+              <mat-icon>create_new_folder</mat-icon> Open / Add Project Folder…
+            </button>
+          </div>
           <div *ngIf="unregisteredDiscoveredProjects.length" class="empty-discovered">
             <p class="empty-discovered-heading">Or open a code folder discovered under <code>~/.kompile</code>:</p>
             <div class="empty-discovered-chips">
@@ -324,6 +333,11 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       <button mat-stroked-button type="button" (click)="openCliAuth()"
         title="Sign in or manage provider credentials through the local Kompile CLI">
         <mat-icon>vpn_key</mat-icon> Accounts &amp; Sign-In
+      </button>
+      <button mat-stroked-button type="button" (click)="openCliAuth(undefined, 'harnesses')"
+        data-testid="workspace-harnesses-btn"
+        title="Configure 3rd-party CLI harness install locations (Codex, Claude, Gemini, Antigravity) and chat store paths">
+        <mat-icon>extension</mat-icon> Harnesses &amp; Paths
       </button>
       <a mat-stroked-button routerLink="/sources"
         title="Browse & search harness sources, external transcripts, TLS peers, and blob stores">
@@ -628,17 +642,57 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   get terminalDirectory(): string {
     return this.opened.find(item => item.chat.id === this.activeId)?.project.workingDirectory || this.parentDirectory;
   }
-  openCliAuth(provider?: string): void {
-    this.dialogs.open<CliAuthDialogComponent, { provider?: string }, CliAuthDialogResult>(CliAuthDialogComponent, {
-      data: { provider: provider?.trim() || undefined },
-      width: '760px',
+  openCliAuth(provider?: string, tab?: CliAuthDialogTab): void {
+    this.dialogs.open<CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult>(CliAuthDialogComponent, {
+      data: { provider: provider?.trim() || undefined, tab },
+      width: '780px',
       maxWidth: '95vw'
     }).afterClosed().subscribe(result => {
       if (!result?.changed) return;
-      this.panes?.forEach(pane => pane.view?.refreshModelCatalog());
+      this.panes?.forEach(pane => {
+        pane.view?.refreshModelCatalog();
+        pane.view?.refreshAgents();
+      });
       this.singleChat?.refreshModelCatalog();
+      this.singleChat?.refreshAgents();
       this.refreshNativeFolders();
     });
+  }
+  openFolderDialog(startNewFolder = false): void {
+    if (!this.enabled || this.saving) return;
+    const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '660px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'workspace',
+          startNewFolder,
+          initialPath: this.directory.trim() || this.parentDirectory || undefined,
+          workspaceUrl: this.url
+        }
+      }
+    );
+    this.subscriptions.add(ref.afterClosed().subscribe(result => {
+      const added = result?.project;
+      if (!added) return;
+      let project: WorkspaceProject = { ...added, available: added.available !== false };
+      const existing = this.projects.find(p => p.id === project.id);
+      if (existing) {
+        existing.chats = project.chats || existing.chats;
+        existing.available = true;
+        project = existing;
+      } else {
+        this.projects = [...this.projects, project];
+      }
+      this.syncNativeProjects();
+      this.directory = '';
+      this.projectForm = '';
+      this.browseResult = null;
+      if (project.chats?.length) this.open(project, project.chats[0]);
+      else this.beginChat(project);
+      this.cdr.markForCheck();
+    }));
   }
   onTerminalCommandExited(view: CliTerminalView): void {
     if (view.action !== 'auth-login' || view.exitCode !== 0) return;
