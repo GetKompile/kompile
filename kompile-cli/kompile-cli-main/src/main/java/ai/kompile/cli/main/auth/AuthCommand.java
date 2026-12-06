@@ -60,6 +60,10 @@ public class AuthCommand implements Callable<Integer> {
             description = "Run an interactive NDJSON login session over stdio for web harness clients.")
     boolean webLogin;
 
+    @Option(names = "--web-worker", hidden = true,
+            description = "Run a persistent pre-warmed NDJSON auth worker over stdio for web harness clients.")
+    boolean webWorker;
+
     @Override
     public Integer call() {
         if (webStatus) {
@@ -70,6 +74,9 @@ public class AuthCommand implements Callable<Integer> {
         }
         if (webLogin) {
             return WebAuthBridge.runWebLogin();
+        }
+        if (webWorker) {
+            return WebAuthBridge.runWebWorker();
         }
         new CommandLine(this).usage(System.out);
         return 0;

@@ -134,10 +134,13 @@ public final class GcService {
                 .register(new CompressArchivesGcTarget())
                 .register(new DirectorySizeGcTarget("models", "models", "Downloaded and staged models"))
                 .register(new DirectorySizeGcTarget("components", "components", "Installed components"))
+                .register(new DirectorySizeGcTarget("harnesses", "harnesses", "Kompile-managed 3rd-party CLI harnesses"))
                 .register(new DirectorySizeGcTarget("native-libs", "native-libs", "Native libraries"))
                 .register(new DirectorySizeGcTarget("code-index", "code-index", "Code index stores"))
                 .register(new DirectorySizeGcTarget("lib", "lib", "Distribution jars"))
                 .register(new DirectorySizeGcTarget("backups", "backups", "Backups"))
-                .register(new DirectorySizeGcTarget("cache", "cache", "Caches, including compiled DSP plans"));
+                .register(new DirectorySizeGcTarget("agent-state", "agent-state", "Agent state and diff index"))
+                .register(new ManagedCachesGcTarget())
+                .register(new ExternalCachesGcTarget());
     }
 }

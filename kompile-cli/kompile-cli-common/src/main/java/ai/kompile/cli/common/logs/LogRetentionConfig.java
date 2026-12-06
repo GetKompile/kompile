@@ -56,8 +56,11 @@ public final class LogRetentionConfig {
     }
 
     public static LogRetentionConfig load() {
-        File file = configFile();
-        if (!file.isFile()) {
+        return load(configFile());
+    }
+
+    public static LogRetentionConfig load(File file) {
+        if (file == null || !file.isFile()) {
             return new LogRetentionConfig();
         }
         try {
@@ -70,7 +73,13 @@ public final class LogRetentionConfig {
     }
 
     public void save() {
-        File file = configFile();
+        save(configFile());
+    }
+
+    public void save(File file) {
+        if (file == null) {
+            return;
+        }
         try {
             File parent = file.getParentFile();
             if (parent != null) {

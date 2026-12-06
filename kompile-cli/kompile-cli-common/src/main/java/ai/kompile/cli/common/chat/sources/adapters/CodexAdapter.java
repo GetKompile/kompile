@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -74,6 +75,15 @@ public class CodexAdapter implements ChatSourceAdapter {
     }
 
     public static Path configuredCodexHome() {
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            if (p.getFileName() != null && "sessions".equalsIgnoreCase(p.getFileName().toString())
+                    && p.getParent() != null) {
+                return p.getParent();
+            }
+            return p;
+        }
         String configured = System.getProperty("kompile.codex.home");
         if (configured == null || configured.isBlank()) {
             configured = System.getenv("CODEX_HOME");
@@ -740,13 +750,7 @@ public class CodexAdapter implements ChatSourceAdapter {
     private static boolean workingDirectoryMatches(
             String sessionDirectory,
             Path workingDirectory) {
-        if (sessionDirectory == null || sessionDirectory.isBlank()) {
-            return false;
-        }
-        String session = sessionDirectory.replace('\\', '/');
-        String requested = workingDirectory.toAbsolutePath().normalize().toString()
-                .replace('\\', '/');
-        return requested.equals(session);
+        return ChatAdapterSupport.pathsEqual(sessionDirectory, workingDirectory);
     }
 
     private static String firstNonBlank(String... values) {

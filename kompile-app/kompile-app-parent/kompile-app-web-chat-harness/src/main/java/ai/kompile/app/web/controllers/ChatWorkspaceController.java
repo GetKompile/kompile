@@ -1,17 +1,28 @@
 package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.ChatWorkspaceStore;
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.io.IOException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -21,29 +32,59 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 @RequestMapping("/api/agents/chat/workspace")
 public class ChatWorkspaceController {
+    private static final int MAX_DISCOVERED_PROJECTS = 200;
+    private static final int MAX_BROWSE_ENTRIES = 250;
+    private static final long REMOTE_TRANSCRIPT_TARGET_TTL_MS = 60_000L;
+    private static final int DEFAULT_TRANSCRIPT_PAGE_LIMIT = 50;
+    private static final int MAX_TRANSCRIPT_PAGE_LIMIT = 500;
+
     private final ChatWorkspaceStore store;
     private final KompileAdapter transcripts;
     private final ChatSourceRegistry sources;
+    private final Path kompileHome;
+    private final Object remoteTranscriptTargetLock = new Object();
+    private volatile long remoteTranscriptTargetCheckedAtMs;
+    private volatile long remoteTranscriptTargetFileMtime = Long.MIN_VALUE;
+    private volatile String remoteTranscriptTarget = "";
     @Autowired private ai.kompile.app.services.agent.ChatHarnessClient harness;
+    @Autowired(required = false) private ai.kompile.app.services.agent.HarnessSourcesWebService sourcesWebService;
     public record SetupRequest(String name, com.fasterxml.jackson.databind.JsonNode selection) { }
     private static final java.util.Map<String, String> NATIVE_FRAMEWORKS = ChatWorkspaceStore.NATIVE_FRAMEWORKS;
-    public record NativeFolder(String source, String name, List<ChatSessionSummary> chats, String error) { }
+    public record NativeFolder(String source, String name, List<ChatSessionSummary> chats, String error,
+                               String resolvedPath, String configuredPath) {
+        public NativeFolder(String source, String name, List<ChatSessionSummary> chats, String error) {
+            this(source, name, chats, error, null, null);
+        }
+    }
     public record NativeRequest(String source, String sessionId) { }
     public record NativeSelection(ChatWorkspaceStore.Project project, ChatWorkspaceStore.Chat chat) { }
+    public record DiscoveredProject(String name, String workingDirectory, String source,
+                                    boolean registered, long lastActivityMillis) { }
+    public record BrowseEntry(String name, String path, boolean gitRepo) { }
+    public record DirectoryBrowse(String path, String parent, List<BrowseEntry> directories) { }
     public record WorkspaceProject(String id, String name, String workingDirectory,
                                    List<ChatWorkspaceStore.Chat> chats, boolean available) {
         public static WorkspaceProject of(ChatWorkspaceStore.Project project, List<ChatWorkspaceStore.Chat> chats, boolean available) {
             return new WorkspaceProject(project.id(), project.name(), project.workingDirectory(), chats, available);
         }
     }
-    public record View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects) { }
+    public record View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects,
+                       List<DiscoveredProject> discoveredProjects) {
+        public View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects) {
+            this(enabled, workingDirectory, projects, List.of());
+        }
+    }
     public record ProjectRequest(String workingDirectory) { }
     public record ChatRequest(String name, String framework, String model) {
         public ChatRequest(String name) { this(name, null, null); }
     }
     public record NewProjectRequest(String parentDirectory, String name) { }
 
-    public record Transcript(String sessionId, List<ChatTurn> turns) { }
+    public record Transcript(String sessionId, List<ChatTurn> turns, int totalTurns, int startIndex, boolean hasMore) {
+        public Transcript(String sessionId, List<ChatTurn> turns) {
+            this(sessionId, turns, turns.size(), 0, false);
+        }
+    }
 
     @Autowired public ChatWorkspaceController() { this(new ChatWorkspaceStore(), new KompileAdapter()); }
     ChatWorkspaceController(ChatWorkspaceStore store) { this(store, new KompileAdapter()); }
@@ -51,9 +92,13 @@ public class ChatWorkspaceController {
         this(store, transcripts, ChatSourceRegistry.getInstance());
     }
     ChatWorkspaceController(ChatWorkspaceStore store, KompileAdapter transcripts, ChatSourceRegistry sources) {
+        this(store, transcripts, sources, KompileHome.homeDirectory().toPath());
+    }
+    ChatWorkspaceController(ChatWorkspaceStore store, KompileAdapter transcripts, ChatSourceRegistry sources, Path kompileHome) {
         this.store = store;
         this.transcripts = transcripts;
         this.sources = sources;
+        this.kompileHome = kompileHome.toAbsolutePath().normalize();
     }
 
     public record NativeSource(String source, String name) { }
@@ -61,8 +106,13 @@ public class ChatWorkspaceController {
     /** Cheap catalog: show folders before any vendor transcript scan completes. */
     @GetMapping("/native-sources") public List<NativeSource> nativeSources() {
         requireWorkspace();
-        return sources.all().stream().filter(a -> NATIVE_FRAMEWORKS.containsKey(a.id()))
-                .map(a -> new NativeSource(a.id(), a.displayName())).toList();
+        var unique = new LinkedHashMap<String, NativeSource>();
+        for (var adapter : sources.all()) {
+            String id = adapter.id();
+            if (id == null || id.equalsIgnoreCase("kompile") || !NATIVE_FRAMEWORKS.containsKey(id)) continue;
+            unique.putIfAbsent(id.toLowerCase(java.util.Locale.ROOT), new NativeSource(id, adapter.displayName()));
+        }
+        return List.copyOf(unique.values());
     }
 
     /** Each vendor is requested independently, so slow stores cannot block other folders. */
@@ -85,23 +135,44 @@ public class ChatWorkspaceController {
             return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
                     "Project folder is unavailable on disk");
         }
+        String configuredPath = ExternalVendorPathsStore.configuredDataDir(adapter.id())
+                .map(Path::toString).orElse(null);
         try {
-            var sessions = adapter.list(directory).stream().filter(s -> belongsToProject(adapter, s, directory)).toList();
-            return new NativeFolder(adapter.id(), adapter.displayName(), sessions, null);
+            boolean authoritative = adapter.isWorkingDirectoryScopeAuthoritative();
+            var sessions = adapter.list(directory).stream()
+                    .filter(s -> !s.sessionId().startsWith("subagent-"))
+                    .filter(s -> authoritative || belongsToProject(adapter, s, directory))
+                    .toList();
+            return new NativeFolder(adapter.id(), adapter.displayName(), sessions, null, null, configuredPath);
         } catch (IOException | RuntimeException unavailable) {
             String message = unavailable.getMessage();
             return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
-                    message == null || message.isBlank() ? "Cannot read vendor chats" : message);
+                    message == null || message.isBlank() ? "Cannot read vendor chats" : message,
+                    null, configuredPath);
         }
     }
 
     private static boolean belongsToProject(ChatSourceAdapter adapter, ChatSessionSummary session, Path directory) {
         if (session.sessionId().startsWith("subagent-")) return false;
         try {
-            Path cwd = session.workingDirectory() == null || session.workingDirectory().isBlank()
-                    ? adapter.resolveWorkingDirectory(session.sessionId()).orElse(null)
-                    : Path.of(session.workingDirectory());
-            return cwd != null && cwd.isAbsolute() && cwd.toRealPath().equals(directory);
+            String rawCwd = session.workingDirectory();
+            Path cwd;
+            if (rawCwd == null || rawCwd.isBlank()) {
+                cwd = adapter.resolveWorkingDirectory(session.sessionId()).orElse(null);
+            } else {
+                String cleaned = ChatAdapterSupport.stripWindowsExtendedPrefix(rawCwd);
+                if (ChatAdapterSupport.pathsEqual(cleaned, directory)) {
+                    return true;
+                }
+                cwd = Path.of(cleaned);
+            }
+            if (cwd == null || !cwd.isAbsolute()) {
+                return false;
+            }
+            if (ChatAdapterSupport.pathsEqual(cwd.toString(), directory)) {
+                return true;
+            }
+            return cwd.toRealPath().equals(directory);
         } catch (IOException | IllegalArgumentException unavailable) {
             // Removed folders and malformed paths in one transcript must not hide the others.
             return false;
@@ -206,7 +277,162 @@ public class ChatWorkspaceController {
             }
             projects.add(WorkspaceProject.of(project, List.copyOf(chats.values()), true));
         }
-        return new View(true, directory.toString(), List.copyOf(projects));
+        return new View(true, directory.toString(), List.copyOf(projects), discoverCodeFolders(projects, sessions));
+    }
+
+    /**
+     * Automatically discovers code folders known under the central {@code ~/.kompile} directory
+     * (indexed codebases under {@code code-index/<project>/metadata.json}, CLI transcript working
+     * directories under {@code conversations/}, and any folders under {@code projects/}).
+     */
+    @GetMapping("/discovered-projects")
+    public List<DiscoveredProject> discoveredProjects() throws IOException {
+        requireWorkspace();
+        var workspaceProjects = store.read().projects().stream()
+                .map(p -> WorkspaceProject.of(p, p.chats(), true)).toList();
+        return discoverCodeFolders(workspaceProjects, transcripts.list());
+    }
+
+    private List<DiscoveredProject> discoverCodeFolders(List<WorkspaceProject> registeredProjects,
+                                                        List<ChatSessionSummary> sessions) {
+        Set<String> registered = new HashSet<>();
+        for (var project : registeredProjects) {
+            registered.add(project.workingDirectory());
+        }
+        var found = new LinkedHashMap<String, DiscoveredProject>();
+
+        // 1. Indexed codebases under ~/.kompile/code-index/*/metadata.json
+        Path codeIndexRoot = kompileHome.resolve("code-index");
+        if (Files.isDirectory(codeIndexRoot)) {
+            var mapper = ai.kompile.cli.common.util.JsonUtils.standardMapper();
+            try (DirectoryStream<Path> dirs = Files.newDirectoryStream(codeIndexRoot)) {
+                for (Path entry : dirs) {
+                    if (!Files.isDirectory(entry)) continue;
+                    Path metaFile = entry.resolve("metadata.json");
+                    if (!Files.isRegularFile(metaFile)) continue;
+                    try {
+                        JsonNode meta = mapper.readTree(metaFile.toFile());
+                        String rootPath = meta.path("rootPath").asText("");
+                        if (rootPath.isBlank()) continue;
+                        Path candidate = Path.of(rootPath);
+                        if (!candidate.isAbsolute() || !Files.isDirectory(candidate)) continue;
+                        Path real = candidate.toRealPath();
+                        String key = real.toString();
+                        String name = meta.path("projectId").asText("");
+                        if (name.isBlank()) {
+                            name = real.getFileName() == null ? key : real.getFileName().toString();
+                        }
+                        long ts = parseTimestampMillis(meta.path("indexedAt").asText(""), metaFile);
+                        mergeDiscovered(found, new DiscoveredProject(name, key, "code-index", registered.contains(key), ts));
+                    } catch (IOException | RuntimeException ignored) {
+                        // A malformed or stale index metadata file must not hide other code folders.
+                    }
+                }
+            } catch (IOException ignored) { }
+        }
+
+        // 2. Working directories recorded in ~/.kompile/conversations/*.txt
+        if (sessions != null) {
+            for (var session : sessions) {
+                if (session.sessionId().startsWith("subagent-")) continue;
+                String cwd = session.workingDirectory();
+                if (cwd == null || cwd.isBlank()) continue;
+                try {
+                    Path candidate = Path.of(cwd);
+                    if (!candidate.isAbsolute() || !Files.isDirectory(candidate)) continue;
+                    Path real = candidate.toRealPath();
+                    String key = real.toString();
+                    String name = real.getFileName() == null ? key : real.getFileName().toString();
+                    mergeDiscovered(found, new DiscoveredProject(
+                            name, key, "conversations", registered.contains(key), session.lastModifiedMillis()));
+                } catch (IOException | IllegalArgumentException ignored) { }
+            }
+        }
+
+        // 3. Direct subdirectories under ~/.kompile/projects/ if present
+        Path projectsDir = kompileHome.resolve("projects");
+        if (Files.isDirectory(projectsDir)) {
+            try (DirectoryStream<Path> dirs = Files.newDirectoryStream(projectsDir)) {
+                for (Path entry : dirs) {
+                    String fileName = entry.getFileName() == null ? "" : entry.getFileName().toString();
+                    if (fileName.isBlank() || fileName.startsWith(".") || !Files.isDirectory(entry)) continue;
+                    try {
+                        Path real = entry.toRealPath();
+                        String key = real.toString();
+                        long ts = Files.getLastModifiedTime(real).toMillis();
+                        mergeDiscovered(found, new DiscoveredProject(
+                                fileName, key, "projects", registered.contains(key), ts));
+                    } catch (IOException ignored) { }
+                }
+            } catch (IOException ignored) { }
+        }
+
+        return found.values().stream()
+                .sorted(Comparator.comparingLong(DiscoveredProject::lastActivityMillis).reversed()
+                        .thenComparing(p -> p.name().toLowerCase(Locale.ROOT)))
+                .limit(MAX_DISCOVERED_PROJECTS)
+                .toList();
+    }
+
+    private static void mergeDiscovered(LinkedHashMap<String, DiscoveredProject> map, DiscoveredProject incoming) {
+        DiscoveredProject existing = map.get(incoming.workingDirectory());
+        if (existing == null) {
+            map.put(incoming.workingDirectory(), incoming);
+            return;
+        }
+        String source = "code-index".equals(existing.source()) ? existing.source() : incoming.source();
+        long latest = Math.max(existing.lastActivityMillis(), incoming.lastActivityMillis());
+        map.put(incoming.workingDirectory(), new DiscoveredProject(
+                existing.name(), existing.workingDirectory(), source, existing.registered() || incoming.registered(), latest));
+    }
+
+    private static long parseTimestampMillis(String iso, Path fallbackFile) {
+        if (iso != null && !iso.isBlank()) {
+            try { return Instant.parse(iso).toEpochMilli(); }
+            catch (Exception ignored) { }
+        }
+        try { return Files.getLastModifiedTime(fallbackFile).toMillis(); }
+        catch (IOException ignored) { return 0L; }
+    }
+
+    /** Browse directories on the host so the user can load any local project folder without typing paths. */
+    @GetMapping("/browse")
+    public DirectoryBrowse browse(@RequestParam(required = false) String path) {
+        requireWorkspace();
+        try {
+            Path target;
+            if (path == null || path.isBlank()) {
+                Path handoff = WebChatContext.workingDirectory();
+                target = handoff != null && Files.isDirectory(handoff)
+                        ? handoff : Path.of(System.getProperty("user.home", "."));
+            } else {
+                if (path.length() > 4096 || path.chars().anyMatch(Character::isISOControl))
+                    throw new IllegalArgumentException("Invalid directory path");
+                target = Path.of(path);
+                if (!target.isAbsolute())
+                    throw new IllegalArgumentException("Select an absolute directory on the host running Kompile");
+            }
+            if (!Files.isDirectory(target))
+                throw new IllegalArgumentException("Directory does not exist: " + target);
+            Path real = target.toRealPath();
+            List<BrowseEntry> entries = new ArrayList<>();
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(real)) {
+                for (Path child : stream) {
+                    String name = child.getFileName() == null ? "" : child.getFileName().toString();
+                    if (name.isBlank() || name.startsWith(".") || !Files.isDirectory(child)) continue;
+                    boolean gitRepo = Files.exists(child.resolve(".git"));
+                    entries.add(new BrowseEntry(name, child.toString(), gitRepo));
+                }
+            }
+            entries.sort(Comparator.comparing(e -> e.name().toLowerCase(Locale.ROOT)));
+            if (entries.size() > MAX_BROWSE_ENTRIES) {
+                entries = new ArrayList<>(entries.subList(0, MAX_BROWSE_ENTRIES));
+            }
+            Path parent = real.getParent();
+            return new DirectoryBrowse(real.toString(), parent == null ? null : parent.toString(), List.copyOf(entries));
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        }
     }
 
     @PostMapping("/projects") public WorkspaceProject addProject(@RequestBody ProjectRequest request) {
@@ -230,6 +456,18 @@ public class ChatWorkspaceController {
             if (parent == null || parent.isBlank() || parent.length() > 4096)
                 throw new IllegalArgumentException("Select an absolute parent directory on the host running Kompile");
             return store.createProject(Path.of(parent), request.name());
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        }
+    }
+
+    @DeleteMapping("/projects/{projectId}")
+    public void removeProject(@PathVariable String projectId) {
+        requireWorkspace();
+        try {
+            if (!store.removeProject(projectId)) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown project");
+            }
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }
@@ -308,9 +546,18 @@ public class ChatWorkspaceController {
         }
     }
 
+    /** Convenience overload returning the full transcript (preserves direct Java caller compatibility). */
+    public Transcript transcript(String workingDirectory, String sessionId) {
+        return transcript(workingDirectory, sessionId, null, null);
+    }
+
     /** The native CLI transcript, not an imported database copy or a browser history fork. */
     @GetMapping("/transcript")
-    public Transcript transcript(@RequestParam String workingDirectory, @RequestParam String sessionId) {
+    public Transcript transcript(
+            @RequestParam String workingDirectory,
+            @RequestParam String sessionId,
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) Integer before) {
         requireWorkspace();
         try {
             Path directory = store.resolveRegisteredDirectory(workingDirectory);
@@ -318,7 +565,7 @@ public class ChatWorkspaceController {
             if (reference != null && reference.nativeSource() != null) {
                 // Once its turns were carried over, the chat's own transcript holds them and every turn since.
                 if (transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId()))
-                    return new Transcript(reference.id(), transcripts.readTurns(reference.id()));
+                    return paginateTranscript(reference.id(), transcripts.readTurns(reference.id()), limit, before);
                 var adapter = nativeAdapter(reference.nativeSource());
                 Path nativeDirectory = adapter.resolveWorkingDirectory(reference.nativeSessionId())
                         .orElseThrow(() -> new IllegalArgumentException("Native session is no longer available")).toRealPath();
@@ -326,17 +573,102 @@ public class ChatWorkspaceController {
                 List<ChatTurn> turns = adapter.readTurns(reference.nativeSessionId());
                 // A chat that took turns in Kompile before carry-over existed holds them only in its own transcript.
                 List<ChatTurn> own = transcripts.carriesOverAny(reference.id()) ? List.of() : transcripts.readTurns(reference.id());
-                if (own.isEmpty()) return new Transcript(reference.id(), turns);
+                if (own.isEmpty()) return paginateTranscript(reference.id(), turns, limit, before);
                 List<ChatTurn> merged = new ArrayList<>(turns);
                 merged.add(new ChatTurn("system", "Turns taken in Kompile chat:"));
                 merged.addAll(own);
-                return new Transcript(reference.id(), merged);
+                return paginateTranscript(reference.id(), merged, limit, before);
             }
             String id = transcripts.resolveSessionId(directory, sessionId);
             if (id.startsWith("subagent-")) throw new IllegalArgumentException("Select a top-level chat session");
-            return new Transcript(id, transcripts.readTurns(id));
+            return paginateTranscript(id, readTurnsWithRemoteFallback(id), limit, before);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        }
+    }
+
+    private static Transcript paginateTranscript(String sessionId, List<ChatTurn> allTurns,
+                                                 Integer limit, Integer before) {
+        int total = allTurns.size();
+        if (limit == null && before == null) {
+            return new Transcript(sessionId, allTurns, total, 0, false);
+        }
+        if (limit != null && limit < 1) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        if (before != null && before < 0) {
+            throw new IllegalArgumentException("before must be non-negative");
+        }
+        int end = before == null ? total : Math.min(before, total);
+        int pageSize = limit == null ? DEFAULT_TRANSCRIPT_PAGE_LIMIT : Math.min(limit, MAX_TRANSCRIPT_PAGE_LIMIT);
+        int start = Math.max(0, end - pageSize);
+        List<ChatTurn> page = start >= end ? List.of() : List.copyOf(allTurns.subList(start, end));
+        return new Transcript(sessionId, page, total, start, start > 0);
+    }
+
+    private List<ChatTurn> readTurnsWithRemoteFallback(String id) throws IOException {
+        List<ChatTurn> local = transcripts.readTurns(id);
+        if (!local.isEmpty() || sourcesWebService == null) {
+            return local;
+        }
+        try {
+            String remoteSource = resolveRemoteTranscriptSource();
+            if (remoteSource.isEmpty()) {
+                return local;
+            }
+            var item = sourcesWebService.readItem(remoteSource, "transcripts", id + ".txt", 1, 20000);
+            String content = item.path("content").asText("");
+            if (content.isEmpty()) {
+                return local;
+            }
+            Path tmp = java.nio.file.Files.createTempFile("kompile-remote-transcript-", ".txt");
+            try {
+                java.nio.file.Files.writeString(tmp, content);
+                return ai.kompile.cli.common.chat.sources.KompileTranscriptFormat.readTurns(tmp);
+            } finally {
+                java.nio.file.Files.deleteIfExists(tmp);
+            }
+        } catch (Exception ignored) {
+            return local;
+        }
+    }
+
+    private String resolveRemoteTranscriptSource() {
+        Path sourcesConfig = kompileHome.resolve("config").resolve("sources.json");
+        if (!Files.isRegularFile(sourcesConfig)) {
+            remoteTranscriptTarget = "";
+            remoteTranscriptTargetFileMtime = -1L;
+            remoteTranscriptTargetCheckedAtMs = System.currentTimeMillis();
+            return "";
+        }
+        long fileMtime;
+        try {
+            fileMtime = Files.getLastModifiedTime(sourcesConfig).toMillis();
+        } catch (IOException ignored) {
+            fileMtime = -1L;
+        }
+        long now = System.currentTimeMillis();
+        if (fileMtime == remoteTranscriptTargetFileMtime
+                && now - remoteTranscriptTargetCheckedAtMs < REMOTE_TRANSCRIPT_TARGET_TTL_MS) {
+            return remoteTranscriptTarget;
+        }
+        synchronized (remoteTranscriptTargetLock) {
+            now = System.currentTimeMillis();
+            if (fileMtime == remoteTranscriptTargetFileMtime
+                    && now - remoteTranscriptTargetCheckedAtMs < REMOTE_TRANSCRIPT_TARGET_TTL_MS) {
+                return remoteTranscriptTarget;
+            }
+            String resolved = "";
+            try {
+                var status = sourcesWebService.status();
+                resolved = status.path("defaultWriteTargets").path("transcripts").asText("").trim();
+            } catch (Exception ignored) {
+                resolved = "";
+            }
+            remoteTranscriptTarget = resolved;
+            remoteTranscriptTargetFileMtime = fileMtime;
+            remoteTranscriptTargetCheckedAtMs = System.currentTimeMillis();
+            return resolved;
         }
     }
 

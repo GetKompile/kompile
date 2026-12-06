@@ -58,17 +58,37 @@ public final class TempFilesGcTarget implements GcTarget {
         Path conversations = options.conversationsDirectory();
         for (Path entry : list(conversations)) {
             String name = entry.getFileName().toString();
-            if (name.startsWith(".metrics-") && name.endsWith(".tmp")
-                    && Files.isRegularFile(entry, NOFOLLOW_LINKS)) {
+            boolean staleConvTmp = (name.startsWith(".metrics-") && name.endsWith(".tmp"))
+                    || name.startsWith(".search-index.db.gc-rebuild-")
+                    || name.startsWith(".search-index.db.gc-backup-");
+            if (staleConvTmp && Files.isRegularFile(entry, NOFOLLOW_LINKS)) {
                 long[] st = GcFiles.stats(entry);
                 scanned += st[0];
                 if (st[1] < cutoff) candidates.add(entry);
             }
         }
         for (Path entry : list(options.getKompileHome().resolve("tmp"))) {
+            String name = entry.getFileName().toString();
+            if (SessionTmpPaths.TOMCAT_DIR_NAME.equals(name) && Files.isDirectory(entry, NOFOLLOW_LINKS)) {
+                for (Path child : list(entry)) {
+                    if (Files.isSymbolicLink(child)) continue;
+                    String childName = child.getFileName().toString();
+                    long[] st = GcFiles.stats(child);
+                    scanned += st[0];
+                    long pid = SessionTmpPaths.parseTomcatDirPid(childName);
+                    if (pid > 0L) {
+                        if (!SessionTmpPaths.isLiveTomcatPidDir(childName)) {
+                            candidates.add(child);
+                        }
+                    } else if (!protectedName(childName) && st[1] < cutoff) {
+                        candidates.add(child);
+                    }
+                }
+                continue;
+            }
             long[] st = GcFiles.stats(entry);
             scanned += st[0];
-            if (!protectedName(entry.getFileName().toString()) && st[1] < cutoff) candidates.add(entry);
+            if (!protectedName(name) && st[1] < cutoff) candidates.add(entry);
         }
         // Abandoned atomic-save temporaries left behind by killed SessionRegistry writers.
         for (Path entry : list(options.getKompileHome().resolve("sessions"))) {
@@ -86,6 +106,15 @@ public final class TempFilesGcTarget implements GcTarget {
             long[] st = GcFiles.stats(entry);
             scanned += st[0];
             if (st[1] < truncatedCutoff) candidates.add(entry);
+        }
+        // Orphaned web-chat attachment staging directories under run/ left behind after abnormal exits.
+        for (Path entry : list(options.getKompileHome().resolve("run"))) {
+            String name = entry.getFileName().toString();
+            if (name.startsWith("web-chat-attachment-") && Files.isDirectory(entry, NOFOLLOW_LINKS)) {
+                long[] st = GcFiles.stats(entry);
+                scanned += st[0];
+                if (st[1] < cutoff) candidates.add(entry);
+            }
         }
 
         long reclaimed = 0;

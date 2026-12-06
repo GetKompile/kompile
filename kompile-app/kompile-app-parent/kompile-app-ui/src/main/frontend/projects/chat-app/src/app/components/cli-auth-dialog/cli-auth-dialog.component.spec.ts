@@ -77,6 +77,45 @@ describe('CliAuthDialogComponent', () => {
         hasRestApiToken: true,
         vaultPathExists: true
       }
+    ],
+    managedHarnessesRoot: '/home/user/.kompile/harnesses',
+    harnesses: [
+      {
+        id: 'claude-cli',
+        name: 'claude-cli',
+        displayName: 'Claude Code',
+        command: 'claude',
+        description: 'Anthropic Claude Code CLI',
+        installed: true,
+        managedByKompile: true,
+        installLocation: 'kompile-managed',
+        binaryPath: '/home/user/.kompile/harnesses/claude-cli/bin/claude',
+        managedDir: '/home/user/.kompile/harnesses/claude-cli',
+        sizeBytes: 4096,
+        sizeFormatted: '4.0 KiB',
+        version: '1.0.42',
+        loginHint: 'claude auth login',
+        canInstall: true,
+        canUpdate: true,
+        canUninstall: true
+      },
+      {
+        id: 'gemini-cli',
+        name: 'gemini-cli',
+        displayName: 'Gemini',
+        command: 'gemini',
+        description: 'Google Gemini CLI',
+        installed: false,
+        managedByKompile: false,
+        installLocation: 'not-installed',
+        managedDir: '/home/user/.kompile/harnesses/gemini-cli',
+        sizeBytes: 0,
+        sizeFormatted: '0 B',
+        loginHint: 'gemini',
+        canInstall: true,
+        canUpdate: false,
+        canUninstall: false
+      }
     ]
   };
 
@@ -205,6 +244,74 @@ describe('CliAuthDialogComponent', () => {
     expect(removeReq.request.method).toBe('POST');
     expect(removeReq.request.body).toEqual({ sourceType: 'ODATA', name: 'prod-odata' });
     removeReq.flush({ ok: true, removed: true });
+    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+  });
+
+  it('detects missing vs installed 3rd-party harnesses and supports install, update, and uninstall', () => {
+    expect(component.harnesses.length).toBe(2);
+    expect(component.installedHarnessCount).toBe(1);
+
+    component.setTab('harnesses');
+    fixture.detectChanges();
+
+    const host: HTMLElement = fixture.nativeElement;
+    expect(host.querySelector('[data-testid="harnesses-panel"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="harness-install-gemini"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="harness-update-claude"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="harness-uninstall-claude"]')).toBeTruthy();
+
+    // Install missing harness (gemini)
+    component.installHarness(component.harnesses[1], false);
+    const installReq = http.expectOne('/api/agents/chat/auth/harnesses/install');
+    expect(installReq.request.method).toBe('POST');
+    expect(installReq.request.body).toEqual({ harness: 'gemini', force: false });
+    installReq.flush({
+      ok: true,
+      harness: 'gemini',
+      installed: true,
+      managedByKompile: true,
+      message: 'Installed Gemini under ~/.kompile/harnesses/gemini-cli.',
+      output: ['Installing Gemini...']
+    });
+    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    expect(component.harnessOutput['gemini']).toEqual(['Installing Gemini...']);
+    expect(component.changed).toBeTrue();
+
+    // Update installed harness (claude)
+    component.updateHarness(component.harnesses[0]);
+    const updateReq = http.expectOne('/api/agents/chat/auth/harnesses/update');
+    expect(updateReq.request.method).toBe('POST');
+    expect(updateReq.request.body).toEqual({ harness: 'claude' });
+    updateReq.flush({ ok: true, harness: 'claude', updated: true, message: 'Updated Claude Code.' });
+    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+
+    // Uninstall Kompile-managed harness (claude)
+    component.uninstallHarness(component.harnesses[0]);
+    const uninstallReq = http.expectOne('/api/agents/chat/auth/harnesses/uninstall');
+    expect(uninstallReq.request.method).toBe('POST');
+    expect(uninstallReq.request.body).toEqual({ harness: 'claude' });
+    uninstallReq.flush({ ok: true, harness: 'claude', installed: false, message: 'Removed Kompile-managed Claude Code.' });
+    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+
+    // Save and reset custom vendor install/chat paths
+    component.vendorBinaryInputs['claude-code'] = 'C:\\tools\\claude.exe';
+    component.vendorDataInputs['claude-code'] = 'C:\\Users\\me\\.claude';
+    component.saveVendorPaths('claude-code', 'Claude Code');
+    const pathSaveReq = http.expectOne('/api/agents/chat/auth/harnesses/paths');
+    expect(pathSaveReq.request.method).toBe('POST');
+    expect(pathSaveReq.request.body).toEqual({
+      vendor: 'claude-code',
+      dataDir: 'C:\\Users\\me\\.claude',
+      binaryPath: 'C:\\tools\\claude.exe',
+      reset: false
+    });
+    pathSaveReq.flush({ ok: true, vendor: 'claude-code', message: 'Saved custom paths for claude-code.' });
+    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+
+    component.resetVendorPaths('claude-code', 'Claude Code');
+    const pathResetReq = http.expectOne('/api/agents/chat/auth/harnesses/paths');
+    expect(pathResetReq.request.body.reset).toBeTrue();
+    pathResetReq.flush({ ok: true, vendor: 'claude-code', reset: true });
     http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
   });
 });

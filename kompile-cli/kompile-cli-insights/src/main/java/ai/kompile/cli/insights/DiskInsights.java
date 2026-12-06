@@ -16,6 +16,9 @@
 
 package ai.kompile.cli.insights;
 
+import ai.kompile.cli.common.gc.ManagedCacheCatalog;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
+
 import java.io.IOException;
 import java.nio.file.FileStore;
 import java.nio.file.FileVisitResult;
@@ -43,15 +46,22 @@ public final class DiskInsights implements InsightSource {
     static final int MAX_ROWS = 8;
 
     private final Path kompileHome;
+    private final Path userHome;
     private final InsightsConfig config;
 
     public DiskInsights(InsightsConfig config) {
-        this(Path.of(System.getProperty("user.home"), ".kompile"), config);
+        this(Path.of(System.getProperty("user.home"), ".kompile"), null, config);
     }
 
     /** @param kompileHome the directory the report measures; injectable for tests and alternate homes */
     public DiskInsights(Path kompileHome, InsightsConfig config) {
+        this(kompileHome, null, config);
+    }
+
+    /** @param userHome optional OS user home for sibling external caches (null resolves only for real ~/.kompile) */
+    public DiskInsights(Path kompileHome, Path userHome, InsightsConfig config) {
         this.kompileHome = kompileHome == null ? Path.of("") : kompileHome.toAbsolutePath().normalize();
+        this.userHome = ManagedCacheCatalog.resolveUserHome(this.kompileHome, userHome);
         this.config = config == null ? InsightsConfig.defaults() : config;
     }
 
@@ -96,6 +106,8 @@ public final class DiskInsights implements InsightSource {
             text.append(headlineLine(subject, bytes)).append('\n');
             if (subject.equals("cache")) {
                 appendCache(text, coverage);
+            } else if (subject.equals("harnesses")) {
+                appendHarnesses(text, coverage);
             }
             return head.toString();
         }
@@ -124,10 +136,29 @@ public final class DiskInsights implements InsightSource {
             text.append(section.row());
         }
         appendCache(text, coverage);
+        appendHarnesses(text, coverage);
+        appendKompileTmp(text, coverage);
+        appendExternalCaches(text, coverage);
         return head.toString();
     }
 
-    /** The cache's own subdirectories, one level down, largest first. */
+    /** Kompile-managed 3rd-party CLI harnesses under ~/.kompile/harnesses, largest first. */
+    private void appendHarnesses(StringBuilder text, List<String> coverage) throws IOException {
+        Path harnesses = kompileHome.resolve("harnesses");
+        if (!Files.isDirectory(harnesses, NOFOLLOW_LINKS)) {
+            return;
+        }
+        List<Section> sections = children(harnesses, coverage);
+        if (sections.isEmpty()) {
+            return;
+        }
+        text.append('\n').append(harnesses).append(" (Kompile-managed 3rd-party harnesses):\n");
+        for (Section section : sections) {
+            text.append(section.row());
+        }
+    }
+
+    /** The cache's own subdirectories, one level down (plus largest nested child), largest first. */
     private void appendCache(StringBuilder text, List<String> coverage) throws IOException {
         Path cache = kompileHome.resolve("cache");
         if (!Files.isDirectory(cache, NOFOLLOW_LINKS)) {
@@ -140,6 +171,87 @@ public final class DiskInsights implements InsightSource {
         text.append('\n').append(cache).append(" by subdirectory:\n");
         for (Section section : sections) {
             text.append(section.row());
+            List<Section> nested = children(cache.resolve(section.name()), coverage);
+            int nestedLimit = Math.min(nested.size(), 3);
+            for (int i = 0; i < nestedLimit; i++) {
+                Section sub = nested.get(i);
+                if (sub.bytes() <= 0) continue;
+                text.append(String.format("  %-14s %s%n", sub.name(), Format.bytes(sub.bytes())));
+            }
+        }
+    }
+
+    /** Unified summary of Kompile tmp & per-session scratch (conversations/<id>/tmp). */
+    private void appendKompileTmp(StringBuilder text, List<String> coverage) throws IOException {
+        long sharedTmp = size(kompileHome.resolve(SessionTmpPaths.DIR_NAME), coverage);
+        long truncated = size(kompileHome.resolve("truncated-outputs"), coverage);
+        List<Section> sessionScratch = new ArrayList<>();
+        long scratchTotal = 0L;
+        Path conv = kompileHome.resolve("conversations");
+        if (Files.isDirectory(conv, NOFOLLOW_LINKS)) {
+            try (var stream = Files.newDirectoryStream(conv, Files::isDirectory)) {
+                for (Path dir : stream) {
+                    if (Files.isSymbolicLink(dir)) continue;
+                    String id = dir.getFileName().toString();
+                    if (id.startsWith(".") || id.equals("tool-calls")) continue;
+                    Path tmp = dir.resolve(SessionTmpPaths.DIR_NAME);
+                    if (!Files.isDirectory(tmp, NOFOLLOW_LINKS)) continue;
+                    long bytes = size(tmp, coverage);
+                    if (bytes > 0L) {
+                        scratchTotal += bytes;
+                        sessionScratch.add(new Section(id, bytes));
+                    }
+                }
+            } catch (IOException ignored) {
+                // Best effort
+            }
+        }
+        if (sharedTmp <= 0L && truncated <= 0L && scratchTotal <= 0L) {
+            return;
+        }
+        sessionScratch.sort(Comparator.comparingLong(Section::bytes).reversed().thenComparing(Section::name));
+        text.append("\nKompile tmp & scratch:\n");
+        if (sharedTmp > 0L) {
+            text.append(String.format("%-20s %s%n", "tmp", Format.bytes(sharedTmp)));
+        }
+        if (scratchTotal > 0L) {
+            text.append(String.format("%-20s %s (%d session%s)%n",
+                    "conversations/*/tmp", Format.bytes(scratchTotal),
+                    sessionScratch.size(), sessionScratch.size() == 1 ? "" : "s"));
+            int limit = Math.min(sessionScratch.size(), 3);
+            for (int i = 0; i < limit; i++) {
+                Section s = sessionScratch.get(i);
+                text.append(String.format("  %-18s %s%n", s.name(), Format.bytes(s.bytes())));
+            }
+        }
+        if (truncated > 0L) {
+            text.append(String.format("%-20s %s%n", "truncated-outputs", Format.bytes(truncated)));
+        }
+    }
+
+    /** External managed runtime caches outside ~/.kompile (~/.nd4j, ~/.javacpp/cache, ~/.cache/*). */
+    private void appendExternalCaches(StringBuilder text, List<String> coverage) throws IOException {
+        if (userHome == null) {
+            return;
+        }
+        List<ManagedCacheCatalog.CacheSpec> specs = ManagedCacheCatalog.discoverExternalCaches(userHome, null);
+        if (specs.isEmpty()) {
+            return;
+        }
+        List<Section> sections = new ArrayList<>();
+        for (ManagedCacheCatalog.CacheSpec spec : specs) {
+            long bytes = size(spec.path(), coverage);
+            if (bytes > 0L) {
+                sections.add(new Section(spec.name(), bytes));
+            }
+        }
+        if (sections.isEmpty()) {
+            return;
+        }
+        sections.sort(Comparator.comparingLong(Section::bytes).reversed().thenComparing(Section::name));
+        text.append("\nExternal runtime caches (outside ").append(kompileHome).append("):\n");
+        for (Section section : sections) {
+            text.append(String.format("%-20s %s%n", section.name(), Format.bytes(section.bytes())));
         }
     }
 

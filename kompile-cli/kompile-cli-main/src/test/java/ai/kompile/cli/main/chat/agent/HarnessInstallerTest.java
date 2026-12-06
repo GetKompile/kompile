@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.chat.agent;
 
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.core.agent.AgentInstallSpec;
 import ai.kompile.core.agent.AgentProvider;
 import org.junit.jupiter.api.Test;
@@ -210,5 +211,135 @@ class HarnessInstallerTest {
         List<String> out = new ArrayList<>();
         assertNull(HarnessInstaller.ensureInstalled("no-such-agent-xyz", out::add));
         assertTrue(out.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void managedInstallUpdatesAndUninstallsUnderKompileHarnessesRoot(@TempDir Path tempRoot) throws Exception {
+        Path harnessesRoot = tempRoot.resolve("kompile-home").resolve("harnesses");
+        Path fakeUserHome = tempRoot.resolve("user-home");
+        Files.createDirectories(fakeUserHome);
+
+        String command = "kompile-managed-harness-" + ProcessHandle.current().pid();
+        String installCmd = "mkdir -p \"$KOMPILE_HARNESS_BIN\" && printf '#!/bin/sh\\necho managed-cli 1.0.0\\n' > \"$KOMPILE_HARNESS_BIN/"
+                + command + "\" && chmod +x \"$KOMPILE_HARNESS_BIN/" + command + "\""
+                + " && echo \"prefix=$NPM_CONFIG_PREFIX\"";
+        String updateCmd = "printf '#!/bin/sh\\necho managed-cli 2.1.0\\n' > \"$KOMPILE_HARNESS_BIN/"
+                + command + "\" && chmod +x \"$KOMPILE_HARNESS_BIN/" + command + "\" && echo updated";
+        AgentProvider agent = AgentProvider.builder()
+                .name(command + "-cli").displayName("Managed Harness").command(command)
+                .install(new AgentInstallSpec(installCmd, null, List.of("~/.local/bin"), List.of(),
+                        Map.of("CUSTOM_DIR", "${KOMPILE_HARNESS_BIN}"), command + " login",
+                        updateCmd, null))
+                .build();
+
+        HarnessInstaller.HarnessStatus before = HarnessInstaller.inspect(agent, harnessesRoot, false);
+        assertFalse(before.installed());
+        assertFalse(before.managedByKompile());
+        assertEquals("not-installed", before.installLocation());
+        assertTrue(before.canInstall());
+        assertFalse(before.canUninstall());
+
+        HarnessInstaller.OperationResult installed = HarnessInstaller.installDetailed(
+                agent, false, null, harnessesRoot, fakeUserHome);
+        assertTrue(installed.ok(), installed.message());
+        assertTrue(installed.installed());
+        assertTrue(installed.managedByKompile());
+        assertEquals("managed-cli 1.0.0", installed.version());
+        assertTrue(installed.sizeBytes() > 0L);
+        Path expectedDir = harnessesRoot.resolve(command + "-cli");
+        assertTrue(installed.binaryPath().startsWith(expectedDir.toString()), installed.binaryPath());
+        assertTrue(Files.isRegularFile(expectedDir.resolve(HarnessInstaller.RECEIPT_FILE)));
+
+        HarnessInstaller.HarnessStatus inspected = HarnessInstaller.inspect(agent, harnessesRoot, true);
+        assertTrue(inspected.installed());
+        assertTrue(inspected.managedByKompile());
+        assertEquals("kompile-managed", inspected.installLocation());
+        assertEquals("managed-cli 1.0.0", inspected.version());
+        assertTrue(inspected.canUpdate());
+        assertTrue(inspected.canUninstall());
+
+        HarnessInstaller.OperationResult updated = HarnessInstaller.updateDetailed(
+                agent, null, harnessesRoot, fakeUserHome);
+        assertTrue(updated.ok(), updated.message());
+        assertTrue(updated.updated());
+        assertEquals("managed-cli 1.0.0", updated.previousVersion());
+        assertEquals("managed-cli 2.1.0", updated.version());
+        assertTrue(updated.message().contains("managed-cli 1.0.0 -> managed-cli 2.1.0"), updated.message());
+
+        HarnessInstaller.OperationResult removed = HarnessInstaller.uninstallDetailed(
+                agent, harnessesRoot, fakeUserHome);
+        assertTrue(removed.ok(), removed.message());
+        assertFalse(removed.installed());
+        assertFalse(Files.exists(expectedDir));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void relocatesStandaloneUserHomeVendorBinaryIntoManagedDirAndCleansSymlinkOnUninstall(@TempDir Path tempRoot) throws Exception {
+        Path harnessesRoot = tempRoot.resolve("kompile-home").resolve("harnesses");
+        Path fakeUserHome = tempRoot.resolve("user-home");
+        Path localBin = fakeUserHome.resolve(".local").resolve("bin");
+        Files.createDirectories(localBin);
+
+        String command = "kompile-reloc-harness-" + ProcessHandle.current().pid();
+        // Simulate a vendor script that ignores XDG_BIN_HOME and writes directly to ~/.local/bin/<cmd>
+        String installCmd = "mkdir -p '" + localBin + "' && printf '#!/bin/sh\\necho reloc 1.0\\n' > '"
+                + localBin.resolve(command) + "' && chmod +x '" + localBin.resolve(command) + "'";
+        AgentProvider agent = AgentProvider.builder()
+                .name(command + "-cli").displayName("Relocated Harness").command(command)
+                .install(new AgentInstallSpec(installCmd, null, List.of(localBin.toString()), List.of(),
+                        Map.of(), null))
+                .build();
+
+        HarnessInstaller.OperationResult installed = HarnessInstaller.installDetailed(
+                agent, false, null, harnessesRoot, fakeUserHome);
+        assertTrue(installed.ok(), installed.message());
+        assertTrue(installed.managedByKompile());
+        Path managedBin = harnessesRoot.resolve(command + "-cli").resolve("bin").resolve(command);
+        assertTrue(Files.isRegularFile(managedBin), "binary should live inside ~/.kompile/harnesses");
+        assertTrue(Files.isSymbolicLink(localBin.resolve(command)), "convenience symlink should preserve user PATH");
+
+        HarnessInstaller.OperationResult removed = HarnessInstaller.uninstallDetailed(
+                agent, harnessesRoot, fakeUserHome);
+        assertTrue(removed.ok(), removed.message());
+        assertFalse(Files.exists(managedBin));
+        assertFalse(Files.exists(localBin.resolve(command)), "dangling managed symlink should be cleaned up");
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void inspectAndLocateHonorCustomConfiguredBinaryPath(@TempDir Path tempRoot) throws Exception {
+        Path pathsFile = tempRoot.resolve("vendor-paths.json");
+        Path harnessesRoot = tempRoot.resolve("harnesses");
+        Path customBinDir = Files.createDirectories(tempRoot.resolve("custom-install").resolve("bin"));
+        String command = "kompile-custom-bin-" + ProcessHandle.current().pid();
+        Path exe = customBinDir.resolve(command);
+        Files.writeString(exe, "#!/bin/sh\necho custom-cli 3.4.5\n");
+        exe.toFile().setExecutable(true, false);
+
+        AgentProvider agent = AgentProvider.builder()
+                .name(command + "-cli").displayName("Custom CLI").command(command)
+                .install(new AgentInstallSpec("echo noop", null, List.of(), List.of(), Map.of(), null))
+                .build();
+
+        String previous = System.getProperty(ExternalVendorPathsStore.PATH_PROPERTY);
+        try {
+            System.setProperty(ExternalVendorPathsStore.PATH_PROPERTY, pathsFile.toString());
+            new ExternalVendorPathsStore(pathsFile).save(command + "-cli", null, customBinDir.getParent().toString());
+
+            HarnessInstaller.HarnessStatus status = HarnessInstaller.inspect(agent, harnessesRoot, true);
+            assertTrue(status.installed());
+            assertFalse(status.managedByKompile());
+            assertEquals("custom", status.installLocation());
+            assertEquals(exe.toAbsolutePath().toString(), status.binaryPath());
+            assertEquals("custom-cli 3.4.5", status.version());
+        } finally {
+            if (previous == null) {
+                System.clearProperty(ExternalVendorPathsStore.PATH_PROPERTY);
+            } else {
+                System.setProperty(ExternalVendorPathsStore.PATH_PROPERTY, previous);
+            }
+        }
     }
 }

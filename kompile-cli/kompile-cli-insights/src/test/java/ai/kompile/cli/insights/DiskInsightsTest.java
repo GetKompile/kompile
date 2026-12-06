@@ -88,6 +88,46 @@ class DiskInsightsTest {
         assertTrue(first.contains("cache"), first);
     }
 
+    @Test
+    void reportsKompileTmpScratchNestedCacheAndExternalCaches(@TempDir Path userHome) throws Exception {
+        writeFile(home.resolve("cache/vulkan/pipeline_cache/p.bin"), 4096);
+        writeFile(home.resolve("conversations/sess-big/tmp/scratch.bin"), 8192);
+        writeFile(home.resolve("tmp/shared.dat"), 1024);
+        writeFile(userHome.resolve(".nd4j/openvino_cache/ov.blob"), 6144);
+        writeFile(userHome.resolve(".javacpp/cache/lib.so"), 2048);
+
+        InsightReport report = new DiskInsights(home, userHome, InsightsConfig.defaults())
+                .report(InsightsQuery.parse("disk", "disk usage", List.of(), NOW, ZoneOffset.UTC, 7));
+        String text = report.getText();
+        assertTrue(text.contains("pipeline_cache"), "expected 2-level cache breakdown: " + text);
+        assertTrue(text.contains("Kompile tmp & scratch:"), "expected tmp summary: " + text);
+        assertTrue(text.contains("conversations/*/tmp"), "expected per-session scratch total: " + text);
+        assertTrue(text.contains("sess-big"), "expected top session scratch culprit: " + text);
+        assertTrue(text.contains("External runtime caches"), "expected external caches section: " + text);
+        assertTrue(text.contains(".nd4j"), text);
+        assertTrue(text.contains(".javacpp/cache"), text);
+    }
+
+    @Test
+    void reportsKompileManagedHarnessesInOverallAndSubjectDiskReports() throws Exception {
+        writeFile(home.resolve("harnesses/gemini-cli/lib/node_modules/bundle.js"), 16384);
+        writeFile(home.resolve("harnesses/codex-cli/bin/codex"), 4096);
+
+        DiskInsights insights = new DiskInsights(home, InsightsConfig.defaults());
+        InsightReport overall = insights.report(
+                InsightsQuery.parse("disk", "disk usage", List.of(), NOW, ZoneOffset.UTC, 7));
+        String text = overall.getText();
+        assertTrue(text.contains("harnesses"), "expected harnesses top-level dir: " + text);
+        assertTrue(text.contains("Kompile-managed 3rd-party harnesses"), "expected managed harnesses section: " + text);
+        assertTrue(text.contains("gemini-cli"), text);
+        assertTrue(text.contains("codex-cli"), text);
+
+        InsightReport subject = insights.report(
+                InsightsQuery.parse("disk", "disk usage for harnesses", List.of(), NOW, ZoneOffset.UTC, 7));
+        assertTrue(subject.getHeadline().contains("harnesses"), subject.getHeadline());
+        assertTrue(subject.getText().contains("gemini-cli"), subject.getText());
+    }
+
     private static void writeFile(Path file, long size) throws IOException {
         Files.createDirectories(file.getParent());
         byte[] data = new byte[(int) size];

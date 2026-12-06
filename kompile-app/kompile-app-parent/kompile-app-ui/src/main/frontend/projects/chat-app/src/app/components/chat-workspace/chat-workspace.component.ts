@@ -1,6 +1,7 @@
-import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, Input, Output, EventEmitter, OnDestroy, OnInit, QueryList, ViewChild, ViewChildren } from '@angular/core';
+import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, Input, NgZone, Optional, Output, EventEmitter, OnDestroy, OnInit, QueryList, ViewChild, ViewChildren } from '@angular/core';
 import { HttpClient, HttpContext } from '@angular/common/http';
 import { BaseService } from '@shared/services/base.service';
+import { MainPanelNavigationService } from '@shared/services/main-panel-navigation.service';
 import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
 import { AgentService } from '@shared/services/agent.service';
@@ -21,7 +22,10 @@ interface NativeSource { source: string; name: string; }
 interface NativeFolder extends NativeSource { chats: NativeChat[]; error?: string | null; loading: boolean; }
 interface NativeFramework { id: string; displayName: string; available: boolean; }
 export interface WorkspaceProject { id: string; name: string; workingDirectory: string; chats: WorkspaceChat[]; available?: boolean; }
-interface WorkspaceView { enabled: boolean; workingDirectory?: string; projects: WorkspaceProject[]; }
+export interface DiscoveredProject { name: string; workingDirectory: string; source: string; registered: boolean; lastActivityMillis?: number; }
+interface BrowseEntry { name: string; path: string; gitRepo: boolean; }
+interface DirectoryBrowse { path: string; parent?: string | null; directories: BrowseEntry[]; }
+interface WorkspaceView { enabled: boolean; workingDirectory?: string; projects: WorkspaceProject[]; discoveredProjects?: DiscoveredProject[]; }
 interface OpenChat { project: WorkspaceProject; chat: WorkspaceChat; }
 
 /** Each mounted pane owns its transport/state; hiding it never cancels its run. */
@@ -55,7 +59,264 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
 @Component({
   selector: 'app-chat-workspace', standalone: false,
   template: `
-    <div class="terminal-launcher" *ngIf="!loading">
+    <p *ngIf="loading" role="status">Loading chats…</p>
+    <p *ngIf="!loading && !enabled && error" role="alert">{{ error }}</p>
+    <!-- Hosted/single-folder launches keep their original chat without granting folder management. -->
+    <app-unified-chat #singleChat *ngIf="!loading && !enabled && !error" (cliAuthRequested)="openCliAuth($event)"></app-unified-chat>
+    <div class="workspace" *ngIf="enabled" [class.sidebar-collapsed]="sidebarCollapsed" (keydown.escape)="closeFolders()">
+      <div class="mobile-folder-toolbar">
+        <button #folderToggle mat-stroked-button type="button" class="mobile-drawer-btn" (click)="foldersOpen = !foldersOpen"
+          aria-controls="workspace-folders" [attr.aria-expanded]="foldersOpen">
+          <mat-icon>menu</mat-icon> Chats
+        </button>
+        <span class="mobile-active-title" *ngIf="activeChatName" [title]="activeChatName">{{ activeChatName }}</span>
+        <button *ngIf="activeProject" mat-icon-button type="button" class="mobile-new-chat-btn"
+          (click)="beginDefaultChat()" [disabled]="saving || activeProject.available === false"
+          aria-label="New chat" title="New chat"><mat-icon>add</mat-icon></button>
+      </div>
+      <button type="button" class="folder-backdrop" [class.visible]="foldersOpen"
+        tabindex="-1" aria-label="Close chat folders" (click)="closeFolders()"></button>
+      <div class="sidebar-expand-rail" *ngIf="sidebarCollapsed">
+        <button mat-icon-button type="button" class="expand-sidebar-btn" (click)="sidebarCollapsed = false"
+          aria-label="Show chat history sidebar" title="Show chat history sidebar">
+          <mat-icon>chevron_right</mat-icon>
+        </button>
+        <button *ngIf="activeProject" mat-icon-button type="button" (click)="beginDefaultChat()"
+          [disabled]="saving || activeProject.available === false"
+          aria-label="New chat" title="New chat">
+          <mat-icon>add</mat-icon>
+        </button>
+      </div>
+      <aside id="workspace-folders" [class.mobile-open]="foldersOpen" [class.desktop-collapsed]="sidebarCollapsed" aria-label="Chat history and open chats">
+        <div class="sidebar-top-bar">
+          <button mat-flat-button color="primary" type="button" class="primary-new-chat"
+            *ngIf="activeProject" (click)="beginDefaultChat()" [disabled]="saving || activeProject.available === false"
+            title="Start a new chat; open chats keep running">
+            <mat-icon>add</mat-icon> New chat
+          </button>
+          <span class="sidebar-title-fallback" *ngIf="!activeProject">Chats</span>
+          <div class="sidebar-top-actions">
+            <button mat-icon-button type="button" class="sidebar-icon-btn"
+              (click)="projectForm = projectForm === 'existing' ? '' : 'existing'" [disabled]="saving"
+              [attr.aria-expanded]="projectForm === 'existing'" aria-label="Add existing folder"
+              title="Add an existing local project folder"><mat-icon>create_new_folder</mat-icon></button>
+            <button mat-icon-button type="button" class="sidebar-icon-btn"
+              (click)="projectForm = projectForm === 'new' ? '' : 'new'" [disabled]="saving"
+              [attr.aria-expanded]="projectForm === 'new'" aria-label="Create new project folder"
+              title="Create a new project folder"><mat-icon>add_box</mat-icon></button>
+            <a mat-icon-button class="sidebar-icon-btn" routerLink="/single-chat"
+              aria-label="Single chat view" title="Switch to single chat view"><mat-icon>chat_bubble_outline</mat-icon></a>
+            <button mat-icon-button type="button" class="collapse-sidebar-btn" (click)="sidebarCollapsed = true"
+              aria-label="Collapse sidebar" title="Collapse chat history sidebar"><mat-icon>chevron_left</mat-icon></button>
+            <button mat-icon-button type="button" class="close-folders" aria-label="Close chat folders"
+              (click)="closeFolders()"><mat-icon>close</mat-icon></button>
+          </div>
+        </div>
+        <form *ngIf="projectForm === 'existing'" class="folder-form" (ngSubmit)="addProject()">
+          <label for="workspace-directory">Existing folder</label>
+          <input id="workspace-directory" name="directory" [(ngModel)]="directory" placeholder="/absolute/project/path" required>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" type="submit" [disabled]="saving || !directory.trim()">Add folder</button>
+            <button mat-stroked-button type="button" (click)="browseFolder(directory.trim() || parentDirectory)" [disabled]="saving || browseLoading"
+              title="Browse directories on the host">Browse…</button>
+            <button mat-button type="button" (click)="projectForm = ''; browseResult = null">Cancel</button>
+          </div>
+          <div class="folder-browser" *ngIf="browseLoading || browseResult || browseError" data-testid="folder-browser">
+            <p *ngIf="browseLoading" class="status-note" role="status">Loading folders…</p>
+            <p *ngIf="browseError" role="alert">{{ browseError }}</p>
+            <ng-container *ngIf="browseResult as browsed">
+              <div class="browse-current">
+                <button mat-icon-button type="button" *ngIf="browsed.parent" (click)="browseFolder(browsed.parent)"
+                  [disabled]="browseLoading" aria-label="Parent folder" title="Go up to {{ browsed.parent }}"><mat-icon>arrow_upward</mat-icon></button>
+                <span class="browse-path" [title]="browsed.path">{{ browsed.path }}</span>
+                <button mat-button type="button" class="browse-use-btn" (click)="loadProjectFolder(browsed.path)" [disabled]="saving">Load</button>
+              </div>
+              <div class="browse-list" *ngIf="browsed.directories.length">
+                <button mat-button type="button" class="browse-entry" *ngFor="let entry of browsed.directories"
+                  (click)="browseFolder(entry.path)" [title]="entry.path">
+                  <mat-icon class="browse-icon">{{ entry.gitRepo ? 'source' : 'folder' }}</mat-icon>
+                  <span class="browse-name">{{ entry.name }}</span>
+                </button>
+              </div>
+              <small class="empty-folder-note" *ngIf="!browsed.directories.length">No subfolders here.</small>
+            </ng-container>
+          </div>
+        </form>
+        <form *ngIf="projectForm === 'new'" class="folder-form" (ngSubmit)="createProject()">
+          <label for="workspace-parent">Existing parent folder</label>
+          <input id="workspace-parent" name="parentDirectory" [(ngModel)]="parentDirectory" placeholder="/absolute/parent/path" required>
+          <label for="workspace-name">New project folder name</label>
+          <input id="workspace-name" name="projectName" [(ngModel)]="projectName" placeholder="my-project" maxlength="128" required>
+          <small>Creates a new folder without changing existing files.</small>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" type="submit" [disabled]="saving || !parentDirectory.trim() || !projectName.trim()">Create</button>
+            <button mat-button type="button" (click)="projectForm = ''">Cancel</button>
+          </div>
+        </form>
+        <p role="alert" *ngIf="error">{{ error }}</p>
+        <div class="chat-search">
+          <div class="search-input-wrap">
+            <mat-icon class="search-prefix-icon">search</mat-icon>
+            <input id="workspace-chat-search" type="search" [(ngModel)]="titleSearch" aria-label="Search chat titles" placeholder="Search chats…">
+            <button mat-button type="button" class="clear-search-btn" *ngIf="titleSearch" (click)="titleSearch = ''" aria-label="Clear search">Clear</button>
+          </div>
+        </div>
+        <!-- Open chat tabs moved to the left sidebar for a unified ChatGPT/Claude-style rail -->
+        <div class="open-chats-section" *ngIf="opened.length">
+          <div class="sidebar-group-heading">Open chats ({{ opened.length }})</div>
+          <nav aria-label="Open chats" class="left-chat-tabs">
+            <span *ngFor="let item of opened" class="open-tab-item" [class.selected-tab]="activeId === item.chat.id">
+              <button mat-button type="button" class="tab-btn" (click)="open(item.project, item.chat)" [class.selected]="activeId === item.chat.id"
+                [title]="item.project.name + ' / ' + item.chat.name + ' (' + item.project.workingDirectory + ')'">
+                <span class="tab-text">
+                  <span class="tab-name">{{ item.chat.name }}</span>
+                  <span class="tab-project">{{ item.project.name }}</span>
+                </span>
+                <app-chat-activity-indicator [activity]="activity(item.chat.id)"></app-chat-activity-indicator>
+              </button>
+              <!-- disabledInteractive keeps the reason visible on a running chat; close() re-checks busy(). -->
+              <button mat-icon-button type="button" class="close-chat" disabledInteractive (click)="close(item.chat.id)"
+                [disabled]="busy(item.chat.id)" aria-label="Close chat"
+                [title]="busy(item.chat.id) ? 'Stop the running chat before closing it' : 'Close this chat; it stays listed in history'"><mat-icon>close</mat-icon></button>
+            </span>
+          </nav>
+        </div>
+        <div class="history-scroll">
+          <div class="sidebar-group-heading history-heading">History</div>
+          <section *ngFor="let project of projects; trackBy: trackProject" class="project-group" [class.project-offline]="project.available === false">
+            <details class="project-group-details" [open]="!projectCollapsed(project)" (toggle)="rememberProjectCollapse(project, $event)">
+              <summary class="project-header">
+                <mat-icon class="project-folder-icon">{{ project.available === false ? 'folder_off' : 'folder' }}</mat-icon>
+                <span class="project-title-block" [title]="project.workingDirectory">
+                  <h3>{{ project.name }}<span *ngIf="project.available === false" class="offline-tag"> (offline)</span></h3>
+                  <small class="project-path">{{ project.workingDirectory }}</small>
+                </span>
+                <span class="source-count project-total-count">{{ projectTotalChatCount(project) }}</span>
+                <div class="project-header-actions">
+                  <button mat-icon-button type="button" class="project-action-btn" (click)="$event.stopPropagation(); $event.preventDefault(); beginChat(project)"
+                    [disabled]="saving || project.available === false"
+                    aria-label="New chat in project" title="New chat in {{ project.name }}"><mat-icon>add</mat-icon></button>
+                  <button mat-icon-button type="button" class="project-action-btn" (click)="$event.stopPropagation(); $event.preventDefault(); refreshNativeFolders(project)"
+                    [disabled]="nativeLoading || saving || project.available === false"
+                    aria-label="Refresh vendor chats" title="Refresh vendor chats for {{ project.name }}"><mat-icon>sync</mat-icon></button>
+                  <button mat-icon-button type="button" class="project-action-btn project-remove-btn" (click)="$event.stopPropagation(); $event.preventDefault(); removeProject(project)"
+                    [disabled]="saving || projectBusy(project)"
+                    aria-label="Remove project from sidebar"
+                    [title]="projectBusy(project) ? 'Stop running chats in this project before removing it' : 'Remove ' + project.name + ' from sidebar (files on disk are untouched)'"><mat-icon>delete_outline</mat-icon></button>
+                </div>
+              </summary>
+              <div class="project-body">
+                <small *ngIf="project.available === false" class="empty-folder-note" role="status">Folder is no longer available on disk.</small>
+                <details *ngIf="showKompileFolder(project)" class="vendor-folder kompile-folder" [open]="!vendorCollapsed(project.id, 'kompile')"
+                  (toggle)="rememberVendorCollapse(project.id, 'kompile', $event)">
+                  <summary>
+                    <span class="source-dot" [style.background]="sourceDotColor('kompile')"></span>
+                    <span class="source-label">Kompile</span>
+                    <span class="source-count">{{ workspaceChats(project).length }}{{ titleSearch.trim() ? ' / ' + workspaceChatCount(project) : '' }}</span>
+                  </summary>
+                  <ng-container *ngFor="let chat of workspaceChats(project); trackBy: trackWorkspaceChat">
+                    <div class="chat-row" [class.active-row]="activeId === chat.id">
+                      <button mat-button type="button" class="chat" (click)="open(project, chat)"
+                        [class.selected]="activeId === chat.id" [attr.aria-pressed]="activeId === chat.id"
+                        [title]="chat.name">
+                        <span class="chat-item-body">
+                          <span class="chat-title">{{ chat.name }}</span>
+                          <span class="chat-subline" *ngIf="routeLabel(chat) as route" data-testid="chat-route">{{ route }}</span>
+                        </span>
+                        <app-chat-activity-indicator [activity]="activity(chat.id)"></app-chat-activity-indicator>
+                      </button>
+                      <button mat-icon-button type="button" class="rename-trigger" (click)="startRename(chat)" [disabled]="saving"
+                        aria-label="Rename chat" title="Rename chat"><mat-icon>edit</mat-icon></button>
+                      <form class="rename-chat" *ngIf="editingId === chat.id" (ngSubmit)="rename(project, chat)">
+                        <label [for]="'chat-title-' + chat.id">Chat title</label>
+                        <textarea [id]="'chat-title-' + chat.id" name="title" [(ngModel)]="editingTitle" required></textarea>
+                        <div class="form-actions">
+                          <button mat-button type="submit" [disabled]="saving || !editingTitle.trim()">Save</button>
+                          <button mat-button type="button" (click)="editingId = ''" [disabled]="saving">Cancel</button>
+                        </div>
+                      </form>
+                    </div>
+                  </ng-container>
+                  <small class="empty-folder-note" *ngIf="!workspaceChats(project).length" role="status">{{ titleSearch.trim() ? 'No matching chat titles.' : 'No Kompile chats yet.' }}</small>
+                </details>
+                <p *ngIf="nativeLoading" class="status-note" role="status">Loading vendor folders…</p>
+                <p *ngIf="nativeError" role="alert">{{ nativeError }}</p>
+                <details *ngFor="let folder of visibleNativeFolders(project); trackBy: trackVendor" class="vendor-folder native-folder"
+                  [open]="!vendorCollapsed(project.id, folder.source)" (toggle)="rememberVendorCollapse(project.id, folder.source, $event)"
+                  [attr.aria-busy]="folder.loading">
+                  <summary>
+                    <span class="source-dot" [style.background]="sourceDotColor(folder.source)"></span>
+                    <span class="source-label">{{ folder.name }}</span>
+                    <span class="source-count">{{ folder.loading ? '…' : nativeChats(folder).length + (titleSearch.trim() ? ' / ' + folder.chats.length : '') }}</span>
+                    <span class="sr-only" *ngIf="folder.loading"> — Loading chats…</span>
+                  </summary>
+                  <p *ngIf="folder.loading" class="status-note" role="status">Loading {{ folder.name }} chats…</p>
+                  <p *ngIf="folder.error" role="alert">{{ folder.error }}</p>
+                  <small class="empty-folder-note" *ngIf="!folder.loading && !nativeChats(folder).length && !folder.error" role="status">{{ titleSearch.trim() ? 'No matching chat titles.' : 'No chats for this project.' }}</small>
+                  <button mat-button type="button" class="chat native-chat" *ngFor="let chat of nativeChats(folder); trackBy: trackNativeChat"
+                    [disabled]="saving" (click)="openNative(folder, chat)" [title]="chat.title || chat.sessionId">
+                    <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
+                  </button>
+                </details>
+                <small class="empty-folder-note" *ngIf="projectHasNoVisibleVendors(project)" role="status">No chats in this project yet.</small>
+                <button mat-button type="button" class="empty-vendors-toggle" *ngIf="hasToggleableEmptyVendors(project)"
+                  (click)="toggleEmptyVendors(project.id)">
+                  {{ showEmptyVendors[project.id] ? 'Hide empty vendors' : 'Show ' + hiddenEmptyVendorCount(project) + ' empty vendor' + (hiddenEmptyVendorCount(project) === 1 ? '' : 's') }}
+                </button>
+              </div>
+            </details>
+          </section>
+          <details class="discovered-projects-section" *ngIf="unregisteredDiscoveredProjects.length"
+            [open]="!projects.length || discoveredExpanded" (toggle)="discoveredExpanded = $any($event.target).open"
+            data-testid="discovered-projects-section">
+            <summary class="discovered-header">
+              <mat-icon class="discovered-icon">travel_explore</mat-icon>
+              <span>Code folders (.kompile)</span>
+              <span class="source-count">{{ unregisteredDiscoveredProjects.length }}</span>
+            </summary>
+            <div class="discovered-list">
+              <button mat-button type="button" class="discovered-item"
+                *ngFor="let folder of unregisteredDiscoveredProjects; trackBy: trackDiscovered"
+                [disabled]="saving" (click)="loadProjectFolder(folder.workingDirectory)"
+                [title]="'Load ' + folder.workingDirectory + ' (' + folder.source + ')'">
+                <mat-icon class="discovered-item-icon">folder_open</mat-icon>
+                <span class="discovered-item-text">
+                  <span class="discovered-item-name">{{ folder.name }}</span>
+                  <small class="discovered-item-path">{{ folder.workingDirectory }}</small>
+                </span>
+                <span class="discovered-load-tag">Load</span>
+              </button>
+            </div>
+          </details>
+        </div>
+      </aside>
+      <main>
+        <div *ngIf="!opened.length" class="empty">
+          <p>Select a chat from the sidebar or click <strong>New chat</strong> to begin.</p>
+          <div *ngIf="unregisteredDiscoveredProjects.length" class="empty-discovered">
+            <p class="empty-discovered-heading">Or open a code folder discovered under <code>~/.kompile</code>:</p>
+            <div class="empty-discovered-chips">
+              <button mat-stroked-button type="button"
+                *ngFor="let folder of unregisteredDiscoveredProjects.slice(0, 8); trackBy: trackDiscovered"
+                [disabled]="saving" (click)="loadProjectFolder(folder.workingDirectory)"
+                [title]="folder.workingDirectory">
+                <mat-icon>folder_open</mat-icon> {{ folder.name }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <ng-container *ngFor="let item of opened; trackBy: trackChat">
+          <app-workspace-chat-pane *ngIf="isHydrated(item.chat.id)"
+            [style.display]="activeId === item.chat.id ? 'block' : 'none'"
+            [project]="item.project" [chat]="item.chat" [active]="activeId === item.chat.id"
+            (newChatRequested)="beginChat(item.project)"
+            (cliAuthRequested)="openCliAuth($event)">
+          </app-workspace-chat-pane>
+        </ng-container>
+      </main>
+    </div>
+    <!-- Configuration & utility tools moved below the chat input area -->
+    <div class="terminal-launcher" *ngIf="!loading" aria-label="Workspace tools and configuration">
       <button *ngIf="enabled || parentDirectory" mat-stroked-button type="button" (click)="terminalMounted = true; terminalVisible = !terminalVisible"
         [attr.aria-expanded]="terminalVisible" aria-controls="workspace-cli-terminal">
         <mat-icon>terminal</mat-icon> CLI terminal
@@ -77,115 +338,6 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
         <mat-icon>memory</mat-icon> Processes &amp; Subagents
       </a>
     </div>
-    <p *ngIf="loading" role="status">Loading chats…</p>
-    <p *ngIf="!loading && !enabled && error" role="alert">{{ error }}</p>
-    <!-- Hosted/single-folder launches keep their original chat without granting folder management. -->
-    <app-unified-chat #singleChat *ngIf="!loading && !enabled && !error" (cliAuthRequested)="openCliAuth($event)"></app-unified-chat>
-    <div class="workspace" *ngIf="enabled" (keydown.escape)="closeFolders()">
-      <div class="mobile-folder-toolbar">
-        <button #folderToggle mat-stroked-button type="button" (click)="foldersOpen = !foldersOpen"
-          aria-controls="workspace-folders" [attr.aria-expanded]="foldersOpen">
-          <mat-icon>folder</mat-icon> Chats & vendors
-        </button>
-      </div>
-      <button type="button" class="folder-backdrop" [class.visible]="foldersOpen"
-        tabindex="-1" aria-label="Close chat folders" (click)="closeFolders()"></button>
-      <aside id="workspace-folders" [class.mobile-open]="foldersOpen" aria-label="Project chats by vendor">
-        <button mat-icon-button type="button" class="close-folders" aria-label="Close chat folders"
-          (click)="closeFolders()"><mat-icon>close</mat-icon></button>
-        <h2>Chats by folder</h2><a routerLink="/single-chat">Single chat</a>
-        <p>Local project folders on the host running Kompile.</p>
-        <div class="folder-actions">
-          <button mat-stroked-button type="button" (click)="projectForm = projectForm === 'existing' ? '' : 'existing'" [disabled]="saving"
-            [attr.aria-expanded]="projectForm === 'existing'" title="Add a folder that already exists on the host running Kompile">Add existing folder</button>
-          <button mat-stroked-button type="button" (click)="projectForm = projectForm === 'new' ? '' : 'new'" [disabled]="saving"
-            [attr.aria-expanded]="projectForm === 'new'" title="Create a new project folder on the host running Kompile">New project</button>
-        </div>
-        <form *ngIf="projectForm === 'existing'" (ngSubmit)="addProject()">
-          <label for="workspace-directory">Existing folder</label>
-          <input id="workspace-directory" name="directory" [(ngModel)]="directory" placeholder="/absolute/project/path" required>
-          <button mat-flat-button color="primary" type="submit" [disabled]="saving || !directory.trim()">Add folder</button>
-        </form>
-        <form *ngIf="projectForm === 'new'" (ngSubmit)="createProject()">
-          <label for="workspace-parent">Existing parent folder</label>
-          <input id="workspace-parent" name="parentDirectory" [(ngModel)]="parentDirectory" placeholder="/absolute/parent/path" required>
-          <label for="workspace-name">New project folder name</label>
-          <input id="workspace-name" name="projectName" [(ngModel)]="projectName" placeholder="my-project" maxlength="128" required>
-          <small>Creates a new folder without changing existing files. Chat uses this folder's CLI defaults.</small>
-          <button mat-flat-button color="primary" type="submit" [disabled]="saving || !parentDirectory.trim() || !projectName.trim()">Create project</button>
-        </form>
-        <p role="alert" *ngIf="error">{{ error }}</p>
-        <div class="chat-search">
-          <label for="workspace-chat-search">Search chat titles</label>
-          <input id="workspace-chat-search" type="search" [(ngModel)]="titleSearch" placeholder="Filter chats by title…">
-          <button mat-button type="button" *ngIf="titleSearch" (click)="titleSearch = ''">Clear search</button>
-        </div>
-        <section *ngFor="let project of projects; trackBy: trackProject">
-          <h3 [title]="project.workingDirectory">{{ project.name }}<span *ngIf="project.available === false"> (offline)</span></h3>
-          <small>{{ project.workingDirectory }}</small>
-          <small *ngIf="project.available === false" role="status">Folder is no longer available on disk.</small>
-          <button mat-stroked-button type="button" (click)="beginChat(project)" [disabled]="saving || project.available === false"
-            title="Configure a new chat; open chats keep running"><mat-icon>add</mat-icon> New chat</button>
-          <details class="vendor-folder kompile-folder" [open]="!vendorCollapsed(project.id, 'kompile')"
-            (toggle)="rememberVendorCollapse(project.id, 'kompile', $event)">
-            <summary>Kompile ({{ workspaceChats(project).length }}{{ titleSearch.trim() ? ' / ' + workspaceChatCount(project) : '' }})</summary>
-          <ng-container *ngFor="let chat of workspaceChats(project); trackBy: trackWorkspaceChat">
-          <div class="chat-row">
-            <button mat-button type="button" class="chat" (click)="open(project, chat)"
-              [class.selected]="activeId === chat.id" [attr.aria-pressed]="activeId === chat.id"
-              [title]="chat.name"><span class="chat-title">{{ chat.name }}</span> <small *ngIf="routeLabel(chat) as route" data-testid="chat-route">{{ route }}</small> <app-chat-activity-indicator [activity]="activity(chat.id)"></app-chat-activity-indicator></button>
-            <button mat-icon-button type="button" (click)="startRename(chat)" [disabled]="saving"
-              aria-label="Rename chat" title="Rename chat"><mat-icon>edit</mat-icon></button>
-            <form class="rename-chat" *ngIf="editingId === chat.id" (ngSubmit)="rename(project, chat)">
-              <label [for]="'chat-title-' + chat.id">Chat title</label>
-              <textarea [id]="'chat-title-' + chat.id" name="title" [(ngModel)]="editingTitle" required></textarea>
-              <button mat-button type="submit" [disabled]="saving || !editingTitle.trim()">Save</button>
-              <button mat-button type="button" (click)="editingId = ''" [disabled]="saving">Cancel</button>
-            </form>
-          </div>
-          </ng-container>
-            <small *ngIf="!workspaceChats(project).length" role="status">{{ titleSearch.trim() ? 'No matching chat titles.' : 'No Kompile chats for this project.' }}</small>
-          </details>
-          <button mat-stroked-button type="button" (click)="refreshNativeFolders(project)" [disabled]="nativeLoading || saving || project.available === false">Refresh vendor chats</button>
-          <p *ngIf="nativeLoading" role="status">Loading vendor folders…</p>
-          <p *ngIf="nativeError" role="alert">{{ nativeError }}</p>
-          <details *ngFor="let folder of nativeFolders[project.id]; trackBy: trackVendor" class="vendor-folder native-folder"
-            [open]="!vendorCollapsed(project.id, folder.source)" (toggle)="rememberVendorCollapse(project.id, folder.source, $event)"
-            [attr.aria-busy]="folder.loading">
-            <summary>{{ folder.name }} {{ folder.loading ? '— Loading chats…' : '(' + nativeChats(folder).length + (titleSearch.trim() ? ' / ' + folder.chats.length : '') + ')' }}</summary>
-            <p *ngIf="folder.loading" role="status">Loading {{ folder.name }} chats for this project…</p>
-            <p *ngIf="folder.error" role="alert">{{ folder.error }}</p>
-            <small *ngIf="!folder.loading && !nativeChats(folder).length && !folder.error" role="status">{{ titleSearch.trim() ? 'No matching chat titles.' : 'No chats for this project.' }}</small>
-            <button mat-button type="button" class="chat" *ngFor="let chat of nativeChats(folder); trackBy: trackNativeChat"
-              [disabled]="saving" (click)="openNative(folder, chat)" [title]="chat.title || chat.sessionId">
-              {{ chat.title || chat.sessionId }}
-            </button>
-          </details>
-        </section>
-      </aside>
-      <main>
-        <nav aria-label="Open chats">
-          <span *ngFor="let item of opened">
-            <button mat-stroked-button type="button" (click)="open(item.project, item.chat)" [class.selected]="activeId === item.chat.id"
-              [title]="item.project.name + ' / ' + item.chat.name + ' (' + item.project.workingDirectory + ')'">
-              <span class="tab-name">{{ item.project.name }} / {{ item.chat.name }}</span>
-              <app-chat-activity-indicator [activity]="activity(item.chat.id)"></app-chat-activity-indicator>
-            </button>
-            <!-- disabledInteractive keeps the reason visible on a running chat; close() re-checks busy(). -->
-            <button mat-icon-button type="button" class="close-chat" disabledInteractive (click)="close(item.chat.id)"
-              [disabled]="busy(item.chat.id)" aria-label="Close chat"
-              [title]="busy(item.chat.id) ? 'Stop the running chat before closing it' : 'Close this chat; it stays listed under its folder'"><mat-icon>close</mat-icon></button>
-          </span>
-        </nav>
-        <p *ngIf="!opened.length" class="empty">Select a project chat or create one. Other open chats keep running when you switch.</p>
-        <app-workspace-chat-pane *ngFor="let item of opened; trackBy: trackChat"
-          [style.display]="activeId === item.chat.id ? 'block' : 'none'"
-          [project]="item.project" [chat]="item.chat" [active]="activeId === item.chat.id"
-          (newChatRequested)="beginChat(item.project)"
-          (cliAuthRequested)="openCliAuth($event)">
-        </app-workspace-chat-pane>
-      </main>
-    </div>
     <app-cli-terminal-console id="workspace-cli-terminal" *ngIf="terminalMounted"
       [visible]="terminalVisible" [workingDirectory]="terminalDirectory"
       [launchRequest]="terminalLaunchRequest"
@@ -194,9 +346,9 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
     </app-cli-terminal-console>`,
   styles: [`
     :host {
-      display:flex; flex-direction:column; height:100%; min-height:0;
-      --mdc-text-button-container-height: 32px;
-      --mdc-outlined-button-container-height: 32px;
+      display:flex; flex-direction:column; height:100%; min-height:0; width:100%;
+      --mdc-text-button-container-height: 30px;
+      --mdc-outlined-button-container-height: 30px;
       --mdc-filled-button-container-height: 32px;
       --mat-text-button-touch-target-display: none;
       --mat-outlined-button-touch-target-display: none;
@@ -205,37 +357,223 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
     }
     /* Native inputs and scrollbars follow the page theme. */
     :host-context(body.dark-theme) { color-scheme: dark; }
-    .workspace { position:relative; display:flex; flex:1; min-height:0; }
-    .terminal-launcher { padding:4px 8px; flex-shrink:0; }
+    .workspace { position:relative; display:flex; flex:1; min-height:0; width:100%; }
+    .terminal-launcher {
+      display:flex; align-items:center; flex-wrap:nowrap; gap:4px;
+      padding:2px 10px; flex-shrink:0;
+      overflow-x:auto; overscroll-behavior-inline:contain; scrollbar-width:thin;
+      border-top:1px solid var(--border-color, #dee2e6);
+      background:var(--bg-surface, #fff);
+      --mdc-outlined-button-container-height: 26px;
+    }
+    .terminal-launcher > button,
+    .terminal-launcher > a { flex:0 0 auto; white-space:nowrap; font-size:0.78rem; }
+    .folder-browser { margin-top:6px; border:1px solid var(--border-color, #dee2e6); border-radius:6px; background:var(--bg-body, #f8f9fa); padding:4px; }
+    .browse-current { display:flex; align-items:center; gap:4px; padding-bottom:4px; border-bottom:1px solid var(--border-color, #dee2e6); }
+    .browse-path { flex:1; min-width:0; font-size:0.72rem; color:var(--text-secondary, #6c757d); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .browse-use-btn.mat-mdc-button { min-width:0; padding:0 6px; font-size:0.74rem; height:24px; }
+    .browse-list { max-height:160px; overflow-y:auto; display:flex; flex-direction:column; margin-top:2px; }
+    .browse-entry.mat-mdc-button { justify-content:flex-start; width:100%; min-height:26px; height:26px; padding:0 6px; font-size:0.76rem; }
+    .browse-icon { font-size:15px; width:15px; height:15px; margin-right:4px; color:var(--text-secondary, #6c757d); }
+    .browse-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .discovered-projects-section { margin:8px 8px 6px; border:1px solid var(--border-color, #dee2e6); border-radius:8px; background:var(--bg-body, #f8f9fa); overflow:hidden; }
+    .discovered-header { display:flex; align-items:center; gap:6px; padding:6px 8px; cursor:pointer; font-size:0.78rem; font-weight:600; color:var(--text-secondary, #6c757d); list-style:none; }
+    .discovered-header::-webkit-details-marker { display:none; }
+    .discovered-icon { font-size:16px; width:16px; height:16px; }
+    .discovered-list { display:flex; flex-direction:column; gap:2px; padding:4px; border-top:1px solid var(--border-color, #dee2e6); background:var(--bg-surface, #fff); max-height:220px; overflow-y:auto; }
+    .discovered-item.mat-mdc-button { width:100%; justify-content:flex-start; text-align:left; min-height:34px; height:auto; padding:4px 6px; line-height:1.2; }
+    .discovered-item-icon { font-size:16px; width:16px; height:16px; flex-shrink:0; color:var(--text-secondary, #6c757d); margin-right:6px; }
+    .discovered-item-text { display:flex; flex-direction:column; min-width:0; flex:1; }
+    .discovered-item-name { font-size:0.8rem; font-weight:500; color:var(--text-primary, #212529); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .discovered-item-path { font-size:0.68rem; color:var(--text-tertiary, #868e96); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .discovered-load-tag { font-size:0.7rem; color:var(--color-primary, #1976d2); margin-left:6px; flex-shrink:0; }
+    .empty-discovered { margin-top:14px; max-width:640px; }
+    .empty-discovered-heading { font-size:0.84rem; color:var(--text-secondary, #6c757d); margin-bottom:8px; }
+    .empty-discovered-chips { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; }
     .mobile-folder-toolbar, .folder-backdrop, .close-folders { display:none; }
     :host > app-unified-chat { display:block; flex:1; min-height:0; }
-    aside { width:260px; flex-shrink:0; overflow:auto; padding:16px; border-right:1px solid var(--border-color, #dee2e6); }
-    aside a { color: var(--color-primary, #1976d2); }
+
+    /* Desktop collapsed sidebar rail */
+    .sidebar-expand-rail {
+      display:flex; flex-direction:column; align-items:center; gap:4px;
+      padding:8px 4px; flex-shrink:0;
+      border-right:1px solid var(--border-color, #dee2e6);
+      background:var(--bg-surface, #fff);
+    }
+    aside.desktop-collapsed { display:none; }
+
+    /* Unified left chat sidebar (Open tabs + History) */
+    aside {
+      width:276px; flex-shrink:0; display:flex; flex-direction:column; min-height:0;
+      background:var(--bg-surface, #fff);
+      border-right:1px solid var(--border-color, #dee2e6);
+      overflow:hidden;
+    }
+    aside a { color: var(--text-secondary, #6c757d); }
+    .sidebar-top-bar {
+      display:flex; align-items:center; gap:6px; padding:10px 10px 6px; flex-shrink:0;
+    }
+    .primary-new-chat { flex:1; min-width:0; justify-content:flex-start; font-weight:600; }
+    .sidebar-title-fallback { flex:1; font-weight:600; font-size:0.95rem; padding-left:4px; }
+    .sidebar-top-actions { display:flex; align-items:center; gap:2px; flex-shrink:0; }
+    .sidebar-icon-btn.mat-mdc-icon-button.mat-mdc-button-base,
+    .collapse-sidebar-btn.mat-mdc-icon-button.mat-mdc-button-base,
+    .project-action-btn.mat-mdc-icon-button.mat-mdc-button-base,
+    .rename-trigger.mat-mdc-icon-button.mat-mdc-button-base {
+      --mdc-icon-button-state-layer-size: 28px; --mdc-icon-button-icon-size: 18px; padding: 5px;
+      color: var(--text-secondary, #6c757d);
+    }
+    .folder-form {
+      padding:8px 10px; margin:0 10px 8px; border-radius:8px;
+      background:var(--bg-body, #f8f9fa); border:1px solid var(--border-color, #dee2e6);
+    }
+    .form-actions { display:flex; gap:6px; margin-top:4px; }
+    .chat-search { padding:4px 10px 8px; flex-shrink:0; }
+    .search-input-wrap {
+      display:flex; align-items:center; gap:4px; padding:0 8px;
+      border:1px solid var(--border-color, #dee2e6); border-radius:8px;
+      background:var(--bg-body, #f8f9fa);
+    }
+    .search-input-wrap:focus-within { border-color:var(--color-primary, #1976d2); }
+    .search-prefix-icon { font-size:17px; width:17px; height:17px; color:var(--text-tertiary, #868e96); flex-shrink:0; }
+    .search-input-wrap input {
+      border:0; margin:0; padding:6px 2px; background:transparent; flex:1; min-width:0; font-size:0.86rem;
+    }
+    .clear-search-btn { min-width:0; padding:0 6px; font-size:0.78rem; }
+
+    .sidebar-group-heading {
+      font-size:0.7rem; font-weight:700; text-transform:uppercase; letter-spacing:0.06em;
+      color:var(--text-tertiary, #868e96); padding:6px 12px 4px;
+    }
+    .open-chats-section {
+      flex-shrink:0; max-height:36%; overflow-y:auto;
+      border-bottom:1px solid var(--border-color, #dee2e6);
+      padding-bottom:6px;
+    }
+    nav.left-chat-tabs {
+      display:flex; flex-direction:column; gap:2px; padding:0 8px;
+    }
+    .open-tab-item {
+      display:flex; align-items:center; gap:2px; min-width:0; border-radius:8px;
+      transition:background-color 0.15s ease;
+    }
+    .open-tab-item:hover { background:var(--bg-body, rgba(0, 0, 0, 0.04)); }
+    .open-tab-item.selected-tab { background:var(--color-primary-light, rgba(25, 118, 210, 0.12)); }
+    .tab-btn.mat-mdc-button {
+      display:flex; flex:1; min-width:0; height:auto; min-height:32px;
+      padding:5px 8px; justify-content:space-between; align-items:center; gap:6px;
+      text-align:left; border-radius:8px; overflow:hidden;
+    }
+    .tab-btn ::ng-deep .mdc-button__label {
+      display:flex; align-items:center; justify-content:space-between;
+      gap:6px; width:100%; min-width:0; overflow:hidden;
+    }
+    .tab-text { display:flex; flex-direction:column; min-width:0; flex:1; overflow:hidden; }
+    .tab-name {
+      display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis;
+      white-space:nowrap; font-size:0.86rem; font-weight:500; line-height:1.25;
+    }
+    .tab-project {
+      display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      font-size:0.72rem; color:var(--text-secondary, #6c757d); line-height:1.2;
+    }
+
+    .history-scroll { flex:1; min-height:0; overflow-y:auto; padding:4px 8px 12px; }
+    .history-heading { padding-left:4px; }
+    .project-group {
+      margin-top:8px; border:1px solid var(--border-color, #dee2e6); border-radius:8px;
+      background:var(--bg-body, #f8f9fa); overflow:hidden;
+    }
+    .project-group:first-of-type { margin-top:2px; }
+    .project-group.project-offline { opacity:0.78; }
+    .project-group-details > summary.project-header {
+      display:flex; align-items:center; gap:6px; padding:6px 6px 6px 8px;
+      cursor:pointer; list-style:none; user-select:none;
+    }
+    .project-group-details > summary.project-header::-webkit-details-marker { display:none; }
+    .project-group-details > summary.project-header:hover { background:rgba(0, 0, 0, 0.03); }
+    .project-folder-icon {
+      font-size:17px; width:17px; height:17px; flex-shrink:0;
+      color:var(--text-secondary, #6c757d);
+    }
+    .project-title-block { display:flex; flex-direction:column; flex:1; min-width:0; }
+    .project-header h3 {
+      margin:0; font-size:0.83rem; font-weight:700; color:var(--text-primary, #212529);
+      overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; line-height:1.2;
+    }
+    .offline-tag { font-weight:500; font-size:0.74rem; color:var(--text-secondary, #6c757d); }
+    .project-path {
+      display:block; font-size:0.69rem; line-height:1.2;
+      overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      color:var(--text-tertiary, #868e96);
+    }
+    .project-total-count { flex-shrink:0; }
+    .project-header-actions { display:flex; align-items:center; gap:0; flex-shrink:0; }
+    .project-remove-btn { opacity:0.45; }
+    .project-header:hover .project-remove-btn, .project-remove-btn:focus-visible { opacity:1; }
+    .project-body {
+      padding:2px 6px 6px; border-top:1px solid var(--border-color, #dee2e6);
+      background:var(--bg-surface, #fff);
+    }
+    .empty-vendors-toggle.mat-mdc-button {
+      width:100%; justify-content:flex-start; font-size:0.74rem; min-height:26px; height:26px;
+      padding:0 6px; margin-top:2px; color:var(--text-tertiary, #868e96);
+    }
+
     main { flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; }
     app-workspace-chat-pane { flex:1; min-height:0; }
-    /* One row of one-line tabs: a long chat name is cut short here (full name in the tooltip), never wrapped
-       into a block that takes the conversation's height. */
-    nav { display:flex; flex-shrink:0; flex-wrap:nowrap; overflow-x:auto; overscroll-behavior-inline:contain;
-      gap:8px; padding:6px 8px; border-bottom:1px solid var(--border-color, #dee2e6); }
-    nav > span { display:inline-flex; flex:0 0 auto; align-items:center; gap:2px; min-width:0; max-width:100%; }
-    nav button.mat-mdc-outlined-button { height:auto; min-height:32px; padding:4px 8px; white-space:nowrap; min-width:0; }
-    .tab-name { display:inline-block; max-width:min(360px, 40vw); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:middle; margin-right:6px; }
-    section { margin-top:20px; } h3 { margin-bottom:4px; }
-    small { display:block; overflow-wrap:anywhere; margin-bottom:8px; color: var(--text-secondary, #6c757d); }
-    .folder-actions { display:flex; flex-wrap:wrap; gap:8px; }
-    .chat-search { margin-top:16px; }
-    .vendor-folder { margin:12px 0; border-bottom:1px solid var(--border-color, #dee2e6); padding-bottom:8px; }
-    .vendor-folder > summary { cursor:pointer; font-weight:600; padding:8px 0; overflow-wrap:anywhere; }
+
+    .vendor-folder { margin:4px 0; border-bottom:1px solid var(--border-color, #dee2e6); padding-bottom:4px; }
+    .vendor-folder:last-child { border-bottom:0; }
+    .vendor-folder > summary {
+      display:flex; align-items:center; gap:6px; cursor:pointer;
+      font-size:0.78rem; font-weight:600; color:var(--text-secondary, #6c757d);
+      padding:5px 6px; border-radius:6px; list-style:none;
+    }
+    .vendor-folder > summary::-webkit-details-marker { display:none; }
+    .vendor-folder > summary:hover { background:var(--bg-body, rgba(0, 0, 0, 0.04)); }
     .vendor-folder > summary:focus-visible { outline:2px solid var(--color-primary, #1976d2); outline-offset:2px; }
+    .source-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
+    .source-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .source-count {
+      font-size:0.72rem; font-weight:600; color:var(--text-tertiary, #868e96);
+      background:var(--bg-body, #f1f3f5); padding:1px 6px; border-radius:10px;
+    }
+    .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+
     label, input { display:block; }
-    input { box-sizing:border-box; width:100%; margin:8px 0; padding:6px 8px; font:inherit;
+    input { box-sizing:border-box; width:100%; margin:6px 0; padding:6px 8px; font:inherit;
       border:1px solid var(--border-color, #dee2e6); border-radius:6px;
       background: var(--bg-body, #f8f9fa); color: var(--text-primary, #212529); }
     input:focus { outline:none; border-color: var(--color-primary, #1976d2); }
-    .chat-row { display:flex; flex-wrap:wrap; align-items:flex-start; }
-    .chat.mat-mdc-button { display:flex; flex:1; min-width:0; height:auto; min-height:32px; padding:8px; text-align:left; white-space:normal; overflow-wrap:anywhere; justify-content:flex-start; margin:2px 0; }
-    .rename-chat { width:100%; }
-    textarea { box-sizing:border-box; width:100%; min-height:64px; font:inherit; background:var(--bg-body); color:var(--text-primary); }
+
+    .chat-row {
+      display:flex; flex-wrap:wrap; align-items:center; border-radius:8px; margin:1px 0;
+    }
+    .chat-row:hover { background:var(--bg-body, rgba(0, 0, 0, 0.04)); }
+    .chat-row.active-row { background:var(--color-primary-light, rgba(25, 118, 210, 0.1)); }
+    .chat.mat-mdc-button {
+      display:flex; flex:1; min-width:0; height:auto; min-height:30px;
+      padding:6px 8px; text-align:left; justify-content:space-between; align-items:center; gap:6px;
+      white-space:normal; overflow-wrap:anywhere; border-radius:8px;
+    }
+    .chat-item-body { display:flex; flex-direction:column; min-width:0; flex:1; }
+    .chat-title {
+      font-size:0.85rem; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2;
+      -webkit-box-orient:vertical; overflow:hidden;
+    }
+    .chat-subline {
+      font-size:0.72rem; color:var(--text-tertiary, #868e96);
+      overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    }
+    .native-chat.mat-mdc-button { width:100%; justify-content:flex-start; }
+    .rename-trigger { opacity:0.55; flex-shrink:0; }
+    .chat-row:hover .rename-trigger, .rename-trigger:focus-visible { opacity:1; }
+    .rename-chat { width:100%; padding:4px 6px 6px; }
+    textarea { box-sizing:border-box; width:100%; min-height:56px; font:inherit; background:var(--bg-body); color:var(--text-primary); }
+    .empty-folder-note, .status-note {
+      display:block; padding:4px 8px; margin:0; font-size:0.78rem; color:var(--text-secondary, #6c757d);
+    }
     .selected.mat-mdc-button-base {
       background: var(--color-primary-light, rgba(25, 118, 210, 0.1));
       --mdc-text-button-label-text-color: var(--color-primary, #1976d2);
@@ -243,31 +581,34 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       --mdc-outlined-button-outline-color: var(--color-primary, #1976d2);
     }
     .close-chat.mat-mdc-icon-button.mat-mdc-button-base {
-      --mdc-icon-button-state-layer-size: 28px; --mdc-icon-button-icon-size: 18px; padding: 5px;
+      --mdc-icon-button-state-layer-size: 26px; --mdc-icon-button-icon-size: 16px; padding: 5px;
+      flex-shrink:0;
     }
-    .close-chat .mat-icon { width: 18px; height: 18px; font-size: 18px; line-height: 18px; }
-    .empty { padding:24px; color: var(--text-secondary, #6c757d); }
-    [role=alert] { color: var(--status-error-text, #c62828); overflow-wrap:anywhere; }
+    .close-chat .mat-icon { width: 16px; height: 16px; font-size: 16px; line-height: 16px; }
+    .empty { padding:32px 24px; color: var(--text-secondary, #6c757d); font-size:0.95rem; }
+    [role=alert] { color: var(--status-error-text, #c62828); overflow-wrap:anywhere; padding:0 10px; font-size:0.82rem; }
+
     @media(max-width:768px) {
       .workspace { flex-direction:column; }
-      .mobile-folder-toolbar { display:flex; flex-shrink:0; padding:4px 8px; }
-      aside { display:none; position:absolute; top:52px; bottom:0; left:0; z-index:20;
-        box-sizing:border-box; width:min(90%, 320px); padding:12px;
-        background:var(--bg-surface, #fff); overscroll-behavior:contain; }
-      aside.mobile-open { display:block; }
-      .close-folders { display:block; float:right; }
-      .folder-backdrop.visible { display:block; position:absolute; inset:52px 0 0; z-index:19;
-        border:0; background:rgba(0, 0, 0, .35); }
-      nav > span { max-width:85%; }
-      .tab-name { max-width:60vw; }
-      .mat-mdc-button-base, .chat.mat-mdc-button, nav button.mat-mdc-outlined-button { min-height:44px; }
-      nav > span > button.mat-mdc-outlined-button { flex:1; }
+      .sidebar-expand-rail, .collapse-sidebar-btn, .mobile-folder-toolbar, .terminal-launcher { display:none; }
+      aside, aside.desktop-collapsed {
+        display:none; position:fixed; top:0; left:0; right:0;
+        bottom:calc(54px + env(safe-area-inset-bottom, 0px)); z-index:900;
+        box-sizing:border-box; width:100%; max-width:100%;
+        background:var(--bg-surface, #fff); overscroll-behavior:contain;
+        border-right:0; box-shadow:none;
+      }
+      aside.mobile-open { display:flex; }
+      .close-folders { display:inline-flex; }
+      .folder-backdrop.visible { display:none; }
+      .open-chats-section { max-height:40%; }
+      .mat-mdc-button-base, .chat.mat-mdc-button, .tab-btn.mat-mdc-button { min-height:44px; }
       .close-chat.mat-mdc-icon-button.mat-mdc-button-base, .close-folders.mat-mdc-icon-button.mat-mdc-button-base {
         --mdc-icon-button-state-layer-size:44px; width:44px; height:44px; flex-shrink:0; padding:12px;
       }
-      .vendor-folder > summary { box-sizing:border-box; min-height:44px; padding:12px 0; }
+      .vendor-folder > summary { box-sizing:border-box; min-height:44px; padding:10px 6px; }
       input, select, textarea { font-size:16px; }
-      input, select { min-height:44px; }
+      input, select { min-height:40px; }
     }
     /* The page scrolls on narrow or short viewports (see the app shell), so nothing here
        pins itself to the viewport height. */
@@ -296,6 +637,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       if (!result?.changed) return;
       this.panes?.forEach(pane => pane.view?.refreshModelCatalog());
       this.singleChat?.refreshModelCatalog();
+      this.refreshNativeFolders();
     });
   }
   onTerminalCommandExited(view: CliTerminalView): void {
@@ -304,18 +646,53 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     this.singleChat?.refreshModelCatalog();
   }
   foldersOpen = false;
+  sidebarCollapsed = false;
   closeFolders(): void {
-    if (!this.foldersOpen) return;
+    if (!this.foldersOpen) {
+      this.mainPanelNav?.setMobileChatsOpen(false);
+      return;
+    }
     this.foldersOpen = false;
+    this.mainPanelNav?.setMobileChatsOpen(false);
     this.folderToggle?.nativeElement.focus();
   }
+  get activeProject(): WorkspaceProject | undefined {
+    const current = this.opened.find(item => item.chat.id === this.activeId)?.project;
+    if (current && current.available !== false) return current;
+    return this.projects.find(project => project.available !== false) || this.projects[0];
+  }
+  get activeChatName(): string {
+    return this.opened.find(item => item.chat.id === this.activeId)?.chat.name || '';
+  }
+  beginDefaultChat(): void {
+    const project = this.activeProject;
+    if (project) this.beginChat(project);
+  }
+  sourceDotColor(source: string): string {
+    const key = (source || '').toLowerCase();
+    if (key.includes('claude')) return '#d97706';
+    if (key.includes('codex') || key.includes('openai')) return '#10b981';
+    if (key.includes('opencode')) return '#6366f1';
+    if (key.includes('gemini') || key.includes('agy') || key.includes('antigravity')) return '#4285f4';
+    if (key.includes('qwen')) return '#8b5cf6';
+    if (key.includes('pi')) return '#ec4899';
+    return '#1976d2';
+  }
   projects: WorkspaceProject[] = [];
+  discoveredProjects: DiscoveredProject[] = [];
+  discoveredExpanded = false;
+  browseResult: DirectoryBrowse | null = null;
+  browseLoading = false;
+  browseError = '';
   opened: OpenChat[] = [];
+  private readonly hydratedIds = new Set<string>();
   activeId = '';
   editingId = '';
   editingTitle = '';
   titleSearch = '';
   private readonly collapsedVendors: Record<string, Record<string, boolean>> = {};
+  private readonly collapsedProjects: Record<string, boolean> = {};
+  readonly showEmptyVendors: Record<string, boolean> = {};
   private titleRevision = 0;
   directory = '';
   parentDirectory = '';
@@ -338,17 +715,37 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private readonly url = `${this.backendUrl}/agents/chat/workspace`;
   private readonly openKey = `kompile-workspace-open:${this.backendUrl}`;
   // The child views throttle stream rendering outside Angular; poll only status badges.
+  private static readonly MAX_CONCURRENT_NATIVE_FOLDER_FETCHES = 2;
+  private activeNativeFolderFetches = 0;
+  private readonly nativeFolderQueue: Array<() => void> = [];
   private statusTimer?: ReturnType<typeof setInterval>;
   private titleTimer?: ReturnType<typeof setInterval>;
   private titleReadPending = false;
-  constructor(private http: HttpClient, private cdr: ChangeDetectorRef, private dialogs: MatDialog) { super(); }
+  constructor(private http: HttpClient, private cdr: ChangeDetectorRef, private dialogs: MatDialog,
+              private zone: NgZone, @Optional() private mainPanelNav?: MainPanelNavigationService) { super(); }
   ngOnInit(): void {
-    this.statusTimer = setInterval(() => this.cdr.markForCheck(), 1000);
+    if (this.mainPanelNav) {
+      this.subscriptions.add(this.mainPanelNav.mobileChatsOpen$.subscribe(open => {
+        if (this.foldersOpen !== open) {
+          this.foldersOpen = open;
+          this.cdr.markForCheck();
+        }
+      }));
+    }
+    // Poll status badges outside Angular so idle workspaces never trigger 1Hz change detection.
+    this.zone.runOutsideAngular(() => {
+      this.statusTimer = setInterval(() => {
+        if (this.opened.length && this.panes?.some(pane => pane.busy || pane.activity.active)) {
+          this.zone.run(() => this.cdr.markForCheck());
+        }
+      }, 1000);
+    });
     this.titleTimer = setInterval(() => this.refreshTitles(), 10_000);
     this.subscriptions.add(this.http.get<WorkspaceView>(this.url).subscribe({
       next: view => {
         this.enabled = view.enabled;
-        this.projects = view.projects;
+        this.projects = this.dedupeProjects(view.projects || []);
+        this.discoveredProjects = view.discoveredProjects || [];
         this.parentDirectory = view.workingDirectory || '';
         this.loading = false;
         if (this.enabled) this.loadNativeSources();
@@ -364,12 +761,44 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     }));
   }
   ngOnDestroy(): void {
+    this.mainPanelNav?.setMobileChatsOpen(false);
     this.subscriptions.unsubscribe(); clearInterval(this.statusTimer); clearInterval(this.titleTimer);
   }
   /** Where the chat runs now; before its first recorded turn, the vendor and model it was created with. */
   routeLabel(chat: WorkspaceChat): string {
     if (chat.route) return chat.route;
     return chat.framework ? chat.framework + (chat.model ? ' / ' + chat.model : '') : '';
+  }
+  private dedupeProjects(incoming: WorkspaceProject[]): WorkspaceProject[] {
+    const byKey = new Map<string, WorkspaceProject>();
+    for (const project of incoming) {
+      const dirKey = (project.workingDirectory || '').trim().replace(/\/+$/, '') || project.id;
+      const existing = byKey.get(project.id) || byKey.get(dirKey);
+      if (!existing) {
+        byKey.set(project.id, project);
+        byKey.set(dirKey, project);
+      } else {
+        const seen = new Set(existing.chats.map(c => c.id));
+        const extra = project.chats.filter(c => !seen.has(c.id));
+        if (extra.length) existing.chats = [...existing.chats, ...extra];
+      }
+    }
+    return Array.from(new Set(byKey.values()));
+  }
+  private dedupeNativeSources(sources: NativeSource[]): NativeSource[] {
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+    const unique: NativeSource[] = [];
+    for (const item of sources || []) {
+      const id = (item.source || '').trim().toLowerCase();
+      const name = (item.name || '').trim().toLowerCase();
+      if (!id || id === 'kompile' || name === 'kompile') continue;
+      if (seenIds.has(id) || (name && seenNames.has(name))) continue;
+      seenIds.add(id);
+      if (name) seenNames.add(name);
+      unique.push(item);
+    }
+    return unique;
   }
   private refreshTitles(): void {
     if (!this.enabled || this.loading || this.saving || this.titleReadPending || document.visibilityState === 'hidden') return;
@@ -380,7 +809,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         this.titleReadPending = false;
         if (this.saving || revision !== this.titleRevision) return;
         // Keep live pane inputs and transports mounted; update titles on their existing objects.
-        this.projects = view.projects.map(incoming => {
+        this.projects = this.dedupeProjects(view.projects || []).map(incoming => {
           const project = this.projects.find(p => p.id === incoming.id);
           if (!project) return incoming;
           project.name = incoming.name;
@@ -392,6 +821,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           });
           return project;
         });
+        if (view.discoveredProjects) this.discoveredProjects = view.discoveredProjects;
         this.syncNativeProjects();
         this.cdr.markForCheck();
       },
@@ -403,7 +833,8 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     this.nativeLoading = true; this.nativeError = '';
     this.subscriptions.add(this.http.get<NativeSource[]>(`${this.url}/native-sources`).subscribe({
       next: sources => {
-        this.nativeSources = sources; this.nativeSourcesLoaded = true; this.nativeLoading = false;
+        this.nativeSources = this.dedupeNativeSources(sources);
+        this.nativeSourcesLoaded = true; this.nativeLoading = false;
         this.syncNativeProjects(); this.cdr.markForCheck();
       },
       error: err => {
@@ -429,22 +860,45 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       for (const folder of folders) {
         if (folder.loading) continue;
         folder.loading = true; folder.error = '';
-        this.subscriptions.add(this.http.get<NativeFolder>(
-          `${this.url}/projects/${encodeURIComponent(target.id)}/native-folders/${encodeURIComponent(folder.source)}`,
-          { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }).subscribe({
-          next: result => {
-            // Preserve the last successful list on failure, and keep live panes mounted.
-            if (!result.error) folder.chats = result.chats;
-            folder.error = result.error; folder.loading = false; this.cdr.markForCheck();
-          },
-          error: err => {
-            folder.error = err?.error?.message || err?.message || 'Cannot read vendor chats';
-            folder.loading = false; this.cdr.markForCheck();
-          }
-        }));
+        this.enqueueNativeFolderFetch(() => {
+          this.subscriptions.add(this.http.get<NativeFolder>(
+            `${this.url}/projects/${encodeURIComponent(target.id)}/native-folders/${encodeURIComponent(folder.source)}`,
+            { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }).subscribe({
+            next: result => {
+              // Preserve the last successful list on failure, and keep live panes mounted.
+              if (!result.error) folder.chats = result.chats;
+              folder.error = result.error; folder.loading = false;
+              this.completeNativeFolderFetch();
+              this.cdr.markForCheck();
+            },
+            error: err => {
+              folder.error = err?.error?.message || err?.message || 'Cannot read vendor chats';
+              folder.loading = false;
+              this.completeNativeFolderFetch();
+              this.cdr.markForCheck();
+            }
+          }));
+        });
       }
     }
     this.cdr.markForCheck();
+  }
+  private enqueueNativeFolderFetch(task: () => void): void {
+    if (this.activeNativeFolderFetches < ChatWorkspaceComponent.MAX_CONCURRENT_NATIVE_FOLDER_FETCHES) {
+      this.activeNativeFolderFetches++;
+      task();
+    } else {
+      this.nativeFolderQueue.push(task);
+    }
+  }
+  private completeNativeFolderFetch(): void {
+    this.activeNativeFolderFetches = Math.max(0, this.activeNativeFolderFetches - 1);
+    while (this.activeNativeFolderFetches < ChatWorkspaceComponent.MAX_CONCURRENT_NATIVE_FOLDER_FETCHES
+      && this.nativeFolderQueue.length) {
+      const next = this.nativeFolderQueue.shift()!;
+      this.activeNativeFolderFetches++;
+      next();
+    }
   }
   workspaceChats(project: WorkspaceProject): WorkspaceChat[] {
     const query = this.titleSearch.trim().toLocaleLowerCase();
@@ -463,6 +917,85 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   rememberVendorCollapse(projectId: string, source: string, event: Event): void {
     const folders = this.collapsedVendors[projectId] ||= {};
     folders[source] = !(event.target as HTMLDetailsElement).open;
+  }
+  projectTotalChatCount(project: WorkspaceProject): number {
+    const kompileCount = this.workspaceChatCount(project);
+    const nativeCount = (this.nativeFolders[project.id] || []).reduce((sum, folder) => sum + folder.chats.length, 0);
+    return kompileCount + nativeCount;
+  }
+  projectCollapsed(project: WorkspaceProject): boolean {
+    if (this.collapsedProjects[project.id] !== undefined) return this.collapsedProjects[project.id];
+    if (this.titleSearch.trim()) {
+      return this.workspaceChats(project).length === 0
+        && !this.visibleNativeFolders(project).some(f => f.loading || !!f.error || this.nativeChats(f).length > 0);
+    }
+    return true;
+  }
+  rememberProjectCollapse(project: WorkspaceProject, event: Event): void {
+    const isCollapsed = !(event.target as HTMLDetailsElement).open;
+    if (isCollapsed !== this.projectCollapsed(project)) {
+      this.collapsedProjects[project.id] = isCollapsed;
+    }
+  }
+  showKompileFolder(project: WorkspaceProject): boolean {
+    return this.workspaceChatCount(project) > 0 || !!this.showEmptyVendors[project.id];
+  }
+  visibleNativeFolders(project: WorkspaceProject): NativeFolder[] {
+    const folders = this.nativeFolders[project.id] || [];
+    if (this.showEmptyVendors[project.id]) return folders;
+    return folders.filter(folder => folder.loading || !!folder.error || folder.chats.length > 0);
+  }
+  hiddenEmptyVendorCount(project: WorkspaceProject): number {
+    if (this.showEmptyVendors[project.id]) return 0;
+    const emptyKompile = this.workspaceChatCount(project) === 0 ? 1 : 0;
+    const emptyNative = (this.nativeFolders[project.id] || [])
+      .filter(folder => !folder.loading && !folder.error && folder.chats.length === 0).length;
+    return emptyKompile + emptyNative;
+  }
+  hasToggleableEmptyVendors(project: WorkspaceProject): boolean {
+    if (project.available === false && this.workspaceChatCount(project) === 0) return false;
+    if (this.showEmptyVendors[project.id]) {
+      const emptyKompile = this.workspaceChatCount(project) === 0 ? 1 : 0;
+      const emptyNative = (this.nativeFolders[project.id] || [])
+        .filter(folder => !folder.loading && !folder.error && folder.chats.length === 0).length;
+      return emptyKompile + emptyNative > 0;
+    }
+    return this.hiddenEmptyVendorCount(project) > 0;
+  }
+  projectHasNoVisibleVendors(project: WorkspaceProject): boolean {
+    return !this.nativeLoading && !this.nativeError
+      && !this.showKompileFolder(project)
+      && this.visibleNativeFolders(project).length === 0;
+  }
+  toggleEmptyVendors(projectId: string): void {
+    this.showEmptyVendors[projectId] = !this.showEmptyVendors[projectId];
+  }
+  projectBusy(project: WorkspaceProject): boolean {
+    return this.opened.some(item => item.project.id === project.id && this.busy(item.chat.id));
+  }
+  removeProject(project: WorkspaceProject): void {
+    if (!this.enabled || this.saving || this.projectBusy(project)) return;
+    this.saving = true; this.error = ''; this.titleRevision++;
+    this.subscriptions.add(this.http.delete<void>(`${this.url}/projects/${encodeURIComponent(project.id)}`).subscribe({
+      next: () => {
+        this.opened = this.opened.filter(item => item.project.id !== project.id);
+        if (this.activeId && !this.opened.some(item => item.chat.id === this.activeId)) {
+          const next = this.opened[0];
+          this.activeId = '';
+          if (next) this.open(next.project, next.chat);
+        }
+        this.projects = this.projects.filter(p => p.id !== project.id);
+        delete this.nativeFolders[project.id];
+        delete this.collapsedProjects[project.id];
+        delete this.collapsedVendors[project.id];
+        delete this.showEmptyVendors[project.id];
+        this.saveOpen();
+        this.titleRevision++;
+        this.saving = false;
+        this.cdr.markForCheck();
+      },
+      error: err => { this.saving = false; this.fail(err); }
+    }));
   }
   trackProject(_index: number, project: WorkspaceProject): string { return project.id; }
   trackVendor(_index: number, folder: NativeSource): string { return folder.source; }
@@ -503,6 +1036,43 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       }, error: err => { this.saving = false; this.fail(err); }
     }));
   }
+  get unregisteredDiscoveredProjects(): DiscoveredProject[] {
+    const query = this.titleSearch.trim().toLocaleLowerCase();
+    const registeredDirs = new Set(this.projects.map(p => (p.workingDirectory || '').trim().replace(/\/+$/, '')));
+    return this.discoveredProjects.filter(item => {
+      const normalized = (item.workingDirectory || '').trim().replace(/\/+$/, '');
+      if (registeredDirs.has(normalized)) return false;
+      if (!query) return true;
+      return item.name.toLocaleLowerCase().includes(query)
+        || item.workingDirectory.toLocaleLowerCase().includes(query);
+    });
+  }
+  trackDiscovered(_index: number, item: DiscoveredProject): string { return item.workingDirectory; }
+  browseFolder(path?: string): void {
+    if (!this.enabled || this.browseLoading) return;
+    this.browseLoading = true;
+    this.browseError = '';
+    const query = path && path.trim() ? `?path=${encodeURIComponent(path.trim())}` : '';
+    this.subscriptions.add(this.http.get<DirectoryBrowse>(`${this.url}/browse${query}`).subscribe({
+      next: result => {
+        this.browseResult = result;
+        this.directory = result.path;
+        this.browseLoading = false;
+        this.cdr.markForCheck();
+      },
+      error: err => {
+        this.browseLoading = false;
+        this.browseError = err?.error?.message || err?.message || 'Cannot browse folder';
+        this.cdr.markForCheck();
+      }
+    }));
+  }
+  loadProjectFolder(workingDirectory: string): void {
+    if (!this.enabled || this.saving || !workingDirectory?.trim()) return;
+    this.directory = workingDirectory.trim();
+    this.browseResult = null;
+    this.addProject();
+  }
   addProject(): void {
     if (!this.enabled || this.saving || !this.directory.trim()) return;
     this.saving = true; this.error = '';
@@ -514,7 +1084,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           project = existing; // Keep existing panes and the folder list on the same project object.
         } else this.projects = [...this.projects, project];
         this.syncNativeProjects();
-        this.directory = ''; this.projectForm = ''; this.saving = false;
+        this.directory = ''; this.projectForm = ''; this.browseResult = null; this.saving = false;
         if (project.chats.length) this.open(project, project.chats[0]);
         else this.beginChat(project);
       }, error: err => { this.saving = false; this.fail(err); }
@@ -562,11 +1132,16 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       error: err => { this.saving = false; this.fail(err); }
     }));
   }
+  isHydrated(id: string): boolean { return this.hydratedIds.has(id); }
   open(project: WorkspaceProject, chat: WorkspaceChat): void {
-    if (!this.opened.some(item => item.chat.id === chat.id)) {
+    const alreadyOpen = this.opened.some(item => item.chat.id === chat.id);
+    if (!alreadyOpen) {
       if (this.opened.length >= 8) { this.error = 'Close an idle chat before opening another (8 open panes maximum).'; return; }
       this.opened = [...this.opened, { project, chat }];
-    } else {
+    }
+    const alreadyHydrated = this.hydratedIds.has(chat.id);
+    this.hydratedIds.add(chat.id);
+    if (alreadyOpen && alreadyHydrated) {
       // Re-open an idle pane from persisted CLI history, not its stale browser cache.
       this.panes?.find(pane => pane.chat.id === chat.id)?.view?.refreshWorkspaceTranscript();
     }
@@ -576,6 +1151,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   close(id: string): void {
     if (this.busy(id)) return;
     this.opened = this.opened.filter(item => item.chat.id !== id);
+    this.hydratedIds.delete(id);
     if (this.activeId === id) {
       const next = this.opened[0];
       this.activeId = '';
@@ -608,12 +1184,19 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       }
       return null;
     };
+    const restored: OpenChat[] = [];
     for (const id of ids) {
       const found = find(id);
-      if (found) this.open(found.project, found.chat);
+      if (found && !restored.some(item => item.chat.id === found.chat.id) && restored.length < 8) {
+        restored.push(found);
+      }
     }
-    const active = find(activeId);
-    if (active && this.opened.some(item => item.chat.id === active.chat.id)) this.open(active.project, active.chat);
+    if (!restored.length) return;
+    this.opened = restored;
+    const front = restored.find(item => item.chat.id === activeId) || restored[restored.length - 1];
+    this.hydratedIds.add(front.chat.id);
+    this.activeId = front.chat.id;
+    this.saveOpen();
   }
   private fail(err: any): void { this.error = err?.error?.message || err?.message || 'Workspace request failed'; }
 }
