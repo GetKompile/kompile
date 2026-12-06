@@ -186,31 +186,39 @@ public final class HarnessOnboardingService {
         return root;
     }
 
-    /** Detects every cataloged agent harness (installed path, installability, official installer, login hint). */
+    /** Detects every cataloged agent harness (installed path, managed state, size, official installer, login hint). */
     public ArrayNode detectHarnessesArray() {
-        boolean windows = isWindows();
         ArrayNode arr = MAPPER.createArrayNode();
-        for (AgentProvider agent : CliAgentRegistry.loadAll()) {
-            String binary = detectBinary(agent);
-            AgentInstallSpec spec = agent.getInstall();
-            String installCmd = spec == null ? null : spec.commandFor(windows);
+        for (HarnessInstaller.HarnessStatus status : HarnessInstaller.inspectAll(false)) {
             ObjectNode item = arr.addObject();
-            item.put("name", agent.getName());
-            item.put("displayName", agent.getDisplayName() != null ? agent.getDisplayName() : agent.getName());
-            item.put("command", agent.getCommand());
-            item.put("installed", binary != null);
-            if (binary != null) {
-                item.put("binaryPath", binary);
+            item.put("name", status.name());
+            item.put("displayName", status.displayName());
+            item.put("command", status.command());
+            item.put("installed", status.installed());
+            item.put("managedByKompile", status.managedByKompile());
+            item.put("installLocation", status.installLocation());
+            if (status.binaryPath() != null) {
+                item.put("binaryPath", status.binaryPath());
             }
-            item.put("installable", installCmd != null && !installCmd.isBlank());
-            if (installCmd != null && !installCmd.isBlank()) {
-                item.put("installCommand", installCmd);
+            item.put("managedDir", status.managedDir());
+            item.put("sizeBytes", status.sizeBytes());
+            if (status.version() != null && !status.version().isBlank()) {
+                item.put("version", status.version());
             }
-            if (spec != null && spec.loginHint() != null && !spec.loginHint().isBlank()) {
-                item.put("loginHint", spec.loginHint());
+            item.put("installable", status.canInstall());
+            item.put("canUpdate", status.canUpdate());
+            item.put("canUninstall", status.canUninstall());
+            if (status.installCommand() != null && !status.installCommand().isBlank()) {
+                item.put("installCommand", status.installCommand());
             }
-            if (agent.getDescription() != null && !agent.getDescription().isBlank()) {
-                item.put("description", agent.getDescription());
+            if (status.updateCommand() != null && !status.updateCommand().isBlank()) {
+                item.put("updateCommand", status.updateCommand());
+            }
+            if (status.loginHint() != null && !status.loginHint().isBlank()) {
+                item.put("loginHint", status.loginHint());
+            }
+            if (status.description() != null && !status.description().isBlank()) {
+                item.put("description", status.description());
             }
         }
         return arr;
@@ -283,6 +291,52 @@ public final class HarnessOnboardingService {
         if (agent.getInstall() != null && agent.getInstall().loginHint() != null) {
             out.put("loginHint", agent.getInstall().loginHint());
         }
+        return out;
+    }
+
+    /** Updates an installed harness (or installs it into {@code ~/.kompile/harnesses} if absent). */
+    public ObjectNode updateHarness(String harnessName, Consumer<String> progressOut) {
+        Optional<AgentProvider> found = HarnessInstaller.find(harnessName);
+        if (found.isEmpty()) {
+            return MAPPER.createObjectNode()
+                    .put("ok", false)
+                    .put("error", "Unknown or non-installable harness '" + harnessName + "'");
+        }
+        HarnessInstaller.OperationResult res = HarnessInstaller.updateDetailed(found.get(), progressOut);
+        ObjectNode out = MAPPER.createObjectNode()
+                .put("ok", res.ok())
+                .put("harness", res.harness())
+                .put("displayName", res.displayName())
+                .put("installed", res.installed())
+                .put("updated", res.updated())
+                .put("managedByKompile", res.managedByKompile())
+                .put("sizeBytes", res.sizeBytes())
+                .put("message", res.message());
+        if (res.binaryPath() != null) out.put("binaryPath", res.binaryPath());
+        if (res.previousVersion() != null && !res.previousVersion().isBlank()) out.put("previousVersion", res.previousVersion());
+        if (res.version() != null && !res.version().isBlank()) out.put("version", res.version());
+        if (res.loginHint() != null && !res.loginHint().isBlank()) out.put("loginHint", res.loginHint());
+        return out;
+    }
+
+    /** Removes a Kompile-managed harness from {@code ~/.kompile/harnesses/<name>}. */
+    public ObjectNode uninstallHarness(String harnessName) {
+        Optional<AgentProvider> found = HarnessInstaller.findCataloged(harnessName);
+        if (found.isEmpty()) {
+            return MAPPER.createObjectNode()
+                    .put("ok", false)
+                    .put("error", "Unknown harness '" + harnessName + "'");
+        }
+        HarnessInstaller.OperationResult res = HarnessInstaller.uninstallDetailed(found.get());
+        ObjectNode out = MAPPER.createObjectNode()
+                .put("ok", res.ok())
+                .put("harness", res.harness())
+                .put("displayName", res.displayName())
+                .put("installed", res.installed())
+                .put("managedByKompile", res.managedByKompile())
+                .put("freedBytes", res.sizeBytes())
+                .put("message", res.message());
+        if (res.binaryPath() != null) out.put("binaryPath", res.binaryPath());
         return out;
     }
 

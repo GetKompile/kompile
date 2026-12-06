@@ -24,7 +24,7 @@ public final class ChatWorkspaceStore {
     /** Vendor transcript source → the passthrough framework that resumes its sessions. */
     public static final java.util.Map<String, String> NATIVE_FRAMEWORKS = java.util.Map.of(
             "claude-code", "claude", "codex", "codex", "gemini", "gemini",
-            "qwen", "qwen", "opencode", "opencode", "pi", "pi");
+            "qwen", "qwen", "opencode", "opencode", "pi", "pi", "agy", "agy");
 
     /** The framework that resumes {@code source}'s sessions, or null for a non-vendor source. */
     public static String nativeFramework(String source) {
@@ -123,6 +123,24 @@ public final class ChatWorkspaceStore {
             throw failure;
         }
         return updated.projects().stream().filter(p -> p.workingDirectory().equals(target.toString())).findFirst().orElseThrow();
+    }
+
+    /** Remove a registered project entry from the workspace index without touching any files or transcripts on disk. */
+    public boolean removeProject(String projectId) throws IOException {
+        if (projectId == null || projectId.isBlank()) throw new IllegalArgumentException("Project id is required");
+        boolean[] removed = {false};
+        locked(true, workspace -> {
+            List<Project> remaining = new ArrayList<>();
+            for (Project project : workspace.projects()) {
+                if (project.id().equals(projectId)) {
+                    removed[0] = true;
+                } else {
+                    remaining.add(project);
+                }
+            }
+            return removed[0] ? new Workspace(1, List.copyOf(remaining)) : workspace;
+        });
+        return removed[0];
     }
 
     public Chat createChat(String projectId, String name) throws IOException {

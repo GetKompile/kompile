@@ -939,6 +939,17 @@ public class SubprocessAgentRunner {
             }
         }
 
+        // Prefer an explicit user-configured binary/directory in vendor-paths.json, then a
+        // Kompile-managed harness under ~/.kompile/harnesses/<name>/bin.
+        String configured = HarnessInstaller.findConfiguredBinary(registered);
+        if (configured != null) {
+            return configured;
+        }
+        String managed = HarnessInstaller.findManagedBinary(registered);
+        if (managed != null) {
+            return managed;
+        }
+
         String path = System.getenv("PATH");
         if (path != null) {
             for (String dir : path.split(File.pathSeparator)) {

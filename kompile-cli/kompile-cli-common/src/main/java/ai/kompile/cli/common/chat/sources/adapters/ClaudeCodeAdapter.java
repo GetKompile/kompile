@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -70,6 +71,18 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     protected Path rootDir() {
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            Path projects = p.resolve("projects");
+            if (Files.isDirectory(projects)) {
+                return projects;
+            }
+            if (p.getFileName() != null && "projects".equalsIgnoreCase(p.getFileName().toString())) {
+                return p;
+            }
+            return projects;
+        }
         return configDirectory(System.getenv(), ChatAdapterSupport.userHome()).resolve("projects");
     }
 
@@ -721,14 +734,29 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     private static boolean projectDirectoryMatches(Path project, Path workingDirectory) {
-        String encoded = encodeProjectDirectory(
+        String normalizedDir = ChatAdapterSupport.stripWindowsExtendedPrefix(
                 workingDirectory.toAbsolutePath().normalize().toString());
+        String encoded = encodeProjectDirectory(normalizedDir);
         String projectName = project.getFileName().toString();
-        return projectName.equals(encoded);
+        if (projectName.equals(encoded)) {
+            return true;
+        }
+        if (ChatAdapterSupport.isWindows() || ChatAdapterSupport.isWindowsDrivePath(normalizedDir)) {
+            if (projectName.equalsIgnoreCase(encoded)) {
+                return true;
+            }
+            // Recent Claude Code versions also replace dots/underscores in project dir slugs.
+            String dotNormalized = encoded.replace('.', '-');
+            if (projectName.equalsIgnoreCase(dotNormalized)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static String encodeProjectDirectory(String directory) {
-        return directory.replace('\\', '/')
+        return ChatAdapterSupport.stripWindowsExtendedPrefix(directory)
+                .replace('\\', '/')
                 .replace(':', '-')
                 .replace('/', '-');
     }
@@ -751,13 +779,7 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     private static boolean workingDirectoryMatches(String sessionDirectory, Path workingDirectory) {
-        if (sessionDirectory == null || sessionDirectory.isBlank()) {
-            return false;
-        }
-        String session = sessionDirectory.replace('\\', '/');
-        String requested = workingDirectory.toAbsolutePath().normalize().toString()
-                .replace('\\', '/');
-        return requested.equals(session);
+        return ChatAdapterSupport.pathsEqual(sessionDirectory, workingDirectory);
     }
 
     private static void addIndexedSession(Map<String, IndexedSession> sessions, IndexedSession indexed) {

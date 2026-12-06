@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -51,6 +52,9 @@ public class HarnessAuthController {
             Boolean autoWatch,
             Integer syncIntervalMinutes) { }
     public record ObsidianRemoveRequest(String name) { }
+    public record HarnessInstallRequest(String harness, Boolean force) { }
+    public record HarnessActionRequest(String harness) { }
+    public record VendorPathsRequest(String vendor, String dataDir, String binaryPath, Boolean reset) { }
     public record LoginStartRequest(
             String provider,
             String method,
@@ -67,8 +71,8 @@ public class HarnessAuthController {
     }
 
     @GetMapping("/status")
-    public ObjectNode status() {
-        return invoke(service::status);
+    public ObjectNode status(@RequestParam(name = "refresh", defaultValue = "false") boolean refresh) {
+        return invoke(() -> service.status(refresh));
     }
 
     @PostMapping("/api-key")
@@ -160,6 +164,44 @@ public class HarnessAuthController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
         }
         return invoke(() -> service.removeObsidianVault(request.name()));
+    }
+
+    @PostMapping("/harnesses/install")
+    public ObjectNode installHarness(@RequestBody HarnessInstallRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.installHarness(
+                request.harness(),
+                Boolean.TRUE.equals(request.force())));
+    }
+
+    @PostMapping("/harnesses/update")
+    public ObjectNode updateHarness(@RequestBody HarnessActionRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.updateHarness(request.harness()));
+    }
+
+    @PostMapping("/harnesses/uninstall")
+    public ObjectNode uninstallHarness(@RequestBody HarnessActionRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.uninstallHarness(request.harness()));
+    }
+
+    @PostMapping("/harnesses/paths")
+    public ObjectNode saveVendorPaths(@RequestBody VendorPathsRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.saveVendorPaths(
+                request.vendor(),
+                request.dataDir(),
+                request.binaryPath(),
+                Boolean.TRUE.equals(request.reset())));
     }
 
     @PostMapping("/login/start")

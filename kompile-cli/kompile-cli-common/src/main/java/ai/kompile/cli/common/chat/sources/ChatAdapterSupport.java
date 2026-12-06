@@ -16,11 +16,15 @@
 
 package ai.kompile.cli.common.chat.sources;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.File;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Locale;
@@ -32,8 +36,142 @@ public final class ChatAdapterSupport {
 
     private ChatAdapterSupport() {}
 
+    public static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    }
+
     public static Path userHome() {
-        return ai.kompile.cli.common.KompileHome.userHomeDirectory();
+        return KompileHome.userHomeDirectory();
+    }
+
+    /** Windows {@code %APPDATA%} (Roaming) directory, falling back to {@code ~/AppData/Roaming}. */
+    public static Path windowsAppData() {
+        String appData = System.getenv("APPDATA");
+        if (appData != null && !appData.isBlank()) {
+            return Paths.get(appData);
+        }
+        return userHome().resolve("AppData").resolve("Roaming");
+    }
+
+    /** Windows {@code %LOCALAPPDATA%} directory, falling back to {@code ~/AppData/Local}. */
+    public static Path windowsLocalAppData() {
+        String local = System.getenv("LOCALAPPDATA");
+        if (local != null && !local.isBlank()) {
+            return Paths.get(local);
+        }
+        return userHome().resolve("AppData").resolve("Local");
+    }
+
+    /**
+     * Strip Win32 extended-length path prefixes emitted by Rust CLIs (such as Codex's
+     * {@code std::fs::canonicalize}) so {@code \\?\C:\Users\...} becomes {@code C:\Users\...}
+     * and {@code \\?\UNC\server\share} becomes {@code \\server\share}.
+     */
+    public static String stripWindowsExtendedPrefix(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw.startsWith("\\\\?\\UNC\\") || raw.startsWith("//?/UNC/")) {
+            return "\\\\" + raw.substring(8);
+        }
+        if (raw.startsWith("\\\\?\\") || raw.startsWith("//?/")) {
+            return raw.substring(4);
+        }
+        return raw;
+    }
+
+    /** Whether {@code path} looks like a Windows drive path (e.g. {@code C:/...} or {@code C:\...}). */
+    public static boolean isWindowsDrivePath(String path) {
+        return path != null && path.length() >= 2
+                && Character.isLetter(path.charAt(0))
+                && path.charAt(1) == ':';
+    }
+
+    /**
+     * Normalize a filesystem path string for cross-platform equality/prefix comparison:
+     * strips Win32 {@code \\?\} prefixes, normalizes separators to {@code /}, removes trailing
+     * slashes (preserving root {@code /} or {@code C:/}), and folds case on Windows or when
+     * comparing Windows drive paths.
+     */
+    public static String normalizePathForCompare(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        String s = stripWindowsExtendedPrefix(raw.trim()).replace('\\', '/');
+        while (s.length() > 1 && s.endsWith("/") && !(s.length() == 3 && isWindowsDrivePath(s))) {
+            s = s.substring(0, s.length() - 1);
+        }
+        if (isWindows() || isWindowsDrivePath(s)) {
+            s = s.toLowerCase(Locale.ROOT);
+        }
+        return s;
+    }
+
+    /** Cross-platform working-directory equality resilient to Windows drive case, slashes, and {@code \\?\}. */
+    public static boolean pathsEqual(String sessionDirectory, Path workingDirectory) {
+        if (sessionDirectory == null || sessionDirectory.isBlank() || workingDirectory == null) {
+            return false;
+        }
+        String a = normalizePathForCompare(sessionDirectory);
+        String b = normalizePathForCompare(workingDirectory.toAbsolutePath().normalize().toString());
+        return !a.isEmpty() && a.equals(b);
+    }
+
+    /** Cross-platform prefix check (equals or child directory) resilient to Windows casing and slashes. */
+    public static boolean pathEqualsOrDescendant(Path candidate, Path root) {
+        if (candidate == null || root == null) {
+            return false;
+        }
+        String c = normalizePathForCompare(candidate.toAbsolutePath().normalize().toString());
+        String r = normalizePathForCompare(root.toAbsolutePath().normalize().toString());
+        if (c.isEmpty() || r.isEmpty()) {
+            return false;
+        }
+        if (c.equals(r)) {
+            return true;
+        }
+        String prefix = r.endsWith("/") ? r : r + "/";
+        return c.startsWith(prefix);
+    }
+
+    /**
+     * Convert a {@code file://} URI (including Windows {@code file:///C:/Users/My Docs} or
+     * {@code file:///c%3A/Users/...}) or plain path string to a normalized {@link Path}.
+     */
+    public static Path fileUriToPath(String uriOrPath) {
+        if (uriOrPath == null || uriOrPath.isBlank()) {
+            return null;
+        }
+        String value = uriOrPath.trim();
+        if (value.startsWith("file://")) {
+            try {
+                return Path.of(URI.create(value)).toAbsolutePath().normalize();
+            } catch (Exception ignored) {
+                String raw = value.substring("file://".length());
+                if (raw.startsWith("localhost/")) {
+                    raw = raw.substring("localhost".length());
+                }
+                try {
+                    raw = URLDecoder.decode(raw, StandardCharsets.UTF_8);
+                } catch (Exception decodeIgnored) {
+                    // Keep raw value when percent-decoding fails
+                }
+                // file:///C:/Users/... leaves a leading slash before the Windows drive letter.
+                if (raw.length() >= 3 && raw.charAt(0) == '/' && isWindowsDrivePath(raw.substring(1))) {
+                    raw = raw.substring(1);
+                }
+                value = raw;
+            }
+        }
+        value = stripWindowsExtendedPrefix(value);
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Path.of(value).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
@@ -46,11 +184,7 @@ public final class ChatAdapterSupport {
             return userHome().resolve("Library").resolve("Application Support");
         }
         if (os.contains("win")) {
-            String appData = System.getenv("APPDATA");
-            if (appData != null && !appData.isBlank()) {
-                return Paths.get(appData);
-            }
-            return userHome().resolve("AppData").resolve("Roaming");
+            return windowsAppData();
         }
         String xdg = System.getenv("XDG_CONFIG_HOME");
         if (xdg != null && !xdg.isBlank()) {

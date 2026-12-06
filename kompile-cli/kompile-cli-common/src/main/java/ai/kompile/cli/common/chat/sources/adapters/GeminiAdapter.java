@@ -10,6 +10,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -39,6 +40,24 @@ public class GeminiAdapter implements ChatSourceAdapter {
     public static final String ID = "gemini";
 
     private Path rootDir() {
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            Path tmp = p.resolve("tmp");
+            if (Files.isDirectory(tmp)) {
+                return tmp;
+            }
+            return p;
+        }
+        String env = System.getenv("GEMINI_CLI_HOME");
+        if (env != null && !env.isBlank()) {
+            Path p = Path.of(env).toAbsolutePath().normalize();
+            Path nested = p.resolve(".gemini").resolve("tmp");
+            if (Files.isDirectory(nested)) {
+                return nested;
+            }
+            return p.resolve("tmp");
+        }
         return ChatAdapterSupport.userHome().resolve(".gemini").resolve("tmp");
     }
 
@@ -94,7 +113,7 @@ public class GeminiAdapter implements ChatSourceAdapter {
                                 return;
                             }
                             if (workingDirectory != null
-                                    && !workingDirectory.toString().equals(summary.workingDirectory())) {
+                                    && !ChatAdapterSupport.pathsEqual(summary.workingDirectory(), workingDirectory)) {
                                 return;
                             }
                             sessions.add(summary);

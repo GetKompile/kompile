@@ -18,6 +18,8 @@
     "install": {
       "command": "curl -fsSL https://claude.ai/install.sh | bash",
       "windowsCommand": "irm https://claude.ai/install.ps1 | iex",
+      "updateCommand": "claude update",
+      "windowsUpdateCommand": "claude update",
       "binDirs": ["~/.local/bin"],
       "windowsBinDirs": ["~/.local/bin"],
       "loginHint": "claude auth login"
@@ -65,6 +67,8 @@
     "install": {
       "command": "npm install -g @google/gemini-cli",
       "windowsCommand": "npm install -g @google/gemini-cli",
+      "updateCommand": "npm install -g @google/gemini-cli@latest",
+      "windowsUpdateCommand": "npm install -g @google/gemini-cli@latest",
       "binDirs": ["~/.local/bin", "~/.npm-global/bin"],
       "windowsBinDirs": ["${APPDATA}/npm"],
       "loginHint": "gemini"
@@ -90,7 +94,11 @@
     "install": {
       "command": "curl -fsSL https://opencode.ai/install | bash",
       "windowsCommand": "npm install -g opencode-ai",
+      "updateCommand": "opencode upgrade",
+      "windowsUpdateCommand": "npm install -g opencode-ai@latest",
       "binDirs": ["~/.opencode/bin"],
+      "windowsBinDirs": ["${APPDATA}/npm", "${LOCALAPPDATA}/opencode/bin", "~/.opencode/bin", "~/.local/bin"],
+      "environment": {"OPENCODE_INSTALL_DIR": "${KOMPILE_HARNESS_BIN}"},
       "loginHint": "opencode auth login"
     }
   },
@@ -137,6 +145,8 @@
     "install": {
       "command": "npm install -g @earendil-works/pi-coding-agent",
       "windowsCommand": "npm install -g @earendil-works/pi-coding-agent",
+      "updateCommand": "npm install -g @earendil-works/pi-coding-agent@latest",
+      "windowsUpdateCommand": "npm install -g @earendil-works/pi-coding-agent@latest",
       "binDirs": ["~/.local/bin", "~/.npm-global/bin"],
       "windowsBinDirs": ["${APPDATA}/npm"],
       "loginHint": "pi"

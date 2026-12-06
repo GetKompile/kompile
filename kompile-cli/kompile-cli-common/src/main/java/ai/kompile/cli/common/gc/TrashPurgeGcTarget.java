@@ -61,7 +61,7 @@ public final class TrashPurgeGcTarget implements GcTarget {
 
     @Override public String id() { return ID; }
 
-    @Override public String description() { return "Permanently delete archived chats past the grace period"; }
+    @Override public String description() { return "Compress archived chats in .trash/ (deletion requires --delete-conversations)"; }
 
     @Override public boolean reversible() { return false; }
 
@@ -71,15 +71,38 @@ public final class TrashPurgeGcTarget implements GcTarget {
         Path conversations = options.conversationsDirectory().toAbsolutePath().normalize();
         Duration grace = Duration.ofDays(options.getTrashGraceDays());
         long scanned = GcFiles.size(conversations.resolve(".trash"));
-        long reclaimed = ChatTranscriptRetention.purgeTrash(conversations.toFile(), grace, dryRun);
-
         List<String> notes = new ArrayList<>();
-        notes.add((dryRun ? "would purge " : "purged ") + "archives retired more than "
-                + options.getTrashGraceDays() + " day(s) ago; pinned sessions are kept");
+        long reclaimed = 0L;
+        int items = 0;
+        List<String> failures = new ArrayList<>();
+
+        if (options.isAllowConversationDeletion()) {
+            reclaimed = ChatTranscriptRetention.purgeTrash(conversations.toFile(), grace, dryRun);
+            notes.add((dryRun ? "would purge " : "purged ") + "archives retired more than "
+                    + options.getTrashGraceDays() + " day(s) ago; pinned sessions are kept");
+        } else {
+            ChatTranscriptRetention.PackResult packed =
+                    ChatTranscriptRetention.packTrash(conversations.toFile(), dryRun);
+            reclaimed = packed.reclaimedBytes();
+            items = packed.packed();
+            failures.addAll(packed.failures());
+            if (dryRun) {
+                if (packed.originalBytes() > 0) {
+                    notes.add(GcReport.formatBytes(packed.originalBytes())
+                            + " of unpacked trash archive(s) would be gzip-packed");
+                }
+            } else if (packed.packed() > 0) {
+                notes.add("packed " + packed.packed() + " archive(s): "
+                        + GcReport.formatBytes(packed.originalBytes())
+                        + " -> " + GcReport.formatBytes(packed.packedBytes()));
+            }
+            notes.add("conversation archives kept (lossless compression only); pass --delete-conversations "
+                    + "to permanently delete archives past " + options.getTrashGraceDays() + " day(s)");
+        }
 
         long extraReclaimed = cleanupPurgeDebris(options.getKompileHome().toAbsolutePath().normalize(),
                 conversations, grace, dryRun, notes);
-        return new GcResult(ID, dryRun, scanned, reclaimed + extraReclaimed, 0, notes, List.of());
+        return new GcResult(ID, dryRun, scanned, reclaimed + extraReclaimed, items, notes, failures);
     }
 
     private static long cleanupPurgeDebris(Path kompileHome, Path conversations, Duration grace,
