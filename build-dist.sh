@@ -91,6 +91,7 @@ SDX_ASSETS_DIR="${KOMPILE_SDX_ASSETS_DIR:-}"
 CUDA_VERSION="${KOMPILE_CUDA_VERSION:-12.9}"
 INSTALL_MAVEN=true
 ARCHIVE_FORMAT="${KOMPILE_ARCHIVE_FORMAT:-both}"   # both | zip | tar.gz
+MAVEN_THREADS="${KOMPILE_MAVEN_THREADS:-1C}"
 BACKEND_PROFILE_OVERRIDE=""
 SDK_CLASSIFIER_OVERRIDE=""
 DISTRIBUTION_CLASSIFIER_OVERRIDE=""
@@ -525,6 +526,15 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
     echo ""
 
     BUILD_CMD=("${MVN}" clean install -DskipTests "${MAVEN_BUILD_ARGS[@]}")
+    if [ -n "${MAVEN_THREADS}" ]; then
+        if [[ ! "${MAVEN_THREADS}" =~ ^[0-9]+(\.[0-9]+)?C?$ ]]; then
+            echo "ERROR: invalid KOMPILE_MAVEN_THREADS value: ${MAVEN_THREADS}" >&2
+            exit 1
+        fi
+        if [ "${MAVEN_THREADS}" != "1" ]; then
+            BUILD_CMD+=(-T "${MAVEN_THREADS}")
+        fi
+    fi
     JAVA_BUILD_MODULES=""
     JAVA_BUILD_ALSO_MAKE=false
     case "${VARIANT}" in

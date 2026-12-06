@@ -2669,6 +2669,7 @@ case "$1 $2" in
       esac
     done
     cp "${FIXTURE}/assets/${name}" "${dir}/${name}"
+    echo "${name}" >> "${FAKE_R2}.downloads"
     if [ "${TRUNCATE:-}" = "${name}" ]; then truncate -s 1 "${dir}/${name}"; fi
     ;;
   *) echo "unexpected: gh $*" >&2; exit 98 ;;
@@ -2907,6 +2908,74 @@ esac
                 self.assertEqual(data, (root / "r2" / "dl4j-cache" / key).read_bytes(), key)
             manifest = json.loads((prefix / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(["kompile-cli.jar"], [entry["name"] for entry in manifest["assets"]])
+
+    def test_r2_mirror_skips_unchanged_sidecar_verified_assets(self):
+        linux_zip = "kompile-dist-1.2.3-cli-harness-linux-x86_64.zip"
+        any_zip = "kompile-dist-1.2.3-cli-harness-any.zip"
+        linux = b"unchanged linux aot archive " * 64
+        any_v1 = b"cli harness any archive v1 " * 32
+        any_v2 = b"cli harness any archive v2 updated " * 36
+        assets_v1 = {
+            linux_zip: linux,
+            f"{linux_zip}.sha256": f"{hashlib.sha256(linux).hexdigest()}  {linux_zip}\n".encode(),
+            any_zip: any_v1,
+            f"{any_zip}.sha256": f"{hashlib.sha256(any_v1).hexdigest()}  {any_zip}\n".encode(),
+        }
+        assets_v2 = {
+            linux_zip: linux,
+            f"{linux_zip}.sha256": f"{hashlib.sha256(linux).hexdigest()}  {linux_zip}\n".encode(),
+            any_zip: any_v2,
+            f"{any_zip}.sha256": f"{hashlib.sha256(any_v2).hexdigest()}  {any_zip}\n".encode(),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            first_root = root / "first"
+            first_root.mkdir()
+            completed, prefix = self._run_r2_mirror(first_root, assets_v1)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            existing = {
+                f"kompile/releases/1.2.3/{path.name}": path.read_bytes()
+                for path in prefix.iterdir()
+                if path.is_file()
+            }
+
+            second_root = root / "second"
+            second_root.mkdir()
+            completed, prefix = self._run_r2_mirror(second_root, assets_v2, existing=existing)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            downloads = (second_root / "r2.downloads").read_text(encoding="utf-8").split()
+            self.assertNotIn(linux_zip, downloads)
+            self.assertIn(f"{linux_zip}.sha256", downloads)
+            self.assertIn(any_zip, downloads)
+            uploads = (second_root / "r2.uploads").read_text(encoding="utf-8").split()
+            self.assertEqual([any_zip, f"{any_zip}.sha256", "manifest.json"], uploads)
+            self.assertEqual([], list((second_root / "runner" / "r2-mirror" / "assets").iterdir()))
+            manifest = json.loads((prefix / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                {
+                    name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    for name, data in assets_v2.items()
+                },
+                {
+                    entry["name"]: {"size": entry["size"], "sha256": entry["sha256"]}
+                    for entry in manifest["assets"]
+                },
+            )
+
+            # If a previously mirrored object is truncated in R2, the next run must re-upload it.
+            corrupted = {
+                f"kompile/releases/1.2.3/{path.name}": path.read_bytes()
+                for path in prefix.iterdir()
+                if path.is_file()
+            }
+            corrupted[f"kompile/releases/1.2.3/{linux_zip}"] = b"truncated"
+            third_root = root / "third"
+            third_root.mkdir()
+            completed, prefix = self._run_r2_mirror(third_root, assets_v2, existing=corrupted)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            self.assertEqual(linux, (prefix / linux_zip).read_bytes())
+            uploads = (third_root / "r2.uploads").read_text(encoding="utf-8").split()
+            self.assertEqual([linux_zip, f"{linux_zip}.sha256", "manifest.json"], uploads)
 
     def _bash_step(self, workflow, marker):
         """The script of the one `run:` step in workflow whose script contains marker."""
@@ -3412,6 +3481,8 @@ esac
             'BUILD_CMD=("${MVN}" clean install -DskipTests "${MAVEN_BUILD_ARGS[@]}")',
             source,
         )
+        self.assertIn('MAVEN_THREADS="${KOMPILE_MAVEN_THREADS:-1C}"', source)
+        self.assertIn('BUILD_CMD+=(-T "${MAVEN_THREADS}")', source)
         self.assertIn('"--no-snapshot-updates"', source)
         self.assertIn('"-Dmaven.repo.local=${MAVEN_REPOSITORY}"', source)
         self.assertIn('"-Ddl4j.repository.url=${DL4J_MAVEN_REPOSITORY_URL}"', source)
