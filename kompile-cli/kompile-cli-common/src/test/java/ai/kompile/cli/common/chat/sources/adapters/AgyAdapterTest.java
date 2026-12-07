@@ -5,11 +5,15 @@ import ai.kompile.cli.common.chat.sources.ChatTurn;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.Statement;
+import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 
@@ -145,5 +149,113 @@ class AgyAdapterTest {
         assertEquals(2, desktopTurns.size());
         assertEquals("Desktop prompt", desktopTurns.get(0).content());
         assertEquals("Desktop answer", desktopTurns.get(1).content());
+    }
+
+    @Test
+    void decodesAntigravityDesktopStateVscdbTitlesWorkspacesAndBrainArtifactFallback() throws Exception {
+        Path desktopConv = Files.createDirectories(tempDir.resolve("antigravity/conversations"));
+        String uuid1 = "7aa3120c-22f5-4242-ba94-4c453b0115b0";
+        String uuid2 = "f224804b-6e80-4044-b914-8d93009f3e05";
+        String uuid3 = "591e45ee-f8e0-4940-9145-e652fc188c49";
+        Files.writeString(desktopConv.resolve(uuid1 + ".pb"), "pb1");
+        Files.writeString(desktopConv.resolve(uuid2 + ".pb"), "pb2");
+        Files.writeString(desktopConv.resolve(uuid3 + ".pb"), "pb3");
+
+        // uuid3 has no state.vscdb entry, only a brain artifact heading
+        Path brain3 = Files.createDirectories(tempDir.resolve("antigravity/brain").resolve(uuid3));
+        Files.writeString(brain3.resolve("task.md"), "# Fix Native GPU Sync\n- [x] done\n");
+
+        // Build jetskiStateSync.agentManagerInitState protobuf for uuid1 (field 1) and uuid2 (field 16)
+        byte[] wsMsg = concat(pbString(1, "file:///home/user/dl4j"));
+        byte[] tsMsg = concat(pbVarint(1, 1775729449L));
+        byte[] metaMsg = concat(
+                pbString(1, "Refactoring DSP Slot Execution"),
+                pbVarint(2, 65),
+                pbBytes(3, tsMsg),
+                pbBytes(9, wsMsg));
+        byte[] entry1 = concat(pbString(1, uuid1), pbBytes(2, metaMsg));
+        byte[] container1 = pbBytes(1, entry1);
+
+        byte[] artMeta = pbString(2, "Actionable leak report enhancement. More details follow.");
+        byte[] art16 = concat(
+                pbString(1, "file:///home/user/.gemini/antigravity/brain/" + uuid2 + "/implementation_plan.md"),
+                pbBytes(2, artMeta));
+        byte[] blob = concat(pbBytes(1, container1), pbBytes(16, art16));
+
+        Path stateDb = tempDir.resolve("state.vscdb");
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + stateDb);
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)");
+            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO ItemTable(key, value) VALUES (?, ?)")) {
+                ps.setString(1, "jetskiStateSync.agentManagerInitState");
+                ps.setString(2, Base64.getEncoder().encodeToString(blob));
+                ps.executeUpdate();
+            }
+        }
+
+        AgyAdapter adapter = new AgyAdapter() {
+            @Override
+            protected Path rootDir() {
+                return tempDir;
+            }
+
+            @Override
+            protected Optional<Path> desktopStateDb() {
+                return Optional.of(stateDb);
+            }
+        };
+
+        assertEquals("Antigravity", adapter.displayName());
+        List<ChatSessionSummary> listed = adapter.list();
+        assertEquals(3, listed.size());
+
+        ChatSessionSummary s1 = listed.stream().filter(s -> uuid1.equals(s.sessionId())).findFirst().orElseThrow();
+        assertEquals("Refactoring DSP Slot Execution", s1.title());
+        assertEquals(65, s1.messageCount());
+        assertEquals(Path.of("/home/user/dl4j").toAbsolutePath().normalize().toString(), s1.workingDirectory());
+        assertEquals(Optional.of(Path.of("/home/user/dl4j").toAbsolutePath().normalize()),
+                adapter.resolveWorkingDirectory(uuid1));
+
+        ChatSessionSummary s2 = listed.stream().filter(s -> uuid2.equals(s.sessionId())).findFirst().orElseThrow();
+        assertEquals("Actionable leak report enhancement", s2.title());
+
+        ChatSessionSummary s3 = listed.stream().filter(s -> uuid3.equals(s.sessionId())).findFirst().orElseThrow();
+        assertEquals("Fix Native GPU Sync", s3.title());
+    }
+
+    private static byte[] pbVarint(int field, long value) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeVarint(out, ((long) field << 3));
+        writeVarint(out, value);
+        return out.toByteArray();
+    }
+
+    private static byte[] pbString(int field, String text) {
+        return pbBytes(field, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] pbBytes(int field, byte[] bytes) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeVarint(out, ((long) field << 3) | 2L);
+        writeVarint(out, bytes.length);
+        out.writeBytes(bytes);
+        return out.toByteArray();
+    }
+
+    private static void writeVarint(ByteArrayOutputStream out, long value) {
+        long v = value;
+        while ((v & ~0x7FL) != 0L) {
+            out.write((int) ((v & 0x7F) | 0x80));
+            v >>>= 7;
+        }
+        out.write((int) v);
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] p : parts) {
+            out.writeBytes(p);
+        }
+        return out.toByteArray();
     }
 }

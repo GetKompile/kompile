@@ -445,6 +445,59 @@ class CodexAdapterTest {
                 turns.stream().map(ChatTurn::content).toList());
     }
 
+    @Test
+    void codexDesktopSourcesNormalizedCwdsAndWorktreesAreFusedAndMatchedByProject() throws Exception {
+        Path mainRepo = Files.createDirectories(tempDir.resolve("my-repo"));
+        Files.createDirectories(mainRepo.resolve(".git").resolve("worktrees").resolve("wt1"));
+        Path worktree = Files.createDirectories(tempDir.resolve("worktrees").resolve("abcd").resolve("my-repo"));
+        Files.writeString(worktree.resolve(".git"),
+                "gitdir: " + mainRepo.resolve(".git").resolve("worktrees").resolve("wt1") + "\n",
+                StandardCharsets.UTF_8);
+
+        Class.forName("org.sqlite.JDBC");
+        Path database = tempDir.resolve("state_5.sqlite");
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
+             Statement statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE TABLE threads (
+                        id TEXT PRIMARY KEY,
+                        name TEXT,
+                        title TEXT,
+                        first_user_message TEXT,
+                        preview TEXT,
+                        cwd TEXT,
+                        source TEXT,
+                        originator TEXT,
+                        thread_source TEXT,
+                        git_origin_url TEXT,
+                        updated_at_ms INTEGER,
+                        updated_at INTEGER,
+                        created_at_ms INTEGER,
+                        created_at INTEGER,
+                        archived INTEGER,
+                        rollout_path TEXT
+                    )
+                    """);
+            String repoWithTrailingSlash = mainRepo.toAbsolutePath().normalize() + "/";
+            statement.execute("INSERT INTO threads(id, name, title, first_user_message, preview, cwd, source, originator, thread_source, updated_at_ms, archived) VALUES "
+                    + "('desktop-direct', 'Custom Desktop Title', 'raw title', 'hi', 'hi', '" + repoWithTrailingSlash + "', 'desktop', 'Codex Desktop', 'user', 9000, 0),"
+                    + "('desktop-app-server', NULL, 'App Server Desktop Chat', 'hi', 'hi', '" + mainRepo.toAbsolutePath().normalize() + "', 'app_server', 'Codex Desktop', 'user', 8000, 0),"
+                    + "('headless-app-server', NULL, 'Headless App Server', 'hi', 'hi', '" + mainRepo.toAbsolutePath().normalize() + "', 'app_server', NULL, 'user', 7500, 0),"
+                    + "('desktop-worktree', NULL, 'Worktree Thread', 'hi', 'hi', '" + worktree.toAbsolutePath().normalize() + "', 'codex_desktop', 'Codex Desktop', 'user', 7000, 0)");
+        }
+
+        CodexAdapter adapter = new TestCodexAdapter(tempDir);
+        assertEquals("Codex", adapter.displayName());
+
+        List<ChatSessionSummary> matched = adapter.list(mainRepo);
+        assertEquals(List.of("desktop-direct", "desktop-app-server", "desktop-worktree"),
+                matched.stream().map(ChatSessionSummary::sessionId).toList());
+        assertEquals("Custom Desktop Title", matched.get(0).title());
+        assertEquals(mainRepo.toAbsolutePath().normalize().toString(), matched.get(2).workingDirectory());
+        assertEquals(Optional.of(mainRepo.toAbsolutePath().normalize()),
+                adapter.resolveWorkingDirectory("desktop-worktree"));
+    }
+
     private static void insertIndexedThread(
             Connection connection,
             String id,
