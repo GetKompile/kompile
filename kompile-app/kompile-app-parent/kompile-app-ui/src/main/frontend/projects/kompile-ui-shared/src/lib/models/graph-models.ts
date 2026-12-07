@@ -74,12 +74,23 @@ export interface GraphEdge {
   sourceNodeId: string;
   targetNodeId: string;
   edgeType: EdgeType;
+  relationType?: string;
+  label?: string;
   weight: number;
+  confidence?: number;
+  similarityScore?: number;
   description?: string;
   bidirectional: boolean;
+  provenance?: string;
+  provenanceType?: string;
+  inferred?: boolean;
+  stale?: boolean;
+  userPinned?: boolean;
   computedAt?: string;
   createdAt?: string;
   occurredAt?: string;
+  validUntil?: string;
+  metadata?: Record<string, any>;
 
   // D3 link properties (added at runtime)
   source: string | GraphNode;
@@ -162,6 +173,26 @@ export interface D3Node {
   label: string;
   title?: string;
   description?: string;
+  contentPreview?: string;
+  externalId?: string;
+  sourceType?: string;
+  parentId?: string;
+  pathOrUrl?: string;
+  confidence?: number;
+  factSheetId?: number;
+  isComposite?: boolean;
+  subGraphId?: string;
+  stale?: boolean;
+  staleAt?: string;
+  userPinned?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  validUntil?: string;
+  lastVerifiedAt?: string;
+  observedAt?: string;
+  kgEmbeddingAlgorithm?: string;
+  kgEmbeddingVersion?: number;
+  hasEmbedding?: boolean;
   metadata?: Record<string, any>;
   childCount?: number;
   edgeCount?: number;
@@ -199,8 +230,19 @@ export interface D3Link {
   description?: string;
   bidirectional?: boolean;
   confidence?: number;
+  similarityScore?: number;
   provenance?: string;
   occurredAt?: string;
+  createdAt?: string;
+  computedAt?: string;
+  validUntil?: string;
+  lastVerifiedAt?: string;
+  observedAt?: string;
+  stale?: boolean;
+  staleAt?: string;
+  userPinned?: boolean;
+  kgEmbeddingAlgorithm?: string;
+  kgEmbeddingVersion?: number;
   metadata?: Record<string, any>;
   metadataJson?: string;
   /** Semantic relationship type (e.g. "CONTAINS"), distinct from the structural EdgeType. */
@@ -518,18 +560,52 @@ export const NODE_SIZES: Record<NodeLevel, number> = {
  * Edge color mapping by type
  */
 export const EDGE_COLORS: Record<EdgeType, string> = {
-  HIERARCHICAL: '#9E9E9E',         // Grey
-  EMBEDDING_SIMILARITY: '#4CAF50', // Green
-  SHARED_ENTITY: '#9C27B0',        // Purple
-  USER_DEFINED: '#2196F3',         // Blue
-  CITATION: '#FF5722',             // Deep Orange
-  TEMPORAL: '#795548',             // Brown
-  CROSS_SOURCE: '#00BCD4',         // Cyan
-  RESOLVES_TO: '#E91E63',          // Pink
-  ALIAS_OF: '#009688',             // Teal — member → alias hub
-  HAS_OWNER: '#FF9800',            // Orange — entity → owner (forward)
-  OWNED_BY: '#FF6F00'              // Amber-dark — entity is owned by (inverse)
+  HIERARCHICAL: '#9E9E9E',            // Grey
+  EMBEDDING_SIMILARITY: '#4CAF50',    // Green
+  SHARED_ENTITY: '#9C27B0',           // Purple
+  USER_DEFINED: '#2196F3',            // Blue
+  CITATION: '#FF5722',                // Deep Orange
+  TEMPORAL: '#795548',                // Brown
+  CROSS_SOURCE: '#00BCD4',            // Cyan
+  RESOLVES_TO: '#E91E63',             // Pink
+  ALIAS_OF: '#009688',                // Teal — member → alias hub
+  HAS_OWNER: '#FF9800',               // Orange — entity → owner (forward)
+  OWNED_BY: '#FF6F00',                // Amber-dark — entity is owned by (inverse)
+  CONTAINS: '#3F51B5',                // Indigo — containment / part-of
+  EXTRACTED_FROM: '#607D8B',          // Blue Grey — provenance extraction link
+  AUTHORED_BY: '#8E24AA',             // Deep Purple — authorship
+  ADDRESSED_TO: '#0288D1',            // Light Blue — recipient
+  HAS_TABLE: '#6D4C41',               // Warm Brown — document → table
+  HEADER_OF: '#546E7A',               // Slate — header relation
+  DEPENDS_ON: '#D81B60',              // Crimson — dependency
+  CROSS_SHEET_DEPENDS_ON: '#C2185B',  // Dark Rose — cross-sheet dependency
+  CROSS_SHEET_LINK: '#00897B',        // Dark Teal — cross-sheet link
+  RANGE_INPUT: '#43A047',             // Forest Green — range input
+  HAS_COMMENT: '#FB8C00',             // Amber — comment annotation
+  HAS_DATA_VALIDATION: '#7CB342',     // Olive Green — data validation rule
+  VERSION_OF: '#5E35B1'               // Violet — version lineage
 };
+
+const FALLBACK_EDGE_PALETTE: string[] = [
+  '#3B82F6', '#10B981', '#8B5CF6', '#F59E0B', '#EC4899',
+  '#06B6D4', '#EF4444', '#84CC16', '#6366F1', '#14B8A6'
+];
+
+/**
+ * Resolve a color for any edge type, using {@link EDGE_COLORS} for known types and a stable
+ * deterministic palette hash for custom/schema-specific edge types.
+ */
+export function getEdgeTypeColor(edgeType: EdgeType | undefined | null): string {
+  if (!edgeType) return '#999999';
+  const known = EDGE_COLORS[edgeType];
+  if (known) return known;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < edgeType.length; i++) {
+    h ^= edgeType.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return FALLBACK_EDGE_PALETTE[(h >>> 0) % FALLBACK_EDGE_PALETTE.length];
+}
 
 /**
  * Edge dash patterns by type
@@ -545,7 +621,20 @@ export const EDGE_DASH_PATTERNS: Record<EdgeType, string> = {
   RESOLVES_TO: '6,3',
   ALIAS_OF: '4,3',
   HAS_OWNER: 'none',
-  OWNED_BY: 'none'
+  OWNED_BY: 'none',
+  CONTAINS: 'none',
+  EXTRACTED_FROM: '4,4',
+  AUTHORED_BY: 'none',
+  ADDRESSED_TO: 'none',
+  HAS_TABLE: 'none',
+  HEADER_OF: '3,3',
+  DEPENDS_ON: 'none',
+  CROSS_SHEET_DEPENDS_ON: '6,3',
+  CROSS_SHEET_LINK: '6,3',
+  RANGE_INPUT: '4,2',
+  HAS_COMMENT: '2,3',
+  HAS_DATA_VALIDATION: '4,2,2,2',
+  VERSION_OF: '8,3'
 };
 
 export interface ProvenanceCitation {

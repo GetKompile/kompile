@@ -14,17 +14,14 @@
   ~ limitations under the License.
   -->
 
-<!-- Index Status Banner - shown when no indices are loaded (full backend only) -->
-<app-index-status-banner *ngIf="!harnessMode" (navigateToTab)="handleBannerNavigation($event)"></app-index-status-banner>
-
 <div class="app-container" [class.has-mobile-nav]="hasMobileBottomNav">
   <header>
     <!-- Modular, white-labelable branding (logo + name). See BrandingComponent. -->
     <app-branding></app-branding>
 
-    <!-- Model Status Indicator (full backend only) -->
+    <!-- Model Status Indicator (full backend only; Chat keeps this inside its options/settings instead of the top toolbar) -->
     <app-model-status-indicator
-      *ngIf="!harnessMode"
+      *ngIf="!harnessMode && persona !== 'chat'"
       [persona]="persona"
       (openStaging)="openModelStaging()">
     </app-model-status-indicator>
@@ -107,19 +104,121 @@
     </main>
   </div>
 
-  <!-- Mobile bottom navigation bar (shown at <= 768px when navItems supply icons) -->
+  <!-- Mobile / compact bottom navigation bar (shown on mobile, short windows, or when sidebar is collapsed) -->
   <nav *ngIf="hasMobileBottomNav" class="mobile-bottom-nav" aria-label="Mobile navigation" data-testid="mobile-bottom-nav">
-    <a *ngFor="let item of navItems"
-       class="mobile-bottom-link"
-       [routerLink]="item.route"
-       routerLinkActive="active"
-       [routerLinkActiveOptions]="item.exact ? exactMatch : prefixMatch">
-      <span class="mobile-nav-icon-wrap">
-        <mat-icon>{{ item.icon || 'tab' }}</mat-icon>
-        <span class="mobile-nav-badge" *ngIf="item.activeJobsBadge && activeJobsCount > 0">{{ activeJobsCount }}</span>
-      </span>
-      <span class="mobile-nav-label">{{ item.shortLabel || item.label }}</span>
-    </a>
+    <!-- Narrow/collapsed desktop strip: full horizontal nav + settings + theme -->
+    <div class="desktop-compact-nav-items">
+      <a *ngFor="let item of navItems"
+         class="mobile-bottom-link"
+         [routerLink]="item.route"
+         routerLinkActive="active"
+         [routerLinkActiveOptions]="item.exact ? exactMatch : prefixMatch">
+        <span class="mobile-nav-icon-wrap">
+          <mat-icon>{{ item.icon || 'tab' }}</mat-icon>
+          <span class="mobile-nav-badge" *ngIf="item.activeJobsBadge && activeJobsCount > 0">{{ activeJobsCount }}</span>
+        </span>
+        <span class="mobile-nav-label">{{ item.shortLabel || item.label }}</span>
+      </a>
+      <button *ngIf="settingsRoute"
+              type="button"
+              class="mobile-bottom-link mobile-bottom-action"
+              (click)="handleSettingsClick()"
+              aria-label="Settings"
+              title="Settings">
+        <span class="mobile-nav-icon-wrap">
+          <mat-icon>settings</mat-icon>
+        </span>
+        <span class="mobile-nav-label">Settings</span>
+      </button>
+      <button type="button"
+              class="mobile-bottom-link mobile-bottom-action"
+              (click)="toggleTheme()"
+              [attr.aria-label]="isDark ? 'Switch to light theme' : 'Switch to dark theme'"
+              [title]="isDark ? 'Switch to light theme' : 'Switch to dark theme'">
+        <span class="mobile-nav-icon-wrap">
+          <mat-icon>{{ isDark ? 'light_mode' : 'dark_mode' }}</mat-icon>
+        </span>
+        <span class="mobile-nav-label">{{ isDark ? 'Light' : 'Dark' }}</span>
+      </button>
+    </div>
+
+    <!-- Mobile bar (<= 768px): focused Chat / Chats / Settings / More without redundant nav clutter below input -->
+    <div class="mobile-compact-nav-items" *ngIf="persona === 'chat' && primaryChatNavItem; else fallbackMobileItems">
+      <button type="button"
+              class="mobile-bottom-link mobile-bottom-action"
+              [class.active]="isOnChatRoute && !mobileChatsOpen"
+              (click)="openMobileChat()"
+              data-testid="mobile-nav-chat"
+              aria-label="Active chat">
+        <span class="mobile-nav-icon-wrap">
+          <mat-icon>chat_bubble_outline</mat-icon>
+        </span>
+        <span class="mobile-nav-label">Chat</span>
+      </button>
+      <button type="button"
+              class="mobile-bottom-link mobile-bottom-action"
+              [class.active]="isOnChatRoute && mobileChatsOpen"
+              [attr.aria-pressed]="mobileChatsOpen"
+              (click)="toggleMobileChats()"
+              data-testid="mobile-nav-chats"
+              aria-label="Switch chats">
+        <span class="mobile-nav-icon-wrap">
+          <mat-icon>forum</mat-icon>
+        </span>
+        <span class="mobile-nav-label">Chats</span>
+      </button>
+      <button *ngIf="settingsRoute"
+              type="button"
+              class="mobile-bottom-link mobile-bottom-action"
+              (click)="handleSettingsClick()"
+              data-testid="mobile-nav-settings"
+              aria-label="Settings">
+        <span class="mobile-nav-icon-wrap">
+          <mat-icon>settings</mat-icon>
+        </span>
+        <span class="mobile-nav-label">Settings</span>
+      </button>
+      <button type="button"
+              class="mobile-bottom-link mobile-bottom-action"
+              [class.active]="!isOnChatRoute"
+              [matMenuTriggerFor]="mobileMoreMenu"
+              data-testid="mobile-nav-more"
+              aria-label="More views and options">
+        <span class="mobile-nav-icon-wrap">
+          <mat-icon>more_horiz</mat-icon>
+          <span class="mobile-nav-badge" *ngIf="activeJobsCount > 0">{{ activeJobsCount }}</span>
+        </span>
+        <span class="mobile-nav-label">More</span>
+      </button>
+      <mat-menu #mobileMoreMenu="matMenu" yPosition="above" class="mobile-more-menu">
+        <button mat-menu-item *ngFor="let item of secondaryNavItems" (click)="navigateFromMobileMore(item.route)">
+          <mat-icon>{{ item.icon || 'tab' }}</mat-icon>
+          <span>{{ item.label }}</span>
+          <span class="mobile-more-badge" *ngIf="item.activeJobsBadge && activeJobsCount > 0">({{ activeJobsCount }})</span>
+        </button>
+        <mat-divider></mat-divider>
+        <button mat-menu-item (click)="toggleTheme()">
+          <mat-icon>{{ isDark ? 'light_mode' : 'dark_mode' }}</mat-icon>
+          <span>{{ isDark ? 'Light theme' : 'Dark theme' }}</span>
+        </button>
+      </mat-menu>
+    </div>
+
+    <ng-template #fallbackMobileItems>
+      <div class="mobile-compact-nav-items">
+        <a *ngFor="let item of navItems"
+           class="mobile-bottom-link"
+           [routerLink]="item.route"
+           routerLinkActive="active"
+           [routerLinkActiveOptions]="item.exact ? exactMatch : prefixMatch">
+          <span class="mobile-nav-icon-wrap">
+            <mat-icon>{{ item.icon || 'tab' }}</mat-icon>
+            <span class="mobile-nav-badge" *ngIf="item.activeJobsBadge && activeJobsCount > 0">{{ activeJobsCount }}</span>
+          </span>
+          <span class="mobile-nav-label">{{ item.shortLabel || item.label }}</span>
+        </a>
+      </div>
+    </ng-template>
   </nav>
 
 </div>

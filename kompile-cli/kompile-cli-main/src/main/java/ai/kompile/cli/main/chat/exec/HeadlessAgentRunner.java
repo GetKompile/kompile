@@ -717,6 +717,10 @@ public final class HeadlessAgentRunner {
                 }
                 events.publish(HeadlessRunEvent.toolCompleted(opts.sessionId(), callId, toolName,
                         rawInput, result != null && !result.isError(), duration, detail));
+                JsonNode reasoningTrail = ReasoningTrailExtractor.extract(toolName, rawInput, displayResult, mapper);
+                if (reasoningTrail != null) {
+                    events.publish(HeadlessRunEvent.reasoningTrace(opts.sessionId(), callId, toolName, reasoningTrail));
+                }
                 if (webControls != null && directClient != null && runtimeConfig.isClaudeCliNative()) {
                     webControls.nativeToolCompleted((id, prompt) -> directClient.injectIntoClaudeTurn(
                             id, reminderManager.decorateUserTurn(prompt)));

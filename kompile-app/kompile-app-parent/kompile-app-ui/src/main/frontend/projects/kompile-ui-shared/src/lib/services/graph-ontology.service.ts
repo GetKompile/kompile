@@ -37,6 +37,67 @@ export interface EdgeViolation {
   reason: string;
 }
 
+/** An inconsistency detected by the OWL RL reasoner with rule & trace metadata. */
+export interface OwlInconsistencyEntry {
+  description: string;
+  ruleId?: string;
+  entityId?: string;
+  entityLabel?: string;
+  violationDegree?: number;
+  premises?: string[];
+}
+
+export interface OwlSchemaClassSummary {
+  name: string;
+  iri?: string;
+  superClasses?: string[];
+  equivalentClasses?: string[];
+  disjointWith?: string[];
+  restrictions?: string[];
+  entityCount?: number;
+}
+
+export interface OwlSchemaObjectPropertySummary {
+  name: string;
+  iri?: string;
+  domain?: string;
+  range?: string;
+  characteristics?: string[];
+  inverseOf?: string;
+  subProperties?: string[];
+}
+
+export interface OwlSchemaDataPropertySummary {
+  name: string;
+  iri?: string;
+  domain?: string;
+  datatype?: string;
+  functional?: boolean;
+}
+
+export interface OwlSchemaSummary {
+  classes?: OwlSchemaClassSummary[];
+  objectProperties?: OwlSchemaObjectPropertySummary[];
+  dataProperties?: OwlSchemaDataPropertySummary[];
+}
+
+export type OwlEntailmentKind = 'INFERRED_TYPE' | 'FUZZY_TYPE' | 'INFERRED_RELATION' | 'INCONSISTENCY';
+
+/** One entailment decision with the OWL RL rule that fired and its step-by-step premises. */
+export interface OwlEntailmentDecision {
+  kind: OwlEntailmentKind;
+  ruleId: string;
+  ruleLabel?: string;
+  subjectId?: string;
+  subjectLabel?: string;
+  predicate?: string;
+  objectId?: string;
+  objectLabel?: string;
+  conclusion: string;
+  degree: number;
+  premises?: string[];
+}
+
 /** OWL reasoning status for a fact sheet. Mirrors GET /api/graph-ontology/owl response. */
 export interface OwlReasoningStatus {
   factSheetId: number;
@@ -49,11 +110,15 @@ export interface OwlReasoningStatus {
   entailmentsMaterialized: number;
   /** Instance-level inferred type assertions (is-a) from the OWL RL pass. */
   inferredTypeCount?: number;
+  /** Graded (fuzzy, degree < 1.0) inferred type memberships from the OWL RL pass. */
+  inferredFuzzyTypeCount?: number;
   /** Inferred transitive-closure relations (has-a) from the OWL RL pass. */
   inferredRelationCount?: number;
   consistent: boolean;
-  inconsistencies?: { description: string }[];
+  inconsistencies?: OwlInconsistencyEntry[];
   sampleEntailments?: string[];
+  schema?: OwlSchemaSummary;
+  entailmentTraces?: OwlEntailmentDecision[];
   reasonerActive: boolean;
 }
 

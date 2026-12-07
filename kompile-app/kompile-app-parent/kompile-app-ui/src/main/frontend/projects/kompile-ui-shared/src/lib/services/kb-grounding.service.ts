@@ -105,9 +105,38 @@ export interface DerivationTreeNodeDto {
 }
 
 export interface EntailmentRecordDto {
-  conclusion: string;
-  confidence: number;
+  /** Java EntailmentRecord wire field (e.g. "isActive(alice)"). */
+  groundedRvOrAtomKey?: string;
+  /** Java EntailmentRecord posterior/soft-truth score in [0, 1]. */
+  posterior?: number;
+  /** Findings/facts supporting this entailment. */
+  supportingFindingKeys?: string[];
+  /** Rules that fired to produce this entailment. */
+  activatedRules?: string[];
+  /** Rules that almost fired (distance prefixed with "d=<value>: "). */
+  nearMissRules?: string[];
+  computedAt?: string;
+  inferenceRunId?: string;
+  /** Legacy / simplified client fields kept for backwards compatibility. */
+  conclusion?: string;
+  confidence?: number;
   rule?: string;
+}
+
+export interface AttributionStepDto {
+  stepId?: string;
+  kind?: string;
+  summary?: string;
+  confidence?: number;
+  rule?: string;
+  source?: string;
+}
+
+export interface TraceGapDto {
+  stepId?: string;
+  question?: string;
+  reason?: string;
+  severity?: string;
 }
 
 export interface ReasoningTrailDto {
@@ -123,6 +152,8 @@ export interface ReasoningTrailDto {
   naturalLanguageSummary?: string;
   computedAt?: string;
   stale?: boolean;
+  attributionIndex?: AttributionStepDto[];
+  traceGaps?: TraceGapDto[];
 }
 
 export interface ExplainResponse {
@@ -156,6 +187,8 @@ export interface UnifiedExplainResponse {
   activatedRules?: string[];
   computedAt?: string;
   trail?: ReasoningTrailDto;
+  attributionIndex?: AttributionStepDto[];
+  traceGaps?: TraceGapDto[];
 }
 
 export interface AssertRequest {

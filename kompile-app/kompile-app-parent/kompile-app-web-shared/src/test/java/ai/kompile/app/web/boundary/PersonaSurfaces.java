@@ -38,7 +38,10 @@ public final class PersonaSurfaces {
             "/api/agents/chat/insights",
             "/api/agents/chat/integrations",
             "/api/agents/chat/processes",
+            "/api/agents/chat/product",
+            "/api/agents/chat/product/domain/{runtimeId}",
             "/api/agents/chat/sources",
+            "/api/agents/chat/storage",
             "/api/agents/chat/terminal",
             "/api/agents/chat/tool-details",
             "/api/agents/chat/workspace",
@@ -93,8 +96,30 @@ public final class PersonaSurfaces {
             "/api/unified-crawl",
             "/api/vector-population");
 
-    /** Owned by {@code kompile-app-web-graph}, which is mounted by Chat and Crawl only. */
+    /** Owned by {@code kompile-app-web-graph}, which is mounted by Chat, Crawl and Contextual Intelligence. */
     public static final Set<String> GRAPH = Set.of("/api/graph");
+
+    /**
+     * Owned by {@code kompile-app-web-reasoning} — mounted by Chat and Contextual Intelligence
+     * (and intentionally kept inside {@link #CHAT} for existing chat/crawl/admin boundary assertions).
+     */
+    public static final Set<String> REASONING = Set.of(
+            "/api/explain",
+            "/api/grounding",
+            "/api/kb-grounding");
+
+    /**
+     * Owned by {@code kompile-app-web-contextual-intelligence} — mounted by Contextual Intelligence
+     * (:8083) and Admin (:8080) (intentionally kept inside {@link #ADMIN} so chat/crawl still forbid them).
+     */
+    public static final Set<String> CONTEXTUAL_INTELLIGENCE = Set.of(
+            "/api/graph-eval",
+            "/api/graph-ontology",
+            "/api/graph-sim",
+            "/api/kb-config",
+            "/api/kb/verify",
+            "/api/kb/weights",
+            "/api/process/ontology");
 
     /**
      * Reachable on {@code :8080} and nowhere else.

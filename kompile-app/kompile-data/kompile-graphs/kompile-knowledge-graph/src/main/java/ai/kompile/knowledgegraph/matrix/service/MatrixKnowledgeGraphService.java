@@ -2464,9 +2464,34 @@ public class MatrixKnowledgeGraphService implements KnowledgeGraphService, Bound
         map.put("title", node.getTitle());
         map.put("description", node.getDescription());
 
-        if (node.getMetadata() != null) {
-            map.put("sourceType", node.getMetadata().get("sourceType"));
-            map.put("parentId", node.getMetadata().get("parentNodeId"));
+        Map<String, Object> rawMetadata = node.getMetadata();
+        if (rawMetadata != null) {
+            map.put("sourceType", rawMetadata.get("sourceType"));
+            map.put("parentId", rawMetadata.get("parentNodeId"));
+            Map<String, Object> restore = restoreState(rawMetadata, KnowledgeGraphService.NODE_RESTORE_STATE_KEY);
+            for (String key : List.of("externalId", "confidence", "contentPreview", "pathOrUrl",
+                    "occurredAt", "stale", "staleAt", "userPinned", "validUntil", "lastVerifiedAt",
+                    "observedAt", "kgEmbeddingAlgorithm", "kgEmbeddingVersion")) {
+                Object val = rawMetadata.get(key);
+                if (val == null && restore != null) {
+                    val = restore.get(key);
+                }
+                if (val != null) {
+                    map.put(key, val);
+                }
+            }
+        }
+        if (node.getFactSheetId() != null) {
+            map.put("factSheetId", node.getFactSheetId());
+        }
+        if (node.getEmbeddingId() != null && !node.getEmbeddingId().isBlank()) {
+            map.put("hasEmbedding", true);
+        }
+        if (node.getCreatedAt() > 0L) {
+            map.put("createdAt", matrixTime(node.getCreatedAt()).toString());
+        }
+        if (node.getUpdatedAt() > 0L) {
+            map.put("updatedAt", matrixTime(node.getUpdatedAt()).toString());
         }
 
         // Include childCount and edgeCount for parity with JPA visualization (graph passed in — no reload).
@@ -2476,8 +2501,9 @@ public class MatrixKnowledgeGraphService implements KnowledgeGraphService, Bound
         map.put("edgeCount", allEdges != null ? allEdges.size() : 0);
 
         // Parsed metadata so the visualizer can render TABLE / structured nodes (parity with JPA).
-        map.put("metadata", node.getMetadata() != null
-                ? node.getMetadata() : Collections.<String, Object>emptyMap());
+        map.put("metadata", rawMetadata != null
+                ? publicRestoreMetadata(rawMetadata, KnowledgeGraphService.NODE_RESTORE_STATE_KEY)
+                : Collections.<String, Object>emptyMap());
 
         return map;
     }

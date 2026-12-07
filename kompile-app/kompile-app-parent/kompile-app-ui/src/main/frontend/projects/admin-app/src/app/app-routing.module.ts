@@ -22,7 +22,7 @@ import { KClawHubComponent } from './components/kclaw-hub/kclaw-hub.component';
 import { EnforcerHubComponent } from './components/enforcer-hub/enforcer-hub.component';
 import { SettingsComponent } from './components/settings/settings.component';
 import { KnowledgeGraphPageComponent } from './components/knowledge-graph-page/knowledge-graph-page.component';
-import { GraphSimulatorComponent } from './components/graph-simulator/graph-simulator.component';
+import { GraphSimulatorComponent } from '@shared/components/graph-simulator/graph-simulator.component';
 import { GraphPageComponent } from './components/graph-page/graph-page.component';
 
 import { FactSheetPageComponent } from '@shared/components/fact-sheet-page/fact-sheet-page.component';

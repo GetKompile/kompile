@@ -16,7 +16,7 @@
 
 import { Component } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { GraphsHubComponent } from '../graphs-hub/graphs-hub.component';
+import { GraphsHubComponent } from '@shared/components/graphs-hub/graphs-hub.component';
 
 /**
  * Top-level route wrapper for GraphsHubComponent.

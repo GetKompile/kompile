@@ -20,10 +20,19 @@ import {
   ReasoningTrailDto,
   DerivationTreeNodeDto,
   ConfidenceBreakdownDto,
+  EntailmentRecordDto,
   StrengthBand,
   confidenceToStrengthBand
 } from '../../services/kb-grounding.service';
+import { getRuntimeContextualIntelligenceUrl } from '../../services/config.service';
 import { StrengthBadgeComponent } from '../strength-badge/strength-badge.component';
+
+interface BreakdownSegment {
+  label: string;
+  value: number;
+  pct: number;
+  color: string;
+}
 
 @Component({
   selector: 'app-reasoning-trail',
@@ -39,7 +48,7 @@ import { StrengthBadgeComponent } from '../strength-badge/strength-badge.compone
     SourceCitationComponent
   ],
   template: `
-    <div class="reasoning-trail" [class.compact]="mode === 'compact'" [class.full]="mode === 'full'">
+    <div class="reasoning-trail" [class.compact]="effectiveMode === 'compact'" [class.full]="effectiveMode === 'full'">
       <!-- Loading state -->
       <div *ngIf="loading" class="trail-loading">
         <mat-spinner diameter="20"></mat-spinner>
@@ -62,12 +71,26 @@ import { StrengthBadgeComponent } from '../strength-badge/strength-badge.compone
           </mat-chip>
         </div>
 
-        <!-- How this conclusion was reached -->
-        <div class="inference-mode-row" *ngIf="trail.inferenceMode"
-             style="display:flex;align-items:center;gap:4px;margin:2px 0 6px;font-size:12px;opacity:0.85;"
-             matTooltip="The reasoning method that produced this conclusion">
-          <mat-icon style="font-size:15px;width:15px;height:15px;">psychology_alt</mat-icon>
-          <span><strong>Method:</strong> {{ modeLabel(trail.inferenceMode) }}</span>
+        <!-- How this conclusion was reached + expand toggle when in compact mode -->
+        <div class="inference-mode-row" *ngIf="trail.inferenceMode || mode === 'compact' || contextualIntelligenceWorkspaceUrl">
+          <span class="mode-badge" *ngIf="trail.inferenceMode"
+                matTooltip="The reasoning method that produced this conclusion">
+            <mat-icon style="font-size:15px;width:15px;height:15px;">psychology_alt</mat-icon>
+            <strong>Method:</strong> {{ modeLabel(trail.inferenceMode) }}
+          </span>
+          <a *ngIf="contextualIntelligenceWorkspaceUrl"
+             class="ci-workspace-link"
+             [href]="contextualIntelligenceWorkspaceUrl"
+             target="_blank"
+             rel="noopener"
+             matTooltip="Inspect graph, ontology, and entailments in Contextual Intelligence">
+            Inspect in Contextual Intelligence ↗
+          </a>
+          <button *ngIf="mode === 'compact' && hasExpandableDetails"
+                  type="button" class="expand-trace-btn"
+                  (click)="expandedFull = !expandedFull">
+            {{ expandedFull ? 'Less detail' : 'Full trace' }}
+          </button>
         </div>
 
         <!-- Natural language summary -->
@@ -82,26 +105,25 @@ import { StrengthBadgeComponent } from '../strength-badge/strength-badge.compone
           <app-strength-badge [band]="getBand(trail.confidence)"></app-strength-badge>
         </div>
 
-        <!-- Confidence breakdown (full mode only): which signals contributed, and how much -->
-        <div class="breakdown-block" *ngIf="mode === 'full' && trail.breakdown && breakdownSegments(trail.breakdown).length">
+        <!-- Confidence breakdown (precomputed in ngOnChanges, zero per-CD allocations) -->
+        <div class="breakdown-block" *ngIf="effectiveMode === 'full' && computedBreakdownSegments.length">
           <span class="section-label" matTooltip="Each signal's share of the overall confidence">Signal breakdown</span>
           <div class="breakdown-bar">
-            <div class="breakdown-segment" *ngFor="let seg of breakdownSegments(trail.breakdown)"
+            <div class="breakdown-segment" *ngFor="let seg of computedBreakdownSegments"
                  [style.width]="seg.pct + '%'"
                  [style.background]="seg.color"
                  [matTooltip]="seg.label + ': ' + (seg.value * 100).toFixed(0) + '%'">
             </div>
           </div>
-          <div class="breakdown-legend" style="display:flex;flex-wrap:wrap;gap:10px;margin-top:5px;font-size:11px;">
-            <span class="legend-item" *ngFor="let seg of breakdownSegments(trail.breakdown)"
-                  style="display:inline-flex;align-items:center;gap:4px;">
-              <span [style.background]="seg.color" style="width:9px;height:9px;border-radius:2px;display:inline-block;"></span>
+          <div class="breakdown-legend">
+            <span class="legend-item" *ngFor="let seg of computedBreakdownSegments">
+              <span class="legend-swatch" [style.background]="seg.color"></span>
               {{ seg.label }} · {{ (seg.value * 100).toFixed(0) }}%
             </span>
           </div>
         </div>
 
-        <!-- Derivation tree (collapsible) -->
+        <!-- Derivation tree (collapsible, shows fired rule visibly on every step) -->
         <mat-expansion-panel class="derivation-panel" *ngIf="trail.derivationTree">
           <mat-expansion-panel-header>
             <mat-panel-title>
@@ -111,6 +133,38 @@ import { StrengthBadgeComponent } from '../strength-badge/strength-badge.compone
           </mat-expansion-panel-header>
           <div class="derivation-tree">
             <ng-container *ngTemplateOutlet="treeNode; context: { node: trail.derivationTree, depth: 0 }"></ng-container>
+          </div>
+        </mat-expansion-panel>
+
+        <!-- Entailment decisions (PSL / MEBN / FOL records with supporting findings, activated rules & near-miss rules) -->
+        <mat-expansion-panel class="derivation-panel" *ngIf="trail.entailments?.length" [expanded]="effectiveMode === 'full'">
+          <mat-expansion-panel-header>
+            <mat-panel-title>
+              <mat-icon class="panel-icon">rule</mat-icon>
+              Entailment Decisions ({{ trail.entailments!.length }})
+            </mat-panel-title>
+          </mat-expansion-panel-header>
+          <div class="entailment-record-list">
+            <div class="entailment-record" *ngFor="let rec of trail.entailments">
+              <div class="entailment-record-head">
+                <span class="entailment-key">{{ entailmentConclusion(rec) }}</span>
+                <span class="entailment-score" *ngIf="entailmentConfidence(rec) != null">
+                  {{ (entailmentConfidence(rec)! * 100) | number:'1.0-0' }}%
+                </span>
+              </div>
+              <div class="entailment-sub" *ngIf="entailmentRules(rec).length">
+                <span class="entailment-sub-label">Fired:</span>
+                <span class="entailment-rule-pill" *ngFor="let r of entailmentRules(rec)">{{ r }}</span>
+              </div>
+              <div class="entailment-sub" *ngIf="rec.supportingFindingKeys?.length">
+                <span class="entailment-sub-label">Supported by:</span>
+                <span class="entailment-finding-chip" *ngFor="let f of rec.supportingFindingKeys">{{ f }}</span>
+              </div>
+              <div class="entailment-sub near-miss" *ngIf="rec.nearMissRules?.length">
+                <span class="entailment-sub-label">Almost fired:</span>
+                <span class="entailment-nearmiss-pill" *ngFor="let nm of rec.nearMissRules">{{ nm }}</span>
+              </div>
+            </div>
           </div>
         </mat-expansion-panel>
 
@@ -124,10 +178,21 @@ import { StrengthBadgeComponent } from '../strength-badge/strength-badge.compone
           </mat-chip-set>
         </div>
 
-        <!-- Activated rules (full mode only) -->
-        <div class="rules-section" *ngIf="mode === 'full' && trail.activatedRules && trail.activatedRules.length > 0">
-          <span class="section-label">Activated Rules:</span>
+        <!-- Activated rules -->
+        <div class="rules-section" *ngIf="effectiveMode === 'full' && trail.activatedRules && trail.activatedRules.length > 0">
+          <span class="section-label">Activated Rules ({{ trail.activatedRules.length }}):</span>
           <pre class="rules-code">{{ trail.activatedRules.join('\n') }}</pre>
+        </div>
+
+        <!-- Open trace gaps (why confidence is not higher / what evidence is missing) -->
+        <div class="trace-gaps-section" *ngIf="effectiveMode === 'full' && trail.traceGaps?.length">
+          <span class="section-label">Open Questions / Trace Gaps:</span>
+          <ul class="trace-gaps-list">
+            <li *ngFor="let gap of trail.traceGaps">
+              <strong>{{ gap.question || gap.reason }}</strong>
+              <span *ngIf="gap.question && gap.reason"> — {{ gap.reason }}</span>
+            </li>
+          </ul>
         </div>
       </ng-container>
 
@@ -136,6 +201,7 @@ import { StrengthBadgeComponent } from '../strength-badge/strength-badge.compone
         <div class="tree-node" [style.padding-left]="(depth * 16) + 'px'">
           <span class="tree-atom" [matTooltip]="node.atom + (node.rule ? ' | ' + node.rule : '')">{{ node.title || node.atom }}</span>
           <span class="tree-conf">[{{ (node.confidence * 100).toFixed(0) }}%]</span>
+          <span class="tree-rule-pill" *ngIf="node.rule" [matTooltip]="node.rule">{{ node.rule }}</span>
           <app-source-citation *ngIf="node.source"
             [citation]="{ sourceName: node.source }"
             [compact]="true">
@@ -157,8 +223,46 @@ export class ReasoningTrailComponent implements OnChanges, OnDestroy {
   @Input() mode: 'compact' | 'full' = 'compact';
   /** When true, shows a notice that this trace was computed before a pending re-ground completes. */
   @Input() stale = false;
+  /** Optional explicit Contextual Intelligence URL override; falls back to detected ConfigService URL. */
+  @Input() contextualIntelligenceUrl?: string;
 
-  ngOnChanges(_changes: SimpleChanges): void {}
+  /** Allows expanding compact trails inline to inspect signal breakdown, activated rules, and gaps. */
+  expandedFull = false;
+  /** Precomputed breakdown segments to avoid re-allocating arrays on every Angular CD tick. */
+  computedBreakdownSegments: BreakdownSegment[] = [];
+
+  get contextualIntelligenceWorkspaceUrl(): string | null {
+    const raw = (this.contextualIntelligenceUrl ?? getRuntimeContextualIntelligenceUrl() ?? '').trim();
+    if (!raw) {
+      return null;
+    }
+    const base = raw.replace(/\/+$/, '');
+    if (typeof window !== 'undefined' && window.location && window.location.origin === base) {
+      return null;
+    }
+    return `${base}/#/graph`;
+  }
+
+  get effectiveMode(): 'compact' | 'full' {
+    return this.expandedFull ? 'full' : this.mode;
+  }
+
+  get hasExpandableDetails(): boolean {
+    if (!this.trail) return false;
+    return this.computedBreakdownSegments.length > 0
+      || (this.trail.activatedRules?.length ?? 0) > 0
+      || (this.trail.traceGaps?.length ?? 0) > 0;
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['trail']) {
+      this.expandedFull = false;
+      this.computedBreakdownSegments = this.trail?.breakdown
+        ? this.breakdownSegments(this.trail.breakdown)
+        : [];
+    }
+  }
+
   ngOnDestroy(): void {}
 
   getBand(confidence: number): StrengthBand {
@@ -173,16 +277,33 @@ export class ReasoningTrailComponent implements OnChanges, OnDestroy {
       case 'CAUSAL': return 'Causal attribution';
       case 'PSL': return 'PSL soft logic';
       case 'MEBN': return 'Bayesian network (MEBN)';
+      case 'OWL': return 'OWL 2 RL ontology reasoning';
+      case 'FUSED': return 'Multi-modal fused reasoning';
       default: return mode || '';
     }
   }
 
-  get evidenceSlice(): string[] {
-    if (!this.trail?.evidence) return [];
-    return this.mode === 'compact' ? this.trail.evidence.slice(0, 5) : this.trail.evidence.slice(0, 20);
+  entailmentConclusion(rec: EntailmentRecordDto): string {
+    return rec.groundedRvOrAtomKey || rec.conclusion || '';
   }
 
-  breakdownSegments(bd: ConfidenceBreakdownDto): { label: string; value: number; pct: number; color: string }[] {
+  entailmentConfidence(rec: EntailmentRecordDto): number | null {
+    if (typeof rec.posterior === 'number' && Number.isFinite(rec.posterior)) return rec.posterior;
+    if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) return rec.confidence;
+    return null;
+  }
+
+  entailmentRules(rec: EntailmentRecordDto): string[] {
+    if (rec.activatedRules?.length) return rec.activatedRules;
+    return rec.rule ? [rec.rule] : [];
+  }
+
+  get evidenceSlice(): string[] {
+    if (!this.trail?.evidence) return [];
+    return this.effectiveMode === 'compact' ? this.trail.evidence.slice(0, 5) : this.trail.evidence.slice(0, 20);
+  }
+
+  breakdownSegments(bd: ConfidenceBreakdownDto): BreakdownSegment[] {
     const entries = [
       { label: 'PSL', value: bd.pslScore ?? 0, color: '#3498db' },
       { label: 'MEBN', value: bd.mebnScore ?? 0, color: '#9b59b6' },

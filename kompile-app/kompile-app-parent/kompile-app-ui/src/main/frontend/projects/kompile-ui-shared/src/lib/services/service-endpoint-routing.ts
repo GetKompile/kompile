@@ -29,12 +29,27 @@ export interface ManagedServiceEndpoints {
   adminUrl: string;
   chatUrl: string;
   crawlUrl: string;
+  contextualIntelligenceUrl?: string;
   stagingUrl: string;
   servingUrl: string;
   routes: Record<string, string>;
 }
 
-export type RoutedPersona = 'admin' | 'chat' | 'crawl';
+export type RoutedPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence';
+
+const CONTEXTUAL_INTELLIGENCE_LOCAL_PREFIXES = [
+  '/api/graph',
+  '/api/graph-eval',
+  '/api/graph-ontology',
+  '/api/graph-sim',
+  '/api/kb-config',
+  '/api/kb/verify',
+  '/api/kb/weights',
+  '/api/process/ontology',
+  '/api/explain',
+  '/api/grounding',
+  '/api/kb-grounding'
+];
 
 /** The hosting UI's persona; omitted by embeddings that need topology-only routing. */
 export const CURRENT_SERVICE_PERSONA = new InjectionToken<RoutedPersona>('CURRENT_SERVICE_PERSONA');
@@ -138,6 +153,9 @@ export class ServiceEndpointRouter {
 
   private async loadPersonaDependencies(): Promise<void> {
     const personas: RoutedPersona[] = ['admin', 'chat', 'crawl'];
+    if (this.endpoints?.contextualIntelligenceUrl) {
+      personas.push('contextual-intelligence');
+    }
     await Promise.all(personas.map(async persona => {
       try {
         const status = await firstValueFrom(
@@ -172,6 +190,11 @@ export class ServiceEndpointRouter {
         || url.pathname === '/api/service-endpoints'
         || url.pathname.startsWith('/api/service-endpoints/')
         || url.pathname === '/api/channel-integrations/browser-sessions/exchange') {
+      return requestUrl;
+    }
+
+    if (this.currentPersona === 'contextual-intelligence'
+        && CONTEXTUAL_INTELLIGENCE_LOCAL_PREFIXES.some(p => url.pathname === p || url.pathname.startsWith(`${p}/`))) {
       return requestUrl;
     }
 
@@ -214,7 +237,9 @@ export class ServiceEndpointRouter {
       ? this.endpoints?.adminUrl
       : persona === 'chat'
         ? this.endpoints?.chatUrl
-        : this.endpoints?.crawlUrl;
+        : persona === 'contextual-intelligence'
+          ? this.endpoints?.contextualIntelligenceUrl
+          : this.endpoints?.crawlUrl;
     if (!raw || typeof raw !== 'string') {
       return null;
     }
@@ -231,7 +256,9 @@ export class ServiceEndpointRouter {
   }
 
   private asPersona(value: string): RoutedPersona | null {
-    return value === 'admin' || value === 'chat' || value === 'crawl' ? value : null;
+    return value === 'admin' || value === 'chat' || value === 'crawl' || value === 'contextual-intelligence'
+      ? value
+      : null;
   }
 }
 

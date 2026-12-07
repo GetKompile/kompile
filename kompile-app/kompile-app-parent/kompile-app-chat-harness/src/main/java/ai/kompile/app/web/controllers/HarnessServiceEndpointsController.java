@@ -9,6 +9,8 @@
  */
 package ai.kompile.app.web.controllers;
 
+import ai.kompile.cli.common.routing.CompanionModuleDetector;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -18,34 +20,67 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
- * Lightweight {@code /api/service-endpoints} stub for the slim chat harness webapp.
+ * Lightweight {@code /api/service-endpoints} endpoint for the slim chat harness webapp.
  *
- * <p>Keeps all browser API calls same-origin and eliminates startup 404s from
- * {@code ServiceEndpointRouter.load()} when running standalone without
- * {@code kompile-app-web-shared}.</p>
+ * <p>Keeps browser chat calls same-origin while automatically routing graph, ontology,
+ * fact-sheet, grounding, and reasoning-trace API prefixes to a detected running
+ * {@code kompile-app-contextual-intelligence} companion.</p>
  */
 @RestController
 @RequestMapping("/api/service-endpoints")
 @CrossOrigin(origins = "*")
 public class HarnessServiceEndpointsController {
 
+    private final Supplier<CompanionModuleDetector.Status> moduleDetector;
+
+    @Autowired
+    public HarnessServiceEndpointsController() {
+        this(CompanionModuleDetector::detect);
+    }
+
+    HarnessServiceEndpointsController(Supplier<CompanionModuleDetector.Status> moduleDetector) {
+        this.moduleDetector = moduleDetector != null ? moduleDetector : CompanionModuleDetector::detect;
+    }
+
     @GetMapping
     public ResponseEntity<Map<String, Object>> endpoints() {
+        CompanionModuleDetector.Status status = moduleDetector.get();
+        String ciUrl = status.activeContextualIntelligenceUrl();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("mode", "harness");
         body.put("adminUrl", "");
         body.put("chatUrl", "");
         body.put("crawlUrl", "");
+        body.put("contextualIntelligenceUrl", ciUrl != null ? ciUrl : "");
         body.put("stagingUrl", "");
         body.put("servingUrl", "");
-        body.put("routes", Map.of());
+        body.put("routes", status.contextualIntelligenceRoutes());
         return ResponseEntity.ok(body);
     }
 
     @GetMapping("/dependencies/{persona}")
     public ResponseEntity<Map<String, Object>> dependency(@PathVariable String persona) {
+        if ("contextual-intelligence".equalsIgnoreCase(persona)) {
+            CompanionModuleDetector.Status status = moduleDetector.get();
+            boolean running = status.contextualIntelligenceRunning();
+            boolean configured = running || status.contextualIntelligenceInstalled();
+            String url = status.activeContextualIntelligenceUrl();
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("dependency", "contextual-intelligence");
+            body.put("configured", configured);
+            body.put("endpointUrl", url != null ? url : "");
+            body.put("reachable", running);
+            body.put("statusCode", running ? 200 : 0);
+            if (!running) {
+                body.put("error", status.contextualIntelligenceInstalled()
+                        ? "Contextual Intelligence is installed but not running. Launch with 'kompile web --app contextual-intelligence'."
+                        : "Contextual Intelligence is not installed. Install with 'kompile install contextual-intelligence'.");
+            }
+            return ResponseEntity.ok(body);
+        }
         boolean isChat = "chat".equalsIgnoreCase(persona);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("dependency", persona);

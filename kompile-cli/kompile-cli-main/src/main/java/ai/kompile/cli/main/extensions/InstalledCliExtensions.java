@@ -87,7 +87,9 @@ public final class InstalledCliExtensions {
             boolean minimal = isMinimalRemoteOnlyMode();
             boolean hasRemoteApp = context != null && hasText(context.baseUrl());
             boolean hasRemoteCrawl = context != null && hasText(context.crawlBaseUrl());
-            boolean hasRemoteGraph = context != null && (hasText(context.baseUrl()) || hasText(context.graphBaseUrl()));
+            boolean hasRemoteGraph = context != null && (hasText(context.baseUrl())
+                    || hasText(context.graphBaseUrl())
+                    || hasText(context.contextualIntelligenceUrl()));
             compiled = compiled.stream()
                     .filter(ext -> {
                         String id = ext.descriptor().id();

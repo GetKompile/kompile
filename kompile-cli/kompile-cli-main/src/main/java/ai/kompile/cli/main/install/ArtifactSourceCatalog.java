@@ -78,19 +78,20 @@ import java.util.zip.ZipFile;
 public final class ArtifactSourceCatalog {
 
     public static final String KIND_LOCAL_RUNTIME = "local-runtime";
+    public static final String KIND_CONTEXTUAL_INTELLIGENCE = "contextual-intelligence";
     public static final String KIND_BACKEND_LIBS = "backend-libs";
     public static final String KIND_EXTENSION = "extension";
     public static final String KIND_DISTRIBUTION = "distribution";
 
     public static final List<String> KINDS = List.of(
-            KIND_LOCAL_RUNTIME, KIND_BACKEND_LIBS, KIND_EXTENSION, KIND_DISTRIBUTION);
+            KIND_LOCAL_RUNTIME, KIND_CONTEXTUAL_INTELLIGENCE, KIND_BACKEND_LIBS, KIND_EXTENSION, KIND_DISTRIBUTION);
 
     public static final String GITHUB_API_BASE_PROP = "kompile.github.api.baseUrl";
     private static final String DEFAULT_GITHUB_API_BASE = "https://api.github.com";
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final Pattern DIST_ARCHIVE_PATTERN = Pattern.compile(
-            "^kompile-dist-([0-9A-Za-z._-]+?)-(local-runtime|cli-harness|cli-only|cli-remote|full|local|hosted|cuda|cpu-intel|cpu-arm|amd-zluda)-(linux-x86_64|linux-arm64|macosx-arm64|macosx-x86_64|windows-x86_64|any)(?:-([a-z0-9._-]+))?\\.(zip|tar\\.gz|jar)$");
+            "^kompile-dist-([0-9A-Za-z._-]+?)-(local-runtime|contextual-intelligence|cli-harness|cli-only|cli-remote|full|local|hosted|cuda|cpu-intel|cpu-arm|amd-zluda)-(linux-x86_64|linux-arm64|macosx-arm64|macosx-x86_64|windows-x86_64|any)(?:-([a-z0-9._-]+))?\\.(zip|tar\\.gz|jar)$");
     private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Set<String> BACKEND_LIB_EXTS = Set.of(
             ".jar", ".so", ".dylib", ".dll", ".properties", ".json");
@@ -129,11 +130,12 @@ public final class ArtifactSourceCatalog {
         String lower = raw.trim().toLowerCase(Locale.ROOT);
         return switch (lower) {
             case "local-runtime", "native-runtime", "runtime" -> KIND_LOCAL_RUNTIME;
+            case "contextual-intelligence", "kompile-contextual-intelligence", "ci-app" -> KIND_CONTEXTUAL_INTELLIGENCE;
             case "backend-libs", "backends", "native-libs" -> KIND_BACKEND_LIBS;
             case "extension", "extensions", "plugin", "plugins" -> KIND_EXTENSION;
             case "distribution", "dist", "full" -> KIND_DISTRIBUTION;
             default -> throw new IllegalArgumentException(
-                    "Unknown artifact kind: " + raw + " (expected: all, local-runtime, backend-libs, extension, distribution)");
+                    "Unknown artifact kind: " + raw + " (expected: all, local-runtime, contextual-intelligence, backend-libs, extension, distribution)");
         };
     }
 
@@ -297,6 +299,13 @@ public final class ArtifactSourceCatalog {
                     out.put("message", "Installed local-runtime (" + targetBackend + ", " + stagedCount
                             + " JAR(s)) from source '" + resolved.name() + "'. bin/kompile activates it on the next run.");
                 }
+                case KIND_CONTEXTUAL_INTELLIGENCE -> {
+                    int stagedCount = InstallContextualIntelligence.installLocalArtifact(downloaded, normInstall);
+                    out.put("installedFiles", stagedCount);
+                    out.put("message", "Installed contextual-intelligence (" + stagedCount
+                            + " file(s)) from source '" + resolved.name()
+                            + "'. Launch with `kompile web --app contextual-intelligence`.");
+                }
                 case KIND_BACKEND_LIBS -> {
                     String targetBackend = !isBlankOrAny(chosen.backend()) ? chosen.backend() : effectiveBackend;
                     int stagedCount = installBackendLibsArtifact(downloaded, normInstall, targetBackend);
@@ -368,6 +377,7 @@ public final class ArtifactSourceCatalog {
             case KIND_EXTENSION -> "extensions/" + sanitizeSeg(pkgName) + "/" + sanitizeSeg(ver) + "/" + fileName;
             case KIND_BACKEND_LIBS -> "backends/" + sanitizeSeg(plat) + "/" + sanitizeSeg(back) + "/" + fileName;
             case KIND_LOCAL_RUNTIME -> "releases/" + sanitizeSeg(ver) + "/" + sanitizeSeg(plat) + "/" + sanitizeSeg(back) + "/" + fileName;
+            case KIND_CONTEXTUAL_INTELLIGENCE -> "releases/" + sanitizeSeg(ver) + "/any/" + fileName;
             default -> "releases/" + sanitizeSeg(ver) + "/" + fileName;
         };
         String fullKey = resolved.prefix().isEmpty() ? relKey : resolved.prefix() + "/" + relKey;
@@ -721,10 +731,20 @@ public final class ArtifactSourceCatalog {
             String variant = m.group(2);
             String plat = m.group(3);
             String back = m.group(4) != null ? m.group(4) : ("any".equals(plat) ? "any" : "cpu");
-            String kind = "local-runtime".equals(variant) ? KIND_LOCAL_RUNTIME : KIND_DISTRIBUTION;
+            String kind = "local-runtime".equals(variant)
+                    ? KIND_LOCAL_RUNTIME
+                    : ("contextual-intelligence".equals(variant) ? KIND_CONTEXTUAL_INTELLIGENCE : KIND_DISTRIBUTION);
             boolean compat = isCompatible(kind, plat, back, localPlatform, localBackend);
             return new ArtifactEntry(relKey, kind, variant, ver, plat, back, sizeBytes,
                     "", sha256Ref, downloadRef, transport, modifiedAt, "", compat);
+        }
+
+        // 1b. Direct kompile-contextual-intelligence*.jar under releases/<ver>/
+        if ((lower.startsWith("kompile-contextual-intelligence")
+                || lower.startsWith("kompile-app-contextual-intelligence")) && lower.endsWith(".jar")) {
+            String ver = extractSegment(relKey, "releases/", 0, "0.1.0-SNAPSHOT");
+            return new ArtifactEntry(relKey, KIND_CONTEXTUAL_INTELLIGENCE, "contextual-intelligence", ver,
+                    "any", "any", sizeBytes, "", sha256Ref, downloadRef, transport, modifiedAt, "", true);
         }
 
         // 2. Direct kompile-local-runtime*.jar under releases/<ver>[/<platform>/<backend>]/

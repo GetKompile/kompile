@@ -130,8 +130,21 @@ describe('MarkdownRendererService harness tool calls', () => {
   });
 
   it('prettifies tool names as the CLI does', () => {
-    expect(['mcp__kompile__read', 'mcp__kompile__code_search', 'ToolSearch', 'exec', '']
-      .map(name => MarkdownRendererService.prettifyToolName(name)))
-      .toEqual(['Read', 'Code Search', 'ToolSearch', 'Exec', 'unknown']);
+    expect([
+      'mcp__kompile__read', 'mcp__kompile__code_search',
+      'mcp_kompile_read', 'mcp_kompile_code_search',
+      'kompile_read', 'kompile_code_search',
+      'ToolSearch', 'exec', ''
+    ].map(name => MarkdownRendererService.prettifyToolName(name)))
+      .toEqual(['Read', 'Code Search', 'Read', 'Code Search', 'Read', 'Code Search', 'ToolSearch', 'Exec', 'unknown']);
+  });
+
+  it('formats measured durationMs on completed tool calls and omits unmeasured or running durations', () => {
+    expect(renderer.renderToolCall(completed({ displayName: 'Read' }, { durationMs: 42 }), false).duration).toBe('42ms');
+    expect(renderer.renderToolCall(completed({ displayName: 'Bash' }, { durationMs: 2500 }), false).duration).toBe('2.5s');
+    expect(renderer.renderToolCall(completed({ displayName: 'Build' }, { durationMs: 125_000 }), false).duration).toBe('2m 5s');
+    expect(renderer.renderToolCall(completed({ displayName: 'Read' }, { durationMs: 0 }), false).duration).toBeUndefined();
+    const running: ToolUseEvent = { tool: 'read', input: '{}', status: 'started', durationMs: 500 };
+    expect(renderer.renderToolCall(running, true).duration).toBeUndefined();
   });
 });

@@ -60,7 +60,8 @@ public final class BuiltinToolExtensions {
         }
         @Override public List<ToolContribution> createTools(ToolExtensionContext c) {
             var m = c.objectMapper();
-            var url = c.baseUrl();
+            var url = c.effectiveGraphAppBaseUrl();
+            var graphUrl = c.effectiveGraphServiceBaseUrl();
             boolean localRuntime = InstalledCliExtensions.isLocalRuntimePresent();
             List<ToolContribution> tools = new ArrayList<>();
             tools.add(plain(new GraphAggregateTool(url, m)));
@@ -77,12 +78,12 @@ public final class BuiltinToolExtensions {
             tools.add(plain(new AskGraphSynthesizeTool(url, m)));
             tools.add(plain(new AskGraphSubscribeTool(url, m)));
             tools.add(plain(new GraphReasonTool(url, m)));
-            tools.add(plain(new GraphImportTool(c.graphBaseUrl(), m)));
-            tools.add(plain(new GraphExportTool(c.graphBaseUrl(), m)));
+            tools.add(plain(new GraphImportTool(graphUrl, m)));
+            tools.add(plain(new GraphExportTool(graphUrl, m)));
             tools.add(plain(new ProcessMiningCliTool(url, m)));
             tools.add(plain(new AskGraphClaimTool(url, m)));
             if (localRuntime) {
-                tools.add(plain(new GraphReasoningQueryTool(c.graphBaseUrl(), m)));
+                tools.add(plain(new GraphReasoningQueryTool(graphUrl, m)));
             }
             tools.add(plain(new GraphBayesTool(url, m)));
             tools.add(guarded(new GraphEmbeddingsTool(url, m)));

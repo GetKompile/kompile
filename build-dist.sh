@@ -176,6 +176,8 @@ esac
 # --jars-only) produces platform-specific GraalVM native images plus JVM JAR fallbacks.
 if [ -n "${PLATFORM_OVERRIDE}" ]; then
     PLATFORM="${PLATFORM_OVERRIDE}"
+elif [ "${VARIANT}" = "contextual-intelligence" ]; then
+    PLATFORM="any"
 elif [ "${VARIANT}" = "cli-harness" ] && [ "${JARS_ONLY}" = true ]; then
     PLATFORM="any"
 else
@@ -214,6 +216,7 @@ HARNESS_CLI=false          # lib/kompile-cli.jar from slim kompile-cli-harness (
 CHAT_HARNESS_JAR=false     # lib/kompile-chat-harness.jar (slim Angular chat webapp; no ND4J/Hibernate)
 CHAT_HARNESS_NATIVE=false  # bin/kompile-chat GraalVM native image from kompile-app-chat-harness
 LOCAL_RUNTIME_COMPANION=false # lib/kompile-local-runtime.jar companion overlay archive
+CONTEXTUAL_INTELLIGENCE_COMPANION=false # lib/kompile-contextual-intelligence.jar companion overlay archive
 ND4J_BACKEND=""            # Java backend artifact; empty = no local models
 KOMPILE_BACKEND_PROFILE="" # exact root-POM profile matching the DL4J classifier matrix
 CUDA_FLAG=""               # -Dkompile.cuda: true = NVIDIA (CPU fallback + NVIDIA redists), zluda = AMD (CPU fallback only)
@@ -274,6 +277,20 @@ case "${VARIANT}" in
         LOCAL_RUNTIME_COMPANION=true
         ND4J_BACKEND="nd4j-native"
         KOMPILE_BACKEND_PROFILE="cpu"
+        ;;
+    contextual-intelligence)
+        # Downloadable backend-agnostic companion overlay for slim cli-harness / local-runtime
+        # installs: supplies lib/kompile-contextual-intelligence.jar + bin/kompile-contextual-intelligence
+        # (graphs, schemas, ontologies, OWL entailment traces, probabilistic/logical reasoning).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        CONTEXTUAL_INTELLIGENCE_COMPANION=true
         ;;
     cli-remote)
         # Model-free remote request CLI only. No chat handoff, no backend, no
@@ -343,7 +360,7 @@ case "${VARIANT}" in
         ;;
     *)
         echo "Unknown variant: ${VARIANT}" >&2
-        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
+        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
         exit 1
         ;;
 esac
@@ -386,7 +403,7 @@ fi
 if [ "${JARS_ONLY}" = true ]; then
     CLI_NATIVE=false
     SERVER_JARS_ONLY=true
-    if [ "${LOCAL_RUNTIME_COMPANION}" != true ]; then
+    if [ "${LOCAL_RUNTIME_COMPANION}" != true ] && [ "${CONTEXTUAL_INTELLIGENCE_COMPANION}" != true ]; then
         INCLUDE_CLI_JAR=true
     fi
 fi
@@ -565,6 +582,12 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             # Backend-coupled local runtime companion + optional serving workers.
             JAVA_BUILD_MODULES=":kompile-local-runtime,:kompile-app-subprocess-serving,:kompile-pipeline-serving"
             JAVA_BUILD_ALSO_MAKE=true
+            ;;
+        contextual-intelligence)
+            # Backend-agnostic Contextual Intelligence webapp (graphs, ontologies, reasoning).
+            JAVA_BUILD_MODULES=":kompile-app-contextual-intelligence"
+            JAVA_BUILD_ALSO_MAKE=true
+            BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true")
             ;;
         cli-remote)
             # Remote request CLI reactor boundary. Maven's also-make closure
@@ -1216,7 +1239,51 @@ if [ "${LOCAL_RUNTIME_COMPANION}" = true ]; then
         exit 1
     fi
 fi
-if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
+if [ "${CONTEXTUAL_INTELLIGENCE_COMPANION}" = true ]; then
+    CI_EXEC_JAR="kompile-app/kompile-app-parent/kompile-app-contextual-intelligence/target/kompile-app-contextual-intelligence-${VERSION}-exec.jar"
+    if [ ! -f "${CI_EXEC_JAR}" ]; then
+        CI_EXEC_JAR=$(find kompile-app/kompile-app-parent/kompile-app-contextual-intelligence/target -maxdepth 1 \
+            -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${CI_EXEC_JAR}" ] && [ -f "${CI_EXEC_JAR}" ]; then
+        cp "${CI_EXEC_JAR}" "${DIST_DIR}/lib/kompile-contextual-intelligence.jar"
+        echo "  lib/kompile-contextual-intelligence.jar ($(du -h "${CI_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: contextual-intelligence companion requires kompile-app-contextual-intelligence-*-exec.jar" >&2
+        exit 1
+    fi
+    cat > "${DIST_DIR}/bin/kompile-contextual-intelligence" << 'CIEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-contextual-intelligence.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install contextual-intelligence" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+LOADER_PATHS=()
+if [ -f "${INSTALL_DIR}/lib/kompile-local-runtime.jar" ]; then
+    LOADER_PATHS+=("${INSTALL_DIR}/lib/kompile-local-runtime.jar")
+fi
+if [ -d "${INSTALL_DIR}/lib/backends" ]; then
+    LOADER_PATHS+=("${INSTALL_DIR}/lib/backends")
+fi
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+LOADER_ARG=()
+if [ "${#LOADER_PATHS[@]}" -gt 0 ]; then
+    IFS=,
+    LOADER_ARG=("-Dloader.path=${LOADER_PATHS[*]}")
+    unset IFS
+fi
+exec "${JAVA_BIN}" "${LOADER_ARG[@]}" ${KOMPILE_CI_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+CIEOF
+    chmod +x "${DIST_DIR}/bin/kompile-contextual-intelligence"
+    echo "  bin/kompile-contextual-intelligence (PropertiesLauncher wrapper)"
+fi
+if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ] && [ "${CONTEXTUAL_INTELLIGENCE_COMPANION}" != true ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
     echo "  ERROR: JVM distribution requires lib/kompile-cli.jar" >&2
     exit 1
 fi
@@ -1227,19 +1294,21 @@ fi
 
 # Model-free remote request CLI. Optional everywhere except the cli-remote
 # variant, where it is the product: absence is a packaging error.
-REMOTE_JAR_PATH="kompile-cli/kompile-cli-remote/target/kompile-cli-remote-${VERSION}-exec.jar"
-if [ ! -f "${REMOTE_JAR_PATH}" ]; then
-    REMOTE_JAR_PATH=$(find kompile-cli/kompile-cli-remote/target -maxdepth 1 \
-        -type f -name '*-exec.jar' -print -quit 2>/dev/null || true)
-fi
-if [ -n "${REMOTE_JAR_PATH}" ] && [ -f "${REMOTE_JAR_PATH}" ]; then
-    cp "${REMOTE_JAR_PATH}" "${DIST_DIR}/lib/kompile-remote.jar"
-    echo "  lib/kompile-remote.jar ($(du -h "${REMOTE_JAR_PATH}" | cut -f1))"
-elif [ "${VARIANT}" = "cli-remote" ]; then
-    echo "  ERROR: cli-remote distribution requires lib/kompile-remote.jar" >&2
-    exit 1
-else
-    echo "  NOTE: kompile-cli-remote exec jar not built — lib/kompile-remote.jar absent (optional component)"
+if [ "${LOCAL_RUNTIME_COMPANION}" != true ] && [ "${CONTEXTUAL_INTELLIGENCE_COMPANION}" != true ]; then
+    REMOTE_JAR_PATH="kompile-cli/kompile-cli-remote/target/kompile-cli-remote-${VERSION}-exec.jar"
+    if [ ! -f "${REMOTE_JAR_PATH}" ]; then
+        REMOTE_JAR_PATH=$(find kompile-cli/kompile-cli-remote/target -maxdepth 1 \
+            -type f -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${REMOTE_JAR_PATH}" ] && [ -f "${REMOTE_JAR_PATH}" ]; then
+        cp "${REMOTE_JAR_PATH}" "${DIST_DIR}/lib/kompile-remote.jar"
+        echo "  lib/kompile-remote.jar ($(du -h "${REMOTE_JAR_PATH}" | cut -f1))"
+    elif [ "${VARIANT}" = "cli-remote" ]; then
+        echo "  ERROR: cli-remote distribution requires lib/kompile-remote.jar" >&2
+        exit 1
+    else
+        echo "  NOTE: kompile-cli-remote exec jar not built — lib/kompile-remote.jar absent (optional component)"
+    fi
 fi
 if [ "${VARIANT}" = "cli-remote" ]; then
     REMOTE_WRAPPER_SRC="kompile-dist/src/main/scripts/kompile-remote.sh"
@@ -1255,7 +1324,7 @@ fi
 # The JBang wrapper is also installed as bin/kompile so a jars-only archive
 # keeps the canonical command name without shadowing native bin/kompile. In a
 # cli-remote archive it resolves lib/kompile-remote.jar (see kompile.sh).
-if [ "${JARS_ONLY}" = true ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ]; then
+if [ "${JARS_ONLY}" = true ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ] && [ "${CONTEXTUAL_INTELLIGENCE_COMPANION}" != true ]; then
     CLI_WRAPPER_SRC="kompile-dist/src/main/scripts/kompile.sh"
     if [ ! -f "${CLI_WRAPPER_SRC}" ]; then
         echo "  ERROR: missing JBang CLI wrapper: ${CLI_WRAPPER_SRC}" >&2
@@ -1765,7 +1834,7 @@ fi
 # main CLI uber JAR. MainCommand resolves these exact names through lib/.
 # The cli-remote variant ships only the remote request CLI — no delegated
 # children, no Lite app, no backend-bearing artifacts.
-if [ "${JARS_ONLY}" = true ] && [ "${VARIANT}" != "cli-remote" ] && [ "${VARIANT}" != "cli-harness" ] && [ "${VARIANT}" != "local-runtime" ]; then
+if [ "${JARS_ONLY}" = true ] && [ "${VARIANT}" != "cli-remote" ] && [ "${VARIANT}" != "cli-harness" ] && [ "${VARIANT}" != "local-runtime" ] && [ "${VARIANT}" != "contextual-intelligence" ]; then
     for CLI_CHILD in \
         "kompile-cli/kompile-agent-cli/target:kompile-agent.jar" \
         "kompile-cli/kompile-app-cli/target:kompile-app-cli.jar" \
@@ -1936,9 +2005,9 @@ component_forms() {
     if [ -f "${DIST_DIR}/bin/$1.exe" ]; then
         binary_present=true
     elif [ -f "${DIST_DIR}/bin/$1" ]; then
-        # jars-only installs use a shell wrapper at bin/kompile. Do not report
-        # that launcher as an AOT binary in the manifest.
-        if [ "$1" != "kompile" ] || ! head -n 1 "${DIST_DIR}/bin/$1" | grep -q '^#!'; then
+        # jars-only installs use shell wrappers (e.g. bin/kompile, bin/kompile-contextual-intelligence).
+        # Do not report a shell launcher as an AOT native binary in the manifest.
+        if ! head -n 1 "${DIST_DIR}/bin/$1" | grep -q '^#!'; then
             binary_present=true
         fi
     fi
@@ -1972,6 +2041,7 @@ cat > "${DIST_DIR}/.dist-info.json" << EOF
   "components": {
     "cli": $(component_forms kompile kompile-cli.jar),
     "local-runtime": $(component_forms kompile-local-runtime kompile-local-runtime.jar),
+    "contextual-intelligence": $(component_forms kompile-contextual-intelligence kompile-contextual-intelligence.jar),
     "remote-cli": $(component_forms kompile-remote kompile-remote.jar),
     "agent-cli": $(component_forms kompile-agent kompile-agent.jar),
     "model-cli": $(component_forms kompile-model kompile-model.jar),

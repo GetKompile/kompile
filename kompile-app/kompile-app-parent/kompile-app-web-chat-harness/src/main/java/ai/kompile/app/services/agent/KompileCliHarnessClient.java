@@ -1556,6 +1556,13 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 yield false;
             }
             case "sources" -> { run.sink.send("sources", event.get("sources")); yield false; }
+            case "reasoning_trace" -> {
+                JsonNode trail = event.get("trail");
+                if (trail != null && trail.isObject()) {
+                    run.sink.send("reasoning_trace", trail);
+                }
+                yield false;
+            }
             case "stats" -> { run.sink.send("stats", event.get("stats")); yield false; }
             case "command" -> {
                 run.commandOutcome = event.deepCopy();

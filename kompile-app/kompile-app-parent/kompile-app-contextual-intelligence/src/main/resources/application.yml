@@ -1,0 +1,12 @@
+# Framework bootstrap ONLY. Feature configuration lives in ~/.kompile/config/*.json and
+# KompileBootstrapEnvironmentPostProcessor (kompile-app-web-shared).
+
+server:
+  # Admin console owns 8080, Chat owns 8081, Crawl Manager owns 8082,
+  # Contextual Intelligence (Graphs, Ontologies & Reasoning) owns 8083.
+  port: ${KOMPILE_CONTEXTUAL_INTELLIGENCE_PORT:8083}
+  address: ${KOMPILE_CONTEXTUAL_INTELLIGENCE_ADDRESS:0.0.0.0}
+
+spring:
+  application:
+    name: kompile-app-contextual-intelligence

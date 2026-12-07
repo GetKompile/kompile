@@ -159,6 +159,7 @@ public class AskGraphVerifyTool implements CliTool {
 
             // Build structured result map
             Map<String, Object> structured = new LinkedHashMap<>();
+            structured.put("target", atom);
             structured.put("verdict", verdict);
             structured.put("confidence", conf);
             structured.put("calibratedConfidence", calibratedConfidence);
@@ -169,6 +170,22 @@ public class AskGraphVerifyTool implements CliTool {
             structured.put("refutationBasis", refutationBasis != null ? refutationBasis : "");
             structured.put("unknownReason", unknownReason != null ? unknownReason : "");
             structured.put("entityKnown", entityKnown);
+            if (evidence != null && evidence.isArray() && !evidence.isEmpty()) {
+                structured.put("evidence", objectMapper.convertValue(evidence, Object.class));
+            }
+            if (counterEvidence != null && counterEvidence.isArray() && !counterEvidence.isEmpty()) {
+                structured.put("counterEvidence", objectMapper.convertValue(counterEvidence, Object.class));
+            }
+            if (sourceProvenance != null && sourceProvenance.isArray() && !sourceProvenance.isEmpty()) {
+                structured.put("sourceProvenance", objectMapper.convertValue(sourceProvenance, Object.class));
+            }
+            if (nearMissSuggestions != null && nearMissSuggestions.isArray() && !nearMissSuggestions.isEmpty()) {
+                structured.put("nearMissSuggestions", objectMapper.convertValue(nearMissSuggestions, Object.class));
+            }
+            JsonNode trailNode = result.path("trail");
+            if (trailNode != null && !trailNode.isMissingNode() && !trailNode.isNull()) {
+                structured.put("trail", objectMapper.convertValue(trailNode, Object.class));
+            }
             if (!fragility.isMissingNode() && !fragility.isNull()) {
                 structured.put("fragilityRobustness", fragility.path("robustness").asDouble(1.0));
                 structured.put("fragilityMinimalSupportSize", fragility.path("minimalSupportSize").asInt(0));

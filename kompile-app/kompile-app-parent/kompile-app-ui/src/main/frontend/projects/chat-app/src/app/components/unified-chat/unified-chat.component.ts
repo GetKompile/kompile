@@ -2182,6 +2182,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
     });
 
+    // Live reasoning traces emitted by MCP grounding/explain/verify tools in harness or server mode.
+    const reasoningTrailsSub = this.agentChatService.getReasoningTrails?.().subscribe(trails => {
+      if (!this.streamIsCurrent(revision)) return;
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
+        lastMsg.reasoningTrails = trails;
+        this.shouldScrollToBottom = true;
+      }
+    });
+
     // Metadata only: title requests never appear as assistant messages or token stats.
     const titleSub = this.agentChatService.getSessionTitle?.().subscribe(event => {
       if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
@@ -2314,6 +2324,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (titleSub) this.activeStreamingSubs.push(titleSub);
     if (liveMessagesSub) this.activeStreamingSubs.push(liveMessagesSub);
     if (toolCallsSub) this.activeStreamingSubs.push(toolCallsSub);
+    if (reasoningTrailsSub) this.activeStreamingSubs.push(reasoningTrailsSub);
 
     // Add placeholder assistant message
     const assistantMessage: UnifiedMessage = {
