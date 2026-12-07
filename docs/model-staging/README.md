@@ -1,6 +1,17 @@
 # Model Staging
 
-A model lifecycle service that handles the path from raw HuggingFace weights to production-ready deployment. Runs as a REST API on port 8090 with its own Angular UI, or as a CLI tool. For lightweight CLI-first local model serving and the **`local-runtime`** companion overlay, see **[Local Models & `local-runtime`](../local-models/README.md)**.
+A model lifecycle service that handles the path from raw HuggingFace weights to production-ready deployment. Runs as a REST API on port **`:8090`** with its own Angular UI, or as a CLI tool. For lightweight CLI-first local model serving and the **`local-runtime`** companion overlay, see **[Local Models & `local-runtime`](../local-models/README.md)**.
+
+## Install as a standalone companion
+
+You can install Model Staging directly on top of a slim `cli-harness` install without installing the full server stack:
+
+```bash
+kompile install model-staging      # downloads model-staging-<os>-<arch>
+bin/kompile-model-staging          # starts REST API + Angular UI on http://localhost:8090
+```
+
+See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md#model-staging-8090)** for options (`--port`, `--version`, `--url`, `--local`) and how it pairs with other companions.
 
 ## The staging pipeline
 

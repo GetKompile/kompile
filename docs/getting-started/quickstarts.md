@@ -73,9 +73,12 @@ Every Kompile agent uses **`resolve_model`** (`action=providers|families|models`
 
 ---
 
-## Need the full platform (documents, knowledge graph, web UI)?
+## Need companion apps (knowledge graphs, crawl manager, model staging, pipelines)?
 
-The audience quickstarts above run purely on the slim CLI harness with zero server setup. When you also want local embeddings, document crawling, knowledge graphs, and the browser UI, continue with the [Quick Start Scenarios](./README.md) or run `kompile install local-runtime`.
+The audience quickstarts above run purely on the slim `cli-harness` with zero server setup. Add optional companions on demand — without installing the full server:
+
+- **[Modular Companion Apps Quickstart](./companion-modules.md)** — add **Contextual Intelligence** (`:8083` — Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, extraction controls), **Crawl Manager** (`:8082`), **Model Staging** (`:8090`), **Pipeline Serving**, or **`local-runtime`** individually via `kompile install <component>`
+- **[Quick Start Scenarios](./README.md)** — progressive walkthrough from solo coding to folder-local `.kgraph` reasoning and peer sync
 
 ## Go deeper after your first session
 

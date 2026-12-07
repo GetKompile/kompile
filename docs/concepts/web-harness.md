@@ -15,10 +15,19 @@ Kompile ships the Web Harness in two forms that share the exact same web control
 
 | Artifact | Ships With | Footprint | What's Included |
 |---|---|---|---|
-| **`kompile-chat-harness`** (`lib/kompile-chat-harness.jar` or native `bin/kompile-chat`) | `cli-harness` distribution | ~58 MB JAR (includes 6.4 MB Angular SPA) | Full Web Harness UI (multi-project chat workspace, live controls, embedded terminal, processes, sources/peers, insights, storage, provider auth) — **zero** ND4J, DL4J, Hibernate/JPA, Anserini/Lucene, or local graph/ingest engines |
-| **`kompile-chat`** (`lib/kompile-chat.jar` or native `bin/kompile-chat`) | Full / GPU distributions | Full chat persona | Everything in `kompile-chat-harness` **plus** local RAG, fact sheets, and read-only knowledge-graph exploration |
+| **`kompile-chat-harness`** (`lib/kompile-chat-harness.jar` or native `bin/kompile-chat`) | `cli-harness` distribution | ~58 MB JAR (includes Angular SPA) | Agnostic slim Web Harness UI (multi-project chat workspace, live controls, embedded terminal, processes, sources/peers, insights, storage, provider auth, live MCP reasoning traces) — **zero** ND4J, DL4J, Hibernate/JPA, Anserini/Lucene, or local graph/ingest engines |
+| **`kompile-chat`** (`lib/kompile-chat.jar` or native `bin/kompile-chat`) | Full / GPU distributions | Full chat persona | Everything in `kompile-chat-harness` **plus** server-backed RAG chat over shared team knowledge bases |
 
-Both bind port **`:8081`** by default and strictly enforce the [App Persona Boundary](../architecture/app-persona-boundary.md): admin routes (`/data`, `/developer`, `/agents`, `/enforcer`, and graph build/audit/ontology mutation surfaces) stay on `:8080` (`kompile-app-main`), while crawl/ingest operations stay on `:8082` (`kompile-app-crawl-manager`). Their components are not even on the chat app's classpath.
+Both bind port **`:8081`** by default and strictly enforce the [App Persona Boundary](../architecture/app-persona-boundary.md): admin routes (`/data`, `/developer`, `/agents`, `/enforcer`) stay on **`:8080`** (`kompile-app-main`), crawl/ingest operations stay on **`:8082`** (`kompile-app-crawl-manager`), and dedicated Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontologies/OWL RL, and Entity Extraction Controls live in the standalone **Contextual Intelligence** companion on **`:8083`** (`kompile-app-contextual-intelligence`). Their controllers are not on the slim chat harness classpath.
+
+### Companion auto-detection & live MCP reasoning traces
+
+The slim Chat UI stays fast and backend-agnostic while integrating seamlessly with companion apps whenever you start them:
+
+- **Automatic companion links (`AppShellComponent`)**: On load, the slim harness queries `/api/config` and `/api/service-endpoints` (backed by `CompanionModuleDetector`). When **Contextual Intelligence (`:8083`)** or **Crawl Manager (`:8082`)** is running (locally or via `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` / `KOMPILE_CRAWL_MANAGER_URL`), external navigation links appear automatically in the UI shell.
+- **Live MCP reasoning traces**: Whenever an agent invokes graph reasoning tools (`graph_reason`, `ask_graph_verify`, `ask_graph_explain`, `graph_search`, `graph_extraction`, etc.) during a chat turn, the Web Harness streams structured reasoning traces directly onto the assistant message so you can inspect supporting evidence, rules, and verdicts inline without leaving chat.
+
+See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** to install and pair `:8083` or `:8082` alongside `kompile chat --web`.
 
 ---
 
@@ -120,7 +129,7 @@ Disconnecting a browser tab or putting a laptop/phone to sleep **only detaches t
 
 ## Web Harness surfaces (UI tabs & embedded terminal)
 
-The Angular SPA exposes six primary harness surfaces (plus local RAG/Graph/Fact Sheet tabs when running full `kompile-chat`):
+The Angular SPA exposes six primary harness surfaces (plus automatic external links to **Contextual Intelligence `:8083`** and **Crawl Manager `:8082`** whenever those companions are running):
 
 | Route | Backend Controller(s) | What You Can Do |
 |---|---|---|

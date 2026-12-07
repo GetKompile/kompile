@@ -83,14 +83,17 @@ project.kgraph
 
 ---
 
-## 4. Folder-local (offline) vs Kompile server
+## 4. Three deployment tiers: folder-local vs. Contextual Intelligence companion vs. full server
 
-| Aspect | Folder-Local (`local-runtime`, no server) | Connected Kompile Server (`:8080` / `:8082` / `:8094`) |
-|---|---|---|
-| **Storage** | `.kompile/graph.kgraph` in the project directory | Isolated `GraphMatrixSubprocessMain` (`:8094`) and/or Neo4j |
-| **Learning timing** | Runs during crawls (`crawl_source`) or explicit `knowledge_graph action=learn` | Runs during crawl enrichment (`LearningSubprocessMain`) and server-managed maintenance |
-| **Query & verification** | `graph_reason` and `ask_graph_verify` are **read-only lookups** over the stored graph and last learning pass; `graph_psl` and `ask_graph_mebn` execute archived models locally in Java | Full live inference, remote `causal:<event>` attribution, multi-user fact sheets, WebSocket change tracking, and `.kproject` archive export |
-| **Predicate matching** | Local `ask_graph_verify` matches relation types case- and style-insensitively (`worksFor` = `works_for` = `WORKS_FOR`) | Uses exact predicate names from `list_predicates` |
+| Aspect | Folder-Local (`local-runtime`, no server) | Contextual Intelligence Companion (`:8083`) | Full Kompile Server (`:8080` / `:8082` / `:8083`) |
+|---|---|---|---|
+| **Install & launch** | `kompile install local-runtime` | `kompile install contextual-intelligence` → `kompile web --app contextual-intelligence` | `install.sh --variant full` → `kompile project open .` |
+| **Footprint** | In-process library inside `cli-harness` | Backend-agnostic pure-JVM archive (`any`); auto-loads `local-runtime` on `-Dloader.path` if installed | Full multi-process stack + bundled Java runtime |
+| **Browser UI** | None (CLI & MCP tools only) | Dedicated SPA: Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontologies & OWL RL Entailment Traces, Entity Extraction Controls, PSL/MEBN/FOL Reasoning, Simulation | All four personas including `:8080` Admin Console and `:8082` Crawl Manager |
+| **Storage & Authority** | `.kompile/graph.kgraph` in the project directory | Attaches to Crawl Manager's shared `:8096` graph-matrix authority when pointing at the same `dataDir` + `indexPath` (or spawns its own local subprocess) | Isolated Graph-Matrix authority (`:8094` / `:8096`) and/or Neo4j |
+| **Query, Extraction & Verification** | `graph_reason` and `ask_graph_verify` are read-only lookups over the stored graph; `graph_psl` and `ask_graph_mebn` run archived models locally in Java; case/style-insensitive predicate matching | Live HTTP reasoning, `graph_search` (GraphRAG), `graph_extraction` (presets, models, fallback, multi-agent extraction), live MCP reasoning traces streamed into Web Chat (`:8081`), exact predicate names | Full live inference, `causal:<event>` attribution, multi-user fact sheets, scheduled/clustered crawls, and `.kproject` archive export |
+
+See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** for a 2-minute walkthrough of pairing Contextual Intelligence (`:8083`) with the slim CLI/Web Harness (`:8081`) and Crawl Manager (`:8082`).
 
 ---
 

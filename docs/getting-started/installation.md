@@ -24,7 +24,11 @@ Override defaults with flags:
 ```bash
 # pin a version, opt into the native binary, or skip shell PATH edits
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
-  --version 0.1.0-rc.1 --native --no-modify-path
+  --version 0.1.0-rc.3 --native --no-modify-path
+
+# overlay a standalone companion app onto an existing cli-harness install
+curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
+  --variant contextual-intelligence
 
 # install a full/GPU distribution instead of the slim harness
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
@@ -34,16 +38,26 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 ```powershell
 # Windows: pin a version, opt into the native binary, or skip PATH edits
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1))) `
-  -Version 0.1.0-rc.1 -Native -NoModifyPath
+  -Version 0.1.0-rc.3 -Native -NoModifyPath
 ```
 
 **Variants:** Without `--variant`, the installer automatically selects `cli-harness` (defaulting to
 the portable `cli-harness-any` JBang zero-JDK archive, with `--native` / `-Native` available to opt
 into the native binary), and falls back to `full` then `cli-only` on older releases.
-Other variants include `local-runtime` (overlays local ML/embeddings/graph reasoning onto a
-`cli-harness` install via `kompile install local-runtime`), `full` (CLI + server/service JARs +
-bundled Java runtime), `cli-only` (CLI + chat handoff JAR), `hosted`, `cpu-intel`, `cpu-arm`,
-`cuda`, and `amd-zluda`. The ZLUDA variant defaults to ROCm 7.2.4; select ROCm 10 explicitly with
+
+Standalone **companion overlay variants** can be installed on top of an existing `cli-harness`
+install (via either `kompile install <component>` or `install.sh --variant <component>` — see
+**[Modular Companion Apps Quickstart](./companion-modules.md)**):
+
+- `contextual-intelligence` — backend-agnostic `any` archive (`:8083`, `kompile web --app contextual-intelligence`) for Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, and entity extraction controls
+- `crawl-manager` — platform-specific archive (`:8082`, `kompile web --app crawl-manager`) for scheduled/batch document & connector crawl pools and shared `:8096` graph-matrix authority
+- `local-runtime` — hardware-matched library overlay for folder-local embeddings, dense search, OCR/VLMs, `.kgraph` reasoning, and local GGUF LLMs
+- `model-staging` — standalone model download, conversion, and quantization server (`:8090`, `bin/kompile-model-staging`)
+- `pipeline-serving` *(alias: `model-serving`)* — isolated `UnifiedPipelineDefinition` execution worker (`bin/kompile-pipeline-serving`)
+
+Full platform variants include `full` (CLI + all server/persona JARs + bundled Java runtime),
+`cli-only` (CLI + chat handoff JAR), `hosted`, `cpu-intel`, `cpu-arm`, `cuda`, and `amd-zluda`.
+The ZLUDA variant defaults to ROCm 7.2.4; select ROCm 10 explicitly with
 `--variant amd-zluda --backend-profile zluda-rocm-10.0.0`.
 
 Common flags (`install.sh`): `--channel <prerelease|stable>` (`--prerelease` / `--stable`), `--version <v>`,
@@ -127,24 +141,29 @@ You can also set `KOMPILE_HARNESS_TIER=jvm` or `KOMPILE_HARNESS_TIER=native` in 
 ```bash
 # Pin or switch to a specific release version
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
-  --version 0.1.0-rc.1 --force
+  --version 0.1.0-rc.3 --force
 
 # Keep an isolated test version alongside your primary ~/.kompile install
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
-  --version 0.1.0-rc.1 --dir ~/.kompile-rc --no-modify-path
+  --version 0.1.0-rc.3 --dir ~/.kompile-rc --no-modify-path
 ~/.kompile-rc/bin/kompile --version
 
 # Install directly from a local source checkout (copies latest shaded/exec JARs to lib/)
 bash install.sh --dev
 ```
 
-To add optional platform overlays onto an existing `cli-harness` install without reinstalling the CLI:
+To add optional companion overlays onto an existing `cli-harness` install without reinstalling the CLI:
 
 ```bash
-kompile install local-runtime     # local embeddings, dense search & graph reasoning
-kompile install kompile-app       # full admin/chat/crawl web apps
-kompile install model-staging     # standalone model-staging server
+kompile install contextual-intelligence   # :8083 Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL, extraction controls
+kompile install crawl-manager             # :8082 managed document/connector crawl pool & graph-matrix authority (:8096)
+kompile install local-runtime             # folder-local embeddings, dense search, .kgraph & local LLMs
+kompile install model-staging             # :8090 standalone model download/conversion/staging server
+kompile install pipeline-serving          # isolated UnifiedPipelineDefinition execution worker (alias: model-serving)
+kompile install kompile-app               # full multi-process server stack (:8080 admin + personas)
 ```
+
+Launch installed web companions directly with `kompile web --app <contextual-intelligence|crawl-manager>` (see **[Modular Companion Apps Quickstart](./companion-modules.md)**).
 
 ## Installing & managing external CLI harnesses (`/install`)
 
@@ -201,13 +220,15 @@ Here `os` ∈ {`linux`, `macosx`, `windows`}, `arch` ∈ {`x86_64`, `arm64`}, an
 `zip` for every archive. The `cli-only` archives and the Linux x86\_64 `full` archive are also
 published as `tar.gz`, which the install script prefers on Linux and macOS. For example:
 
-| Platform | Example archive |
-|----------|-----------------|
-| Linux x86\_64 | `kompile-dist-0.1.0-cli-only-linux-x86_64.tar.gz` |
-| Linux ARM64 | `kompile-dist-0.1.0-cli-only-linux-arm64.tar.gz` |
-| macOS Apple Silicon | `kompile-dist-0.1.0-cli-only-macosx-arm64.tar.gz` |
-| Windows x86\_64 | `kompile-dist-0.1.0-cli-only-windows-x86_64.zip` |
-| Android ARM64 C SDK | `kompile-cli-mobile-aot-0.1.0-android-arm64.zip` ([Embeddable Mobile Harness](/concepts/mobile-embeddable-harness)) |
+| Platform / Companion | Example archive |
+|---|---|
+| Portable CLI Harness (any OS/arch, zero JDK) | `kompile-dist-0.1.0-rc.3-cli-harness-any.zip` |
+| Contextual Intelligence Companion (any OS/arch) | `kompile-dist-0.1.0-rc.3-contextual-intelligence-any.tar.gz` (`.zip` also published) |
+| Crawl Manager Companion | `kompile-dist-0.1.0-rc.3-crawl-manager-linux-x86_64.zip` (`linux-arm64`, `macosx-arm64`, `windows-x86_64`) |
+| Model Staging Companion | `kompile-dist-0.1.0-rc.3-model-staging-linux-x86_64.zip` (`linux-arm64`, `macosx-arm64`, `windows-x86_64`) |
+| Pipeline Serving Companion | `kompile-dist-0.1.0-rc.3-pipeline-serving-linux-x86_64.zip` (`linux-arm64`, `macosx-arm64`, `windows-x86_64`) |
+| Native CLI Harness (Linux / macOS / Windows) | `kompile-dist-0.1.0-rc.3-cli-harness-linux-x86_64.tar.gz` (`linux-arm64`, `macosx-arm64`, `windows-x86_64.zip`) |
+| Android ARM64 C SDK | `kompile-cli-mobile-aot-0.1.0-rc.3-android-arm64.zip` ([Embeddable Mobile Harness](/concepts/mobile-embeddable-harness)) |
 
 Extract and add `bin/` to your PATH:
 

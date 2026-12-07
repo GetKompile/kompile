@@ -1,9 +1,6 @@
 # App persona boundary
 
-The contract for splitting `kompile-app-main` into three processes. Every `@RestController` /
-`@Controller` in `kompile-app-main` is assigned to exactly one web-layer module. The persona apps
-depend on a subset of those modules, so an endpoint a persona does not own is **not on its
-classpath** and returns 404 — process separation, not UI hiding.
+The contract for splitting `kompile-app-main` into four classpath-isolated processes (`kompile-app-main :8080`, `kompile-app-chat :8081`, `kompile-app-crawl-manager :8082`, and `kompile-app-contextual-intelligence :8083`, alongside the zero-ML slim `kompile-app-chat-harness :8081`). Every `@RestController` / `@Controller` is assigned to exactly one web-layer module. The persona apps depend on a subset of those modules, so an endpoint a persona does not own is **not on its classpath** and returns 404 — process separation, not UI hiding.
 
 There is no Spring Security in `kompile-app-parent`, so this is the only isolation mechanism
 available. Anything mis-filed as end-user is genuinely reachable by end users.
@@ -66,20 +63,28 @@ Three back-edges into app-main were inverted rather than dragged along:
 
 ## Modules → apps
 
-| Web module | `kompile-app-chat` :8081 | `kompile-app-crawl-manager` :8082 | `kompile-app-main` :8080 |
-|---|:--:|:--:|:--:|
-| `kompile-app-web-shared` | ✅ | ✅ | ✅ |
-| `kompile-app-web-chat` | ✅ | — | — |
-| `kompile-app-web-crawl` | — | ✅ | — |
-| `kompile-app-web-graph` | ✅ | ✅ | — |
-| `kompile-app-web-admin` | — | — | ✅ |
+| Web module | `kompile-app-chat-harness` :8081 *(slim)* | `kompile-app-chat` :8081 | `kompile-app-crawl-manager` :8082 | `kompile-app-contextual-intelligence` :8083 | `kompile-app-main` :8080 |
+|---|:--:|:--:|:--:|:--:|:--:|
+| `kompile-app-web-chat-harness` | ✅ | ✅ *(via `web-chat`)* | — | — | — |
+| `kompile-app-web-shared` | — | ✅ | ✅ | ✅ | ✅ |
+| `kompile-app-web-chat` | — | ✅ | — | — | — |
+| `kompile-app-web-crawl` | — | — | ✅ | — | — |
+| `kompile-app-web-graph` | — | ✅ | ✅ | ✅ | — |
+| `kompile-app-web-reasoning` | — | ✅ *(via `web-chat`)* | — | ✅ | — |
+| `kompile-app-web-graph-extraction` | — | — | ✅ *(via `web-crawl`)* | ✅ *(via `web-contextual-intelligence`)* | ✅ *(via `web-admin`)* |
+| `kompile-app-web-contextual-intelligence` | — | — | — | ✅ | ✅ *(via `web-admin`)* |
+| `kompile-app-web-admin` | — | — | — | — | ✅ |
 
-Counts: shared 23, chat 19, crawl 28, graph 2, admin 84 — **156 total**.
+Each persona app enforces its classpath boundary in `*PersonaBoundaryTest` (`ChatPersonaBoundaryTest`, `CrawlManagerPersonaBoundaryTest`, `ContextualIntelligencePersonaBoundaryTest`, and `MainPersonaBoundaryTest`).
 
-Graph *viewing* is an end-user surface, so `web-graph` ships with the two end-user apps. The admin
-console does not mount it: graph **maintenance** — `/api/graph-eval`, `/api/graph-ontology`,
-`/api/graph-sim` — lives in `web-admin` and is a different surface from the aggregate/forecast read
-paths. This is a change from the pre-split arrangement, where app-main mounted everything.
+- **Contextual Intelligence (`:8083`, `bin/kompile-contextual-intelligence`)** mounts `web-shared`, `web-graph`, `web-reasoning`, and `web-contextual-intelligence` (which transitively brings `web-graph-extraction`) together with the dedicated `kompile-app-ui:contextual-intelligence` SPA — keeping admin-ops controllers (`web-admin`) and crawl job-pool controllers (`web-crawl`) off its classpath. When launched against the same canonical `dataDir` and `indexPath` as Crawl Manager (`:8082`), `:8083` attaches to `:8082`'s live `:8096` graph-matrix authority instead of spawning a duplicate subprocess.
+- **Slim Chat Harness (`:8081`, `lib/kompile-chat-harness.jar`)** mounts only `kompile-app-web-chat-harness` (zero ND4J/Hibernate/graph/ingest dependencies) and surfaces external navigation links to `:8083` and `:8082` when `CompanionModuleDetector` detects them running.
+- **Extracted shared sub-modules**:
+  - `kompile-app-web-reasoning` (4 controllers): `GraphRagController` (`/api/graph-rag`), `KbGroundingController` (`/api/kb-grounding`), `ExplainController` (`/api/explain`), `VerifyElementController` (`/api/grounding`).
+  - `kompile-app-web-graph-extraction` (2 controllers): `GraphExtractionController` (`/api/graph-extraction`), `GraphExtractionModelController` (`/api/graph/extraction-models`).
+  - `kompile-app-web-contextual-intelligence` (8 controllers): `OwlReasoningController` (`/api/graph-ontology`), `OntologyConformanceController` (`/api/process/ontology`), `OntologyDerivationController` (`/api/process/ontology`), `GraphSimulatorController` (`/api/graph-sim`), `GraphEvalController` (`/api/graph-eval`), `KbConfigController` (`/api/kb-config`), `KbWeightsController` (`/api/kb/weights`), `BatchVerifyController` (`/api/kb/verify`).
+
+Graph *viewing* (`web-graph`) ships with the end-user chat, crawl-manager, and contextual-intelligence personas. Admin-only ops stay exclusively in `web-admin` on `:8080`.
 
 ## shared — `kompile-app-web-shared` (23)
 
@@ -429,25 +434,19 @@ beneath it, so a new admin-only `/api/process/secrets` would be waved through by
 already being classified as library-unscoped — the same hole one segment deeper. The cost is one
 entry per endpoint family; the return is a decision per endpoint family.
 
-## Shipping the three processes
+## Shipping the four processes
 
-A dist has to carry all three, because the split means no single process serves everything: a bundle
-with only `kompile-server` in it has no chat and no crawl manager.
+A full dist carries all four personas (and `contextual-intelligence`, `crawl-manager`, `model-staging`, and `pipeline-serving` are also published as standalone companion overlays installable onto `cli-harness` via `kompile install <component>` — see [Modular Companion Apps Quickstart](../getting-started/companion-modules.md)):
 
-| Artifact | Chat | Crawl manager |
-|---|---|---|
-| Exec jar | `lib/kompile-chat.jar` | `lib/kompile-crawl-manager.jar` |
-| Launcher | `bin/kompile-chat.sh` | `bin/kompile-crawl-manager.sh` |
-| JBang alias | `kompile-chat` | `kompile-crawl-manager` |
-| Port / env | 8081, `KOMPILE_CHAT_PORT` | 8082, `KOMPILE_CRAWL_PORT` |
-| Heap env | `KOMPILE_CHAT_HEAP` | `KOMPILE_CRAWL_HEAP` |
+| Artifact | Chat (`:8081`) | Crawl manager (`:8082`) | Contextual Intelligence (`:8083`) |
+|---|---|---|---|
+| Exec jar | `lib/kompile-chat.jar` *(or slim `lib/kompile-chat-harness.jar`)* | `lib/kompile-crawl-manager.jar` | `lib/kompile-contextual-intelligence.jar` |
+| Launcher | `bin/kompile-chat.sh` | `bin/kompile-crawl-manager.sh` | `bin/kompile-contextual-intelligence` (`kompile web --app contextual-intelligence`) |
+| JBang alias | `kompile-chat` | `kompile-crawl-manager` | `kompile-contextual-intelligence` |
+| Port / env | 8081, `KOMPILE_CHAT_PORT` | 8082, `KOMPILE_CRAWL_PORT` | 8083, `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` |
+| Heap env | `KOMPILE_CHAT_HEAP` | `KOMPILE_CRAWL_HEAP` | `KOMPILE_CI_HEAP` |
 
-Both apps follow the `kompile-model-staging` shape rather than app-main's: the `-exec.jar` classifier
-is produced on every build, so no `-Dkompile.uber` is needed. The env vars use the service id (`chat`,
-`crawl`) so they line up with the `server.port` placeholders, `KompileService` in the CLI router, and
-the `chatHeap` / `crawlHeap` keys in `project-runtime.json`; only the artifact and script are named
-"crawl-manager". The launchers accept a heap as either `8g` or `-Xmx8g`, because the JSON config uses
-the bare form and `java 8g` is a confusing failure.
+These persona apps follow the `kompile-model-staging` shape rather than app-main's: the `-exec.jar` classifier is produced on every build, so no `-Dkompile.uber` is needed. `kompile-contextual-intelligence` uses Spring Boot's `PropertiesLauncher` so `kompile web --app contextual-intelligence` can automatically place `kompile-local-runtime.jar` on `-Dloader.path` when installed. The launchers accept a heap as either `8g` or `-Xmx8g`, because the JSON config uses the bare form and `java 8g` is a confusing failure.
 
 ### Runtime connections and port configuration
 
