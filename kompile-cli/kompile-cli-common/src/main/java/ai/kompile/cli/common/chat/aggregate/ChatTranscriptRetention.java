@@ -875,6 +875,60 @@ public class ChatTranscriptRetention {
         return activeSessions(root).contains(id);
     }
 
+    /**
+     * Best-effort check whether a live CLI process currently owns {@code id} via either
+     * {@code conversations/<id>/owner.pid} or {@code sessions/registry.json}.
+     */
+    public static boolean isLiveCliSession(Path conversationsDir, String id) {
+        if (conversationsDir == null || !safeId(id)) return false;
+        Path root = conversationsDir.toAbsolutePath().normalize();
+        try {
+            if (publisherAlive(root, id)) return true;
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort probe.
+        }
+        try {
+            return activeSessions(root).contains(id);
+        } catch (IOException | RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Best-effort set of conversation IDs currently owned by a live CLI process
+     * ({@code sessions/registry.json} + {@code conversations/<id>/owner.pid}).
+     */
+    public static Set<String> liveCliSessionIds(Path conversationsDir) {
+        if (conversationsDir == null) return Set.of();
+        Path root = conversationsDir.toAbsolutePath().normalize();
+        Set<String> live = new HashSet<>();
+        try {
+            live.addAll(activeSessions(root));
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort probe.
+        }
+        if (Files.isDirectory(root)) {
+            try (Stream<Path> dirs = Files.list(root)) {
+                for (Path entry : dirs.toList()) {
+                    if (!Files.isDirectory(entry, NOFOLLOW_LINKS)) continue;
+                    String id = entry.getFileName() == null ? "" : entry.getFileName().toString();
+                    if (!safeId(id) || live.contains(id)) continue;
+                    try {
+                        if (publisherAlive(root, id)) {
+                            live.add(id);
+                        }
+                    } catch (IOException | RuntimeException ignored) {
+                        // Ignore corrupt/unreadable marker.
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Best-effort probe.
+            }
+        }
+        live.remove("");
+        return live;
+    }
+
     private static boolean publisherAlive(Path root, String id) throws IOException {
         Path marker = root.resolve(id).resolve("owner.pid"); safe(marker);
         if (!Files.isRegularFile(marker, NOFOLLOW_LINKS)) return false;

@@ -82,6 +82,25 @@ public class KompileAdapter implements ChatSourceAdapter {
         return conversationsDirectory;
     }
 
+    public Path conversationsDirectory() {
+        return conversationsDirectory;
+    }
+
+    @Override
+    public Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank() || sessionId.contains("/") || sessionId.contains("\\") || sessionId.contains("..")) {
+            return Optional.empty();
+        }
+        Path file = conversationsDirectory.resolve(sessionId + ".txt");
+        if (!Files.isRegularFile(file)) {
+            return Optional.of(new SessionFingerprint("missing", 0L));
+        }
+        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+        long mtime = attrs.lastModifiedTime().toMillis();
+        long size = attrs.size();
+        return Optional.of(new SessionFingerprint(mtime + ":" + size, mtime));
+    }
+
     @Override
     public SourceInfo discover() {
         Path dir = conversationsDir();

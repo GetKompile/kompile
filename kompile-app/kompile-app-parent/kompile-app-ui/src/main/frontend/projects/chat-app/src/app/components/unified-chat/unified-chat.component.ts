@@ -17,7 +17,8 @@
 import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpContext } from '@angular/common/http';
+import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 import { MatDialog } from '@angular/material/dialog';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { Subject, Subscription, fromEvent, firstValueFrom } from 'rxjs';
@@ -822,6 +823,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
     this.teardownMonitorSubscription();
     this.stopSyncPolling();
+    this.stopTranscriptPoll();
     this.destroy$.next();
     this.destroy$.complete();
 
@@ -1051,6 +1053,158 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.isLoadingMore = false;
     this.workspaceTranscriptStartIndex = 0;
     this.workspaceTranscriptTotalTurns = 0;
+    this.stopTranscriptPoll();
+    this.lastTranscriptFingerprint = null;
+    this.externalUpdateLabel = null;
+  }
+
+  externalUpdateLabel: string | null = null;
+  private transcriptPollTimer?: ReturnType<typeof setTimeout>;
+  private transcriptPollInFlight = false;
+  private lastTranscriptFingerprint: string | null = null;
+
+  private stopTranscriptPoll(): void {
+    if (this.transcriptPollTimer) {
+      clearTimeout(this.transcriptPollTimer);
+      this.transcriptPollTimer = undefined;
+    }
+    this.transcriptPollInFlight = false;
+  }
+
+  private scheduleTranscriptPoll(sessionId: string, delayMs: number): void {
+    this.stopTranscriptPoll();
+    if (this.managedEmbedding || this.harnessViewDestroyed || !this.sessionChat || this.sessionChat.id !== sessionId) {
+      return;
+    }
+    this.ngZone.runOutsideAngular(() => {
+      this.transcriptPollTimer = setTimeout(() => {
+        this.transcriptPollTimer = undefined;
+        this.ngZone.run(() => this.pollTranscriptStatus(sessionId));
+      }, delayMs);
+    });
+  }
+
+  private pollTranscriptStatus(sessionId: string): void {
+    if (this.managedEmbedding || this.harnessViewDestroyed || !this.sessionChat || this.sessionChat.id !== sessionId) {
+      return;
+    }
+    const dir = this.agentWorkingDirectory();
+    if (!dir) return;
+
+    // While hidden, streaming locally, or busy, back off quietly and check again later.
+    if (document.visibilityState === 'hidden' || this.isStreaming || this.workspaceTranscriptLoading
+        || this.isLoadingMore || this.lifecycleBusy || this.transcriptPollInFlight) {
+      if (this.isStreaming) {
+        // Local web run will advance the transcript; re-seed fingerprint once it finishes.
+        this.lastTranscriptFingerprint = null;
+        if (this.externalUpdateLabel) {
+          this.externalUpdateLabel = null;
+          this.cdr.markForCheck();
+        }
+      }
+      this.scheduleTranscriptPoll(sessionId, this.viewActive === false ? 12_000 : 4_000);
+      return;
+    }
+
+    const revision = this.lifecycleRevision;
+    this.transcriptPollInFlight = true;
+    this.http.get<{
+      sessionId: string;
+      source: string;
+      fingerprint: string;
+      lastModifiedMillis: number;
+      externallyActive: boolean;
+      activeReason?: string | null;
+    }>(`${this.agentChatService.backendUrl}/agents/chat/workspace/transcript/status`, {
+      params: { workingDirectory: dir, sessionId },
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    }).pipe(takeUntil(this.destroy$)).subscribe({
+      next: status => {
+        this.transcriptPollInFlight = false;
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+          return;
+        }
+        const nextLabel = status.externallyActive ? (status.activeReason || 'Updating') : null;
+        if (nextLabel !== this.externalUpdateLabel) {
+          this.externalUpdateLabel = nextLabel;
+          this.cdr.markForCheck();
+        }
+        const changed = this.lastTranscriptFingerprint !== null
+          && status.fingerprint !== this.lastTranscriptFingerprint;
+        this.lastTranscriptFingerprint = status.fingerprint;
+        if (changed && !this.isStreaming) {
+          this.refreshTranscriptSilently(sessionId, dir, revision, status.externallyActive);
+        } else {
+          const nextDelay = status.externallyActive ? 2_500 : (this.viewActive === false ? 12_000 : 6_000);
+          this.scheduleTranscriptPoll(sessionId, nextDelay);
+        }
+      },
+      error: () => {
+        this.transcriptPollInFlight = false;
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+          return;
+        }
+        this.scheduleTranscriptPoll(sessionId, 10_000);
+      }
+    });
+  }
+
+  private refreshTranscriptSilently(sessionId: string, dir: string, revision: number, externallyActive: boolean): void {
+    const loadedWindow = Math.max(WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 10);
+    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[]; totalTurns?: number; startIndex?: number; hasMore?: boolean }>(
+      `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript`,
+      {
+        params: {
+          workingDirectory: dir,
+          sessionId,
+          limit: String(Math.min(loadedWindow, 500))
+        },
+        context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+      }
+    ).pipe(takeUntil(this.destroy$)).subscribe({
+      next: transcript => {
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed
+            || this.sessionChat?.id !== sessionId || this.isStreaming) {
+          return;
+        }
+        const container = this.conversationArea?.nativeElement;
+        const wasNearBottom = !container
+          || (container.scrollHeight - container.scrollTop - container.clientHeight) < 80;
+        const prevScrollTop = container ? container.scrollTop : 0;
+
+        const mapped = this.mapTranscriptTurns(transcript.turns || []);
+        // Preserve message IDs for unchanged leading turns so rendered markdown doesn't flicker.
+        for (let i = 0; i < mapped.length && i < this.messages.length; i++) {
+          if (this.messages[i].role === mapped[i].role && this.messages[i].content === mapped[i].content) {
+            mapped[i] = this.messages[i];
+          }
+        }
+        this.messages = mapped;
+        const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : mapped.length;
+        const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
+        this.workspaceTranscriptTotalTurns = totalTurns;
+        this.workspaceTranscriptStartIndex = startIndex;
+        this.hasMoreAbove = Boolean(transcript.hasMore) && startIndex > 0;
+        if (this.currentSession) {
+          this.currentSession.messages = [...this.messages];
+          this.currentSession.messageCount = totalTurns;
+        }
+        if (wasNearBottom) {
+          this.shouldScrollToBottom = true;
+        }
+        this.cdr.markForCheck();
+        if (container && !wasNearBottom) {
+          container.scrollTop = prevScrollTop;
+        }
+        this.scheduleTranscriptPoll(sessionId, externallyActive ? 2_500 : 4_000);
+      },
+      error: () => {
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+          return;
+        }
+        this.scheduleTranscriptPoll(sessionId, 8_000);
+      }
+    });
   }
 
   /**
@@ -1173,7 +1327,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.shouldScrollToBottom = true;
         this.cdr.markForCheck();
         this.emitHostEvent({ type: 'session', status: 'ready' });
-        if (!this.harnessViewDestroyed) this.resumeSavedRun();
+        if (!this.harnessViewDestroyed) {
+          this.resumeSavedRun();
+          if (!this.managedEmbedding) {
+            this.scheduleTranscriptPoll(chat.id, 3_000);
+          }
+        }
       },
       error: () => {
         if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
@@ -1848,7 +2007,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   get activityIndicator(): ChatActivity {
     return chatActivity({ streaming: this.isStreaming, loading: this.isLoading || this.discoveringRun, compacting: this.isCompacting,
       transcriptLoading: this.workspaceTranscriptLoading, harness: this.harnessActivity,
-      message: this.messages[this.messages.length - 1] });
+      message: this.messages[this.messages.length - 1],
+      externalLabel: this.externalUpdateLabel });
   }
   sessionActivity(sessionId: string): ChatActivity {
     return this.currentSession?.id === sessionId ? this.activityIndicator : IDLE_CHAT_ACTIVITY;

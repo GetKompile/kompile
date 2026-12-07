@@ -78,4 +78,15 @@ public interface ChatSourceAdapter {
     default String resolveTitle(String sessionId) throws IOException {
         return sessionId;
     }
+
+    /** Cheap version token + last-modified timestamp for polling a live transcript without reparsing it. */
+    record SessionFingerprint(String token, long lastModifiedMillis) { }
+
+    /**
+     * Lightweight O(1) change fingerprint for a single session (typically file mtime + byte size).
+     * Returns empty when an adapter does not have a fast stat path.
+     */
+    default Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        return Optional.empty();
+    }
 }

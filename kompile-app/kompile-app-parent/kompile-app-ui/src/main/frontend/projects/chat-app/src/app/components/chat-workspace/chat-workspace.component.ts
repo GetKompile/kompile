@@ -26,7 +26,7 @@ export interface WorkspaceProject { id: string; name: string; workingDirectory: 
 export interface DiscoveredProject { name: string; workingDirectory: string; source: string; registered: boolean; lastActivityMillis?: number; }
 interface BrowseEntry { name: string; path: string; gitRepo: boolean; }
 interface DirectoryBrowse { path: string; parent?: string | null; directories: BrowseEntry[]; }
-interface WorkspaceView { enabled: boolean; workingDirectory?: string; projects: WorkspaceProject[]; discoveredProjects?: DiscoveredProject[]; }
+interface WorkspaceView { enabled: boolean; workingDirectory?: string; projects: WorkspaceProject[]; discoveredProjects?: DiscoveredProject[]; activeCliSessions?: string[]; }
 interface OpenChat { project: WorkspaceProject; chat: WorkspaceChat; }
 
 /** Each mounted pane owns its transport/state; hiding it never cancels its run. */
@@ -844,6 +844,8 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private statusTimer?: ReturnType<typeof setInterval>;
   private titleTimer?: ReturnType<typeof setInterval>;
   private titleReadPending = false;
+  private titleRefreshTick = 0;
+  private activeCliSessions = new Set<string>();
   constructor(private http: HttpClient, private cdr: ChangeDetectorRef, private dialogs: MatDialog,
               private zone: NgZone, @Optional() private mainPanelNav?: MainPanelNavigationService) { super(); }
   ngOnInit(): void {
@@ -869,6 +871,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         this.enabled = view.enabled;
         this.projects = this.dedupeProjects(view.projects || []);
         this.discoveredProjects = view.discoveredProjects || [];
+        this.activeCliSessions = new Set(view.activeCliSessions || []);
         this.parentDirectory = view.workingDirectory || '';
         this.loading = false;
         if (this.enabled) this.loadNativeSources();
@@ -945,7 +948,14 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           return project;
         });
         if (view.discoveredProjects) this.discoveredProjects = view.discoveredProjects;
+        this.activeCliSessions = new Set(view.activeCliSessions || []);
         this.syncNativeProjects();
+        // Every 3rd visible tick (~30s), quietly refresh vendor chat lists for expanded projects
+        // so newly started or updated external vendor chats appear without manual sync.
+        this.titleRefreshTick++;
+        if (this.titleRefreshTick % 3 === 0) {
+          this.refreshExpandedNativeFoldersSilently();
+        }
         this.cdr.markForCheck();
       },
       error: () => { this.titleReadPending = false; } // Retry on the next visible interval; retain the last list.
@@ -1005,6 +1015,34 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       }
     }
     this.cdr.markForCheck();
+  }
+  private refreshExpandedNativeFoldersSilently(): void {
+    if (!this.enabled || !this.nativeSourcesLoaded) return;
+    for (const target of this.projects) {
+      if (target.available === false || this.projectCollapsed(target)) continue;
+      const folders = this.nativeFolders[target.id];
+      if (!folders) continue;
+      for (const folder of folders) {
+        if (folder.loading) continue;
+        this.enqueueNativeFolderFetch(() => {
+          this.subscriptions.add(this.http.get<NativeFolder>(
+            `${this.url}/projects/${encodeURIComponent(target.id)}/native-folders/${encodeURIComponent(folder.source)}`,
+            { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }).subscribe({
+            next: result => {
+              if (!result.error && Array.isArray(result.chats)) {
+                folder.chats = result.chats;
+                folder.error = '';
+              }
+              this.completeNativeFolderFetch();
+              this.cdr.markForCheck();
+            },
+            error: () => {
+              this.completeNativeFolderFetch();
+            }
+          }));
+        });
+      }
+    }
   }
   private enqueueNativeFolderFetch(task: () => void): void {
     if (this.activeNativeFolderFetches < ChatWorkspaceComponent.MAX_CONCURRENT_NATIVE_FOLDER_FETCHES) {
@@ -1286,7 +1324,14 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     this.saveOpen();
   }
   busy(id: string): boolean { return !!this.panes?.find(p => p.chat.id === id)?.busy; }
-  activity(id: string): ChatActivity { return this.panes?.find(p => p.chat.id === id)?.activity || IDLE_CHAT_ACTIVITY; }
+  activity(id: string): ChatActivity {
+    const paneActivity = this.panes?.find(p => p.chat.id === id)?.activity;
+    if (paneActivity && paneActivity.active) return paneActivity;
+    if (this.activeCliSessions.has(id)) {
+      return { active: true, label: 'CLI active', tone: 'agent' };
+    }
+    return paneActivity || IDLE_CHAT_ACTIVITY;
+  }
   trackChat(_: number, item: OpenChat): string { return item.chat.id; }
   /** Open tabs and the one in front survive a reload, a closed tab and a restarted phone browser. */
   private saveOpen(): void {

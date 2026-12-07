@@ -503,6 +503,34 @@ public class AgyAdapter implements ChatSourceAdapter {
         return Optional.empty();
     }
 
+    @Override
+    public Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        long maxMtime = 0L;
+        StringBuilder token = new StringBuilder();
+        Path transcript = findTranscriptFile(sessionId);
+        if (transcript != null && Files.isRegularFile(transcript)) {
+            long mtime = Files.getLastModifiedTime(transcript).toMillis();
+            long size = Files.size(transcript);
+            maxMtime = Math.max(maxMtime, mtime);
+            token.append("t:").append(mtime).append(':').append(size);
+        }
+        for (Path root : allStateRoots()) {
+            Path pb = root.resolve("conversations").resolve(sessionId + ".pb");
+            if (Files.isRegularFile(pb)) {
+                long mtime = Files.getLastModifiedTime(pb).toMillis();
+                long size = Files.size(pb);
+                maxMtime = Math.max(maxMtime, mtime);
+                token.append("|p:").append(mtime).append(':').append(size);
+            }
+        }
+        return token.length() == 0
+                ? Optional.empty()
+                : Optional.of(new SessionFingerprint(token.toString(), maxMtime));
+    }
+
     // ── SQLite catalog reader ────────────────────────────────────────────
 
     private List<ChatSessionSummary> readSummariesDb(Path root, Map<String, DesktopCatalogEntry> desktopCatalog) {

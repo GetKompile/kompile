@@ -3,6 +3,7 @@ package ai.kompile.app.web.controllers;
 import ai.kompile.cli.common.ChatWorkspaceStore;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.chat.aggregate.ChatTranscriptRetention;
 import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
@@ -47,6 +48,7 @@ public class ChatWorkspaceController {
     private static final int MAX_TRANSCRIPT_PAGE_LIMIT = 500;
     private static final long NATIVE_FOLDER_CACHE_TTL_MS = 20_000L;
     private static final int MAX_NATIVE_FOLDER_CACHE_ENTRIES = 128;
+    private static final long EXTERNAL_ACTIVE_WINDOW_MS = 15_000L;
 
     private record CachedNativeFolder(NativeFolder folder, long expiresAtMs) { }
 
@@ -92,9 +94,13 @@ public class ChatWorkspaceController {
         }
     }
     public record View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects,
-                       List<DiscoveredProject> discoveredProjects) {
+                       List<DiscoveredProject> discoveredProjects, List<String> activeCliSessions) {
         public View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects) {
-            this(enabled, workingDirectory, projects, List.of());
+            this(enabled, workingDirectory, projects, List.of(), List.of());
+        }
+        public View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects,
+                    List<DiscoveredProject> discoveredProjects) {
+            this(enabled, workingDirectory, projects, discoveredProjects, List.of());
         }
     }
     public record ProjectRequest(String workingDirectory) { }
@@ -108,6 +114,9 @@ public class ChatWorkspaceController {
             this(sessionId, turns, turns.size(), 0, false);
         }
     }
+
+    public record TranscriptStatus(String sessionId, String source, String fingerprint,
+                                   long lastModifiedMillis, boolean externallyActive, String activeReason) { }
 
     @Autowired public ChatWorkspaceController() { this(new ChatWorkspaceStore(), new KompileAdapter()); }
     ChatWorkspaceController(ChatWorkspaceStore store) { this(store, new KompileAdapter()); }
@@ -434,7 +443,10 @@ public class ChatWorkspaceController {
             }
             projects.add(WorkspaceProject.of(project, List.copyOf(chats.values()), true));
         }
-        return new View(true, directory.toString(), List.copyOf(projects), discoverCodeFolders(projects, sessions));
+        List<String> activeCli = List.copyOf(
+                ChatTranscriptRetention.liveCliSessionIds(transcripts.conversationsDirectory()));
+        return new View(true, directory.toString(), List.copyOf(projects),
+                discoverCodeFolders(projects, sessions), activeCli);
     }
 
     /**
@@ -780,9 +792,13 @@ public class ChatWorkspaceController {
                 if (transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId()))
                     return paginateTranscript(reference.id(), transcripts.readTurns(reference.id()), limit, before);
                 var adapter = nativeAdapter(reference.nativeSource());
-                Path nativeDirectory = adapter.resolveWorkingDirectory(reference.nativeSessionId())
-                        .orElseThrow(() -> new IllegalArgumentException("Native session is no longer available")).toRealPath();
-                if (!nativeDirectory.equals(directory)) throw new IllegalArgumentException("Native session belongs to another folder");
+                Optional<Path> nativeDirOpt = adapter.resolveWorkingDirectory(reference.nativeSessionId());
+                if (nativeDirOpt.isPresent()) {
+                    Path nativeDirectory = nativeDirOpt.get().toRealPath();
+                    if (!nativeDirectory.equals(directory)) {
+                        throw new IllegalArgumentException("Native session belongs to another folder");
+                    }
+                }
                 List<ChatTurn> turns = adapter.readTurns(reference.nativeSessionId());
                 // A chat that took turns in Kompile before carry-over existed holds them only in its own transcript.
                 List<ChatTurn> own = transcripts.carriesOverAny(reference.id()) ? List.of() : transcripts.readTurns(reference.id());
@@ -795,6 +811,67 @@ public class ChatWorkspaceController {
             String id = transcripts.resolveSessionId(directory, sessionId);
             if (id.startsWith("subagent-")) throw new IllegalArgumentException("Select a top-level chat session");
             return paginateTranscript(id, readTurnsWithRemoteFallback(id), limit, before);
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        }
+    }
+
+    /**
+     * Lightweight O(1) polling probe for detecting live updates to either an external vendor chat
+     * (Codex, Claude, Antigravity, etc.) or a Kompile CLI chat being monitored from the web UI.
+     */
+    @GetMapping("/transcript/status")
+    public TranscriptStatus transcriptStatus(
+            @RequestParam String workingDirectory,
+            @RequestParam String sessionId) {
+        requireWorkspace();
+        try {
+            Path directory = store.resolveRegisteredDirectory(workingDirectory);
+            long now = System.currentTimeMillis();
+            var reference = store.findChat(directory, sessionId);
+            if (reference != null && reference.nativeSource() != null
+                    && !transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId())) {
+                var adapter = nativeAdapter(reference.nativeSource());
+                Optional<Path> nativeDirOpt = adapter.resolveWorkingDirectory(reference.nativeSessionId());
+                if (nativeDirOpt.isPresent()) {
+                    Path nativeDirectory = nativeDirOpt.get().toRealPath();
+                    if (!nativeDirectory.equals(directory)) {
+                        throw new IllegalArgumentException("Native session belongs to another folder");
+                    }
+                }
+                Optional<ChatSourceAdapter.SessionFingerprint> fp = adapter.sessionFingerprint(reference.nativeSessionId());
+                String token;
+                long lastMod;
+                if (fp.isPresent()) {
+                    token = fp.get().token();
+                    lastMod = fp.get().lastModifiedMillis();
+                } else {
+                    List<ChatTurn> turns = adapter.readTurns(reference.nativeSessionId());
+                    int tailHash = turns.isEmpty() ? 0 : turns.get(turns.size() - 1).content().hashCode();
+                    token = "t:" + turns.size() + ":" + tailHash;
+                    lastMod = 0L;
+                }
+                Optional<ChatSourceAdapter.SessionFingerprint> ownFp = transcripts.sessionFingerprint(reference.id());
+                if (ownFp.isPresent() && !"missing".equals(ownFp.get().token())) {
+                    token = token + "|k:" + ownFp.get().token();
+                    lastMod = Math.max(lastMod, ownFp.get().lastModifiedMillis());
+                }
+                boolean updating = lastMod > 0L && (now - lastMod) < EXTERNAL_ACTIVE_WINDOW_MS;
+                String reason = updating ? "Updating in " + adapter.displayName() : null;
+                return new TranscriptStatus(reference.id(), reference.nativeSource(), token, lastMod, updating, reason);
+            }
+            String id = reference != null ? reference.id() : transcripts.resolveSessionId(directory, sessionId);
+            if (id.startsWith("subagent-")) {
+                throw new IllegalArgumentException("Select a top-level chat session");
+            }
+            ChatSourceAdapter.SessionFingerprint fp = transcripts.sessionFingerprint(id)
+                    .orElse(new ChatSourceAdapter.SessionFingerprint("missing", 0L));
+            boolean liveCli = ChatTranscriptRetention.isLiveCliSession(transcripts.conversationsDirectory(), id);
+            boolean recentlyUpdated = fp.lastModifiedMillis() > 0L
+                    && (now - fp.lastModifiedMillis()) < EXTERNAL_ACTIVE_WINDOW_MS;
+            boolean active = liveCli || recentlyUpdated;
+            String reason = liveCli ? "CLI active" : (recentlyUpdated ? "Updating from CLI" : null);
+            return new TranscriptStatus(id, "kompile", "k:" + fp.token(), fp.lastModifiedMillis(), active, reason);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }
