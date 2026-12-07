@@ -22,6 +22,10 @@ on:
         description: Comma-separated platform ids (defaults to any for contextual-intelligence, or linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64)
         type: string
         default: ''
+      backend_profile:
+        description: Optional backend profile for local-runtime or backend-qualified overlays (e.g. cuda-13.1-compile, cuda-12.9-compile, cpu-compile)
+        type: string
+        default: ''
       create_release:
         description: Create the GitHub Release if it does not already exist
         type: boolean
@@ -74,6 +78,11 @@ on:
         required: false
         type: string
         default: ''
+      backend_profile:
+        description: Optional backend profile for local-runtime or backend-qualified overlays (e.g. cuda-13.1-compile, cuda-12.9-compile, cpu-compile)
+        required: false
+        type: string
+        default: ''
       create_release:
         description: Create the GitHub Release if it does not already exist
         required: false
@@ -116,6 +125,7 @@ jobs:
       release_tag: ${{ steps.target.outputs.release_tag }}
       version: ${{ steps.target.outputs.version }}
       platforms: ${{ steps.target.outputs.platforms }}
+      backend_profile: ${{ steps.target.outputs.backend_profile }}
     steps:
       - name: Require a GitHub-hosted runner
         if: runner.environment != 'github-hosted'
@@ -131,6 +141,7 @@ jobs:
           INPUT_COMPONENT: ${{ inputs.component }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_BACKEND_PROFILE: ${{ inputs.backend_profile }}
         run: |
           set -euo pipefail
           case "${INPUT_COMPONENT}" in
@@ -161,11 +172,18 @@ jobs:
             fi
           fi
 
+          BACKEND_PROFILE="${INPUT_BACKEND_PROFILE//[[:space:]]/}"
+          if [ -n "${BACKEND_PROFILE}" ] && [[ ! "${BACKEND_PROFILE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid backend_profile '${BACKEND_PROFILE}'" >&2
+            exit 2
+          fi
+
           echo "component=${INPUT_COMPONENT}" >> "${GITHUB_OUTPUT}"
           echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "platforms=${PLATFORMS}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved ${INPUT_COMPONENT} -> ${TAG} (version ${VERSION}, platforms: ${PLATFORMS})"
+          echo "backend_profile=${BACKEND_PROFILE}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved ${INPUT_COMPONENT} -> ${TAG} (version ${VERSION}, platforms: ${PLATFORMS}${BACKEND_PROFILE:+, backend_profile: ${BACKEND_PROFILE}})"
 
   build:
     name: Build & smoke ${{ needs.resolve.outputs.component }}
@@ -175,6 +193,7 @@ jobs:
       version: ${{ needs.resolve.outputs.version }}
       distribution: ${{ needs.resolve.outputs.component }}
       platforms: ${{ needs.resolve.outputs.platforms }}
+      backend_profile: ${{ needs.resolve.outputs.backend_profile }}
       upload_r2: false
     secrets:
       DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}

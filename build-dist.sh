@@ -443,7 +443,7 @@ if [ -n "${BACKEND_PROFILE_OVERRIDE}" ]; then
     case "${KOMPILE_BACKEND_PROFILE}" in
         cuda-12.6*) ND4J_BACKEND="nd4j-cuda-12.6"; CUDA_VERSION="12.6"; CUDA_FLAG="-Dkompile.cuda=true" ;;
         cuda-12.9*) ND4J_BACKEND="nd4j-cuda-12.9"; CUDA_VERSION="12.9"; CUDA_FLAG="-Dkompile.cuda=true" ;;
-        cuda-13.1) ND4J_BACKEND="nd4j-cuda-13.1"; CUDA_VERSION="13.1"; CUDA_FLAG="-Dkompile.cuda=true" ;;
+        cuda-13.1*) ND4J_BACKEND="nd4j-cuda-13.1"; CUDA_VERSION="13.1"; CUDA_FLAG="-Dkompile.cuda=true" ;;
         zluda) ND4J_BACKEND="nd4j-zluda"; CUDA_VERSION="12.9"; CUDA_FLAG="-Dkompile.cuda=zluda"; EXTRA_MVN_FLAGS="-Dkompile.zluda=true" ;;
         zluda-rocm-7.2.4|zluda-rocm-10.0.0) ND4J_BACKEND="nd4j-zluda-12.9"; CUDA_VERSION="12.9"; CUDA_FLAG="-Dkompile.cuda=zluda"; EXTRA_MVN_FLAGS="-Dkompile.zluda=true" ;;
         vulkan*) ND4J_BACKEND="nd4j-vulkan" ;;
@@ -484,8 +484,8 @@ else
     case "${KOMPILE_BACKEND_PROFILE}" in
         ""|cpu|cuda-12.6|cuda-12.9|cuda-13.1|vulkan|hexagon|tpu) SDK_CLASSIFIER="${PLATFORM}" ;;
         cpu-*) SDK_CLASSIFIER="${PLATFORM}-${KOMPILE_BACKEND_PROFILE#cpu-}" ;;
-        cuda-12.6-cudnn|cuda-12.9-cudnn) SDK_CLASSIFIER="${PLATFORM}-cudnn" ;;
-        cuda-12.6-compile|cuda-12.9-compile|vulkan-compile) SDK_CLASSIFIER="${PLATFORM}-compile" ;;
+        cuda-12.6-cudnn|cuda-12.9-cudnn|cuda-13.1-cudnn) SDK_CLASSIFIER="${PLATFORM}-cudnn" ;;
+        cuda-12.6-compile|cuda-12.9-compile|cuda-13.1-compile|vulkan-compile) SDK_CLASSIFIER="${PLATFORM}-compile" ;;
         zluda) SDK_CLASSIFIER="${PLATFORM}-zluda" ;;
         zluda-rocm-*) SDK_CLASSIFIER="${PLATFORM}-${KOMPILE_BACKEND_PROFILE}" ;;
         *) echo "Cannot derive SDK classifier for backend profile: ${KOMPILE_BACKEND_PROFILE}" >&2; exit 1 ;;

@@ -3814,7 +3814,7 @@ class JavaMatrixTest(unittest.TestCase):
             classifier = entry["classifier"]
             if classifier.startswith("android-"):
                 expected = "android"
-            elif re.search(r"-cuda-(12\.6|13\.1)(-|$)", classifier):
+            elif re.search(r"-cuda-12\.6(-|$)", classifier):
                 expected = "dl4j-cuda-line"
             elif classifier.endswith("-zluda"):
                 expected = "zluda-without-rocm"
@@ -3836,9 +3836,11 @@ class JavaMatrixTest(unittest.TestCase):
             self.assertEqual(JAVA_MATRIX.ROW_FIELDS, tuple(row))
             self.assertEqual(f"{row['variant']}-{row['classifier']}", row["distributionClassifier"])
             self.assertEqual(self.matrix["runners"][row["platform"]], row["runner"])
-            self.assertEqual(
-                "12.9" if "-cuda-12.9" in row["classifier"] else "", row["cudaVersion"], row["classifier"]
+            expected_cuda = (
+                "13.1" if "-cuda-13.1" in row["classifier"]
+                else ("12.9" if "-cuda-12.9" in row["classifier"] else "")
             )
+            self.assertEqual(expected_cuda, row["cudaVersion"], row["classifier"])
 
     def test_only_rocm_10_builds_the_amd_zluda_variant(self):
         variants = {row["classifier"]: row["variant"] for row in self.rows}
