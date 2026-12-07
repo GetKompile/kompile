@@ -133,7 +133,18 @@ export default defineConfig({
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
           { text: 'Crawling PDFs & Knowledge Graphs', link: '/getting-started/pdf-crawl-graph-walkthrough' },
           { text: 'Building a Kompile Spin', link: '/getting-started/spin-walkthrough' },
-          { text: 'Building & Managing Extensions', link: '/getting-started/extension-walkthrough' }
+          { text: 'Building & Managing Extensions', link: '/getting-started/extension-walkthrough' },
+          {
+            text: 'Companion Modules',
+            collapsed: false,
+            items: [
+              { text: 'Contextual Intelligence (:8083)', link: '/getting-started/contextual-intelligence-walkthrough' },
+              { text: 'Crawl Manager (:8082)', link: '/getting-started/crawl-manager-walkthrough' },
+              { text: 'Local Runtime (local-runtime)', link: '/getting-started/local-runtime-walkthrough' },
+              { text: 'Model Staging (:8090)', link: '/getting-started/model-staging-walkthrough' },
+              { text: 'Pipeline Serving', link: '/getting-started/pipeline-serving-walkthrough' }
+            ]
+          }
         ]
       },
       {

@@ -15,6 +15,18 @@ Once Kompile is installed and you have run your first session ([Quick Start](/ge
 | **Package a curated agent persona with prompts, tools, and optional models** | **[Building a Kompile Spin](./spin-walkthrough.md)** | ~15 min | `kompile.spin.yaml`, bundled prompts/skills/MCP config, and installable `kompile spin` archives |
 | **Add custom tools, process extensions, drop-in SPI JARs, or GraalVM plugins** | **[Building & Managing Extensions](./extension-walkthrough.md)** | ~15 min | Default built-in extensions, declarative JSON & executable process packages, `kompile extension install <file.jar>`, and native-image SPI plugins |
 
+## Companion module walkthroughs (what each does, how it works, what it requires)
+
+Every optional Kompile companion overlays onto a slim `cli-harness` install (`kompile install <component>`). Pick the walkthrough for the module you want to add:
+
+| Module | Walkthrough | What It Does | Core Requirements |
+|---|---|---|---|
+| **Contextual Intelligence (`:8083`)** | **[Contextual Intelligence Walkthrough](./contextual-intelligence-walkthrough.md)** | Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), OWL RL entailment traces, entity extraction controls, PSL/MEBN/FOL reasoning, simulation | `cli-harness`, Java 21, local ND4J backend (`local-runtime` or `lib/backends/*` via `-Dloader.path`); optional `:8082` Crawl Manager |
+| **Crawl Manager (`:8082`)** | **[Crawl Manager Walkthrough](./crawl-manager-walkthrough.md)** | Managed document/connector crawl pool, Quartz schedules, chunk/vector browser, and shared `:8096` graph-matrix authority | `cli-harness`, Java 21 (CPU `nd4j-native` included in platform archive); optional LLM creds or Model Staging (`:8090`) |
+| **Local Runtime (`local-runtime`)** | **[Local Runtime Walkthrough](./local-runtime-walkthrough.md)** | In-process folder-local dense embeddings, hybrid RAG, 18+ document loaders, `.kgraph` reasoning, and local GGUF LLMs (no server) | `cli-harness`, Java 21, matching GPU driver if selecting CUDA/ROCm/ZLUDA/Vulkan |
+| **Model Staging (`:8090`)** | **[Model Staging Walkthrough](./model-staging-walkthrough.md)** | HuggingFace downloads, `ONNX`/`TF`/`GGUF`/`SafeTensors` → `.sdz` conversion, 23-pass optimizer, PEFT/abliteration, OpenAI `/v1` serving | `cli-harness`, Java 21, disk & RAM/VRAM for weights; optional `HF_TOKEN` & `:8080` callback |
+| **Pipeline Serving (`pipeline-serving`)** | **[Pipeline Serving Walkthrough](./pipeline-serving-walkthrough.md)** | Process-isolated execution of versioned `SequencePipeline`, `GraphPipeline`, `VLM_DOCUMENT`, and `CHAT_MODEL` pipelines | `cli-harness`, Java 21; model bindings via `model_runtime`/`localPath` (or chat provider creds for `CHAT_MODEL`-only chains) |
+
 ## Recommended progression
 
 If you are setting up Kompile for a team or a long-lived codebase, work through the walkthroughs in order:
